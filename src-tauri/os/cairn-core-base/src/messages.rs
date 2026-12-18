@@ -1,10 +1,3 @@
-//! Message database operations.
-//!
-//! Insert, query by channel (cursor-paginated), and query a job's direct
-//! stream. A direct message's addressees live in `message_recipients`; every
-//! loader here fills [`Message::recipients`] from it, and every direct is
-//! written through [`cairn_attention::direct::insert_direct_message_conn`].
-
 use crate::storage::{run_db_blocking, DbError, DbResult, LocalDb, RowExt};
 use cairn_attention::direct::{insert_direct_message_conn, NewDirect, OnExisting};
 use cairn_db::turso::params;
@@ -15,14 +8,9 @@ fn db_error(context: &str, error: DbError) -> String {
     format!("{context}: {error}")
 }
 
-/// Canonical message column list. Every read path uses this so adding columns
-/// only needs one edit here and a matching row-index update in
-/// [`message_from_row`].
 const MESSAGE_COLUMNS: &str = "id, channel_type, channel_id, sender_run_id, sender_name,
         content, created_at, urgency, number, sender_appearance_json, sender_label";
 
-/// Convert a database row to a domain Message. Its recipients are filled by
-/// [`with_recipients`].
 fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<Message> {
     let channel_type = row.text(1)?;
     Ok(Message {
@@ -51,9 +39,6 @@ fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<Message> {
     })
 }
 
-/// Fill each direct's recipients with one batched read of
-/// `message_recipients` (its primary key), resolving each distinct recipient
-/// job to its address once.
 async fn with_recipients(
     conn: &cairn_db::storage::TrackedConnection,
     mut messages: Vec<Message>,
@@ -71,16 +56,12 @@ async fn with_recipients(
         if let Some(found) = recipients.remove(&message.id) {
             message.recipients = found;
         } else if let Some(found) = recipients.get(&message.id) {
-            // The same direct read from both sides of a job's stream.
             message.recipients = found.clone();
         }
     }
     Ok(messages)
 }
 
-/// Load a single message by id, or `None` when no such row exists. The attention
-/// push delivery layer uses this to resolve a `direct:` push's frozen content
-/// from the durable `messages` row (the push key carries the message id).
 pub async fn get_message_by_id_async(db: &LocalDb, id: &str) -> DbResult<Option<Message>> {
     let id = id.to_string();
     db.read(|conn| {
@@ -90,7 +71,6 @@ pub async fn get_message_by_id_async(db: &LocalDb, id: &str) -> DbResult<Option<
     .await
 }
 
-/// [`get_message_by_id_async`] inside a caller's transaction.
 pub async fn load_message_conn(
     conn: &cairn_db::storage::TrackedConnection,
     id: &str,
@@ -109,7 +89,6 @@ async fn load_message_by_id(
         .ok_or_else(|| DbError::Row(format!("inserted message not found: {}", id)))
 }
 
-/// Where a cursor message sits in its channel's order: `(created_at, rowid)`.
 async fn cursor_position(
     conn: &cairn_db::storage::TrackedConnection,
     id: &str,
@@ -126,7 +105,6 @@ async fn cursor_position(
         .transpose()
 }
 
-/// A cursor's position, or the refusal naming the cursor when it is no message.
 async fn known_cursor(
     conn: &cairn_db::storage::TrackedConnection,
     id: &str,
@@ -136,7 +114,6 @@ async fn known_cursor(
         .ok_or_else(|| DbError::Row(format!("Message cursor '{id}' not found")))
 }
 
-/// Drain a result set into messages, then fill the directs' recipients.
 async fn collect_messages(
     conn: &cairn_db::storage::TrackedConnection,
     mut rows: crate::storage::TrackedRows,
@@ -149,9 +126,6 @@ async fn collect_messages(
     with_recipients(conn, messages).await
 }
 
-/// Insert a channel message (project, issue or thread). Returns the created
-/// Message. A direct message has recipients and is written by
-/// [`insert_direct_message`].
 pub fn insert_message(
     db: &LocalDb,
     channel_type: &ChannelType,
@@ -171,8 +145,6 @@ pub fn insert_message(
     )
 }
 
-/// [`insert_message`], storing an enrolled outside agent's appearance and
-/// label with the row when `stamp` is set.
 pub fn insert_message_stamped(
     db: &LocalDb,
     channel_type: &ChannelType,
@@ -205,12 +177,6 @@ pub fn insert_message_stamped(
     })
 }
 
-/// Ingest a person's thread message as operator input, in the message
-/// transaction. With an `author` it is the verified operator's, owned by that
-/// principal. Without one it is recorded unverified, exactly as an unverified
-/// queued message is: it grants no principal, source or edit, but it still
-/// ends any edit in flight and takes the job's latest-input position, so an
-/// older operator message cannot be edited from under it.
 pub async fn insert_operator_thread_message(
     db: &LocalDb,
     thread_id: &str,
@@ -249,22 +215,19 @@ pub async fn insert_operator_thread_message(
     .await
 }
 
-/// How a person's thread input joins its job's operator-input ledger.
 #[derive(Clone, Copy)]
 enum OperatorInput<'a> {
-    /// The operator's verified word, owned by `principal`.
     Attributed {
         job_id: &'a str,
         principal: &'a cairn_common::identity::PrincipalRef,
         source: Option<&'a cairn_db::operator_deliveries::OperatorSource>,
     },
-    /// A person's word nobody verified.
-    Unverified { job_id: &'a str },
+    Unverified {
+        job_id: &'a str,
+    },
 }
 
-/// Insert a channel message with an explicit `created_at`. The external-reply
-/// path passes the issue's strictly-monotonic `updated_at` so the row's own
-/// timestamp is the `cairn watch` catch-up cursor.
+// WHY: The external reply's stored timestamp must equal the monotonic cursor broadcast by `cairn watch`.
 async fn insert_message_at_async(
     db: &LocalDb,
     channel_type: &ChannelType,
@@ -331,7 +294,6 @@ async fn insert_message_row(
                 .unwrap_or_else(|| "{}".into());
             (Some(job_id.to_string()), Some(payload), Some(provenance))
         }
-        // The same incomplete shape an unverified queued message records.
         Some(OperatorInput::Unverified { job_id }) => (
             Some(job_id.to_string()),
             Some("{}".to_string()),
@@ -390,10 +352,6 @@ async fn insert_message_row(
                     ],
                 )
                 .await?;
-                // The operator's word to a child thread is its parent's to
-                // know, in a line per sitting (tenet 1510). A failure to owe
-                // that line never refuses his message: the transcript keeps
-                // what he said either way.
                 if verified_operator {
                     if let Err(error) = cairn_db::stored_status::parent_wakes::operator_messaged(
                         conn, &job_id, &id, created_at,
@@ -413,9 +371,6 @@ async fn insert_message_row(
     .map_err(|error| db_error("Failed to insert message", error))
 }
 
-/// Write one direct message and its recipient rows in their own transaction,
-/// and return it as stored. A stable id that already holds a different message
-/// is refused; one that holds the same message returns it unchanged.
 pub async fn insert_direct_message(db: &LocalDb, direct: NewDirect) -> Result<Message, String> {
     db.write(|conn| {
         let direct = direct.clone();
@@ -428,9 +383,6 @@ pub async fn insert_direct_message(db: &LocalDb, direct: NewDirect) -> Result<Me
     .map_err(|error| db_error("Failed to insert message", error))
 }
 
-/// Write a reply to served-API client `client_id` in its own transaction and
-/// return it as stored. Its one recipient row names the client, so it wakes
-/// nothing.
 pub async fn insert_client_reply(
     db: &LocalDb,
     direct: NewDirect,
@@ -449,22 +401,12 @@ pub async fn insert_client_reply(
     .map_err(|error| db_error("Failed to insert reply", error))
 }
 
-/// Which of a client's inbox messages a read wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InboxSide {
-    /// Replies to the client and the messages it sent.
     Both,
-    /// Only replies to the client: what a watch waits for.
     Replies,
 }
 
-/// Served-API client `client_id`'s inbox after cursor `after`, oldest first,
-/// at most `limit`, with the cursor to read past the last one. A message it
-/// sent is one stored under its address with its appearance.
-///
-/// The cursor is the message's rowid, the order rows were written in, as the
-/// channel cursor's tie-breaker is: timestamps are whole seconds, so a cursor
-/// on `created_at` would skip a second reply landing in the same second.
 pub async fn query_client_inbox(
     db: &LocalDb,
     client_id: &str,
@@ -513,13 +455,6 @@ pub async fn query_client_inbox(
     .map_err(|error| db_error("Failed to read the client's inbox", error))
 }
 
-/// Insert an issue-channel external reply with an explicit `created_at`.
-///
-/// The external-reply catch-up cursor (`cairn watch`) is the message's own
-/// `created_at`: the caller passes the issue's freshly-bumped, strictly-
-/// monotonic `updated_at` so the row's timestamp equals the cursor the live
-/// `ExternalMessageReply` event broadcasts. This unifies the message timestamp
-/// with the watch cursor, replacing the retired `delivered_at` marker.
 pub async fn insert_external_reply(
     db: &LocalDb,
     channel_id: &str,
@@ -540,25 +475,6 @@ pub async fn insert_external_reply(
     .await
 }
 
-/// Query messages by channel with cursor-based pagination.
-///
-/// - `before`: return messages older than this ID (paging backward)
-/// - `after`: return messages newer than this ID (catching up)
-/// - `since`: only messages created at or after this unix timestamp
-/// - `until`: only messages created at or before this unix timestamp
-/// - `offset`: messages matching the above skipped, oldest first
-/// - `limit`: max results, or every message when absent
-///
-/// `before` and `after` are storage ids; an id that names no message is
-/// refused. Without `after`, `since` or `offset` the page is the newest
-/// `limit` messages the other bounds admit (a `before` cursor makes it the page
-/// immediately before that message); any other read starts at the oldest
-/// admitted message and skips `offset` of them.
-///
-/// Returns messages in chronological order (oldest first); messages written in
-/// the same second keep the order they were written in. `total` is the count of
-/// every message the cursors, `since` and `until` admit, and the page's
-/// `offset` is how many of them precede it.
 #[allow(clippy::too_many_arguments)]
 pub fn query_channel(
     db: &LocalDb,
@@ -592,21 +508,13 @@ pub fn query_channel(
     })
 }
 
-/// The messages of one channel the cursors (`?3`/`?4` before, `?5`/`?6`
-/// after), `since` (`?7`), and `until` (`?8`) admit.
 const CHANNEL_WHERE: &str = "channel_type = ?1 AND channel_id = ?2
             AND (?3 IS NULL OR created_at < ?3 OR (created_at = ?3 AND rowid < ?4))
             AND (?5 IS NULL OR created_at > ?5 OR (created_at = ?5 AND rowid > ?6))
             AND (?7 IS NULL OR created_at >= ?7)
             AND (?8 IS NULL OR created_at <= ?8)";
 
-/// One page of a channel. `idx_messages_channel` holds a channel in
-/// `(created_at, rowid)` order, so the page walks its one channel in order and
-/// stops at the limit; same-second ties break by rowid for the same reason, so
-/// no sorter is needed. The newest page (`tail`) walks the same index
-/// backward. The index is named because, with the channel bound as parameters,
-/// Turso prefers `idx_messages_channel_created` and reads every message of the
-/// channel's type.
+// WHY: With a bound channel, Turso otherwise picks the type-only index and scans other channels.
 fn channel_page_sql(tail: bool) -> String {
     let order = if tail {
         "created_at DESC, rowid DESC"
@@ -621,10 +529,6 @@ fn channel_page_sql(tail: bool) -> String {
     )
 }
 
-/// One page of a channel, oldest first: `offset` of the `total` admitted
-/// messages precede it. `newest` marks a page read back from the newest
-/// admitted message (no `after`, `since` or `offset`), the only kind whose
-/// earlier page a `before` cursor at its first message reaches.
 pub struct ChannelPage {
     pub messages: Vec<Message>,
     pub offset: usize,
@@ -728,9 +632,6 @@ async fn query_channel_async(
     .map_err(|error| db_error("Failed to query messages", error))
 }
 
-/// Query messages for an issue (both issue channel and direct to agents on that issue).
-/// Used for the ExecutionPanel frontend view.
-/// `issue_key` is in KEY/NUMBER format (e.g. "CRN/40").
 pub fn query_for_issue(
     db: &LocalDb,
     issue_key: &str,
@@ -769,24 +670,6 @@ async fn query_for_issue_async(
     .map_err(|error| db_error("Failed to query issue messages", error))
 }
 
-/// Query the direct-message stream for a node/task job: every direct message
-/// this job was sent (as any of its recipients) or sent from any of its runs.
-///
-/// The received side is keyed by the recipient job in `message_recipients`;
-/// the sent side by `sender_run_id`, so a thread session's messages survive
-/// every run it crashes or rotates out of. Returned in chronological order,
-/// oldest first.
-///
-/// Without `since` or `offset` the window is the newest `limit` messages,
-/// because a long-lived recipient's history outgrows any page and an
-/// oldest-first window never reaches what was said recently. With `since` the
-/// window opens at that instant and reads forward, and `offset` skips that many
-/// of the stream's oldest messages (from `since` when it is given), so a
-/// reader can page through older history.
-///
-/// The stream is read one side at a time ([`directs_for_job_sql`]) and merged
-/// here; a direct between two of the job's own runs comes back from both sides
-/// and appears once.
 pub fn query_directs_for_job(
     db: &LocalDb,
     job_id: &str,
@@ -801,8 +684,6 @@ pub fn query_directs_for_job(
     })
 }
 
-/// One window of a job's direct stream, oldest first: `offset` messages of
-/// the stream (from `since` when given) precede it, out of `total`.
 pub struct DirectsPage {
     pub messages: Vec<Message>,
     pub offset: usize,
@@ -818,7 +699,6 @@ async fn query_directs_for_job_async(
     limit: Option<i64>,
 ) -> Result<DirectsPage, String> {
     let job_id = job_id.to_string();
-    // No `limit` is the whole stream past `offset`.
     let limit = limit.map(|limit| usize::try_from(limit).unwrap_or(0));
 
     db.read(|conn| {
@@ -836,9 +716,6 @@ async fn query_directs_for_job_async(
             };
             drop(counted);
 
-            // The newest window reads each side newest first; any other reads
-            // each side oldest first, as far as the window's end, since the
-            // merged stream's first `n` are among each side's first `n`.
             let tail = since.is_none() && offset.is_none();
             let fetch = match limit {
                 Some(limit) if tail => i64::try_from(limit).unwrap_or(i64::MAX),
@@ -886,8 +763,6 @@ async fn query_directs_for_job_async(
     .map_err(|error| db_error("Failed to query node messages", error))
 }
 
-/// How many messages a job's direct stream holds from `?2` on: both sides,
-/// each message once.
 fn directs_for_job_count_sql() -> String {
     "SELECT COUNT(*) FROM (
         SELECT rr.message_id AS id
@@ -906,27 +781,13 @@ fn directs_for_job_count_sql() -> String {
     .to_string()
 }
 
-/// The two halves of a job's direct stream: what its runs received and what
-/// they sent.
 #[derive(Clone, Copy)]
 enum DirectSide {
     Received,
     Sent,
 }
 
-/// One side of a job's direct stream, the `?4` newest (or, reading forward from
-/// `?2`, oldest).
-///
-/// Received: the job's recipient rows in `idx_message_recipients_job`, which
-/// holds them in `(created_at, message_id)` order, so the read walks the job's
-/// own rows in order and stops at the limit, then fetches each message by its
-/// key.
-///
-/// Sent: from the job's runs into `idx_messages_sender`; naming the index is
-/// what puts `runs` first, since left to itself Turso walks every direct in the
-/// workspace through `idx_messages_channel_created`. The index is partial on
-/// the run id being set, which the statement restates so the index qualifies.
-/// The ordering sorts only the job's own sent directs.
+// WHY: Force the sender index so Turso starts with this job's runs rather than scanning workspace directs.
 fn directs_for_job_sql(side: DirectSide, newest_first: bool) -> String {
     let order = if newest_first { "DESC" } else { "ASC" };
     let columns = qualified_message_columns("m");
@@ -953,7 +814,6 @@ fn directs_for_job_sql(side: DirectSide, newest_first: bool) -> String {
     }
 }
 
-/// [`MESSAGE_COLUMNS`] qualified by a table alias, for a read that joins.
 fn qualified_message_columns(alias: &str) -> String {
     MESSAGE_COLUMNS
         .split(',')
@@ -968,7 +828,6 @@ mod tests {
     use crate::storage::LocalDb;
     use cairn_db::turso::params;
 
-    /// Insert a message with a specific timestamp for deterministic ordering in tests.
     async fn migrated_db() -> LocalDb {
         crate::storage::migrated_test_db("messages-test.db").await
     }
@@ -1063,7 +922,6 @@ mod tests {
     async fn test_cursor_pagination() {
         let db = migrated_db().await;
 
-        // Insert 3 messages with distinct timestamps for deterministic ordering
         let msg1 = insert_at(
             &db,
             &ChannelType::Issue,
@@ -1097,7 +955,6 @@ mod tests {
         )
         .await;
 
-        // Query after msg1 → should get msg2, msg3
         let after_first = query_channel_async(
             &db,
             &ChannelType::Issue,
@@ -1115,7 +972,6 @@ mod tests {
         assert_eq!(after_first.len(), 2);
         assert_eq!(after_first[1].content, "third");
 
-        // Query before msg3 → should get msg1, msg2
         let before_last = query_channel_async(
             &db,
             &ChannelType::Issue,
@@ -1133,8 +989,6 @@ mod tests {
         assert_eq!(before_last.len(), 2);
         assert_eq!(before_last[0].content, "first");
 
-        // A `before` page is the one immediately before the cursor, not the
-        // channel's oldest.
         let adjacent = query_channel_async(
             &db,
             &ChannelType::Issue,
@@ -1151,8 +1005,6 @@ mod tests {
         assert_eq!((adjacent.offset, adjacent.total), (1, 2));
         assert_eq!(adjacent.messages[0].content, "second");
 
-        // An offset pages past what the cursors admit, and the count is of
-        // every admitted message, so a page can say how many it left out.
         let rest = query_channel_async(
             &db,
             &ChannelType::Issue,
@@ -1170,7 +1022,6 @@ mod tests {
         assert_eq!(rest.messages.len(), 1);
         assert_eq!(rest.messages[0].content, "second");
 
-        // With no `after`, `since` or `offset` the page is the newest.
         let newest = query_channel_async(
             &db,
             &ChannelType::Issue,
@@ -1188,7 +1039,6 @@ mod tests {
         let contents: Vec<_> = newest.messages.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(contents, ["second", "third"]);
 
-        // A cursor that names no message is refused, never read as no cursor.
         for (before, after) in [(Some("nope"), None), (None, Some("nope"))] {
             let error = query_channel_async(
                 &db,
@@ -1212,12 +1062,11 @@ mod tests {
     async fn test_system_message() {
         let db = migrated_db().await;
 
-        // System messages now carry the run_id of the agent they describe
         let msg = insert_message_at_async(
             &db,
             &ChannelType::Issue,
             Some("CRN/1"),
-            Some("run-1"), // run_id of the agent this event is about
+            Some("run-1"),
             "system",
             "builder-1 started",
             1,
@@ -1250,8 +1099,6 @@ mod tests {
         }
     }
 
-    /// A direct is one message row and one recipient row per addressee, in the
-    /// order named, and it loads back with them.
     #[tokio::test(flavor = "current_thread")]
     async fn a_direct_is_stored_once_with_its_recipients_in_order() {
         let db = migrated_db().await;
@@ -1286,8 +1133,6 @@ mod tests {
             1
         );
 
-        // The same stable id with the same message is the message already
-        // stored; with other recipients it is refused.
         let again = insert_direct_message(&db, direct("d1", &[("j2", "run-2"), ("j3", "run-3")]))
             .await
             .unwrap();
@@ -1299,8 +1144,6 @@ mod tests {
         insert_message(&db, &ChannelType::Direct, None, None, "x", "no recipients").unwrap_err();
     }
 
-    /// Messages written in the same second page in the order they were written,
-    /// whatever their ids, and a cursor inside the tie resumes after it.
     #[tokio::test(flavor = "current_thread")]
     async fn same_second_messages_page_in_write_order() {
         let db = migrated_db().await;
@@ -1339,15 +1182,10 @@ mod tests {
 
         assert_eq!(page(None, None, None).await, ["first", "second", "third"]);
         assert_eq!(page(None, Some("c"), None).await, ["second", "third"]);
-        // The newest page reads the index backward and keeps write order.
         assert_eq!(page(None, None, Some(2)).await, ["second", "third"]);
         assert_eq!(page(Some("b"), None, Some(1)).await, ["second"]);
     }
 
-    /// A job's direct stream is what it was sent or any of its runs sent, each
-    /// message once even when it went between two of the job's own runs, and
-    /// nothing of another job's. A message to several recipients is in each
-    /// recipient's stream.
     #[tokio::test(flavor = "current_thread")]
     async fn a_jobs_directs_merge_both_sides_once() {
         let db = migrated_db().await;
@@ -1394,8 +1232,6 @@ mod tests {
             ["received", "sent", "to myself", "nudge"]
         );
 
-        // The newest window says where it sits in the whole stream, so the
-        // two messages before it are never silently out of reach.
         let newest_two = query_directs_for_job_async(&db, "j", None, None, None, Some(2))
             .await
             .unwrap();
@@ -1429,10 +1265,6 @@ mod tests {
         assert_eq!(contents(until_only.messages), ["sent", "to myself"]);
     }
 
-    /// The channel page seeks its one channel through `idx_messages_channel`
-    /// and reads it in index order. A plan on `channel_type` alone reads every
-    /// message of that type, and a sorter reads the whole channel before the
-    /// limit applies.
     #[tokio::test(flavor = "current_thread")]
     async fn the_channel_page_seeks_its_channel_in_index_order() {
         use cairn_db::turso::Value;
@@ -1460,10 +1292,6 @@ mod tests {
         }
     }
 
-    /// The received side walks the job's own recipient rows in index order and
-    /// fetches each message by key, with no sorter, so the limit bounds the
-    /// walk. Driven from `messages` instead, it reads every direct in the
-    /// workspace (~98k on the 11-02 production clone).
     #[tokio::test(flavor = "current_thread")]
     async fn a_jobs_received_directs_walk_its_recipient_rows_in_order() {
         use cairn_db::turso::Value;
@@ -1494,8 +1322,6 @@ mod tests {
         }
     }
 
-    /// The sent side starts from the job's runs and seeks each run's directs
-    /// by sender run id.
     #[tokio::test(flavor = "current_thread")]
     async fn a_jobs_sent_directs_seek_each_of_its_runs() {
         use cairn_db::turso::Value;

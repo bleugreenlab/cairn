@@ -1,7 +1,3 @@
-/// Parse Cairn's compact duration vocabulary into milliseconds.
-///
-/// Bounds belong to callers because a durable wait and a recurring schedule
-/// have different safe operating ranges.
 pub fn parse_duration_ms(value: &str) -> Result<u64, String> {
     let unit_start = value
         .find(|c: char| !c.is_ascii_digit())

@@ -1,9 +1,3 @@
-//! Database types for Cairn Core.
-//!
-//! Contains the runtime database state wrapper and migration status types.
-//! Database initialization and path resolution remain in host crates since
-//! they depend on platform-specific app data directories.
-
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -63,9 +57,8 @@ impl NavigationHealth {
     }
 }
 
-/// Runtime database state owned by the orchestrator.
+// WHY: Host startup resolves platform app-data paths and opens the database before constructing this state.
 pub struct DbState {
-    /// The authoritative database. Always present.
     pub local: Arc<LocalDb>,
     search: Arc<ServingSearch>,
     search_path: Option<PathBuf>,
@@ -77,7 +70,6 @@ pub struct DbState {
 }
 
 impl DbState {
-    /// This state with the storage settings the boot installed from.
     pub fn with_booted_storage(
         mut self,
         storage: Result<cairn_config::storage::StorageSettings, String>,
@@ -86,8 +78,6 @@ impl DbState {
         self
     }
 
-    /// The storage settings this process booted with. Its backend is the one
-    /// in force until a restart; `Err` when they could not be used then.
     pub fn booted_storage(&self) -> &Result<cairn_config::storage::StorageSettings, String> {
         &self.booted_storage
     }
@@ -162,11 +152,6 @@ impl DbState {
         }
     }
 
-    /// Keep the search index current in the background: every
-    /// [`SEARCH_DRAIN_INTERVAL`], one indexed probe for a pending outbox row,
-    /// and when there is one, a drain batch. Reads never drain, so a search
-    /// never waits on the index's operation gate. The task holds the database
-    /// and index weakly and ends when either is dropped.
     pub fn spawn_search_drain<Sweep, SweepFuture>(&self, sweep: Sweep)
     where
         Sweep: Fn(Arc<LocalDb>) -> SweepFuture + Send + Sync + 'static,
@@ -184,8 +169,6 @@ impl DbState {
                 let (Some(local), Some(search)) = (local.upgrade(), search.upgrade()) else {
                     return;
                 };
-                // External sources (help, files, library) queue their own
-                // resyncs when their markers move; the drain below applies them.
                 if ticks.is_multiple_of(SOURCE_SWEEP_TICKS) {
                     if let Err(error) = sweep(local.clone()).await {
                         log::warn!("search source sweep failed: {error}");
@@ -200,8 +183,6 @@ impl DbState {
                     .await
                 {
                     Ok(Some(_)) => search.drain(&local).await.map(|_| ()),
-                    // Nothing live is waiting: the next window of a backfill
-                    // is queued and drained now.
                     Ok(None) => match search_backfill::enqueue_step(&local).await {
                         Ok(Some(step)) => {
                             log_backfill_step(&step);
@@ -212,7 +193,6 @@ impl DbState {
                     },
                     Err(error) => Err(error),
                 };
-                // One warning per distinct failure, not one per tick.
                 match drained {
                     Ok(()) => last_error = None,
                     Err(error) => {
@@ -244,15 +224,11 @@ impl ServingSearch {
     }
 }
 
-/// How often the background search drain looks for pending outbox rows.
 const SEARCH_DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Drain ticks between sweeps of the external search sources: about a
-/// minute, the freshness bound `docs/search.md` states for them.
+// WHY: The sweep cadence bounds external-source search freshness to about a minute.
 const SOURCE_SWEEP_TICKS: u64 = 120;
 
-/// A backfill's start and finish, with how many rows it queued and how long
-/// it took; the steps between are silent.
 fn log_backfill_step(step: &search_backfill::BackfillStep) {
     if step.started {
         log::info!("search backfill {} started", step.name);
@@ -267,15 +243,12 @@ fn log_backfill_step(step: &search_backfill::BackfillStep) {
     }
 }
 
-/// One drain batch of the private database's outbox, limited to the projects
-/// it is authoritative for (and workspace posts).
 async fn apply_pending_search(local: &LocalDb, index: &SearchIndex) -> DbResult<usize> {
     let mut projects = crate::navigation::project_authority(local).await?;
     projects.push(String::new());
     index.apply_pending_in_projects(local, &projects).await
 }
 
-/// Migration status returned to frontend
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationStatus {
@@ -285,7 +258,6 @@ pub struct MigrationStatus {
     error_message: Option<String>,
 }
 
-/// Schema change detected during migration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaChange {
@@ -296,7 +268,6 @@ pub struct SchemaChange {
     auto_mapped: bool,
 }
 
-/// Per-table result for frontend display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableMigrationResult {
@@ -307,7 +278,6 @@ pub struct TableMigrationResult {
     error: Option<String>,
 }
 
-/// Final migration result for frontend display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationResult {

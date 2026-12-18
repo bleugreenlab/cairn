@@ -1,5 +1,3 @@
-//! Durable normalization of path-shaped image references.
-
 pub mod images;
 
 use crate::attachments;

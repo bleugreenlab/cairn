@@ -4,23 +4,21 @@ use cairn_common::protocol::CallbackRequest;
 
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
-/// Authenticated identity and project coordinate for one agent run.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunContext {
     pub run_id: String,
     pub job_id: String,
-    pub exec_seq: Option<i32>, // Monotonic execution sequence number (for URIs)
-    pub issue_id: Option<String>, // Null for project-level runs
-    pub issue_number: Option<i32>, // Issue number for building issue keys (e.g., 123 for CAIRN-123)
-    pub thread_id: Option<String>, // Authoritative owner for thread-session runs
+    pub exec_seq: Option<i32>,
+    pub issue_id: Option<String>,
+    pub issue_number: Option<i32>,
+    pub thread_id: Option<String>,
     pub project_id: String,
     pub project_key: String,
-    pub job_name: Option<String>, // Human-readable job name from execution snapshot (e.g., "builder-1")
-    pub agent_config_id: Option<String>, // "workflow" identifies harness-backed workflow runs
+    pub job_name: Option<String>,
+    pub agent_config_id: Option<String>,
 }
 
 impl RunContext {
-    /// Get the issue key (e.g., "CAIRN-123") or None for project-level runs
     #[allow(dead_code)]
     pub fn issue_key(&self) -> Option<String> {
         self.issue_number
@@ -36,18 +34,12 @@ pub fn required_run_id(request: &CallbackRequest) -> Result<&str, String> {
         .ok_or_else(|| "Authenticated agent request is missing its run ID".to_string())
 }
 
-/// Why a deictic target cannot resolve for a request that carries no run.
-/// `cairn:~/` names the caller's own node and `cairn:@/` its project; a caller
-/// outside a run (the CLI in an ordinary shell, an external MCP client) has
-/// neither, and "missing its run ID" told it nothing about what to write instead.
 pub const DEICTIC_OUTSIDE_RUN: &str = "Home paths (`cairn:~/...`) and project paths \
      (`cairn:@/...`) resolve only for an agent node inside a Cairn run, and this request comes \
      from outside one. Address the resource by its canonical URI instead: \
      `cairn://p/PROJECT/...` (projects are listed at `cairn://projects`; the URI grammar is at \
      `cairn://help`).";
 
-/// The home a `cairn:~/` or `cairn:@/` target resolves against, refusing a
-/// request with no run as [`DEICTIC_OUTSIDE_RUN`] before any lookup.
 pub async fn deictic_home_uri(
     dbs: &crate::db::DbState,
     request: &CallbackRequest,
@@ -66,17 +58,7 @@ pub async fn lookup_home_uri(db: &LocalDb, request: &CallbackRequest) -> Result<
     lookup_home_uri_by_run_id(db, required_run_id(request)?).await
 }
 
-/// Resolve a run's context and the database that owns it (CAIRN-2132).
-///
-/// A run id is a globally-unique UUID and a project lives wholly in one
-/// database, so a run appears in at most one open database. This probes the
-/// private database first and short-circuits on a hit — the overwhelming
-/// majority of installs have no team databases and most runs are local — and
-/// only fans out across open team replicas on a private-DB miss. With no team
-/// DBs open it degenerates to a single private-DB lookup: a strict no-op for
-/// local-only installs. Returns the owning `Arc<LocalDb>` so every downstream
-/// write for the request targets the right replica instead of defaulting to the
-/// private database (which would silently misroute a shared-project run).
+// WHY: Probe the private database first, where most runs live; return the owner so downstream writes cannot misroute team runs.
 pub async fn lookup_run_routed(
     dbs: &crate::db::DbState,
     request: &CallbackRequest,
@@ -89,9 +71,6 @@ pub async fn lookup_run_routed(
     Ok((ctx, db))
 }
 
-/// The home base URI for the request's run, searching every open database the
-/// same way [`lookup_run_routed`] does (CAIRN-2132). Resolves `cairn:~/...`
-/// targets for a run whose rows live in a team replica.
 pub async fn lookup_home_uri_routed(
     dbs: &crate::db::DbState,
     request: &CallbackRequest,
@@ -103,20 +82,14 @@ pub async fn lookup_home_uri_routed(
     lookup_home_uri_by_run_id(&db, run_id).await
 }
 
-/// The live agent run behind an authenticated request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedAgent {
-    /// The run's canonical agent home: a node, task, thread, or thread task URI.
     pub home: String,
     pub run_id: String,
     pub job_id: String,
 }
 
 impl AuthenticatedAgent {
-    /// This run as a decision actor, and how it appeared: a resource write over
-    /// its own verified node session. The one constructor for an agent's
-    /// appearance, so every record an agent's write leaves names it the same
-    /// way.
     pub fn appearance(
         &self,
         at: i64,
@@ -163,9 +136,6 @@ impl AuthenticatedAgent {
     }
 }
 
-/// Resolve the request to its live run and that run's home, and require the
-/// home to be a canonical agent home. This is what makes a write attributable to
-/// an agent node from the authenticated session alone, never from the payload.
 pub async fn authenticated_agent(
     dbs: &crate::db::DbState,
     request: &CallbackRequest,
@@ -173,8 +143,6 @@ pub async fn authenticated_agent(
     authenticated_agent_for_run(dbs, required_run_id(request)?).await
 }
 
-/// [`authenticated_agent`] for a run id a caller already took from its
-/// authenticated request, for a door that carries only the id onward.
 pub async fn authenticated_agent_for_run(
     dbs: &crate::db::DbState,
     live_run_id: &str,
@@ -205,8 +173,6 @@ pub async fn authenticated_agent_for_run(
     })
 }
 
-/// The thread id an authenticated agent's job acts for, when it acts for
-/// one; the same lineage a tenet proposer resolves.
 pub async fn acting_thread_id(
     dbs: &crate::db::DbState,
     agent: &AuthenticatedAgent,
@@ -230,10 +196,6 @@ pub async fn lookup_home_uri_by_run_id(db: &LocalDb, run_id: &str) -> Result<Str
         .map_err(|e| e.to_string())?
 }
 
-/// [`lookup_home_uri_by_run_id`] with its two failures kept apart: the outer
-/// `Err` is a database that could not be read, which may pass; the inner
-/// `Err` is a run that was read and provably has no home (no such run, or a
-/// job no home URI can be built for), which retrying does not change.
 pub async fn resolve_home_uri_by_run_id(
     db: &LocalDb,
     run_id: &str,
@@ -320,11 +282,6 @@ fn run_context_from_row(row: &cairn_db::turso::Row) -> DbResult<RunContext> {
     })
 }
 
-/// Why an authenticated batch whose run cannot be resolved may not commit.
-///
-/// Phrased once, beside the gate that returns it, so both commit verbs answer a
-/// caller in the same words.
-/// Resolve a project's database ID by canonical lowercase key.
 pub async fn project_id_by_key(db: &LocalDb, key: &str) -> Result<String, String> {
     let key = cairn_uri::canonical_project(key);
     db.query_text(

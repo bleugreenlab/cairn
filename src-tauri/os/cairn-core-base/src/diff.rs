@@ -1,14 +1,3 @@
-//! Node-tab `diff` facet resolution, computed entirely from local state.
-//!
-//! Two store-native signals drive the facet. Presence summaries aggregate
-//! `file_changes` across jobs sharing a durable branch coordinate. Patch bodies
-//! render the branch's own work — its fork point from its integration target up
-//! to its head, both resolved live from the store — with an archived range pack
-//! fallback from `execution_history`. Executor projections and process
-//! residences are never consulted.
-//!
-//! Every node patch surface shares the same live and archived range resolver.
-
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,10 +7,6 @@ use serde::Serialize;
 use crate::storage::{count_commits_ahead, range_changed_paths, NodeDiffFile, ObjectStore};
 use crate::storage::{DbResult, LocalDb, RowExt};
 
-/// Aggregate change counts for a node's branch-coordinate group. `files_changed`
-/// (distinct changed paths) is the facet's presence signal; the optional `+`/`-`
-/// totals are `None` when every contributing row recorded a NULL count (e.g. a
-/// binary change), matching the `file_changes` schema's nullable columns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeSummary {
@@ -30,7 +15,6 @@ pub struct ChangeSummary {
     deletions: Option<i32>,
 }
 
-/// A node's resolved `base..tip` diff: per-file hunks plus rolled-up stats.
 #[derive(Debug, Clone)]
 pub struct NodeDiff {
     pub base_sha: String,
@@ -42,8 +26,6 @@ pub struct NodeDiff {
     pub total_deletions: i32,
 }
 
-/// One aggregation row drawn from `file_changes`: (path, additions, deletions).
-/// Status and previous_path are not needed for the count-only summary.
 type ChangeRow = (String, Option<i32>, Option<i32>);
 
 fn merge_counts(existing: Option<i32>, next: Option<i32>) -> Option<i32> {
@@ -55,8 +37,6 @@ fn merge_counts(existing: Option<i32>, next: Option<i32>) -> Option<i32> {
     }
 }
 
-/// Collapse raw rows into a summary: dedupe by path (summing `+`/`-` across a
-/// path's rows, tolerating NULL), then count distinct paths.
 fn summarize(rows: &[ChangeRow]) -> ChangeSummary {
     let mut per_path: Vec<(String, Option<i32>, Option<i32>)> = Vec::new();
     for (path, additions, deletions) in rows {
@@ -81,7 +61,6 @@ fn summarize(rows: &[ChangeRow]) -> ChangeSummary {
     }
 }
 
-/// Summarize the branch-coordinate group for a single node.
 pub async fn node_change_summary(db: &LocalDb, job_id: &str) -> DbResult<ChangeSummary> {
     let job_id = job_id.to_string();
     let rows = db
@@ -114,8 +93,6 @@ pub async fn node_change_summary(db: &LocalDb, job_id: &str) -> DbResult<ChangeS
     Ok(summarize(&rows))
 }
 
-/// Summarize every top-level branch-owning node in an execution, aggregated over
-/// jobs sharing its branch coordinate. Drives the node-tab strip's diff icons.
 pub async fn execution_change_summaries(
     db: &LocalDb,
     execution_id: &str,
@@ -176,7 +153,6 @@ pub async fn execution_change_summaries(
     .await
 }
 
-/// Job + project coordinates needed to resolve a node's diff range.
 struct DiffCoords {
     branch: Option<String>,
     execution_id: Option<String>,
@@ -189,8 +165,6 @@ async fn load_diff_coords(db: &LocalDb, job_id: &str) -> DbResult<Option<DiffCoo
     db.read(move |conn| {
         let job_id = job_id.clone();
         Box::pin(async move {
-            // `base_branch` is the branch this node's work merges into: the parent
-            // issue's branch for a stacked child, the project default otherwise.
             let mut rows = conn
                 .query(
                     "SELECT j.branch, j.execution_id, p.repo_path,
@@ -214,35 +188,13 @@ async fn load_diff_coords(db: &LocalDb, job_id: &str) -> DbResult<Option<DiffCoo
     .await
 }
 
-/// The live range a branch's own work occupies: its fork point from the
-/// integration target, and its current head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchRange {
     pub base: String,
     pub tip: String,
-    /// The integration target's head the merge base was taken against.
     pub target_head: String,
 }
 
-/// Resolve what a branch itself changed, live from the store at read time.
-///
-/// Both endpoints are computed now: the branch bookmark's current commit, and
-/// its merge base with the integration target's current commit. That merge base
-/// is the branch's true fork point no matter how the target has moved.
-///
-/// The recorded alternatives — `jobs.base_commit` and `jobs.pack_anchor` — are
-/// the coordinate a branch was cut at, and they do not track a base advance.
-/// Diffing from a stale one absorbs every commit the target merged in the
-/// meantime, which is how a +350/-62 branch renders as +6k/-3k (CAIRN-3150). No
-/// live diff reads those rows; this function resolves its fork point.
-///
-/// `integration_target` is what `jobs.base_branch` records. An unresolvable
-/// endpoint is an error, never a silent fall back to a recorded coordinate.
-///
-/// A pure read: resolution runs in process over one settled operation (a
-/// split operation log is refused, not merged), and a project with no branch
-/// store yet is reported as having no live range rather than given one. That
-/// is why `_jj_binary_path` goes unused: no jj command runs here.
 pub async fn live_branch_range(
     _jj_binary_path: &str,
     config_dir: &Path,
@@ -268,19 +220,6 @@ pub async fn live_branch_range(
     })
 }
 
-/// The live range a job's own work occupies, resolved from its durable row's
-/// *names* rather than its recorded commit.
-///
-/// This is the job-scoped form of [`live_branch_range`], and it is what every
-/// surface asking "what did this node change" resolves its base through: the
-/// rendered diff, the review-cadence impact gate, and the write-check impact
-/// gate. `jobs.branch` and `jobs.base_branch` are names, so they cannot go
-/// stale the way `jobs.base_commit` does; both endpoints are computed from the
-/// store now.
-///
-/// `Ok(None)` means the job has no branch of its own and therefore has no
-/// range. An unresolvable endpoint is an error, never a silent fall back to a
-/// recorded coordinate.
 pub async fn live_job_branch_range(
     db: &LocalDb,
     job_id: &str,
@@ -307,14 +246,6 @@ pub async fn live_job_branch_range(
     .map(Some)
 }
 
-/// The range `head` occupies on this job's integration target as the store
-/// holds it now: [`live_job_branch_range`] for a named commit rather than the
-/// job's branch, so it still answers for a head the branch has since left, as
-/// a merge that moved the branch onto the commit it landed leaves it.
-///
-/// `Ok(None)` means the job has no coordinates. A `base` equal to `head` means
-/// the target already contains `head`, so the store no longer says what it
-/// changed.
 pub async fn job_range_at_head(
     db: &LocalDb,
     job_id: &str,
@@ -347,8 +278,6 @@ struct ArchivedRange {
     landing_source_tip: Option<String>,
 }
 
-/// Read coordinates before choosing a range; loading the pack is only necessary
-/// if the archive is selected.
 async fn load_execution_history(
     db: &LocalDb,
     execution_id: &str,
@@ -370,15 +299,12 @@ async fn load_execution_history(
     .await
 }
 
-/// A node's own work as a store plus the `base..tip` range it occupies: live
-/// from the branch store, or from the archived range pack after teardown.
 pub struct ResolvedNodeRange {
     pub store: ObjectStore,
     pub base_sha: String,
     pub tip_sha: String,
     pub integration_target: String,
     pub branch: Option<String>,
-    /// Head of the integration target for a live range; absent for an archive.
     pub target_head: Option<String>,
 }
 
@@ -407,8 +333,6 @@ impl NodeRangeCoords {
     }
 }
 
-/// Resolve the endpoints used by every node diff view. `Ok(None)` means
-/// neither the live branch nor archived history provides a range.
 pub async fn resolve_node_range(
     db: &LocalDb,
     job_id: &str,
@@ -474,12 +398,9 @@ async fn resolve_node_coordinates(
                 .is_some_and(|(tip, source)| tip != range.tip && tip != source),
         )
     } else if usable_legacy.is_some() && live_tip.is_none() {
-        // A torn-down legacy archive with a range needs no landing proof.
         (None, false)
     } else {
-        // Bridge the interval between landing and teardown, missing history,
-        // and older rows that archived the already-moved bookmark's empty
-        // range. This proof requires the merge record and local Git objects.
+        // WHY: The journal and local objects bridge landing and teardown when no usable archive has been written.
         match recorded_node_landing_range(
             db,
             job_id,
@@ -557,9 +478,6 @@ async fn resolve_node_coordinates(
     }))
 }
 
-/// The paths a node's own work changes, without rendering any patch: the cheap
-/// presence answer for "does this file have a diff". Same range, and so the same
-/// paths, as [`node_base_tip_diff`].
 pub async fn node_changed_paths(
     db: &LocalDb,
     job_id: &str,
@@ -572,9 +490,6 @@ pub async fn node_changed_paths(
     range_changed_paths(&range.store, &range.base_sha, &range.tip_sha).map(Some)
 }
 
-/// Resolve and render a node's own work as a diff. Returns `Ok(None)` when
-/// neither the live store nor archived execution history supplies a coherent
-/// base/tip pair.
 pub async fn node_base_tip_diff(
     db: &LocalDb,
     job_id: &str,
@@ -685,7 +600,6 @@ impl DiffCache {
 fn cache_entry(key: DiffCacheKey, diff: &Arc<NodeDiff>, has_patches: bool) -> DiffCacheEntry {
     let bytes = cached_diff_bytes(diff);
     if bytes > DIFF_CACHE_BYTES && has_patches {
-        // Do not copy the potentially large patch strings when keeping its rows.
         let summary = NodeDiff {
             base_sha: diff.base_sha.clone(),
             tip_sha: diff.tip_sha.clone(),
@@ -738,10 +652,6 @@ fn cached_diff_bytes(diff: &NodeDiff) -> usize {
             .sum::<usize>()
 }
 
-/// Read shared file rows for an artifact or issue. The resolved commit pair
-/// changes when the head or fork point moves, so there is no freshness clock.
-/// Normal reads retain only rows when the patch exceeds the cache budget;
-/// explicitly requested patches are never subject to that retention budget.
 pub async fn node_cached_diff(
     db: &LocalDb,
     job_id: &str,
@@ -778,8 +688,6 @@ pub async fn node_cached_diff(
     .map_err(|error| format!("rendering cached node range: {error}"))?
 }
 
-/// Write a range fixture whose binary sorts between text files. The last
-/// file carries a unique grep needle, after enough patch lines to require paging.
 #[cfg(feature = "test-utils")]
 pub fn write_wide_diff_fixture(root: &Path) {
     for index in 0..73 {
@@ -830,9 +738,6 @@ mod tests {
             db
         }
 
-        /// Seed a project/execution plus an owner job on `branch` and an
-        /// inheriting child job. The owner records `main` as its integration
-        /// target; the diff range is computed live against that branch.
         async fn seed_worktree_group(db: &LocalDb, repo_path: &str, branch: &str) {
             let repo_path = repo_path.to_string();
             let branch = branch.to_string();
@@ -856,14 +761,12 @@ mod tests {
                         (),
                     )
                     .await?;
-                    // Owner job: earliest created, carries the integration target.
                     conn.execute(
                         "INSERT INTO jobs(id, execution_id, project_id, parent_job_id, branch, base_branch, status, created_at, updated_at)
                          VALUES ('owner','exec','proj',NULL,?1,'main','complete',1,1)",
                         (branch.as_str(),),
                     )
                     .await?;
-                    // Inheriting child records its parent coordinate, created later.
                     conn.execute(
                         "INSERT INTO jobs(id, execution_id, project_id, parent_job_id, branch, status, created_at, updated_at)
                          VALUES ('child','exec','proj','owner',?1,'complete',2,2)",
@@ -945,7 +848,6 @@ mod tests {
         async fn change_summary_aggregates_across_branch_children() {
             let db = migrated_db().await;
             seed_worktree_group(&db, "/repo", "agent/test").await;
-            // The owner delegated all writes: every row is under the child job.
             insert_file_change(&db, "fc1", "child", "a.rs", Some(5), Some(1)).await;
             insert_file_change(&db, "fc2", "child", "a.rs", Some(2), None).await;
             insert_file_change(&db, "fc3", "child", "bin.dat", None, None).await;
@@ -973,9 +875,6 @@ mod tests {
         #[tokio::test]
         async fn node_diff_and_paths_explain_a_missing_store() {
             let db = migrated_db().await;
-            // The repository path points nowhere on disk and there is no
-            // execution history, so neither endpoint resolves and the surface
-            // reports the diff as unavailable rather than inventing a base.
             seed_worktree_group(&db, "/nonexistent/repo", "agent/test").await;
             let diff = node_base_tip_diff(&db, "owner", "", std::path::Path::new("/tmp"))
                 .await

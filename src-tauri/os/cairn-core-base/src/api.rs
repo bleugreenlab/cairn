@@ -1,13 +1,3 @@
-//! Cloud API configuration.
-//!
-//! All cloud features (account, sync, bug reporting) are optional.
-//! These URLs are only used when the user opts into account connection.
-
-/// Cloud API endpoint configuration.
-///
-/// Centralizes all `api.cairn.computer` URLs. Override the base URL
-/// via the `CAIRN_API_URL` environment variable for development or
-/// self-hosted deployments.
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
     pub base_url: String,
@@ -22,7 +12,6 @@ impl Default for ApiConfig {
 }
 
 impl ApiConfig {
-    /// The endpoints below `base_url`, for a test standing up its own service.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn at(base_url: impl Into<String>) -> Self {
         Self {
@@ -30,18 +19,14 @@ impl ApiConfig {
         }
     }
 
-    /// The relay every install's channel lives on.
     pub fn relay_url(&self) -> String {
         format!("{}/relay", self.base_url.trim_end_matches('/'))
     }
 
-    /// Runner registration endpoint (member-authenticated).
     pub fn runner_registration_url(&self) -> String {
         format!("{}/runners/register", self.base_url.trim_end_matches('/'))
     }
 
-    /// A runner-authenticated approvals-service endpoint, `path` below
-    /// `/approvals/`.
     pub fn approvals_url(&self, path: &str) -> String {
         format!(
             "{}/approvals/{}",
@@ -50,7 +35,6 @@ impl ApiConfig {
         )
     }
 
-    /// The API's published signing keys.
     pub fn jwks_url(&self) -> String {
         format!(
             "{}/.well-known/jwks.json",
@@ -58,52 +42,36 @@ impl ApiConfig {
         )
     }
 
-    /// The base URL, which keys per-deployment caches.
     pub fn base_url(&self) -> &str {
         self.base_url.trim_end_matches('/')
     }
 
-    /// Device JWT refresh endpoint.
     pub fn device_refresh_url(&self) -> String {
         format!("{}/tokens/device/refresh", self.base_url)
     }
 
-    /// Device token status endpoint.
     pub fn device_url(&self, device_id: &str) -> String {
         format!("{}/tokens/device/{}", self.base_url, device_id)
     }
 
-    /// Read-only device org-memberships endpoint (GET, device-JWT-authed). Mints
-    /// no token, so the account-refresh loop can poll membership each tick to
-    /// discover newly-joined teams without minting a JWT every time.
     pub fn device_orgs_url(&self) -> String {
         format!("{}/tokens/device/orgs", self.base_url)
     }
 
-    /// Anonymous (account-less) device registration endpoint.
-    /// Returns a long-lived, user-less device JWT usable only on `/embed`.
     pub fn anon_device_url(&self) -> String {
         format!("{}/tokens/device/anonymous", self.base_url)
     }
 
-    /// Org-scoped token issuance endpoint.
     pub fn org_token_url(&self) -> String {
         format!("{}/tokens/issue", self.base_url)
     }
 
-    /// Bug report submission endpoint.
     pub fn bug_report_url(&self) -> String {
         format!("{}/bugs/reports", self.base_url)
     }
 }
 
-/// This runner's credential for the cloud API: the bearer token, and the runner
-/// and organization it was issued to.
-///
-/// The token is our own service's credential, so its payload is read without
-/// verifying the signature: the runner needs to know whom it speaks as (the
-/// approval audience is `cairn-runner:<runner_id>`), and the service verifies
-/// the token on every request anyway.
+// WHY: Read claims only to identify the approval audience; the service authenticates the token on every request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RunnerCredential {
     token: String,
@@ -121,7 +89,6 @@ impl std::fmt::Debug for RunnerCredential {
 }
 
 impl RunnerCredential {
-    /// Read a runner token's identity claims.
     pub fn parse(token: &str) -> Result<Self, String> {
         use base64::Engine as _;
         let token = token.trim();
@@ -167,14 +134,11 @@ impl RunnerCredential {
         &self.org_id
     }
 
-    /// The audience an approval intent and its Human assertion are bound to.
     pub fn audience(&self) -> String {
         format!("cairn-runner:{}", self.runner_id)
     }
 }
 
-/// This runner's credential, from `CAIRN_RUNNER_TOKEN`. The one place the
-/// token is read.
 pub fn runner_credential() -> Result<RunnerCredential, String> {
     let token = std::env::var("CAIRN_RUNNER_TOKEN")
         .ok()

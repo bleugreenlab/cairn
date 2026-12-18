@@ -1,26 +1,3 @@
-//! Append-only project configuration, independent of the project's code repository.
-//!
-//! The store's Git history is the record check verdicts cite: nothing here
-//! rewrites, prunes or garbage-collects it. A SHA named by a check observation
-//! must remain available for immutable replay. The one removal is of a store
-//! whose project never came into being, by the creation that began it
-//! ([`CreatedStore::discard`]); no project ever cited it. Publication is a compare-and-swap
-//! ref update, so a stale caller re-reads and re-plans
-//! ([`ProjectConfigStore::publish_replanning`]) and never overwrites a
-//! concurrent change.
-//!
-//! Every read resolves HEAD fresh, with one `rev-parse`. A commit's content
-//! never changes, so this process keeps what it has read keyed by store
-//! repository and commit ID, never by project alone. A commit read for the
-//! first time costs one `ls-tree` and one `cat-file --batch`, whatever its file
-//! count.
-//!
-//! Library readers get a materialized view of the commit under
-//! `project-config-views/<project-id>/<commit>/`. A view is a derived copy. It
-//! is published only by renaming a fully written `preparing-*` directory into
-//! place, and every read compares it byte for byte with the commit's blobs,
-//! which costs file reads but no Git process. [`sweep_views`] may retire a
-//! view while no other process reads the home; the next read rebuilds it.
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -33,22 +10,15 @@ use cairn_config::project_source::WorkspaceSnapshotAccess;
 
 const HEAD_REF: &str = "refs/heads/config";
 
-/// The prefix of a view directory that is not (or no longer) published: one
-/// being written, or one being retired by [`sweep_views`].
 const VIEW_PREPARATION_PREFIX: &str = "preparing-";
 
-/// How many times a publication re-plans against a store that keeps moving,
-/// the same bound library writes re-plan under.
 pub const PUBLICATION_ATTEMPTS: u32 = 3;
 
 type Files = Arc<BTreeMap<String, Vec<u8>>>;
 
-/// Held shared while a read checks or builds a view, and exclusively while
-/// [`sweep_views`] retires one, so a view is never retired between a reader's
-/// check and the snapshot it returns.
+// WHY: Sweep must not retire a view between validation and registration of its snapshot.
 static VIEWS: RwLock<()> = RwLock::new(());
 
-/// What this process has read of each store's commits.
 mod commits {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -57,15 +27,12 @@ mod commits {
 
     use super::Files;
 
-    /// Commits kept resident after their last snapshot is dropped.
     const RESIDENT: usize = 32;
 
     struct Slot {
         resident: Option<Files>,
-        /// Every snapshot of the commit shares these files.
         live: Weak<BTreeMap<String, Vec<u8>>>,
         used: u64,
-        /// When this process last recorded the view's use on disk.
         stamped: Option<Instant>,
     }
 
@@ -114,7 +81,6 @@ mod commits {
         }
     }
 
-    /// `sha`'s files, if this process has read it.
     pub(super) fn get(repo: &Path, sha: &str) -> Option<Files> {
         let mut cache = lock();
         let tick = cache.touch();
@@ -126,7 +92,6 @@ mod commits {
         Some(files)
     }
 
-    /// Record `sha`'s files as read, returning the copy its snapshots share.
     pub(super) fn insert(repo: &Path, sha: &str, files: BTreeMap<String, Vec<u8>>) -> Files {
         let mut cache = lock();
         let tick = cache.touch();
@@ -150,8 +115,6 @@ mod commits {
         files
     }
 
-    /// Whether `sha`'s use is due to be recorded on disk again, claiming it
-    /// if so: at most once per `interval` per commit in this process.
     pub(super) fn stamp_due(repo: &Path, sha: &str, interval: Duration) -> bool {
         let mut cache = lock();
         let Some(slot) = cache.slots.get_mut(&key(repo, sha)) else {
@@ -166,9 +129,6 @@ mod commits {
         due
     }
 
-    /// Whether a snapshot of `sha` is held, or was read recently enough to be
-    /// resident, in this process: the resident copy is itself a strong
-    /// reference.
     pub(super) fn in_use(repo: &Path, sha: &str) -> bool {
         lock()
             .slots
@@ -176,17 +136,12 @@ mod commits {
             .is_some_and(|slot| slot.live.strong_count() > 0)
     }
 
-    /// Drop everything known about `repo`, as a fresh process would start.
     #[cfg(test)]
     pub(crate) fn forget(repo: &Path) {
         lock().slots.retain(|(slot_repo, _), _| slot_repo != repo);
     }
 }
 
-/// Which processes read views under a home. Every process that reads one
-/// holds a shared lock on `<views>/.readers` for the rest of its life (the OS
-/// releases it if the process dies), so [`sweep_views`] can tell whether any
-/// other process could be holding a view it would retire.
 mod readers {
     use std::collections::BTreeMap;
     use std::fs::{File, OpenOptions, TryLockError};
@@ -196,8 +151,6 @@ mod readers {
 
     static HELD: Mutex<BTreeMap<PathBuf, File>> = Mutex::new(BTreeMap::new());
 
-    /// Set when a sweep could not retake this process's shared lock: other
-    /// processes could then retire views it holds, so it serves none.
     static UNGUARDED: AtomicBool = AtomicBool::new(false);
 
     fn held() -> MutexGuard<'static, BTreeMap<PathBuf, File>> {
@@ -215,7 +168,6 @@ mod readers {
             .map_err(|e| format!("project config view readers lock: {e}"))
     }
 
-    /// Register this process as a reader of `views`.
     pub(super) fn join(views: &Path) -> Result<(), String> {
         if UNGUARDED.load(Ordering::Acquire) {
             return Err(
@@ -235,9 +187,7 @@ mod readers {
         Ok(())
     }
 
-    /// Run `retire` only if no other process reads `views`, holding them off
-    /// until it returns; `None` when another process does. The caller holds
-    /// this process's own readers off.
+    // WHY: Temporarily release this process's shared lock to probe for other readers, then reacquire it even on unwind.
     pub(super) fn alone<T>(
         views: &Path,
         retire: impl FnOnce() -> Result<T, String>,
@@ -247,14 +197,11 @@ mod readers {
             Some(own) => Some(own),
             None => Some(open(views)?),
         };
-        // Re-takes this process's shared lock however the sweep ends, errors
-        // and panics included.
         let rejoin = Rejoin {
             held: &mut held,
             views,
             own,
         };
-        // This process's own shared lock would conflict with the probe.
         if let Some(own) = &rejoin.own {
             own.unlock()
                 .map_err(|e| format!("project config view readers lock: {e}"))?;
@@ -265,7 +212,6 @@ mod readers {
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => Err(format!("project config view readers lock: {e}")),
         };
-        // Closing the probe releases its exclusive lock.
         drop(probe);
         drop(rejoin);
         outcome
@@ -286,7 +232,6 @@ mod readers {
                 Ok(()) => {
                     self.held.insert(self.views.to_path_buf(), own);
                 }
-                // Never read on as a reader other processes cannot see.
                 Err(error) => {
                     UNGUARDED.store(true, Ordering::Release);
                     log::error!(
@@ -300,7 +245,6 @@ mod readers {
     }
 }
 
-/// Where every project's committed library views are published under `home`.
 pub fn views_root(home: &Path) -> PathBuf {
     home.join("project-config-views")
 }
@@ -318,8 +262,6 @@ pub struct ProjectConfigStore {
     repo: PathBuf,
 }
 
-/// A store [`ProjectConfigStore::create`] has just created exclusively, and
-/// the only handle that can remove it again. Dropping it keeps the store.
 pub struct CreatedStore {
     store: ProjectConfigStore,
     creator: PrincipalRef,
@@ -334,18 +276,7 @@ impl CreatedStore {
         self.store
     }
 
-    /// Remove the store, whose project never came into being, so creation
-    /// can be retried under the same ID.
-    ///
-    /// The caller must have held the project ID exclusively since creating
-    /// it (project creation holds the project row). Even so, a store holding
-    /// any commit not authored by its creator was written by someone else and
-    /// is refused, left in place. A store set aside but not fully deleted
-    /// still frees the ID: the remains sit under a `.discarded-*` name no
-    /// project ID can take. Views already materialized from its commits stay
-    /// under `project-config-views/<project-id>/` for [`sweep_views`], which
-    /// retires a view no store HEAD names once it ages; a view is always
-    /// verified against its own commit, so a retry's store never reads one.
+    // WHY: Only creation holding the project row exclusively may discard the store.
     pub fn discard(self) -> Result<(), String> {
         let repo = &self.store.repo;
         let (_, email, _) = author(&self.creator)?;
@@ -360,9 +291,6 @@ impl CreatedStore {
     }
 }
 
-/// Owns committed bytes and a fully materialized, commit-specific library view.
-/// No mutable checkout files participate in reads. While a snapshot is held,
-/// [`sweep_views`] does not retire its view.
 #[derive(Debug, Clone)]
 pub struct WorkspaceSnapshot {
     project_id: String,
@@ -372,9 +300,6 @@ pub struct WorkspaceSnapshot {
     files: Files,
 }
 
-/// What one publication did: the HEAD its final attempt applied to, and the
-/// snapshot it left there. After a re-plan, `before` is the moved HEAD, not
-/// the commit the edit was first planned on.
 #[derive(Debug, Clone)]
 pub struct Publication {
     pub before: String,
@@ -382,17 +307,13 @@ pub struct Publication {
 }
 
 impl Publication {
-    /// Whether a commit was published; an edit that changed nothing is a no-op
-    /// with `after` at `before`.
     pub fn changed(&self) -> bool {
         self.before != self.after.sha()
     }
 }
 
-/// Why a transaction published nothing.
 #[derive(Debug)]
 pub enum TransactionError {
-    /// HEAD is no longer the commit the effects were planned on.
     Stale,
     Failed(String),
 }
@@ -524,7 +445,6 @@ fn validate_path(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuse symlinked storage components, including dangling links.
 fn check_components(path: &Path) -> Result<(), String> {
     let mut cursor = PathBuf::new();
     for component in path.components() {
@@ -544,7 +464,6 @@ fn check_components(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Git processes spawned per store repository, so tests can pin a read's cost.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod spawn_census {
     use std::collections::BTreeMap;
@@ -561,7 +480,6 @@ pub mod spawn_census {
             .or_default() += 1;
     }
 
-    /// Git processes spawned for the store at `repo` so far in this process.
     pub fn count(repo: &Path) -> usize {
         COUNTS
             .lock()
@@ -576,7 +494,7 @@ fn command(repo: &Path) -> Command {
     #[cfg(any(test, feature = "test-utils"))]
     spawn_census::record(repo);
     let mut cmd = cairn_common::spawn::command("git");
-    // Store operations never run hooks, sign commits, or prune historical objects.
+    // WHY: Check replay depends on retaining historical objects, even when user Git configuration enables maintenance.
     cmd.args([
         "-c",
         "core.hooksPath=disabled-hooks",
@@ -617,8 +535,7 @@ fn output(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
         Some(input) => Some((input, child.stdin.take().ok_or("missing Git stdin")?)),
         None => None,
     };
-    // Stdin is fed while stdout drains: `cat-file --batch` answers as it reads,
-    // so writing a long request before reading would deadlock on full pipes.
+    // WHY: Drain stdout while feeding stdin: cat-file answers as it reads and both pipes can fill.
     let (out, written) = std::thread::scope(|scope| {
         let writer = stdin.map(|(input, mut stdin)| scope.spawn(move || stdin.write_all(input)));
         let out = child.wait_with_output();
@@ -651,8 +568,6 @@ fn text(bytes: Vec<u8>) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Identity is supplied by authenticated mutation context, never by an effect.
-/// The full validated principal is also recorded losslessly in the commit message.
 fn author(principal: &PrincipalRef) -> Result<(String, String, String), String> {
     principal
         .validate_at(PrincipalPosition::DecisionActor)
@@ -673,7 +588,6 @@ fn author(principal: &PrincipalRef) -> Result<(String, String, String), String> 
 }
 
 impl ProjectConfigStore {
-    /// The store's storage, checked but not yet read.
     fn locate(home: &Path, project_id: &str) -> Result<Self, String> {
         safe_component(project_id)?;
         let home = std::fs::canonicalize(home).map_err(|e| format!("project config home: {e}"))?;
@@ -693,18 +607,12 @@ impl ProjectConfigStore {
         })
     }
 
-    /// Open an existing store. Missing/corrupt stores are errors, not absent config.
     pub fn open(home: &Path, project_id: &str) -> Result<Self, String> {
         let store = Self::locate(home, project_id)?;
         store.head()?;
         Ok(store)
     }
 
-    /// Re-acquire the committed view a recorded path lies in, for a reader
-    /// that resumes from a path rather than a snapshot (a restarted
-    /// workflow): the view is verified or rebuilt and registered like any
-    /// read, and stays protected while the returned snapshot is held. `None`
-    /// when `path` is not inside a view.
     pub fn reacquire_view_of(
         home: &Path,
         path: &Path,
@@ -730,15 +638,10 @@ impl ProjectConfigStore {
         Self::open(&home, project_id)?.snapshot_at(sha).map(Some)
     }
 
-    /// The store's current committed configuration, read as every source
-    /// context load reads it: HEAD resolved fresh with one Git process, and the
-    /// commit's content from this process's cache when it has read it before.
-    /// Missing/corrupt stores are errors, as [`Self::open`] reports them.
     pub fn current(home: &Path, project_id: &str) -> Result<WorkspaceSnapshot, String> {
         Self::locate(home, project_id)?.snapshot()
     }
 
-    /// Explicit empty committed initialization, attributed to the creating actor.
     pub fn initialize(
         home: &Path,
         project_id: &str,
@@ -747,8 +650,6 @@ impl ProjectConfigStore {
         Self::create(home, project_id, principal).map(CreatedStore::keep)
     }
 
-    /// [`Self::initialize`], returning the capability to discard the store
-    /// again should the project it was created for never come into being.
     pub fn create(
         home: &Path,
         project_id: &str,
@@ -761,9 +662,7 @@ impl ProjectConfigStore {
         check_components(&repo)?;
         std::fs::create_dir_all(repo.parent().ok_or("missing store parent")?)
             .map_err(|e| e.to_string())?;
-        // Never repair or overwrite an existing store, partial or not: its
-        // history may be cited. The exclusive create is what makes the
-        // directory this call's to remove if initialization fails below.
+        // WHY: An existing directory may hold cited history; only the exclusive creator may clean up a failed initialization.
         match std::fs::create_dir(&repo) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -820,12 +719,10 @@ impl ProjectConfigStore {
         self.view_of(head)
     }
 
-    /// Historical snapshots stay readable after subsequent writes or project rename.
     pub fn snapshot_at(&self, sha: &str) -> Result<WorkspaceSnapshot, String> {
         if !is_commit_id(sha) {
             return Err("expected a full project config commit ID".into());
         }
-        // A commit this process has read was resolved when it was first read.
         if commits::get(&self.repo, sha).is_some() {
             return self.view_of(sha.to_owned());
         }
@@ -837,7 +734,6 @@ impl ProjectConfigStore {
         self.view_of(commit)
     }
 
-    /// The snapshot of `commit`, a resolved commit ID, with its view in place.
     fn view_of(&self, commit: String) -> Result<WorkspaceSnapshot, String> {
         let views = views_root(&self.home).join(&self.project_id);
         check_components(&views)?;
@@ -850,16 +746,11 @@ impl ProjectConfigStore {
         let _views = VIEWS.read().unwrap_or_else(PoisonError::into_inner);
         readers::join(&views_root(&self.home))?;
         if root.exists() {
-            // Every read compares the view byte for byte with the commit: any
-            // process running as this user can write it, and no cheaper
-            // signal (size, mtime) survives a deliberate same-size edit. A
-            // published view is never refreshed in place under active readers.
+            // WHY: A same-size edit can preserve metadata; only comparing bytes verifies a published view.
             verify_view(&root, &files)?;
         } else {
-            // Never published, or retired since; rebuilt from the same bytes.
             materialize(&views, &root, &files)?;
         }
-        // Retention ages a view by its last use as every process records it.
         if commits::stamp_due(&self.repo, &commit, USE_STAMP_INTERVAL) {
             std::fs::write(use_stamp(&views, &commit), b"")
                 .map_err(|e| format!("record project config view use: {e}"))?;
@@ -873,8 +764,6 @@ impl ProjectConfigStore {
         })
     }
 
-    /// Every file of `commit`: one tree listing, then every blob through one
-    /// `cat-file --batch`.
     fn read_commit(&self, commit: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
         let listing = git(&self.repo, &["ls-tree", "-r", "-z", commit], None)?;
         let mut entries = Vec::new();
@@ -952,8 +841,6 @@ impl ProjectConfigStore {
         )?)
     }
 
-    /// Apply the complete, prevalidated effect set. An unchanged tree returns the
-    /// pinned snapshot without a commit. Stale snapshots are rejected even for no-ops.
     pub fn transaction(
         &self,
         expected_sha: &str,
@@ -979,7 +866,6 @@ impl ProjectConfigStore {
                 }
             }
         }
-        // Refuse platform-dependent aliases and file/directory conflicts before objects.
         let folded: std::collections::BTreeSet<_> =
             files.keys().map(|p| p.to_lowercase()).collect();
         if folded.len() != files.len() {
@@ -1032,7 +918,6 @@ impl ProjectConfigStore {
             return Ok(before);
         }
         let sha = self.commit(&tree, Some(expected_sha), principal, message)?;
-        // Materialization/validation failures cannot change the effective ref.
         let snapshot = self.snapshot_at(&sha)?;
         if let Err(error) = git(
             &self.repo,
@@ -1048,12 +933,6 @@ impl ProjectConfigStore {
         Ok(snapshot)
     }
 
-    /// Publish `effects`, planned on `planned`, as one transaction. When
-    /// another publication moved HEAD first, `replan` carries the original plan
-    /// onto the new HEAD (it receives `planned` and that HEAD) or refuses a
-    /// genuine conflict; this repeats up to the bound library writes re-plan
-    /// under. Each attempt is the ordinary compare-and-swap transaction, so at
-    /// most one commit is published.
     pub fn publish_replanning(
         &self,
         planned: &WorkspaceSnapshot,
@@ -1089,9 +968,6 @@ impl ProjectConfigStore {
         ))
     }
 
-    /// [`Self::publish_replanning`] for whole-file effects: they carry onto a
-    /// moved HEAD unchanged unless a file they touch was changed differently
-    /// in between, which is refused naming the file.
     pub fn publish_file_effects(
         &self,
         planned: &WorkspaceSnapshot,
@@ -1121,7 +997,6 @@ impl ProjectConfigStore {
     }
 }
 
-/// The refusal for an edit whose own paths changed after it was planned.
 pub fn concurrent_change_refusal(paths: &[&str], head: &WorkspaceSnapshot) -> String {
     format!(
         "Refused: {} changed in the project's Workspace configuration (now at {}) after this \
@@ -1132,11 +1007,8 @@ pub fn concurrent_change_refusal(paths: &[&str], head: &WorkspaceSnapshot) -> St
     )
 }
 
-/// How often one process re-records a view's use on disk.
 const USE_STAMP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// The file beside a view whose modification time is its last recorded use.
-/// It lives outside the view, whose contents must match the commit exactly.
 fn use_stamp(views: &Path, commit: &str) -> PathBuf {
     views.join(format!("{commit}.used"))
 }
@@ -1145,8 +1017,6 @@ fn is_commit_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Publish `files` as the view at `root`: written in full under a
-/// `preparing-*` name, then renamed into place.
 fn materialize(views: &Path, root: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
     std::fs::create_dir_all(views).map_err(|e| e.to_string())?;
     let temp = tempfile::Builder::new()
@@ -1161,7 +1031,6 @@ fn materialize(views: &Path, root: &Path, files: &BTreeMap<String, Vec<u8>>) -> 
     }
     match std::fs::rename(temp.path(), root) {
         Ok(()) => Ok(()),
-        // Another reader may have published this identical immutable view.
         Err(_) if root.is_dir() => {
             verify_view(root, files).map_err(|_| "conflicting committed project config view".into())
         }
@@ -1169,7 +1038,6 @@ fn materialize(views: &Path, root: &Path, files: &BTreeMap<String, Vec<u8>>) -> 
     }
 }
 
-/// Compare the view at `root` byte for byte with the commit's files.
 fn verify_view(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
     let mut actual = BTreeMap::new();
     walk_view(root, root, &mut |path, file| {
@@ -1185,12 +1053,8 @@ fn verify_view(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), Str
     Ok(())
 }
 
-/// When derived views are retired.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewRetention {
-    /// A view that is not its project's HEAD and not held or recently read in
-    /// this process is retired once it is this old, so views a restart left
-    /// unread are not rebuilt on the next read right after.
     pub view_age: Duration,
 }
 
@@ -1202,24 +1066,13 @@ impl Default for ViewRetention {
     }
 }
 
-/// What one [`sweep_views`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ViewSweep {
     pub views: usize,
     pub preparations: usize,
-    /// Another process reads this home's views, so nothing was retired.
     pub shared: bool,
 }
 
-/// Retire derived views no reader needs, and every `preparing-*` directory.
-///
-/// Nothing is retired while another process reads this home's views: their
-/// snapshots are invisible from here, and one of them may be writing a
-/// `preparing-*` directory. When this process reads alone, its own readers
-/// are held off for the sweep, so any `preparing-*` left is a crash's. A
-/// project's HEAD view is always kept, and so is any view a snapshot in this
-/// process holds or read recently. A project whose store cannot be read keeps
-/// all its views. The stores themselves are never touched.
 pub fn sweep_views(home: &Path, retention: ViewRetention) -> Result<ViewSweep, String> {
     let home = std::fs::canonicalize(home).map_err(|e| format!("project config home: {e}"))?;
     let root = views_root(&home);
@@ -1252,7 +1105,6 @@ fn retire_views(home: &Path, root: &Path, retention: ViewRetention) -> Result<Vi
             continue;
         }
         let repo = home.join("project-config").join(&id);
-        // A deleted project's views have no HEAD left to keep.
         let head = if repo.exists() {
             match ProjectConfigStore::open(home, &id).and_then(|store| store.head()) {
                 Ok(head) => Some(head),
@@ -1272,8 +1124,6 @@ fn retire_views(home: &Path, root: &Path, retention: ViewRetention) -> Result<Vi
                 .ok()
                 .map(|modified| now.duration_since(modified).unwrap_or_default())
         };
-        // Listed up front: retiring renames and removes entries beside the
-        // ones still to visit.
         let entries = std::fs::read_dir(project.path())
             .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
             .map_err(|e| e.to_string())?;
@@ -1283,7 +1133,6 @@ fn retire_views(home: &Path, root: &Path, retention: ViewRetention) -> Result<Vi
                 continue;
             };
             if !kind.is_dir() {
-                // A use stamp whose view is gone.
                 if let Some(commit) = name.strip_suffix(".used") {
                     if is_commit_id(commit) && !project.path().join(commit).exists() {
                         remove_present(std::fs::remove_file(entry.path()))?;
@@ -1296,7 +1145,6 @@ fn retire_views(home: &Path, root: &Path, retention: ViewRetention) -> Result<Vi
                 swept.preparations += 1;
                 continue;
             }
-            // Since the view was published or last used, whichever is later.
             let stamp = use_stamp(&project.path(), &name);
             let age = [age_of(&entry.path()), age_of(&stamp)]
                 .into_iter()
@@ -1310,8 +1158,7 @@ fn retire_views(home: &Path, root: &Path, retention: ViewRetention) -> Result<Vi
             {
                 continue;
             }
-            // Retire atomically: a crash mid-removal leaves a `preparing-*`
-            // the next sweep takes, never a partial view.
+            // WHY: Rename before deletion so a crash leaves sweepable staging, not a partially published view.
             let retired = project
                 .path()
                 .join(format!("{VIEW_PREPARATION_PREFIX}retired-{name}"));
@@ -1324,10 +1171,6 @@ fn retire_views(home: &Path, root: &Path, retention: ViewRetention) -> Result<Vi
     Ok(swept)
 }
 
-/// Remove a store directory this process created exclusively. It is first
-/// renamed aside, so the project ID is free the moment the rename lands even
-/// if deleting the contents then fails; `safe_component` refuses the leading
-/// `.`, so no project ID can collide with the set-aside name.
 fn discard_dir(repo: &Path) -> Result<(), String> {
     let name = repo
         .file_name()
@@ -1349,7 +1192,6 @@ fn discard_dir(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A removal that found nothing to remove has nothing left to do.
 fn remove_present(removed: std::io::Result<()>) -> Result<(), String> {
     match removed {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -1357,8 +1199,6 @@ fn remove_present(removed: std::io::Result<()>) -> Result<(), String> {
     }
 }
 
-/// Visit every regular file under `dir` with its `/`-separated path from
-/// `root`. A symlink or special file is refused rather than followed.
 fn walk_view(
     root: &Path,
     dir: &Path,
@@ -1690,8 +1530,6 @@ mod tests {
         assert_eq!(store.snapshot().unwrap().sha(), before.sha());
     }
 
-    /// A store holding `count` files, as a process that has read none of it
-    /// finds it.
     fn store_with_files(count: usize) -> (tempfile::TempDir, ProjectConfigStore) {
         let (home, store) = fixture();
         let effects: Vec<_> = (0..count)
@@ -1722,9 +1560,7 @@ mod tests {
             let current = || {
                 ProjectConfigStore::current(home.path(), "stable-id").unwrap();
             };
-            // HEAD, the tree listing, and one blob batch.
             assert_eq!(spawned(&current), 3, "cold read of {count} files");
-            // HEAD is still resolved fresh; the commit's content is not re-read.
             assert_eq!(spawned(&current), 1, "warm read of {count} files");
             let head = ProjectConfigStore::current(home.path(), "stable-id").unwrap();
             assert_eq!(head.files().len(), count);
@@ -1734,7 +1570,6 @@ mod tests {
                 }),
                 0
             );
-            // A moved HEAD is never answered from what was read before.
             let moved = store
                 .transaction(
                     head.sha(),
@@ -1799,8 +1634,6 @@ mod tests {
             shared: false,
         };
 
-        // While another process reads this home, nothing is retired: not its
-        // possibly held views, nor a `preparing-*` it may be writing.
         let other_process = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1819,22 +1652,16 @@ mod tests {
         assert!(abandoned.exists() && old_root.exists());
         drop(other_process);
 
-        // Alone, fresh views outlive the default age; the abandoned
-        // preparation is a crash's, whatever its age.
         assert_eq!(
             sweep_views(home.path(), ViewRetention::default()).unwrap(),
             swept(0, 1)
         );
         assert!(!abandoned.exists());
-        // A held snapshot keeps its view, and so does one read and dropped
-        // moments ago: its resident copy is still a reference.
         let held = store.snapshot_at(&old_sha).unwrap();
         assert_eq!(sweep_views(home.path(), immediately).unwrap(), swept(1, 0));
         drop(held);
         assert_eq!(sweep_views(home.path(), immediately).unwrap(), swept(0, 0));
         assert!(old_root.is_dir());
-        // A view published long ago but used recently, as any process
-        // records it beside the view, is kept by age.
         #[cfg(unix)]
         {
             let month_ago = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
@@ -1859,7 +1686,6 @@ mod tests {
             );
             assert!(!use_stamp(&views, &old_sha).exists());
         }
-        // As at startup: nothing held or read, so every view but HEAD's goes.
         commits::forget(&store.repo);
         sweep_views(home.path(), immediately).unwrap();
         assert!(!old_root.exists());
@@ -1868,8 +1694,6 @@ mod tests {
         let rebuilt = store.snapshot_at(&old_sha).unwrap();
         assert_eq!(rebuilt.definitions_root(), old_root);
         assert_eq!(read_view(&old_root), before);
-        // A retired view of a commit this process still has resident is
-        // rebuilt too.
         drop(rebuilt);
         std::fs::remove_dir_all(head.definitions_root()).unwrap();
         let head_again = store.snapshot().unwrap();
@@ -1891,7 +1715,6 @@ mod tests {
                 &[write("workflows/x/main.ts", b"run('safe')")],
             )
             .unwrap();
-        // Verified, resident, and read warm once more.
         store.snapshot_at(snapshot.sha()).unwrap();
         let script = snapshot.definitions_root().join("workflows/x/main.ts");
         std::fs::write(&script, b"run('evil')").unwrap();
@@ -1925,13 +1748,11 @@ mod tests {
             .collect();
         publications.sort_by_key(|publication| publication.before != planned.sha());
         let head = store.snapshot().unwrap();
-        // One commit each, the re-planned one applied to the other's commit.
         assert!(publications.iter().all(Publication::changed));
         assert_eq!(publications[0].before, planned.sha());
         assert_eq!(publications[1].before, publications[0].after.sha());
         assert_eq!(publications[1].after.sha(), head.sha());
         assert_eq!(head.files().len(), 2);
-        // Re-planned onto a HEAD that already holds it, an edit is a no-op.
         let noop = store
             .publish_file_effects(
                 &planned,

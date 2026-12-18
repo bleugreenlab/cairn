@@ -1,13 +1,8 @@
-//! The address, key shape, and result of a configured object backend.
-
 use cairn_common::secret_slot::HttpOrigin;
 use cairn_config::storage::{StorageBackendSettings, StorageSettings};
 use cairn_storage::s3::{S3Backend, S3Options};
 use std::sync::Arc;
 
-/// Where a storage backend sends its S3 requests: the endpoint, bucket
-/// and region its configuration names, and whether the bucket rides in
-/// the path or the host.
 pub struct S3Target {
     pub endpoint: url::Url,
     pub bucket: String,
@@ -15,9 +10,7 @@ pub struct S3Target {
     pub path_style: bool,
 }
 
-/// The one origin a storage backend's requests go to: the endpoint's for
-/// path-style buckets, the bucket's own host under it for virtual-hosted
-/// ones. Each is a different audience; neither covers the other.
+// WHY: The credential grant covers the request origin, not the endpoint's origin when the bucket has its own host.
 pub fn s3_origin(target: &S3Target) -> Result<HttpOrigin, String> {
     let mut url = target.endpoint.clone();
     if !target.path_style {
@@ -32,7 +25,6 @@ pub fn s3_origin(target: &S3Target) -> Result<HttpOrigin, String> {
         .map_err(|_| "the storage endpoint is not an http(s) origin".to_string())
 }
 
-/// Where `settings` send S3 requests, or `None` for local storage.
 pub fn s3_target(settings: &StorageSettings) -> Result<Option<S3Target>, String> {
     let StorageBackendSettings::S3 {
         endpoint,
@@ -53,19 +45,12 @@ pub fn s3_target(settings: &StorageSettings) -> Result<Option<S3Target>, String>
     }))
 }
 
-/// The origin the configured backend's requests actually go to, which is the
-/// audience its slot must be granted for: the endpoint's for path-style
-/// buckets, the bucket's own host for virtual-hosted ones.
 pub fn request_origin(settings: &StorageSettings) -> Result<Option<String>, String> {
     s3_target(settings)?
         .map(|target| s3_origin(&target).map(|origin| origin.to_string()))
         .transpose()
 }
 
-/// The S3 backend `settings` configure, or `None` for local storage. Nothing
-/// is looked up, granted or unsealed until a request is signed.
-/// The configured S3 backend's bucket and normalized key prefix (`""` or
-/// `"a/b/"`), or `None` for local storage.
 pub fn s3_bucket_prefix(settings: &StorageSettings) -> Result<Option<(String, String)>, String> {
     let StorageBackendSettings::S3 { bucket, prefix, .. } = &settings.backend else {
         return Ok(None);
@@ -90,8 +75,6 @@ pub fn signed_s3_backend(
     .map_err(|error| error.to_string())
 }
 
-/// What a configured backend check found: where the backend points and whether one listing
-/// page came back. Carries no key, header or object name.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendCheck {
@@ -100,7 +83,6 @@ pub struct BackendCheck {
     pub bucket: Option<String>,
     pub listed: usize,
     pub truncated: bool,
-    /// The file archive's drain into the bucket, once it has run.
     pub migration: Option<crate::archival::remote_migration::MigrationStatus>,
 }
 
@@ -117,8 +99,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The check reports the origin requests are sent to, which for a
-    /// virtual-hosted bucket is the bucket's own host, not the endpoint.
     #[test]
     fn the_reported_origin_is_where_requests_go() {
         assert_eq!(

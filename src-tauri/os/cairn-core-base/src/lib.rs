@@ -1,5 +1,3 @@
-//! Foundation for the Cairn engine.
-
 pub mod account;
 pub mod api;
 pub mod archival;

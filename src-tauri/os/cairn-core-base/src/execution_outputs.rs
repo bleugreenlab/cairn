@@ -1,5 +1,3 @@
-//! Disk-backed output captures for terminal and process batch owners.
-
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -18,7 +16,6 @@ pub use rolling::{
 };
 pub use rolling::{live_batch_writers, spawn_maintenance, OutputAccess, WriterBook};
 
-/// PTY data event payload (mirrors Tauri-side PtyDataPayload)
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PtyDataPayload {
@@ -26,7 +23,6 @@ struct PtyDataPayload {
     pub data: String,
 }
 
-/// Append a message to a live terminal's transcript and retained capture.
 pub fn announce_in_terminal(
     pty_state: &crate::services::PtyState,
     emitter: &dyn crate::services::EventEmitter,
@@ -67,10 +63,6 @@ pub fn emit_terminal_data(
     if let Ok(mut buf_guard) = buffer.lock() {
         buf_guard.push(data.as_bytes());
     }
-    // Tee the same bytes the ring buffer received to the retained capture, so a
-    // post-exit read shows exactly what a live read displayed — including
-    // synthetic Cairn messages (fence denials, restart notices), not just raw PTY
-    // output. A capture that could not be opened records why instead.
     if let Ok(mut guard) = log.lock() {
         if let Some(terminal_log) = guard.as_mut() {
             terminal_log.append(data.as_bytes());
@@ -79,14 +71,8 @@ pub fn emit_terminal_data(
     }
 }
 
-/// The most often one terminal capture announces its progress.
 const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Announces `execution-output-progress` for one registered terminal capture,
-/// the same event a batch item's capture emits, so a viewer follows every
-/// owner's output through one path. A chatty process is announced at most once
-/// per [`PROGRESS_INTERVAL`], and the last chunk of a burst always gets a
-/// trailing announcement, so a viewer never stops short of what was written.
 pub struct ProgressFeed {
     uri: String,
     generation: String,
@@ -132,7 +118,6 @@ impl ProgressFeed {
         );
     }
 
-    /// The capture now holds `committed` logical bytes.
     fn advance(&self, committed: u64) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.committed = committed;
@@ -177,35 +162,20 @@ impl ProgressFeed {
     }
 }
 
-/// How long a record is kept past the later of exit and resolution.
 pub const RETENTION_SECS: i64 = 7 * 86_400;
 
-/// Compaction cap for a capture. When the file grows past this it is rewritten
-/// down to its trailing [`KEEP_BYTES`]: for a long-running process (a dev
-/// server) the tail is the valuable part.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
-/// Bytes kept when a capture is compacted.
 const KEEP_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The first line of a compacted capture. It carries the running total of
-/// dropped bytes, so the file states its own truncation even when the runner
-/// stopped before the record was finalized, and a reopened capture resumes the
-/// count.
 const COMPACTED_PREFIX: &str = "=== compacted: ";
 const COMPACTED_SUFFIX: &str = " earlier bytes dropped ===\n";
 
-/// Records deleted per prune page.
 const PRUNE_PAGE_ROWS: i64 = 64;
-/// Pages one prune pass walks at most.
 const PRUNE_PAGES: usize = 16;
 
 const OUTPUT_DIR: &str = cairn_common::home_retention::EXECUTION_OUTPUTS_DIR;
 
-/// Where retained captures live: `<cairn_home>/execution-outputs`.
-///
-/// Derived from the scratch root's parent, which is the Cairn home in
-/// production and the per-process private home a test pins, so a test never
-/// writes into the machine's real home.
+// WHY: The scratch root's parent also honors the process-private home pinned by tests.
 pub fn output_root() -> PathBuf {
     let scratch = cairn_common::scratch::scratch_root();
     scratch
@@ -214,18 +184,14 @@ pub fn output_root() -> PathBuf {
         .unwrap_or_else(|| scratch.join(OUTPUT_DIR))
 }
 
-/// A fresh opaque output id.
 pub fn mint_output_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Whether `id` has the shape [`mint_output_id`] produces, so an id read from
-/// a URI can never name a path outside [`output_root`].
 pub fn is_output_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok()
 }
 
-/// The capture file of `output_id`.
 pub fn output_log_path(output_id: &str) -> PathBuf {
     let name = if is_output_id(output_id) {
         output_id
@@ -235,12 +201,6 @@ pub fn output_log_path(output_id: &str) -> PathBuf {
     output_root().join(format!("{name}.log"))
 }
 
-/// The append handle a terminal tees every chunk into.
-///
-/// File writes are unbuffered, so what was delivered is on disk on every
-/// end-of-life path, including a crash where the finalizer never runs. A
-/// failure to open or write is recorded rather than raised: teeing never blocks
-/// the terminal, and the record says its capture is incomplete.
 pub struct TerminalLog {
     output_id: String,
     terminal_id: Option<String>,
@@ -248,19 +208,13 @@ pub struct TerminalLog {
     file: Option<File>,
     build_root: Option<cairn_common::executor_paths::BuildRootDeclaration>,
     budget: u64,
-    /// Tracked length, so the cap check is a comparison rather than a `stat`.
     len: u64,
     dropped_bytes: u64,
     failure: Option<String>,
-    /// The executor behind this capture does not report the end of its
-    /// output, so the capture cannot say it is whole.
     unreported: bool,
-    /// A registered terminal capture's progress announcements; a batch
-    /// item's writer announces its own.
     progress: Option<ProgressFeed>,
 }
 
-/// What a capture can say about itself when it ends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaptureSummary {
     pub dropped_bytes: u64,
@@ -270,10 +224,6 @@ pub struct CaptureSummary {
 }
 
 impl TerminalLog {
-    /// Open (append) the capture of `output_id`, creating the output root.
-    /// Reopening a non-empty capture (a recovery restart or a re-adoption of the
-    /// same terminal) writes a separator first, so the two processes' output
-    /// stays distinguishable.
     pub fn open(output_id: &str) -> Self {
         Self::open_path(output_id, output_log_path(output_id), true, None)
     }
@@ -329,7 +279,6 @@ impl TerminalLog {
         &self.output_id
     }
 
-    /// Append one delivered chunk, compacting past the cap.
     pub fn append(&mut self, bytes: &[u8]) {
         for bytes in bytes.chunks((KEEP_BYTES - 96) as usize) {
             if self.file.is_none() {
@@ -365,15 +314,12 @@ impl TerminalLog {
         }
     }
 
-    /// Announce the logical bytes committed so far to whoever follows this
-    /// capture, when it has a progress feed.
     pub fn announce_progress(&self) {
         if let Some(feed) = &self.progress {
             feed.advance(rolling::committed_offset(self.len, self.dropped_bytes));
         }
     }
 
-    /// Announce this capture's progress through `feed` from now on.
     pub fn with_progress(mut self, feed: ProgressFeed) -> Self {
         self.progress = Some(feed);
         self
@@ -394,8 +340,6 @@ impl TerminalLog {
         }
     }
 
-    /// Record a reason this capture may not hold everything its terminal
-    /// produced, beside any it already has.
     pub fn mark_incomplete(&mut self, reason: &str) {
         self.failure = Some(match self.failure.take() {
             Some(earlier) => format!("{earlier}; {reason}"),
@@ -403,7 +347,6 @@ impl TerminalLog {
         });
     }
 
-    /// Record what the stream behind this capture showed at its exit.
     pub fn settle_stream(&mut self, verdict: StreamVerdict) {
         match verdict {
             StreamVerdict::Whole => {}
@@ -412,9 +355,6 @@ impl TerminalLog {
         }
     }
 
-    /// Rewrite the file down to its trailing [`KEEP_BYTES`] through a temp-file
-    /// swap, then reopen the append handle. Any failure leaves the oversized
-    /// file as it was.
     fn compact(&mut self) {
         if rolling::verify(self.build_root.as_ref()).is_err() {
             return;
@@ -440,7 +380,7 @@ impl TerminalLog {
             return;
         }
         drop(src);
-        // The marker belongs to the file format, not the producer's stream.
+        // WHY: The truncation marker is file metadata, not output from the producer.
         let dropped =
             self.dropped_bytes + start.saturating_sub(rolling::marker_bytes(self.dropped_bytes));
         let marker = format!("{COMPACTED_PREFIX}{dropped}{COMPACTED_SUFFIX}");
@@ -478,64 +418,39 @@ impl TerminalLog {
     }
 }
 
-/// The running total a compacted capture's first line states, or 0.
-/// What the runner can vouch for about the executor stream behind a capture.
-///
-/// An executor numbers a PTY's chunks from 1. One advertising the output end
-/// also sends, ahead of the exit, an end naming the last number. A capture can
-/// claim to be complete only when that end arrived closed and no number before
-/// it went missing: an executor drops what a process writes while its link is
-/// down, and an exit announced without the end may have overtaken the final
-/// output. From an executor that does not advertise the end, a missing end
-/// proves nothing, and completeness is not reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamLedger {
-    /// The highest chunk number heard, or `None` before the first chunk of a
-    /// stream joined partway through.
     last: Option<u64>,
     missing: u64,
     end: Option<StreamEnd>,
 }
 
-/// How a PTY's output ended, as its executor reported it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamEnd {
-    /// The PTY closed: nothing follows.
     Closed,
-    /// The executor's drain bound passed with the PTY still open.
     StillOpen,
 }
 
-/// What a capture can say about the stream behind it once its terminal exits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamVerdict {
-    /// Every chunk the executor sent arrived ahead of a closed end.
     Whole,
-    /// The executor does not report the end, so completeness is unknown.
     Unreported,
-    /// Output may be missing, for the stated reason.
     Short(String),
 }
 
-/// The note a capture carries when its exit arrived without the stream's end
-/// from an executor that reports one.
 const UNCONFIRMED_END_NOTE: &str =
     "the exit arrived without the end of the output, so it may have overtaken the final output";
 
-/// The note a capture carries when the drain bound passed with the PTY open.
 const STILL_OPEN_NOTE: &str =
     "the output was still open at the executor's drain bound, so anything written after it is missing";
 
-/// The note a capture carries when its executor went away under it.
 const EXECUTOR_LOST_NOTE: &str =
     "the executor went away before the output ended, so the final output may be missing";
 
-/// What a capture whose executor does not report the end says about itself.
 pub const UNREPORTED_NOTE: &str =
     "completeness not reported: this terminal's executor predates the output-end marker";
 
 impl StreamLedger {
-    /// A capture that listened from before its process's first chunk.
     pub fn from_first_chunk() -> Self {
         Self {
             last: Some(0),
@@ -544,8 +459,6 @@ impl StreamLedger {
         }
     }
 
-    /// A capture that joined a process already running (a re-adoption), which
-    /// cannot count the chunks sent before it listened.
     pub fn mid_stream() -> Self {
         Self {
             last: None,
@@ -554,9 +467,6 @@ impl StreamLedger {
         }
     }
 
-    /// Whether the chunk numbered `sequence` is new. A repeated or older number
-    /// is refused, so a chunk delivered twice is captured once; a jump counts
-    /// the chunks between that never arrived.
     pub fn accept(&mut self, sequence: u64) -> bool {
         match self.last {
             Some(last) if sequence <= last => false,
@@ -572,8 +482,6 @@ impl StreamLedger {
         }
     }
 
-    /// The stream ended at chunk `sequence`; any number up to it not yet heard
-    /// never arrived. Only the first end counts.
     pub fn end(&mut self, sequence: u64, end: StreamEnd) {
         if self.end.is_some() {
             return;
@@ -585,10 +493,6 @@ impl StreamLedger {
         self.end = Some(end);
     }
 
-    /// What the capture can say about its stream at the exit. `reports_end` is
-    /// whether the executor advertises the end; `executor_lost` whether the
-    /// exit says the executor went away. A gap in the numbers is lost output
-    /// whichever executor sent them.
     pub fn verdict(&self, reports_end: bool, executor_lost: bool) -> StreamVerdict {
         let mut reasons = Vec::new();
         if executor_lost {
@@ -634,18 +538,14 @@ fn parse_compacted_marker(head: &[u8]) -> Option<u64> {
         .ok()
 }
 
-/// Read a capture whole. `None` when the file is gone or empty.
 pub fn read_capture(output_id: &str) -> Option<Vec<u8>> {
     let raw = std::fs::read(output_log_path(output_id)).ok()?;
     (!raw.is_empty()).then_some(raw)
 }
 
-/// What starts a record's retention clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpiryBasis {
-    /// An issue node or task: the later of exit and the issue's resolution.
     Resolution,
-    /// A project or thread terminal, which no resolution ends: its exit.
     Exit,
 }
 
@@ -665,7 +565,6 @@ impl ExpiryBasis {
         }
     }
 
-    /// The basis of a terminal created under `resource`.
     pub fn for_resource(resource: &cairn_uri::CairnResource) -> Self {
         use cairn_uri::CairnResource;
         match resource {
@@ -690,9 +589,6 @@ impl ExpiryBasis {
     }
 }
 
-/// The deadline the rule gives a record now, before [`extend`] keeps it from
-/// moving earlier. A record still capturing whose issue has resolved gets a
-/// provisional deadline from the resolution, which its exit can only extend.
 pub fn deadline(
     basis: ExpiryBasis,
     exited_at: Option<i64>,
@@ -706,7 +602,6 @@ pub fn deadline(
     }
 }
 
-/// A promised deadline never moves earlier.
 pub fn extend(promised: Option<i64>, computed: Option<i64>) -> Option<i64> {
     match (promised, computed) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -714,7 +609,6 @@ pub fn extend(promised: Option<i64>, computed: Option<i64>) -> Option<i64> {
     }
 }
 
-/// One retained capture's record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRecord {
     pub id: String,
@@ -724,7 +618,6 @@ pub struct OutputRecord {
     pub slug: String,
     pub owner_uri: String,
     pub basis: ExpiryBasis,
-    /// `capturing`, `complete`, or `incomplete`.
     pub capture: String,
     pub capture_note: Option<String>,
     pub dropped_bytes: i64,
@@ -786,7 +679,6 @@ impl OutputRecord {
         self.capture == "capturing"
     }
 
-    /// The age deadline is independent of earlier disk-budget eviction.
     pub fn retention_clause(&self) -> String {
         if let Some(at) = self.evicted_at {
             return format!("evicted at {}", describe_deadline(at));
@@ -801,8 +693,6 @@ impl OutputRecord {
         format!("{deadline} or earlier under the output storage limit")
     }
 
-    /// What a reader must know about the capture's completeness, or `None`
-    /// when it is complete and nothing was dropped.
     pub fn disclosure(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.dropped_bytes > 0 {
@@ -831,7 +721,6 @@ fn describe_deadline(unix_secs: i64) -> String {
         .unwrap_or_else(|| format!("unix {unix_secs}"))
 }
 
-/// What the exit notification says about a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedNotice {
     pub uri: String,
@@ -849,7 +738,6 @@ impl From<&OutputRecord> for RetainedNotice {
     }
 }
 
-/// The record `output_id` names.
 pub async fn load(db: &LocalDb, output_id: &str) -> DbResult<Option<OutputRecord>> {
     db.query_opt(
         format!("SELECT {RECORD_COLUMNS} FROM execution_outputs WHERE id = ?1"),
@@ -859,7 +747,6 @@ pub async fn load(db: &LocalDb, output_id: &str) -> DbResult<Option<OutputRecord
     .await
 }
 
-/// The record the terminal row `terminal_id` captures into.
 pub async fn load_for_terminal(db: &LocalDb, terminal_id: &str) -> DbResult<Option<OutputRecord>> {
     db.query_opt(
         format!("SELECT {RECORD_COLUMNS} FROM execution_outputs WHERE terminal_id = ?1 LIMIT 1"),
@@ -869,7 +756,6 @@ pub async fn load_for_terminal(db: &LocalDb, terminal_id: &str) -> DbResult<Opti
     .await
 }
 
-/// The record the terminal process `session_id` captures into.
 pub async fn load_for_session(db: &LocalDb, session_id: &str) -> DbResult<Option<OutputRecord>> {
     let id = db
         .query_opt(
@@ -885,7 +771,6 @@ pub async fn load_for_session(db: &LocalDb, session_id: &str) -> DbResult<Option
     }
 }
 
-/// The newest capture registered at the canonical output address.
 async fn load_newest_for_uri(db: &LocalDb, owner_uri: &str) -> DbResult<Option<OutputRecord>> {
     let key = owner_uri.to_owned();
     db.read(move |conn| {
@@ -902,8 +787,6 @@ async fn load_newest_for_uri(db: &LocalDb, owner_uri: &str) -> DbResult<Option<O
     .await
 }
 
-/// Look up a capture from a terminal lifecycle reference, rather than an
-/// already typed output owner.
 pub async fn load_newest_for_terminal_uri(
     db: &LocalDb,
     terminal_uri: &str,
@@ -917,7 +800,6 @@ pub async fn load_newest_for_terminal_uri(
     load_newest_for_uri(db, &owner.uri()).await
 }
 
-/// What a new terminal row captures into.
 #[derive(Debug, Clone)]
 pub struct NewCapture {
     pub owner: cairn_uri::OutputOwner,
@@ -927,19 +809,11 @@ pub struct NewCapture {
     pub basis: ExpiryBasis,
 }
 
-/// Why a recovery restart's capture may have a gap.
 pub const RESTART_GAP_NOTE: &str =
     "Cairn restarted this terminal after losing its process, so output from the lost process's last moments may be missing";
-/// Why a re-adopted terminal's capture may have a gap.
 pub const READOPT_GAP_NOTE: &str =
     "Cairn re-attached to this terminal after a restart, so output delivered while it was away may be missing";
 
-/// Attach a capture to the terminal row `terminal_id` inside the transaction
-/// that inserts it, and return the record's id.
-///
-/// A recovery restart (`replaces`) carries the replaced row's record across,
-/// noting the possible gap; any other create mints a fresh record, so the
-/// previous same-slug terminal's record is left exactly as it was.
 pub async fn attach_in(
     conn: &cairn_db::storage::TrackedConnection,
     terminal_id: &str,
@@ -997,8 +871,6 @@ pub async fn attach_in(
     Ok(id)
 }
 
-/// [`attach_in`] in its own transaction, for a terminal row that exists
-/// without a record: one re-adopted from before retained capture.
 pub async fn attach(db: &LocalDb, terminal_id: &str, capture: &NewCapture) -> DbResult<String> {
     attach_with_roots(db, terminal_id, capture, CaptureRoots::home_only()).await
 }
@@ -1031,15 +903,9 @@ pub async fn attach_with_roots(
     .await
 }
 
-/// Why an adopted scratch log may be partial.
 const LEGACY_NOTE: &str =
     "this capture began in the terminal's scratch log before retained output existed, and may be partial";
 
-/// Move the scratch log a terminal wrote before retained capture into its new
-/// record, when that log is attributable: the same job and slug, adopted only
-/// for the same terminal continuing (a recovery restart or a re-adoption),
-/// never for a new same-slug terminal, and only into a record with no capture
-/// yet. The record notes that the adopted capture may be partial.
 pub async fn adopt_legacy_capture(
     db: &LocalDb,
     roots: &CaptureRoots,
@@ -1094,8 +960,6 @@ pub async fn adopt_legacy_capture(
     }
 }
 
-/// Note a gap in a capture that keeps running, such as a re-adoption after a
-/// runner restart.
 pub async fn note_gap(db: &LocalDb, output_id: &str, note: &str) -> DbResult<()> {
     db.execute(
         "UPDATE execution_outputs SET capture_note = COALESCE(capture_note, ?2), updated_at = ?3
@@ -1106,24 +970,16 @@ pub async fn note_gap(db: &LocalDb, output_id: &str, note: &str) -> DbResult<()>
     Ok(())
 }
 
-/// How a capture ended.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureEnd {
     pub exit_code: Option<i32>,
     pub exit_reason: Option<String>,
-    /// What the live capture stream reports, or `None` when no live stream was
-    /// attached when the terminal settled, which makes the capture incomplete.
     pub summary: Option<CaptureSummary>,
 }
 
-/// The note a capture that ended without its live stream carries.
 const NO_LIVE_CAPTURE_NOTE: &str =
     "the capture stream was not attached when the terminal settled, so its final output may be missing";
 
-/// Finalize a capture once its terminal has ended: persist completeness and
-/// truncation, record the exit and set the deadline. Exactly one call makes the
-/// transition; it returns the finalized record, and every later call (or a
-/// call for a record already finalized) returns `None`.
 pub async fn finalize(
     db: &LocalDb,
     output_id: &str,
@@ -1208,11 +1064,6 @@ pub async fn finalize(
     .await
 }
 
-/// Stamp the resolution of the issue that owns `job_ids` on their records and
-/// move each deadline to seven days past the later of exit and resolution,
-/// never earlier than it already was. Idempotent: a repeated teardown can only
-/// extend. One transaction for all of `job_ids`, which reads their records in
-/// bound lists, so an issue with many jobs is not one write per job.
 pub async fn record_resolution(
     db: &LocalDb,
     job_ids: &[String],
@@ -1271,7 +1122,6 @@ pub async fn record_resolution(
     .await
 }
 
-/// Expire every record of `job_ids` now: their issue is being deleted.
 pub async fn expire_for_jobs(db: &LocalDb, job_ids: &[String], now: i64) -> DbResult<()> {
     for job_id in job_ids {
         db.execute(
@@ -1283,7 +1133,6 @@ pub async fn expire_for_jobs(db: &LocalDb, job_ids: &[String], now: i64) -> DbRe
     Ok(())
 }
 
-/// Expire every record of `project_id` now: the project is being deleted.
 pub async fn expire_for_project(db: &LocalDb, project_id: &str, now: i64) -> DbResult<()> {
     db.execute(
         "UPDATE execution_outputs SET delete_requested_at = ?2, expires_at = ?2, updated_at = ?2 WHERE project_id = ?1",
@@ -1304,16 +1153,13 @@ pub fn remove_capture_file(output_id: &str) -> bool {
     }
 }
 
-/// What one [`prune`] pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PruneReport {
     pub pages: usize,
     pub deleted: usize,
     pub evicted: usize,
     pub bytes: u64,
-    /// Expired records kept because their terminal is still capturing.
     pub live: usize,
-    /// Expired records whose file could not be removed, retried next pass.
     pub failed: usize,
 }
 
@@ -1337,14 +1183,10 @@ mod tests {
     fn the_deadline_is_seven_days_past_the_later_of_exit_and_resolution() {
         let day = 86_400;
         let r = ExpiryBasis::Resolution;
-        // Unresolved: no deadline yet, whatever the exit.
         assert_eq!(deadline(r, Some(10), None), None);
-        // Exit before resolution, and after.
         assert_eq!(deadline(r, Some(10), Some(100)), Some(100 + 7 * day));
         assert_eq!(deadline(r, Some(500), Some(100)), Some(500 + 7 * day));
-        // Still capturing at resolution: provisional from the resolution.
         assert_eq!(deadline(r, None, Some(100)), Some(100 + 7 * day));
-        // Project and thread terminals: exit alone.
         assert_eq!(
             deadline(ExpiryBasis::Exit, Some(10), Some(900)),
             Some(10 + 7 * day)
@@ -1448,9 +1290,6 @@ mod tests {
         }
     }
 
-    /// Both orders of exit and resolution, a capture still running when its
-    /// issue resolves, and a repeated teardown with an earlier stamp: the
-    /// deadline is seven days past the later of the two and never moves back.
     #[tokio::test]
     async fn resolution_and_exit_extend_a_deadline_and_never_shorten_it() {
         let db = crate::storage::migrated_test_db("terminal_output_deadline.db").await;
@@ -1493,21 +1332,18 @@ mod tests {
             "provisional, from the resolution"
         );
 
-        // A retried teardown stamping an earlier time changes nothing.
         record_resolution(&db, &job, 3_000).await.unwrap();
         assert_eq!(
             load(&db, &exited_first).await.unwrap().unwrap().expires_at,
             Some(5_000 + RETENTION_SECS)
         );
 
-        // Exiting after the resolution moves the deadline to the exit.
         let b = finalize(&db, &still_running, ended(0), 9_000)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(b.expires_at, Some(9_000 + RETENTION_SECS));
 
-        // A project or thread terminal: seven days after exit, whatever else.
         let project = attach(&db, "t3", &capture("c", None, ExpiryBasis::Exit))
             .await
             .unwrap();
@@ -1518,8 +1354,6 @@ mod tests {
         assert_eq!(c.expires_at, Some(700 + RETENTION_SECS));
     }
 
-    /// A capture that ended without its live stream says so, and a capture
-    /// whose compaction dropped bytes discloses them.
     #[tokio::test]
     async fn an_incomplete_or_truncated_capture_says_so() {
         let db = crate::storage::migrated_test_db("terminal_output_disclose.db").await;
@@ -1567,8 +1401,6 @@ mod tests {
         assert_eq!(notice.uri, "cairn://p/k/terminal/b/output");
     }
 
-    /// Age expiry unlinks expired files across pages without deleting current
-    /// owner metadata or touching a live capture.
     #[tokio::test]
     async fn expiry_retains_tombstones_across_pages_and_keeps_a_live_file() {
         let db = crate::storage::migrated_test_db("terminal_output_prune.db").await;
@@ -1632,8 +1464,6 @@ mod tests {
         assert!(load(&db, &live).await.unwrap().is_some());
         assert!(load(&db, &fresh).await.unwrap().is_some());
 
-        // An interrupted pass that removed a file but not its row is finished
-        // by the next one.
         db.execute(
             "UPDATE execution_outputs SET expires_at = 1 WHERE id = ?1",
             params![fresh.as_str()],
@@ -1679,7 +1509,6 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // The first chunk is announced at once; the burst behind it waits.
         assert_eq!(offsets(), vec![4]);
         tokio::time::sleep(PROGRESS_INTERVAL * 2).await;
         assert_eq!(offsets(), vec![4, 14], "one trailing event for the burst");
@@ -1727,7 +1556,6 @@ mod tests {
         assert!(text.contains("FINAL_SENTINEL"));
         assert!(!text.contains("EARLY_SENTINEL"));
         drop(log);
-        // A reopened capture resumes the count from the file itself.
         let reopened = TerminalLog::open(&id);
         assert_eq!(reopened.summary().dropped_bytes, summary.dropped_bytes);
     }

@@ -11,23 +11,12 @@ const MAX_RECORDS_PER_BROWSER: usize = 500;
 const MAX_BYTES_PER_BROWSER: usize = 8 * 1024 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
-/// Bound on a captured error string, applied after sanitization.
 const MAX_ERROR_CHARS: usize = 4096;
-/// Bound on a captured initiator stack, applied after sanitization.
 const MAX_STACK_CHARS: usize = 8192;
-/// Ceiling on ONE capture, applied at both ends of the pipeline: the webview
-/// plugin refuses a larger payload from the page, and the archive refuses one
-/// that reaches it anyway. Batching does not relax it — it is per capture, not
-/// per invoke.
+// WHY: The webview plugin and archive enforce the same per-capture limit, even in a batch.
 pub use cairn_common::desktop_protocol::MAX_CAPTURE_PAYLOAD_BYTES;
 
-/// Captures one `submit_browser_network_capture` invoke may carry.
-///
-/// A busy page emits network events continuously, and one invoke per event made
-/// this the largest blocking-command consumer in the runner (CAIRN-3787). The
-/// webview plugin therefore coalesces a page's events and flushes them as one
-/// batch; this bound governs both ends of that pipeline — the plugin cuts a
-/// batch here, and the runner rejects anything larger as a protocol error.
+// WHY: The webview coalesces events to avoid an IPC invoke per request; both ends enforce the batch bound.
 pub use cairn_common::desktop_protocol::MAX_CAPTURES_PER_BATCH;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,11 +394,7 @@ impl BrowserNetworkArchive {
     }
 }
 
-/// Restores the webview generations that remain live across a runner restart.
-///
-/// The archive itself is intentionally runtime-only, but the desktop process and
-/// its webviews outlive a runner bounce. Persisted open rows are therefore the
-/// authoritative startup inventory for which generations may resume capture.
+// WHY: Desktop webviews outlive a runner restart; persisted open rows authorize their generations in the fresh archive.
 pub async fn restore_open_generations(
     db: &crate::storage::LocalDb,
     archive: &BrowserNetworkArchive,
@@ -429,12 +414,6 @@ fn is_valid_request_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
 }
 
-/// Sanitize one captured request/response against the shared structural policy.
-///
-/// Captured page traffic is untrusted third-party data, so this is the one
-/// caller that runs the sanitizer in `ExactAndStructural` mode: over-redacting
-/// a header here costs nothing, while under-redacting hands a page's bearer
-/// token to whoever reads the archive.
 fn sanitize_record(record: &mut BrowserNetworkRecord, policy: &RedactionPolicy) {
     let mut sanitizer = Sanitizer::structural(policy);
     record.method = record

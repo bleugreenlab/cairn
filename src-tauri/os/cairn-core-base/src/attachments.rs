@@ -1,27 +1,3 @@
-//! Durable attachments: ingest, addressing, resolution, and retirement.
-//!
-//! An attachment has two identities and they are not the same thing.
-//!
-//! Its *storage identity* is the sha256 of its bytes. That is the content-store
-//! key, and it is what makes dedup across members and integrity verification on
-//! fetch work.
-//!
-//! Its *address* is what a person and an agent read and write: a short ordinal
-//! scoped to the conversation the object entered through
-//! (`cairn://p/KEY/{issue}/attachments/{n}`). A hash is a terrible address — it
-//! says nothing about where the object came from and puts 64 characters of noise
-//! in front of every reader of a transcript. [`mint_reference`] allocates the
-//! address; an `attachments` row is the mapping between the two.
-//!
-//! Images are not a separate system. `images/{n}` and `attachments/{n}` are two
-//! spellings of one row, differing only in that the first refuses a row whose
-//! measured kind is not an image, so every address minted before this module
-//! existed keeps resolving to exactly the row it always did.
-//!
-//! The hash form is never minted, but it is burned into transcripts and message
-//! bodies that cannot be rewritten, so [`resolve_content_hash`] accepts it
-//! forever as a permalink.
-
 use crate::storage::{content_store::content_hash, LocalDb};
 use base64::Engine;
 use cairn_db::storage::RowExt;
@@ -29,24 +5,11 @@ use cairn_uri::{
     build_project_attachment_uri, build_project_image_uri, AttachmentRef, AttachmentScopeRef,
 };
 
-/// The ceiling on one durable ingest, matching what the web composer already
-/// enforced on an upload. Above it the composer refuses by name with a stated
-/// reason; there is deliberately no host-path fallback, because a path that
-/// names nothing on the executor is the defect this module exists to close.
 pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 
-/// The `scope_key` of the project scope.
-///
-/// A sentinel rather than NULL for the reason `image_refs` used `0`: SQLite does
-/// not compare NULLs as equal in a primary key, so a nullable namespace column
-/// would admit duplicate project-scoped ordinals.
+// WHY: A NULL scope key would allow duplicate project ordinals under SQLite primary-key semantics.
 const PROJECT_SCOPE_KEY: &str = "";
 
-/// What an attachment is, as measured from its bytes rather than as claimed.
-///
-/// This is the one job `media_type` cannot do for a row migrated from
-/// `image_refs`, whose bytes were not reachable from SQL at migration time: it
-/// decides authoritatively whether `images/{n}` may resolve the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentKind {
     Image,
@@ -77,15 +40,9 @@ impl AttachmentKind {
     }
 }
 
-/// Where a newly minted attachment reference is anchored, with the thread's id
-/// as well as its name.
-///
-/// The URI carries a thread's stable *name*; the record carries its *id*, which
-/// is what makes a thread's attachments cascade away with the thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachmentAnchor {
     Issue(i32),
-    /// A thread by id, with its name and, for a child thread, its parent's.
     Thread {
         id: String,
         name: String,
@@ -125,7 +82,6 @@ impl AttachmentAnchor {
         }
     }
 
-    /// The addressable form of this anchor.
     pub fn as_scope_ref(&self) -> AttachmentScopeRef {
         match self {
             Self::Issue(number) => AttachmentScopeRef::Issue(*number),
@@ -137,7 +93,6 @@ impl AttachmentAnchor {
     }
 }
 
-/// The project an attachment is being minted into, plus its anchor within it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentScope {
     pub project_id: String,
@@ -162,14 +117,6 @@ impl AttachmentScope {
         self
     }
 
-    /// Anchor this to the conversation a job belongs to.
-    ///
-    /// A chat composer knows which job it addresses, not which issue or thread:
-    /// both are database facts, so they are resolved here rather than
-    /// reconstructed by the caller from a display string. An issue wins over a
-    /// thread because a job on an issue is a job inside that issue's world; a
-    /// job with neither leaves the anchor project-wide, which is the honest
-    /// answer rather than a guess.
     pub async fn for_job(mut self, db: &LocalDb, job_id: &str) -> Self {
         let anchored = db
             .query_opt(
@@ -203,13 +150,6 @@ impl AttachmentScope {
     }
 }
 
-/// Immutable provenance recorded with an act of attaching.
-///
-/// `author_principal_json` and `appearance_snapshot_json` are the existing
-/// principal/appearance vocabulary, serialized; the schema's triggers hold them
-/// to being present or absent together and never rewritten. Absent is honest for
-/// an ingest path that has no authenticated identity to record, and is not the
-/// same fact as an unattributed upload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AttachmentProvenance {
     pub origin_node_uri: Option<String>,
@@ -230,12 +170,8 @@ pub enum AttachmentError {
     UnsupportedImage,
     #[error("attachment {hash} was not found")]
     Missing { hash: String },
-    /// A public URI with no reference row. Either it was never minted, or it
-    /// belongs to a project this database does not own.
     #[error("no attachment is registered at {uri}")]
     Unregistered { uri: String },
-    /// The row exists but is not an image, so the `images/{n}` spelling of its
-    /// address cannot render it. Names the address that can.
     #[error("{uri} is not an image ({media_type}); read it at {attachment_uri}")]
     NotAnImage {
         uri: String,
@@ -244,8 +180,6 @@ pub enum AttachmentError {
     },
     #[error("attachment {uri} was retired and no longer resolves")]
     Retired { uri: String },
-    /// The object behind this address was deliberately removed. Carries the
-    /// tombstone, which is everything any address that once named it shows.
     #[error(
         "{uri} was removed by {removed_by} on {when}: {reason}. Its stored bytes were \
          deleted, so this record is all that remains"
@@ -261,8 +195,6 @@ pub enum AttachmentError {
          address shows afterwards"
     )]
     ReasonRequired,
-    /// Deleting the bytes would take other live references with them. Nothing
-    /// was changed; the list is what the caller must confirm.
     #[error(
         "{uri} shares its bytes with {} other live reference(s): {}. Deleting the bytes \
          removes every one of them, so nothing was changed. To remove them all, repeat \
@@ -285,14 +217,6 @@ pub enum AttachmentError {
     },
 }
 
-/// Sanitize a client-supplied filename into a safe single path component:
-/// basename only (directory parts dropped), with any character that is not
-/// alphanumeric / `-` / `_` / `.` mapped to `_`. A name that comes out empty or
-/// all dots (`.`, `..`, …) becomes `"attachment"` — a bare dot name would
-/// otherwise be a traversal component.
-///
-/// This is the filename gate for every ingest path, and materialization applies
-/// it again on the executor side before deriving a destination.
 pub fn sanitize_attachment_name(file_name: &str) -> String {
     let basename = std::path::Path::new(file_name)
         .file_name()
@@ -315,13 +239,6 @@ pub fn sanitize_attachment_name(file_name: &str) -> String {
     }
 }
 
-/// The media type a byte string actually carries.
-///
-/// Magic numbers decide first and alone: a `.txt` holding PNG bytes is an image,
-/// and no filename can talk this function out of it. The extension is consulted
-/// only to choose among candidates the bytes are already compatible with — which
-/// text-shaped type a text-shaped payload is — and `application/octet-stream` is
-/// the floor rather than a guess.
 pub fn measure_media_type(bytes: &[u8], file_name: &str) -> String {
     if let Some(sniffed) = sniff_binary_media_type(bytes) {
         return sniffed.to_string();
@@ -332,7 +249,6 @@ pub fn measure_media_type(bytes: &[u8], file_name: &str) -> String {
     "application/octet-stream".to_string()
 }
 
-/// Media types a byte signature identifies outright.
 fn sniff_binary_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -359,10 +275,7 @@ fn sniff_binary_media_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// MP3: an ID3v2 tag (`ID3` and a major version of 2, 3 or 4), or a bare MPEG
-/// Layer III frame header. The frame check reads the version, layer, bitrate
-/// and sample-rate fields rather than the eleven-bit sync alone, because
-/// `FF FE` — the UTF-16LE byte order mark — also opens with eleven set bits.
+// WHY: The eleven-bit MPEG sync alone also matches the UTF-16LE byte order mark.
 fn is_mp3(bytes: &[u8]) -> bool {
     match bytes {
         [b'I', b'D', b'3', 2..=4, ..] => true,
@@ -377,8 +290,6 @@ fn is_mp3(bytes: &[u8]) -> bool {
     }
 }
 
-/// Whether these bytes are text: valid UTF-8 with no NUL and no C0 control
-/// characters other than the whitespace a text file legitimately contains.
 fn looks_like_text(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
@@ -388,8 +299,6 @@ fn looks_like_text(bytes: &[u8]) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
 }
 
-/// Which text-shaped type a text-shaped payload is. The extension is a tiebreak
-/// among candidates the bytes already admit, never an override of them.
 fn text_media_type_for(file_name: &str) -> &'static str {
     let extension = file_name
         .rsplit_once('.')
@@ -408,7 +317,6 @@ fn text_media_type_for(file_name: &str) -> &'static str {
     }
 }
 
-/// Whether a media type's bytes are worth rendering as text.
 pub fn is_text_media_type(media_type: &str) -> bool {
     media_type.starts_with("text/")
         || matches!(
@@ -417,15 +325,12 @@ pub fn is_text_media_type(media_type: &str) -> bool {
         )
 }
 
-/// One durable attachment, as recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentRow {
     pub scope: AttachmentScopeRef,
     pub ordinal: i32,
     pub content_hash: String,
     pub kind: AttachmentKind,
-    /// `None` on a row migrated from `image_refs`: NOT YET MEASURED rather than
-    /// absent. The fetch path measures and backfills on first read.
     pub media_type: Option<String>,
     pub declared_media_type: Option<String>,
     pub file_name: String,
@@ -437,16 +342,11 @@ pub struct AttachmentRow {
     pub removal: Option<AttachmentRemoval>,
 }
 
-/// The tombstone a removal leaves: who deleted an object's bytes, when, why,
-/// and on what authority. It outlives the bytes, so every address that named
-/// them answers with this record rather than an unexplained absence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentRemoval {
     pub removed_at: i64,
     pub removed_by: String,
     pub reason: String,
-    /// The authorization journal row that allowed the removal, when one was
-    /// recorded.
     pub decision_id: Option<String>,
 }
 
@@ -464,13 +364,10 @@ impl AttachmentRemoval {
 }
 
 impl AttachmentRow {
-    /// The general address of this row.
     pub fn attachment_uri(&self, project_key: &str) -> String {
         build_project_attachment_uri(project_key, &self.reference())
     }
 
-    /// The address this row is canonically spelled at: an image renders through
-    /// `images/{n}`, everything else through `attachments/{n}`.
     pub fn canonical_uri(&self, project_key: &str) -> String {
         match self.kind {
             AttachmentKind::Image => build_project_image_uri(project_key, &self.reference()),
@@ -519,12 +416,6 @@ fn map_attachment_row(
     })
 }
 
-/// The `(scope, scope_key)` pair addressing a scope, resolving a thread's name
-/// to the id the rows are keyed by.
-///
-/// A thread name that names no thread yields `None`, which every caller reports
-/// as an unregistered address rather than as an empty collection: the two are
-/// different facts.
 async fn scope_key_of(
     db: &LocalDb,
     project_id: &str,
@@ -545,15 +436,6 @@ async fn scope_key_of(
     })
 }
 
-/// Allocate the next ordinal in `scope` and record the attachment against it.
-///
-/// The read of the current maximum and the insert share one write transaction,
-/// so two concurrent uploads into the same scope cannot mint the same ordinal;
-/// the primary key is the backstop if they somehow did.
-///
-/// Identical bytes uploaded twice mint two references to one object. That is
-/// deliberate: a reference records an act of attaching, and the dedup that
-/// matters already happened in the content store.
 #[allow(clippy::too_many_arguments)]
 async fn mint_reference(
     db: &LocalDb,
@@ -639,11 +521,8 @@ async fn mint_reference(
     })
 }
 
-/// What one act of attaching produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredAttachment {
-    /// The address to put in front of a reader: `images/{n}` for an image,
-    /// `attachments/{n}` for everything else.
     pub uri: String,
     pub ordinal: i32,
     pub file_name: String,
@@ -652,7 +531,6 @@ pub struct StoredAttachment {
     pub byte_size: usize,
 }
 
-/// Ingest `bytes` and return the durable address for them.
 pub async fn store_attachment_bytes(
     db: &LocalDb,
     scope: &AttachmentScope,
@@ -710,7 +588,6 @@ pub async fn store_attachment_bytes(
     })
 }
 
-/// Ingest base64-encoded bytes.
 pub async fn store_attachment_base64(
     db: &LocalDb,
     scope: &AttachmentScope,
@@ -725,12 +602,6 @@ pub async fn store_attachment_base64(
     store_attachment_bytes(db, scope, bytes, file_name, declared_media_type, provenance).await
 }
 
-/// Ingest base64 bytes that the caller intends as an image, and return the
-/// `images/{n}` address for them.
-///
-/// Bytes that are not an image are refused rather than silently stored as a
-/// file, because the caller's contract is an image URI: a paste target, an issue
-/// description, a message body. The measurement decides, not the claim.
 pub async fn store_image_base64(
     db: &LocalDb,
     scope: &AttachmentScope,
@@ -757,9 +628,6 @@ pub async fn store_image_base64(
     .map(|stored| stored.uri)
 }
 
-/// The record a scoped address names. `Ok(None)` is impossible — an address that
-/// resolves nothing is [`AttachmentError::Unregistered`], because "no such
-/// attachment" and "an empty attachment" are different facts.
 pub async fn resolve_attachment(
     db: &LocalDb,
     project_id: &str,
@@ -802,11 +670,6 @@ pub async fn resolve_attachment(
     .ok_or_else(unregistered)
 }
 
-/// The content-store key a public reference addresses.
-///
-/// A hash reference IS the key — that is the permalink form, and it resolves
-/// without a lookup so an object referenced from a transcript older than the
-/// reference table still renders.
 pub async fn resolve_content_hash(
     db: &LocalDb,
     project_id: &str,
@@ -823,8 +686,6 @@ pub async fn resolve_content_hash(
     }
 }
 
-/// Fetch and integrity-check the bytes behind a content hash. Corruption is
-/// treated as absence rather than served.
 pub async fn fetch_bytes(db: &LocalDb, hash: &str) -> Result<Vec<u8>, AttachmentError> {
     let bytes = db
         .get_content(hash)
@@ -844,7 +705,6 @@ pub async fn fetch_bytes(db: &LocalDb, hash: &str) -> Result<Vec<u8>, Attachment
     Ok(bytes)
 }
 
-/// An attachment's bytes together with the media type they actually carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedAttachment {
     pub bytes: Vec<u8>,
@@ -853,13 +713,6 @@ pub struct FetchedAttachment {
     pub row: Option<AttachmentRow>,
 }
 
-/// Resolve a public reference all the way to its bytes.
-///
-/// A row whose `media_type` was never measured — every row carried over from
-/// `image_refs` — is measured here from the fetched bytes and backfilled
-/// best-effort, so a migrated row behaves identically to a freshly minted one
-/// from the first read onward. A failed backfill costs nothing: the next read
-/// measures again.
 pub async fn fetch_attachment(
     db: &LocalDb,
     project_id: &str,
@@ -868,10 +721,7 @@ pub async fn fetch_attachment(
 ) -> Result<FetchedAttachment, AttachmentError> {
     let row = match reference {
         AttachmentRef::Hash(hash) => {
-            // A permalink names bytes, not a record, so it is refused whenever
-            // every record of those bytes is a tombstone. On a team replica the
-            // broker may still hold them (cairn/6330); this is what keeps the
-            // permalink from fetching them back.
+            // WHY: A broker can still hold tombstoned bytes; hash permalinks must not fetch them back.
             if let Some(removal) = removal_of_hash(db, hash).await? {
                 return Err(removal.refusal(build_project_attachment_uri(project_key, reference)));
             }
@@ -919,7 +769,6 @@ pub async fn fetch_attachment(
     })
 }
 
-/// Record what a first read measured about a row that predates measurement.
 async fn backfill_measurement(
     db: &LocalDb,
     project_id: &str,
@@ -950,13 +799,6 @@ async fn backfill_measurement(
     }
 }
 
-/// The media type an address carries, when that is knowable without fetching
-/// the bytes.
-///
-/// `Ok(None)` means "not yet measured": a hash permalink, which has no record at
-/// all, or a row carried over from `image_refs`, whose bytes SQL could not see
-/// at migration time. A caller that needs the answer for such an address has to
-/// fetch, which measures and backfills it once and for all.
 pub async fn peek_media_type(
     db: &LocalDb,
     project_id: &str,
@@ -980,11 +822,6 @@ pub async fn peek_media_type(
     }
 }
 
-/// An image's bytes, resolved through an `images/{n}` address.
-///
-/// An ordinal that exists but does not hold an image is refused by name rather
-/// than rendered as a broken image block, and the refusal carries the
-/// `attachments/{n}` address that does resolve it.
 pub async fn fetch_image(
     db: &LocalDb,
     project_id: &str,
@@ -1002,15 +839,6 @@ pub async fn fetch_image(
     Ok(fetched)
 }
 
-/// Every attachment minted in one scope, in ordinal order, retired rows
-/// included.
-///
-/// This is what makes an ordinal a navigable index rather than decoration: an
-/// address ending in `5` says four siblings exist, and this enumerates them so
-/// the inference is checkable instead of a guess. Ordinals are allocated as
-/// `MAX + 1` and rows are never renumbered, so the Nth address is stable for as
-/// long as the reference lives — which is why a retired row is listed as retired
-/// rather than omitted.
 pub async fn list_attachments(
     db: &LocalDb,
     project_id: &str,
@@ -1036,17 +864,7 @@ pub async fn list_attachments(
     })
 }
 
-/// Retire a reference: its address stops resolving and the reference is marked
-/// spent.
-///
-/// This does NOT delete the object, and retiring the last reference to it does
-/// not reclaim it: the private database's `cas_cache` holds a mixture of objects
-/// whose authoritative home is that database and read-through cached copies of
-/// objects whose home is a per-team broker shared with every other member, so a
-/// reference inventory computed inside one database is not authoritative over
-/// either. Reclamation is blocked on cairn/4648's global inventory. Deleting
-/// bytes on purpose is [`remove_attachment`], an authorized act against
-/// references the caller has seen.
+// WHY: Retirement cannot reclaim bytes: the private cache mixes authoritative private objects with broker copies.
 pub async fn retire_attachment(
     db: &LocalDb,
     project_id: &str,
@@ -1081,9 +899,6 @@ pub async fn retire_attachment(
     resolve_attachment(db, project_id, project_key, scope, ordinal).await
 }
 
-/// The tombstone behind a content hash, when every record of those bytes in
-/// this database is one. A live record means the bytes were attached again
-/// after the removal, which is a new act the tombstone does not speak for.
 async fn removal_of_hash(
     db: &LocalDb,
     hash: &str,
@@ -1112,7 +927,6 @@ async fn removal_of_hash(
     })
 }
 
-/// One record of a content hash, wherever in a database it was attached.
 #[derive(Debug, Clone)]
 struct HashReference {
     project_id: String,
@@ -1122,7 +936,6 @@ struct HashReference {
     retired: bool,
 }
 
-/// Every unremoved record of `hash` in one database, across all its projects.
 async fn references_to(db: &LocalDb, hash: &str) -> Result<Vec<HashReference>, AttachmentError> {
     db.query_all(
         "SELECT a.project_id, a.scope, a.scope_key, a.ordinal, a.kind, a.issue_number,
@@ -1171,36 +984,24 @@ async fn references_to(db: &LocalDb, hash: &str) -> Result<Vec<HashReference>, A
     })
 }
 
-/// Who is removing a stored object, why, and on what authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovalRequest {
-    /// The remover as a reader should see it: the operator, or a run's node.
     pub removed_by: String,
     pub reason: String,
-    /// The authorization decision that allowed it, cited on the tombstone.
     pub decision_id: Option<String>,
-    /// Remove every other live reference to the same bytes as well. Without
-    /// it, shared bytes are refused and the other references listed.
     pub include_shared: bool,
 }
 
-/// What one removal did and, as plainly, what it could not do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovalOutcome {
-    /// The address the removal was asked for.
     pub uri: String,
-    /// Every address that now shows the tombstone, the asked one first.
     pub tombstoned: Vec<String>,
-    /// The address had already been removed; nothing changed.
     pub already_removed: bool,
-    /// Whether a stored copy of the bytes was found and deleted.
     pub bytes_deleted: bool,
-    /// Copies this removal could not reach, each named.
     pub unreached: Vec<String>,
 }
 
 impl RemovalOutcome {
-    /// The outcome as the remover reads it, unreached copies included.
     pub fn summary(&self) -> String {
         if self.already_removed {
             return format!("{} was already removed; nothing changed.", self.uri);
@@ -1228,9 +1029,6 @@ impl RemovalOutcome {
     }
 }
 
-/// Copies of a removed object that no removal can reach from here, whatever
-/// store held it. Stated on every outcome because a removal that implied it
-/// had taken back what was already disclosed would be the more dangerous lie.
 pub const REMOVAL_LIMITS: &[&str] = &[
     "copies already sent to a model provider by any run that read the object; the provider's retention is outside Cairn",
     "provider session files on the machines that ran those sessions",
@@ -1239,17 +1037,11 @@ pub const REMOVAL_LIMITS: &[&str] = &[
     "freed database pages, until the database is compacted",
 ];
 
-/// What a removal would reach, settled before anything changes so a caller can
-/// refuse without asking anyone to approve it.
 #[derive(Debug, Clone)]
 pub struct RemovalPreflight {
     pub row: AttachmentRow,
-    /// The record's canonical address.
     pub uri: String,
-    /// Other live references to the same bytes.
     pub others: Vec<String>,
-    /// Retired references to the same bytes, tombstoned without being asked
-    /// about because they no longer resolve.
     pub retired: Vec<String>,
 }
 
@@ -1261,9 +1053,6 @@ fn removal_stores<'a>(db: &'a LocalDb, cache: &'a LocalDb) -> Vec<&'a LocalDb> {
     }
 }
 
-/// Resolve the record and every other reference to its bytes, refusing shared
-/// bytes the caller has not included. A record already removed resolves with
-/// its tombstone and no references, since there is nothing left to remove.
 pub async fn removal_preflight(
     db: &LocalDb,
     cache: &LocalDb,
@@ -1306,23 +1095,7 @@ pub async fn removal_preflight(
     })
 }
 
-/// Remove a stored object: delete the bytes this machine holds and leave a
-/// tombstone on every record of them, so each address answers with who
-/// removed it, when and why.
-///
-/// `db` owns the record. `cache` is the private database: on a team replica it
-/// holds this machine's read-through copy of the broker's bytes, and on a
-/// private project it is `db` itself. The private `cas_cache` mixes those
-/// cached copies with the authoritative bytes of private projects, so live
-/// references in BOTH databases are counted before anything is deleted: an
-/// identical private image must not lose its only copy to a team removal.
-///
-/// Shared bytes are refused, listing the other live references, unless the
-/// request includes them. Retired references are dead already and are
-/// tombstoned with the rest without being asked about. This is an explicit,
-/// authorized deletion, not reclamation: it deletes on purpose against
-/// references the caller has seen, and so does not wait for cairn/4648's
-/// global inventory. What it cannot reach is named in the outcome.
+// WHY: A team removal must count private references too: the shared cache may hold their only copy.
 #[allow(clippy::too_many_arguments)]
 pub async fn remove_attachment(
     db: &LocalDb,
@@ -1363,9 +1136,7 @@ pub async fn remove_attachment(
     let hash = row.content_hash.clone();
     let stores = removal_stores(db, cache);
 
-    // Tombstone by hash rather than by the rows just listed: a record of the
-    // same bytes minted while this runs is removed with them and shows the
-    // same tombstone, instead of keeping a live address to deleted bytes.
+    // WHY: Tombstone by hash so a reference minted during removal cannot point to deleted bytes.
     let now = chrono::Utc::now().timestamp();
     for store in &stores {
         store
@@ -1501,8 +1272,6 @@ mod tests {
         assert_eq!(stored.byte_size, 8);
     }
 
-    /// Images and files share one sequence per scope, and the three scopes count
-    /// independently.
     #[tokio::test]
     async fn ordinals_advance_per_scope_independently() {
         let (_dir, db) = seeded_db().await;
@@ -1514,10 +1283,7 @@ mod tests {
         let projectwide = store(&db, AttachmentAnchor::Project, png(), "a.png").await;
 
         assert_eq!(first.uri, "cairn://p/cairn/7/images/1");
-        // Identical bytes mint a SECOND reference to the one deduped object: a
-        // reference records an act of attaching, not a distinct object.
         assert_eq!(second.uri, "cairn://p/cairn/7/images/2");
-        // One sequence, whatever the kind.
         assert_eq!(file.uri, "cairn://p/cairn/7/attachments/3");
         assert_eq!(other_issue.uri, "cairn://p/cairn/8/images/1");
         assert_eq!(thread.uri, "cairn://p/cairn/harness/images/1");
@@ -1541,9 +1307,6 @@ mod tests {
         }
     }
 
-    /// Transcripts and message bodies written before scoped addresses existed
-    /// carry the hash form and cannot be rewritten, so it resolves with no
-    /// reference row.
     #[tokio::test]
     async fn a_legacy_hash_uri_still_resolves_as_a_permalink() {
         let (_dir, db) = seeded_db().await;
@@ -1565,7 +1328,6 @@ mod tests {
             resolve_attachment(&db, "p", "cairn", &AttachmentScopeRef::Project, 4).await,
             Err(AttachmentError::Unregistered { .. })
         ));
-        // A thread that does not exist is unregistered, not an empty scope.
         assert!(matches!(
             resolve_attachment(
                 &db,
@@ -1641,8 +1403,6 @@ mod tests {
         );
     }
 
-    /// The ordinal is only a navigable index if the collection it indexes is
-    /// real: dense from 1, in order, and per-scope.
     #[tokio::test]
     async fn a_scope_enumerates_its_attachments_densely_from_one() {
         let (_dir, db) = seeded_db().await;
@@ -1683,8 +1443,6 @@ mod tests {
         );
     }
 
-    /// An agent may construct a sibling's address instead of looking it up,
-    /// which is only safe while the Nth address keeps naming the Nth object.
     #[tokio::test]
     async fn a_constructed_sibling_address_resolves_to_that_sibling() {
         let (_dir, db) = seeded_db().await;
@@ -1692,7 +1450,6 @@ mod tests {
         let csv = b"x,y\n1,2\n".to_vec();
         store(&db, AttachmentAnchor::Issue(444), csv.clone(), "d.csv").await;
 
-        // Built by hand from the collection URI, never returned by a lookup.
         let constructed = format!(
             "{}/2",
             cairn_uri::build_project_attachments_uri("cairn", &AttachmentScopeRef::Issue(444))
@@ -1718,9 +1475,6 @@ mod tests {
         );
     }
 
-    /// The `images/{n}` spelling is a claim about the row's kind, so a row that
-    /// is not an image is refused by name rather than rendered as a broken
-    /// image — and the refusal carries the address that does resolve it.
     #[tokio::test]
     async fn an_image_address_refuses_a_non_image_and_names_the_one_that_works() {
         let (_dir, db) = seeded_db().await;
@@ -1781,8 +1535,6 @@ mod tests {
         assert_eq!(escaped.file_name, "passwd");
     }
 
-    /// The declared type is recorded and never consulted: what the bytes are is
-    /// what the bytes say.
     #[test]
     fn media_type_is_measured_from_bytes_not_claimed_by_a_name() {
         assert_eq!(measure_media_type(&png(), "notes.txt"), "image/png");
@@ -1806,7 +1558,6 @@ mod tests {
     fn audio_is_measured_from_its_container_signature() {
         let id3 = b"ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64";
         assert_eq!(measure_media_type(id3, "clip.bin"), "audio/mpeg");
-        // MPEG-1 and MPEG-2 Layer III frames with no tag in front.
         let frame = [0xFFu8, 0xFB, 0x90, 0x64, 0x00, 0x00];
         assert_eq!(measure_media_type(&frame, "clip"), "audio/mpeg");
         let frame = [0xFFu8, 0xF3, 0x64, 0xC4, 0x00, 0x00];
@@ -1825,9 +1576,6 @@ mod tests {
         );
     }
 
-    /// The audio signatures are narrow enough not to claim neighbours: JPEG's
-    /// `FF D8 FF` stays an image, a UTF-16LE byte order mark is not an MPEG
-    /// frame, and text that merely begins with the letters `ID3` stays text.
     #[test]
     fn audio_signatures_do_not_claim_neighbouring_bytes() {
         assert_eq!(
@@ -1851,28 +1599,22 @@ mod tests {
         assert_eq!(sanitize_attachment_name("a b;rm -rf.txt"), "a_b_rm_-rf.txt");
     }
 
-    /// The scope discriminator and its typed projections cannot disagree.
     #[tokio::test]
     async fn the_scope_check_rejects_every_mismatched_combination() {
         let (_dir, db) = seeded_db().await;
         for sql in [
-            // A thread-scoped row carrying an issue number.
             "INSERT INTO attachments (project_id, scope, scope_key, issue_number, thread_id,
                  ordinal, content_hash, kind, file_name, created_at)
              VALUES ('p','thread','t1',7,'t1',1,'h','file','f',1)",
-            // An issue-scoped row whose key disagrees with its number.
             "INSERT INTO attachments (project_id, scope, scope_key, issue_number,
                  ordinal, content_hash, kind, file_name, created_at)
              VALUES ('p','issue','9',7,1,'h','file','f',1)",
-            // A project-scoped row with a non-empty key.
             "INSERT INTO attachments (project_id, scope, scope_key,
                  ordinal, content_hash, kind, file_name, created_at)
              VALUES ('p','project','7',1,'h','file','f',1)",
-            // A scope the discriminator does not admit.
             "INSERT INTO attachments (project_id, scope, scope_key,
                  ordinal, content_hash, kind, file_name, created_at)
              VALUES ('p','node','',1,'h','file','f',1)",
-            // A kind the discriminator does not admit.
             "INSERT INTO attachments (project_id, scope, scope_key,
                  ordinal, content_hash, kind, file_name, created_at)
              VALUES ('p','project','',1,'h','video','f',1)",
@@ -1913,8 +1655,6 @@ mod tests {
         }
     }
 
-    /// A thread's attachments are the thread's: they go when it goes, and
-    /// nothing else moves.
     #[tokio::test]
     async fn deleting_a_thread_takes_only_its_own_attachments() {
         let (_dir, db) = seeded_db().await;
@@ -1952,8 +1692,6 @@ mod tests {
         }
     }
 
-    /// The bytes are gone and every spelling of the address, the content-hash
-    /// permalink old transcripts carry included, answers with the tombstone.
     #[tokio::test]
     async fn removing_an_object_deletes_its_bytes_and_every_address_shows_the_tombstone() {
         let (_dir, db) = seeded_db().await;
@@ -2025,9 +1763,6 @@ mod tests {
         );
     }
 
-    /// Content addressing shares bytes. Another live reference is refused by
-    /// name and nothing changes; included, every reference is removed. A
-    /// retired reference already resolves nothing and is never asked about.
     #[tokio::test]
     async fn shared_bytes_are_refused_with_their_references_unless_included() {
         let (_dir, db) = seeded_db().await;
@@ -2118,8 +1853,6 @@ mod tests {
         );
     }
 
-    /// Retirement spends the reference. It does not, and must not, touch the
-    /// object: reclamation needs an inventory no single database can compute.
     #[tokio::test]
     async fn retiring_a_reference_stops_the_address_and_keeps_the_object() {
         let (_dir, db) = seeded_db().await;
@@ -2135,7 +1868,6 @@ mod tests {
             Err(AttachmentError::Retired { .. })
         ));
 
-        // The record is still enumerable, and the bytes are still there.
         let rows = list_attachments(&db, "p", &AttachmentScopeRef::Issue(1))
             .await
             .unwrap();

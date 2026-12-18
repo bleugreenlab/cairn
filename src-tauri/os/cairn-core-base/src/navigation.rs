@@ -1,5 +1,3 @@
-//! Compact navigation reads over the databases this runner can currently read.
-//! A database handle is an authority; project rows in a different scope are not.
 use crate::db::DbState;
 use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::models::SearchFilters;
@@ -55,15 +53,11 @@ pub struct NavigationMetadataResult {
     pub match_rank: i32,
 }
 
-/// Scope index retrieval BEFORE its result limit.
 pub async fn project_authority(db: &LocalDb) -> Result<Vec<String>, DbError> {
     db.query_all("SELECT id FROM projects ORDER BY id", (), |row| row.text(0))
         .await
 }
 
-/// Bounded metadata discovery, with no status or recency exclusion. The existing
-/// title index contributes forgiving text matches; live SQL metadata supplies
-/// identifiers, partial paths and thread fields absent from the content index.
 pub async fn search_navigation_metadata(
     dbs: &DbState,
     query: &str,

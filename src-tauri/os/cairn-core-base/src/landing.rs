@@ -1,47 +1,24 @@
-//! Publication records and store-native proofs of landed node ranges.
-
 use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
-/// What one fast-forward publication puts on the target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "PublicationWire")]
 pub struct Publication {
     pub target_branch: String,
-    /// What origin's target held when the publication was leased: the old
-    /// value the remote update expects, and where recovery's proof stops.
     pub expected_old: String,
-    /// What the store's target held: the exact commit the landing was
-    /// prepared, bound and validated on, and the old value of the store's own
-    /// target compare-and-swap. It differs from `expected_old` when the store
-    /// holds target commits origin does not (an integration branch's
-    /// unpublished or rewritten commits); on the default branch they are equal.
     pub target_before: String,
     pub landing_commit: String,
     pub landing_tree: String,
     pub source_branch: String,
-    /// The exact prepared source head the landing was validated from.
     pub source_before: String,
-    /// The commit the source bookmark is moved to once the target accepts the
-    /// publication (the landing commit, for a squash the store re-points the
-    /// source onto). This is what the record names for branch cleanup.
     pub source_after: String,
-    /// How the landing commit relates to the expected old target. Intents
-    /// journaled before this field existed are squashes.
     #[serde(default)]
     pub shape: PublicationShape,
-    /// A [`PublicationShape::Merge`]'s second parent: the upstream commit the
-    /// merge takes in. Every other shape has none, and a merge intent without
-    /// it is never recognised as landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_parent: Option<String>,
 }
 
-/// A journaled publication as written. Intents journaled before
-/// `target_before` existed were prepared on the target origin held, so it
-/// falls back to `expected_old`; before `shape`, every publication was a
-/// squash.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicationWire {
@@ -79,31 +56,17 @@ impl From<PublicationWire> for Publication {
     }
 }
 
-/// How a publication's landing commit sits on the expected old target, which
-/// decides how recovery recognises it in origin's history.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PublicationShape {
-    /// One commit whose only parent is the expected old target, with the
-    /// validated tree.
     #[default]
     Squash,
-    /// The prepared head itself: the owner's own commits above the expected
-    /// old target, preserved (an integration-branch child landing, or a fork
-    /// that is only behind upstream taking upstream's tip).
     FastForward,
-    /// One commit whose first parent is the expected old target and whose
-    /// second is [`Publication::merge_parent`], upstream's commit, with the
-    /// validated tree: a fork's default branch taking upstream in. Only an
-    /// upstream sync lands this shape.
     Merge,
-    /// A sealed merge-queue chain, recognised by exact landing ancestry.
     Chain,
 }
 
-/// The `executing` event's detail. `publication` must stay its first and only
-/// key in legacy records; it remains first when routing and issue-generation
-/// metadata follows, because journal queries recognise that prefix.
+// WHY: Journal queries recognize the serialized publication prefix; keep publication first.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicationDetail {
@@ -112,26 +75,16 @@ pub struct PublicationDetail {
     pub local: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_generation: Option<i64>,
-    /// Whether the trusted preview policy matched the diff this publication
-    /// lands (`previews::relevance::for_landing`): a fact for the adoption
-    /// metric's denominator, never a condition the landing checked. Intents
-    /// journaled before it existed, or whose diff could not be judged, omit
-    /// it and stay unknown rather than not-relevant. Intents journaled while
-    /// previews held merges spelled it `previewRequired`.
     #[serde(
         default,
         alias = "previewRequired",
         skip_serializing_if = "Option::is_none"
     )]
     pub preview_relevant: Option<bool>,
-    /// An operator request's intent: who landed it, in place of a merge
-    /// request. The journal writes it as the last key (`merge::journal_detail`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<JournalSubject>,
 }
 
-/// The `subject` key of the journal rows of a landing no merge request owns:
-/// an operator request's, or an upstream sync's (`merge::ownerless_subject`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalSubject {
@@ -139,13 +92,10 @@ pub struct JournalSubject {
     pub operator_request: Option<OperatorRequestSubject>,
     #[serde(default)]
     pub upstream_sync: Option<OperatorRequestSubject>,
-    /// The publication of a sealed merge-queue batch, named by its source pin.
     #[serde(default)]
     pub merge_queue_batch: Option<OperatorRequestSubject>,
 }
 
-/// The ownerless attempt a journal row belongs to: an operator request's, or
-/// an upstream sync's, each by the same four facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorRequestSubject {
@@ -189,7 +139,6 @@ pub struct NodeLandingRange {
     pub tip: String,
     pub target: String,
     pub source: String,
-    /// The source bookmark that was consumed, even if it was not moved.
     pub source_tip: Option<String>,
 }
 
@@ -211,9 +160,6 @@ pub enum NodeLanding {
     Proved(NodeLandingRange),
 }
 
-/// The target delta of an accepted landing, unless the caller supplied a new
-/// live tip. An error means a landing cannot be proved. A journal entry is
-/// evidence only if it names the exact recorded merged commit.
 pub async fn recorded_node_landing_range(
     db: &LocalDb,
     job_id: &str,

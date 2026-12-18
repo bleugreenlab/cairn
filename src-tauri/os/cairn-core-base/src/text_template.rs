@@ -1,4 +1,3 @@
-//! Single-pass placeholders shared by Response prompts and route sink bodies.
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq)]

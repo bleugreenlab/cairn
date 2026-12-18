@@ -1,11 +1,3 @@
-//! Inline browser (Slice A) persistence and the plain-data command channel.
-//!
-//! This module is Tauri-free. It owns the durable `job_browsers` mirror of a
-//! native webview pane and uses the shared [`BrowserCommand`] protocol to bridge core
-//! dispatch/teardown to the app-side `BrowserRegistry` (which holds the live
-//! `Webview` handles — a Tauri type that cannot live in cairn-core). The row is
-//! the readable mirror; the live webview is the volatile native layer.
-
 pub use cairn_common::desktop_protocol::{BrowserCommand, NavPhase};
 use std::time::Duration;
 
@@ -15,9 +7,6 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::storage::{DbResult, LocalDb, RowExt};
 
-/// The durable mirror of a native webview pane. No run_id/session_id/exit_code/
-/// command — those are PTY concepts. `webview_label` identifies the current
-/// webview generation and is used as the `BrowserRegistry` key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobBrowser {
     pub id: String,
@@ -30,12 +19,6 @@ pub struct JobBrowser {
     pub status: String,
     pub created_at: i64,
     pub closed_at: Option<i64>,
-    /// Wall-clock of the last USER-initiated activation (create/navigate/focus).
-    /// A non-NULL value is the load-bearing signal that a HUMAN activated this
-    /// pane: only such rows are focus-following candidates for the bare/default
-    /// browser URI. `None` means "never user-activated" — covering both rows
-    /// predating the column and agent-created rows — and is deliberately never
-    /// set by agent reads/actions or by generic storage insertion.
     pub last_active_at: Option<i64>,
 }
 
@@ -46,8 +29,6 @@ fn fresh_webview_label(browser_id: &str) -> String {
     format!("browser:{browser_id}:{}", uuid::Uuid::new_v4())
 }
 
-/// The owning scope of a browser: a job (node/task browsers) or a project
-/// (the user's own persistent project browsers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserScope {
     Job(String),
@@ -55,9 +36,6 @@ pub enum BrowserScope {
 }
 
 impl JobBrowser {
-    /// Build a fresh open browser row for a scope. The browser id remains durable,
-    /// while the webview label includes an opaque generation that rotates on
-    /// reopen so late events from a destroyed page can be rejected.
     pub fn new(scope: &BrowserScope, slug: &str, url: Option<String>, now: i64) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
         let webview_label = fresh_webview_label(&id);
@@ -76,12 +54,7 @@ impl JobBrowser {
             status: STATUS_OPEN.to_string(),
             created_at: now,
             closed_at: None,
-            // Storage-level construction does NOT imply user activation: this
-            // constructor backs `ensure_open_browser`, which agent reads/actions
-            // call to materialize a missing row. Stamping here would let an agent
-            // create steal the focus-following alias from the user's active tab.
-            // The user-facing create/navigate/focus paths stamp explicitly via
-            // `touch_browser_active`.
+            // WHY: Agent-driven creation must not take the user's focus-following alias.
             last_active_at: None,
         }
     }
@@ -233,18 +206,6 @@ pub async fn find_browser_by_scope_and_slug(
     .map_err(|error| error.to_string())
 }
 
-/// Find the most-recently USER-active OPEN browser in a scope, if any. Only rows
-/// with a non-NULL `last_active_at` — ones a human actually activated — are
-/// candidates; ties break by `created_at`. This is the focus-following lookup
-/// behind the bare/default `cairn:~/browser` resource: it lands the agent on the
-/// tab the user is looking at.
-///
-/// The `IS NOT NULL` filter is what makes focus-following safe alongside agent
-/// activity. Agent-created rows (and rows predating the column) carry NULL and
-/// are never picked, so an agent reading or creating an explicit missing browser
-/// can't outrank the user's active tab. When no user-activated row exists the
-/// caller falls back to the literal `default` slug — no worse than the prior
-/// always-default behavior, and self-healing the moment the user activates a tab.
 pub async fn find_most_recently_active_open_browser(
     db: &LocalDb,
     scope: BrowserScope,
@@ -275,9 +236,6 @@ pub async fn find_most_recently_active_open_browser(
     .map_err(|error| error.to_string())
 }
 
-/// Stamp a browser's `last_active_at`. Called only from USER-initiated paths
-/// (pane create/focus, URL-bar navigate) so focus-following resolution reflects
-/// the user's attention; agent reads/actions never call this.
 pub async fn touch_browser_active(db: &LocalDb, id: &str, now: i64) -> Result<(), String> {
     let id = id.to_string();
     db.write(|conn| {
@@ -295,19 +253,6 @@ pub async fn touch_browser_active(db: &LocalDb, id: &str, now: i64) -> Result<()
     .map_err(|error| error.to_string())
 }
 
-/// Atomically ensure an OPEN browser row exists for `(scope, slug)`, returning
-/// the resolved row plus whether it was newly inserted (so callers can pick the
-/// right db-change action). This is the zero-ceremony primitive behind the
-/// always-works contract: it never errors on an existing slug.
-///
-/// The whole find-or-reopen-or-insert runs inside ONE `db.write` transaction.
-/// Concurrent ensures for the same default slug (an agent read, the user pane,
-/// and the startup reconcile can all race after a restart) therefore converge on
-/// a single row: the loser's commit hits a write-write conflict, retries, and on
-/// retry its fresh snapshot sees the committed row and takes the reuse branch.
-/// The per-scope unique indexes (one row per scope+slug across all statuses) are
-/// the storage-level backstop. When `url` is `Some` it overwrites the stored
-/// url; when `None` the existing url is preserved.
 pub async fn ensure_open_browser(
     db: &LocalDb,
     scope: BrowserScope,
@@ -346,9 +291,6 @@ pub async fn ensure_open_browser(
                     } else {
                         browser.webview_label.clone()
                     };
-                    // Reopen-if-closed and overwrite-url-if-given in one UPDATE so
-                    // the result is open regardless of the row's prior status. A
-                    // reopened browser receives a new webview generation label.
                     conn.execute(
                         "UPDATE job_browsers
                          SET status = ?1, closed_at = NULL, url = COALESCE(?2, url), webview_label = ?3
@@ -403,8 +345,6 @@ pub async fn ensure_open_browser(
     .map_err(|error| error.to_string())
 }
 
-/// Update the live url/title/status of a browser row from the app-side
-/// navigation handlers. Each argument is `None` to leave that column untouched.
 pub async fn update_browser_url_title(
     db: &LocalDb,
     id: &str,
@@ -440,7 +380,6 @@ pub async fn update_browser_url_title(
     .map_err(|error| error.to_string())
 }
 
-/// Mark a browser closed (keeps the row, sets status + closed_at).
 pub async fn mark_browser_closed(db: &LocalDb, id: &str, now: i64) -> Result<(), String> {
     let id = id.to_string();
     db.write(|conn| {
@@ -458,7 +397,6 @@ pub async fn mark_browser_closed(db: &LocalDb, id: &str, now: i64) -> Result<(),
     .map_err(|error| error.to_string())
 }
 
-/// Delete a browser row outright (used by teardown).
 pub async fn delete_browser(db: &LocalDb, id: &str) -> Result<(), String> {
     let id = id.to_string();
     db.write(|conn| {
@@ -476,8 +414,6 @@ pub async fn delete_browser(db: &LocalDb, id: &str) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// All open node-scoped browsers for the given jobs (used by execution teardown
-/// to close their live webviews and delete the rows).
 pub async fn list_running_browsers_for_jobs(
     db: &LocalDb,
     job_ids: &[String],
@@ -512,8 +448,6 @@ pub async fn list_running_browsers_for_jobs(
     .map_err(|error| error.to_string())
 }
 
-/// Open node-scoped browsers whose job has ended (complete, failed or
-/// cancelled). These are what [`close_browsers_of_ended_jobs`] retires.
 pub async fn list_open_browsers_of_ended_jobs(db: &LocalDb) -> Result<Vec<JobBrowser>, String> {
     db.read(|conn| {
         Box::pin(async move {
@@ -534,10 +468,6 @@ pub async fn list_open_browsers_of_ended_jobs(db: &LocalDb) -> Result<Vec<JobBro
     .map_err(|error| error.to_string())
 }
 
-/// Drop a browser's runtime state: its network capture archive and, through the
-/// command channel, its native webview if the desktop has one. The row is the
-/// caller's to close or delete. On hosts without a webview layer only the
-/// archive is cleared.
 pub fn release_live_browser(
     network: &crate::browser_network::BrowserNetworkArchive,
     command_tx: Option<&BrowserCommandTx>,
@@ -552,20 +482,6 @@ pub fn release_live_browser(
     }
 }
 
-/// Close every open browser whose job has ended: release its webview and mark
-/// the row closed. Returns how many were closed.
-///
-/// This is the browser lifecycle rule for node-scoped browsers: a job's
-/// browsers live as long as the job is live. Idle and blocked jobs keep theirs,
-/// because they resume and their agent or the operator may still be looking at
-/// the page; with webviews opened lazily an open row costs nothing until
-/// something views or reads it. The row is closed rather than deleted so the
-/// stored URL survives: a resumed job's next write to the browser reopens it
-/// there (`ensure_open_browser`). Issue resolution and archive still delete the
-/// rows outright (`execution::teardown`).
-///
-/// The same pass serves as the start-up reconcile for rows that outlived their
-/// job before this rule existed, or whose end no hint reached.
 pub async fn close_browsers_of_ended_jobs(
     local: &LocalDb,
     network: &crate::browser_network::BrowserNetworkArchive,
@@ -588,7 +504,6 @@ pub async fn close_browsers_of_ended_jobs(
     Ok(ended.len())
 }
 
-/// Delete every browser row owned by the given jobs.
 pub async fn delete_all_browser_rows_for_jobs(
     db: &LocalDb,
     job_ids: &[String],
@@ -617,12 +532,6 @@ pub async fn delete_all_browser_rows_for_jobs(
     .map_err(|error| error.to_string())
 }
 
-/// A navigation lifecycle event for a live browser webview. Broadcast so a
-/// cairn-core action can await a REAL navigation (click nav-confirmation,
-/// `waitForNavigation`/`waitForLoad`) rather than guess from a fixed delay.
-/// Plain data (no Tauri types), so it is safe to publish from the app handlers
-/// and await in core. The app's nav/page-load closures publish; the interaction
-/// path subscribes before triggering so a fast nav cannot race the awaiter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserNavEvent {
     pub browser_id: String,
@@ -630,13 +539,8 @@ pub struct BrowserNavEvent {
     pub phase: NavPhase,
 }
 
-/// Sender half of the browser command channel. The app owns the receiver and
-/// drains it into its `BrowserRegistry`.
 pub type BrowserCommandTx = tokio::sync::mpsc::UnboundedSender<BrowserCommand>;
 
-/// The extraction format for a [`BridgeRequest::Extract`]. `Markdown` serializes
-/// the live DOM (`outerHTML`) for host-side htmd conversion; `Text` returns the
-/// browser-computed `innerText` unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BridgeFormat {
@@ -644,12 +548,6 @@ pub enum BridgeFormat {
     Text,
 }
 
-/// Rich per-element descriptor captured by the content script's `describeElement`
-/// at author time. The host is a pass-through: it carries these on the wire when
-/// pushing the annotation set to the page. The descriptor is what lets the agent
-/// identify the exact element ("the Sign In button in the top nav") when the
-/// annotation is delivered inside the chat message (serialized alongside the
-/// comment). Unknown JS fields (e.g. `rect`) are ignored on the way in.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationMeta {
@@ -671,21 +569,14 @@ pub struct AnnotationMeta {
     pub input_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     has_value: Option<bool>,
-    /// A `<select>`'s option labels (capped page-side). Present so an agent can
-    /// see what `select` may be given without reading the whole page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
-    /// The `<select>`'s currently selected option label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_hint: Option<String>,
 }
 
-/// One annotation pushed host->page for rendering (and accepted as a Tauri
-/// command arg from the frontend store). The durable record lives in the app
-/// webview's localStorage; this is the projection the live page needs to draw
-/// the highlight + numbered marker and to re-resolve the anchor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationWire {
@@ -698,17 +589,12 @@ pub struct AnnotationWire {
     meta: AnnotationMeta,
 }
 
-/// A typed bridge request. Serializes to the JSON the injected content script
-/// dispatches on; `kind` is the discriminant for its single entrypoint. Built
-/// host-side so callers never hand-format the wire JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum BridgeRequest {
-    /// Read live page content. `markdown` returns `outerHTML` (converted to
-    /// markdown host-side); `text` returns `innerText`.
-    Extract { format: BridgeFormat },
-    /// Click an element resolved by CSS `selector`, visible `text`, or a
-    /// `handle` (ref from a `ListInteractive` read, resolved via the anchor).
+    Extract {
+        format: BridgeFormat,
+    },
     Click {
         #[serde(skip_serializing_if = "Option::is_none")]
         selector: Option<String>,
@@ -717,7 +603,6 @@ pub enum BridgeRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         handle: Option<String>,
     },
-    /// Set the value of an input/textarea/contenteditable; optionally submit.
     Type {
         #[serde(skip_serializing_if = "Option::is_none")]
         selector: Option<String>,
@@ -729,8 +614,6 @@ pub enum BridgeRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         submit: Option<bool>,
     },
-    /// Choose an option in a native `<select>`, matching `value` against option
-    /// values then labels. Custom (non-`<select>`) dropdowns are click-driven.
     Select {
         #[serde(skip_serializing_if = "Option::is_none")]
         selector: Option<String>,
@@ -740,9 +623,6 @@ pub enum BridgeRequest {
         handle: Option<String>,
         value: String,
     },
-    /// Drag one element onto another. The destination reuses the same three
-    /// locator shapes under a `to` prefix. `mode` picks the event family
-    /// (`auto` infers from `draggable`), `steps`/`delay_ms` pace the movement.
     Drag {
         #[serde(skip_serializing_if = "Option::is_none")]
         selector: Option<String>,
@@ -763,8 +643,6 @@ pub enum BridgeRequest {
         #[serde(rename = "delayMs", skip_serializing_if = "Option::is_none")]
         delay_ms: Option<u64>,
     },
-    /// Scroll: `scrollIntoView` for a selector/text/handle, or window scroll via
-    /// `to` (top|bottom) or a `by` pixel delta.
     Scroll {
         #[serde(skip_serializing_if = "Option::is_none")]
         selector: Option<String>,
@@ -777,47 +655,29 @@ pub enum BridgeRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         by: Option<i64>,
     },
-    /// Poll for `selector` up to `timeout_ms` milliseconds.
     WaitFor {
         selector: String,
         #[serde(rename = "timeoutMs")]
         timeout_ms: u64,
     },
-    /// Toggle in-page annotate (element-pick) mode. Enabling arms the content
-    /// script's pick handler + authoring pill and carries the per-session
-    /// authoring `token` the page must echo on every annotation event — the host
-    /// rejects events whose token does not match the one it minted for this pane,
-    /// so untrusted page JS cannot forge user-authored annotations. Disabling
-    /// tears the UI down (token omitted).
     SetAnnotateMode {
         enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         token: Option<String>,
     },
-    /// Push the URL-matching annotation set so the page (re)renders the highlight
-    /// + numbered markers, re-resolving each anchor (selector then text).
-    RenderAnnotations { annotations: Vec<AnnotationWire> },
-    /// Return the page's captured console ring buffer (oldest first), capped to
-    /// the most recent `limit` entries when given.
+    RenderAnnotations {
+        annotations: Vec<AnnotationWire>,
+    },
     GetConsole {
         #[serde(skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
-    /// List the page's actionable elements, each with an ordinal handle, a
-    /// durable selector+snippet anchor, and a descriptor. Caps to `limit`
-    /// (default 200 page-side).
     ListInteractive {
         #[serde(skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
 }
 
-/// One actionable element from a [`BridgeRequest::ListInteractive`] read: an
-/// ordinal handle (`ref`, e.g. `"e7"`) plus the durable anchor (selector +
-/// snippet) and the rich descriptor. The handle resolves back through the
-/// shared anchor ladder when used as a click/type/scroll locator. Reuses
-/// [`AnnotationMeta`] verbatim — one descriptor type for annotations and
-/// interaction alike.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InteractiveElement {
@@ -829,9 +689,6 @@ pub struct InteractiveElement {
     pub meta: AnnotationMeta,
 }
 
-/// One captured console entry from the page's ring buffer. `ts` is the
-/// `Date.now()` epoch-millis timestamp of the call; `stack` is present for
-/// uncaught errors and unhandled rejections.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleEntry {
@@ -842,19 +699,14 @@ pub struct ConsoleEntry {
     pub stack: Option<String>,
 }
 
-/// The result the content script posts back over IPC, parsed from the
-/// `browser_bridge_message` payload string. All fields are optional so a partial
-/// or error result still deserializes.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BridgeResponse {
     #[serde(default)]
     pub ok: bool,
     #[serde(default)]
     pub error: Option<String>,
-    /// Extracted page content (`outerHTML` for markdown, `innerText` for text).
     #[serde(default)]
     pub content: Option<String>,
-    /// `"html"` or `"text"` — how `content` should be treated host-side.
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
@@ -863,30 +715,18 @@ pub struct BridgeResponse {
     pub found: Option<bool>,
     #[serde(default, rename = "timedOut")]
     pub timed_out: Option<bool>,
-    /// Captured console entries for a `GetConsole` request.
     #[serde(default)]
     pub logs: Option<Vec<ConsoleEntry>>,
-    /// Actionable elements for a `ListInteractive` request.
     #[serde(default)]
     pub elements: Option<Vec<InteractiveElement>>,
-    /// The event family a `Drag` actually used (`html5` or `pointer`).
     #[serde(default)]
     pub mode: Option<String>,
-    /// Whether an HTML5 drop target accepted the payload (a `dragover` handler
-    /// called `preventDefault`). `None` on the pointer path, which has no
-    /// equivalent signal.
     #[serde(default)]
     pub accepted: Option<bool>,
-    /// The option label a `Select` landed on.
     #[serde(default)]
     pub label: Option<String>,
 }
 
-/// RAII bracket around a content-script bridge round-trip. Sends
-/// [`BrowserCommand::BeginRenderPriming`] on construction and
-/// [`BrowserCommand::EndRenderPriming`] on drop, so the off-screen render hold is
-/// released on every exit path of [`dispatch_browser_bridge`] — a leaked Begin
-/// would keep a hidden webview rendering off-screen indefinitely.
 pub struct RenderPrimingGuard<'a> {
     tx: &'a BrowserCommandTx,
     id: String,
@@ -910,12 +750,6 @@ impl Drop for RenderPrimingGuard<'_> {
     }
 }
 
-/// Send a typed [`BridgeRequest`] to a live browser webview and await the
-/// matching response (keyed by a freshly generated request id). The single
-/// round-trip implementation: the resource read path and the Tauri app's
-/// frontend-driven bridge commands both call here. Subscribe BEFORE sending so a
-/// fast page reply cannot race the awaiter. Errors cleanly when no webview layer
-/// is wired (headless/server) or the page does not reply within `timeout`.
 pub async fn dispatch_browser_bridge(
     command_tx: Option<&BrowserCommandTx>,
     responses: &tokio::sync::broadcast::Sender<(String, String)>,
@@ -929,11 +763,7 @@ pub async fn dispatch_browser_bridge(
         .map_err(|error| format!("failed to encode bridge request: {error}"))?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut rx = responses.subscribe();
-    // Hold the webview realized off-screen for the whole round-trip so a
-    // backgrounded pane still pumps frames and the page can `postResult`. The
-    // guard's Drop emits EndRenderPriming on every exit path below (success,
-    // page error, timeout, channel close, parse error) so the hold can't leak.
-    // Begin is sent before Bridge; the in-order drain lands the realize first.
+    // WHY: A background pane needs an offscreen render hold to pump frames and reply. The host drains Begin before Bridge.
     let _priming = RenderPrimingGuard::begin(tx, browser_id);
     tx.send(BrowserCommand::Bridge {
         id: browser_id.to_string(),
@@ -962,8 +792,6 @@ pub async fn dispatch_browser_bridge(
         .map_err(|error| format!("invalid bridge response from page: {error}"))
 }
 
-/// Await the reply the host publishes on the reqId-keyed broadcast for
-/// `request_id`, from a subscription the caller made before sending.
 async fn await_host_reply(
     rx: &mut tokio::sync::broadcast::Receiver<(String, String)>,
     request_id: &str,
@@ -983,12 +811,6 @@ async fn await_host_reply(
     .ok()
 }
 
-/// Send an `OpenForRead` and await the host's ack, so the caller knows the
-/// webview is registered and (for a fresh create) its loading flag is set
-/// before it samples readiness, primes, bridges or captures: a bare `Open`
-/// only queues the main-thread creation. An id with no live webview creates
-/// one, offscreen and hidden, loading `url`. Best-effort: returns on ack, on
-/// `ack_timeout`, or at once when no webview layer is wired (headless/server).
 pub async fn open_webview_for_read(
     command_tx: Option<&BrowserCommandTx>,
     responses: &tokio::sync::broadcast::Sender<(String, String)>,
@@ -1016,12 +838,6 @@ pub async fn open_webview_for_read(
     let _ = await_host_reply(&mut rx, &request_id, ack_timeout).await;
 }
 
-/// Await the next navigation event for `browser_id` up to `timeout`, draining a
-/// subscription the caller created BEFORE the triggering action (so a fast nav
-/// cannot race the awaiter). Returns the new url, or `None` on timeout/channel
-/// close. When `require_finished`, only a `Finished`-phase event resolves it
-/// (waitForLoad); otherwise the first Started OR Finished resolves it (click
-/// nav-confirmation / waitForNavigation).
 pub async fn await_browser_nav(
     rx: &mut tokio::sync::broadcast::Receiver<BrowserNavEvent>,
     browser_id: &str,
@@ -1048,8 +864,6 @@ pub async fn await_browser_nav(
     .flatten()
 }
 
-/// The host's reply to a [`BrowserCommand::Capture`], parsed from the
-/// reqId-keyed payload string. `data_b64` carries the PNG on success.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct CaptureReply {
     #[serde(default)]
@@ -1060,12 +874,6 @@ struct CaptureReply {
     error: Option<String>,
 }
 
-/// Request a native screenshot of a live browser webview and await the matching
-/// reply (keyed by a freshly generated request id). The producer is the host's
-/// snapshot completion handler rather than the page content script, so it works
-/// on `about:blank`, on pages where the content script is blocked, and on a
-/// hidden webview (the host realizes it off-screen for the snapshot). Returns
-/// the base64 PNG. Errors cleanly when no webview layer is wired.
 pub async fn capture_browser_png(
     command_tx: Option<&BrowserCommandTx>,
     responses: &tokio::sync::broadcast::Sender<(String, String)>,
@@ -1102,45 +910,28 @@ pub async fn capture_browser_png(
     }
 }
 
-/// How long past its render budget a rendered fetch waits for the desktop: the
-/// round trip, and the extraction the desktop runs even once the budget is
-/// spent.
+// WHY: The desktop extracts after the render budget expires; leave time for extraction and the round trip.
 const RENDER_GRACE: Duration = Duration::from_secs(3);
 
-/// The least budget worth sending. A render that waited this close to its
-/// deadline for a slot gives up instead of rendering a page it cannot settle.
 const MIN_RENDER_BUDGET: Duration = Duration::from_secs(2);
 
-/// Renders in flight from this orchestrator, matching the desktop pool's two
-/// slots, so a third waits here, within its own deadline, rather than being
-/// refused as busy by the desktop.
+// WHY: Match the desktop pool's two slots so extra callers wait within their deadline instead of being refused.
 static RENDER_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
 
-/// Why a page is being rendered, which sets how long the render may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderFor<'a> {
-    /// A client-rendered shell.
     Shell,
-    /// A bot check, with its page's title: the page is not settled while it
-    /// still carries that title (see [`BrowserCommand::RenderPage`]).
     Challenge { title: Option<&'a str> },
 }
 
-/// How long a shell's render may spend loading and settling. It covers a cold
-/// start, the page load and a framework's data fetches: measured (12-02) on
-/// crates.io, bsky.app, hn.algolia.com and excalidraw.com, load and settle took
-/// 1.4 to 3.1 s. Anything longer makes a read feel hung.
+// WHY: Measured cold shell loads and data fetches settle in 1.4–3.1s.
 const SHELL_RENDER_CAP: Duration = Duration::from_secs(10);
 
-/// How long a bot check's render may take. Cloudflare's non-interactive
-/// challenge cleared in 9.9 and 13.4 s on two Stack Overflow questions (12-02,
-/// the second after reloading itself twice); under the shell's cap those reads
-/// would be Blocked. Only bot-check pages pay the longer wait.
+// WHY: Measured non-interactive checks took 9.9–13.4s; only detected checks get the longer wait.
 const CHALLENGE_RENDER_CAP: Duration = Duration::from_secs(15);
 
 impl RenderFor<'_> {
-    /// The load-and-settle cap for this kind of page.
     pub fn cap(self) -> Duration {
         match self {
             RenderFor::Shell => SHELL_RENDER_CAP,
@@ -1149,30 +940,19 @@ impl RenderFor<'_> {
     }
 }
 
-/// A page the desktop's private fetch pool rendered.
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
-    /// The rendered document, whole: scripts and `<noscript>` included, so a
-    /// bot check can still be recognised before conversion strips them.
     pub html: String,
-    /// Where the page ended up after redirects and client-side navigation.
     pub url: String,
-    /// Whether the page went quiet before the budget ran out.
     pub settled: bool,
     pub elapsed_ms: u64,
-    /// Whether the render had to build its webview first.
     pub cold: bool,
-    /// Navigations the isolation policy refused.
     pub blocked_loads: u32,
 }
 
-/// Why a page could not be rendered. Its text completes "rendering was
-/// unavailable: …".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderUnavailable {
-    /// No desktop channel on this host (headless or server).
     NoDesktop,
-    /// The runner has a channel but no desktop app is attached to it.
     NotConnected,
     Unsupported,
     Busy,
@@ -1205,7 +985,6 @@ impl std::fmt::Display for RenderUnavailable {
     }
 }
 
-/// The desktop's one reply to a [`BrowserCommand::RenderPage`].
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RenderReply {
@@ -1225,10 +1004,6 @@ struct RenderReply {
     error: Option<String>,
 }
 
-/// Render `url` in the desktop's private, network-isolated fetch pool. One
-/// deadline, the page kind's [`RenderFor::cap`] plus [`RENDER_GRACE`], covers
-/// waiting for a render slot, the round trip and the extraction, so a render
-/// that queued behind others gets a shorter budget rather than a later answer.
 pub async fn render_page(
     command_tx: Option<&BrowserCommandTx>,
     responses: &tokio::sync::broadcast::Sender<(String, String)>,
@@ -1253,7 +1028,6 @@ pub async fn render_page(
         return Err(RenderUnavailable::Busy);
     }
     let request_id = uuid::Uuid::new_v4().to_string();
-    // Subscribe before sending, so a fast reply cannot race the awaiter.
     let mut rx = responses.subscribe();
     tx.send(BrowserCommand::RenderPage {
         request_id: request_id.clone(),
@@ -1298,7 +1072,6 @@ pub async fn render_page(
         Some("isolation_unavailable") => RenderUnavailable::IsolationUnavailable,
         Some("load_failed") => RenderUnavailable::LoadFailed(error),
         Some("timeout") => RenderUnavailable::Timeout,
-        // The runner's forwarder answers this way when no desktop is attached.
         None if error == "no browser host connected" => RenderUnavailable::NotConnected,
         _ => RenderUnavailable::Failed(error),
     })
@@ -1344,8 +1117,6 @@ mod tests {
             .await
             .unwrap();
 
-        // A restarted runner has a fresh runtime archive while the desktop's
-        // webview and its persisted open row retain the existing generation.
         let archive = crate::browser_network::BrowserNetworkArchive::default();
         assert_eq!(
             crate::browser_network::restore_open_generations(&db, &archive)
@@ -1410,8 +1181,6 @@ mod tests {
             .unwrap();
         assert!(inserted, "first ensure inserts");
 
-        // A second ensure reuses the same row (no error, no duplicate) and can
-        // overwrite the url.
         let (second, inserted) = ensure_open_browser(
             &db,
             scope.clone(),
@@ -1504,10 +1273,7 @@ mod tests {
             .unwrap();
         assert!(inserted);
 
-        // A later user activation stamps it.
         touch_browser_active(&db, &browser.id, 50).await.unwrap();
-        // The reuse branch leaves the stamped value untouched (an agent ensure
-        // must not move the user's activity signal).
         let (_, inserted) = ensure_open_browser(&db, scope, "main", None, 99)
             .await
             .unwrap();
@@ -1516,23 +1282,17 @@ mod tests {
         assert_eq!(got.last_active_at, Some(50), "reuse does not re-stamp");
     }
 
-    /// The review's failure mode: an agent creating an explicit missing browser
-    /// must not steal the focus-following alias from the user's active tab, even
-    /// though it is created later (higher created_at). The NULL last_active_at on
-    /// the agent row keeps it out of the candidate set entirely.
     #[tokio::test]
     async fn agent_insert_does_not_steal_focus_from_user_tab() {
         let db = test_db().await;
         seed_project(&db, "p-brw").await;
         let scope = BrowserScope::Project("p-brw".to_string());
 
-        // User-active tab at t=100.
         let (user_tab, _) = ensure_open_browser(&db, scope.clone(), "browser-a", None, 5)
             .await
             .unwrap();
         touch_browser_active(&db, &user_tab.id, 100).await.unwrap();
 
-        // Agent creates an explicit missing browser LATER (t=200) — NULL stamp.
         let (scratch, _) = ensure_open_browser(&db, scope.clone(), "scratch", None, 200)
             .await
             .unwrap();
@@ -1557,18 +1317,14 @@ mod tests {
         let (newer, _) = ensure_open_browser(&db, scope.clone(), "tab-b", None, 20)
             .await
             .unwrap();
-        // Stamp both as user-active (ensure no longer stamps on insert).
         touch_browser_active(&db, &older.id, 10).await.unwrap();
         touch_browser_active(&db, &newer.id, 20).await.unwrap();
-        // tab-b is the most-recently active open browser.
         let found = find_most_recently_active_open_browser(&db, scope.clone())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(found.id, newer.id);
 
-        // A closed-but-more-recent browser is ignored (status filter): close the
-        // newest and the open older one wins.
         mark_browser_closed(&db, &newer.id, 30).await.unwrap();
         let found = find_most_recently_active_open_browser(&db, scope.clone())
             .await
@@ -1576,7 +1332,6 @@ mod tests {
             .unwrap();
         assert_eq!(found.id, older.id);
 
-        // No open browser at all ⇒ None.
         mark_browser_closed(&db, &older.id, 40).await.unwrap();
         let found = find_most_recently_active_open_browser(&db, scope)
             .await
