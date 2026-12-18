@@ -1,34 +1,7 @@
-//! Durable records of automatic review lanes held on a recorded main compile
-//! break (tenet 1230), one per producing job, sealed head, turn-end attempt
-//! and lane.
-//!
-//! A hold is a non-verdict: it is never written to the observation or verdict
-//! cache tables, and its `reusable` column is pinned to 0 by the schema.
-//!
-//! Each record moves forward through these states only:
-//!
-//! - **intent**: the transaction is preparing to omit the lane. The intent
-//!   and its confirmation commit together, so a crash cannot strand an intent.
-//! - **held**: the omission is confirmed. The record is now the obligation to re-arm, and its
-//!   evidence is immutable (a schema trigger enforces it). Status reads see
-//!   only this state.
-//! - **rearm_pending**: [`request_rearm`] recorded successor demand with its
-//!   coordinates: the head and merge-base to run on and a successor attempt id
-//!   minted with the demand. A job has at most one pending demand; a newer one
-//!   re-targets every pending lane of the job, and an identical one coalesces.
-//! - **rearmed**: [`claim_rearm_conn`] claimed the demand. The caller runs it
-//!   in the same transaction that creates the successor attempt row under the
-//!   stored id, so an unclaimed demand always means no successor exists yet and
-//!   a restart that finds one in [`pending_rearms`] re-creates the same attempt
-//!   rather than a second.
-//! - **retired**: no successor is owed (the job ended, or a newer evaluation
-//!   superseded the hold).
-
 use cairn_common::ids;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
-/// The coordinates a hold is keyed by.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct HoldKey {
     pub job_id: String,
@@ -37,15 +10,11 @@ pub(crate) struct HoldKey {
     pub check_name: String,
 }
 
-/// Whether the lane was held before placement, or its already-started result
-/// was attributed to the base break.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HoldOrigin {
     Admission,
-    /// `publication` names the shared execution whose result was attributed.
-    /// A coalesced explicit request records that same run's verdict; that
-    /// recording answers the request and does not retire the hold.
     Result {
+        // WHY: A coalesced request records this same run's verdict without retiring the review hold.
         publication: Option<String>,
     },
 }
@@ -76,8 +45,6 @@ impl HoldOrigin {
     }
 }
 
-/// What a hold cites. `fingerprint_json` is the evaluator's serialized
-/// normalized compile fingerprint; storage does not interpret it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HoldEvidence {
     pub project_id: String,
@@ -115,7 +82,6 @@ impl HoldState {
     }
 }
 
-/// Where a re-armed job's successor wave runs, and the attempt id it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Successor {
     pub commit: String,
@@ -132,7 +98,6 @@ pub(crate) struct HoldRecord {
     pub held_at_ms: Option<i64>,
 }
 
-/// One job's owed successor wave and the held lanes it answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RearmDemand {
     pub job_id: String,
@@ -144,20 +109,14 @@ pub(crate) struct RearmDemand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RearmOutcome {
     pub successor: Successor,
-    /// Held lanes this call moved to pending demand.
     pub newly_pending: u64,
-    /// The job already owed a successor at these coordinates; its id is kept.
     pub coalesced: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClaimOutcome {
-    /// This call claimed the demand for that many lanes.
     Claimed(u64),
-    /// An earlier claim already took this successor id.
     AlreadyClaimed,
-    /// No demand carries this id: it was re-targeted or retired. The caller
-    /// must not create the successor.
     NoDemand,
 }
 
@@ -219,10 +178,6 @@ async fn state_conn(conn: &TrackedConnection, key: &HoldKey) -> DbResult<Option<
     }
 }
 
-/// Record (or retry) the intent to omit these lanes, in one transaction. An
-/// intent's evidence is refreshed; a lane past intent keeps its record. The
-/// returned states are in input order, so a caller sees which lanes an earlier
-/// pass already confirmed.
 #[cfg(test)]
 async fn record_intent(
     db: &LocalDb,
@@ -326,9 +281,6 @@ pub(crate) async fn settle(
     .await
 }
 
-/// Confirm the omission of these lanes inside the caller's transaction:
-/// every intent among them becomes held. Returns the keys now held, including
-/// ones an earlier confirmation took; a lane with no intent is not held.
 async fn confirm_held_conn(
     conn: &TrackedConnection,
     keys: &[HoldKey],
@@ -357,7 +309,6 @@ async fn confirm_held_conn(
     Ok(held)
 }
 
-/// [`confirm_held_conn`] in its own transaction: all of the lanes or none.
 #[cfg(test)]
 async fn confirm_held(db: &LocalDb, keys: &[HoldKey], now_ms: i64) -> DbResult<Vec<HoldKey>> {
     let keys = keys.to_vec();
@@ -368,7 +319,6 @@ async fn confirm_held(db: &LocalDb, keys: &[HoldKey], now_ms: i64) -> DbResult<V
     .await
 }
 
-/// Drop the intents of lanes that placed after all. Confirmed holds stay.
 #[cfg(test)]
 async fn abandon_intent(db: &LocalDb, keys: &[HoldKey]) -> DbResult<u64> {
     let keys = keys.to_vec();
@@ -397,9 +347,6 @@ async fn abandon_intent(db: &LocalDb, keys: &[HoldKey]) -> DbResult<u64> {
     .await
 }
 
-/// The confirmed holds on one job's sealed head, across its attempts: what
-/// `/checks`, the turn-end result and the settled wake project. Pending
-/// intents and resolved holds are not shown.
 pub(crate) async fn held_for_head(
     db: &LocalDb,
     job_id: &str,
@@ -440,8 +387,6 @@ pub(crate) async fn refresh_incident(
     Ok(changed != 0)
 }
 
-/// Confirmed holds awaiting re-evaluation (startup, incident close, a new
-/// observation), for one project or every project.
 pub(crate) async fn held(db: &LocalDb, project_id: Option<&str>) -> DbResult<Vec<HoldRecord>> {
     match project_id {
         Some(project_id) => {
@@ -470,11 +415,6 @@ pub(crate) async fn held(db: &LocalDb, project_id: Option<&str>) -> DbResult<Vec
     }
 }
 
-/// Record that these held lanes of one job are owed a successor wave at
-/// `commit` / `merge_base`. Pending demand is persisted before anything is
-/// published or claimed, so a crash leaves it for [`pending_rearms`]. Every
-/// pending lane of the job is re-targeted to the newest coordinates under one
-/// successor id; repeating identical coordinates keeps that id.
 pub(crate) async fn request_rearm(
     db: &LocalDb,
     keys: &[HoldKey],
@@ -568,8 +508,6 @@ pub(crate) async fn request_rearm(
     .await
 }
 
-/// Owed successor waves not yet claimed, one per job, for one project or
-/// every project: what startup reconciliation re-issues.
 pub(crate) async fn pending_rearms(
     db: &LocalDb,
     project_id: Option<&str>,
@@ -619,9 +557,6 @@ pub(crate) async fn pending_rearms(
     Ok(demands)
 }
 
-/// Claim a job's pending demand for `successor_attempt_id` inside the
-/// transaction that creates that successor attempt. Anything but
-/// [`ClaimOutcome::Claimed`] means the caller must not create it.
 pub(crate) async fn claim_rearm_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -652,12 +587,6 @@ pub(crate) async fn claim_rearm_conn(
     })
 }
 
-/// A fresh answer and retirement commit together, regardless of which check
-/// consumer obtained the answer. The one recording that is not a fresh answer
-/// is the verdict of the very execution a result-origin hold attributed
-/// (`publication`): an explicit request coalesced onto that run gets its red,
-/// and the review lane keeps its hold whichever subscriber reaches the store
-/// first.
 pub(crate) async fn retire_answered_conn(
     conn: &TrackedConnection,
     job: &str,
@@ -679,10 +608,6 @@ pub(crate) async fn retire_answered_conn(
     Ok(())
 }
 
-/// An ordinary wave can evaluate a newer head before reserved recovery can
-/// claim the slot. Retire the work it superseded before releasing that slot,
-/// without cancelling a demand targeting some other head or new evidence at
-/// this same head.
 pub(crate) async fn retire_superseded_conn(
     conn: &TrackedConnection,
     job: &str,
@@ -706,7 +631,6 @@ pub(crate) async fn retire_superseded_conn(
     Ok(())
 }
 
-/// Retire unresolved records of these lanes: no successor is owed for them.
 pub(crate) async fn retire(
     db: &LocalDb,
     keys: &[HoldKey],
@@ -744,8 +668,6 @@ pub(crate) async fn retire(
     .await
 }
 
-/// Closing the review issue settles its unclaimed obligations, including
-/// jobs whose last wave already released its slot.
 pub(crate) async fn retire_issue(db: &LocalDb, issue_id: &str, now_ms: i64) -> DbResult<()> {
     db.execute(
         "UPDATE check_compile_holds
@@ -758,7 +680,6 @@ pub(crate) async fn retire_issue(db: &LocalDb, issue_id: &str, now_ms: i64) -> D
     Ok(())
 }
 
-/// Retire every unresolved record of a job, as when it ends.
 pub(crate) async fn retire_job(
     db: &LocalDb,
     job_id: &str,
@@ -836,7 +757,6 @@ mod tests {
         keys
     }
 
-    /// The successor's creation and the claim of its demand, as one transaction.
     async fn claim_and_create(db: &LocalDb, successor: &str) -> ClaimOutcome {
         let successor = successor.to_string();
         db.write(|conn| {
@@ -904,7 +824,6 @@ mod tests {
             Some(10)
         );
 
-        // A late retry cannot rewrite a confirmed hold, nor can a raw update.
         let late = record_intent(&db, &[(lane.clone(), evidence(None))], 15)
             .await
             .unwrap();
@@ -931,7 +850,6 @@ mod tests {
                 .unwrap(),
             0
         );
-        // A hold is not a verdict: no observation row stands for it.
         assert_eq!(
             db.query_one(
                 "SELECT COUNT(*) FROM check_result_observations",
@@ -976,7 +894,6 @@ mod tests {
                 .unwrap(),
             vec![a.clone()]
         );
-        // b placed after all: its intent goes, a's confirmed hold stays.
         assert_eq!(
             abandon_intent(&db, &[a.clone(), b.clone()]).await.unwrap(),
             1
@@ -1007,7 +924,6 @@ mod tests {
             .unwrap();
         assert_eq!((repeat.newly_pending, repeat.coalesced), (0, true));
         assert_eq!(repeat.successor, first.successor);
-        // Pending demand is no longer displayed as held.
         assert!(held_for_head(&db, "j", "head").await.unwrap().is_empty());
         assert!(held(&db, Some("p")).await.unwrap().is_empty());
 
@@ -1019,7 +935,6 @@ mod tests {
         assert_eq!(demands[0].lanes.len(), 2);
         assert_eq!(pending_rearms(&db, Some("p")).await.unwrap(), demands);
 
-        // The claim rides the successor's creation; a failure rolls both back.
         let successor = first.successor.attempt_id.clone();
         let failed = db
             .write(|conn| {
@@ -1052,7 +967,6 @@ mod tests {
             .unwrap(),
             1
         );
-        // A claimed demand is not re-armed again.
         let after = request_rearm(&db, &lanes, "head2", "base2", "again", 40)
             .await
             .unwrap();
@@ -1169,11 +1083,8 @@ mod tests {
             .await
             .unwrap());
 
-        // The attributed run's own verdict, recorded after the hold.
         answer(&db, "rust-tests", Some("shared-run")).await;
-        // A hold taken before placement has no run of its own to exempt.
         answer(&db, "macos-compile", Some("shared-run")).await;
-        // A different execution is a fresh answer.
         answer(&db, "rust-lint", Some("another-run")).await;
         let held = held_for_head(&db, "j", "head").await.unwrap();
         assert_eq!(
@@ -1183,7 +1094,6 @@ mod tests {
             [("rust-tests", &attributed.origin)]
         );
 
-        // An answer that names no publication is never the attributed run.
         answer(&db, "rust-tests", None).await;
         assert!(held_for_head(&db, "j", "head").await.unwrap().is_empty());
     }

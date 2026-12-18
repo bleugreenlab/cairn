@@ -5,11 +5,6 @@ use crate::execution::inputs::RustCompileProof;
 
 use super::Candidate;
 
-/// Whether a lane certain to compile `proof` builds a target a recorded break
-/// failed in. A lane that reruns the recording `command` reaches it whatever
-/// the targets. Otherwise a library failure reaches a lane that builds the
-/// library, a library-test failure one that builds that test target, and a
-/// test, binary or binary-test failure only one that reported it itself.
 pub(super) fn reaches(
     targets: &CompileTargets,
     command: Option<&str>,
@@ -25,8 +20,6 @@ pub(super) fn reaches(
     })
 }
 
-/// Changes that make it unsafe to infer that a historical compiler failure
-/// still applies. A rename participates on both its old and new sides.
 pub(super) fn touches_compile_inputs(
     changes: &[String],
     crate_roots: &BTreeSet<String>,
@@ -52,9 +45,6 @@ pub(super) fn touches_compile_inputs(
     })
 }
 
-/// Given matching, unchanged failures (one signature), answer which viable
-/// platforms they cover. A proof of recovery on a platform overrides
-/// extrapolation to it, not the failures on the remaining platforms.
 pub(super) fn covered_platforms<'a>(
     failures: &[&'a Candidate],
     passes: &[&Candidate],
@@ -210,11 +200,8 @@ mod tests {
                 [&library, &tests, &every].map(|proof| reaches(&failed(&kinds), None, proof));
             assert_eq!(reached, expected, "{kinds:?}");
         }
-        // A lane on other crates is never reached.
         let other = CompileTargets::from([("other".to_string(), [Lib].into())]);
         assert!(!reaches(&other, None, &every));
-        // A replaying lane is reached only by its own command's failures,
-        // whatever their kind, and by nothing else it does not prove.
         let rerun = RustCompileProof {
             replays: Some("bun run check:rust".into()),
             ..Default::default()

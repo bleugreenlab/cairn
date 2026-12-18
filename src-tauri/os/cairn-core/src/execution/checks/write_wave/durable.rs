@@ -1,17 +1,8 @@
-//! Wave-level replay journal. Lane execution and fold evidence live only in check_requests.
-//!
-//! The launch transport of the wave's plan (slot 0) and of each fold's rekey
-//! (slot `1 + index`) is stored once by content in `check_transport_payloads`
-//! and named here by digest (cairn-db `storage::check_transports`). The wave
-//! holds those edges until it is delivered, and releases them in the
-//! transaction that marks it so.
 use super::*;
 use cairn_db::storage::check_transports::{
     self, rekey_slot, Attached, OwnerKind, TransportPayload, TransportReadError,
 };
 
-// A reservation is installed before a recovered task is spawned. Its destructor
-// releases custody on completion, cancellation or panic; elapsed time never does.
 static DRIVERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(usize, String)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
@@ -42,9 +33,6 @@ pub(super) struct Snapshot {
     pub split: WriteWaveSplit,
     pub only_suite: Option<String>,
     pub opened_at_ms: i64,
-    /// The commit was paced work's ([`crate::execution::pacing`]), as it
-    /// stood when the wave opened: every lane waits at the deferred seat.
-    /// Fixed for the wave's life, never re-read from the job's later state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paced: bool,
 }
@@ -69,7 +57,6 @@ where
     }
 }
 
-// The opaque wave id and phase filing keys survive project/job rekeying.
 pub(super) async fn resolve_key(db: &Arc<LocalDb>, job: &str, tool: &str) -> String {
     retry("wave identity", || async {
         db.query_text(
@@ -96,15 +83,11 @@ pub(super) async fn load(db: &Arc<LocalDb>, id: &str) -> Result<Option<Snapshot>
         return Ok(None);
     };
     let mut snapshot: Snapshot = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    // Scalar row references are rekeyed with the project. Serialized identity is
-    // historical context, never routing authority after that move.
     snapshot.run = cairn_core_base::run_context::lookup_run_by_id(db, &run_id).await?;
     snapshot.logical.project_id = snapshot.run.project_id.clone();
     Ok(Some(snapshot))
 }
 
-/// A recovered wave's plan with the transport it was planned with: the bytes
-/// its reference names, or a pre-reference snapshot's inline pairs.
 pub(super) async fn launch_planned(
     db: &Arc<LocalDb>,
     snapshot: &Snapshot,
@@ -116,9 +99,6 @@ pub(super) async fn launch_planned(
     Ok(planned)
 }
 
-/// Store a new wave's snapshot, naming its transport by reference, with the
-/// payload and the wave's slot-0 edge in the same transaction. A wave already
-/// stored keeps what it was stored with.
 pub(super) async fn save(db: &Arc<LocalDb>, id: &str, snapshot: &Snapshot) -> Result<(), String> {
     let payload = TransportPayload::encode(&snapshot.planned.transport);
     let mut stored = snapshot.clone();
@@ -150,8 +130,6 @@ pub(super) async fn save(db: &Arc<LocalDb>, id: &str, snapshot: &Snapshot) -> Re
                 )
                 .await?;
             if inserted > 0 {
-                // An edge already under this id belongs to a wave a cascade
-                // deleted without releasing it.
                 check_transports::release(conn, &project_id, OwnerKind::Wave, &id).await?;
                 hold(conn, &project_id, &id, 0, &payload).await?;
             }
@@ -162,8 +140,6 @@ pub(super) async fn save(db: &Arc<LocalDb>, id: &str, snapshot: &Snapshot) -> Re
     .map_err(|e| e.to_string())
 }
 
-/// Attach `payload` to the wave's `slot`, refusing to replace what the slot
-/// already holds.
 async fn hold(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -232,25 +208,14 @@ pub(super) async fn superseded(db: &Arc<LocalDb>, id: &str) -> Result<(), String
     .await
 }
 
-/// A delivered wave as it is kept: its launch transport and fold rekeys go,
-/// in the transaction that releases its transport edges.
-///
-/// A delivered wave is never driven again. Boot recovery reads it only as
-/// ordering evidence for an older pending wave of its job (its job, sealed
-/// commit and verdicts), and its transport (the executor's base-content bundle
-/// when the wave planned the executor-protocol suite, by reference or, on a
-/// wave stored before cairn/8783, inline) is read only to launch lanes.
 const DELIVERED_SNAPSHOT: &str = "snapshot_json=json_remove(snapshot_json,\
      '$.planned.transport','$.planned.transport_ref'),rekeys_json='{}'";
 
-/// Whether a delivered wave still holds what [`DELIVERED_SNAPSHOT`] drops.
 const DELIVERED_COMPACTABLE: &str = "delivered=1 \
      AND (json_type(snapshot_json,'$.planned.transport') IS NOT NULL \
        OR json_type(snapshot_json,'$.planned.transport_ref') IS NOT NULL \
        OR rekeys_json<>'{}')";
 
-/// Compact the waves matching `filter` that [`DELIVERED_COMPACTABLE`] selects,
-/// releasing their transport edges first, inside the caller's transaction.
 async fn compact_delivered(
     conn: &cairn_db::storage::TrackedConnection,
     filter: &str,
@@ -282,10 +247,6 @@ async fn compact_delivered(
     .await?)
 }
 
-/// Apply `update` to wave `id`, and in the same transaction compact every
-/// wave of its job that is now delivered and, once none of the job's waves is
-/// pending, the job's settled write requests
-/// ([`requests::retire_settled_requests`]).
 async fn settle_delivery(db: &Arc<LocalDb>, id: &str, update: &'static str) -> Result<(), String> {
     let id = id.to_string();
     db.write(move |conn| {
@@ -312,8 +273,6 @@ async fn settle_delivery(db: &Arc<LocalDb>, id: &str, update: &'static str) -> R
     .map_err(|e| e.to_string())
 }
 
-/// Waves delivered before their delivery compacted them, two per transaction:
-/// a pre-compaction snapshot is about 1.8 MB.
 pub(super) async fn compact_delivered_backlog(orch: &Orchestrator, db: &Arc<LocalDb>) {
     let mut rewritten = 0u64;
     let mut after = 0i64;
@@ -364,16 +323,11 @@ pub(super) async fn compact_delivered_backlog(orch: &Orchestrator, db: &Arc<Loca
     }
 }
 
-/// A fold's successor plan, cached so a replay after a crash launches what
-/// the wave planned then rather than re-deriving it.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Rekey {
     keyed: Vec<(CheckPlan, String)>,
     tree_hash: String,
     invalidated: Vec<usize>,
-    /// The folded commit's transport in memory, never written: the stored
-    /// entry names it by `transport_ref`, and a rekey stored before cairn/8783
-    /// carries it inline.
     #[serde(default, skip_serializing)]
     transport: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,11 +367,6 @@ impl Rekey {
     }
 }
 
-/// The rekey cached for fold `index`, with the transport it was planned with.
-///
-/// The outer error is one a retry may outlive (the database did not answer);
-/// the inner one is a cached rekey whose stored transport is gone or altered,
-/// which no retry brings back.
 pub(super) async fn rekey(
     db: &Arc<LocalDb>,
     id: &str,
@@ -445,9 +394,6 @@ pub(super) async fn rekey(
     Ok(Some(Ok(rekey)))
 }
 
-/// Cache fold `index`'s rekey with its transport's payload and the wave's
-/// edge for it, in one transaction. A rekey already cached for the fold stays
-/// as it was sealed.
 pub(super) async fn save_rekey(
     db: &Arc<LocalDb>,
     id: &str,
@@ -542,7 +488,7 @@ pub(super) async fn rearm(orch: &Orchestrator) {
             Ok(rows) => rows,
             Err(error) => { log::error!("write-wave recovery scan failed: {error}"); continue; }
         };
-        // Restore ordering before any recovered wave can finish and supersede another.
+        // WHY: Restore all ordering evidence before replay can finish and supersede another wave.
         let mut recovered = Vec::new();
         let mut evidence = Vec::new();
         for (id, tool, completed, summary, verdicts, superseded, delivered, order) in rows {
@@ -669,12 +615,9 @@ pub(super) async fn rearm(orch: &Orchestrator) {
 mod tests {
     use super::*;
 
-    /// A stored delivered wave, whatever its launch transport was.
     const DELIVERED_WAVE_BYTES: i64 = 4 * 1024;
 
     async fn wave(db: &LocalDb, id: &str, created_at_ms: i64) {
-        // The shape that matters: `planned.transport` carries the executor's
-        // base-content bundle (1.8 MB a wave on the 11-27 database).
         db.execute(
             "INSERT INTO write_check_waves(id,project_id,job_id,run_id,tool_use_id,driven_by,
                 snapshot_json,rekeys_json,completed,created_at_ms)
@@ -814,11 +757,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A wave's plan and its rekeys name their transport by reference, so
-    /// the row stays small; identical content is stored once, a sealed rekey
-    /// is never replaced, and recovery reads back the exact pairs. A
-    /// supersession that leaves the wave replayable keeps them; delivery
-    /// releases what no other owner holds.
     #[tokio::test]
     async fn a_waves_transport_is_held_by_reference_until_it_is_delivered() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("wave-transport.db").await);
@@ -862,7 +800,6 @@ mod tests {
             );
         }
 
-        // Another owner of the first bundle, still open.
         db.write(|conn| {
             Box::pin(async move {
                 check_transports::attach(
@@ -915,9 +852,6 @@ mod tests {
         assert!(launch_planned(&db, &stored(&db, "w").await).await.is_err());
     }
 
-    /// Delivering a wave compacts it in the same transaction; its job's
-    /// settled write requests are retired once no wave of the job is pending,
-    /// and not before.
     #[tokio::test]
     async fn a_delivered_wave_stores_kilobytes_and_retires_its_jobs_settled_requests() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("delivered-waves.db").await);
@@ -959,8 +893,6 @@ mod tests {
             settled,
             "the pending wave may still replay the job's settled requests"
         );
-        // Boot recovery reads a delivered wave's sealed commit as ordering
-        // evidence; the rest of its snapshot is untouched.
         assert_eq!(
             db.query_text(
                 "SELECT json_extract(snapshot_json,'$.planned.sealed_commit')||'/'||

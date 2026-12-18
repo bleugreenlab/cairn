@@ -1,5 +1,3 @@
-//! Prove a main compile break applies to a sealed head before offering work.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -58,8 +56,6 @@ impl CompileHoldReason {
     }
 }
 
-/// The placement question's viable platforms and what the resolved invocation
-/// is certain to build, not the larger impact closure.
 #[derive(Clone)]
 pub(crate) struct LaneProof {
     pub(crate) platforms: BTreeSet<String>,
@@ -67,8 +63,6 @@ pub(crate) struct LaneProof {
 }
 
 impl LaneProof {
-    /// A lane that reported failures in `crates` itself, or was held on them,
-    /// built whichever of their targets failed.
     pub(crate) fn observed(platforms: BTreeSet<String>, crates: &BTreeSet<String>) -> Self {
         Self {
             platforms,
@@ -104,9 +98,6 @@ pub(super) enum CompileMatch<'a> {
     ObservedResult(&'a CompileFingerprint),
 }
 
-/// A newer compile pass is relevant only if its sealed invocation is proven
-/// to cover the failure's crates in an applicable configuration. The caller
-/// derives that proof from the governing command of each measured observation.
 pub(super) async fn evaluate(
     context: Evaluation<'_>,
     lanes: &HashMap<String, LaneProof>,
@@ -150,8 +141,6 @@ pub(super) async fn evaluate(
         .map_err(|error| error.to_string())?;
     let repository = context.repository.to_owned();
     let jj = context.jj.clone();
-    // An observed exact match can answer a potential fix's run. The witness
-    // must still apply to the base, but the branch diff only governs admission.
     let (comparison_tree, signature) = match mode {
         CompileMatch::Admission(signature) => (context.head, signature),
         CompileMatch::ObservedResult(signature) => (base.as_str(), Some(signature)),
@@ -259,8 +248,6 @@ pub(super) async fn evaluate(
             if signature.is_some_and(|wanted| wanted != *fingerprint) {
                 continue;
             }
-            // Only the rows whose failing targets this lane builds witness
-            // the break for it.
             let group = witnesses
                 .iter()
                 .filter(|witness| {
@@ -342,7 +329,6 @@ pub(super) fn unchanged_compile_inputs(
     ) else {
         return false;
     };
-    // A repair can live in anything the failing crates build against.
     let Some(dependencies) = inputs.rust_dependency_roots(crates.iter().map(String::as_str)) else {
         return false;
     };
@@ -377,8 +363,6 @@ pub(super) fn compile_pass_crates(
         let blobs = TreeBlobs { jj, repository };
         let tree = TreeSnapshot::new(Some(&entries), &blobs);
         let inputs = ResolvedInputs::rust_for_tree(&tree);
-        // The pass ran the failure's own command, so it built the same
-        // target kinds; any crate it compiled is covered.
         if let Some(crates) =
             crate::execution::selection::command_compiled_crates(command, &inputs, &tree)
         {
@@ -468,9 +452,6 @@ pub(super) fn source_resolver<'a>(
     }
 }
 
-/// Rustc normally prints paths relative to Cargo's workspace root. Some
-/// invocations use repo-relative names; accept either only if it resolves
-/// uniquely to a tracked file. Absolute paths require the measured workspace.
 pub(super) fn normalize_source_path(
     reported: &str,
     measured_workspace: Option<&str>,
@@ -507,9 +488,6 @@ pub(super) fn normalize_source_path(
 mod tests {
     use super::*;
 
-    // Compiler blocks from observations 335020 and 335032 at 1ee53567.
-    // The stored runner tails cannot attest that the full output survived;
-    // the fixture models these blocks arriving complete at ingestion.
     const SOURCE_ERROR: &str = "\
 error[E0308]: mismatched types
    --> os/cairn-core/src/pages/read.rs:284:83
@@ -523,8 +501,6 @@ note: function defined here
     const MAIN_COMPILE_COMMAND: &str =
         "cargo check --manifest-path src-tauri/Cargo.toml -p cairn-core";
 
-    /// A one-crate workspace whose `pages/read.rs` main recorded as broken.
-    /// Returns the broken main commit.
     fn commit_broken_main(repo: &Path) -> String {
         cairn_core_base::jj::tests::init_project(repo);
         let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(repo, args);
@@ -557,7 +533,6 @@ note: function defined here
         git(&["rev-parse", "HEAD"]).trim().to_string()
     }
 
-    /// The stored evidence of main's `cairn-core (lib)` compile failure.
     fn main_compile_witness() -> String {
         let output = format!("{SOURCE_ERROR}error: could not compile \x60cairn-core\x60 (lib) due to 1 previous error");
         let failure = compile_failure(&output, |path| Some(path.into())).unwrap();
@@ -572,7 +547,6 @@ note: function defined here
         .unwrap()
     }
 
-    /// A lane certain to compile these libraries and nothing more.
     fn library_proof(platforms: &[&str], crates: &[&str]) -> LaneProof {
         LaneProof {
             platforms: platforms.iter().map(|p| p.to_string()).collect(),
@@ -699,8 +673,6 @@ note: function defined here
         assert!(place(&repaired, lane(&["macos", "linux"])).await.is_empty());
         assert!(place(&locked, lane(&["macos", "linux"])).await.is_empty());
 
-        // A crate edit forces admission to run, but the exact main compiler
-        // failure still belongs to the base. A different signature is red.
         assert!(place(&crate_edit, lane(&["linux"])).await.is_empty());
         let admitted = &place(&untouched, lane(&["linux"])).await["rust-tests"];
         let attribute = |fingerprint: CompileFingerprint| {
@@ -733,8 +705,6 @@ note: function defined here
         different.diagnostics.insert(diagnostic);
         assert!(attribute(different).await.is_empty());
 
-        // The observed break is still an ancestor when the repaired tree
-        // becomes main. That history must not hold a review of the repair.
         let after_repair = evaluate(
             Evaluation {
                 db: &db,
@@ -753,8 +723,6 @@ note: function defined here
         .unwrap();
         assert!(after_repair.is_empty());
 
-        // Advance main past the broken commit without touching compiler inputs.
-        // A pass on a third platform only overrides extrapolation on that platform.
         let evaluate_advanced = |platforms: &[&str]| {
             let lanes = lane(platforms);
             let (db, jj, repo, tip) = (&db, &jj, &repo, untouched.as_str());
@@ -820,11 +788,6 @@ note: function defined here
             .contains_key("rust-tests"));
     }
 
-    /// The final admission gate and the planning engine, on a real repository
-    /// whose main recorded a `cairn-core` compile break the review head does
-    /// not touch. The Rust lane is omitted before it registers anything with
-    /// the fleet and before any observation or cache write; the wave's other
-    /// lanes, and a non-review consumer of the same lane, still run.
     #[tokio::test]
     async fn a_held_review_lane_never_reaches_the_fleet_and_its_siblings_still_run() {
         use crate::config::project_settings::CheckResourceClass;
@@ -854,8 +817,6 @@ note: function defined here
         let repository =
             cairn_core_base::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
 
-        // The local executor is the only machine, so the host OS is the one
-        // placeable platform and main's break was observed on it.
         let host = std::env::consts::OS;
         let elsewhere = if host == "windows" {
             "linux"
@@ -936,8 +897,6 @@ note: function defined here
                 ("rust-api".to_string(), proof("cairn-api")),
             ]),
         };
-        // The wave's early partition: only the lane whose crates the break
-        // covers is held; a Rust lane on other crates stays runnable.
         assert_eq!(
             gate.refresh().await.into_keys().collect::<Vec<_>>(),
             ["rust-tests"]
@@ -1020,8 +979,6 @@ note: function defined here
         };
         let bounded = std::time::Duration::from_secs(30);
 
-        // The held lane answers from the gate. Reaching the fleet would have
-        // tried to place it on the local executor instead of returning.
         let held = tokio::time::timeout(
             bounded,
             submit_turn_end_check_with_compile_gate(&orch, request("rust-tests", host), &gate),
@@ -1058,9 +1015,6 @@ note: function defined here
         );
         assert_eq!(observations("rust-tests").await, 0);
 
-        // A sibling with no compile proof goes on to the fleet. Pinned to a
-        // platform no machine serves, the fleet refuses it outright, so the
-        // gate hands back no hold and records none.
         let sibling = tokio::time::timeout(
             bounded,
             submit_turn_end_check_with_compile_gate(
@@ -1081,8 +1035,6 @@ note: function defined here
             1
         );
 
-        // The planning engine of the same attempt omits the confirmed hold
-        // before executing anything, and runs the sibling.
         let plans = vec![
             (plan("rust-tests", host), "input-rust-tests".to_string()),
             (
@@ -1153,14 +1105,11 @@ note: function defined here
         assert_eq!(observations("rust-tests").await, 0);
         assert_eq!(observations("frontend-tests").await, 1);
 
-        // An explicit request on the held head is not a review lane: it runs.
         let (outcomes, executed) = run(CheckConsumer::Requested, head.clone(), "a1").await;
         assert!(executed.contains(&"rust-tests".to_string()), "{executed:?}");
         assert!(outcomes[0].passed);
         assert_eq!(observations("rust-tests").await, 1);
 
-        // Even on the exact broken commit, neither main cadence nor a manual
-        // request may inherit a review hold for the same job, attempt and lane.
         let base_gate = super::super::ReviewCompileGate {
             head: base.clone(),
             ..gate
@@ -1187,12 +1136,6 @@ note: function defined here
         }
     }
 
-    /// One physical run of a review lane, shared by the turn-end wave and an
-    /// explicit request that coalesced onto it, fails with main's compile
-    /// break. The review subscriber attributes the red to main and holds; the
-    /// requester asked for the verdict and records and receives the red. The
-    /// requester's recording is that same run, so it must not retire the
-    /// review's hold, which the turn-end subscriber settled first.
     #[tokio::test]
     async fn a_coalesced_explicit_request_gets_the_red_while_review_keeps_the_hold() {
         use crate::config::project_settings::CheckResourceClass;
@@ -1295,7 +1238,6 @@ note: function defined here
             "input-rust-tests",
         )];
         let scopes = head_infra_scopes(1, "j", &head);
-        // Every subscriber of the one execution is handed the same publication.
         let shared = crate::fleet::PublicationCoordination::for_request((
             "shared-request".into(),
             "shared-attempt".into(),
@@ -1374,8 +1316,6 @@ note: function defined here
             }
         };
 
-        // The review subscriber settles its hold before the requester records:
-        // the order in which a timestamp comparison alone retired the hold.
         let review = subscribe(CheckConsumer::TurnEnd).await;
         assert_eq!(review.failure_kind, Some(CheckFailureKind::BaseCompileHeld));
         assert!(
@@ -1423,11 +1363,6 @@ note: function defined here
         assert_eq!(hold.evidence.observation_id, "main-break");
     }
 
-    /// A review branch held by main's compile break stays on the broken tree
-    /// while main is repaired underneath it. The merge-base does not change, so
-    /// the recheck sees identical hold coordinates and only the default tip can
-    /// show the break no longer applies. It must still persist a successor that
-    /// carries the unmoved head; a wave in flight leaves that demand unclaimed.
     #[tokio::test]
     async fn a_repair_on_main_rearms_a_held_branch_that_did_not_move() {
         use super::super::store;
@@ -1535,8 +1470,6 @@ note: function defined here
         let [hold] = holds.as_slice() else {
             panic!("the admission hold is recorded: {holds:?}");
         };
-        // A wave in flight keeps the arm from spawning, leaving the persisted
-        // demand to inspect.
         let slot = orch.try_begin_turn_end_checks("j", "a1").ok().unwrap();
 
         let _ = super::super::recheck_compile_holds(&orch, Some("p"), None).await;
@@ -1550,7 +1483,6 @@ note: function defined here
             "main still at the break keeps the hold"
         );
 
-        // Main moves onto the repair; the branch does not.
         db.execute(
             "UPDATE projects SET default_branch=?1 WHERE id='p'",
             (repair.as_str(),),
@@ -1586,7 +1518,6 @@ note: function defined here
             .unwrap()
             .is_none());
 
-        // Another evidence edge reuses the persisted successor.
         let _ = super::super::recheck_compile_holds(&orch, Some("p"), None).await;
         assert_eq!(
             store::pending_rearms(&db, Some("p")).await.unwrap(),
@@ -1595,9 +1526,6 @@ note: function defined here
         drop(slot);
     }
 
-    // Observation 380168: main's rust-lint at 2d6ab34 on 12-12. The stored tail
-    // elides the head of stderr, which is only `Checking` progress; the rest
-    // is verbatim, bun's double-quoted wrapper line included.
     const RUST_LINT_380168: &str = "\
 Built page render bundle (eadc1baeeac2) → /home/dev/.cairn-exec/build-slots/cairn/slot-7/src-tauri/runtime/page-render
 rebuild actor is current
@@ -1618,18 +1546,10 @@ warning: build failed, waiting for other jobs to finish...
 error: script \"check:rust\" exited with code 1
 ";
 
-    /// The result file `scripts/check-rust.ts` hands back for 380168: the
-    /// compiler error is the lint result's one failure, and rustc's structured
-    /// form of it rides beside.
     const RUST_LINT_380168_RESULT: &str = r#"CAIRN_CHECK_RESULT_JSON={"schemaVersion":1,"parser":"rust-lint","complete":true,"selection":"unknown","tests":[],"undeclaredSkips":0,"failures":[{"name":"src-tauri/os/cairn-resources/src/node.rs:6269 E0425","message":"cannot find function `read_issue` in module `super::super::issue`"}],"compileDiagnostics":[{"code":"E0425","message":"cannot find function `read_issue` in module `super::super::issue`","package":"cairn-resources","primary":{"file":"src-tauri/os/cairn-resources/src/node.rs","line":6269,"label":"not found in `super::super::issue`"},"secondary":[]}]}"#;
 
-    /// The result file `scripts/test-rust-nextest.ts` hands back for 380956's
-    /// compile-blocked run, with rustc's structured form of its error.
     const RUST_TESTS_380956_RESULT: &str = r#"CAIRN_CHECK_RESULT_JSON={"schemaVersion":1,"parser":"nextest","complete":false,"selection":"full","tests":[],"undeclaredSkips":0,"report":"nextest enumeration: 0 passed, 0 failed, 0 skipped, 0 deferred; 0 filtered skips\nnextest Summary unavailable","accounting":{"version":1,"inventory":{"state":"unavailable","reason":"nextest enumerates its test binaries when it runs; the runner takes no list before the run"},"passes":[{"pass":"full","processes":1,"started":0,"enumerated":{"passed":0,"failed":0,"skipped":0,"deferred":0},"unresolved":0,"unresolvedIds":[],"runner":null,"runnerReconciled":null,"filteredSkips":0,"skipWitnesses":0,"terminalWithoutStart":0,"retried":0,"collectionFailures":0,"stderrOnlyFailures":0}],"transfers":{"selfSkips":0,"ledgerOnlySkips":0,"tierOverlap":0,"rerunSuperseded":0,"rerunDeclined":0},"final":{"passed":0,"failed":0,"skipped":0,"deferred":0,"rows":0,"duplicateIds":0},"blockedBy":"compile"},"compileDiagnostics":[{"code":"E0061","message":"this function takes 4 arguments but 3 arguments were supplied","package":"cairn-core","primary":{"file":"src-tauri/os/cairn-core/src/search/web.rs","line":638,"label":null},"secondary":[{"file":"src-tauri/os/cairn-core/src/search/web.rs","line":642,"label":"argument #4 of type `BodyFormat` is missing"},{"file":"src-tauri/os/cairn-common/src/read.rs","line":617,"label":"associated function defined here"}]}]}"#;
 
-    /// A main rust-lint report of a cascade larger than it shows (as
-    /// `scripts/lib/rust-compile-report.ts` caps it), with the result file's
-    /// structured list of every error. The text proves no complete failure.
     const RUST_LINT_CASCADE: &str = "\
 ❌ clippy: the compile failed; showing compiler diagnostics (12 reported).
 error[E0061]: this function takes 4 arguments but 3 arguments were supplied
@@ -1642,9 +1562,6 @@ error: script \"check:rust\" exited with code 1
 ";
     const RUST_LINT_CASCADE_RESULT: &str = r#"CAIRN_CHECK_RESULT_JSON={"schemaVersion":1,"parser":"rust-lint","complete":true,"selection":"unknown","tests":[],"undeclaredSkips":0,"failures":[{"name":"src-tauri/os/cairn-core/src/search/web.rs:638 E0061","message":"this function takes 4 arguments but 3 arguments were supplied"}],"compileDiagnostics":[{"code":"E0061","message":"this function takes 4 arguments but 3 arguments were supplied","package":"cairn-core","primary":{"file":"src-tauri/os/cairn-core/src/search/web.rs","line":638,"label":null},"secondary":[{"file":"src-tauri/os/cairn-common/src/read.rs","line":617,"label":"associated function defined here"}]}]}"#;
 
-    // Observation 380956: main's rust-tests full run at 45c57bf on 12-12, the
-    // `cargo test --no-run` compile. As above, only the elided `Compiling`
-    // head of stderr is dropped.
     const RUST_TESTS_380956: &str = "\
 ℹ️  preparing the app crate's prerequisites: the run selects the whole workspace.
 Built page render bundle (190e894552ec) → /home/dev/.cairn-exec/build-slots/cairn/slot-1/src-tauri/runtime/page-render
@@ -1710,7 +1627,6 @@ error: script \"test:rust:full\" exited with code 101
         }
     }
 
-    /// What the executor reported for one run, on the platform it names.
     fn provenance(platform: &str) -> cairn_common::executor_protocol::CellExecutionMeta {
         cairn_common::executor_protocol::CellExecutionMeta {
             executor_protocol_version: None,
@@ -1768,8 +1684,6 @@ error: script \"test:rust:full\" exited with code 101
         }
     }
 
-    /// One lane to run: its plan, input hash, and the exit and output its
-    /// fake executor reports.
     struct FakeLane {
         plan: crate::execution::selection::CheckPlan,
         input: String,
@@ -1777,8 +1691,6 @@ error: script \"test:rust:full\" exited with code 101
         output: String,
     }
 
-    /// Run lanes through the production planning engine. Returns each lane's
-    /// outcome and the names the executor was handed, in order.
     async fn run_lanes(
         db: &std::sync::Arc<LocalDb>,
         orch: Option<&crate::orchestrator::Orchestrator>,
@@ -1853,17 +1765,6 @@ error: script \"test:rust:full\" exited with code 101
         (outcomes, executed)
     }
 
-    /// The 12-13 breaks, end to end. Main's rust-tests and rust-lint rows are
-    /// recorded by the production recorder from the real outputs; the review
-    /// rust-lint lane gets its proof from the real `bun run check:rust` check
-    /// and is held at admission only by main's own rust-lint recording; a
-    /// review rust-tests red on main's signature is attributed to main. Every
-    /// edit that could be the repair, or that changes what the break depends
-    /// on, runs.
-    ///
-    /// Main: c1 breaks `cairn-core (lib test)` (E0061, whose note names
-    /// `cairn-common`); c2 repairs it and breaks `cairn-resources (lib test)`
-    /// (E0425); c3 advances without touching compiler inputs.
     #[tokio::test]
     async fn main_lib_test_breaks_hold_review_rust_lint_and_attribute_rust_tests() {
         use crate::execution::checks::{
@@ -1942,8 +1843,6 @@ error: script \"test:rust:full\" exited with code 101
         let lint_file = branch("lint-file", &c2, node);
         let lint_crate = branch("lint-crate", &c2, "src-tauri/os/cairn-resources/src/lib.rs");
         let lint_lock = branch("lint-lock", &c2, "src-tauri/Cargo.lock");
-        // Possible repairs no diagnostic names: a file in a crate the failing
-        // crate depends on, directly and transitively.
         let lint_dependency = branch(
             "lint-dependency",
             &c2,
@@ -1992,7 +1891,6 @@ error: script \"test:rust:full\" exited with code 101
         let repository =
             cairn_core_base::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
 
-        // The review rust-lint check exactly as this repository declares it.
         let checks = HashMap::from([(
             "rust-lint".to_string(),
             serde_json::from_value::<crate::config::project_settings::CheckCommand>(
@@ -2068,7 +1966,6 @@ error: script \"test:rust:full\" exited with code 101
             }
         };
 
-        // Main's rust-tests run at c1, through the production recorder.
         run_lanes(
             &db,
             None,
@@ -2086,8 +1983,6 @@ error: script \"test:rust:full\" exited with code 101
         .await;
         let (core_break, complete) = stored("rust-tests", c1.clone()).await;
         assert_eq!(complete, 0, "a compile-blocked test run is incomplete");
-        // The incomplete row carries its result's structured list beside the
-        // signature every decision below reads.
         let recorded: StoredCompileEvidence = serde_json::from_str(
             &db.query_opt_text(
                 "SELECT compile_diagnostic_json FROM check_result_observations
@@ -2119,9 +2014,6 @@ error: script \"test:rust:full\" exited with code 101
             diagnostic.sites
         );
 
-        // Main's rust-lint at c1 reporting a cascade larger than its text
-        // shows: the row carries rustc's structured list and no signature,
-        // and it holds nothing.
         run_lanes(
             &db,
             None,
@@ -2155,12 +2047,9 @@ error: script \"test:rust:full\" exited with code 101
                 if diagnostics[0].secondary[0].file == "src-tauri/os/cairn-common/src/read.rs"
         ));
 
-        // Another command's break does not hold rust-lint: which targets
-        // clippy enables (a `required-features` test, say) is not modeled.
         assert!(held_lanes(core_untouched.clone(), "unrelated.txt")
             .await
             .is_empty());
-        // Main's own rust-lint recording the same break holds it.
         let e0061 = &RUST_TESTS_380956[RUST_TESTS_380956.find("error[E0061]").unwrap()
             ..RUST_TESTS_380956.find("error: could not compile").unwrap()];
         run_lanes(
@@ -2188,8 +2077,6 @@ error: script \"test:rust:full\" exited with code 101
                 .collect::<Vec<_>>(),
             ["rust-lint"]
         );
-        // A repair in the callee's crate, which only the note names, and an
-        // edit to the failing crate both run.
         assert!(held_lanes(core_repair.clone(), common).await.is_empty());
         assert!(
             held_lanes(core_crate.clone(), "src-tauri/os/cairn-core/src/lib.rs")
@@ -2197,8 +2084,6 @@ error: script \"test:rust:full\" exited with code 101
                 .is_empty()
         );
 
-        // A review rust-tests red on main's exact signature is main's; a
-        // different error is the branch's own.
         let review_rust_tests = |input: &str, output: String| FakeLane {
             plan: lane_plan("rust-tests", "bun run test:rust", "linux"),
             input: input.into(),
@@ -2256,7 +2141,6 @@ error: script \"test:rust:full\" exited with code 101
             super::super::store::HoldOrigin::Result { .. }
         ));
 
-        // Main's rust-lint run at c2, which carries its lint result file.
         run_lanes(
             &db,
             None,
@@ -2273,8 +2157,6 @@ error: script \"test:rust:full\" exited with code 101
         )
         .await;
         let (resources_break, _) = stored("rust-lint", c2.clone()).await;
-        // The structured list rides beside the signature; every hold below is
-        // decided exactly as it was before rust-lint wrote one.
         let recorded: StoredCompileEvidence = serde_json::from_str(
             &db.query_opt_text(
                 "SELECT compile_diagnostic_json FROM check_result_observations
@@ -2305,7 +2187,6 @@ error: script \"test:rust:full\" exited with code 101
             "E0425"
         );
 
-        // On c2 only the E0425 break applies: c2 edited E0061's file.
         let gate = gate_at(&lint_untouched, "unrelated.txt");
         let held = gate.refresh().await;
         assert_eq!(held.keys().collect::<Vec<_>>(), ["rust-lint"]);
@@ -2318,8 +2199,6 @@ error: script \"test:rust:full\" exited with code 101
                 .code,
             "E0425"
         );
-        // The failing file, any file of the failing crate, the lockfile, and
-        // any crate the failing crate builds against run.
         for (head, changed) in [
             (&lint_file, node),
             (&lint_crate, "src-tauri/os/cairn-resources/src/lib.rs"),
@@ -2333,10 +2212,6 @@ error: script \"test:rust:full\" exited with code 101
             );
         }
 
-        // The turn-end gate's admission hold, as it settles one for a lane
-        // with a placeable platform (that narrowing is covered by
-        // `a_held_review_lane_never_reaches_the_fleet_and_its_siblings_still_run`,
-        // whose host is the one placeable platform; this lane is Linux-only).
         let reason = gate
             .for_lane("rust-lint")
             .await
@@ -2385,7 +2260,6 @@ error: script \"test:rust:full\" exited with code 101
             Some(CheckFailureKind::BaseCompileHeld)
         );
         assert_eq!(observations("rust-lint", lint_untouched.clone()).await, 0);
-        // Main and manual cadences on the held head run it.
         for consumer in [CheckConsumer::Requested, CheckConsumer::MainCadence] {
             let (_, executed) = run_lanes(
                 &db,
@@ -2400,8 +2274,6 @@ error: script \"test:rust:full\" exited with code 101
             assert_eq!(executed, ["rust-lint"], "{consumer:?}");
         }
 
-        // Recovery is platform-strict: once main passes rust-lint past the
-        // break, only a Linux pass clears the Linux lane.
         let at_tip = |proofs: HashMap<String, LaneProof>| {
             let (db, jj, repository, tip) = (&db, &jj, &repository, c3.as_str());
             async move {
@@ -2455,12 +2327,6 @@ error: script \"test:rust:full\" exited with code 101
         }
     }
 
-    /// A recheck keeps a hold only on what the held lane proved. Main recorded
-    /// one signature twice on Linux: as a `(lib)` failure of a library check
-    /// and as a `(lib test)` failure of a test build. A newer pass of the
-    /// library check answers its own witness, so a library-only lane is
-    /// released, as a fresh admission would place it, while a lane that builds
-    /// the tests stays held. A hold recorded without its proof fails open.
     #[tokio::test]
     async fn a_recheck_judges_a_hold_by_the_proof_that_admitted_it() {
         use super::super::store;
@@ -2601,8 +2467,6 @@ error: script \"test:rust:full\" exited with code 101
                 ("legacy-lane".to_string(), tests_proof),
             ]),
         };
-        // The legacy lane's hold is settled the way one was before holds
-        // carried their proof: by a gate that records none.
         let proofless = super::super::ReviewCompileGate {
             proofs: HashMap::new(),
             ..gate.clone()
@@ -2639,7 +2503,6 @@ error: script \"test:rust:full\" exited with code 101
             .unwrap();
         assert!(!legacy.contains("\"proof\""), "{legacy}");
 
-        // The library check passes on main past the break.
         let passed = serde_json::to_string(&super::super::StoredCompileEvidence::Passed {
             command: MAIN_COMPILE_COMMAND.into(),
             compiled_crates: BTreeSet::from(["cairn-core".into()]),
@@ -2652,7 +2515,6 @@ error: script \"test:rust:full\" exited with code 101
         );
         assert!(gate.for_lane("tests-lane").await.is_some());
 
-        // A wave in flight keeps the rearm from spawning.
         let slot = orch.try_begin_turn_end_checks("j", "a1").ok().unwrap();
         let _ = super::super::recheck_compile_holds(&orch, Some("p"), None).await;
         let held = store::held_for_head(&db, "j", &head).await.unwrap();

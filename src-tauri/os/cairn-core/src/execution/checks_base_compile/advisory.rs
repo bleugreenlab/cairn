@@ -1,5 +1,3 @@
-//! Read-only attribution for authoring sessions and managed run results.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -199,8 +197,7 @@ async fn lookup(
         chrono::Utc::now().timestamp_millis(),
     )
     .await?;
-    // Resolution can race a lookup. Never publish against a tip that moved
-    // while checking the evidence.
+    // WHY: The default tip can move while the evidence is being checked.
     let current = cairn_vcs::resolve_coordinate(&coords.repository, &default)
         .await
         .ok()?;
@@ -253,7 +250,6 @@ impl Coordinates {
         }
         let jj = self.jj.pin_immutable_read(&self.repository, &pins).ok()?;
         for commit in commits {
-            // A merge already present in the failing tree cannot be its repair.
             if self.contains(&jj, observed, commit)? {
                 continue;
             }
@@ -419,8 +415,6 @@ fn prove_matches(
         if seen.contains(&witness.issue) {
             continue;
         }
-        // Launch reports only the observed platform. Result delivery may
-        // extrapolate using the review evaluator's corroboration rule.
         let platform = item
             .as_ref()
             .map_or(witness.row.platform, |item| item.platform.as_str());
@@ -546,8 +540,6 @@ fn build_witness(
             crates.insert(package.clone());
         }
         let mut error = error;
-        // Persisted structured spans carry lines. Where a text site confirms
-        // the same diagnostic, retain its column rather than weakening it.
         for site in error.primary.iter_mut().chain(&mut error.secondary) {
             let columns = older
                 .iter()
@@ -615,7 +607,7 @@ fn fingerprint_errors(
         Some(CompileErrorRecord {
             code: diagnostic.code.clone(),
             message: diagnostic.message.clone(),
-            // The legacy signature sorted its sites without recording their roles.
+            // WHY: Legacy signatures sorted sites without recording their roles.
             primary: Vec::new(),
             secondary: diagnostic
                 .sites
@@ -710,8 +702,6 @@ fn matching_site(witness: &Witness, item: &Item) -> Option<(String, CompileSite)
         .as_ref()
         .filter(|signature| Some(*signature) == item.fingerprint.as_ref());
     if let Some(exact) = exact {
-        // Show structured evidence only when it belongs to the exact
-        // signature, not an unrelated diagnostic in the observation.
         let legacy = fingerprint_errors(exact).collect::<Vec<_>>();
         if let Some(site) = witness.errors.iter().find_map(|error| {
             error.primary.iter().find_map(|primary| {

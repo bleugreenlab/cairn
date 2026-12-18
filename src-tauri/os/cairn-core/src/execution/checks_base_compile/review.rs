@@ -41,9 +41,7 @@ pub(crate) fn review_compile_proofs(
                 return None;
             }
             let compile = guaranteed_rust_compile(plan, check, inputs, changed, tree)?;
-            // The eligible OS constraint narrows the same platform predicate the
-            // queue applies. Keeping platforms for currently offline machines is
-            // intentional: a check can stand for one to reattach.
+            // WHY: Offline machines still count: a queued lane can wait for one to reattach.
             let required = check
                 .executor
                 .as_ref()
@@ -90,7 +88,6 @@ impl ReviewCompileGate {
         };
         let mut fingerprint =
             serde_json::to_value(&reason.fingerprint).map_err(|error| error.to_string())?;
-        // A recheck judges the hold by the proof that admitted it.
         if let Some(proof) = self.proofs.get(name) {
             fingerprint["platforms"] =
                 serde_json::to_value(&proof.platforms).map_err(|error| error.to_string())?;
@@ -168,7 +165,6 @@ impl ReviewCompileGate {
     }
 }
 
-/// A started review can be attributed only by what it actually reported.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn attribute_review_compile(
     orch: &crate::orchestrator::Orchestrator,
@@ -254,10 +250,6 @@ pub(crate) async fn attribute_review_compile(
     }
 }
 
-/// Reconsider confirmed holds after evidence or branch coordinates change.
-/// Every hold is attempted; an error names each read or write that failed,
-/// so a caller that owes the recheck keeps owing it. A hold whose evidence no
-/// longer applies (no coordinates, an ambiguous merge base) is not a failure.
 pub(crate) async fn recheck_compile_holds(
     orch: &crate::orchestrator::Orchestrator,
     project: Option<&str>,
@@ -371,10 +363,6 @@ pub(crate) async fn recheck_compile_holds(
         };
         let mut resolved = Vec::new();
         for hold in holds {
-            // Re-evaluate against the original witness even at the same
-            // coordinates: a newer observation may now answer the lane. The
-            // lane keeps exactly the proof that admitted the hold; a hold
-            // recorded without one fails open.
             let held_proof = (hold.key.sealed_commit == head && hold.evidence.merge_base == *base)
                 .then(|| held_proof(&hold.evidence.fingerprint_json))
                 .flatten();
@@ -489,7 +477,6 @@ pub(crate) async fn recheck_compile_holds(
     }
 }
 
-/// The signature a hold was settled on and the proof that admitted it.
 fn held_proof(
     fingerprint_json: &str,
 ) -> Option<(crate::execution::checks::CompileFingerprint, LaneProof)> {
@@ -509,8 +496,6 @@ fn held_proof(
     ))
 }
 
-// The branch may still point at the broken tree. Use the tip only to
-// decide whether to reserve work; the successor carries and gates its actual tree.
 pub(super) async fn default_tip_lifts_hold(
     gate: &ReviewCompileGate,
     base: &str,
