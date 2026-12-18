@@ -52,6 +52,7 @@ pub async fn job_residency_request(
     } = job_residence(db, job_id).await?;
     let project_id = owner_ref.project_id.clone();
     Ok(ResidencyAcquireRequest {
+        explicit_executor_name: None,
         holder: ResidencyHolder::Job {
             job_id: job_id.to_string(),
         },
@@ -189,6 +190,7 @@ pub async fn live_checkout_residency_request(
     .map_err(|error| format!("live checkout head resolution task failed: {error}"))??;
 
     Ok(ResidencyAcquireRequest {
+        explicit_executor_name: None,
         holder: ResidencyHolder::ProjectTerminals {
             project_id: owner_id.to_string(),
         },
@@ -247,6 +249,7 @@ pub async fn acquire_job_residency(
     wait_horizon_unix_ms: u64,
     waiting_since_unix_ms: u64,
     selector: Option<&ExecutorSelector>,
+    explicit_executor_name: Option<&str>,
     scratch_sync: Option<ScratchSyncEstimate>,
     required_peer_features: &[PeerFeature],
     fenced_spawn: bool,
@@ -262,6 +265,7 @@ pub async fn acquire_job_residency(
     .await
     .map_err(PlacementRefusal::structural)?;
     request.executor = selector.cloned();
+    request.explicit_executor_name = explicit_executor_name.map(str::to_string);
     let mut prices = job_home_prices(orch, db, &request.holder, job_id, scratch_sync).await;
     prices.required_peer_features = required_peer_features.to_vec();
     prices.fenced_spawn = fenced_spawn;

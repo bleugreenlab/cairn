@@ -13,7 +13,12 @@ impl super::Fleet {
         // deployment. Counting it would make a pool of one machine twice.
         let named: Vec<(String, &HostHealth)> = connections
             .values()
-            .filter(|entry| entry.machine_role != super::MachineRole::PublishOnly)
+            .filter(|entry| {
+                !matches!(
+                    entry.machine_role,
+                    super::MachineRole::PublishOnly | super::MachineRole::ExplicitOnly
+                )
+            })
             .map(|entry| (super::executor_public_name(entry), &entry.health.host))
             .collect();
         derive_pools(named.iter().map(|(name, host)| (name.as_str(), *host)))
@@ -68,6 +73,23 @@ mod tests {
                 .map(|pool| pool.key.to_string())
                 .collect::<Vec<_>>(),
             vec!["bbs", "bginf-sp1+bginf-sp2"]
+        );
+        let reserved_id = fleet
+            .lock_connections()
+            .values()
+            .find(|entry| super::super::executor_public_name(entry) == "bginf-sp2")
+            .unwrap()
+            .identity
+            .executor_id
+            .clone();
+        fleet.hydrate_machine_roles([(reserved_id, super::super::MachineRole::ExplicitOnly)]);
+        assert_eq!(
+            fleet
+                .detected_pools()
+                .iter()
+                .map(|pool| pool.key.to_string())
+                .collect::<Vec<_>>(),
+            vec!["bbs", "bginf-sp1"]
         );
     }
 }

@@ -281,6 +281,7 @@ pub async fn spawn_session(
                 wait_horizon_unix_ms,
                 cairn_fleet::unix_time_ms(),
                 selector,
+                selector.and_then(|value| value.name.as_deref()),
                 None,
                 &[],
                 false,
@@ -312,6 +313,7 @@ pub async fn spawn_session(
                 )
                 .await?;
             request.executor = selector.cloned();
+            request.explicit_executor_name = selector.and_then(|value| value.name.clone());
             let fence = cairn_core::internal::fleet::residency::acquire(orch, request)
                 .await
                 .map_err(|refusal| {

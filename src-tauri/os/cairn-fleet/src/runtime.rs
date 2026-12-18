@@ -386,10 +386,10 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             }
         };
         let connections = self.connections.lock();
-        if !connections
+        let Some(entry) = connections
             .get(executor_id)
-            .is_some_and(|entry| entry.generation == generation)
-        {
+            .filter(|entry| entry.generation == generation)
+        else {
             return Err(Box::new(AdmissionSendError {
                 invalid_launch: false,
                 diagnostic: "selected executor connection generation changed before admission"
@@ -397,6 +397,20 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 blockers: Vec::new(),
                 reason: PlacementRejectionReason::Drained,
             }));
+        };
+        if entry.machine_role == cairn_common::executor_protocol::MachineRole::ExplicitOnly {
+            if let Some(reason) = crate::eligibility::explicit_only_rejection(
+                executor_id,
+                crate::eligibility::PlacementScope::of(request),
+                || crate::connection::executor_public_name(entry),
+            ) {
+                return Err(Box::new(AdmissionSendError {
+                    invalid_launch: false,
+                    diagnostic: reason.describe(),
+                    reason,
+                    blockers: Vec::new(),
+                }));
+            }
         }
         sender.send(message).map_err(|_| {
             Box::new(AdmissionSendError {

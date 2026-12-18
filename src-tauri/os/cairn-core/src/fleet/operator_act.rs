@@ -70,6 +70,8 @@ fn operator_act_request(act: &OperatorAct) -> CellRequest {
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         home_affinity: None,
     }
 }

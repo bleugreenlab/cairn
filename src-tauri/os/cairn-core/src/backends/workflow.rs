@@ -155,6 +155,7 @@ pub async fn spawn_workflow_process(
     let fence = crate::fleet::residency::acquire(
         orch,
         ResidencyAcquireRequest {
+            explicit_executor_name: None,
             holder: ResidencyHolder::Workflow {
                 run_id: params.run_id.clone(),
             },

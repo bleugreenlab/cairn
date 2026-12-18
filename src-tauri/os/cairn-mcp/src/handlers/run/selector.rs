@@ -50,6 +50,10 @@ pub(super) struct BatchSelectors {
 }
 
 impl BatchSelectors {
+    pub(super) fn explicit_executor_name(&self) -> Option<&str> {
+        self.declared.as_ref()?.name.as_deref()
+    }
+
     pub(super) fn of(effective: Option<&EffectiveSelector>) -> Self {
         let Some(effective) = effective else {
             return Self::default();
@@ -117,8 +121,10 @@ mod tests {
     #[test]
     fn a_default_places_the_batch_but_is_never_the_shells_pin() {
         let defaulted = EffectiveSelector::declared(None, Some(default_on("bbs")));
+        let selectors = BatchSelectors::of(defaulted.as_ref());
+        assert_eq!(selectors.explicit_executor_name(), Some("bbs"));
         assert_eq!(
-            BatchSelectors::of(defaulted.as_ref()),
+            selectors,
             BatchSelectors {
                 placement: Some(named("bbs")),
                 shell_pin: None,

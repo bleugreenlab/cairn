@@ -6,6 +6,7 @@ fn placement(platforms: &[&str], name: Option<&str>) -> EffectiveCheckPlacement 
         selector: None,
         verdict_platforms: platforms.iter().map(|p| p.to_string()).collect(),
         executor_name: name.map(Into::into),
+        explicit_name_override: false,
         note: None,
     }
 }

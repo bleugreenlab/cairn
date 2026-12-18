@@ -3506,7 +3506,7 @@ impl RoleOutcome {
     /// role's own derivation rather than written out here.
     pub fn summary(&self) -> String {
         let refused = self.role.refused_classes();
-        if refused.is_empty() {
+        if refused.is_empty() || self.role == crate::fleet::MachineRole::ExplicitOnly {
             format!(
                 "{} is now {}: it {}.",
                 self.name,
@@ -4988,12 +4988,24 @@ mod tests {
         let (sender, _executor) = tokio::sync::mpsc::unbounded_channel();
         orch.fleet.attach_executor(sender);
 
-        set_machine_role(
-            &orch,
-            crate::fleet::LOCAL_EXECUTOR_NAME,
+        for role in [
+            crate::fleet::MachineRole::ExplicitOnly,
+            crate::fleet::MachineRole::BuildsOnly,
+            crate::fleet::MachineRole::ExplicitOnly,
             crate::fleet::MachineRole::InferenceOnly,
-        )
-        .expect("a role resolves and records");
+        ] {
+            set_machine_role(&orch, crate::fleet::LOCAL_EXECUTOR_NAME, role).unwrap();
+            assert_eq!(
+                crate::config::settings::load_fleet(&orch.config_dir)
+                    .machine_role(crate::fleet::COLOCATED_EXECUTOR_ID),
+                role
+            );
+            assert_eq!(
+                orch.fleet
+                    .live_machine_role_for_test(crate::fleet::COLOCATED_EXECUTOR_ID),
+                Some(role)
+            );
+        }
         let reloaded = crate::config::settings::load_fleet(&orch.config_dir);
         assert_eq!(
             reloaded.machine_role(crate::fleet::COLOCATED_EXECUTOR_ID),
@@ -5031,10 +5043,10 @@ mod tests {
     #[test]
     fn an_enrollment_request_refuses_unknown_keys_and_names_bad_roles() {
         let good = serde_json::from_value::<EnrollmentRequest>(serde_json::json!({
-            "host": "sp1.local", "sshUser": "dev", "role": "inferenceOnly"
+            "host": "sp1.local", "sshUser": "dev", "role": "explicitOnly"
         }))
         .unwrap();
-        assert_eq!(good.role, Some(crate::fleet::MachineRole::InferenceOnly));
+        assert_eq!(good.role, Some(crate::fleet::MachineRole::ExplicitOnly));
         let aliased = serde_json::from_value::<EnrollmentRequest>(serde_json::json!({
             "host": "sp1.local", "ssh_user": "dev", "project_keys": ["CAIRN"]
         }))

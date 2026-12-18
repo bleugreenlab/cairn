@@ -659,6 +659,7 @@ async fn a_batch_lands_only_on_a_role_that_takes_batches() {
         ("publisher", MachineRole::PublishOnly),
         ("services", MachineRole::ServicesOnly),
         ("inference", MachineRole::InferenceOnly),
+        ("explicit", MachineRole::ExplicitOnly),
         ("builds", MachineRole::BuildsOnly),
     ];
     for with_builds in [true, false] {
@@ -688,6 +689,17 @@ async fn a_batch_lands_only_on_a_role_that_takes_batches() {
                 "{landed:?}"
             );
         }
+        let mut named = movable("named-agent-batch");
+        named.placement_work_class = PlacementWorkClass::AgentSessions;
+        named.executor = Some(ExecutorSelector {
+            name: Some("explicit".into()),
+            ..Default::default()
+        });
+        named.explicit_executor_name = Some("explicit".into());
+        assert_eq!(
+            lands(&fleet, &named).await.ok().as_deref(),
+            Some("explicit")
+        );
         settled(&fleet).await;
         let offered: usize = offers.iter().map(|o| o.load(Ordering::SeqCst)).sum();
         assert_eq!(offered, 0, "assignment alone offers nothing to anyone");

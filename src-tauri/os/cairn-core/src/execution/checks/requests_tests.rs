@@ -3406,6 +3406,47 @@ async fn a_durable_queued_replacement_settles_without_redriving_after_restart() 
 }
 
 #[tokio::test]
+async fn a_retried_check_replays_the_original_name_authority() {
+    let (_root, orch) = row_fixture().await;
+    let db = &orch.db.local;
+    let check = serde_yaml::from_str("command: echo ok\nverdictPlatforms: [linux]").unwrap();
+    let mut request = spec("unit", None);
+    request.retry = true;
+    for source in [
+        CheckSelectorSource::Inherited,
+        CheckSelectorSource::Explicit,
+    ] {
+        request.placement = Some(
+            CheckPlacementOverride::new(
+                ExecutorSelector {
+                    name: Some("h100-burst".into()),
+                    ..Default::default()
+                },
+                source,
+            )
+            .unwrap(),
+        );
+        let accepted = accept(db, &request, "unit", &Coordinate::Unresolved)
+            .await
+            .unwrap();
+        let restored = row(&orch, &accepted.id).await;
+        assert!(restored.retry);
+        let placement = crate::execution::check_placement::resolve_check_placement(
+            "unit",
+            &check,
+            restored.placement().as_ref(),
+            |_| Some("linux".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            placement.explicit_executor_name(),
+            (source == CheckSelectorSource::Explicit).then_some("h100-burst")
+        );
+        assert_eq!(placement.verdict_platforms, ["linux"]);
+    }
+}
+
+#[tokio::test]
 async fn replacement_intent_is_scoped_to_earlier_own_head_requests() {
     let (_root, orch) = row_fixture().await;
     let db = &orch.db.local;

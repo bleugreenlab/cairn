@@ -160,6 +160,7 @@ pub(super) fn fleet_entry_at(
 
 pub(super) fn fleet_residency_request(holder: ResidencyHolder) -> ResidencyAcquireRequest {
     ResidencyAcquireRequest {
+        explicit_executor_name: None,
         holder,
         executor: None,
         owner_ref: None,

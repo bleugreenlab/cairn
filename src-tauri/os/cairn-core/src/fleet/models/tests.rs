@@ -1086,6 +1086,23 @@ fn a_gang_must_lie_in_one_detected_pool_off_builds_only_machines() {
     );
     assert_eq!(catalog[&d("embed-fedora")].pool, Some("fedora".into()));
 
+    let reserved = super::rules::catalog(
+        &inventory(),
+        &joined,
+        &BTreeMap::from([("sp1".into(), crate::fleet::MachineRole::ExplicitOnly)]),
+    );
+    assert_eq!(reserved[&d("dsv4f-tp2")].pool, None);
+    assert!(reserved[&d("dsv4f-tp2")]
+        .refused
+        .as_deref()
+        .is_some_and(|reason| reason.contains("sp1 is explicit only")));
+    let mut warm = Harness::new();
+    with_warm(&mut warm, "deepseek");
+    warm.catalog = reserved;
+    warm.tick(0);
+    warm.tick(20 * MIN);
+    assert!(warm.residents().is_empty());
+
     let unjoined = [pool(&["sp1"]), pool(&["sp2"]), pool(&["fedora"])];
     let catalog = super::rules::catalog(&inventory(), &unjoined, &BTreeMap::new());
     assert_eq!(

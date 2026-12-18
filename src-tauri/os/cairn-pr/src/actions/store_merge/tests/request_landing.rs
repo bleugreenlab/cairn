@@ -98,6 +98,8 @@ fn request_delta(
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),

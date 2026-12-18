@@ -596,11 +596,17 @@ pub(crate) async fn resolve_check_contract_at_revision(
             Some(unsupported) => format!("check {check_name:?} {}", unsupported.notice),
             None => format!("configured check {check_name:?} was not found"),
         })?;
-    let placement = crate::execution::check_placement::resolve_check_placement(
+    let placement = crate::execution::check_placement::resolve_check_placement_with_roles(
         check_name,
         check,
         placement_override,
         |name| orch.fleet.executor_os_named(name),
+        |name| {
+            orch.fleet.executor_ids_named(name).iter().any(|id| {
+                orch.fleet.machine_role(id)
+                    == cairn_common::executor_protocol::MachineRole::ExplicitOnly
+            })
+        },
     )?;
     let jj = immutable_read_jj(
         &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
@@ -916,6 +922,7 @@ pub(super) fn manual_check_batch_item(
     transport_env: Vec<(String, String)>,
 ) -> PlannedCheckBatchItem {
     PlannedCheckBatchItem {
+        explicit_executor_name: None,
         sealed_workspace_check: None,
         recording_plan: None,
         index: 0,
@@ -2051,6 +2058,16 @@ pub(super) async fn contract_submission(
         CellPriority::ReviewCheck
     };
     let context = &contract.context;
+    let explicit_executor_name = if producer.identity.consumer == CheckConsumer::Requested
+        && producer.seat.merge_queue_cell().is_none()
+    {
+        contract
+            .placement
+            .explicit_executor_name()
+            .map(str::to_string)
+    } else {
+        None
+    };
     let infra_scopes = plan_infra_scopes(
         Some(orch),
         InfraScopeInputs {
@@ -2066,6 +2083,7 @@ pub(super) async fn contract_submission(
             ),
         },
         &[CheckPlacementQuestion {
+            explicit_executor_name: explicit_executor_name.clone(),
             selector: contract.placement.selector.clone(),
             verdict_platforms: contract.placement.verdict_platforms.clone(),
             compiles_rust: CheckPlacementQuestion::command_compiles_rust(&contract.plan.command),
@@ -2083,6 +2101,7 @@ pub(super) async fn contract_submission(
         infra_scopes[0].clone(),
         transport_env,
     );
+    item.explicit_executor_name = explicit_executor_name;
     item.sealed_workspace_check = contract.sealed_workspace_check.clone();
     Ok(ContractSubmission {
         producer: producer.identity.clone(),
@@ -2471,6 +2490,7 @@ impl CheckContractSnapshot {
             }),
             verdict_platforms: vec![platform.into()],
             executor_name: pin.map(str::to_string),
+            explicit_name_override: false,
             note: None,
         };
         Self {
@@ -2574,6 +2594,7 @@ mod sealed_recovery_tests {
                 selector: None,
                 verdict_platforms: vec![],
                 executor_name: None,
+                explicit_name_override: false,
                 note: None,
             },
             capture: None,

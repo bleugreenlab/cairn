@@ -1746,6 +1746,7 @@ async fn materialize_terminal_lease(
     )
     .await?;
     request.executor = selector.cloned();
+    request.explicit_executor_name = selector.and_then(|value| value.name.clone());
     // WHY: acquiring a reused lease overwrites initial_base_commit with its pinned
     // commit, so the live tip is captured first for the refresh gate.
     let resolved_tip = request.initial_base_commit.clone();
@@ -6853,8 +6854,12 @@ mod terminal_finalize_tests {
         let fence = fence_from_cell(&cell);
         let (executor, _releases, _ops, _start_process) =
             attach_fake_terminal_executor_with_cell(&orch, cell, FakeTerminalStart::StaysRunning);
+        orch.fleet.hydrate_machine_roles([(
+            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into(),
+            cairn_common::executor_protocol::MachineRole::ExplicitOnly,
+        )]);
         let selector = ExecutorSelector {
-            os: Some(std::env::consts::OS.to_string()),
+            name: Some("local".into()),
             ..ExecutorSelector::default()
         };
 
@@ -6871,7 +6876,7 @@ mod terminal_finalize_tests {
             },
         )
         .await
-        .expect("a create naming the platform its environment is on starts");
+        .expect("a terminal that directly names the reserved executor starts");
         assert_eq!(
             persisted_terminal_selector(&orch.db.local, "direct").await,
             Some(selector.clone()),
@@ -6887,9 +6892,23 @@ mod terminal_finalize_tests {
             .expect("recovery restarts the terminal");
         assert_eq!(
             persisted_terminal_selector(&orch.db.local, "direct").await,
-            Some(selector),
+            Some(selector.clone()),
             "a restarted terminal must still carry the executor it was created with"
         );
+        crate::repl::spawn_session(
+            &orch,
+            "j",
+            "p",
+            checkout.path().to_str().unwrap(),
+            None,
+            cairn_core::internal::callback::repl_lang::ReplLang::Python,
+            "named",
+            &[],
+            Some(&selector),
+        )
+        .await
+        .map_err(|error| format!("a directly named Python REPL must start: {error}"))
+        .unwrap();
         executor.abort();
     }
 

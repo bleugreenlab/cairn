@@ -70,8 +70,18 @@ pub(crate) struct EffectiveCheckPlacement {
     /// The machine a `name` request restricted the lane to. Reuse is then
     /// limited to that machine's own observations.
     pub executor_name: Option<String>,
+    #[serde(default)]
+    pub explicit_name_override: bool,
     /// Why an inherited batch pin was not applied, for the caller to read.
     pub note: Option<String>,
+}
+
+impl EffectiveCheckPlacement {
+    pub(crate) fn explicit_executor_name(&self) -> Option<&str> {
+        self.executor_name
+            .as_deref()
+            .filter(|_| self.explicit_name_override)
+    }
 }
 
 /// Apply a request's override to a configured check.
@@ -92,6 +102,16 @@ pub(crate) fn resolve_check_placement(
     request: Option<&CheckPlacementOverride>,
     machine_os: impl Fn(&str) -> Option<String>,
 ) -> Result<EffectiveCheckPlacement, String> {
+    resolve_check_placement_with_roles(check_name, check, request, machine_os, |_| false)
+}
+
+pub(crate) fn resolve_check_placement_with_roles(
+    check_name: &str,
+    check: &CheckCommand,
+    request: Option<&CheckPlacementOverride>,
+    machine_os: impl Fn(&str) -> Option<String>,
+    explicit_only: impl FnOnce(&str) -> bool,
+) -> Result<EffectiveCheckPlacement, String> {
     let configured_selector = check
         .executor
         .clone()
@@ -101,11 +121,27 @@ pub(crate) fn resolve_check_placement(
         selector: configured_selector.clone(),
         verdict_platforms: configured_platforms.clone(),
         executor_name: None,
+        explicit_name_override: false,
         note: None,
     };
     let Some(request) = request else {
         return Ok(configured);
     };
+    if request.source() == CheckSelectorSource::Inherited
+        && request
+            .selector()
+            .name
+            .as_deref()
+            .is_some_and(explicit_only)
+    {
+        return Ok(EffectiveCheckPlacement {
+            note: Some(format!(
+                "batch pin {} not applied: the machine is explicit only",
+                request.label()
+            )),
+            ..configured
+        });
+    }
     match narrow(
         check_name,
         configured_selector.unwrap_or_default(),
@@ -113,7 +149,11 @@ pub(crate) fn resolve_check_placement(
         request.selector(),
         &machine_os,
     ) {
-        Ok(effective) => Ok(effective),
+        Ok(mut effective) => {
+            effective.explicit_name_override = request.source() == CheckSelectorSource::Explicit
+                && effective.executor_name.is_some();
+            Ok(effective)
+        }
         Err(conflict) => match request.source() {
             CheckSelectorSource::Explicit => Err(conflict),
             CheckSelectorSource::Inherited => Ok(EffectiveCheckPlacement {
@@ -297,6 +337,7 @@ fn narrow(
         selector: (!selector.is_empty()).then_some(selector),
         verdict_platforms: platforms,
         executor_name,
+        explicit_name_override: false,
         note: None,
     })
 }
@@ -496,6 +537,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(effective.verdict_platforms, vec!["windows"]);
+        assert!(!effective.explicit_name_override);
     }
 
     #[test]
@@ -509,7 +551,39 @@ mod tests {
         .unwrap();
         assert_eq!(effective.verdict_platforms, vec!["linux", "macos"]);
         assert_eq!(effective.executor_name.as_deref(), Some("fedora"));
+        assert!(effective.explicit_name_override);
         assert_eq!(effective.selector.unwrap().name.as_deref(), Some("fedora"));
+
+        let configured = check("command: x\nexecutor:\n  name: fedora\n");
+        for request in [None, Some(name("fedora", CheckSelectorSource::Inherited))] {
+            let effective = resolve_check_placement("x", &configured, request.as_ref(), |_| {
+                Some("linux".into())
+            })
+            .unwrap();
+            assert!(!effective.explicit_name_override);
+        }
+    }
+
+    #[test]
+    fn inherited_explicit_only_name_falls_back_to_configured_placement() {
+        let configured = check("command: x\nexecutor:\n  os: linux\n");
+        let pin = name("burst", CheckSelectorSource::Inherited);
+        let mut effective = resolve_check_placement_with_roles(
+            "x",
+            &configured,
+            Some(&pin),
+            |_| Some("linux".into()),
+            |name| name == "burst",
+        )
+        .unwrap();
+        assert_eq!(
+            effective.note.take().as_deref(),
+            Some("batch pin name=burst not applied: the machine is explicit only")
+        );
+        assert_eq!(
+            effective,
+            resolve_check_placement("x", &configured, None, |_| None).unwrap()
+        );
     }
 
     #[test]

@@ -594,6 +594,7 @@ impl Fleet {
                     Err(failure) => return failure,
                 };
                 let mut placement = residency_placement_request(acquisition);
+                placement.resident_executor_id = Some(selected.executor_id.clone());
                 admission_request = Some(placement.clone());
                 let prepared = match self.prepare_execution(orch, &mut placement).await {
                     Ok(prepared) => prepared,
@@ -632,6 +633,7 @@ impl Fleet {
                     let mut request = residency_runtime_config_request(&residency);
                     request.request_id = format!("{}:start:{process_key}", request.request_id);
                     request.attempt_id = "start-process".into();
+                    request.resident_executor_id = Some(selected.executor_id.clone());
                     // A start is the work of the caller that asked for it, not of
                     // whoever holds the residency it starts in: a shared project
                     // residency names its first acquirer. A machine lease judges

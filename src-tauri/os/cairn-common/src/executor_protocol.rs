@@ -4411,9 +4411,9 @@ impl PlacementWorkClass {
 /// REQUIRE a kind of machine (cairn/4531, the mirror of this), it should select
 /// on this type, for example as a role on the executor selector, rather than
 /// mint a parallel "machine class" term.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum MachineRole {
+    ExplicitOnly,
     /// Every batch class, and never an inference deployment.
     BuildsOnly,
     /// Everything. The default when omitted, so no machine enrolled before
@@ -4435,9 +4435,23 @@ pub enum MachineRole {
     PublishOnly,
 }
 
+impl Serialize for MachineRole {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MachineRole {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let spelling = String::deserialize(deserializer)?;
+        Self::parse(&spelling).map_err(serde::de::Error::custom)
+    }
+}
+
 impl MachineRole {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::BuildsOnly,
+        Self::ExplicitOnly,
         Self::General,
         Self::InferenceOnly,
         Self::PublishOnly,
@@ -4448,6 +4462,7 @@ impl MachineRole {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BuildsOnly => "buildsOnly",
+            Self::ExplicitOnly => "explicitOnly",
             Self::General => "general",
             Self::InferenceOnly => "inferenceOnly",
             Self::ServicesOnly => "servicesOnly",
@@ -4459,6 +4474,7 @@ impl MachineRole {
     pub fn label(self) -> &'static str {
         match self {
             Self::BuildsOnly => "builds only",
+            Self::ExplicitOnly => "explicit only",
             Self::General => "general",
             Self::InferenceOnly => "inference only",
             Self::ServicesOnly => "services only",
@@ -4517,7 +4533,7 @@ impl MachineRole {
             // A publication leg travels as a check batch, so it is not a
             // class here: placement admits it on a publisher through
             // `takes_publication_legs` instead.
-            Self::PublishOnly => match class {
+            Self::ExplicitOnly | Self::PublishOnly => match class {
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
                 | PlacementWorkClass::MergeQueue
@@ -4535,7 +4551,7 @@ impl MachineRole {
     pub fn takes_publication_legs(self) -> bool {
         match self {
             Self::General | Self::BuildsOnly | Self::PublishOnly => true,
-            Self::InferenceOnly | Self::ServicesOnly => false,
+            Self::ExplicitOnly | Self::InferenceOnly | Self::ServicesOnly => false,
         }
     }
 
@@ -4545,7 +4561,7 @@ impl MachineRole {
     pub fn runs_inference_deployments(self) -> bool {
         match self {
             Self::General | Self::InferenceOnly => true,
-            Self::BuildsOnly | Self::ServicesOnly | Self::PublishOnly => false,
+            Self::BuildsOnly | Self::ExplicitOnly | Self::ServicesOnly | Self::PublishOnly => false,
         }
     }
 
@@ -4553,6 +4569,9 @@ impl MachineRole {
     /// batch class", "accepts none of today's batch classes", "accepts
     /// publication legs only", or the list.
     pub fn describe_accepted(self) -> String {
+        if self == Self::ExplicitOnly {
+            return "accepts only work that names this machine".to_string();
+        }
         if self == Self::PublishOnly {
             return "accepts publication legs only".to_string();
         }
@@ -12352,6 +12371,10 @@ pub struct LearnedResourceEstimate {
 /// runner sends it none and refuses the decision, saying the head must
 /// update first.
 /// Older executors: gated by [`PeerFeature::AdapterStaging`].
+///
+/// Explicit-only placement changes runner configuration and runner diagnostics.
+/// No executor link message carries the role, name intent, or structural refusal.
+/// Older executors: compatible.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 210;
 
 #[cfg(test)]
@@ -15861,6 +15884,10 @@ pub struct CellRequest {
     /// [`Self::scratch_sync`].
     #[serde(skip)]
     pub pin_basis: Option<PinBasis>,
+    #[serde(skip)]
+    pub explicit_executor_name: Option<String>,
+    #[serde(skip)]
+    pub resident_executor_id: Option<String>,
     /// Set when this request is a publication leg, with what custody it
     /// needs. Runner-side only for the same reason as [`Self::scratch_sync`]:
     /// the leg still travels as a `reviewChecks` batch, and placement alone
@@ -30740,9 +30767,13 @@ pub fn describe_gib(bytes: u64) -> String {
 )]
 pub enum PlacementRejectionReason {
     /// An enrolled machine is away within the runner's link-absence grace.
-    Reconnecting { returns_by_unix_ms: u64 },
+    Reconnecting {
+        returns_by_unix_ms: u64,
+    },
     /// An enrolled machine did not return within its link or update grace.
-    AbsenceExpired { absent_since_unix_ms: u64 },
+    AbsenceExpired {
+        absent_since_unix_ms: u64,
+    },
     /// The link to this machine is gone.
     ConnectionClosed,
     /// The transport remains attached, but no heartbeat has crossed it within
@@ -30775,17 +30806,25 @@ pub enum PlacementRejectionReason {
         ingest_age_ms: u64,
     },
     /// The caller asked for something this machine is not.
-    SelectorMismatch { requested: String },
+    SelectorMismatch {
+        requested: String,
+    },
     /// The work already lives on another machine.
-    PinMismatch { pinned_executor_id: String },
+    PinMismatch {
+        pinned_executor_id: String,
+    },
     /// This machine does not serve the requesting project.
-    ProjectUnavailable { project_id: String },
+    ProjectUnavailable {
+        project_id: String,
+    },
     /// Conservative work stays on the machine holding the runner's checkout, and
     /// this is not that machine.
     NotColocated,
     /// Work that must be materialized from managed objects cannot go to a
     /// machine that does not already hold the checkout it names.
-    RepositoryNotTransferable { locator: String },
+    RepositoryNotTransferable {
+        locator: String,
+    },
     /// A placement input is a named gap. Placement will not ship a tree to a
     /// machine whose load it cannot see, and a gap is never read as zero load.
     TelemetryGap {
@@ -30821,12 +30860,18 @@ pub enum PlacementRejectionReason {
     /// The work's charge, its learned memory at this machine's compile slot
     /// width, cannot fit the executor unit's physical bound. Runner-only
     /// placement evidence, never sent to an executor.
-    ExceedsExecutorMemoryBound { charge_bytes: u64, bound_bytes: u64 },
+    ExceedsExecutorMemoryBound {
+        charge_bytes: u64,
+        bound_bytes: u64,
+    },
     /// The work's caller stated a memory floor above the most this machine
     /// admits ([`StatedReservation::floor_bytes`]), so it never fits here
     /// however idle the machine is. Runner-only placement evidence, never
     /// sent to an executor.
-    StatedFloorExceedsBudget { floor_bytes: u64, budget_bytes: u64 },
+    StatedFloorExceedsBudget {
+        floor_bytes: u64,
+        budget_bytes: u64,
+    },
     /// The kernel killed this command for memory on this machine while nothing
     /// else of Cairn's ran there: the machine's own answer that it cannot run
     /// the command. Unlike [`Self::ExceedsMemoryCeiling`] this is never placed
@@ -30852,18 +30897,25 @@ pub enum PlacementRejectionReason {
     /// when none of those can be.
     ProcessDeferred(ProcessMisfit),
     /// Usable, measured, and simply beaten by the machine that won.
-    OutrankedBy { executor_name: String },
+    OutrankedBy {
+        executor_name: String,
+    },
     /// The work requires a nested Seatbelt write, this machine's check lanes
     /// are refused one by the operator credential floor, and the machines
     /// named satisfy the requirement and could take the work, so it is not
     /// waived here ([`NestedSandboxWaiver`]). Neither a filter of the machine
     /// nor something to wait for: it takes such work again once none of them
     /// can.
-    NestedSandboxCapableElsewhere { capable: Vec<String> },
+    NestedSandboxCapableElsewhere {
+        capable: Vec<String>,
+    },
     /// Capable of running the work, but not a platform whose answer the
     /// requester counts as the verdict. Placement will not turn a lane red on a
     /// platform the project does not gate on.
-    UntrustedVerdictPlatform { os: String, trusted: Vec<String> },
+    UntrustedVerdictPlatform {
+        os: String,
+        trusted: Vec<String>,
+    },
     /// An operator has drained this machine. The runner refuses to place on it
     /// here rather than relying on the executor to reject the admission,
     /// because a drain is the runner's own fact and holds whether or not the
@@ -30909,7 +30961,9 @@ pub enum PlacementRejectionReason {
     /// This work needs a cell, and the machine has posted that the volume it
     /// keeps cells on is not mounted. Filtered rather than offered, the way a
     /// drain is: another machine taking the work records no failure here.
-    BuildVolumeAbsent { path: String },
+    BuildVolumeAbsent {
+        path: String,
+    },
     /// The machine's fresh pipes are measured degraded, or its measured
     /// evidence has just expired and is inside the bounded stale hold
     /// ([`crate::pipe_health`]). Any new process there may block forever on a
@@ -30938,7 +30992,12 @@ pub enum PlacementRejectionReason {
     /// a publisher whose isolation probe has not measured PASS recently.
     /// Unmeasured is a refusal, never a pass. Holds for pinned work too, like
     /// a missing GitHub credential: it is a fact about the machine.
-    NotPublishEligible { why: String },
+    NotPublishEligible {
+        why: String,
+    },
+    ExplicitExecutorRequired {
+        name: String,
+    },
     /// The requester excluded this machine because work it carries already
     /// failed on the machine's current environment: a check that spent its
     /// retry budget here, or an execution environment this machine refused to
@@ -30973,7 +31032,9 @@ pub enum PlacementRejectionReason {
     /// disk under its floor with no sweep in flight). It is not offered work
     /// that is free to go elsewhere; like a decline, it is something to wait
     /// for rather than a reason to refuse.
-    Held { evidence: AdmissionHoldEvidence },
+    Held {
+        evidence: AdmissionHoldEvidence,
+    },
     /// This work would provision a cell here, and an older request is ahead of
     /// it in line for this machine's provisioning hold on the project: the
     /// machine provisions one cell per project at a time, and when the hold
@@ -31010,7 +31071,9 @@ pub enum PlacementRejectionReason {
     /// refusal say what the live account said. A machine a request waits on
     /// is never missing from its decision for want of a reason to name.
     /// Runner-only placement evidence, never sent to an executor.
-    WaitingForRoom { account: String },
+    WaitingForRoom {
+        account: String,
+    },
     /// The project's setup commands, which every cell for the project runs
     /// before its first command, invoke a toolchain this machine does not
     /// advertise. A fact about the machine and the project, not the batch: a
@@ -31030,7 +31093,10 @@ pub enum PlacementRejectionReason {
     /// measured that it has no usable GitHub credential. Like a missing setup
     /// toolchain, a fact about the machine and the project, so it holds for
     /// pinned work too: that work would fail at its first fetch.
-    GithubCredentialMissing { project_id: String, reason: String },
+    GithubCredentialMissing {
+        project_id: String,
+        reason: String,
+    },
     /// This machine already failed to prepare a cell for this project because
     /// a setup command was not found, on the environment it still advertises.
     /// Cleared when the machine re-attaches with changed evidence or an
@@ -31054,7 +31120,9 @@ pub enum PlacementRejectionReason {
     /// with its reason. A fact about the machine's kernel, so it binds a pin
     /// and an explicit name too: offered, the work would only fail at spawn.
     /// Only a re-attach that changes the report lifts it.
-    FenceUnavailable { reason: String },
+    FenceUnavailable {
+        reason: String,
+    },
     /// Another holder has this whole machine on a lease (docs/executor.md,
     /// "Machine leases"). A wait, not a refusal: the lease ends on release,
     /// revocation, its holder ending or its expiry, and work free to move
@@ -31322,6 +31390,9 @@ impl PlacementRejectionReason {
                     role => format!("runs {}; this request is {kind}", role.label()),
                 }
             }
+            Self::ExplicitExecutorRequired { name } => format!(
+                "{name} is explicit only; select it with executor:{{name:{name:?}}}"
+            ),
             Self::NotPublishEligible { why } => format!(
                 "is not a publisher executor ({why}); release secrets go only to publishOnly executors whose isolation measured PASS"
             ),
@@ -31708,6 +31779,8 @@ pub struct SubstrateHealthSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResidencyAcquireRequest {
+    #[serde(skip)]
+    pub explicit_executor_name: Option<String>,
     pub holder: ResidencyHolder,
     pub repository: RepositoryLocator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36994,9 +37067,10 @@ mod tests {
     /// The five spellings are the ones every surface takes, and an omitted
     /// role is general so no existing machine changes behaviour.
     #[test]
-    fn machine_role_round_trips_its_five_spellings_and_defaults_to_general() {
+    fn machine_role_round_trips_its_spellings_and_defaults_to_general() {
         for (role, spelling) in [
             (MachineRole::BuildsOnly, "buildsOnly"),
+            (MachineRole::ExplicitOnly, "explicitOnly"),
             (MachineRole::General, "general"),
             (MachineRole::InferenceOnly, "inferenceOnly"),
             (MachineRole::PublishOnly, "publishOnly"),
@@ -37013,6 +37087,7 @@ mod tests {
             assert_eq!(role.as_str(), spelling);
             assert_eq!(MachineRole::parse(spelling), Ok(role));
         }
+        assert_eq!(MachineRole::default(), MachineRole::General);
         MachineRole::parse("inference-only").unwrap_err();
     }
 
@@ -37273,6 +37348,8 @@ mod tests {
             learned_estimate: None,
             scratch_sync: None,
             pin_basis: None,
+            explicit_executor_name: None,
+            resident_executor_id: None,
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
@@ -37288,6 +37365,7 @@ mod tests {
 
     fn sample_acquire_request() -> ResidencyAcquireRequest {
         ResidencyAcquireRequest {
+            explicit_executor_name: None,
             holder: sample_holder(),
             repository: sample_request().repository,
             executor: Some(ExecutorSelector {

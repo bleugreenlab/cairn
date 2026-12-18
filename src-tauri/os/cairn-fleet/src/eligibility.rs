@@ -62,14 +62,20 @@ pub fn publication_role_rejection(
             ),
         });
     }
+    if role == MachineRole::ExplicitOnly && publication.is_some() {
+        return Some(PlacementRejectionReason::RoleExcluded {
+            role,
+            work_class,
+            publication_leg: true,
+        });
+    }
     match publication {
-        None => (!role.accepts(work_class) && !pinned_here).then_some(
-            PlacementRejectionReason::RoleExcluded {
+        None => (!role.accepts(work_class) && (!pinned_here || role == MachineRole::ExplicitOnly))
+            .then_some(PlacementRejectionReason::RoleExcluded {
                 role,
                 work_class,
                 publication_leg: false,
-            },
-        ),
+            }),
         Some(custody) => {
             if let Some(why) = publish_kind_refusal(role, publish_kinds, custody.kind) {
                 Some(PlacementRejectionReason::NotPublishEligible { why })
@@ -242,6 +248,7 @@ pub fn placement_rejection_log_level(rejection: &PlacementRejection) -> log::Lev
         PlacementRejectionReason::SelectorMismatch { .. }
         | PlacementRejectionReason::PinMismatch { .. }
         | PlacementRejectionReason::RoleExcluded { .. }
+        | PlacementRejectionReason::ExplicitExecutorRequired { .. }
         | PlacementRejectionReason::UntrustedVerdictPlatform { .. }
         | PlacementRejectionReason::NotColocated
         | PlacementRejectionReason::AvoidedInfrastructure => log::Level::Debug,
@@ -821,6 +828,8 @@ pub struct PlacementScope<'a> {
     pub repository: &'a RepositoryLocator,
     pub selector: Option<&'a ExecutorSelector>,
     pub pinned_executor_id: Option<&'a str>,
+    pub explicit_executor_name: Option<&'a str>,
+    pub resident_executor_id: Option<&'a str>,
     pub mobility: PlacementMobility,
     pub verdict_platforms: &'a [String],
     /// Machines this work must not land on because a check it carries is
@@ -872,6 +881,8 @@ impl<'a> PlacementScope<'a> {
                 .as_ref()
                 .filter(|selector| !selector.is_empty()),
             pinned_executor_id: request.pinned_executor_id.as_deref(),
+            explicit_executor_name: request.explicit_executor_name.as_deref(),
+            resident_executor_id: request.resident_executor_id.as_deref(),
             mobility: request.placement_mobility,
             verdict_platforms: &request.verdict_platforms,
             avoided_executor_ids: &request.avoided_executor_ids,
@@ -990,14 +1001,39 @@ pub struct CandidateFacts<'a> {
     pub peer: PeerProtocol,
 }
 
+pub(crate) fn explicit_only_rejection(
+    executor_id: &str,
+    scope: PlacementScope<'_>,
+    executor_name: impl FnOnce() -> String,
+) -> Option<PlacementRejectionReason> {
+    if scope.publication.is_some() {
+        return Some(PlacementRejectionReason::RoleExcluded {
+            role: MachineRole::ExplicitOnly,
+            work_class: scope.work_class,
+            publication_leg: true,
+        });
+    }
+    let name = executor_name();
+    let authorized = matches!(
+        scope.work_class,
+        PlacementWorkClass::AgentSessions
+            | PlacementWorkClass::WriteChecks
+            | PlacementWorkClass::ReviewChecks
+    ) && (scope.resident_executor_id == Some(executor_id)
+        || scope
+            .explicit_executor_name
+            .is_some_and(|wanted| executor_names_match(wanted, &name)));
+    (!authorized).then_some(PlacementRejectionReason::ExplicitExecutorRequired { name })
+}
+
 pub fn structural_candidate_rejection(
     facts: CandidateFacts<'_>,
     scope: PlacementScope<'_>,
     now_unix_ms: u64,
-    executor_name: impl FnOnce() -> String,
+    executor_name: impl Fn() -> String,
 ) -> Option<PlacementRejectionReason> {
     let pinned_here = scope.pinned_executor_id == Some(facts.executor_id);
-    if let Some(reason) = publication_role_rejection(
+    let role_rejection = publication_role_rejection(
         facts.role,
         facts.capabilities.publish_isolation.as_ref(),
         facts.publish_kinds,
@@ -1005,7 +1041,17 @@ pub fn structural_candidate_rejection(
         scope.work_class,
         pinned_here,
         now_unix_ms,
-    ) {
+    );
+    let role_rejection = match role_rejection {
+        Some(PlacementRejectionReason::RoleExcluded {
+            publication_leg: false,
+            ..
+        }) if facts.role == MachineRole::ExplicitOnly => {
+            explicit_only_rejection(facts.executor_id, scope, &executor_name)
+        }
+        reason => reason,
+    };
+    if let Some(reason) = role_rejection {
         // First, so a machine that is wrong for this class says so rather than
         // reporting a drain or a stale link that could clear on its own. It
         // binds the colocated machine and an explicit selector alike; only a

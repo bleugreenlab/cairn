@@ -1290,6 +1290,8 @@ impl CheckAdoptionRecordingPlan {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlannedCheckBatchItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_executor_name: Option<String>,
     #[serde(default)]
     pub sealed_workspace_check: Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
     pub recording_plan: Option<CheckAdoptionRecordingPlan>,
@@ -1431,6 +1433,27 @@ pub(crate) struct PlannedCheckBatchRequest {
     /// Set for a publication leg: placement offers it by role, and only to a
     /// measured publisher when it carries the release secret.
     pub publication: Option<crate::fleet::PublicationCustody>,
+}
+
+impl PlannedCheckBatchRequest {
+    pub(crate) fn explicit_executor_name(&self) -> Option<&str> {
+        if self.producer.consumer != CheckConsumer::Requested
+            || !matches!(
+                self.seat,
+                cairn_fleet::seat::CheckSeat::Ordinary | cairn_fleet::seat::CheckSeat::Deferred
+            )
+        {
+            return None;
+        }
+        self.items
+            .first()
+            .and_then(|item| item.explicit_executor_name.as_deref())
+            .filter(|name| {
+                self.items
+                    .iter()
+                    .all(|item| item.explicit_executor_name.as_deref() == Some(*name))
+            })
+    }
 }
 
 pub(crate) struct PlannedCheckBatchOutcome {

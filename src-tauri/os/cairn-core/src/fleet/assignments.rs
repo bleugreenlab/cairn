@@ -1370,6 +1370,7 @@ mod parked_tests {
     /// An agent's job environment, acquired for a terminal named onto bbs.
     fn acquisition() -> CellRequest {
         crate::fleet::residency_placement_request_for_test(&ResidencyAcquireRequest {
+            explicit_executor_name: None,
             holder: ResidencyHolder::Job {
                 job_id: "a00cc6c2".into(),
             },

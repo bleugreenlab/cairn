@@ -259,6 +259,7 @@ fn lane_with_env(
     item_env: Vec<(String, String)>,
 ) -> (PlannedCheckBatchRequest, PlannedCheckBatchItem) {
     let item = PlannedCheckBatchItem {
+        explicit_executor_name: None,
         sealed_workspace_check: None,
         recording_plan: None,
         index: 0,

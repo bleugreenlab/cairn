@@ -377,10 +377,20 @@ impl Host for Fleet {
     }
 
     fn roles(&self) -> BTreeMap<String, MachineRole> {
-        self.lock_connections()
+        let mut roles: BTreeMap<_, _> = self
+            .lock_connections()
             .values()
             .map(|entry| (executor_public_name(entry), entry.machine_role))
-            .collect()
+            .collect();
+        let enrolled = self.enrolled_remotes.lock().unwrap();
+        for (id, entry) in enrolled.iter() {
+            if self.machine_role(id) == MachineRole::ExplicitOnly {
+                roles
+                    .entry(entry.name.clone())
+                    .or_insert(MachineRole::ExplicitOnly);
+            }
+        }
+        roles
     }
 
     fn publish(&self, by_machine: HashMap<String, Vec<MachineModelResident>>) {

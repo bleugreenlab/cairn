@@ -397,6 +397,7 @@ pub fn service_acquire_request(
 ) -> ResidencyAcquireRequest {
     let now = unix_time_ms();
     ResidencyAcquireRequest {
+        explicit_executor_name: None,
         holder: ResidencyHolder::Service {
             service_id: service_id.to_string(),
         },

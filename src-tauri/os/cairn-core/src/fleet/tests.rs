@@ -6433,6 +6433,8 @@ fn provenance_request() -> CellRequest {
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -7694,6 +7696,8 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -7777,6 +7781,8 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -8441,6 +8447,8 @@ async fn absent_executor_fails_fast_with_typed_unavailable() {
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -11196,6 +11204,7 @@ fn structural_filters_log_at_debug_and_operational_blocks_at_warn() {
     };
     let level = |reason| cairn_fleet::eligibility::placement_rejection_log_level(&row(reason));
     for structural in [
+        PlacementRejectionReason::ExplicitExecutorRequired { name: "m".into() },
         PlacementRejectionReason::SelectorMismatch {
             requested: "os=macos".into(),
         },
@@ -12293,6 +12302,70 @@ fn a_pin_by_name_onto_an_excluding_role_is_refused_naming_role_and_class() {
 
     connections.get_mut("sp1").unwrap().drained = true;
     place(&connections, &request).expect_err("still refused");
+}
+
+#[test]
+fn explicit_only_uses_direct_name_or_residency_but_not_other_placement_hints() {
+    let mut connections = busy_home_and_idle_remote(MachineRole::General);
+    let mut request = spillable_request();
+    request.placement_work_class = PlacementWorkClass::AgentSessions;
+    let rejection = |connections: &HashMap<String, ExecutorConnectionState>,
+                     request: &CellRequest| {
+        candidate_rejection(&connections["sp1"], PlacementScope::of(request), NOW)
+    };
+    assert_eq!(rejection(&connections, &request), None);
+    connections.get_mut("sp1").unwrap().machine_role = MachineRole::ExplicitOnly;
+    let reserved = |reason: Option<PlacementRejectionReason>| {
+        let reason = reason.expect("a reserved executor refuses this request");
+        assert!(matches!(
+            &reason,
+            PlacementRejectionReason::ExplicitExecutorRequired { name } if name == "sp1"
+        ));
+        assert_eq!(
+            reason.describe(),
+            "sp1 is explicit only; select it with executor:{name:\"sp1\"}"
+        );
+    };
+    reserved(rejection(&connections, &request));
+    request.executor = targeted_request("linux").executor;
+    reserved(rejection(&connections, &request));
+    request.executor = Some(ExecutorSelector {
+        name: Some("sp1".into()),
+        ..Default::default()
+    });
+    reserved(rejection(&connections, &request));
+    request.explicit_executor_name = Some("other".into());
+    reserved(rejection(&connections, &request));
+    request.explicit_executor_name = Some("sp1".into());
+    assert_eq!(rejection(&connections, &request), None);
+    request.executor.as_mut().unwrap().required_toolchains = vec!["unavailable".into()];
+    assert!(matches!(
+        rejection(&connections, &request),
+        Some(PlacementRejectionReason::SelectorMismatch { .. })
+    ));
+
+    request.explicit_executor_name = None;
+    request.executor = None;
+    request.pinned_executor_id = Some("sp1".into());
+    reserved(rejection(&connections, &request));
+    request.resident_executor_id = Some("sp1".into());
+    assert_eq!(rejection(&connections, &request), None);
+    request.placement_work_class = PlacementWorkClass::Services;
+    reserved(rejection(&connections, &request));
+
+    for secret in [false, true] {
+        let mut publication = publication_leg(secret);
+        publication.pinned_executor_id = Some("sp1".into());
+        publication.resident_executor_id = Some("sp1".into());
+        publication.explicit_executor_name = Some("sp1".into());
+        assert!(matches!(
+            rejection(&connections, &publication),
+            Some(PlacementRejectionReason::RoleExcluded {
+                publication_leg: true,
+                ..
+            })
+        ));
+    }
 }
 
 /// Work already resident on a machine when its role changed may finish, as
@@ -13959,6 +14032,8 @@ fn forecast_scope<'a>(
         repository,
         selector,
         pinned_executor_id: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         mobility,
         verdict_platforms: &[],
         avoided_executor_ids: &[],
@@ -14116,6 +14191,43 @@ fn an_inference_only_machine_does_not_move_the_check_capability_identity() {
         before,
         "the same machine as general is eligible, so the identity moves"
     );
+}
+
+#[test]
+fn attaching_explicit_only_does_not_change_ambient_check_environments() {
+    let repository = forecast_repository();
+    let scope = forecast_scope(&repository, None, PlacementMobility::SpillEligible);
+    let pool = Fleet::default();
+    let now = unix_time_ms();
+    let (id, builder) = fleet_entry_at("fedora", "linux", 0, &[], now);
+    pool.lock_connections().insert(id, builder);
+    let epochs = HashMap::new();
+    let read_scope = || {
+        (
+            pool.eligible_environments(scope, &epochs),
+            pool.capability_identity(scope, &epochs),
+        )
+    };
+    let before = read_scope();
+    assert_eq!(before.0.len(), 1);
+    let (id, mut burst) = fleet_entry_at("sp1", "linux", 0, &[], now);
+    burst.machine_role = MachineRole::ExplicitOnly;
+    pool.lock_connections().insert(id.clone(), burst);
+    assert_eq!(read_scope(), before);
+    let selector = ExecutorSelector {
+        name: Some("sp1".into()),
+        ..Default::default()
+    };
+    let named = PlacementScope {
+        selector: Some(&selector),
+        explicit_executor_name: Some("sp1"),
+        ..scope
+    };
+    let environments = pool.eligible_environments(named, &epochs);
+    assert_eq!(environments.len(), 1);
+    assert_eq!(environments[0].0, id);
+    pool.lock_connections().remove(&id);
+    assert_eq!(read_scope(), before);
 }
 
 /// cairn/5671. A machine whose telemetry goes stale stays eligible, so the
@@ -17146,6 +17258,8 @@ pub(super) fn targeted_request(os: &str) -> CellRequest {
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -23655,6 +23769,31 @@ fn windows_without_clang_cl() -> ExecutorConnectionState {
     win
 }
 
+#[test]
+fn missing_rust_prerequisites_gate_named_rust_work_not_named_python() {
+    let mut win = windows_without_clang_cl();
+    win.machine_role = MachineRole::ExplicitOnly;
+    let mut request = spillable_request();
+    request.placement_work_class = PlacementWorkClass::AgentSessions;
+    request.executor = Some(ExecutorSelector {
+        name: Some("bgsrv-win".into()),
+        ..Default::default()
+    });
+    request.explicit_executor_name = Some("bgsrv-win".into());
+    request.project_requirements = project_needs(&["bun"], &[WINDOWS_PREREQUISITES]).into();
+    request.command = "python workload.py".into();
+    request.command_class = CellCommandClass::classify(&request.command);
+    let verdict =
+        |request: &CellRequest| candidate_rejection(&win, PlacementScope::of(request), NOW);
+    assert_eq!(verdict(&request), None);
+    request.command = "cargo check".into();
+    request.command_class = CellCommandClass::classify(&request.command);
+    assert!(matches!(
+        verdict(&request),
+        Some(PlacementRejectionReason::BuildPrerequisitesMissing { .. })
+    ));
+}
+
 /// The specimen (cairn://posts/524): an unpinned
 /// `bun run test:rust -p cairn-core` names no toolchain and cairn's setup is
 /// `bun install`, so only the command says it builds Rust. It is refused,
@@ -25319,6 +25458,12 @@ async fn a_fenced_service_passes_over_a_services_only_machine_that_cannot_fence(
         let (_, mut services) = residency_queue_attach(&orch.fleet, "a-services");
         let (general_generation, mut general) = residency_queue_attach(&orch.fleet, "b-general");
         cannot_fence(&orch.fleet, "a-services", MachineRole::ServicesOnly);
+        let (_, mut reserved) = residency_queue_attach(&orch.fleet, "a-reserved");
+        orch.fleet
+            .lock_connections()
+            .get_mut("a-reserved")
+            .unwrap()
+            .machine_role = MachineRole::ExplicitOnly;
         let request = service_acquisition("thread:p:t-1:bugs");
 
         let placement = HomePrices {
@@ -25367,6 +25512,7 @@ async fn a_fenced_service_passes_over_a_services_only_machine_that_cannot_fence(
             Some("b-general")
         );
         assert_never_offered(&mut services, "the services-only machine that cannot fence");
+        assert_never_offered(&mut reserved, "the explicit-only machine");
     })
     .await;
 }

@@ -683,6 +683,7 @@ pub const RUNTIME_CONFIG_WAIT_MS: u64 = 30_000;
 
 pub fn residency_runtime_config_request(residency: &CellResidency) -> CellRequest {
     residency_placement_request(&ResidencyAcquireRequest {
+        explicit_executor_name: None,
         holder: residency.holder.clone(),
         repository: residency.repository.clone(),
         executor: None,
@@ -790,6 +791,8 @@ pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> Cel
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: acquisition.explicit_executor_name.clone(),
+        resident_executor_id: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
@@ -804,6 +807,7 @@ pub fn residency_refresh_request(
     base_commit: &str,
 ) -> CellRequest {
     let mut request = residency_placement_request(&ResidencyAcquireRequest {
+        explicit_executor_name: None,
         holder: residency.holder.clone(),
         repository: residency.repository.clone(),
         executor: None,

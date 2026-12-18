@@ -49,6 +49,7 @@ fn request() -> PlannedCheckRequest {
         priority: CellPriority::WriteCheck,
         env: vec![("SECRET".into(), "credential-must-not-persist".into())],
         item: PlannedCheckBatchItem {
+            explicit_executor_name: None,
             recording_plan: Some(recording),
             sealed_workspace_check: None,
             index: 0,
@@ -77,6 +78,46 @@ fn request() -> PlannedCheckRequest {
         on_complete: None,
         seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,
+    }
+}
+
+#[test]
+fn only_requested_checks_carry_name_authority_to_dispatch() {
+    use cairn_common::executor_protocol::{ExecutorSelector, MutationPolicy};
+
+    for consumer in [
+        CheckConsumer::Requested,
+        CheckConsumer::Write,
+        CheckConsumer::TurnEnd,
+        CheckConsumer::MainCadence,
+        CheckConsumer::MergeQueue,
+    ] {
+        let mut planned = request();
+        planned.producer.consumer = consumer;
+        let selector = ExecutorSelector {
+            name: Some("h100-burst".into()),
+            ..Default::default()
+        };
+        planned.item.executor = Some(selector.clone());
+        for direct_name in [false, true] {
+            planned.item.explicit_executor_name = direct_name.then(|| "h100-burst".to_string());
+            let batch = planned.clone().into_batch(MutationPolicy::PureVerdict);
+            let wire = super::super::super::build_check_batch_wire(
+                &batch,
+                "request".into(),
+                "attempt".into(),
+                Some(selector.clone()),
+                vec!["linux".into()],
+                Vec::new(),
+            );
+            assert_eq!(wire.request.executor.as_ref(), Some(&selector));
+            assert_eq!(wire.request.verdict_platforms, ["linux"]);
+            assert_eq!(
+                wire.request.explicit_executor_name.as_deref(),
+                (direct_name && consumer == CheckConsumer::Requested).then_some("h100-burst"),
+                "{consumer:?}"
+            );
+        }
     }
 }
 

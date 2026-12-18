@@ -1493,6 +1493,7 @@ pub(crate) async fn install_granted_write_for_test(
         serde_json::from_value(claim.recording_plans[0].clone()).unwrap();
     let plan = &recording.plan;
     let item = PlannedCheckBatchItem {
+        explicit_executor_name: None,
         sealed_workspace_check: None,
         recording_plan: Some(recording.clone()),
         index: 0,

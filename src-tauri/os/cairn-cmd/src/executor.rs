@@ -704,14 +704,16 @@ mod tests {
         for role in cairn_common::executor_protocol::MachineRole::ALL {
             assert!(refused.contains(role.as_str()), "{refused}");
         }
-        let cli = Cli::try_parse_from(["cairn", "add", "pi@pi1.local", "--role", "servicesOnly"])
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(add_request(cli.command).unwrap())
-                .unwrap()
-                .get("role"),
-            Some(&json!("servicesOnly"))
-        );
+        for role in ["servicesOnly", "explicitOnly"] {
+            let cli =
+                Cli::try_parse_from(["cairn", "add", "pi@pi1.local", "--role", role]).unwrap();
+            assert_eq!(
+                serde_json::to_value(add_request(cli.command).unwrap())
+                    .unwrap()
+                    .get("role"),
+                Some(&json!(role))
+            );
+        }
         let cli = Cli::try_parse_from([
             "cairn",
             "add",

@@ -167,6 +167,7 @@ pub fn placement_rejection_signature(reason: &PlacementRejectionReason) -> Strin
         PlacementRejectionReason::BuildVolumeAbsent { .. } => "buildVolumeAbsent",
         PlacementRejectionReason::PipeDegraded { .. } => "pipeDegraded",
         PlacementRejectionReason::RoleExcluded { .. } => "roleExcluded",
+        PlacementRejectionReason::ExplicitExecutorRequired { .. } => "explicitExecutorRequired",
         PlacementRejectionReason::AvoidedInfrastructure => "avoidedInfrastructure",
         PlacementRejectionReason::PeerProtocol { needs, .. } => {
             return format!("peerProtocol:{needs}");

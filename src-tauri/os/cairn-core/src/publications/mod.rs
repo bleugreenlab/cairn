@@ -1653,6 +1653,7 @@ async fn place_leg(
             priority: CellPriority::ReviewCheck,
             env: Vec::new(),
             item: PlannedCheckBatchItem {
+                explicit_executor_name: None,
                 recording_plan: None,
                 sealed_workspace_check: None,
                 index: 0,

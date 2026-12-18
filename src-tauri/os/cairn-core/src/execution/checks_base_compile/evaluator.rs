@@ -944,6 +944,7 @@ note: function defined here
                 priority: crate::fleet::CellPriority::ReviewCheck,
                 env: Vec::new(),
                 item: PlannedCheckBatchItem {
+                    explicit_executor_name: None,
                     recording_plan: Some(CheckAdoptionRecordingPlan::new(
                         &plan,
                         &coordinate,

@@ -398,6 +398,7 @@ pub(super) fn transient_placement_refusal(
         | Reason::Drained
         | Reason::BuildVolumeAbsent { .. }
         | Reason::RoleExcluded { .. }
+        | Reason::ExplicitExecutorRequired { .. }
         | Reason::NotPublishEligible { .. }
         | Reason::AvoidedInfrastructure
         | Reason::PreparationToolchainMissing { .. }

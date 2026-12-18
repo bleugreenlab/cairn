@@ -63,6 +63,7 @@ fn manual_check_wire(
     }))
     .unwrap();
     let item = PlannedCheckBatchItem {
+        explicit_executor_name: None,
         command: check.command.clone(),
         stream_id: "manual-stream".into(),
         ..manual_check_batch_item(

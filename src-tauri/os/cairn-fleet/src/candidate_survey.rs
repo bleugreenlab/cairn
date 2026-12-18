@@ -485,16 +485,26 @@ pub fn detached_candidate_rejection(
     {
         return PlacementRejectionReason::AvoidedInfrastructure;
     }
-    let role_accepts = match scope.publication {
-        Some(_) => machine.role.takes_publication_legs(),
-        None => machine.role.accepts(scope.work_class),
-    };
-    if !role_accepts && !pinned_here {
-        return PlacementRejectionReason::RoleExcluded {
-            role: machine.role,
-            work_class: scope.work_class,
-            publication_leg: scope.publication.is_some(),
+    if machine.role == MachineRole::ExplicitOnly {
+        if let Some(reason) =
+            crate::eligibility::explicit_only_rejection(&machine.executor_id, scope, || {
+                machine.name.clone()
+            })
+        {
+            return reason;
+        }
+    } else {
+        let role_accepts = match scope.publication {
+            Some(_) => machine.role.takes_publication_legs(),
+            None => machine.role.accepts(scope.work_class),
         };
+        if !role_accepts && !pinned_here {
+            return PlacementRejectionReason::RoleExcluded {
+                role: machine.role,
+                work_class: scope.work_class,
+                publication_leg: scope.publication.is_some(),
+            };
+        }
     }
     let blockers = refusing(
         &machine.drain_state.blockers,

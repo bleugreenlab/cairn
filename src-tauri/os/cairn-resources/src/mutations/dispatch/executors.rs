@@ -743,6 +743,47 @@ mod rename_tests {
     }
 
     #[tokio::test]
+    async fn explicit_only_is_available_at_the_executor_create_boundary() {
+        let orch = crate::test_support::bare_orchestrator().await;
+        let callback = super::super::issue_mutation_tests::request();
+        let create = |extra| {
+            let mut payload = json!({
+                "host": "burst.example.invalid",
+                "sshUser": "runner",
+                "displayName": "h100-burst",
+                "role": "explicitOnly"
+            });
+            if extra {
+                payload["publishKinds"] = json!(["executor"]);
+            }
+            change_item("cairn://executors", ChangeMode::Create, Some(payload))
+        };
+        let ready = dispatch(
+            &orch,
+            &callback,
+            0,
+            &create(false),
+            true,
+            &CairnResource::Executors,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(ready.contains("cairn://executors/h100-burst"));
+        let refused = dispatch(
+            &orch,
+            &callback,
+            0,
+            &create(true),
+            true,
+            &CairnResource::Executors,
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.error.contains("publishOnly"), "{refused:?}");
+    }
+
+    #[tokio::test]
     async fn rename_patch_warns_only_for_checks_pinning_the_old_name() {
         let orch = crate::test_support::bare_orchestrator().await;
         let remote = RemoteExecutorConfig {
@@ -806,6 +847,18 @@ mod rename_tests {
             configs.push((path, yaml));
         }
         register_project(&orch, "unreadable", &root.path().join("missing")).await;
+
+        let role_patch = change_item(
+            "cairn://executors/stable-id",
+            ChangeMode::Patch,
+            Some(json!({"role": "explicitOnly"})),
+        );
+        let role_summary = apply(&orch, &role_patch).await.unwrap();
+        assert!(role_summary.contains("accepts only work that names this machine"));
+        assert_eq!(
+            cairn_core::config::settings::load_fleet(&orch.config_dir).machine_role("stable-id"),
+            cairn_common::executor_protocol::MachineRole::ExplicitOnly
+        );
 
         let patch = |new_name| {
             change_item(

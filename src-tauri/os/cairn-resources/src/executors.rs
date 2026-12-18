@@ -11802,11 +11802,12 @@ pub(crate) mod tests {
             general.contains("- Role: general (accepts every batch class)\n"),
             "{general}"
         );
-        executor.health.role = MachineRole::InferenceOnly;
-        let inference = render_executor(&executor);
+        executor.health.role = MachineRole::ExplicitOnly;
+        let reserved = render_executor(&executor);
         assert!(
-            inference.contains("- Role: inference only (accepts none of today's batch classes)\n"),
-            "{inference}"
+            reserved
+                .contains("- Role: explicit only (accepts only work that names this machine)\n"),
+            "{reserved}"
         );
         let listed = render_executors(
             std::slice::from_ref(&executor),
@@ -11817,7 +11818,7 @@ pub(crate) mod tests {
             false,
             &Default::default(),
         );
-        assert!(listed.contains("- Role: inference only"), "{listed}");
+        assert!(listed.contains("- Role: explicit only"), "{listed}");
 
         let mut remote = enrolled(
             "sp2",
@@ -11826,10 +11827,13 @@ pub(crate) mod tests {
                 last_reason: String::new(),
             },
         );
-        remote.role = MachineRole::InferenceOnly;
+        remote.role = MachineRole::ExplicitOnly;
         let detached = render_enrolled_remote(&remote, REMOTE_CAPTURED_AT, None);
         assert!(detached.contains("- Attachment: enrolled"), "{detached}");
-        assert!(detached.contains("- Role: inference only"), "{detached}");
+        assert!(
+            detached.contains("- Role: explicit only (accepts only work that names this machine)"),
+            "{detached}"
+        );
         let overview = render_executors(
             &[],
             &[remote],
@@ -11839,7 +11843,7 @@ pub(crate) mod tests {
             false,
             &Default::default(),
         );
-        assert!(overview.contains("- Role: inference only"), "{overview}");
+        assert!(overview.contains("- Role: explicit only"), "{overview}");
     }
 
     /// The fleet listing names every machine by role once any is not general,

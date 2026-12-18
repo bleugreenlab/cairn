@@ -3386,6 +3386,7 @@ async fn run_turn_end_checks_inner(
             .map(|&index| {
                 let (plan, input_hash) = &to_run[index];
                 let item = PlannedCheckBatchItem {
+                    explicit_executor_name: None,
                     sealed_workspace_check: sealed_workspace_check.clone(),
                     recording_plan: Some(
                         crate::execution::checks::CheckAdoptionRecordingPlan::new(
@@ -3950,6 +3951,7 @@ pub(crate) fn review_check_placement_question(
     check: Option<&crate::config::project_settings::CheckCommand>,
 ) -> crate::execution::checks::CheckPlacementQuestion {
     crate::execution::checks::CheckPlacementQuestion {
+        explicit_executor_name: None,
         selector: check.and_then(|check| check.executor.clone()),
         verdict_platforms: check
             .map(crate::execution::check_identity::verdict_platforms)

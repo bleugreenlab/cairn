@@ -193,6 +193,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             selector: None,
             verdict_platforms: vec!["linux".into()],
             executor_name: None,
+            explicit_name_override: false,
             note: None,
         },
         plan: CheckPlan {

@@ -171,6 +171,7 @@ pub(crate) fn build_check_batch_wire(
         .map(|item| item.name.as_str())
         .collect::<Vec<_>>()
         .join(" · ");
+    let explicit_executor_name = batch.explicit_executor_name().map(str::to_string);
     let merge_queue = batch.seat.merge_queue_cell();
     // A batch-isolated merge-queue lane states exclusive admission within its
     // batch's companion group: its siblings run beside it, nothing else
@@ -223,6 +224,8 @@ pub(crate) fn build_check_batch_wire(
             // A merge-queue lane prefers the machine holding its warm cell, among
             // the machines that fit; it never waits for it.
             pin_basis: None,
+            explicit_executor_name,
+            resident_executor_id: None,
             home_affinity: merge_queue.and_then(|cell| cell.warm_executor.clone()).map(
                 |executor_id| cairn_common::executor_protocol::HomeAffinity {
                     runner_os: std::env::consts::OS.to_string(),
@@ -345,6 +348,8 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),

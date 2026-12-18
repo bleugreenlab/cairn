@@ -538,6 +538,7 @@ pub(crate) async fn job_verdict_request(
         // WHY: Do not forward the coordinator's PATH; tools resolve on the selected executor.
         env: Vec::new(),
         item: PlannedCheckBatchItem {
+            explicit_executor_name: None,
             sealed_workspace_check,
             recording_plan: None,
             index: 0,
@@ -567,6 +568,7 @@ pub(crate) async fn job_verdict_request(
 }
 
 pub(crate) struct CheckPlacementQuestion {
+    pub explicit_executor_name: Option<String>,
     pub selector: Option<ExecutorSelector>,
     pub verdict_platforms: Vec<String>,
     pub compiles_rust: bool,
@@ -643,6 +645,8 @@ pub(crate) async fn plan_infra_scopes(
                     .as_ref()
                     .filter(|selector| !selector.is_empty()),
                 pinned_executor_id: None,
+                explicit_executor_name: placement.explicit_executor_name.as_deref(),
+                resident_executor_id: None,
                 mobility,
                 verdict_platforms: &placement.verdict_platforms,
                 avoided_executor_ids: &[],
@@ -725,6 +729,8 @@ pub(crate) fn review_placement_occupancy(
                 .as_ref()
                 .filter(|selector| !selector.is_empty()),
             pinned_executor_id: None,
+            explicit_executor_name: None,
+            resident_executor_id: None,
             mobility: batch_placement_mobility(&MutationPolicy::PureVerdict),
             verdict_platforms: &placement.verdict_platforms,
             avoided_executor_ids: &[],
@@ -930,6 +936,8 @@ impl CheckPatience {
                 repository: &repository,
                 selector,
                 pinned_executor_id: None,
+                explicit_executor_name: batch.explicit_executor_name(),
+                resident_executor_id: None,
                 mobility: self.mobility,
                 verdict_platforms,
                 avoided_executor_ids,
@@ -3767,6 +3775,7 @@ pub(super) async fn run_prospective_tree_checks(
         },
         &(0..keyed.len())
             .map(|index| CheckPlacementQuestion {
+                explicit_executor_name: None,
                 selector: executors[index].clone(),
                 verdict_platforms: verdict_platforms[index].clone(),
                 compiles_rust: CheckPlacementQuestion::command_compiles_rust(

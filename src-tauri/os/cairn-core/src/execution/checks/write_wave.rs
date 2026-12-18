@@ -2273,6 +2273,7 @@ impl WriteWaveRequests {
             priority: CellPriority::WriteCheck,
             env: self.cell_env.clone(),
             item: PlannedCheckBatchItem {
+                explicit_executor_name: None,
                 sealed_workspace_check: self.sealed_workspace_check.clone(),
                 recording_plan: Some(CheckAdoptionRecordingPlan::new(
                     plan,

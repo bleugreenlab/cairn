@@ -2180,6 +2180,7 @@ fn lease_item_at(
 ) -> PlannedCheckBatchItem {
     let (requester, head) = (lease.requester, lease.commit);
     PlannedCheckBatchItem {
+        explicit_executor_name: None,
         sealed_workspace_check: sealed_workspace_check.clone(),
         recording_plan: None,
         index,

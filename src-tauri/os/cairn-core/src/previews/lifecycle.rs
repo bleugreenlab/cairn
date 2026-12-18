@@ -1690,6 +1690,7 @@ async fn acquire_residency(
     footprint: ResidencyFootprint,
 ) -> Result<(ResidencyFence, PersistentCellState), Failure> {
     let request = ResidencyAcquireRequest {
+        explicit_executor_name: None,
         holder,
         repository: RepositoryLocator::ColocatedPath {
             project_id: project_id.to_string(),
@@ -2815,6 +2816,8 @@ fn batch_request(spec: &BatchSpec<'_>, now: u64, request_id: &str) -> CellReques
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
+        explicit_executor_name: None,
+        resident_executor_id: None,
         home_affinity: None,
     }
 }

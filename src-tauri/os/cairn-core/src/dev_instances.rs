@@ -1204,6 +1204,7 @@ async fn run_launch_session_from(
             orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(ResidencyAcquireRequest {
+                    explicit_executor_name: None,
                     holder: holder.clone(),
                     owner_ref: resolution.owner_ref.clone(),
                     selector: Some(resolution.selector.clone()),
@@ -2537,6 +2538,7 @@ mod tests {
     #[test]
     fn dev_instance_placement_is_colocated() {
         let acquisition = ResidencyAcquireRequest {
+            explicit_executor_name: None,
             holder: ResidencyHolder::DevInstance {
                 instance_id: "p:main".into(),
             },

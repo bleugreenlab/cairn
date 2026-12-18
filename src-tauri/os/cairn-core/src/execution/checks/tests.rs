@@ -6570,6 +6570,7 @@ fn test_verdict_environment(declared: &str) -> String {
 
 fn batch_item(command: &str, resource_class: CheckResourceClass) -> PlannedCheckBatchItem {
     PlannedCheckBatchItem {
+        explicit_executor_name: None,
         recording_plan: None,
         sealed_workspace_check: None,
         index: 0,
@@ -9211,6 +9212,7 @@ async fn evaluate_infra_suite(
         .iter()
         .enumerate()
         .map(|(index, (plan, input_hash))| PlannedCheckBatchItem {
+            explicit_executor_name: None,
             recording_plan: None,
             sealed_workspace_check: None,
             index,
@@ -9337,6 +9339,7 @@ async fn concurrent_submissions_admit_the_item_to_only_one_batch() {
     );
 
     let item = PlannedCheckBatchItem {
+        explicit_executor_name: None,
         recording_plan: None,
         sealed_workspace_check: None,
         index: 0,
@@ -10838,6 +10841,7 @@ fn vitest_exiting_without_a_report_is_named_a_runner_error() {
 #[test]
 fn review_batch_selectors_union_toolchains_and_reject_scalar_conflicts() {
     let item = |index, executor| PlannedCheckBatchItem {
+        explicit_executor_name: None,
         recording_plan: None,
         sealed_workspace_check: None,
         index,
@@ -10921,6 +10925,7 @@ fn review_batch_selectors_union_toolchains_and_reject_scalar_conflicts() {
 #[test]
 fn a_batch_with_no_common_machine_refuses_rather_than_placing() {
     let item = |index: usize, avoid: &str| PlannedCheckBatchItem {
+        explicit_executor_name: None,
         recording_plan: None,
         sealed_workspace_check: None,
         index,

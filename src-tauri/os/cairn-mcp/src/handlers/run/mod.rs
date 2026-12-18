@@ -3038,6 +3038,8 @@ async fn prepare_and_run_batch(
                 learned_estimate: None,
                 scratch_sync: None,
                 pin_basis: None,
+                explicit_executor_name: selectors.explicit_executor_name().map(str::to_owned),
+                resident_executor_id: None,
                 home_affinity: None,
                 publication: None,
                 required_peer_features: Vec::new(),
@@ -4225,6 +4227,7 @@ async fn place_and_run_attempts(
                                 placement.ceiling_horizon_unix_ms,
                                 placement.template.waiting_since_unix_ms,
                                 placement.home_selector.as_ref(),
+                                placement.template.explicit_executor_name.as_deref(),
                                 placement.template.scratch_sync.clone(),
                                 &placement.template.required_peer_features,
                                 placement.template.fenced_spawn,
@@ -4357,6 +4360,9 @@ async fn place_and_run_attempts(
             BatchResidence::Detached => None,
         };
         let sent_fence = attempt.execution_residency.clone();
+        request.resident_executor_id = sent_fence
+            .as_ref()
+            .and_then(|_| home.as_ref().map(|home| home.executor_id.clone()));
         let bound = request.pinned_executor_id.clone().or_else(|| {
             (residence == BatchResidence::Home)
                 .then(|| home.as_ref().map(|home| home.executor_id.clone()))
