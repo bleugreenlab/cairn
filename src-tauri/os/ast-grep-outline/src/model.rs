@@ -1,21 +1,8 @@
-//! Serializable outline result model.
-//!
-//! Outline has two placement roles. `Item` represents file/module-level
-//! structure. `Member` represents direct structure inside an item.
-//! The model intentionally stops at this item/member boundary. It preserves the
-//! source shape needed for navigation and filtering, but does not try to build a
-//! semantic graph of references, inheritance, or implemented protocols.
-
 use std::borrow::Cow;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-/// Outline symbol category.
-///
-/// The names follow LSP `DocumentSymbol.kind`, but ast-grep stores the symbolic
-/// category directly instead of exposing LSP numeric values.
-/// See https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_documentSymbol
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SymbolType {
@@ -47,44 +34,28 @@ pub enum SymbolType {
     TypeParameter,
 }
 
-/// Entry placement in the outline tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EntryRole {
-    /// Top-level structure, such as `struct Foo`, `class Parser`, or `import ...`.
     Item,
-    /// Direct child structure under an item, such as a field, method, or variant.
     Member,
 }
 
-/// Zero-based character position in a file.
-///
-/// This mirrors scan JSON's private `Position` shape. Core `Position` is not
-/// serializable, and config's serializable range type is an internal matcher
-/// input shape with optional columns, so outline keeps its output contract local.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourcePosition {
-    /// Zero-based line number.
     pub line: usize,
-    /// Zero-based character column in the line.
     pub column: usize,
 }
 
-/// Source range for an outline entry.
-///
-/// This mirrors scan JSON's private `Range` shape. Outline owns the type here
-/// so the model does not depend on scan rendering internals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceRange {
-    /// Inclusive start and exclusive end byte offsets.
     pub byte_offset: Range<usize>,
     pub start: SourcePosition,
     pub end: SourcePosition,
 }
 
-/// Shared structural data for either a top-level item or a direct member.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutlineEntry<'a> {
@@ -96,7 +67,6 @@ pub struct OutlineEntry<'a> {
     pub ast_kind: Cow<'a, str>,
 }
 
-/// One top-level outline item.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutlineItem<'a> {
@@ -108,7 +78,6 @@ pub struct OutlineItem<'a> {
     pub members: Vec<OutlineMember<'a>>,
 }
 
-/// One direct member under an outline item.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutlineMember<'a> {

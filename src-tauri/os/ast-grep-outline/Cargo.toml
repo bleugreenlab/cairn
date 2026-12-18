@@ -1,7 +1,7 @@
 # Vendored from ast-grep-outline 0.43.0 (MIT). The published ast-grep crates
 # are on crates.io, but the outline crate is not, so the part Cairn uses — the
 # serializable outline `model` — lives here. The model is self-contained (serde
-# only); extraction is driven from cairn-core's grammar tables. See src/lib.rs.
+# only). See docs/symbols.md.
 [package]
 name = "ast-grep-outline"
 version = "0.43.0"
