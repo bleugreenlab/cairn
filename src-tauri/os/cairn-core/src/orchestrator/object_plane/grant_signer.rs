@@ -1,4 +1,3 @@
-//! Installation-local signing authority for the object plane.
 use std::sync::Mutex;
 
 use cairn_common::identity::PrincipalRef;
@@ -31,7 +30,7 @@ const PURPOSE: &str = Purpose::ObjectGrant.name();
 #[derive(Default)]
 pub(crate) struct GrantSigner {
     current: Mutex<Option<KeySet>>,
-    // Sealed-store I/O never holds the lock used by mint.
+    // WHY: Serialize key changes without making mint wait for sealed-store I/O.
     mutation: Mutex<()>,
 }
 
@@ -72,7 +71,6 @@ impl GrantSigner {
         Ok(())
     }
 
-    /// Called with the mutation lock, but without holding the signing lock.
     fn initialize(&self, issuer: &PrincipalRef) -> Result<(), String> {
         if self.current.lock().unwrap().is_none() {
             let loaded = load_or_create(issuer)?;

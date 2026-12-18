@@ -1,9 +1,3 @@
-//! One usage row per served-API request, refusals included (`model_requests`).
-//!
-//! A [`RequestLedger`] is opened when a request arrives and written once: by
-//! [`RequestLedger::finish`] when the reply ends, or by its drop when the
-//! client went away first. It never records a prompt or a reply.
-
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,16 +7,11 @@ use cairn_models::interface::relay::{RelayDoor, RelayRoute, RelayUsage};
 use super::clients;
 use cairn_core_base::storage::{run_db_blocking, LocalDb};
 
-/// How a request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// The provider answered, and its whole reply reached the client.
     Answered,
-    /// Cairn refused it before any provider was asked.
     Refused,
-    /// The provider failed, or answered with an error status.
     UpstreamError,
-    /// The client went away before the reply ended.
     ClientClosed,
 }
 
@@ -41,7 +30,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// The usage row of one request, written exactly once.
 pub struct RequestLedger {
     db: Arc<LocalDb>,
     row: Option<ModelRequestRow>,
@@ -93,15 +81,12 @@ impl RequestLedger {
         self.row.as_ref().map(|row| row.id.as_str()).unwrap_or("")
     }
 
-    /// The model the name resolved to.
     pub fn resolved(&mut self, model: &str) {
         if let Some(row) = &mut self.row {
             row.model = Some(model.to_string());
         }
     }
 
-    /// Where the request went, how long it waited first, and the grant that
-    /// allowed a remote provider.
     pub fn routed(&mut self, route: &RelayRoute, wait_ms: i64, grant_id: Option<String>) {
         if let Some(row) = &mut self.row {
             row.provider = Some(route.backend_key.clone());
@@ -112,8 +97,6 @@ impl RequestLedger {
         }
     }
 
-    /// The provider the request was meant for, when it was refused before a
-    /// route was built.
     pub fn provider(&mut self, provider: &str) {
         if let Some(row) = &mut self.row {
             row.provider = Some(provider.to_string());
@@ -147,7 +130,6 @@ impl RequestLedger {
         Some(row)
     }
 
-    /// Write the row now. Blocking: call it off the async runtime.
     pub fn finish(
         mut self,
         status: u16,
@@ -174,8 +156,6 @@ fn write(db: &Arc<LocalDb>, row: ModelRequestRow) {
     }
 }
 
-/// A ledger dropped unwritten is a request whose client went away: written on
-/// a thread of its own so a drop on the async runtime never blocks it.
 impl Drop for RequestLedger {
     fn drop(&mut self) {
         if let Some(row) = self.close(Outcome::ClientClosed, None, None) {

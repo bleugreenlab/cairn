@@ -1,20 +1,3 @@
-//! Cairn's served OpenAI-compatible API, with TypeSafe's System One decision
-//! route beside it: the facet's second door (tenet 963), for clients outside
-//! Cairn on the local network.
-//!
-//! A client authenticates with its own key ([`clients`]) and names a model by
-//! its real name (tenet 1336), never one of Cairn's tiers ([`resolve`]). A
-//! model Cairn's own inference deployments serve is always served there,
-//! loading on demand, and OpenRouter is used only when the model has no local
-//! offer and the client holds a standing grant on the workspace's OpenRouter
-//! account. The request
-//! then passes the same verb gate every launch does and is relayed byte for
-//! byte ([`cairn_models::interface::relay`]); each one leaves a usage row
-//! naming the client ([`requests`]).
-//!
-//! The HTTP surface itself is `cairn-transport`'s `routes::served_api`, on a
-//! listener of its own that never carries the loopback API.
-
 pub mod clients;
 pub mod listener;
 pub mod listing;
@@ -34,8 +17,6 @@ use cairn_models::interface::{ModelScope, Models};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::run_db_blocking;
 
-/// The `/v1/models` body `client` sees. Blocking: it measures deployments,
-/// reads placement's residents and requests, and reads the client's grants.
 pub fn listing_blocking(
     orch: &Orchestrator,
     client: &ServedApiClient,
@@ -68,9 +49,6 @@ pub fn listing_blocking(
     }))
 }
 
-/// Every name Cairn's deployments serve, with the measures already taken.
-/// Unlike the listing, it probes no engine, so a request pays nothing for it.
-/// Blocking.
 pub(crate) fn served_names_blocking(
     orch: &Orchestrator,
 ) -> Vec<cairn_inference::served::ServedModel> {
@@ -87,25 +65,14 @@ pub(crate) fn served_names_blocking(
     })
 }
 
-/// The provider key whose offers are local: Cairn's own inference
-/// deployments, which any live key may use.
 pub const LOCAL_PROVIDER: &str = cairn_models::types::catalog::INFERENCE_BACKEND_KEY;
 
-/// The one remote provider outside clients may be granted.
 pub const REMOTE_PROVIDER: &str = crate::backends::openrouter::OPENROUTER_BACKEND_KEY;
 
-/// Whether requests for `provider`'s models are served to outside clients:
-/// Cairn's own deployments, and OpenRouter, the remote provider a client can
-/// be granted (`cairn://models/clients`). Another provider is added here only
-/// together with a way to grant it.
 pub fn relays_to(provider: &str) -> bool {
     provider == LOCAL_PROVIDER || provider == REMOTE_PROVIDER
 }
 
-/// Whether requests through `door` are relayed to `provider`. System One goes
-/// only to Cairn's own deployments: OpenRouter answers decisions at a base of
-/// its own rather than below its OpenAI API, and no grant covers a remote
-/// decision provider.
 pub fn door_relays_to(door: RelayDoor, provider: &str) -> bool {
     relays_to(provider) && (door != RelayDoor::SystemOne || provider == LOCAL_PROVIDER)
 }

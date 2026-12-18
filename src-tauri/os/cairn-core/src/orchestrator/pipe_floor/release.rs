@@ -1,26 +1,3 @@
-//! The bounded release pass (cairn/6440, cairn/7488): while the floor holds a
-//! host whose fresh pipes are degraded, release idle, unowned, unprotected
-//! sessions one at a time through the canonical Keep-policy retire until the
-//! bar admission itself reopens on holds, and say why the pass stopped when
-//! it does not.
-//!
-//! The bar is the admission latch's own code: a [`PipeHealth`] that starts
-//! latched, fed the pass's readings, clears exactly when the monitor would on
-//! the same readings. One reading above the floor right after a release is
-//! not recovery: on a host at its kernel pipe budget the freed room is taken
-//! by the next pipe an active session opens, often within one sample.
-//!
-//! The pass releases the largest holders of pipe buffers first, in rounds.
-//! Whether releasing works on this host is judged on Cairn's own pipe weight
-//! ([`Attribution::cairn_pipe_weight`]), not the fresh-pipe reading: on a
-//! host at its budget, active sessions take freed room by growing their own
-//! pipes, so the reading can stay flat while releases free real buffers.
-//! Only a whole round of confirmed releases that did not lower that weight
-//! says releasing is ineffective here.
-//!
-//! Pure over an injected [`ReleaseWorld`], so every bound is tested without
-//! processes. The live world is in the parent module.
-
 use std::collections::{HashSet, VecDeque};
 
 use cairn_common::pipe_health::{
@@ -34,33 +11,19 @@ use serde::{Deserialize, Serialize};
 use super::census::{family_delta, Attribution, FamilyDelta};
 use cairn_core_base::storage::pipe_floor::Reclamation;
 
-/// Releases one round may make toward the recovery bar. A host at its pipe
-/// budget can need several: each release frees one session's pipes, which
-/// active sessions start taking at once.
 pub(crate) const MAX_RELEASES_PER_ROUND: usize = 10;
-/// Rounds one engagement may run, each after the last lowered Cairn's pipe
-/// weight.
 pub(crate) const MAX_ROUNDS_PER_ENGAGEMENT: usize = 4;
-/// The wait between rounds, so the floor's own sampler can see the room the
-/// last round freed before more is released.
 pub(crate) const ROUND_COOLDOWN_MS: u64 = 60_000;
-/// Releases any window may hold, across engagements.
 pub(crate) const MAX_RELEASES_PER_WINDOW: usize = 3;
 pub(crate) const RELEASE_WINDOW_MS: u64 = 15_000;
-/// Candidates a round may find fenced before the pass stops: a refusal costs
-/// no release budget, but the pass does not hunt forever.
 pub(crate) const MAX_REFUSED_CANDIDATES: usize = 5;
 
-/// What the floor says now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FloorNow {
     pub cleared: bool,
     pub phase: Option<HoldPhase>,
 }
 
-/// An idle session the collector would evict first, with its leader's
-/// identity. Pooled Codex threads are never candidates: their teardown frees
-/// no process of their own, so the pass could measure nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
     pub run_id: String,
@@ -70,42 +33,26 @@ pub(crate) struct Candidate {
     pub leader: ProcessIdentity,
 }
 
-/// What the canonical retire did with a candidate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RetireAttempt {
     Released,
-    /// A fence refused it (busy, no longer idle, owned, protected). It costs
-    /// no release budget.
     NotReleasable(String),
-    /// The teardown itself failed: the pass stops.
     Failed(String),
 }
 
 pub(crate) trait ReleaseWorld {
     fn floor(&mut self) -> FloorNow;
-    /// A fresh-pipe reading taken now, never fed to the monitor, so the
-    /// floor's own recovery spacing is untouched.
     fn probe(&mut self) -> Result<PipeCapacity, String>;
     fn census(&mut self) -> Result<Attribution, String>;
-    /// Releasable candidates, least relevant first. The pass reorders them
-    /// by pipe weight, keeping this order among equals.
     fn candidates(&mut self) -> Vec<Candidate>;
     fn retire(&mut self, candidate: &Candidate) -> RetireAttempt;
-    /// Whether `leader` is gone (exited, or its pid now names another
-    /// process) within the pass's bound.
     fn await_exit(&mut self, leader: ProcessIdentity) -> bool;
-    /// Sessions running a turn now, which the pass names when it runs out of
-    /// idle ones to release.
     fn active_sessions(&mut self) -> usize;
-    /// Let `ms` pass: the spacing between two recovery readings, or the rate
-    /// bound's window freeing.
     fn wait(&mut self, ms: u64);
     fn now_ms(&mut self) -> u64;
-    /// Persist one release as soon as it is measured.
     fn record(&mut self, release: &ReleaseRecord);
 }
 
-/// A process of the released tree still alive at the `after` reading.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SurvivingProcess {
     pub pid: u32,
@@ -118,13 +65,8 @@ pub(crate) struct ReleaseRecord {
     pub seq: usize,
     pub candidate: Candidate,
     pub released_at_ms: u64,
-    /// The leader exited. Its descendants are signalled by nobody, so this
-    /// proves the leader only; [`Self::surviving_descendants`] says the rest.
     pub leader_exit_confirmed: bool,
-    /// The reading that decided this release.
     pub before: PipeCapacity,
-    /// The reading right after the leader's exit: one point toward the bar,
-    /// never the bar itself.
     pub after: Option<PipeCapacity>,
     pub family_delta: Vec<FamilyDelta>,
     pub surviving_descendants: Vec<SurvivingProcess>,
@@ -138,12 +80,9 @@ pub(crate) struct ExperimentResult {
     pub releases: Vec<ReleaseRecord>,
 }
 
-/// The admission latch's recovery rule over the pass's own readings.
 struct RecoveryBar(PipeHealth);
 
 impl RecoveryBar {
-    /// Latched from the start: the pass runs only for a refusing floor, and a
-    /// first reading above it is the start of a recovery streak, not one.
     fn latched() -> Self {
         Self(PipeHealth {
             degraded: true,
@@ -155,30 +94,23 @@ impl RecoveryBar {
         self.0.observe(Measurement::measured(at, reading));
     }
 
-    /// Whether admission would reopen on these readings now.
     fn holds(&self, now: u64) -> bool {
         !self.0.degraded && self.0.assess(now).admission == PipeAdmission::Healthy
     }
 }
 
-/// Why a pass ended.
 enum Ending {
-    /// Admission reopens: the monitor cleared on its own readings.
     Cleared,
-    /// Admission reopens: the bar held on the pass's own readings.
     BarHeld,
-    /// The hold is on expired evidence, where nothing is released.
     Expired,
-    /// Every round ran and each lowered Cairn's pipe weight, and the host is
-    /// still below the bar.
     RoundCap,
-    /// A whole round of releases, every leader's exit confirmed, did not
-    /// lower Cairn's pipe weight: releasing does not free this host's budget.
     Ineffective {
         round: usize,
+        // WHY: The weight delta, not the fresh-pipe reading, can disable releases for this build.
         weight: String,
     },
     PoolExhausted {
+        // WHY: Count processes that can hold pipes, not turns on pooled threads.
         active: usize,
     },
     Stopped(String),
@@ -229,7 +161,6 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-/// `9.4→7.3 MiB`, or descriptors where buffers are not measured.
 fn weight_change(measured: bool, before: u64, after: u64) -> String {
     if measured {
         format!("{:.1}→{}", before as f64 / (1024.0 * 1024.0), mib(after))
@@ -238,8 +169,6 @@ fn weight_change(measured: bool, before: u64, after: u64) -> String {
     }
 }
 
-/// What the pass's releases did to Cairn's pipe weight, for the detail:
-/// `freed 2.1 MiB of Cairn's pipe buffers (9.4→7.3 MiB)`.
 fn describe_weight(measured: bool, before: u64, after: u64) -> String {
     let change = weight_change(measured, before, after);
     match (measured, after < before) {
@@ -252,8 +181,6 @@ fn describe_weight(measured: bool, before: u64, after: u64) -> String {
     }
 }
 
-/// Run one engagement's release pass. `window` holds the release times of
-/// recent passes, so the per-window bound spans engagements.
 pub(crate) fn run_release_pass(
     world: &mut impl ReleaseWorld,
     initial: Attribution,
@@ -266,17 +193,12 @@ pub(crate) fn run_release_pass(
     let initial_weight = initial.cairn_pipe_weight();
     let mut round = 1usize;
     let mut round_releases = 0usize;
-    // Each round is judged from a baseline taken as it starts, and only when
-    // both ends are complete censuses.
     let mut round_start_weight = initial_weight;
     let mut round_start_comparable = initial.comparable();
-    // Descendants of released sessions still alive: their pipes are held
-    // whatever tree they left.
     let mut survivors: HashSet<ProcessIdentity> = HashSet::new();
     let mut census = initial;
     let mut bar = RecoveryBar::latched();
     let mut latest: Option<PipeCapacity> = None;
-    // The last release's after reading, which is also the next decision's.
     let mut pending: Option<PipeCapacity> = None;
     let ending = loop {
         let floor = world.floor();
@@ -301,15 +223,11 @@ pub(crate) fn run_release_pass(
         if bar.holds(world.now_ms()) {
             break Ending::BarHeld;
         }
-        // At the recovery level: the next reading, spaced as admission spaces
-        // its own, decides whether this one was recovery or a moment's room.
         if reading.accepted_bytes >= RECOVERED_AT_BYTES {
             world.wait(RECOVERY_SPACING_MS);
             continue;
         }
         if round_releases >= MAX_RELEASES_PER_ROUND {
-            // Every release in a finished round had its leader's exit
-            // confirmed: an unconfirmed one stops the pass.
             let weight = census.weight_including(&survivors);
             if !(round_start_comparable && census.comparable()) {
                 break Ending::Stopped(format!(
@@ -326,7 +244,6 @@ pub(crate) fn run_release_pass(
             if round >= MAX_ROUNDS_PER_ENGAGEMENT {
                 break Ending::RoundCap;
             }
-            // No cooldown for a round with nothing left to release.
             if world
                 .candidates()
                 .iter()
@@ -337,8 +254,7 @@ pub(crate) fn run_release_pass(
                 };
             }
             world.wait(ROUND_COOLDOWN_MS);
-            // A fresh baseline: Cairn's weight moves during the cooldown, and
-            // the next round is judged on what it frees, not on that.
+            // WHY: Weight changes during cooldown do not belong to either round.
             census = match world.census() {
                 Ok(fresh) => fresh,
                 Err(error) => {
@@ -370,7 +286,6 @@ pub(crate) fn run_release_pass(
             ));
         }
         let mut candidates = world.candidates();
-        // Largest holder first; the world's relevance order among equals.
         candidates.sort_by_key(|candidate| {
             std::cmp::Reverse(census.session_pipe_weight(&candidate.run_id))
         });
@@ -506,20 +421,6 @@ pub(crate) fn run_release_pass(
     }
 }
 
-/// The pass's answer from why it ended and what it released.
-///
-/// - recovered: admission reopens after at least one release, on the bar's
-///   spaced readings or the monitor's own clearance. One reading above the
-///   floor between releases is not enough;
-/// - not recovered: a whole round of releases, every leader's exit confirmed,
-///   did not lower Cairn's pipe weight. This one disables releases for the
-///   build, so it is reached only on evidence that releasing frees nothing,
-///   never on flat fresh-pipe readings alone;
-/// - skipped: nothing was released because nothing was asked of the pass
-///   (the floor cleared first, or the hold is on expired evidence);
-/// - inconclusive: anything else, including a failed teardown, a pass that
-///   ran out of idle sessions or rounds with the host still refusing, and
-///   releases that freed buffers without reopening admission.
 fn verdict(ending: &Ending, releases: &[ReleaseRecord]) -> Reclamation {
     let reopened = matches!(ending, Ending::Cleared | Ending::BarHeld);
     if releases.is_empty() && (reopened || matches!(ending, Ending::Expired)) {
@@ -535,7 +436,6 @@ fn verdict(ending: &Ending, releases: &[ReleaseRecord]) -> Reclamation {
     }
 }
 
-/// `3 releases, 512→512 B, 512→768 B, 512→512 B`.
 pub(crate) fn describe_releases(releases: &[ReleaseRecord]) -> String {
     if releases.is_empty() {
         return "no releases".into();
@@ -577,15 +477,10 @@ mod tests {
         tick_ms: u64,
         retired: Vec<String>,
         recorded: usize,
-        /// Cairn's pipe weight at each census, the last repeated.
         weights: VecDeque<u64>,
-        /// Each candidate's own pipe weight.
         session_weights: std::collections::HashMap<String, u64>,
-        /// Census calls (0 is the initial one) that come back partial.
         partial_censuses: HashSet<usize>,
         censuses: usize,
-        /// Each candidate has a child holding one 64 KiB pipe that outlives
-        /// its leader's release.
         orphans: bool,
     }
 
@@ -631,7 +526,6 @@ mod tests {
             }
         }
 
-        /// Cairn's weight falls by `step` at every census from `start`.
         fn falling(mut self, start: u64, step: u64, censuses: usize) -> Self {
             self.weights = (0..censuses as u64)
                 .map(|index| start.saturating_sub(index * step))
@@ -700,7 +594,6 @@ mod tests {
                         buffer_bytes: 65_536,
                     };
                     if self.retired.contains(&candidate.run_id) {
-                        // Out of the tree, still alive, still holding it.
                         attribution.processes.insert(
                             child,
                             super::super::census::CountedProcess {
@@ -763,7 +656,6 @@ mod tests {
         run_release_pass(script, initial, window)
     }
 
-    /// No more than the window's releases in any window, whatever the passes.
     fn assert_rate_bound(times: &[u64]) {
         for pair in times.windows(MAX_RELEASES_PER_WINDOW + 1) {
             assert!(
@@ -784,9 +676,6 @@ mod tests {
 
     #[test]
     fn a_host_that_needs_four_releases_gets_four_within_one_engagement() {
-        // Three releases leave it below the recovery level (the third only
-        // between the floor and the bar), the rate bound makes the fourth wait,
-        // and two spaced readings at the bar end the pass.
         let mut script = Script::new(&[512, 512, 512, 8_192, 1_024, 65_536, 65_536], 8);
         let result = pass(&mut script, &mut VecDeque::new());
         assert_eq!(result.verdict, Reclamation::Recovered, "{}", result.detail);
@@ -802,10 +691,6 @@ mod tests {
 
     #[test]
     fn a_flapping_host_is_not_declared_recovered() {
-        // The 2026-11-23 specimen: every release reads at least 64 KiB right
-        // after its leader exits, and the next spaced reading is back at
-        // 512 B. The pass keeps releasing through its round and says the host
-        // is still degraded.
         let mut readings = vec![512];
         for _ in 0..MAX_RELEASES_PER_ROUND {
             readings.extend([65_536, 512]);
@@ -817,8 +702,6 @@ mod tests {
         assert_eq!(result.releases.len(), MAX_RELEASES_PER_ROUND);
         assert_rate_bound(&times(&result.releases));
 
-        // A reading between the floor and the bar is not recovery either: it
-        // releases again rather than ending the pass.
         let mut between = Script::new(&[512, 8_192, 8_192, 65_536, 65_536], 5);
         let result = pass(&mut between, &mut VecDeque::new());
         assert_eq!(result.releases.len(), 3);
@@ -834,8 +717,6 @@ mod tests {
         assert_eq!(result.verdict, Reclamation::Inconclusive);
     }
 
-    /// A round of confirmed releases that left Cairn's pipe weight where it
-    /// was is the only evidence that disables releases.
     #[test]
     fn a_round_that_frees_none_of_cairns_pipes_is_not_recovered_and_one_more_is_never_made() {
         let mut script = Script::new(&[512; MAX_RELEASES_PER_ROUND + 1], 20);
@@ -857,7 +738,6 @@ mod tests {
             result.detail
         );
 
-        // The same in the second round, after a first that freed buffers.
         let mut second = Script::new(&[512; 2 * MAX_RELEASES_PER_ROUND + 2], 30);
         second.weights = (0..=MAX_RELEASES_PER_ROUND as u64)
             .map(|index| (8 << 20) - index * (1 << 16))
@@ -874,11 +754,6 @@ mod tests {
         assert!(result.detail.contains("round 2"), "{}", result.detail);
     }
 
-    /// The 65c19a9b specimen (12-11): ten releases, every fresh-pipe reading
-    /// flat at 512 B, while Cairn's own pipes fell as active sessions took the
-    /// freed room. That is releasing working on a crowded host, not failing:
-    /// the pass waits out the cooldown and runs another round, to its cap,
-    /// and never disables releases.
     #[test]
     fn flat_readings_while_cairns_weight_falls_run_more_rounds_and_never_latch() {
         let releases = MAX_ROUNDS_PER_ENGAGEMENT * MAX_RELEASES_PER_ROUND;
@@ -911,10 +786,6 @@ mod tests {
         );
     }
 
-    /// Ten releases that freed real buffers, judged against a baseline
-    /// census that missed part of Cairn, would read as ineffective and
-    /// disable releases for the build. A partial census at either end of a
-    /// round leaves it unjudged and the pass inconclusive.
     #[test]
     fn a_partial_census_at_either_end_of_a_round_never_latches() {
         for partial in [0, MAX_RELEASES_PER_ROUND] {
@@ -933,10 +804,6 @@ mod tests {
         }
     }
 
-    /// Weight that grows during the cooldown is not the next round's doing:
-    /// round 2 is judged from a census taken after the wait. Here Cairn is at
-    /// 7 MiB when round 1 ends, 9 MiB after the cooldown, and round 2 frees
-    /// 1 MiB to 8 MiB, which is effective.
     #[test]
     fn the_next_round_is_judged_from_a_baseline_taken_after_the_cooldown() {
         const MIB: u64 = 1 << 20;
@@ -949,8 +816,6 @@ mod tests {
         script.weights = weights.into();
         script.tick_ms = 10_000;
         let result = pass(&mut script, &mut VecDeque::new());
-        // Round 2 was effective, so round 3 ran; its own flat weight is
-        // what ends the pass.
         assert!(
             result.releases.len() > 2 * MAX_RELEASES_PER_ROUND,
             "round 3 ran: {}",
@@ -959,9 +824,6 @@ mod tests {
         assert!(result.detail.contains("round 3"), "{}", result.detail);
     }
 
-    /// A child that outlives its released leader drops out of the tree but
-    /// keeps its pipe: that is no reduction, so a round of such releases is
-    /// ineffective rather than a reason for another round.
     #[test]
     fn an_orphan_that_keeps_its_pipes_is_not_counted_as_freed() {
         let mut script = Script::new(&[512; MAX_RELEASES_PER_ROUND + 2], 20);
@@ -1009,8 +871,6 @@ mod tests {
         let mut first = Script::new(&[512, 512, 512], 2);
         let first_result = pass(&mut first, &mut window);
         assert_eq!(first_result.releases.len(), 2);
-        // The next engagement opens inside the same window: its first release
-        // fits, its second waits for the window to free.
         let mut second = Script::new(&[512, 512, 512, 512, 512], 2);
         second.now = first.now;
         let second_result = pass(&mut second, &mut window);
@@ -1022,19 +882,16 @@ mod tests {
 
     #[test]
     fn a_recovered_reading_is_confirmed_before_the_pass_ends() {
-        // 512 -> 64 KiB, then a spaced 64 KiB: one release, and recovered.
         let mut once = Script::new(&[512, 65_536, 65_536], 3);
         let result = pass(&mut once, &mut VecDeque::new());
         assert_eq!(result.verdict, Reclamation::Recovered);
         assert_eq!(once.retired.len(), 1);
 
-        // A host already at the bar when the pass starts releases nothing.
         let mut healthy = Script::new(&[65_536, 65_536], 3);
         let result = pass(&mut healthy, &mut VecDeque::new());
         assert!(healthy.retired.is_empty(), "{:?}", healthy.retired);
         assert_eq!(result.verdict, Reclamation::Skipped);
 
-        // The monitor clearing mid-pass ends it as recovered.
         let mut cleared = Script::new(&[512, 512, 512], 3);
         cleared.floor = vec![
             DEGRADED,
@@ -1083,7 +940,6 @@ mod tests {
         assert!(!result.releases[0].leader_exit_confirmed);
         assert_eq!(result.verdict, Reclamation::Inconclusive);
 
-        // A failed teardown stops the pass and never disables releases.
         let mut failing = Script::new(&[512, 512], 3);
         failing.fail.insert("run-0".into());
         let result = pass(&mut failing, &mut VecDeque::new());

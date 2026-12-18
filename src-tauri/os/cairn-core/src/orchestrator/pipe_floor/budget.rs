@@ -1,19 +1,3 @@
-//! The idle pipe budget (cairn/9043): idle sessions together may hold at most
-//! [`IDLE_PIPE_BUDGET_BYTES`] of the kernel's fixed pipe-buffer budget, so the
-//! room fresh pipes need is kept before the floor ever engages rather than
-//! released after.
-//!
-//! Each process sweep measures every idle session's pipe buffers with the
-//! descriptor census and retires the least relevant idle sessions through
-//! the canonical Keep-policy retire until the rest fit. A retire is a cache
-//! loss only: the job settles as after any Keep retire of a finished turn
-//! (`complete`, never failed or cancelled), its terminals keep running, its
-//! session stays open, and the next delivery resumes it cold. Only where the census measures buffers
-//! (macOS), because that is where the fixed budget runs out.
-//!
-//! Pure over an injected [`BudgetWorld`]; the live world is in the parent
-//! module.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -25,25 +9,13 @@ use super::release::RetireAttempt;
 use super::PipeFloorShared;
 use crate::agent_process::gc::{ChosenIdle, PipeBudgetEvictions};
 
-/// Three eighths of the kernel's budget, 6 MiB. At the 12-13 measurement an
-/// idle session holds about 280 KiB of pipe buffers, so this holds about
-/// 21 to 24 of them, and it leaves 10 MiB for active sessions, executor
-/// builds and the desktop: a peak of 27 active sessions at that size is
-/// about 7.5 MiB, which rules out 8 MiB. A byte budget, not a count, because
-/// a Codex session holds about 2.5 times a Claude one. A constant tuned by
-/// the floor-held metric, with `harness.warm-continuation-share-daily` as
-/// its guard, not an adaptive rule.
 pub(crate) const IDLE_PIPE_BUDGET_BYTES: u64 = 3 * KERNEL_PIPE_BUDGET_BYTES / 8;
-/// Retires one tick may make; the next tick re-measures.
 pub(crate) const MAX_RETIRES_PER_TICK: usize = 10;
 const HOUR_MS: u64 = 3_600_000;
 
-/// Why the idle pool stays over budget after a tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stuck {
-    /// Protected idle sessions alone hold more than the budget.
     ProtectedOverBudget,
-    /// Every session the tick chose was refused by its fences.
     AllRefused,
 }
 
@@ -56,29 +28,20 @@ impl Stuck {
     }
 }
 
-/// The last tick's result, for the executor page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BudgetReport {
-    /// Whether a tick has measured this host at all.
     pub measured: bool,
     pub idle_count: usize,
-    /// What idle sessions hold after the tick's retires.
     pub idle_bytes: u64,
-    /// Of `idle_bytes`, what protected idle sessions hold.
     pub protected_bytes: u64,
-    /// Of `idle_bytes`, what unprotected (evictable) idle sessions hold.
     pub candidate_bytes: u64,
     pub active_count: usize,
-    /// What active sessions hold: never the budget's, but the room it leaves.
     pub active_bytes: u64,
-    /// Every pipe buffer on the host, sessions or not.
     pub host_bytes: u64,
-    /// Retire times within the last hour.
     pub retired_at_ms: VecDeque<u64>,
     pub stuck: Option<Stuck>,
 }
 
-/// The tick's shared state: one tick at a time, and its last report.
 #[derive(Default)]
 pub(crate) struct BudgetState {
     pub(super) in_flight: AtomicBool,
@@ -93,10 +56,8 @@ impl BudgetState {
             .clone()
     }
 
-    /// Claim the one tick in flight; `None` while another holds it.
     pub(super) fn claim(&self) -> Option<InFlight<'_>> {
-        // The guard is built only for a won claim: a lost claim's guard
-        // would clear the winner's flag as it dropped.
+        // WHY: Dropping a guard for a lost claim would clear the winner's flag.
         if self.in_flight.swap(true, Ordering::AcqRel) {
             None
         } else {
@@ -115,25 +76,19 @@ impl Drop for InFlight<'_> {
 
 pub(crate) trait BudgetWorld {
     fn census(&mut self) -> Result<Attribution, String>;
-    /// The collector's picks for `weights` under `budget`.
     fn plan(&mut self, weights: &HashMap<String, u64>, budget: u64) -> PipeBudgetEvictions;
     fn retire(&mut self, run_id: &str) -> RetireAttempt;
     fn now_ms(&mut self) -> u64;
 }
 
-/// What one tick did, for its log lines and tests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TickOutcome {
     pub retired: usize,
     pub stuck_began: Option<Stuck>,
     pub stuck_ended: Option<Stuck>,
-    /// The info line logged when the tick retired anything.
     pub retire_line: Option<String>,
 }
 
-/// Run one tick. `None` when it did not measure: a reactive release pass
-/// holds the floor (so that pass's per-release deltas stay its own), the
-/// census failed, or the platform does not measure buffers.
 pub(crate) fn tick(world: &mut impl BudgetWorld, shared: &PipeFloorShared) -> Option<TickOutcome> {
     let Ok(_pass) = shared.window.try_lock() else {
         log::debug!("idle pipe budget: a release pass holds the floor; tick skipped");
@@ -149,8 +104,6 @@ pub(crate) fn tick(world: &mut impl BudgetWorld, shared: &PipeFloorShared) -> Op
     if !census.pipe_buffers_measured {
         return None;
     }
-    // A partial census can miss whole sessions; it never publishes an
-    // under-budget pool or picks against short totals.
     if !census.comparable() {
         log::debug!("idle pipe budget: the census was partial; tick skipped");
         return None;
@@ -246,8 +199,6 @@ pub(crate) fn tick(world: &mut impl BudgetWorld, shared: &PipeFloorShared) -> Op
             )
         }),
     };
-    // One line when a stuck state begins and one when it ends, never one a
-    // tick: a host that stays stuck stays quiet.
     if let Some(ended) = outcome.stuck_ended {
         log::info!(
             "idle pipe budget: no longer stuck ({}); {}",
@@ -275,9 +226,6 @@ pub(crate) fn tick(world: &mut impl BudgetWorld, shared: &PipeFloorShared) -> Op
     Some(outcome)
 }
 
-/// The pool, active and host figures every tick line ends with: one
-/// snapshot, the census the tick planned from, before any of its retires,
-/// so the evictable bytes are the pool its victims were chosen out of.
 struct Headroom {
     idle_bytes: u64,
     protected_bytes: u64,
@@ -304,9 +252,6 @@ impl Headroom {
     }
 }
 
-/// One retired run for the retire line: how long it sat idle (in seconds,
-/// since the question is how short an idle the budget takes), what it held,
-/// and which relevance bonuses it carried.
 fn describe_victim(run_id: &str, chosen: Option<&ChosenIdle>, bytes: u64) -> String {
     let Some(chosen) = chosen else {
         return format!("{run_id} (idle ?, {bytes} B)");
@@ -323,7 +268,6 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-/// The executor page's line for the idle budget.
 pub(crate) fn render(report: &BudgetReport) -> String {
     if !report.measured {
         return "  - Idle pipe budget: not measured on this host\n".into();
@@ -362,16 +306,11 @@ mod tests {
 
     struct World {
         idle: Vec<(String, u64)>,
-        /// Active sessions: counted for headroom, never weighed.
         active: Vec<(String, u64)>,
         host: u64,
-        /// Runs whose fences refuse them.
         refuse: Vec<String>,
-        /// Runs the collector reports as viewed recently.
         viewed: Vec<String>,
-        /// Bytes protected sessions hold, never chosen.
         protected: u64,
-        /// The runs the last plan was asked to weigh.
         weighed: Vec<String>,
         retired: Vec<String>,
         now: u64,
@@ -429,8 +368,6 @@ mod tests {
         }
         fn plan(&mut self, weights: &HashMap<String, u64>, budget: u64) -> PipeBudgetEvictions {
             self.weighed = weights.keys().cloned().collect();
-            // Oldest first is index order here; the collector's ordering is
-            // tested where it lives.
             let candidate_bytes = weights.values().sum::<u64>();
             let idle_bytes = candidate_bytes + self.protected;
             let mut runs: Vec<String> = weights.keys().cloned().collect();
@@ -486,8 +423,6 @@ mod tests {
 
     #[test]
     fn a_tick_retires_at_most_ten_and_the_next_finishes_the_trim() {
-        // 80 idle sessions of 112 KiB: 8.75 MiB against a 6 MiB budget
-        // needs 26 retires, ten a tick.
         let shared = PipeFloorShared::default();
         let mut world = World::new(80, 112 * KIB);
         let outcome = tick(&mut world, &shared).unwrap();
@@ -507,7 +442,6 @@ mod tests {
             render(&report)
         );
 
-        // An hour on, the retires age out of the page's count.
         world.now += HOUR_MS;
         tick(&mut world, &shared).unwrap();
         assert!(shared.budget.report().retired_at_ms.is_empty());
@@ -540,7 +474,6 @@ mod tests {
         assert_eq!(third.stuck_ended, Some(Stuck::ProtectedOverBudget));
         assert_eq!(third.stuck_began, None);
 
-        // Every pick refused is its own stuck state.
         let shared = PipeFloorShared::default();
         let mut world = World::new(80, 112 * KIB);
         world.refuse = (0..80).map(|index| format!("run-{index}")).collect();
@@ -577,15 +510,11 @@ mod tests {
 
     #[test]
     fn a_retire_reports_each_victims_bonuses_and_the_pools_split() {
-        // 80 x 112 KiB evictable plus 1 MiB protected; the first tick
-        // retires ten.
         let shared = PipeFloorShared::default();
         let mut world = World::new(80, 112 * KIB);
         world.protected = MIB;
         let outcome = tick(&mut world, &shared).unwrap();
         assert_eq!(outcome.retired, 10);
-        // The log names the pool the victims were chosen from; the report
-        // keeps what remains after them.
         let line = outcome.retire_line.unwrap();
         assert!(line.contains("freeing 1146880 B"), "{line}");
         assert!(

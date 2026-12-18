@@ -1,27 +1,13 @@
-//! Who holds this host's pipe descriptors when the floor engages: the kernel's
-//! descriptor census ([`cairn_procmem::fd_census`]) attributed to the runner's
-//! own sessions first and to process families after.
-//!
-//! Session attribution runs first because the registry knows things the
-//! kernel's names do not: a Claude CLI whose process name is its version
-//! string is still found through its run's leader identity.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cairn_procmem::{FdCensus, FdCensusRow, PipeEnd, ProcessIdentity};
 use serde::{Deserialize, Serialize};
 
-/// What the kernel reports for any pipe buffer not grown past it (macOS
-/// reports the larger of 16 KiB and the real size), so a larger report is a
-/// grown pipe.
 const UNGROWN_REPORTED_BYTES: u32 = 16_384;
 
-/// Families kept in the stored summary, by pipe descriptors held.
 pub(crate) const TOP_FAMILIES: usize = 12;
-/// Sessions kept in the stored summary, by pipe descriptors held.
 pub(crate) const TOP_SESSIONS: usize = 10;
 
-/// The runner's own process.
 pub(crate) const RUNNER_FAMILY: &str = "cairn-orch";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,24 +15,19 @@ pub(crate) const RUNNER_FAMILY: &str = "cairn-orch";
 pub(crate) enum SessionState {
     Active,
     Idle,
-    /// A thread on a shared Codex app-server: no process of its own, so no
-    /// descriptors are attributed to it.
     Pooled,
 }
 
-/// One registered agent process as the census attributes descriptors to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionProcess {
     pub run_id: String,
     pub job_id: Option<String>,
     pub session_id: Option<String>,
-    /// The backend family its tree rolls up into (`claude-cli`, `codex`).
     pub family: String,
     pub state: SessionState,
     pub leader: Option<ProcessIdentity>,
 }
 
-/// The family a registered backend's process tree rolls up into.
 pub(crate) fn backend_family(backend: Option<&str>) -> String {
     match backend.unwrap_or("claude") {
         "claude" | "claude-cli" | "" => "claude-cli".into(),
@@ -59,7 +40,6 @@ pub(crate) struct FamilyCount {
     pub family: String,
     pub processes: u32,
     pub pipe_fds: u64,
-    /// The family's distinct pipes' buffers, as reported.
     #[serde(default)]
     pub pipe_buffer_bytes: u64,
 }
@@ -75,23 +55,18 @@ pub(crate) struct SessionCount {
     pub state: SessionState,
     pub processes: u32,
     pub pipe_fds: u64,
-    /// The tree's distinct pipes' buffers, as reported: a pipe between the
-    /// CLI and its child counts once.
     #[serde(default)]
     pub pipe_buffer_bytes: u64,
 }
 
-/// Session admission's view of the runner's agent processes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AdmissionCounts {
     pub active: usize,
     pub idle: usize,
-    /// Idle processes the warm collector protects.
     pub protected: usize,
     pub pooled_codex_threads: usize,
 }
 
-/// What the engagement row stores and the executor page renders.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CensusSummary {
     pub supported: bool,
@@ -103,17 +78,12 @@ pub(crate) struct CensusSummary {
     pub families: Vec<FamilyCount>,
     pub sessions: Vec<SessionCount>,
     pub admission: AdmissionCounts,
-    /// Distinct pipes on the host grown past 16 KiB.
     #[serde(default)]
     pub host_grown_pipes: u64,
-    /// Every distinct pipe's buffer on the host, as reported; zero where the
-    /// platform reports none.
     #[serde(default)]
     pub pipe_buffer_bytes: u64,
 }
 
-/// One counted process, for deltas and for following a released session's
-/// descendants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CountedProcess {
     pub family: String,
@@ -121,7 +91,6 @@ pub(crate) struct CountedProcess {
     pub pipes: Vec<PipeEnd>,
 }
 
-/// A full attribution, kept in memory for the release experiment.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Attribution {
     pub supported: bool,
@@ -130,22 +99,15 @@ pub(crate) struct Attribution {
     pub took_ms: u64,
     pub families: BTreeMap<String, FamilyCount>,
     pub sessions: Vec<SessionCount>,
-    /// Each session's tree as the census found it: the leader first, then its
-    /// descendants.
     pub trees: HashMap<String, Vec<ProcessIdentity>>,
     pub processes: HashMap<ProcessIdentity, CountedProcess>,
-    /// Whether buffers were measured, so weights are in bytes rather than
-    /// descriptors.
     pub pipe_buffers_measured: bool,
-    /// The runner's and every session tree's distinct pipes by pair with
-    /// their buffers, and their descriptors for an unmeasured platform.
     pub cairn_pairs: HashMap<u64, u32>,
     pub cairn_pipe_fds: u64,
     pub host_grown_pipes: u64,
     pub host_pipe_buffer_bytes: u64,
 }
 
-/// Distinct pipes by pair, each with its reported buffer.
 #[derive(Default)]
 struct Pairs(HashMap<u64, u32>);
 
@@ -168,8 +130,6 @@ impl Pairs {
     }
 }
 
-/// The family of a process no session owns, by its executable's file name
-/// (or its kernel name when the path did not read).
 pub(crate) fn family_of(row: &FdCensusRow) -> String {
     let name = row
         .path_basename
@@ -183,8 +143,6 @@ pub(crate) fn family_of(row: &FdCensusRow) -> String {
     }
 }
 
-/// Attribute `census` to the runner (`runner_pid`), to each session's process
-/// tree, and to families for everything else.
 pub(crate) fn attribute(
     census: &FdCensus,
     sessions: &[SessionProcess],
@@ -297,18 +255,10 @@ impl Attribution {
         self.families.values().map(|family| family.pipe_fds).sum()
     }
 
-    /// What the runner and every session tree hold of the kernel's pipe
-    /// budget: their distinct pipes' buffers, or, where buffers are not
-    /// measured, their pipe descriptors. Comparable only between censuses of
-    /// one host.
     pub(crate) fn cairn_pipe_weight(&self) -> u64 {
         self.weight_including(&HashSet::new())
     }
 
-    /// [`Self::cairn_pipe_weight`] with the pipes of `survivors` still alive
-    /// folded back in. A released session's descendant that outlives its
-    /// leader leaves the session's tree, so without this its pipes would drop
-    /// out of Cairn's weight while still held.
     pub(crate) fn weight_including(&self, survivors: &HashSet<ProcessIdentity>) -> u64 {
         let alive: Vec<&CountedProcess> = survivors
             .iter()
@@ -331,15 +281,10 @@ impl Attribution {
         }
     }
 
-    /// Whether two such censuses can be compared for a verdict: complete,
-    /// with every pipe it listed sized. A partial census can miss a whole
-    /// session tree, and comparing it with a complete one invents a change.
     pub(crate) fn comparable(&self) -> bool {
         self.supported && !self.partial
     }
 
-    /// One session's weight in the same unit as [`Self::cairn_pipe_weight`];
-    /// zero for a run the census did not find.
     pub(crate) fn session_pipe_weight(&self, run_id: &str) -> u64 {
         self.sessions
             .iter()
@@ -376,13 +321,11 @@ impl Attribution {
     }
 }
 
-/// How one family's pipe descriptors moved between two censuses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FamilyDelta {
     pub family: String,
     pub before: u64,
     pub after: u64,
-    /// The family's pipe buffers before and after, where measured.
     #[serde(default)]
     pub before_bytes: u64,
     #[serde(default)]
@@ -395,7 +338,6 @@ impl FamilyDelta {
     }
 }
 
-/// The families whose pipe descriptors changed, largest move first.
 pub(crate) fn family_delta(before: &Attribution, after: &Attribution) -> Vec<FamilyDelta> {
     let names: HashSet<&String> = before
         .families
@@ -464,7 +406,6 @@ mod tests {
         let census = census(vec![
             row(1, 0, "launchd", 0),
             row(10, 1, "cairn-orch", 99),
-            // A Claude CLI whose kernel name is its version string.
             FdCensusRow {
                 path_basename: None,
                 ..row(20, 10, "2.1.3", 12)
@@ -560,8 +501,6 @@ mod tests {
 
     #[test]
     fn a_pipe_held_by_the_runner_and_a_session_counts_once_in_each() {
-        // Pair 7 joins the runner to the CLI; pair 8 joins the CLI to its
-        // child, and each holds one end; pair 9 is the runner's own.
         let mut runner = row(10, 1, "cairn-orch", 2);
         runner.pipes = vec![pipe(7, 65_536), pipe(9, 16_384)];
         let mut cli = row(20, 10, "claude", 2);
@@ -601,8 +540,6 @@ mod tests {
         assert_eq!(summary.host_grown_pipes, 2, "pairs 7 and 30");
         assert_eq!(summary.pipe_buffer_bytes, 65_536 * 2 + 16_384 * 2);
 
-        // Unmeasured, the weight is the descriptors the runner and the tree
-        // hold.
         let unmeasured = FdCensus {
             pipe_buffers_measured: false,
             ..census.clone()
@@ -623,9 +560,6 @@ mod tests {
         assert_eq!(attribution.session_pipe_weight("run"), 3);
     }
 
-    /// A child that outlives its released leader leaves the session's tree
-    /// and lands in a family, but its pipes are still held: counted as a
-    /// survivor, they stay in Cairn's weight.
     #[test]
     fn an_orphan_keeps_its_pipes_in_the_weight_as_a_survivor() {
         let mut runner = row(10, 1, "cairn-orch", 1);
@@ -643,7 +577,6 @@ mod tests {
             start_time: StartKey(21, 0),
         }]);
         assert_eq!(attribution.weight_including(&survivors), 16_384 + 65_536);
-        // One gone since contributes nothing.
         let gone = HashSet::from([ProcessIdentity {
             pid: 22,
             start_time: StartKey(22, 0),

@@ -1,43 +1,3 @@
-//! The `object_grant_events` journal and the `cairn.object_mirror` counters.
-//!
-//! Every row reaches the database through one off-path writer task fed by a
-//! bounded queue of [`GRANT_EVENT_QUEUE`] rows, written in batches. Nothing on
-//! the dispatch path waits on that queue: every call here is synchronous and
-//! either takes a free slot or does without.
-//!
-//! What may be lost on a full queue is decided by kind:
-//!
-//! * An `issued` row is never dropped. The grant's minter first reserves a
-//!   slot ([`GrantEventJournal::reserve_issued`]); with none free it mints no
-//!   grant, and the executor fetches from the orchestrator instead. The slot
-//!   is committed once the link send that carries the grant succeeds, and
-//!   released (dropped) if it fails, so a failed send leaves no row.
-//! * A `proof_key_registered` row is never dropped either: a registration is
-//!   applied only once its row has a slot ([`GrantEventJournal::record_proof_key`]).
-//!   With none free the key stays unregistered, so no grant can bind it and
-//!   the executor fetches from the orchestrator; the refusal is counted under
-//!   `dropped`. A re-registration of an unchanged key writes no row.
-//! * A mirror's reported `served` and `refused` rows, and the `fallback` rows
-//!   an executor's fallback header produces, are dropped on a full queue and
-//!   counted per kind. The writer then adds a `report_dropped` gap row naming
-//!   the counts, so a missing outcome reads as a dropped report rather than as
-//!   a grant that was never used.
-//!
-//! A row is `first_hand` only when it records the orchestrator's own act
-//! (issuing a grant, registering a key, writing a gap row) and is asserted by
-//! the orchestrator's principal. Every other row is `reported`, asserted by
-//! the link-authenticated Machine whose word it is: a mirror's serve report by
-//! that mirror, and a fallback by the requester whose fallback header named
-//! the grant and the reason. The orchestrator witnessed only that the
-//! requester fetched from it; why it fell back is the requester's claim. The
-//! callers of [`GrantEventJournal::record_serve_report`] and
-//! [`GrantEventJournal::record_fallback`] pass the principal their link
-//! authenticated, and only a link to an assigned mirror may report serves.
-//!
-//! The counters are kept whether or not a row is dropped: the per-minute
-//! `cairn.object_mirror` summary and [`ObjectMirrorCounters`] describe the
-//! traffic, the journal the evidence.
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -54,18 +14,12 @@ use tokio::sync::mpsc;
 
 use cairn_core_base::storage::{DbResult, LocalDb};
 
-/// Rows the journal queue holds before reported rows drop and no grant can
-/// be issued.
 pub const GRANT_EVENT_QUEUE: usize = 4_096;
-/// The most rows the writer takes from the queue for one transaction.
 const WRITE_BATCH: usize = 256;
-/// Rows per INSERT statement (15 binds each).
 const INSERT_ROWS: usize = 64;
 const WRITE_ATTEMPTS: u32 = 3;
-/// How often the `cairn.object_mirror` summary is logged.
 pub const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 pub const SUMMARY_TARGET: &str = "cairn.object_mirror";
-/// Build times kept per tally for its percentiles.
 const BUILD_MS_SAMPLES: usize = 1_024;
 
 const COLUMNS: &str = "grant_id, kind, asserted_by_json, observed, principal_json, \
@@ -96,13 +50,9 @@ impl GrantEventKind {
     }
 }
 
-/// Whose word a row is. Resolved to a principal by the writer, so a row queued
-/// before the writer starts is still asserted by the orchestrator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asserter {
-    /// The orchestrator's own act: `first_hand`.
     Orchestrator,
-    /// Another link-authenticated principal's claim: `reported`.
     Reported(PrincipalRef),
 }
 
@@ -236,11 +186,8 @@ impl Tally {
 #[derive(Debug, Default)]
 struct Stats {
     total: Tally,
-    /// Since the last summary line.
     window: Tally,
     mirrors: HashMap<String, Tally>,
-    /// Each live issued grant's mirror and expiry, so a fallback naming only
-    /// the grant is charged to its mirror. Pruned past expiry at each summary.
     grant_mirrors: HashMap<String, LiveGrant>,
 }
 
@@ -252,7 +199,6 @@ struct LiveGrant {
 }
 
 impl Stats {
-    /// Apply `count` to the journal-wide tallies and to `mirror`'s, if any.
     fn count(&mut self, mirror: Option<&str>, count: impl Fn(&mut Tally)) {
         count(&mut self.total);
         count(&mut self.window);
@@ -262,7 +208,6 @@ impl Stats {
     }
 }
 
-/// Reported rows dropped since the writer last wrote a gap row.
 #[derive(Debug, Default)]
 struct Dropped {
     counts: BTreeMap<&'static str, u64>,
@@ -282,7 +227,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    /// The gap row for every reported row dropped since the last one.
     fn take_gap(&self) -> Option<GrantEventRow> {
         let dropped = std::mem::take(&mut *lock(&self.dropped));
         let first_at_ms = dropped.first_at_ms?;
@@ -329,8 +273,6 @@ impl Shared {
     }
 }
 
-/// The orchestrator's handle on the journal. Cheap to clone; every clone
-/// feeds the same queue.
 #[derive(Clone)]
 pub struct GrantEventJournal {
     tx: mpsc::Sender<GrantEventRow>,
@@ -354,8 +296,6 @@ impl GrantEventJournal {
         }
     }
 
-    /// The writer that drains this journal into `db`, asserting first-hand
-    /// rows as `orchestrator`. `None` once a writer has been taken.
     pub fn writer(&self, db: Arc<LocalDb>, orchestrator: PrincipalRef) -> Option<GrantEventWriter> {
         let rx = lock(&self.rx).take()?;
         Some(GrantEventWriter {
@@ -366,9 +306,6 @@ impl GrantEventJournal {
         })
     }
 
-    /// Reserve the queue slot an `issued` row will take. `None` when the queue
-    /// is full or its writer is gone: mint no grant, and dispatch without a
-    /// route.
     pub fn reserve_issued(&self) -> Option<IssuedSlot> {
         match self.tx.clone().try_reserve_owned() {
             Ok(permit) => Some(IssuedSlot {
@@ -382,13 +319,10 @@ impl GrantEventJournal {
         }
     }
 
-    /// A dispatch carrying at least one route was sent.
     pub fn note_routed(&self, mirror: &PrincipalRef) {
         lock(&self.shared.stats).count(Some(&mirror_key(mirror)), |tally| tally.routed += 1);
     }
 
-    /// A mirror's cache miss is evidence only for a live grant issued to
-    /// that mirror. Take the scope once so repeated reports cannot queue a pull.
     pub(crate) fn take_reported_miss(
         &self,
         mirror: &PrincipalRef,
@@ -404,9 +338,6 @@ impl GrantEventJournal {
         grant.fetch.take()
     }
 
-    /// Journal `machine`'s new proof key, thumbprinted `jkt`. `false` when
-    /// the queue has no slot for its row: the caller must not register the
-    /// key, so no grant is ever bound to a key the journal has no row for.
     pub fn record_proof_key(&self, machine: &PrincipalRef, jkt: &str) -> bool {
         let mut row = GrantEventRow::new(
             GrantEventKind::ProofKeyRegistered,
@@ -431,10 +362,6 @@ impl GrantEventJournal {
         false
     }
 
-    /// The executor `requester`, fetching for `request_id`/`attempt_id`, says
-    /// it fell back to the orchestrator after the mirror failed `grant_id` for
-    /// `reason`. `requester` must be the Machine its link authenticated: the
-    /// row is that requester's claim, not the orchestrator's observation.
     pub fn record_fallback(
         &self,
         grant_id: &str,
@@ -465,8 +392,6 @@ impl GrantEventJournal {
         self.offer(row, None);
     }
 
-    /// One `ObjectServeReport` from `mirror`, the Machine principal its link
-    /// authenticated.
     pub fn record_serve_report(&self, mirror: &PrincipalRef, events: &[ObjectServeEvent]) {
         let key = mirror_key(mirror);
         for event in events {
@@ -505,12 +430,10 @@ impl GrantEventJournal {
         }
     }
 
-    /// The journal-wide counters since this process started.
     pub fn counters(&self) -> ObjectMirrorCounters {
         lock(&self.shared.stats).total.snapshot()
     }
 
-    /// One mirror's counters since this process started.
     pub fn mirror_counters(&self, mirror: &PrincipalRef) -> ObjectMirrorCounters {
         lock(&self.shared.stats)
             .mirrors
@@ -519,7 +442,6 @@ impl GrantEventJournal {
             .unwrap_or_default()
     }
 
-    /// Queue a droppable row, or count it dropped.
     fn offer(&self, row: GrantEventRow, mirror: Option<&str>) {
         if let Err(error) = self.tx.try_send(row) {
             let row = error.into_inner();
@@ -536,15 +458,12 @@ impl GrantEventJournal {
     }
 }
 
-/// A reserved queue slot for one grant's `issued` row. Dropping it releases
-/// the slot.
 pub struct IssuedSlot {
     permit: mpsc::OwnedPermit<GrantEventRow>,
     shared: Arc<Shared>,
 }
 
 impl IssuedSlot {
-    /// The link send carrying `grant` succeeded: journal it.
     pub fn commit(self, grant: &UnsignedObjectGrant) {
         let mirror = mirror_key(&grant.audience);
         {
@@ -580,14 +499,11 @@ impl IssuedSlot {
         self.permit.send(row);
     }
 
-    /// The link send failed: the grant was never issued, and leaves no row.
     pub fn release(self) {
         drop(self);
     }
 }
 
-/// The task that drains a [`GrantEventJournal`] into `object_grant_events`
-/// and logs its per-minute summary.
 pub struct GrantEventWriter {
     rx: mpsc::Receiver<GrantEventRow>,
     shared: Arc<Shared>,
@@ -612,8 +528,6 @@ impl GrantEventWriter {
                     }
                 }
                 _ = summary.tick() => {
-                    // A gap row is written even when nothing new arrives to
-                    // carry it.
                     self.write(&mut batch).await;
                     self.shared.summarize();
                 }
@@ -621,8 +535,6 @@ impl GrantEventWriter {
         }
     }
 
-    /// Write every row queued now, without waiting for more. The number of
-    /// rows written.
     #[cfg(test)]
     pub(crate) async fn drain(&mut self) -> usize {
         let mut batch = Vec::new();
@@ -785,8 +697,6 @@ mod tests {
         (temp, writer)
     }
 
-    /// `(kind, grant_id, observed, asserted_by_json, reason)` of every row,
-    /// in insertion order.
     async fn rows(
         writer: &GrantEventWriter,
     ) -> Vec<(String, Option<String>, String, String, Option<String>)> {
@@ -811,9 +721,6 @@ mod tests {
             .unwrap()
     }
 
-    /// A reserved slot holds its place until committed or released; with every
-    /// slot taken there is no slot, and so no grant. A released slot leaves no
-    /// row, and the slot is free again.
     #[tokio::test]
     async fn an_issued_row_takes_a_reserved_slot_and_a_released_one_leaves_none() {
         let journal = GrantEventJournal::with_capacity(2);
@@ -863,10 +770,6 @@ mod tests {
         assert_eq!(journal.mirror_counters(&machine("mirror")).issued, 1);
     }
 
-    /// On a full queue a mirror's served and refused rows and a fallback drop,
-    /// counted per kind; a key registration is refused, counted but leaving no
-    /// gap since nothing was registered; issued rows keep their reserved slots.
-    /// Once the writer frees space it writes one gap row naming what dropped.
     #[tokio::test]
     async fn a_full_queue_drops_only_reported_kinds_and_leaves_a_gap_row() {
         let journal = GrantEventJournal::with_capacity(2);
@@ -895,7 +798,6 @@ mod tests {
         let mut counted_drops = expected_drops.clone();
         counted_drops.insert("proof_key_registered".to_owned(), 1);
         assert_eq!(counters.dropped, counted_drops);
-        // The traffic is counted even though its rows dropped.
         assert_eq!(
             (counters.served, counters.built, counters.bytes),
             (1, 1, 1_000)
@@ -925,9 +827,6 @@ mod tests {
         assert_eq!(writer.drain().await, 0, "the gap is written once");
     }
 
-    /// A mirror's report is asserted by the mirror and a fallback by the
-    /// requester that sent the header, both marked reported: neither is the
-    /// orchestrator's first-hand observation.
     #[tokio::test]
     async fn reported_rows_carry_the_mirror_or_requester_that_asserted_them() {
         let journal = GrantEventJournal::default();

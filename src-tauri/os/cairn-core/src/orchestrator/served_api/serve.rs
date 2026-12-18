@@ -1,6 +1,3 @@
-//! One served-API request, from an authenticated client's body to the
-//! provider's reply.
-
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -20,23 +17,18 @@ use crate::backends::relay::{RelayRefusal, RelayRequest, RelayWait};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::run_db_blocking;
 
-/// A request from an authenticated client.
 pub struct ServedRequest {
     pub door: RelayDoor,
     pub body: Map<String, Value>,
     pub client: ServedApiClient,
-    /// Set when the client goes away.
     pub cancel: Arc<AtomicBool>,
 }
 
-/// What the request heard while it was being routed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServedEvent {
-    /// It waits for a local model to load; the text says on what.
     Waiting(String),
 }
 
-/// The provider's answer, and the usage row to finish once its body ends.
 pub struct ServedAnswer {
     pub relayed: Relayed,
     pub provider: String,
@@ -45,13 +37,10 @@ pub struct ServedAnswer {
 }
 
 impl ServedAnswer {
-    /// The usage row's id, which the client is told in `x-cairn-request`.
     pub fn request_id(&self) -> String {
         self.ledger.id().to_string()
     }
 
-    /// Finish the usage row once the body has been relayed (or the client
-    /// left). Blocking.
     pub fn finish(self, client_left: bool) {
         let ServedAnswer {
             relayed, ledger, ..
@@ -67,16 +56,12 @@ impl ServedAnswer {
     }
 }
 
-/// A request Cairn answers itself, in OpenAI's error shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedError {
     pub status: u16,
-    /// OpenAI's error `type`.
     pub kind: &'static str,
     pub message: String,
-    /// Seconds a client should wait before asking again.
     pub retry_after: Option<u64>,
-    /// The usage row's id.
     pub request_id: String,
 }
 
@@ -92,19 +77,12 @@ impl ServedError {
     }
 }
 
-/// The first remote allow per client and grant this process has journaled.
-/// Every denial is journaled; an allow only the first time, so a busy client
-/// leaves one decision row per grant rather than one per request.
 static ALLOWS_JOURNALED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 
-/// Who a load queue says is waiting.
 pub fn requester(client: &ServedApiClient) -> String {
     format!("served API client {}", client.name)
 }
 
-/// Serve `request`: resolve its model, check the client may use the provider,
-/// build the route (waiting for a local model to load, telling `on_event`
-/// what it waits on), and relay. Blocking: run it off the async runtime.
 pub fn serve_blocking(
     orch: &Orchestrator,
     request: ServedRequest,
@@ -305,8 +283,6 @@ pub fn serve_blocking(
             Ok(_) => {
                 journal_remote_denial(orch, &client, &provider, &account, &asked);
                 ledger.provider(&provider);
-                // A grant on an account the workspace no longer spends is not
-                // "local-only": say which account it names.
                 let stale = granted.iter().find_map(|grant| match &grant.scope.place {
                     cairn_common::authorization::AuthorityPlace::ExternalAccount {
                         provider: granted_provider,

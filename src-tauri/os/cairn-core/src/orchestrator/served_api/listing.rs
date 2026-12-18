@@ -1,9 +1,3 @@
-//! The served API's `GET /v1/models`, in OpenRouter's shape.
-//!
-//! Every model is listed once, under its real name (tenet 1336), with no alias
-//! entries. Pure: what Cairn's deployments serve, how placement finds them in
-//! use, the catalog, and what the client may use are handed in.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_inference::served::{self, ServedModel};
@@ -15,20 +9,6 @@ use serde_json::{json, Value};
 use super::{relays_to, LOCAL_PROVIDER};
 use crate::fleet::models::DeploymentUse;
 
-/// The listing one client sees. Every entry carries
-/// `architecture.{input_modalities, output_modalities}`.
-///
-/// 1. Each model Cairn's deployments run, loaded or not (asking loads one),
-///    under the name of the model its engine loads, with its context clamped
-///    to the engine's measured KV cache. Each says whether it is `loaded`,
-///    when any of its deployments is per `used`, and its `last_used_at` in
-///    unix seconds, the latest of its deployments' (null when none has one).
-/// 2. The models of each remote provider the client may use, under the
-///    provider's ids, except one a local deployment runs: a request for it
-///    goes local, so listing it as the provider's would say otherwise. These
-///    carry neither field.
-///
-/// An id is listed once; the first entry for it wins.
 pub fn compose(
     served: &[ServedModel],
     used: &BTreeMap<DeploymentId, DeploymentUse>,
@@ -44,7 +24,6 @@ pub fn compose(
         }
     };
 
-    // `served::listing` renders one entry per model, in order.
     let local = served::listing(served);
     let rendered = local["data"].as_array().cloned().unwrap_or_default();
     for (model, mut entry) in served.iter().zip(rendered) {
@@ -97,8 +76,6 @@ pub fn compose(
     json!({ "object": "list", "data": entries })
 }
 
-/// Whether any of `model`'s deployments is loaded, and the latest any was
-/// used, in unix seconds.
 fn in_use(
     model: &ServedModel,
     used: &BTreeMap<DeploymentId, DeploymentUse>,
@@ -130,7 +107,6 @@ pub(crate) mod tests {
         claude_models, descriptor, ProviderModelCatalog, ServedVerb, Wire,
     };
 
-    /// DeepSeek on the Sparks and the halo embedder, DeepSeek measured.
     pub(crate) fn lab_served() -> Vec<ServedModel> {
         let inventory = Inventory::from_yaml(
             r#"
@@ -179,7 +155,6 @@ machines: []
         model.model = model.id.clone();
         model.modalities = None;
         model.context_window = Some(200_000);
-        // The same DeepSeek the Sparks run, which a request reaches locally.
         let mut dsv4 = model.clone();
         dsv4.id = "deepseek/deepseek-v4-flash-vision-exp".into();
         dsv4.model = dsv4.id.clone();
@@ -275,7 +250,6 @@ machines: []
             sonnet["architecture"],
             json!({"input_modalities": ["text"], "output_modalities": ["text"]})
         );
-        // A model the Sparks run is not listed as OpenRouter's.
         assert!(!ids(&granted).contains(&"deepseek/deepseek-v4-flash-vision-exp".to_string()));
         let local = compose(&lab_served(), &unused(), &openrouter(), |_| false);
         assert!(!ids(&local).contains(&"anthropic/claude-sonnet-4.5".to_string()));
@@ -299,14 +273,12 @@ machines: []
         let embed = entry(&listing, EMBED);
         assert_eq!(embed["loaded"], false);
         assert_eq!(embed["last_used_at"], Value::Null);
-        // A model placement has no record of is unloaded and unused.
         let unknown = compose(&lab_served(), &unused(), &openrouter(), |_| false);
         assert_eq!(entry(&unknown, DSV4)["loaded"], false);
         assert!(entry(&unknown, DSV4)
             .as_object()
             .unwrap()
             .contains_key("last_used_at"));
-        // A remote model's residency is not Cairn's to report.
         let sonnet = entry(&listing, "anthropic/claude-sonnet-4.5");
         assert!(sonnet.get("loaded").is_none(), "{sonnet}");
         assert!(sonnet.get("last_used_at").is_none(), "{sonnet}");

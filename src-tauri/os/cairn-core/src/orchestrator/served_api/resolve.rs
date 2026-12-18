@@ -1,28 +1,9 @@
-//! Which offer serves the model an outside client named.
-//!
-//! Models go by their real names (tenet 1336). A local model's real name is
-//! the model its engine loads (`deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`); a
-//! remote one's is the provider's id (`anthropic/claude-sonnet-4.5`). Names
-//! resolve through the catalog's tiers: `provider/native-id`, provider spelling
-//! (native id or reported slug), then canonical id. Local deployments win;
-//! remote offers must serve the verb and pass the client's grants before
-//! ambiguity is judged. A tier is never a model name. Any other name for a local model (its
-//! engine's served name, one bgllm answered to) is refused with a 404 that
-//! names the real model, so a client still sending it fails visibly rather
-//! than silently.
-//!
-//! Pure: the catalog, what Cairn's deployments serve, and what the client may
-//! use are all handed in.
-
 use cairn_inference::served::ServedModel;
 use cairn_models::interface::relay::RelayDoor;
 use cairn_models::interface::{ambiguous, Catalog, CatalogOffer, SelectedOffer};
 
 use super::{door_relays_to, LOCAL_PROVIDER};
 
-/// The names bgllm answered to and the upstream slug each stood for
-/// (`deploy/bgllm.toml`). Kept only so a client still sending one is told the
-/// real name; this table goes when bgllm's clients have moved.
 const RETIRED_NAMES: &[(&str, &str)] = &[
     ("big", "deepseek/deepseek-v4-flash-vision-exp"),
     ("vision", "deepseek/deepseek-v4-flash-vision-exp"),
@@ -32,35 +13,22 @@ const RETIRED_NAMES: &[(&str, &str)] = &[
     ("embed", "qwen/qwen3-embedding-4b"),
 ];
 
-/// The offer a request goes to, and the names it was reached by.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolved {
-    /// The name the client sent.
     pub asked: String,
-    /// The model's name as the catalog knows it.
     pub model: String,
     pub offer: SelectedOffer,
 }
 
-/// Why a name reached no offer the client may use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServedRefusal {
-    /// Nothing serves the name.
     NotFound { model: String },
-    /// The name is an alias; `real` is the model's real name.
     Renamed { asked: String, real: String },
-    /// Something serves the name, but not for this door's verb.
     Unserved { model: String, detail: String },
-    /// Only a remote provider serves it, and the client holds no grant for
-    /// that provider.
     RemoteNotGranted { model: String, provider: String },
-    /// More than one granted remote provider serves the name. `message` is
-    /// the catalog's refusal, naming each provider's qualified offers.
     Ambiguous { message: String },
 }
 
-/// `asked` without an `inference/` qualifier, which names Cairn's own
-/// deployments.
 fn unqualified(asked: &str) -> &str {
     asked
         .strip_prefix(LOCAL_PROVIDER)
@@ -68,7 +36,6 @@ fn unqualified(asked: &str) -> &str {
         .unwrap_or(asked)
 }
 
-/// The deployment whose real name `asked` is, compared case-insensitively.
 fn by_real_name<'a>(asked: &str, served: &'a [ServedModel]) -> Option<&'a ServedModel> {
     let asked = unqualified(asked);
     served
@@ -76,9 +43,6 @@ fn by_real_name<'a>(asked: &str, served: &'a [ServedModel]) -> Option<&'a Served
         .find(|model| model.id.eq_ignore_ascii_case(asked))
 }
 
-/// The real name another name stands for, when `asked` is one: an engine's
-/// served name (a name for the engine, not the model; a model deployed in
-/// several places has one per deployment), or a name bgllm answered to.
 fn renamed(asked: &str, served: &[ServedModel]) -> Option<String> {
     if by_real_name(asked, served).is_some() {
         return None;
@@ -104,14 +68,6 @@ fn renamed(asked: &str, served: &[ServedModel]) -> Option<String> {
     )
 }
 
-/// Resolve `name` for `door`.
-///
-/// A deployment's real name reaches that deployment; any other name goes to
-/// the catalog's name tiers ([`Catalog::offers_named`]). Of the offers that
-/// serve the door's verb, Cairn's own inference deployment wins whenever there
-/// is one: it is never passed over for a remote provider, even unloaded, since
-/// asking is what loads it. Otherwise remote offers are admitted by verb and
-/// filtered by `may_use`; multiple remaining providers are refused as ambiguous.
 pub fn resolve(
     name: &str,
     door: RelayDoor,
@@ -280,9 +236,6 @@ mod tests {
     const DSV4: &str = "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp";
     const QWEN_EMBED: &str = "qwen/qwen3-embedding-4b";
 
-    /// The lab as the catalog sees it: DeepSeek on the Sparks and the halo
-    /// embedder under their real names, and OpenRouter serving the same
-    /// DeepSeek under a dated canonical slug plus a model only it has.
     fn lab() -> Catalog {
         let openrouter = provider(
             "openrouter",
@@ -326,7 +279,6 @@ mod tests {
             assert_eq!(resolved.asked, DSV4);
             assert_eq!(resolved.offer.provider, LOCAL_PROVIDER);
             assert_eq!(resolved.offer.model, DSV4);
-            // The upstream spelling reaches the same offers, local first.
             let by_slug = chat(DSV4_SLUG, remote).unwrap();
             assert_eq!(by_slug.offer.provider, LOCAL_PROVIDER);
         }
@@ -379,7 +331,6 @@ mod tests {
                 real: "qwen/qwen3-embedding-4b".into()
             })
         );
-        // A retired name whose model Cairn does not run names its slug.
         assert_eq!(
             chat("qwen36", true),
             Err(ServedRefusal::Renamed {
@@ -429,8 +380,6 @@ mod tests {
     #[test]
     fn granted_remote_providers_are_ambiguous_only_after_grants() {
         let catalog = two_remote_providers(false);
-        // Production currently relays only one remote provider. Exercise the
-        // same resolver with both admitted at that boundary.
         let resolve_remote = |may_use: fn(&str) -> bool| {
             resolve_relaying(
                 "claude-opus-4.6",
@@ -466,7 +415,6 @@ mod tests {
                 provider: "openrouter".into(),
             })
         );
-        // The real served boundary must not expand when the catalog does.
         assert_eq!(
             resolve(
                 "claude-opus-4.6",
@@ -616,14 +564,12 @@ mod tests {
             ),
             other => panic!("a logprobs decider must not take a System One body: {other:?}"),
         }
-        // A remote decision offer is not relayed, even to a granted client.
         assert_eq!(
             decide(REMOTE_JEV),
             Err(ServedRefusal::NotFound {
                 model: REMOTE_JEV.into()
             })
         );
-        // A decide-only model is not a chat model.
         assert!(matches!(
             resolve(JEV, RelayDoor::ChatCompletions, &[], &catalog, |_| true),
             Err(ServedRefusal::Unserved { .. })
