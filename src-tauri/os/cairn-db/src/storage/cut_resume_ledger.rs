@@ -1,5 +1,3 @@
-//! Cut-turn recovery facts. Transcript events record the same transitions for audit.
-
 use serde_json::Value;
 use turso::params;
 
@@ -113,8 +111,8 @@ pub async fn ordered_transitions(
     db: &super::LocalDb,
     turn_id: &str,
 ) -> DbResult<Vec<(i64, Transition)>> {
-    // Check the gate first. A hydration commit between these reads can only
-    // make a pending cut available; it cannot expose a partially loaded cut.
+    // WHY: read the gate before the ledger; a hydration commit between the reads can
+    // only make a pending cut available, never expose a partially loaded one.
     if db
         .query_opt(
             "SELECT 1 FROM cut_resume_pack_backfill WHERE turn_id = ?1 LIMIT 1",
@@ -153,8 +151,6 @@ fn parse(kind: &str, text: &str) -> Result<Transition, String> {
     if body.get("archived").is_some() {
         return Err("archive stub is not a transition envelope".into());
     }
-    // The single-shot producer wrote a complete TranscriptEvent with no raw
-    // body. A bare eventType (as in a stub) is not evidence of that attempt.
     if kind == ATTEMPT_EVENT
         && body.get("raw").is_none_or(Value::is_null)
         && body.get("isError").and_then(Value::as_bool) == Some(false)
@@ -264,8 +260,6 @@ pub(super) async fn backfill(conn: &TrackedConnection) -> DbResult<()> {
             let mode = row.text(5)?;
             *counts.entry((kind, mode.clone())).or_insert(0) += 1;
             let Some(turn_id) = row.opt_text(10)? else {
-                // No turn can act on this event and there is no owner to
-                // attach it to. Surface the missing identity, not a retry.
                 unowned += 1;
                 log::error!(
                     "cut resume ledger: unowned {kind} event {} (turn {:?})",
@@ -342,8 +336,6 @@ async fn invalidate_receipt(conn: &TrackedConnection, id: &str, turn: &str) -> D
 
 const LEDGER_EVENT_TYPES: &[&str] = &[ATTEMPT_EVENT, GIVE_UP_EVENT, RECEIPT_EVENT];
 
-/// Walk only live jobs with drained history. A later ordinary turn breaks the
-/// episode; refused launches are links but own no ledger state themselves.
 async fn queue_packed_history(conn: &TrackedConnection) -> DbResult<()> {
     let cut = |alias: &str| {
         format!(
@@ -383,8 +375,6 @@ async fn queue_packed_history(conn: &TrackedConnection) -> DbResult<()> {
     Ok(())
 }
 
-/// Finish the packed part of the upgrade once archive reads are available.
-/// An offline pack leaves its mapping in place and is retried on a later pass.
 pub async fn hydrate_packed_history(db: &super::LocalDb) -> DbResult<()> {
     use super::events::history::{EventFilter, HistoryReader, Provenance};
     use std::collections::BTreeMap;
@@ -420,8 +410,6 @@ pub async fn hydrate_packed_history(db: &super::LocalDb) -> DbResult<()> {
         {
             Ok(page) if matches!(page.provenance, Provenance::Pack(_)) => page,
             Ok(page) => {
-                // A restored scope reads hot. A disagreement while the
-                // catalog still says evicted is not proof of empty history.
                 let evicted = db
                     .query_opt(
                         "SELECT 1 FROM history_tier_runs m
@@ -489,8 +477,6 @@ pub async fn hydrate_packed_history(db: &super::LocalDb) -> DbResult<()> {
                     (run,),
                 )
                 .await?;
-                // A run-less cut can have ledger events on multiple runs.
-                // Decide receipt validity only once all its packs are read.
                 for turn in turns {
                     reconcile_packed_receipts(conn, &turn).await?;
                 }

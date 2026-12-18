@@ -43,10 +43,6 @@ async fn stored(db: &LocalDb, id: &str) -> String {
     .unwrap()
 }
 
-/// The walk brings snapshots written with inline prompts to the shared form
-/// and stores each distinct text once; it resumes from its recorded cursor,
-/// leaves a snapshot with nothing to share (or that is not JSON) as it was,
-/// and inlining a shared snapshot gives back the value that was stored.
 #[tokio::test]
 async fn the_walk_shares_every_prompt_once_and_inlining_restores_the_snapshot() {
     let (_temp, db) = private_db("walk").await;
@@ -111,8 +107,6 @@ async fn the_walk_shares_every_prompt_once_and_inlining_restores_the_snapshot() 
     );
 }
 
-/// A writer's share stores a new text once and replaces every inline prompt
-/// with its reference; inlining puts the text back.
 #[tokio::test]
 async fn a_writer_shares_its_snapshot_and_inlining_reverses_it() {
     use cairn_domain::{RecipeSnapshot, RecipeTrigger, SkillSnapshot, TriggerContext, TriggerType};

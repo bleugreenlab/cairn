@@ -1,8 +1,6 @@
 use super::{DbResult, TrackedConnection};
 use crate::turso::params;
 
-/// First-cause-wins writer shared by live finalization and recovery. Recovery
-/// may annotate an already-ended run; it must never replace its original cause.
 pub async fn record_run_failure_conn(
     conn: &TrackedConnection,
     run_id: &str,

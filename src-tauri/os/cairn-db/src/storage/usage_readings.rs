@@ -1,20 +1,10 @@
-//! The usage-window time series (`usage_window_readings`): what each provider
-//! account's usage windows read, each time a refresh changed them.
-//!
-//! Kept as plain strings and numbers so this crate need not know the model
-//! facet's usage types; the orchestrator maps a snapshot's windows in.
-
 use super::{DbResult, LocalDb, RowExt};
 use crate::turso::params;
 
-/// How long a reading is kept regardless of resets, in seconds.
 pub const USAGE_READING_MIN_AGE_SECS: i64 = 60 * 24 * 60 * 60;
 
-/// How many of a window's most recent resets keep their readings past
-/// [`USAGE_READING_MIN_AGE_SECS`].
 pub const USAGE_READING_KEPT_RESETS: i64 = 8;
 
-/// One window as a refresh measured it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageReadingInput {
     pub window_id: String,
@@ -26,7 +16,6 @@ pub struct UsageReadingInput {
     pub resets_at: Option<i64>,
 }
 
-/// One stored reading.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageWindowReadingRow {
     pub id: i64,
@@ -62,15 +51,6 @@ fn reading_from_row(row: &crate::turso::Row) -> DbResult<UsageWindowReadingRow> 
     })
 }
 
-/// Record one refresh's windows for an account, in one transaction, and return
-/// how many readings were inserted.
-///
-/// A window whose newest stored reading has the same remaining percent, reset
-/// time and duration is skipped: the comparison reads the table, so it holds
-/// across restarts. Each window that gains a row is then pruned of readings
-/// older than [`USAGE_READING_MIN_AGE_SECS`] that also fall outside its last
-/// [`USAGE_READING_KEPT_RESETS`] resets, whichever keeps more. `captured_at`
-/// is the clock both rules measure from.
 pub async fn record_usage_readings(
     db: &LocalDb,
     provider: &str,
@@ -142,10 +122,6 @@ pub async fn record_usage_readings(
                 .await?;
                 inserted += 1;
 
-                // The oldest of the last KEPT_RESETS distinct resets, floored to
-                // the hour so jitter in a provider's reset time is not counted as
-                // another reset. None while the window has seen fewer resets, in
-                // which case only age bounds it.
                 let kept_from: Option<i64> = {
                     let mut rows = conn
                         .query(
@@ -192,8 +168,6 @@ pub async fn record_usage_readings(
     .await
 }
 
-/// An account's readings, oldest first. `window` matches a window's name or
-/// its id; `since` bounds `captured_at` from below.
 pub async fn list_usage_readings(
     db: &LocalDb,
     account_id: &str,
@@ -271,7 +245,6 @@ mod tests {
             record(&db, 100, vec![window("weekly_all", 80.0, Some(reset))]).await,
             1
         );
-        // A separate call reads the stored row to decide.
         assert_eq!(
             record(&db, 200, vec![window("weekly_all", 80.0, Some(reset))]).await,
             0
@@ -289,7 +262,6 @@ mod tests {
             .await,
             1
         );
-        // Another account's identical reading is its own series.
         let other = record_usage_readings(
             &db,
             "claude",
@@ -307,7 +279,6 @@ mod tests {
     #[tokio::test]
     async fn readings_past_sixty_days_go_only_outside_the_last_eight_resets() {
         let db = super::super::migrated_test_db("usage-readings-resets.db").await;
-        // Ten distinct resets, each read once an hour apart, long before `now`.
         let now = 400 * DAY;
         for week in 0..10 {
             let at = 100 * DAY + week * 3600;
@@ -325,7 +296,6 @@ mod tests {
             vec![window("weekly_all", 49.0, Some(now + 3 * DAY))],
         )
         .await;
-        // The new reading is the newest reset; the 7 newest old ones stay with it.
         let kept = captured(&db).await;
         assert_eq!(kept.len(), 8);
         assert_eq!(kept[0], 100 * DAY + 3 * 3600);
@@ -336,7 +306,6 @@ mod tests {
     async fn with_few_resets_only_age_prunes() {
         let db = super::super::migrated_test_db("usage-readings-age.db").await;
         let reset = 500 * DAY;
-        // Three resets spread over 90 days; readings inside the last 60 days stay.
         let now = 200 * DAY;
         for (offset, remaining, resets_at) in [
             (90, 90.0, Some(reset)),
@@ -351,14 +320,12 @@ mod tests {
             )
             .await;
         }
-        // Old readings with a reset survive while fewer than 8 resets exist.
         assert_eq!(captured(&db).await.len(), 4);
 
         let db = super::super::migrated_test_db("usage-readings-age-null.db").await;
         record(&db, now - 90 * DAY, vec![window("rolling", 90.0, None)]).await;
         record(&db, now - 30 * DAY, vec![window("rolling", 80.0, None)]).await;
         record(&db, now, vec![window("rolling", 70.0, None)]).await;
-        // A window with no reset times is bounded by age alone.
         assert_eq!(captured(&db).await, [now - 30 * DAY, now]);
     }
 

@@ -1,6 +1,3 @@
-//! Install-local request transactions. Core owns target policy, operator proof,
-//! registered consumers and content scrubbing; this module owns atomic state.
-//! Every mutable decision reads and writes through the same exclusive transaction.
 use super::authority;
 use super::security_key_ceremonies::KeyProof;
 use super::security_keys::SecurityKeyScope;
@@ -47,9 +44,6 @@ fn id() -> String {
 fn nonblank(s: &str) -> bool {
     !s.trim().is_empty()
 }
-/// A contribution that names no run: Cairn's own ([`file_system_request`]) or
-/// an operator's ([`file_operator_adopt`], [`file_operator_slot`]). There is no run to wake and no
-/// owner to tell. It decides delivery only, never what is allowed.
 fn runless(c: &RequestContribution) -> bool {
     c.run_id.is_empty()
 }
@@ -129,8 +123,6 @@ async fn attempt_conn(conn: &TrackedConnection, event: &str) -> DbResult<Option<
     let mut rows=conn.query(format!("SELECT {ATTEMPT_COLUMNS} FROM request_attempts a WHERE a.authorization_event_id=?1"),params![event]).await?;
     rows.next().await?.as_ref().map(attempt_row).transpose()
 }
-/// A request's canonical address, `cairn://requests/{n}`, read inside the
-/// transaction that may have just inserted it (its insert stamps the number).
 async fn request_uri_conn(conn: &TrackedConnection, request: &str) -> DbResult<String> {
     let number = text(
         conn,
@@ -152,8 +144,6 @@ pub struct RequestStatusFact {
     pub timed_out: bool,
 }
 
-/// Current state and its persisted event time, without contribution histories,
-/// runner availability or process output.
 pub async fn status_facts(
     conn: &TrackedConnection,
     ids: Vec<String>,
@@ -275,7 +265,6 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
     }
     Ok(Some(out))
 }
-/// A cohort's facts at `version`, or its latest when `version` is `None`.
 async fn facts_conn(
     conn: &TrackedConnection,
     cohort: &str,
@@ -303,8 +292,6 @@ async fn facts_conn(
     }))
 }
 
-/// The facts `request`'s cohort published as `version`, if that version is
-/// still kept: what a card showing that version showed.
 pub async fn get_facts_version(
     db: &LocalDb,
     request: &str,
@@ -339,9 +326,6 @@ pub async fn get_request(db: &LocalDb, request: &str) -> DbResult<Option<Operato
     })
     .await
 }
-/// The request cards `filter` matches, at most `limit` of them; `None` lists
-/// every matching card past the offset. `filter.limit` is the caller's to
-/// resolve into `limit`.
 pub async fn list_requests(
     db: &LocalDb,
     workspace: &str,
@@ -376,8 +360,6 @@ async fn enqueue(
 
 const UPSTREAM_REFERENCE_PREFIX: &str = "upstream-reference:";
 
-/// Enqueue one passive source issue reference per request, issue and outcome.
-/// The source ledger records completion; this key deduplicates interrupted enqueue attempts.
 pub async fn enqueue_upstream_reference(
     db: &LocalDb,
     request: &str,
@@ -440,8 +422,6 @@ impl SettlementOutcome {
     }
 }
 
-/// The whole watcher-facing projection. An attempt identity stays the same
-/// when later evidence fences an already reported actor.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct RequestSettlement {
     pub uri: String,
@@ -462,8 +442,6 @@ impl RequestSettlement {
     }
 }
 
-/// Project the currently settled member, not a historical attempt on an open
-/// member, and never another member's attempt just because they share a card.
 async fn current_settlement(
     conn: &TrackedConnection,
     request: &str,
@@ -533,8 +511,6 @@ async fn enqueue_settlement(
     .await
 }
 
-/// SQL scope for request watches: the job plus prior sessions of its thread.
-/// Bind ?1 to the job and ?2 to its session thread ID (NULL for ordinary jobs).
 pub fn settlement_watch_job_scope() -> String {
     format!(
         "(job_id=?1 OR job_id IN (SELECT j.id FROM jobs j WHERE j.thread_id=?2 AND {}))",
@@ -542,9 +518,6 @@ pub fn settlement_watch_job_scope() -> String {
     )
 }
 
-/// Pin each watch to its first edge in the transaction that observes it.
-/// Registration also takes the exclusive writer slot, so a later registration
-/// on a reopened member cannot be picked up by a retry of an older edge.
 async fn assign_settlement(
     conn: &TrackedConnection,
     request: &str,
@@ -687,8 +660,6 @@ pub async fn unsubscribe_settlement(db: &LocalDb, job: &str, uri: &str) -> DbRes
     .await
 }
 
-/// Record a fire in the delivery receipt transaction; a retry or a later
-/// launch of the already queued wake must not increment the cohort.
 pub async fn record_watch_fire_conn(
     conn: &TrackedConnection,
     subscription_id: &str,
@@ -713,32 +684,19 @@ pub async fn record_watch_fire_conn(
     Ok(())
 }
 
-/// Whose outcome a transition is. Only an outcome is delivered to anyone:
-/// filing, refreshed facts, an acceptance and a claim are `changed` intents
-/// alone, which a waiting call and the app read, and wake nobody.
 #[derive(Clone, Copy)]
 enum Told<'a> {
     Nobody,
-    /// Every active contribution of the named requests reached an outcome:
-    /// done, declined, a reported attempt, a supplied slot, a settled chain.
     Settled,
-    /// The filers have their own withdrawal delivery. Only their owners need a line here.
     Withdrawn {
         contributions: &'a [String],
         by: &'a str,
     },
-    /// These contributions' filers had a call holding the outcome, and the
-    /// call ended after the outcome landed without resuming with it: each
-    /// filer is woken now. Its owner already had its line at settlement.
     HandedBack {
         contributions: &'a [String],
     },
 }
 
-/// Whether `r` has reached an outcome a call that filed with `baseline`
-/// (the attempts already reported when it filed) answers with. A settled
-/// pre-effect failure reopens the request and an inconclusive attempt leaves
-/// it failed, so any newly reported attempt counts, whatever state it left.
 pub fn outcome_reached(r: &OperatorRequest, baseline: &[String]) -> bool {
     matches!(
         r.state,
@@ -752,9 +710,6 @@ pub fn outcome_reached(r: &OperatorRequest, baseline: &[String]) -> bool {
         .any(|a| a.outcome.is_some() && !baseline.contains(&a.id) && !superseded_by_carry(r, a))
 }
 
-/// Whether a runner restart's carry superseded `a`: another of the request's
-/// attempts names it as its carried parent. Its `cancelled` outcome is the
-/// carry's bookkeeping, never the request's outcome; the carried attempt's is.
 pub fn superseded_by_carry(r: &OperatorRequest, a: &RequestAttempt) -> bool {
     r.attempts.iter().any(|other| {
         other
@@ -765,7 +720,6 @@ pub fn superseded_by_carry(r: &OperatorRequest, a: &RequestAttempt) -> bool {
     })
 }
 
-/// The newest reported outcome among a request's attempts, if any.
 fn latest_outcome(r: &OperatorRequest) -> Option<&RequestAttemptOutcome> {
     r.attempts
         .iter()
@@ -782,12 +736,6 @@ async fn changed(
 ) -> DbResult<()> {
     changed_many(conn, &[request.to_string()], told, now).await
 }
-/// One logical transition can touch several identities and cohorts. Changes
-/// remain identity-addressed. An outcome is delivered once per filer home that
-/// is not answered by its own call (`wake`), and once per owner as a passive
-/// line naming the request, its filers and its outcome (`reference` with
-/// phase `settled`). An owner that is itself woken here gets no line beside
-/// its wake, and a filer that is its own owner is not named in one.
 async fn changed_many(
     conn: &TrackedConnection,
     requests: &[String],
@@ -960,8 +908,6 @@ async fn changed_many(
                 "request_ids":filer.members,"request_uris":uris,"origin_uris":filer.origins,
                 "requests":filer.members.iter().map(snapshot).collect::<Vec<_>>(),
                 "run_id":filer.run_id,"owner_uri":filer.owner_uri,
-                // The owner's settlement line names this filer and carries
-                // the outcome to the owner if the filer is gone by delivery.
                 "owner_told":owners.contains_key(&filer.owner_uri),
             }),
             now,
@@ -988,10 +934,6 @@ async fn changed_many(
     }
     Ok(())
 }
-/// A thread's sidebar row counts the open request cohorts routed to it, so a
-/// transition announces the thread rollup of every project a destination
-/// thread (`cairn://p/KEY/NAME`) belongs to. Destinations that are not a
-/// thread, or name no project this database holds, announce nothing.
 async fn announce_thread_destinations(
     conn: &TrackedConnection,
     destinations: &[String],
@@ -1027,8 +969,6 @@ async fn announce_thread_destinations(
     Ok(())
 }
 
-/// Recomputes each member's state and the cohort's open target from its
-/// active, unsatisfied contributions.
 async fn recompute(conn: &TrackedConnection, cohort: &str, now: i64) -> DbResult<()> {
     let ids = members(conn, cohort).await?;
     let mut target = None;
@@ -1190,9 +1130,6 @@ async fn file_conn(
     let c = &input.contribution;
     let requirements = encode(&c.requirements)?;
     let normalized = encode(&c.normalized_target)?;
-    // What was asked, and which home asked it: each home that files gets a
-    // contribution of its own, so the one it is promised in its reply is the
-    // one the outcome wakes, with its own `answered_by_call`.
     let filing_key = encode(&json!({
         "filing": c.normalized_target.get("filing").cloned().unwrap_or_else(
             || json!({"requirements":c.requirements,"normalized_target":c.normalized_target}),
@@ -1206,14 +1143,10 @@ async fn file_conn(
         let appearance = c.filer_appearance.as_ref().map(encode).transpose()?;
         conn.execute("INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,created_at,owner_uri,answered_by_call,filer_appearance_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15)",
                 params![contribution.clone(),request.clone(),c.origin_uri.clone(),c.run_id.clone(),encode(&c.principal)?,c.wake_destination.clone(),c.rationale.clone(),requirements,c.minimum_target.clone(),normalized,filing_key,now,c.owner_uri.clone(),i64::from(c.answered_by_call),appearance]).await?;
-        // The owner sees what its children ask the operator for as a card,
-        // passively; the filer already holds the filing's reply.
         if !runless(c) {
             enqueue(conn,&request,"reference",Some(&c.owner_uri),json!({"request_id":request,"request_uri":request_uri_conn(conn,&request).await?,"run_id":c.run_id,"origin_uri":c.origin_uri}),now).await?;
         }
     } else {
-        // A redelivered filing whose call holds for the outcome is answered
-        // by that call; an earlier one's held call still is.
         if c.answered_by_call {
             conn.execute(
                 "UPDATE request_requesters SET answered_by_call=1 WHERE id=?1",
@@ -1260,11 +1193,6 @@ async fn file_conn(
         adjustments: Vec::new(),
     })
 }
-/// Files (or joins) a request of a kind Cairn raises itself
-/// ([`RequestKind::filed_by_cairn`]). Its one contribution names no run, and
-/// its origin is also its wake destination and owner, so nothing is told on
-/// filing and its outcome wakes nobody. The same filing again joins the open
-/// request as a duplicate and changes nothing.
 pub async fn file_system_request(
     db: &LocalDb,
     input: &NormalizedRequest,
@@ -1299,14 +1227,6 @@ pub async fn file_system_request(
     })
     .await
 }
-/// Files the `adopt` act of an upstream contribution round an operator
-/// started, with no run behind it. Exactly one shape is admitted: an
-/// `upstream_contribution` whose stored filing is `adopt` for one execution,
-/// keyed to that execution, naming no run, with the operator's appearance
-/// ([`operator_filer`]) and nothing waiting. Where it comes from is read from
-/// storage, not taken from the caller ([`operator_adopt_lineage`]). Nothing is
-/// told on filing and its outcome wakes nobody; the held execution's gate is
-/// what reads it.
 pub async fn file_operator_adopt(
     db: &LocalDb,
     input: &NormalizedRequest,
@@ -1314,8 +1234,6 @@ pub async fn file_operator_adopt(
 ) -> DbResult<FiledOperatorRequest> {
     let c = &input.contribution;
     use cairn_domain::contribution_filing;
-    // The complete frozen filing, in its canonical form: what core reads to
-    // act on the request, so nothing it cannot read is ever admitted.
     let round = contribution_filing::decode(input.target.as_deref())
         .ok()
         .filter(|filing| filing.act == ContributionAct::Adopt && nonblank(&filing.execution_id));
@@ -1455,12 +1373,6 @@ async fn open_for_key(
         None => Ok(None),
     }
 }
-/// What an operator's `adopt` must agree with in storage, read in the
-/// transaction that files it. The PR's reservation is held for this round,
-/// and the issue holding it is the contribution's origin; the owner is that
-/// issue's thread, or the issue when it has none. A round has one operator
-/// adopt: the same filing again joins it, and any other is refused, whatever
-/// origin it names and whether or not the first is still open.
 async fn operator_adopt_lineage(
     conn: &TrackedConnection,
     input: &NormalizedRequest,
@@ -1503,15 +1415,6 @@ async fn operator_adopt_lineage(
     }
     Ok(())
 }
-/// Files a request that holds an address (the request's `target_identity`)
-/// for as long as it is open, accepted or acting: a `create_thread` request
-/// holds its thread's address, a `create_bucket` request its bucket's name in
-/// the owning thread. The same caller filing the same act again gets its
-/// request back, with no new contribution, card or wake; any other filing for
-/// an address already held is refused, naming the request that holds it. The
-/// partial unique indexes `request_one_active_thread_name` and
-/// `request_one_active_bucket_name` are the guarantee; the read here only
-/// chooses which answer to give.
 pub async fn file_address_request(
     db: &LocalDb,
     input: &NormalizedRequest,
@@ -1592,9 +1495,6 @@ async fn address_holder_conn(
         None => Ok(None),
     }
 }
-/// A parent in the request store is checked inside the write transaction.
-/// For a routed store the caller checks its authoritative issue edge just
-/// before entering this transaction; the two stores cannot commit together.
 #[derive(Clone)]
 pub struct WithdrawalParent {
     pub thread_id: String,
@@ -1607,8 +1507,6 @@ pub struct WithdrawalSelection {
     pub contribution_ids: Vec<String>,
     pub attribution: RequestWithdrawal,
     pub parent: Option<WithdrawalParent>,
-    /// A direct filer may settle the exact interrupted, unstarted attempt
-    /// that core checked under the carry gate.
     pub interrupted: Option<InterruptedWithdrawal>,
 }
 
@@ -1624,7 +1522,6 @@ async fn enqueue_withdrawal_notice(
     contribution: &RequestContribution,
     now: i64,
 ) -> DbResult<()> {
-    // No run asked, so no filer is waiting to hear.
     if runless(contribution) {
         return Ok(());
     }
@@ -1655,9 +1552,6 @@ async fn enqueue_withdrawal_notice(
     .await
 }
 
-/// The current attempt of a raw run request that outlived its filing issue's
-/// merge or done, while no machine may have been sent it. Withdrawal compares
-/// it again inside its own transaction, so it is only a precheck here.
 pub async fn retained_unsent_attempt(db: &LocalDb, request: &str) -> DbResult<Option<String>> {
     let request = request.to_owned();
     db.read(move |conn| {
@@ -1703,9 +1597,6 @@ pub async fn withdraw_selected_request(
                 {
                     let by_filer = selection.parent.is_none()
                         && selection.attribution.withdrawer_uri == selection.origin;
-                    // An owning thread may withdraw only a raw request that
-                    // outlived its filing issue's merge or done, and only when
-                    // its child's contribution is all that stands on it.
                     let by_owner = selection.parent.is_some()
                         && retained_unsent_attempt_conn(conn, &request).await?.as_deref()
                             == Some(carry.attempt.id.as_str());
@@ -1755,8 +1646,6 @@ pub async fn withdraw_selected_request(
             let now = attribution.at;
             let encoded = encode(&attribution)?;
             for c in &mut withdrawn {
-                // Retire the deduplication key so a new filing gets a new
-                // contribution without erasing this contribution's outcome.
                 conn.execute("UPDATE request_requesters SET active=0,withdrawal_json=?2,filing_key=id WHERE id=?1",
                     params![c.id.clone(), encoded.clone()]).await?;
                 c.withdrawal = Some(attribution.clone());
@@ -1765,9 +1654,6 @@ pub async fn withdraw_selected_request(
                 }
             }
             if let Some((carry, by_owner)) = interrupted {
-                // The ordinary settlement signals and report go out after
-                // these contributions are inactive. Only the unaffected
-                // filers receive the attempt outcome.
                 let attempt = &carry.attempt;
                 let (receipt, report) = if by_owner {
                     (
@@ -1784,9 +1670,6 @@ pub async fn withdraw_selected_request(
                     fail_unclaimed_request_conn(conn, &attempt.authorization_event_id, &attempt.acceptance, &receipt, report, now).await?;
                 }
                 if by_owner {
-                    // Every contribution is inactive now, so the ordinary
-                    // settlement names nobody. The owner gets the one
-                    // settlement line; passive, since its own call answered.
                     let mut snapshots = Vec::new();
                     for m in &r.member_request_ids {
                         let member = get_conn(conn, m).await?.ok_or_else(|| error("missing withdrawn member"))?;
@@ -1851,11 +1734,6 @@ async fn withdraw_request(
     .await
 }
 
-/// Publish a facts version for an open request at `revision`. A version equal
-/// to the latest in document, unavailability, revision and schema is not
-/// written, and neither is its change event: the core decides materiality,
-/// and this is the last guard against byte-identical writes. Returns the
-/// latest version either way.
 pub async fn refresh_facts(
     db: &LocalDb,
     request: &str,
@@ -2191,8 +2069,6 @@ pub async fn accept_request_with_inputs(
     .await
 }
 
-/// Whether a key's verification (a USB security key's or this Mac's key)
-/// stands behind `appearance`.
 fn key_verified(appearance: &AppearanceSnapshot) -> bool {
     matches!(
         appearance.evidence().verification.method(),
@@ -2201,8 +2077,6 @@ fn key_verified(appearance: &AppearanceSnapshot) -> bool {
     )
 }
 
-/// A security-key appearance is evidence only beside the proof its ceremony
-/// settled, so no path but [`accept_request_with_key_proof`] writes one.
 fn refuse_unsettled_key_verification(appearance: &AppearanceSnapshot) -> DbResult<()> {
     if key_verified(appearance) {
         return Err(error(
@@ -2212,9 +2086,6 @@ fn refuse_unsettled_key_verification(appearance: &AppearanceSnapshot) -> DbResul
     Ok(())
 }
 
-/// Whether `appearance` claims exactly the verification `proof` records: the
-/// same ceremony, key, algorithm and signed projection, proven undelegated over
-/// the authenticated desktop.
 fn key_proof_matches(appearance: &AppearanceSnapshot, proof: &KeyProof) -> bool {
     use super::security_key_ceremonies::ProofKeyAlgorithm;
     use cairn_common::security_key::KeyAlgorithm;
@@ -2248,10 +2119,6 @@ fn key_proof_matches(appearance: &AppearanceSnapshot, proof: &KeyProof) -> bool 
         })
 }
 
-/// A key-verified acceptance: the proof the runner checked and the scope its
-/// ceremony and key belong to. Expiry and the key's last use are judged by
-/// the clock read inside the settling transaction, never a caller's time, so
-/// waiting for the database cannot stretch a ceremony past its deadline.
 #[derive(Debug, Clone)]
 pub struct KeyProofSettlement {
     pub scope: SecurityKeyScope,
@@ -2262,13 +2129,6 @@ fn settlement_now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Accept a request on a verified security-key tap, in one exclusive
-/// transaction: consume the ceremony the card's challenge was issued under,
-/// recheck that it names this request and the facts version shown, recheck the
-/// key is active and apply its counter, write the acceptance exactly as the
-/// generic accept does, and record the proof. Any refusal rolls back all of
-/// it, so a ceremony is consumed only by the acceptance it authorizes, and a
-/// concurrent or replayed completion finds it already consumed.
 pub async fn accept_request_with_key_proof(
     db: &LocalDb,
     a: &RequestAcceptance,
@@ -2343,30 +2203,14 @@ async fn settle_key_proof_conn(
     Ok(attempt)
 }
 
-/// Everything one `secret_slot` supply commits, after the runner has written
-/// the values to the sealed secret store.
 #[derive(Debug, Clone)]
 pub struct SecretSlotSupply {
-    /// The frozen acceptance: the card's revision and facts, the operator and
-    /// the stored slot and binding. Never a value.
     pub acceptance: RequestAcceptance,
-    /// The slot's row as it stands after this supply.
     pub slot: super::secret_slots::SecretSlotRow,
-    /// The standing grant that binds the slot to its consumer.
     pub grant: cairn_common::authorization::AuthorityGrant,
-    /// The presence report the request settles with.
     pub evidence: Value,
 }
 
-/// Settle a `secret_slot` request in one transaction: the slot's row, the
-/// revocation of its previous grant, the new grant, the acceptance journal
-/// event and a settled `done` attempt carrying the presence report.
-///
-/// The previous binding and the new one are never both live: the old grant is
-/// revoked in the same transaction the new one is minted in. The store assigns
-/// the generation, so a supply whose generation is not past the one the
-/// previous grant binds is refused: two concurrent supplies cannot both settle,
-/// and a stale one cannot replace a newer binding.
 pub async fn supply_secret_slot(
     db: &LocalDb,
     supply: &SecretSlotSupply,
@@ -2381,8 +2225,6 @@ pub async fn supply_secret_slot(
     .await
 }
 
-/// The checks every supply passes before its transaction: one standing grant
-/// binding exactly the stored slot.
 fn check_supply(supply: &SecretSlotSupply) -> DbResult<()> {
     use cairn_common::authorization::{AuthorityConstraint, AuthorityLifetime, AuthorityPlace};
     let a = &supply.acceptance;
@@ -2430,12 +2272,6 @@ fn check_supply(supply: &SecretSlotSupply) -> DbResult<()> {
     Ok(())
 }
 
-/// Settle a `secret_slot` supply a security-key tap authorized: everything
-/// [`supply_secret_slot`] commits, plus, in the same transaction, the
-/// ceremony's consumption, the key's counter and the proof. The ceremony must
-/// have been issued for this card's request, facts version, destination,
-/// source and fields; the values themselves were bound by the issued hash,
-/// which the runner checked before writing the store.
 pub async fn supply_secret_slot_with_key_proof(
     db: &LocalDb,
     supply: &SecretSlotSupply,
@@ -2459,9 +2295,6 @@ pub async fn supply_secret_slot_with_key_proof(
             };
             use super::security_key_effect_claims::{self as claims, ClaimOutcome};
             let (a, proof, scope) = (&supply.acceptance, &settlement.proof, &settlement.scope);
-            // The ceremony was consumed, the key checked and its counter
-            // applied by the claim taken before the sealed store was written;
-            // this settles that claim and consumes or advances nothing again.
             let unclaimed = || error("the supply has no open security-key claim to settle");
             let ceremony = ceremony_conn(conn, scope, &proof.ceremony_id)
                 .await?
@@ -2650,9 +2483,6 @@ async fn supply_conn(
         .await?
         .ok_or_else(|| error("supplied request missing"))
 }
-/// The acceptance write an operator's decision and a chain share: membership,
-/// revision and facts pinned to the card, the journal event, the attempt, its
-/// members and the dispatch intent, in the caller's transaction.
 async fn accept_conn(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResult<RequestAttempt> {
     let first = a
         .request_ids
@@ -2713,16 +2543,11 @@ async fn accept_conn(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResul
         a.accepted_at,
     )
     .await?;
-    // An acceptance is not an outcome: the request is merely under way.
     changed_many(conn, &a.request_ids, Told::Nobody, a.accepted_at).await?;
     attempt_conn(conn, &event)
         .await?
         .ok_or_else(|| error("attempt missing"))
 }
-/// Decline an open request at `revision`. With `expected_facts_version`, also
-/// only while its published facts are still that version: refreshing facts
-/// does not advance the request revision, so a decline justified by what the
-/// facts said must compare them in the same transaction.
 #[allow(clippy::too_many_arguments)]
 pub async fn decline_request(
     db: &LocalDb,
@@ -2794,11 +2619,7 @@ async fn checked_record(
         return Err(error("frozen acceptance fields differ from intended act"));
     }
     journal_row_matches(conn, event, expected).await?;
-    // A chained acceptance's authority is its parent, so the parent is proven
-    // again on every checked read: claim, recheck, report and recovery alike.
     chained_provenance(conn, expected).await?;
-    // A carried acceptance's authority is its root operator acceptance, proven
-    // the same way, together with the parent it continues.
     let root = match &expected.carried_from {
         Some(from) => Some(carried_provenance(conn, expected, from).await?),
         None => None,
@@ -2807,16 +2628,6 @@ async fn checked_record(
     checked_membership(conn, a, expected, current).await
 }
 
-/// A key-verified appearance is authority only beside its settled proof,
-/// proven again on every checked read. A chained or carried acceptance
-/// inherits its origin's appearance unchanged (its provenance, checked before
-/// this, proves that), so its proof is the origin's and never its own:
-/// inheritance is not a new touch. The origin is the acceptance whose tap
-/// consumed the ceremony: an operator acceptance itself, a chained child's
-/// parent, or a carried attempt's journal-verified `root` (that root's parent
-/// when the root is chained). Chains are one deep, since a chained
-/// acceptance's parent is always an operator acceptance. The stored proof must
-/// name that origin's attempt and journal event exactly.
 async fn key_proof_provenance(
     conn: &TrackedConnection,
     event: &str,
@@ -2868,11 +2679,6 @@ async fn key_proof_provenance(
     Ok(())
 }
 
-/// Whether the journal row `event` records exactly `expected`, as the
-/// transaction that wrote it would have: the frozen acceptance, its operator
-/// and appearance, the principal and reason its kind of acceptance records,
-/// and the request's scope, audience and moment. Run for every checked
-/// attempt's own event and for a carried attempt's root.
 async fn journal_row_matches(
     conn: &TrackedConnection,
     event: &str,
@@ -2911,8 +2717,6 @@ async fn journal_row_matches(
     Ok(())
 }
 
-/// Whether `a`'s immutable membership is `expected`'s, and with `current`,
-/// whether the attempt still owns every member.
 async fn checked_membership(
     conn: &TrackedConnection,
     a: RequestAttempt,
@@ -2955,11 +2759,6 @@ async fn chained_provenance(conn: &TrackedConnection, a: &RequestAcceptance) -> 
     Ok(())
 }
 
-/// A carried acceptance stands only while its carry row names it, its parent
-/// is the attempt it superseded with the binding it names, and its root is a
-/// verified operator (or chained) acceptance of the same frozen act, by the
-/// same operator, accepted at the moment this acceptance says. Returns that
-/// root as its journal row froze it.
 async fn carried_provenance(
     conn: &TrackedConnection,
     a: &RequestAcceptance,
@@ -3022,10 +2821,6 @@ async fn carried_provenance(
             .ok_or_else(|| refuse("the root journal event froze no acceptance"))?,
     )?;
     drop(rows);
-    // The root's whole journal row, not only the acceptance it froze: its
-    // operator, appearance, principal (with no instrument: an operator's own
-    // act), scope, audience and moment, exactly as the root's own checked
-    // read verifies them.
     journal_row_matches(conn, &from.root_authorization_event_id, &root)
         .await
         .map_err(|_| {
@@ -3052,8 +2847,6 @@ async fn carried_provenance(
     Ok(root)
 }
 
-/// Private retention data, not a second approval. The exact input lifetime is
-/// the lifetime of the unsettled attempt; a carry copies it in that same write.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct HeldRunInputs {
     pub request_id: String,
@@ -3239,7 +3032,6 @@ pub async fn close_unheld_node_scratch(db: &LocalDb, scratch_id: &str, at: i64) 
     }).await
 }
 
-/// An issue-store edge, ordered by its position in the issue's durable history.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct RunRequestResolutionEdge {
     pub generation: i64,
@@ -3253,15 +3045,9 @@ pub enum RunRequestResolution {
     Merged,
     Done,
     Closed,
-    /// The filing issue's row is gone. Never journaled on an issue: it is
-    /// applied once, when the owning store no longer has the issue, and is
-    /// final for every request the issue filed whatever its generation, since
-    /// a deleted issue cannot reopen.
     Deleted,
 }
 
-/// Reconcile a frozen filing issue's committed edges. The attempt's grant
-/// marker, not its claim or in-memory queue standing, controls settlement.
 pub async fn reconcile_run_request_resolution(
     db: &LocalDb,
     issue_uri: &str,
@@ -3342,9 +3128,8 @@ pub async fn reconcile_run_request_resolution(
                 if attempt_granted_conn(conn, &a.id).await? {
                     continue;
                 }
-                // Older ledgers could record an approval after resolution.
-                // Only a strictly earlier edge establishes that ordering for
-                // them; the historical timestamps have second precision.
+                // WHY: older ledgers could record an approval after resolution, and their
+                // timestamps have second precision, so only a strictly earlier edge orders them.
                 if generation.is_none() && first.at < a.acceptance.accepted_at {
                     finish_resolved_run_request(conn, &r, Some(a), first, true, now).await?;
                     cancelled.push(a.id.clone());
@@ -3480,9 +3265,6 @@ async fn finish_resolved_run_request(
     changed_many(conn, &r.member_request_ids, Told::Settled, now).await
 }
 
-/// Record that `attempt`'s act is about to be sent to a machine, under the
-/// claim that holds it. Written before the send, so `granted_at IS NULL`
-/// proves no machine was ever sent the act.
 pub async fn mark_attempt_granted(
     db: &LocalDb,
     attempt: &str,
@@ -3544,8 +3326,6 @@ pub async fn mark_attempt_granted_for_issue(
     .await
 }
 
-/// Take back a mark whose send never happened. Only the mark written at
-/// `granted_at` under this claim is cleared.
 pub async fn clear_attempt_granted(
     db: &LocalDb,
     attempt: &str,
@@ -3567,7 +3347,6 @@ pub async fn clear_attempt_granted(
     .await
 }
 
-/// Whether any machine may have been sent `attempt`'s act.
 pub async fn attempt_granted(db: &LocalDb, attempt: &str) -> DbResult<bool> {
     let attempt = attempt.to_string();
     db.read(move |conn| {
@@ -3587,21 +3366,14 @@ async fn attempt_granted_conn(conn: &TrackedConnection, attempt: &str) -> DbResu
     .is_some())
 }
 
-/// One unsettled `fenced_command` attempt accepted for an executor, as a
-/// rebuild's relaunch reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsettledFencedAct {
     pub attempt_id: String,
-    /// Its first member request's `cairn://requests/N`.
     pub request_uri: String,
-    /// When its act was marked sent to the machine (Unix ms), if it was.
     pub granted_at: Option<i64>,
     pub timeout_ms: i64,
 }
 
-/// Every unsettled `fenced_command` attempt, raw or `lands`, accepted for
-/// `executor_id`, whatever state its request shows: no page bound, so no
-/// number of other requests can hide one.
 pub async fn unsettled_operator_acts_on(
     db: &LocalDb,
     executor_id: &str,
@@ -3635,7 +3407,6 @@ pub async fn unsettled_operator_acts_on(
     .await
 }
 
-/// When `attempt`'s act was marked sent to a machine (Unix ms), if it was.
 pub async fn attempt_granted_at(db: &LocalDb, attempt: &str) -> DbResult<Option<i64>> {
     let attempt = attempt.to_string();
     db.read(move |conn| {
@@ -3653,9 +3424,6 @@ pub async fn attempt_granted_at(db: &LocalDb, attempt: &str) -> DbResult<Option<
     .await
 }
 
-/// `fenced_command` attempts written before `before` (seconds: accepted, or
-/// carried, before this boot), unsettled, and never sent to a machine: the
-/// acceptances a runner restart may carry.
 pub async fn carry_candidates(db: &LocalDb, before: i64) -> DbResult<Vec<RequestAttempt>> {
     db.read(move |conn| {
         Box::pin(async move {
@@ -3675,13 +3443,6 @@ pub async fn carry_candidates(db: &LocalDb, before: i64) -> DbResult<Vec<Request
     .await
 }
 
-/// Supersede `parent`, which a runner restart interrupted before any machine
-/// was sent its act, with `child`: the runner's acceptance of the same act
-/// bound to the facts measured now (`child.carried_from` names the parent and
-/// the root). One transaction settles the parent as cancelled without
-/// reopening its requests, journals the child, records the carry (at most one
-/// per parent), and queues the child's dispatch. `claim` is the parent's
-/// consumer claim, or `None` for a parent never claimed.
 pub async fn carry_attempt(
     db: &LocalDb,
     claim: Option<&str>,
@@ -3804,7 +3565,6 @@ pub async fn carry_attempt(
                 now,
             )
             .await?;
-            // A carry is not an outcome: the request is still under way.
             changed_many(conn, &child.request_ids, Told::Nobody, now).await?;
             attempt_conn(conn, &event)
                 .await?
@@ -3909,8 +3669,6 @@ async fn reopen(conn: &TrackedConnection, a: &RequestAttempt, now: i64) -> DbRes
     }
     recompute(conn, &cohort, now).await
 }
-/// A terminal consumer result reopens only after the caller has positively
-/// settled/fenced the physical actor. Unknown liveness retains the acting fence.
 #[allow(clippy::too_many_arguments)]
 pub async fn report_request(
     db: &LocalDb,
@@ -3944,10 +3702,6 @@ pub async fn report_request(
     })
     .await
 }
-/// [`report_request`] inside the caller's exclusive transaction, for a
-/// consumer whose effect commits in that same transaction: the effect and its
-/// settled report then commit together or not at all, so a restart finds the
-/// attempt either still acting with no effect or done with it.
 #[allow(clippy::too_many_arguments)]
 pub async fn report_request_conn(
     conn: &TrackedConnection,
@@ -4037,8 +3791,6 @@ pub async fn report_request_conn(
     if settled {
         wake_pending_chains(conn, a.acceptance.kind, now).await?;
     }
-    // An attempt's outcome is told once: settling an unsettled
-    // failure later is the same outcome, not another.
     let told = if a.outcome.is_some() {
         Told::Nobody
     } else {
@@ -4056,9 +3808,6 @@ pub async fn report_request_conn(
         .await?
         .ok_or_else(|| error("missing attempt"))
 }
-/// Queue work a `create_thread` birth leaves for after its commit (the
-/// channel surface, the insert announcement, the opening message), inside the
-/// birth's own transaction, so it is delivered exactly when the thread exists.
 pub async fn enqueue_thread_birth_conn(
     conn: &TrackedConnection,
     request: &str,
@@ -4067,9 +3816,6 @@ pub async fn enqueue_thread_birth_conn(
 ) -> DbResult<()> {
     enqueue(conn, request, "thread_birth", None, payload, now).await
 }
-/// Records `attempt` as what satisfied `contributions` of `request` and what
-/// fulfilled the request, so `recompute` reads a finished request's
-/// contributions as satisfied rather than open.
 async fn record_fulfillment(
     conn: &TrackedConnection,
     attempt: &str,
@@ -4098,12 +3844,6 @@ pub async fn request_gate_state(db: &LocalDb, request: &str) -> DbResult<Option<
         rows.next().await?.map(|r|Ok(RequestGateState {state:word(&r.text(0)?)?,accepted:r.i64(1)?!=0})).transpose()
     }) }).await
 }
-/// A call that held for a contribution's outcome could not park or was
-/// abandoned. Clear only its delivery claim (old parked rows identify the
-/// filer by home). If the contribution has already been withdrawn or the
-/// request settled past the call's baseline, enqueue its notice or wake now.
-/// Settlement and handback share the flag in one transaction: either order
-/// delivers once, and replay finds nothing left to hand back.
 pub async fn hand_back_to_wake(
     db: &LocalDb,
     request: &str,
@@ -4136,8 +3876,6 @@ pub async fn hand_back_to_wake(
     })
     .await
 }
-/// [`hand_back_to_wake`] inside the caller's write transaction, for a caller
-/// that ends the holding call in the same write (a Stop cancelling its waits).
 pub async fn hand_back_to_wake_conn(
     conn: &TrackedConnection,
     request: &str,
@@ -4165,8 +3903,8 @@ pub async fn hand_back_to_wake_conn(
         )
         .await?;
         handed_back = true;
-        // If withdrawal committed while the call owned delivery, it left no
-        // passive notice. Write that notice in the same transaction as handback.
+        // WHY: a withdrawal that committed while the call owned delivery left no passive
+        // notice, so handback must write it in the same transaction.
         if contribution.withdrawal.is_some() {
             enqueue_withdrawal_notice(conn, &r, contribution, now).await?;
         } else {
@@ -4209,7 +3947,6 @@ pub async fn record_outbox_failure(
         conn.execute("UPDATE request_outbox SET last_attempt_at=?2,last_error=?3 WHERE id=?1 AND delivered_at IS NULL",params![item,now,message]).await?;Ok(())
     }) }).await
 }
-/// Small bounded maintenance pages; accepted facts and undelivered intents survive.
 pub async fn prune(db: &LocalDb, now: i64) -> DbResult<()> {
     db.write(|conn|Box::pin(async move {
         let mut rows=conn.query("SELECT f.rowid FROM request_facts f WHERE NOT EXISTS(SELECT 1 FROM request_attempts a WHERE a.cohort_id=f.cohort_id AND json_extract(a.acceptance_json,'$.facts_version')=f.version) AND (SELECT COUNT(*) FROM request_facts newer WHERE newer.cohort_id=f.cohort_id AND newer.version>f.version)>=8 LIMIT 200",()).await?;
@@ -4222,8 +3959,6 @@ pub async fn prune(db: &LocalDb, now: i64) -> DbResult<()> {
     })).await
 }
 
-/// Consumes an acceptance refused by a live pre-dispatch check. This path is
-/// legal only before a consumer claim exists, so no physical actor needs fencing.
 pub async fn fail_unclaimed_request(
     db: &LocalDb,
     event: &str,
@@ -4302,9 +4037,6 @@ async fn fail_unclaimed_request_conn(
         .ok_or_else(|| error("attempt missing"))
 }
 
-/// Attempts of one kind whose consumer claim exists but whose effect is not
-/// positively settled: acting, or failed without settlement. A consumer
-/// reconciles these after a restart; it never replays them.
 pub async fn unresolved_claims(db: &LocalDb, kind: RequestKind) -> DbResult<Vec<RequestAttempt>> {
     let kind = kind.as_str().to_string();
     db.read(move |conn| {
@@ -4332,8 +4064,6 @@ pub enum DispatchDisposition {
     Complete,
     Unresolved,
 }
-/// Checked historical disposition permits outbox acknowledgement after a crash
-/// between a terminal report and acknowledgement, but never retries an actor.
 pub async fn dispatch_disposition(db: &LocalDb, event: &str) -> DbResult<DispatchDisposition> {
     let event_owned = event.to_string();
 
@@ -4367,7 +4097,6 @@ pub async fn dispatch_disposition(db: &LocalDb, event: &str) -> DbResult<Dispatc
     .await
 }
 
-/// A request attempt by its id.
 pub async fn get_attempt(db: &LocalDb, attempt: &str) -> DbResult<Option<RequestAttempt>> {
     let attempt = attempt.to_string();
     db.read(move |conn| {
@@ -4385,8 +4114,6 @@ pub async fn get_attempt(db: &LocalDb, attempt: &str) -> DbResult<Option<Request
     .await
 }
 
-/// Whether any attempt of `kind` is accepted, acting, or failed without
-/// settlement: an actor that may still be running.
 pub async fn kind_has_unresolved_attempt(db: &LocalDb, kind: RequestKind) -> DbResult<bool> {
     let kind = kind.as_str().to_string();
     db.read(move |conn| {
@@ -4404,8 +4131,6 @@ pub async fn kind_has_unresolved_attempt(db: &LocalDb, kind: RequestKind) -> DbR
     .await
 }
 
-/// The settled `Done` attempts of `kind` whose report was stored at or after
-/// `since`, newest first, each with the commit its report names as built.
 pub async fn done_attempts_since(
     db: &LocalDb,
     kind: RequestKind,
@@ -4438,47 +4163,31 @@ pub async fn done_attempts_since(
     .await
 }
 
-/// How long after a parent's verified `Done` report its chain may still write
-/// the chained acceptance. Past it, the chained request is an ordinary card.
 pub const CHAIN_WINDOW_MS: i64 = 30 * 60 * 1000;
 
 pub use cairn_common::requests::{ChainKind, ChainState};
 
-/// One element of a parent attempt's `then`: a chain into the request of that
-/// kind, or into the publication it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestChain {
     pub parent_attempt_id: String,
-    /// The element's index in the parent's `then`.
     pub ordinal: u32,
     pub kind: ChainKind,
-    /// The commit the parent's verified report landed.
     pub commit: String,
     pub deadline_unix_ms: i64,
     pub state: ChainState,
     pub child_request_id: Option<String>,
     pub child_attempt_id: Option<String>,
-    /// The publication a publication chain started.
     pub child_uri: Option<String>,
     pub refusal: Option<String>,
-    /// The parent requesters' wake destinations, one chained contribution each.
     pub wake_destinations: Vec<String>,
     pub created_at: i64,
 }
 
-/// How a pending chain ends without a chained acceptance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainSettlement {
     Refused(String),
-    /// An attempt of the chained kind, already acting when the chain was
-    /// written, finished `Done` on a commit containing the chain's.
-    Satisfied {
-        attempt_id: String,
-    },
-    /// A publication chain started its publication, at this address.
-    Started {
-        child_uri: String,
-    },
+    Satisfied { attempt_id: String },
+    Started { child_uri: String },
 }
 
 const CHAIN_COLUMNS: &str = "parent_attempt_id,ordinal,kind,commit_id,deadline_unix_ms,state,child_request_id,child_attempt_id,child_uri,refusal,wake_destinations_json,created_at";
@@ -4514,7 +4223,6 @@ async fn chain_conn(
     rows.next().await?.as_ref().map(chain_row).transpose()
 }
 
-/// Every chain one parent attempt started, in its `then` order.
 async fn chains_conn(conn: &TrackedConnection, parent: &str) -> DbResult<Vec<RequestChain>> {
     let mut rows = conn
         .query(
@@ -4529,8 +4237,6 @@ async fn chains_conn(conn: &TrackedConnection, parent: &str) -> DbResult<Vec<Req
     Ok(out)
 }
 
-/// The parent's chain that files and accepts requests of `kind`. A `then`
-/// names each kind at most once (config validation), so there is one.
 async fn request_chain_conn(
     conn: &TrackedConnection,
     parent: &str,
@@ -4560,7 +4266,6 @@ pub async fn get_chains(db: &LocalDb, parent: &str) -> DbResult<Vec<RequestChain
     .await
 }
 
-/// What an acceptance's bound act chains into, in its `then` order.
 fn chained_kinds(a: &RequestAcceptance) -> Vec<ChainKind> {
     if a.kind != RequestKind::FencedCommand {
         return vec![];
@@ -4577,7 +4282,6 @@ fn chain_wake(parent: &str, ordinal: u32) -> Value {
     json!({"parent_attempt_id": parent, "ordinal": ordinal})
 }
 
-/// The commit an attempt's settled `Done` receipt names as built.
 async fn receipt_commit(conn: &TrackedConnection, attempt: &str) -> DbResult<Option<String>> {
     let mut rows = conn
         .query(
@@ -4586,8 +4290,6 @@ async fn receipt_commit(conn: &TrackedConnection, attempt: &str) -> DbResult<Opt
         )
         .await?;
     while let Some(r) = rows.next().await? {
-        // A pre-dispatch refusal stores its bare report, not this wire; it is
-        // never a success, so it is skipped rather than read.
         let Ok(wire) = serde_json::from_str::<ReportReceiptWire>(&r.text(0)?) else {
             continue;
         };
@@ -4602,10 +4304,6 @@ async fn receipt_commit(conn: &TrackedConnection, attempt: &str) -> DbResult<Opt
     Ok(None)
 }
 
-/// Everything a chained acceptance's authority rests on that its parent
-/// holds: the parent's operator journal event and frozen binding, a bound act
-/// naming this kind as `then`, a policy covering this kind's, the same
-/// operator attribution, and a settled `Done` receipt naming the candidate.
 async fn parent_provenance(
     conn: &TrackedConnection,
     a: &RequestAcceptance,
@@ -4675,12 +4373,6 @@ async fn parent_provenance(
     Ok(())
 }
 
-/// A parent act whose bound declaration names `then` yields one chain per
-/// element here, inside the transaction that stores its verified `Done`
-/// report. The table holds one row per (parent attempt, element) and one per
-/// (kind, commit), so a second `Done` on a commit that already chained writes
-/// nothing: the retry of a chain is its ordinary card or declared act, never
-/// a second chain.
 async fn record_chain(
     conn: &TrackedConnection,
     a: &RequestAttempt,
@@ -4735,8 +4427,6 @@ async fn record_chain(
     Ok(())
 }
 
-/// A settled attempt of a kind a pending chain names may have built that
-/// chain's commit, or freed the kind for the chained acceptance: wake each.
 async fn wake_pending_chains(
     conn: &TrackedConnection,
     kind: RequestKind,
@@ -4768,10 +4458,6 @@ async fn wake_pending_chains(
     Ok(())
 }
 
-/// Wakes each pending chain whose window has closed and that has no chain
-/// intent awaiting delivery. A chain waiting on an attempt that never settles
-/// has no other wake, and its refusal is what hands the card back to the
-/// operator. Returns how many chains were woken.
 pub async fn wake_expired_chains(db: &LocalDb, now_ms: i64, now: i64) -> DbResult<usize> {
     db.write(move |conn| {
         Box::pin(async move {
@@ -4797,13 +4483,6 @@ pub async fn wake_expired_chains(db: &LocalDb, now_ms: i64, now: i64) -> DbResul
     .await
 }
 
-/// Files a pending chain's request once. Each wake destination among the
-/// parent's requesters gets one contribution requiring exactly the chain's
-/// commit, under the one origin only this primitive writes: the parent
-/// request's own address. The child request is recorded on the chain row in
-/// the same transaction, so a replay after a crash returns it and files
-/// nothing more. `input` supplies the kind's identity, coalescing key and
-/// rationale; the store sets everything the chain row and the parent decide.
 pub async fn file_chained_request(
     db: &LocalDb,
     parent: &str,
@@ -4854,8 +4533,6 @@ pub async fn file_chained_request(
                 c.origin_uri = origin.clone();
                 c.wake_destination = destination.clone();
                 c.owner_uri = asker.owner_uri.clone();
-                // The parent's outcome answered any held call; the chained
-                // request's own outcome is news the filer is woken with.
                 c.answered_by_call = false;
                 c.run_id = asker.run_id.clone();
                 c.principal = asker.principal.clone();
@@ -4897,11 +4574,6 @@ pub async fn file_chained_request(
     .await
 }
 
-/// Ends a pending chain without a chained acceptance, and wakes whoever its
-/// end concerns: the chained request's askers, or the parent's when nothing
-/// was filed. A satisfied chain marks its own contributions satisfied by the
-/// attempt that built the commit, so its card closes rather than asking again;
-/// a started publication chain records the publication's address.
 pub async fn settle_chain(
     db: &LocalDb,
     parent: &str,
@@ -5015,15 +4687,6 @@ pub async fn settle_chain(
     .await
 }
 
-/// Writes the acceptance a chain derives from its parent's verified report,
-/// in one transaction with its journal event and the chain row's `accepted`
-/// state. Refuses unless the parent attempt is done with a receipt naming
-/// this commit, its bound act names this kind as `then`, its policy covers
-/// this kind's, the operator attribution is the parent's, and the chain is
-/// pending, inside its window, and names this kind, commit and request.
-/// Whether every active contribution is contained in the commit is a
-/// consumer's question: the caller answers it against the card at
-/// `a.revision`, which this transaction pins.
 pub async fn accept_chained_request(
     db: &LocalDb,
     a: &RequestAcceptance,
@@ -5084,8 +4747,6 @@ struct ReportReceiptWire {
     settled: bool,
 }
 
-/// A redelivered receipt is effect-free only when it carries exactly the bytes
-/// the first delivery committed.
 fn frozen_receipt_matches(
     wire: &str,
     outcome: &RequestAttemptOutcome,
@@ -5252,10 +4913,6 @@ mod tests {
         c.requirements = RequestRequirements::default();
         filing
     }
-    /// A request Cairn files itself tells nobody when it is filed or when it
-    /// settles, by acceptance and report or by decline: its card is the whole
-    /// conversation. The same filing again joins it, and an agent-attributed
-    /// or agent-filed kind is refused.
     #[tokio::test]
     async fn a_cairn_filed_request_tells_nobody_and_joins_itself() {
         let db = db().await;
@@ -5318,8 +4975,6 @@ mod tests {
             .collect();
         assert!(told.is_empty(), "{told:?}");
     }
-    /// This install's machine over the desktop transport, verified by
-    /// `credential`.
     fn desktop(credential: &str) -> (PrincipalRef, AppearanceSnapshot) {
         let principal = PrincipalRef::Machine {
             device_id: "test-install".into(),
@@ -5351,8 +5006,6 @@ mod tests {
             AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap(),
         )
     }
-    /// The `adopt` of round `execution`, filed by the desktop operator from
-    /// its issue.
     fn operator_adopt(execution: &str) -> NormalizedRequest {
         let target = cairn_domain::contribution_filing::encode(
             &cairn_domain::contribution_filing::ContributionFiling {
@@ -5387,7 +5040,6 @@ mod tests {
                 run_id: String::new(),
                 principal,
                 wake_destination: origin.into(),
-                // Issue 1 has no thread, so it owns its own filing.
                 owner_uri: origin.into(),
                 answered_by_call: false,
                 rationale: "Adopt the PR for this round".into(),
@@ -5406,8 +5058,6 @@ mod tests {
             },
         }
     }
-    /// PR `c` of project `omlx`, reserved by issue 1 for round `execution`
-    /// (and for no earlier round).
     async fn reserve(db: &LocalDb, execution: &str) {
         db.execute_script(
             "INSERT OR IGNORE INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1);
@@ -5450,12 +5100,6 @@ mod tests {
             .filter(|item| item.kind == "wake" || item.kind == "reference")
             .collect()
     }
-    /// An operator files exactly one shape with no run: a round's `adopt`,
-    /// under its own verified desktop or operator appearance, from its issue.
-    /// The appearance is stored, so the card tells it from Cairn's own
-    /// runless requests, whose principal is the same machine. The run and
-    /// Cairn paths refuse an appearance, and a run's filing still needs its
-    /// run. Nothing is told when it is filed, withdrawn or settled.
     #[tokio::test]
     async fn an_operator_files_only_a_runless_adopt_under_its_own_appearance() {
         let db = db().await;
@@ -5487,7 +5131,6 @@ mod tests {
         let mut rekeyed = operator_adopt("e1");
         rekeyed.coalescing_key = Some("upstream_contribution:adopt:e2".into());
         refusals.push(("another round's key", rekeyed));
-        // Core could not read either of these to act on the request.
         let mut incomplete = operator_adopt("e1");
         incomplete.target = Some(
             json!({"act": "adopt", "projectId": "p", "executionId": "e1",
@@ -5498,7 +5141,6 @@ mod tests {
         let mut noncanonical = operator_adopt("e1");
         noncanonical.target = Some(format!(" {}", noncanonical.target.unwrap()));
         refusals.push(("a noncanonical filing", noncanonical));
-        // Where it comes from is read from storage, not taken from the caller.
         refusals.push(("a round its PR is not reserved for", operator_adopt("e9")));
         let mut other_issue = operator_adopt("e1");
         other_issue.contribution.origin_uri = cairn_uri::build_issue_uri("omlx", 2);
@@ -5528,8 +5170,6 @@ mod tests {
             asker.filer_appearance,
             operator_adopt("e1").contribution.filer_appearance
         );
-        // One operator adopt per round: the same filing joins it, and a
-        // different one is refused rather than becoming a second contribution.
         let again = file_operator_adopt(&db, &operator_adopt("e1"), 2)
             .await
             .unwrap();
@@ -5539,7 +5179,6 @@ mod tests {
         assert!(file_operator_adopt(&db, &reworded, 2).await.is_err());
         let stored = get_request(&db, &filed.request.id).await.unwrap().unwrap();
         assert_eq!(stored.requesters.len(), 1);
-        // Cairn's own request names the same machine and stores no appearance.
         let cairn = file_system_request(&db, &cairn_filed(), 3).await.unwrap();
         let [own] = cairn.request.requesters.as_slice() else {
             panic!("one contribution");
@@ -5547,7 +5186,6 @@ mod tests {
         assert_eq!(own.principal, asker.principal);
         assert_eq!(own.filer_appearance, None);
 
-        // The other paths refuse an appearance, and a run's filing its blank run.
         let mut appeared = cairn_filed();
         appeared.contribution.filer_appearance = asker.filer_appearance.clone();
         assert!(file_system_request(&db, &appeared, 4).await.is_err());
@@ -5562,7 +5200,6 @@ mod tests {
             .await
             .is_err());
 
-        // Withdrawn by its issue, and a second round's declined: nobody told.
         withdraw_selected_request(
             &db,
             &filed.request.id,
@@ -5581,7 +5218,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // A withdrawn round is not filed again: a new round mints a new id.
         assert!(file_operator_adopt(&db, &operator_adopt("e1"), 6)
             .await
             .is_err());
@@ -5886,13 +5522,6 @@ mod tests {
             "{kinds:?}"
         );
     }
-    /// A contribution's stored appearance is attribution, never authority. In
-    /// this store its field and column (both spelled `filer_appearance`, a
-    /// name nothing else carries) are touched only where contributions are
-    /// read and written and by the filing doors that admit or refuse it;
-    /// acceptance, claim, settlement, release and withdrawal never name it,
-    /// whatever their bindings are called. Outside the store the same holds
-    /// by `source_structure`'s scan.
     #[test]
     fn the_filers_appearance_decides_nothing_past_filing() {
         fn word_at(source: &str, needle: &str) -> bool {
@@ -5905,7 +5534,6 @@ mod tests {
         }
         let source = include_str!("requests.rs");
         let body = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
-        // Split into top-level items, each named by its first line.
         let mut items: Vec<(String, String)> = Vec::new();
         for line in body.lines() {
             let opens = ["fn ", "async fn ", "pub fn ", "pub async fn "]
@@ -6509,14 +6137,9 @@ mod tests {
             .all(|c| c.active && c.withdrawal.is_none()));
     }
 
-    /// An owning thread may withdraw only a retained raw run request, and only
-    /// before the grant marker: of the grant and the withdrawal, the first to
-    /// commit wins and the other changes nothing.
     #[tokio::test]
     async fn owner_withdrawal_of_a_retained_request_races_the_grant() {
         const ISSUE: &str = "cairn://p/cairn/1";
-        /// A raw act its issue's builder filed, accepted and claimed, as
-        /// resolution reconciliation leaves it (`retained`) or not.
         async fn claimed_retained(db: &LocalDb, retained: bool) -> (String, RequestAttempt) {
             let mut act = chain::declared_then(None);
             act.declaration = None;
@@ -6579,7 +6202,6 @@ mod tests {
             }
         }
 
-        // Not retained: an accepted act stays out of a parent's reach.
         let db = db().await;
         let (id, attempt) = claimed_retained(&db, false).await;
         let r = get_request(&db, &id).await.unwrap().unwrap();
@@ -6589,7 +6211,6 @@ mod tests {
             .is_err());
         assert_eq!(count(&db, "request_outbox").await, before);
 
-        // The grant commits first: nothing is withdrawn.
         let db = super::super::migrated_test_db("granted.db").await;
         let (id, attempt) = claimed_retained(&db, true).await;
         let r = get_request(&db, &id).await.unwrap().unwrap();
@@ -6614,8 +6235,6 @@ mod tests {
             .iter()
             .all(|c| c.active && c.withdrawal.is_none()));
 
-        // The withdrawal commits first: the grant is refused and the owner
-        // gets one passive settlement line.
         let db = super::super::migrated_test_db("withdrawn.db").await;
         let (id, attempt) = claimed_retained(&db, true).await;
         let r = get_request(&db, &id).await.unwrap().unwrap();
@@ -6643,7 +6262,6 @@ mod tests {
             Some("cairn://p/cairn/devops")
         );
         assert_eq!(lines[0].payload["requests"][0]["state"], "failed");
-        // Replaying the edge neither reopens the request nor notices it again.
         reconcile_run_request_resolution(&db, ISSUE, &merged(), 11)
             .await
             .unwrap();
@@ -6765,9 +6383,6 @@ mod tests {
                 .is_err()
         );
     }
-    /// Two filings of one ask join one request, and two dispatchers claiming
-    /// its acceptance get one claim. Looped, from OS threads, on a fresh
-    /// database each round so every round files and claims from scratch.
     #[test]
     fn concurrent_filing_and_claims_have_one_winner() {
         let runtime = super::super::race_runtime();
@@ -7504,7 +7119,6 @@ mod tests {
                     .state,
                 RequestState::Failed
             );
-            // Exact receipt replay precedes the guard and remains effect-free.
             let replay = report_request(
                 &db,
                 &a.attempt_id,
@@ -7755,7 +7369,6 @@ mod tests {
         .await
         .unwrap()
     }
-    /// Every row of `table`, hashed column by column in id order, and the count.
     async fn table_digest(db: &LocalDb, table: &str) -> (usize, Vec<u8>) {
         use sha2::{Digest, Sha256};
         let columns = db
@@ -7783,14 +7396,8 @@ mod tests {
         .unwrap()
     }
 
-    /// The create_thread migration rebuilds the request tables and the outbox
-    /// under a store that already holds requests: open, accepted with a claim
-    /// still acting, and declined. Every row survives as it was, the retention
-    /// and decline triggers still hold, and the new kind, its one-live-request
-    /// index and the `thread_birth` intent are admitted.
-    // These historical migration fixtures use today's request writers to seed
-    // old request tables. Supply the unrelated wake column without changing
-    // the request outbox schema that the migrations under test operate on.
+    // WHY: the migration fixtures seed old request tables with today's writers, which need
+    // this wake column; the request outbox schema under test must stay as it was.
     async fn add_settlement_watch_column(db: &LocalDb) {
         db.exclusive(|conn| {
             Box::pin(async move {
@@ -7816,8 +7423,8 @@ mod tests {
             .iter()
             .find(|m| m.name() == "create_thread_requests")
             .unwrap();
-        // Current request transactions use columns added by these later
-        // additive migrations, so apply them before inserting the fixtures.
+        // WHY: today's request writers need columns from these later additive migrations, so
+        // they are applied before the fixtures are inserted.
         let early = |m: &&crate::storage::Migration| {
             m.name().ends_with("authorization_events_slot_use")
                 || m.name().ends_with("request_contribution_withdrawal")
@@ -7920,7 +7527,6 @@ mod tests {
         thread.target_identity = "create_thread:p:-:latency".into();
         thread.coalescing_key = Some("create_thread:p:-:latency".into());
         let filed = file_address_request(&db, &thread, 6).await.unwrap();
-        // Restore the historical schema so the real migration adds the column.
         db.execute(
             "ALTER TABLE wake_subscriptions DROP COLUMN request_settlement_key",
             (),
@@ -8111,8 +7717,6 @@ mod tests {
             }
         }
 
-        /// A declared fenced act filed by `origin`, accepted, claimed and
-        /// reported `Done` on `commit` at time 5.
         pub(super) async fn landed_parent(
             db: &LocalDb,
             origin: &str,
@@ -8134,8 +7738,6 @@ mod tests {
             a
         }
 
-        /// The acceptance of a declared fenced act filed by `origin`, as the
-        /// operator would accept it.
         pub(super) async fn declared_parent(
             db: &LocalDb,
             origin: &str,
@@ -8205,8 +7807,6 @@ mod tests {
             a
         }
 
-        /// `a`, accepted as `attempt`, claimed and reported `Done` on
-        /// `commit` at time 5.
         pub(super) async fn land(
             db: &LocalDb,
             a: &RequestAcceptance,
@@ -8244,8 +7844,6 @@ mod tests {
                 .authorization_event_id
         }
 
-        /// The chained acceptance for `child` that `accept_chained_request`
-        /// takes, at time 7.
         pub(super) async fn chained(
             db: &LocalDb,
             parent: &RequestAcceptance,
@@ -8316,8 +7914,6 @@ mod tests {
                 ]
             );
 
-            // A publication chain files no request and is never satisfied by
-            // an attempt; it settles with the publication it started.
             assert!(
                 file_chained_request(&db, &parent.attempt_id, 1, &rebuild_input(), 6)
                     .await
@@ -8350,8 +7946,6 @@ mod tests {
                 started.child_uri.as_deref(),
                 Some("cairn://p/cairn/publish/pub-1")
             );
-            // The rebuild is independent: it is still pending, and files its
-            // card under its own ordinal.
             let rebuild = get_chain(&db, &parent.attempt_id, 0)
                 .await
                 .unwrap()
@@ -8419,14 +8013,11 @@ mod tests {
                 .await;
             assert!(duplicate.is_err(), "a second row for one parent");
 
-            // A re-accept after Inconclusive, or recovery's adoption, reports
-            // Done on the same landed commit under another attempt: no row.
             let again = landed_parent(&db, "b", Some(RequestKind::Rebuild), &landed()).await;
             assert!(get_chain(&db, &again.attempt_id, 0)
                 .await
                 .unwrap()
                 .is_none());
-            // An act that names no `then` chains nothing.
             let plain = landed_parent(&db, "c", None, &"9".repeat(40)).await;
             assert!(get_chain(&db, &plain.attempt_id, 0)
                 .await
@@ -8473,7 +8064,6 @@ mod tests {
             let child = file_chained_request(&db, &parent.attempt_id, 0, &rebuild_input(), 6)
                 .await
                 .unwrap();
-            // A crash between filing and acceptance replays from the row.
             let replay = file_chained_request(&db, &parent.attempt_id, 0, &rebuild_input(), 6)
                 .await
                 .unwrap();
@@ -8487,7 +8077,6 @@ mod tests {
                 .unwrap();
             assert_eq!(ask.requirements.commits, [landed()]);
             assert_eq!(ask.wake_destination, DESTINATION);
-            // The parent's read links the chained card by its address.
             let parent_card = get_request(&db, &parent.request_ids[0])
                 .await
                 .unwrap()
@@ -8509,7 +8098,6 @@ mod tests {
                 }]
             );
             assert!(card.chains.is_empty(), "the child started no chain");
-            // Filing hands the parent's requester a reference to the card.
             assert!(pending_outbox(&db, 200).await.unwrap().iter().any(|o| {
                 o.kind == "reference"
                     && o.request_id == child
@@ -8528,8 +8116,6 @@ mod tests {
             let mut late = good.clone();
             late.accepted_at = (5_000 + CHAIN_WINDOW_MS) / 1000;
             refused.push(accept_chained_request(&db, &late).await.unwrap_err());
-            // The same principal, appearing at another moment: still not the
-            // parent's attribution.
             let mut other_operator = good.clone();
             other_operator.appearance = {
                 let a = &parent.appearance;
@@ -8597,8 +8183,6 @@ mod tests {
             assert!(outbox
                 .iter()
                 .any(|o| o.kind == "dispatch" && o.request_id == child));
-            // The chained contribution routes the child's outcome to the
-            // parent's requester, and an acceptance is not an outcome.
             assert!(!outbox
                 .iter()
                 .any(|o| o.kind == "wake" && o.request_id == child));
@@ -8611,7 +8195,6 @@ mod tests {
             recheck_request(&db, &event, &good, "child-claim")
                 .await
                 .unwrap();
-            // Every checked read re-proves the chain row, not only the write.
             db.write(|c| {
                 Box::pin(async move {
                     c.execute("UPDATE request_chains SET child_attempt_id='other'", ())
@@ -8666,9 +8249,6 @@ mod tests {
             );
         }
 
-        /// A chained acceptance journaled without `accept_chained_request`'s
-        /// checks, then the chain row marked accepted for it, as a forged or
-        /// corrupted store would hold it.
         async fn forged(
             db: &LocalDb,
             forge: impl FnOnce(&mut RequestAcceptance, &str),
@@ -8748,9 +8328,8 @@ mod tests {
             .iter()
             .find(|m| m.name() == "drop_bump_version_requests")
             .unwrap();
-        // The store this drives reads the columns later migrations added to
-        // request_requesters, request_facts and request_chains; 0511 only
-        // deletes rows, so they survive it.
+        // WHY: the store reads columns that later migrations added to these tables; this
+        // migration only deletes rows, so the columns survive it.
         let prior = TURSO_MIGRATIONS
             .iter()
             .filter(|m| {
@@ -8768,8 +8347,6 @@ mod tests {
 
         add_settlement_watch_column(&db).await;
 
-        // A rebuild finished through the store, plus a receipt in the wire that
-        // still carried the `covered` key.
         let rebuild = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
             .await
             .unwrap();
@@ -8861,8 +8438,6 @@ mod tests {
         }
         assert_eq!(count(&db, "authorization_events").await, events_before);
 
-        // The rebuild keeps its address number, and the next filing is numbered
-        // past every number already issued, the deleted bump's included.
         assert_eq!(
             request_number(&db, &rebuild.request.id).await,
             rebuild_number
@@ -8906,8 +8481,6 @@ mod tests {
             listed.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             [next.request.id.as_str(), rebuild.request.id.as_str()]
         );
-        // The legacy receipt now reads in the current wire, so its redelivery
-        // replays instead of refusing on an unknown key.
         for receipt in ["stable", "legacy"] {
             let replay = report_request(
                 &db,
@@ -8954,10 +8527,6 @@ mod tests {
             .is_err());
     }
 
-    /// Settling an acceptance on a security-key tap. Storage verifies no
-    /// cryptography (the runner's verifier does), so the proofs here are
-    /// shaped, not signed; what is under test is that the ceremony, the key's
-    /// counter, the acceptance and the proof commit together or not at all.
     mod key_proof {
         use super::*;
         use crate::storage::security_key_ceremonies::{
@@ -9005,8 +8574,6 @@ mod tests {
             )
         }
 
-        /// The desktop operator after a fresh device-owner check, as key
-        /// enrollment and removal require.
         fn device_owner() -> (PrincipalRef, AppearanceSnapshot) {
             desktop(
                 VerificationRecord::new(
@@ -9039,7 +8606,6 @@ mod tests {
             assert!(matches!(revoked, keys::Revocation::Revoked(_)));
         }
 
-        /// An active key whose counter high-water mark is `counter`.
         async fn enrolled(db: &LocalDb, counter: u32) -> SecurityKeyId {
             let key = NewSecurityKey {
                 scope: scope(),
@@ -9072,7 +8638,6 @@ mod tests {
             id
         }
 
-        /// A ceremony issued for the card `a` shows, created at `created_at_ms`.
         async fn issued(
             db: &LocalDb,
             a: &RequestAcceptance,
@@ -9106,7 +8671,6 @@ mod tests {
             id
         }
 
-        /// `a` accepted on `key`'s tap over `ceremony`, and its settlement.
         fn tapped(
             mut a: RequestAcceptance,
             ceremony: &CeremonyId,
@@ -9178,9 +8742,6 @@ mod tests {
             );
         }
 
-        /// The appearance alone authorizes nothing; with its proof it settles
-        /// once, and a second completion of the same ceremony, racing or late,
-        /// accepts nothing more.
         #[tokio::test]
         async fn a_tap_settles_one_acceptance_and_a_duplicate_settles_nothing() {
             let db = db().await;
@@ -9221,14 +8782,11 @@ mod tests {
             );
             assert_eq!(stored.proof.ceremony_id, ceremony);
 
-            // The proof is checked again at the claim.
             claim_request(&db, &attempt.authorization_event_id, winner, "claim", 4)
                 .await
                 .unwrap();
         }
 
-        /// A refusal anywhere in settlement, before or after the ceremony is
-        /// consumed, leaves the ceremony open and the counter where it was.
         #[tokio::test]
         async fn a_refused_settlement_rolls_back_the_ceremony_and_the_counter() {
             let db = db().await;
@@ -9250,8 +8808,6 @@ mod tests {
             assert_eq!(high_water(&db, &key).await, 10);
             nothing_accepted(&db, &filed.request.id).await;
 
-            // Fails after the ceremony and counter were written: all of it
-            // rolls back.
             db.exclusive(|c| Box::pin(async move {
                 c.execute_batch("CREATE TRIGGER reject_dispatch BEFORE INSERT ON request_outbox WHEN NEW.kind='dispatch' BEGIN SELECT RAISE(ABORT,'injected dispatch failure'); END;").await?;
                 Ok(())
@@ -9279,7 +8835,6 @@ mod tests {
                 .unwrap();
             assert_eq!(high_water(&db, &key).await, 11);
 
-            // An expired ceremony never settles, even unused.
             let other = file_request(
                 &db,
                 &NormalizedRequest {
@@ -9300,10 +8855,6 @@ mod tests {
             assert_eq!(count(&db, "security_key_proofs").await, 1);
         }
 
-        /// A consumed tap never authorizes another card: neither by naming its
-        /// spent ceremony, nor by carrying its signed hash under a fresh one.
-        /// Holds for a key that keeps no counter, where only the single-use
-        /// ceremony stands between a recorded assertion and a replay.
         #[tokio::test]
         async fn a_consumed_tap_never_settles_another_card() {
             let db = db().await;
@@ -9354,9 +8905,6 @@ mod tests {
             );
         }
 
-        /// A key revoked after its tap was verified but before settlement
-        /// commits settles nothing: the ceremony stays open, the card stays
-        /// open, and no proof is recorded.
         #[tokio::test]
         async fn a_key_revoked_before_settlement_settles_nothing() {
             let db = db().await;
@@ -9376,7 +8924,6 @@ mod tests {
             nothing_accepted(&db, &filed.request.id).await;
         }
 
-        /// A declared fenced act accepted on `key`'s tap, with its attempt.
         async fn tapped_parent(
             db: &LocalDb,
             key: &SecurityKeyId,
@@ -9392,7 +8939,6 @@ mod tests {
             (parent, attempt, ceremony)
         }
 
-        /// The chained rebuild a tapped, landed parent files, accepted.
         async fn chained_child(
             db: &LocalDb,
             parent: &RequestAcceptance,
@@ -9406,8 +8952,6 @@ mod tests {
             (good, attempt)
         }
 
-        /// `parent` carried across a runner restart with nothing changed, as
-        /// `carry::evaluate` builds the carry, naming `root` as its root.
         fn carried(parent: &RequestAttempt, root: &str) -> RequestAcceptance {
             let accepted = &parent.acceptance;
             RequestAcceptance {
@@ -9430,8 +8974,6 @@ mod tests {
             }
         }
 
-        /// The proof row of `ceremony` re-pointed at an acceptance it never
-        /// authorized, as a corrupted store would hold it.
         async fn misattribute(db: &LocalDb, ceremony: &CeremonyId) {
             let sql = format!(
                 "DROP TRIGGER security_key_proofs_no_update; UPDATE security_key_proofs SET attempt_id='unrelated-attempt',authorization_event_id='unrelated-event' WHERE ceremony_id='{}';",
@@ -9453,11 +8995,6 @@ mod tests {
             assert!(error.contains("no settled proof"), "{error}");
         }
 
-        /// A chained child inherits its parent's tap, so its proof is the
-        /// parent's: the child is claimed and rechecked on the ancestor's
-        /// settled proof, no proof is minted for it, and the settlement path
-        /// never writes a chained acceptance. A proof that names any other
-        /// acceptance than the parent proves nothing.
         #[tokio::test]
         async fn a_chained_child_is_proven_by_its_ancestors_tap() {
             let db = db().await;
@@ -9504,14 +9041,8 @@ mod tests {
             );
         }
 
-        /// A carry of a key-tapped acceptance mints no proof: the carried
-        /// attempt is proven by its root's tap, bound to the root's attempt
-        /// and journal event. When the root is itself a chained child, its tap
-        /// is the root's own parent's, and that proves the carry. A proof that
-        /// names any other acceptance proves nothing.
         #[tokio::test]
         async fn a_carried_acceptance_is_proven_by_its_roots_tap() {
-            // The root is the operator's own tapped acceptance.
             let db = db().await;
             let key = enrolled(&db, 0).await;
             let (_, root, ceremony) = tapped_parent(&db, &key, None, [0x61; 32]).await;
@@ -9547,8 +9078,6 @@ mod tests {
                     .map(|_| ()),
             );
 
-            // The root is a chained child of a tapped parent: the proof is
-            // the parent's, under neither the root's attempt nor its event.
             let db = super::db().await;
             let key = enrolled(&db, 0).await;
             let (parent, landed, ceremony) =

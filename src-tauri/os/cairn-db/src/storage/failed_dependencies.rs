@@ -1,8 +1,3 @@
-//! Cheap candidate discovery for workflow dependency-failure repair.
-//!
-//! Candidates are not proof of impossibility. The workflow owner must load and
-//! migrate each candidate's snapshot and recheck eligibility in its transaction.
-
 use super::{DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 
@@ -21,9 +16,6 @@ const CANDIDATES_SQL: &str = "
     ORDER BY pending.execution_id
     LIMIT ?2";
 
-/// A keyset page of executions containing both a pending job and a failed job.
-/// Reads jobs alone, without touching execution rows or their snapshots.
-/// Historical failed attempts can be false positives; this never settles work.
 pub async fn failed_dependency_candidates_conn(
     conn: &TrackedConnection,
     after_execution_id: &str,
@@ -42,7 +34,6 @@ pub async fn failed_dependency_candidates_conn(
     Ok(ids)
 }
 
-/// Database wrapper for [`failed_dependency_candidates_conn`].
 pub async fn failed_dependency_candidates(
     db: &LocalDb,
     after_execution_id: &str,

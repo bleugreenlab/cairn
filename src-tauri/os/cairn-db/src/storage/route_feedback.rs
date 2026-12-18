@@ -1,27 +1,16 @@
-//! Decision-route labels keyed by project, fact, route, decision node and recipient.
-//! Rows are written by the route sweep from the route's firings, by
-//! a thread's feedback write, and stamped once by the 48-hour engagement pass.
-//! Every timestamp is epoch seconds.
-
 use super::{DbResult, LocalDb, RowExt};
 use crate::turso::params;
 
-/// Where a row's recipient and features came from.
 pub mod addresses_from {
-    /// The route's surviving firings for the event.
     pub const FIRINGS: &str = "firings";
-    /// Reserved for the durable decision record (cairn/6317); nothing writes it yet.
+    // WHY: reserved for durable decision records; nothing writes it yet.
     pub const DECISION_RECORD: &str = "decision_record";
-    /// The firings were gone when the sweep reached the event.
     pub const NONE: &str = "none";
-    /// A feedback write created the row before the sweep reached its event.
     pub const LABEL: &str = "label";
 }
 
-/// The outcome recorded when an event's firings were evicted before the sweep.
 pub const OUTCOME_UNRECORDED: &str = "unrecorded";
 
-/// One outcome row as the sweep (or a feedback write) first records it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewRouteFeedback {
     pub project_key: String,
@@ -31,7 +20,6 @@ pub struct NewRouteFeedback {
     pub question: String,
     pub question_text: Option<String>,
     pub source: String,
-    /// The delivered thread's URI; `None` for the event's refused-side row.
     pub recipient_thread: Option<String>,
     pub outcome: String,
     pub pick: Option<String>,
@@ -109,11 +97,9 @@ fn from_row(row: &crate::turso::Row) -> DbResult<RouteFeedbackRow> {
     })
 }
 
-/// What [`record_swept`] did with one batch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SweptCounts {
     pub inserted: u64,
-    /// Rows a feedback write created first, now given the sweep's features.
     pub filled: u64,
 }
 
@@ -163,11 +149,6 @@ async fn insert_conn(
     Ok(())
 }
 
-/// Record one sweep batch and advance the cursor to `cursor` in the same
-/// transaction. A row that already exists is left alone, except one a feedback
-/// write created first (`addresses_from = 'label'`), which takes the sweep's
-/// features and source while keeping its label. Existence is checked before
-/// inserting: the sweep re-reaches nothing, but a write may have raced it.
 pub async fn record_swept(
     db: &LocalDb,
     rows: Vec<NewRouteFeedback>,
@@ -221,7 +202,6 @@ pub async fn record_swept(
     .await
 }
 
-/// The highest fact log id the sweep has settled; 0 before its first pass.
 pub async fn sweep_cursor(db: &LocalDb) -> DbResult<i64> {
     Ok(db
         .query_opt_i64(
@@ -232,7 +212,6 @@ pub async fn sweep_cursor(db: &LocalDb) -> DbResult<i64> {
         .unwrap_or(0))
 }
 
-/// One event's row for `recipient` (`None`: its refused-side row).
 pub async fn find(
     db: &LocalDb,
     project_key: &str,
@@ -250,7 +229,6 @@ pub async fn find(
     .await
 }
 
-/// Insert `row` unless its key already holds one, and return what is stored.
 pub async fn ensure(db: &LocalDb, row: NewRouteFeedback) -> DbResult<RouteFeedbackRow> {
     let key = (
         row.project_key.clone(),
@@ -275,7 +253,6 @@ pub async fn ensure(db: &LocalDb, row: NewRouteFeedback) -> DbResult<RouteFeedba
         .ok_or_else(|| super::DbError::internal("ensured route feedback row disappeared"))
 }
 
-/// A label as one feedback write sets it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteLabel {
     pub verdict: String,
@@ -285,7 +262,6 @@ pub struct RouteLabel {
     pub labelled_at: i64,
 }
 
-/// Replace row `id`'s label. The first label's time survives every later one.
 pub async fn set_label(
     db: &LocalDb,
     id: i64,
@@ -297,8 +273,6 @@ pub async fn set_label(
     Ok(set_labels(db, vec![id], label).await?.pop())
 }
 
-/// Replace all selected labels atomically, preserving each first-label time.
-/// Missing rows reject the whole batch rather than silently partially labelling.
 pub async fn set_labels(
     db: &LocalDb,
     ids: Vec<i64>,
@@ -336,7 +310,6 @@ pub async fn get(db: &LocalDb, id: i64) -> DbResult<Option<RouteFeedbackRow>> {
     .await
 }
 
-/// The engagement filter a read selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engagement {
     Engaged,
@@ -344,18 +317,15 @@ pub enum Engagement {
     Unchecked,
 }
 
-/// A read over the label set. Every field narrows; `None` does not.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RouteFeedbackFilter {
     pub project_key: Option<String>,
     pub event_id: Option<i64>,
     pub route: Option<String>,
     pub source: Option<String>,
-    /// Rows whose event is at or after this epoch second.
     pub since: Option<i64>,
     pub verdict: Option<String>,
     pub outcome: Option<String>,
-    /// Rows delivered to, or re-routed to, this thread URI.
     pub thread: Option<String>,
     pub engaged: Option<Engagement>,
 }
@@ -408,7 +378,6 @@ fn filter_sql(filter: &RouteFeedbackFilter) -> (String, Vec<crate::turso::Value>
     (sql, binds)
 }
 
-/// The filtered rows, newest event first; `limit: None` is every row.
 pub async fn list(
     db: &LocalDb,
     filter: &RouteFeedbackFilter,
@@ -427,8 +396,6 @@ pub async fn list(
     .await
 }
 
-/// `(rows, rows with outcome unrecorded)` under `filter`: how many events the
-/// sweep reached only after route_firings had evicted their firings.
 pub async fn counts(db: &LocalDb, filter: &RouteFeedbackFilter) -> DbResult<(i64, i64)> {
     let (clause, binds) = filter_sql(filter);
     let sql = format!(
@@ -440,8 +407,6 @@ pub async fn counts(db: &LocalDb, filter: &RouteFeedbackFilter) -> DbResult<(i64
         .unwrap_or((0, 0)))
 }
 
-/// Rows whose engagement is unchecked and whose event is at or before
-/// `due_by` (now less the horizon), oldest first.
 pub async fn pending_engagement(
     db: &LocalDb,
     due_by: i64,
@@ -455,7 +420,6 @@ pub async fn pending_engagement(
     .await
 }
 
-/// Settle one row's engagement, once.
 pub async fn stamp_engagement(
     db: &LocalDb,
     id: i64,

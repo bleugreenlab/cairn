@@ -3,14 +3,8 @@ use crate::turso::params;
 
 pub const ROUTE_FIRING_RETENTION: i64 = 200;
 
-/// A firing journal is read at a glance, not archived, so each content snapshot
-/// is bounded. Real payloads (a phone notification, an issue title) sit far
-/// under this; the cap only stops one pathological fact from dominating the 200
-/// rows a route retains.
 pub const SNAPSHOT_CHARS: usize = 2000;
 
-/// Bound a content snapshot for the firing journal, marking any elision so a
-/// reader never mistakes a cut for the whole payload.
 pub fn firing_snapshot(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
@@ -30,21 +24,15 @@ pub struct NewRouteFiring {
     pub project_id: Option<String>,
     pub trigger_source: String,
     pub fact_identity: String,
-    /// What the incoming fact said, rendered by its producer at fire time.
     pub fact_summary: Option<String>,
     pub status: String,
     pub drop_reason: Option<String>,
     pub transforms_json: Option<String>,
     pub sink_kind: String,
     pub sink_ref: Option<String>,
-    /// The content this firing carried to its sink. Present whenever the firing
-    /// produced a payload, delivered or not — `status` says whether it arrived.
     pub payload_text: Option<String>,
     pub error: Option<String>,
     pub created_at: i64,
-    /// The fact log row this firing acted on. A firing joins its row by id
-    /// rather than by identity, because a state fact's identity legitimately
-    /// recurs across transitions.
     pub fact_log_id: Option<i64>,
 }
 
@@ -137,7 +125,6 @@ pub async fn get_route_firing(
     )
     .await
 }
-/// Every firing journaled against one fact log row, oldest first.
 pub async fn list_firings_for_fact(
     db: &LocalDb,
     fact_log_id: i64,
@@ -151,8 +138,6 @@ pub async fn list_firings_for_fact(
     )
     .await
 }
-/// Every firing journaled against any of these fact log rows, oldest first:
-/// [`list_firings_for_fact`] for a page of facts in one query.
 pub async fn list_firings_for_facts(
     db: &LocalDb,
     fact_log_ids: &[i64],

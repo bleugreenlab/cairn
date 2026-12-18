@@ -23,7 +23,6 @@ pub struct NewResponseInvocation {
     pub output_tokens: Option<i64>,
     pub cost: Option<f64>,
     pub created_at: i64,
-    /// The Cairn account that served the invocation, when the backend named one.
     pub account_id: Option<String>,
 }
 
@@ -80,8 +79,6 @@ fn from_row(row: &crate::turso::Row) -> DbResult<ResponseInvocationRecord> {
     })
 }
 
-/// Insert one invocation, allocate its per-response sequence atomically, and prune
-/// records older than the newest 200 for that response.
 pub async fn insert_response_invocation(
     db: &LocalDb,
     new: NewResponseInvocation,

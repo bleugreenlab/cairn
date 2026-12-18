@@ -1,4 +1,3 @@
-//! Latest persisted context-token observation.
 use super::events::columns::reported_model;
 use super::{DbResult, LocalDb, RowExt};
 use cairn_domain::{ContextTokenEventSnapshot, ContextTokenState};
@@ -64,13 +63,10 @@ pub async fn get_latest_context_token_event(
             let data = row.text(10)?;
             let init_data = row.opt_text(11)?;
             let result_data = row.opt_text(12)?;
-            // What the provider named the model as: at init, else on this event.
             let resolved_model = init_data
                 .as_deref()
                 .and_then(reported_model)
                 .or_else(|| reported_model(&data));
-            // The effective-model rule (the live path applies it through
-            // `AgentProcessState::effective_model`): selected, else resolved.
             let model = db_model.or_else(|| resolved_model.clone());
             let model_usage = result_data
                 .and_then(|data| serde_json::from_str::<Value>(&data).ok())
@@ -94,10 +90,6 @@ pub async fn get_latest_context_token_event(
     .await
 }
 
-/// The last model call's token estimate the session's latest top-level result
-/// recorded (`raw.lastModelCallTokens`, which Antigravity's driver writes), as
-/// an estimate with no window. For a session whose provider records no
-/// measured counts on its turns' rows, which is when the caller asks.
 pub async fn get_latest_context_estimate(
     db: Arc<LocalDb>,
     session_id: &str,
@@ -168,7 +160,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // The last call's estimate, never the turn's cumulative share.
         assert_eq!(state.used_tokens, 11606);
         assert!(state.estimate);
         assert_eq!(state.context_window, None);
@@ -203,7 +194,6 @@ mod tests {
                 ('empty', 'ctx-run', 'ctx-session', 5, 13, 'assistant', '{}', NULL, 13, NULL, NULL, NULL, NULL);
         "#).await.unwrap();
 
-        // Exercise the existing public query path and the new model identity.
         let event: cairn_domain::ContextTokenEventSnapshot =
             crate::models::get_latest_context_token_event(db.clone(), "ctx-session")
                 .await
@@ -220,8 +210,6 @@ mod tests {
                 .is_none()
         );
 
-        // The model the CLI reported at init beats the one the token event
-        // names; a subagent's init, though newer, is not the session's.
         db.execute_script(r#"
             INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
                 parent_tool_use_id, created_at)
@@ -235,10 +223,8 @@ mod tests {
             .unwrap();
         assert_eq!(event.model.as_deref(), Some("init-model"));
         assert_eq!(event.captured_at, 10);
-        // The only result so far carries no per-model report.
         assert_eq!(event.model_usage, None);
 
-        // A result after the init carries the CLI's per-model report.
         db.execute_script(
             r#"
             INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
@@ -262,7 +248,6 @@ mod tests {
         );
         assert_eq!(event.resolved_model.as_deref(), Some("init-model"));
 
-        // A later process's init makes that result an earlier process's.
         db.execute_script(
             r#"
             INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
@@ -280,7 +265,6 @@ mod tests {
         assert_eq!(event.resolved_model.as_deref(), Some("init-model-2"));
         assert_eq!(event.model_usage, None);
 
-        // The selected model wins over everything the provider reported.
         db.execute_script("UPDATE jobs SET model = 'job-pinned-model' WHERE id = 'ctx-job'")
             .await
             .unwrap();
@@ -289,7 +273,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(event.model.as_deref(), Some("job-pinned-model"));
-        // The selection does not hide what the provider resolved it to.
         assert_eq!(event.resolved_model.as_deref(), Some("init-model-2"));
     }
 }

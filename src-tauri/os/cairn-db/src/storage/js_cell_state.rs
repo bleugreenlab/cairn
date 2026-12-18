@@ -1,45 +1,14 @@
-//! Bounded JSON key/value state a JavaScript cell keeps across cells.
-//!
-//! One namespace per [`JsCellStateOwner`]: the acting thread for a thread's
-//! session, the job for an issue node. The caller derives the owner from the
-//! cell's authenticated identity; nothing here takes a caller-chosen scope.
-//! This module is the only writer of `js_cell_state` and its guard table
-//! `js_cell_state_owners`, and enforces every bound: keys of 1 to
-//! [`MAX_KEY_BYTES`] bytes, values of at most [`MAX_VALUE_BYTES`] bytes of
-//! JSON, and at most [`MAX_KEYS_PER_OWNER`] keys and [`MAX_OWNER_BYTES`]
-//! bytes (keys plus values) per owner.
-//!
-//! A store checks the quotas and upserts in one write. Every accepted store
-//! also rewrites the owner's guard row, so two concurrent stores to one owner
-//! conflict and the loser re-runs on a snapshot holding the winner's key; a
-//! quota is therefore never exceeded by a race (docs/database.md, "Write
-//! skew"). A refused store writes nothing.
-//!
-//! A load returns a fresh copy of the stored value, or `None` when the key is
-//! absent. Rows not updated for [`super::retention::JS_CELL_STATE_AGE_S`] are
-//! evicted ([`super::retention::Eviction::IdleJsCellState`]), and every row
-//! goes with its job or thread by cascade. This is not VM persistence: a value
-//! is plain JSON, written and read whole.
-
 use super::{DbError, LocalDb, RowExt};
 use crate::turso::params;
 
-/// The longest key, in UTF-8 bytes.
 pub const MAX_KEY_BYTES: usize = 128;
-/// The largest value, in bytes of its JSON text.
 pub const MAX_VALUE_BYTES: usize = 64 * 1024;
-/// The most keys one owner holds.
 pub const MAX_KEYS_PER_OWNER: usize = 128;
-/// The most bytes (keys plus values) one owner holds.
 pub const MAX_OWNER_BYTES: usize = 1024 * 1024;
 
-/// Whose namespace a cell's state lives in.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JsCellStateOwner {
-    /// An issue node or task: its job id.
     Job(String),
-    /// A thread's own session: the thread id, so the state outlives the
-    /// session jobs the thread moves between.
     Thread(String),
 }
 
@@ -58,7 +27,6 @@ impl JsCellStateOwner {
     }
 }
 
-/// Why a store or load was refused, or the store failed.
 #[derive(Debug, thiserror::Error)]
 pub enum JsCellStateError {
     #[error("state key is empty")]
@@ -76,8 +44,6 @@ pub enum JsCellStateError {
 }
 
 impl JsCellStateError {
-    /// Whether the store refused the call's own input or the owner's quota,
-    /// rather than failing.
     pub fn is_refusal(&self) -> bool {
         !matches!(self, Self::Db(_))
     }
@@ -91,9 +57,6 @@ fn check_key(key: &str) -> Result<(), JsCellStateError> {
     }
 }
 
-/// Set `key` to `value` in `owner`'s namespace at `now_ms`, replacing any
-/// value it held. Refused, with nothing written, when the key or value is out
-/// of bounds or the owner's key count or bytes would pass their quota.
 pub async fn store(
     db: &LocalDb,
     owner: &JsCellStateOwner,
@@ -155,6 +118,8 @@ pub async fn store(
             if total > MAX_OWNER_BYTES {
                 return Ok(Err(JsCellStateError::OwnerFull { bytes: total }));
             }
+            // WHY: rewriting the owner's guard row makes concurrent stores conflict, so a
+            // race cannot exceed a quota.
             conn.execute(&guard_sql, params![owner_id.clone(), now_ms])
                 .await?;
             conn.execute(
@@ -168,8 +133,6 @@ pub async fn store(
     .await?
 }
 
-/// A copy of the value `key` holds in `owner`'s namespace, or `None` when the
-/// key is absent. A load does not count as an update for retention.
 pub async fn load(
     db: &LocalDb,
     owner: &JsCellStateOwner,
@@ -195,8 +158,6 @@ pub async fn load(
         .transpose()
 }
 
-/// Remove `key` from `owner`'s namespace, freeing its share of the quota.
-/// False when the key was absent.
 pub async fn remove(
     db: &LocalDb,
     owner: &JsCellStateOwner,
@@ -252,8 +213,6 @@ mod tests {
         db.query_one(sql, (), |row| row.i64(0)).await.unwrap()
     }
 
-    /// Values round-trip as JSON, replace in place, and stay inside their
-    /// owner: one key in two jobs and two threads holds four values.
     #[tokio::test]
     async fn state_round_trips_and_is_isolated_per_owner() {
         let db = seeded("js-cell-state-isolation").await;
@@ -308,8 +267,6 @@ mod tests {
             .is_err());
     }
 
-    /// Keys and values are bounded at their limits exactly, and a refusal
-    /// writes nothing.
     #[tokio::test]
     async fn keys_and_values_are_bounded() {
         let db = seeded("js-cell-state-bounds").await;
@@ -329,7 +286,6 @@ mod tests {
             load(&db, &owner, &over).await,
             Err(JsCellStateError::KeyTooLong { .. })
         ));
-        // A JSON string's text is its content plus two quotes.
         let largest = json!("x".repeat(MAX_VALUE_BYTES - 2));
         store(&db, &owner, "v", &largest, 1).await.unwrap();
         let refused = store(
@@ -349,8 +305,6 @@ mod tests {
         assert_eq!(load(&db, &owner, "v").await.unwrap(), Some(largest));
     }
 
-    /// An owner holds at most 128 keys; replacing a held key still succeeds at
-    /// the limit, and removing one frees a slot.
     #[tokio::test]
     async fn an_owner_holds_at_most_128_keys() {
         let db = seeded("js-cell-state-keys").await;
@@ -367,7 +321,6 @@ mod tests {
         store(&db, &owner, "k0", &json!("replaced"), 2)
             .await
             .unwrap();
-        // Another owner's quota is its own.
         store(&db, &thread("thread-b"), "one-more", &json!(0), 2)
             .await
             .unwrap();
@@ -383,14 +336,10 @@ mod tests {
         );
     }
 
-    /// An owner holds at most 1 MiB of keys and values; a replacement is
-    /// charged only its growth.
     #[tokio::test]
     async fn an_owner_holds_at_most_one_mebibyte() {
         let db = seeded("js-cell-state-bytes").await;
         let owner = job("job-a");
-        // Fifteen 64 KiB entries (key "kN" plus value) and one sized so the
-        // owner holds exactly the limit.
         let full = json!("x".repeat(MAX_VALUE_BYTES - 2));
         let mut held = 0;
         for n in 0..15 {
@@ -415,7 +364,6 @@ mod tests {
             matches!(refused, Err(JsCellStateError::OwnerFull { bytes }) if bytes == MAX_OWNER_BYTES + 2),
             "{refused:?}"
         );
-        // Growing a held value past the limit is refused; shrinking it is not.
         assert!(matches!(
             store(&db, &owner, "last", &json!("y".repeat(rest)), 2).await,
             Err(JsCellStateError::OwnerFull { .. })
@@ -424,9 +372,6 @@ mod tests {
         store(&db, &owner, "z", &json!(0), 2).await.unwrap();
     }
 
-    /// Concurrent stores of distinct new keys to one owner never pass the key
-    /// quota: each rewrites the owner's guard row, so the losers retry on a
-    /// snapshot that holds the winners' keys.
     #[test]
     fn racing_stores_never_pass_the_key_quota() {
         let runtime = race_runtime();
@@ -459,8 +404,6 @@ mod tests {
         );
     }
 
-    /// Deleting a job or thread deletes its state and guard by cascade, and
-    /// leaves every other owner's.
     #[tokio::test]
     async fn state_goes_with_its_job_or_thread() {
         let db = seeded("js-cell-state-cascade").await;
@@ -490,7 +433,6 @@ mod tests {
         );
     }
 
-    /// The schema refuses a row with no owner or two.
     #[tokio::test]
     async fn a_row_has_exactly_one_owner() {
         let db = seeded("js-cell-state-owner-check").await;

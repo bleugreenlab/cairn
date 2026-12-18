@@ -1,47 +1,3 @@
-//! Execution snapshots store each skill's prompt once.
-//!
-//! A snapshot names the skills its agents had when it was taken. It used to
-//! copy each one's full text, and a recipe execution names every skill in the
-//! library, so about 92% of `executions.snapshot` was the same few dozen texts
-//! repeated: on the 11-29 store, 29,218 copies (305 MB) in the newest 1,500
-//! executions were 69 distinct texts (0.9 MB). Now a skill's prompt is stored
-//! as its sha256 ([`SkillPrompt::Shared`]) and the text lives once in
-//! `snapshot_skill_prompts`.
-//!
-//! # One form, written two ways
-//!
-//! The writers that put a skill into a snapshot from configuration call
-//! [`share_skill_prompts`] before they serialize it. Snapshots written before
-//! are brought to the same form by a one-time walk over `executions`
-//! ([`share_page`], driven by `cairn-core`'s `skill_prompt_sharing` at boot),
-//! which compare-and-swaps each row on the exact text it read, so a row a
-//! writer changed in between keeps what its writer stored.
-//!
-//! The inline form stays valid forever. A snapshot no writer shared reads
-//! exactly as before, and one in a team replica, whose schema has no prompt
-//! table, is always inline: sharing is a no-op on any database without the
-//! private lineage. A loaded snapshot keeps its references when it is written
-//! back, so nothing reads the text in the hot paths: the runtime reads an
-//! agent's skills from configuration, never from the snapshot.
-//!
-//! # Where the text is read back
-//!
-//! What carries a snapshot out of this database inlines it
-//! ([`inline_skill_prompts`], [`inline_snapshot_text`]): project export, which
-//! must stand alone, and move to team, whose replica has no prompt table. A
-//! reference whose text is missing is an error there, never a dropped skill.
-//! Every other reader sees the reference: the issue resource lists skills by
-//! id and name, and the app's snapshot editor reads only the recipe and
-//! agents.
-//!
-//! # Cost
-//!
-//! A writer's share is one primary-key read of the snapshot's prompt hashes,
-//! and a write only for a text this database has never stored. A walk page
-//! holds at most [`PAGE_ROWS`] rows and [`PAGE_BYTES`] of snapshot text past
-//! its first row: a fold's work follows the bytes a page's writes free, as
-//! with packed-history drain pages.
-
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -52,19 +8,13 @@ use sha2::{Digest, Sha256};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use crate::turso::Value;
 
-/// Rows one walk page reads at most.
 pub const PAGE_ROWS: usize = 8;
-/// Snapshot text one walk page reads at most, past its first row. A snapshot
-/// that copied the whole library runs to about 350 KB, the largest to 3.7 MB.
 pub const PAGE_BYTES: usize = 1024 * 1024;
 
-/// The sha256 a shared prompt is stored under.
 pub fn prompt_sha256(prompt: &str) -> String {
     super::history_pack::hex(&Sha256::digest(prompt.as_bytes()))
 }
 
-/// Whether this database holds `snapshot_skill_prompts`. The table is in the
-/// private lineage, like the history catalog this capability is loaded from.
 fn stores_prompts(db: &LocalDb) -> bool {
     db.has_history_catalog()
 }
@@ -79,8 +29,6 @@ fn placeholders(from: usize, count: usize) -> String {
 const INSERT_PROMPT: &str =
     "INSERT OR IGNORE INTO snapshot_skill_prompts (sha256, prompt) VALUES (?1, ?2)";
 
-/// Store the texts of `prompts` (sha256 -> text) this database does not hold
-/// yet: one read, and a write only for a text it has never seen.
 async fn store_prompts(db: &LocalDb, prompts: BTreeMap<String, String>) -> DbResult<()> {
     if prompts.is_empty() {
         return Ok(());
@@ -121,8 +69,6 @@ async fn store_prompts(db: &LocalDb, prompts: BTreeMap<String, String>) -> DbRes
     .await
 }
 
-/// Store `snapshot`'s inline skill prompts and replace each with its
-/// reference. A no-op on a database without the prompt table.
 pub async fn share_skill_prompts(db: &LocalDb, snapshot: &mut ExecutionSnapshot) -> DbResult<()> {
     if !stores_prompts(db) {
         return Ok(());
@@ -147,7 +93,6 @@ pub async fn share_skill_prompts(db: &LocalDb, snapshot: &mut ExecutionSnapshot)
     Ok(())
 }
 
-/// Every reference in `snapshot` with its text, read from `db`.
 pub async fn inline_skill_prompts(db: &LocalDb, snapshot: &mut ExecutionSnapshot) -> DbResult<()> {
     let shas: Vec<String> = snapshot
         .skills
@@ -173,9 +118,6 @@ pub async fn inline_skill_prompts(db: &LocalDb, snapshot: &mut ExecutionSnapshot
     Ok(())
 }
 
-/// [`inline_skill_prompts`] over stored snapshot text: `json` unchanged when
-/// it names no reference (or is not a snapshot), otherwise with each one's
-/// text in place of its reference.
 pub async fn inline_snapshot_text(db: &LocalDb, json: &str) -> DbResult<String> {
     if !json.contains(SKILL_PROMPT_SHA256_KEY) {
         return Ok(json.to_string());
@@ -239,10 +181,6 @@ async fn load_prompts(db: &LocalDb, shas: Vec<String>) -> DbResult<BTreeMap<Stri
         .collect())
 }
 
-/// `json` with every inline skill prompt replaced by its reference, and the
-/// texts by sha256; `None` when it holds no inline prompt or is not a
-/// snapshot. Keys come back in sorted order: the snapshot decodes to the same
-/// value, which is what every reader reads.
 pub fn shared_form(json: &str) -> Option<(String, BTreeMap<String, String>)> {
     let mut value: Json = serde_json::from_str(json).ok()?;
     let skills = value.get_mut("skills")?.as_object_mut()?;
@@ -270,7 +208,6 @@ pub fn shared_form(json: &str) -> Option<(String, BTreeMap<String, String>)> {
     Some((serde_json::to_string(&value).ok()?, prompts))
 }
 
-/// Where the one-time walk stands: its cursor, and whether it has finished.
 pub async fn sharing_state(db: &LocalDb) -> DbResult<(i64, bool)> {
     db.query_one(
         "SELECT cursor_rowid, completed_at IS NOT NULL FROM skill_prompt_sharing_state WHERE id = 1",
@@ -280,7 +217,6 @@ pub async fn sharing_state(db: &LocalDb) -> DbResult<(i64, bool)> {
     .await
 }
 
-/// Record that the walk reached the end; every later start is one read.
 pub async fn complete_sharing(db: &LocalDb) -> DbResult<()> {
     db.execute(
         "UPDATE skill_prompt_sharing_state SET completed_at = unixepoch() WHERE id = 1",
@@ -290,17 +226,13 @@ pub async fn complete_sharing(db: &LocalDb) -> DbResult<()> {
     .map(|_| ())
 }
 
-/// What one walk page did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SharingPage {
     pub rows_read: usize,
     pub rewritten: usize,
-    /// Rows a writer changed between this page's read and its write.
     pub contended: usize,
-    /// Sizes of the rewritten rows' snapshots, before and after.
     pub bytes_before: u64,
     pub bytes_after: u64,
-    /// The page reached the end of the table.
     pub done: bool,
     pub read: Duration,
     pub write: Duration,
@@ -312,10 +244,6 @@ struct Rewrite {
     shared: String,
 }
 
-/// One page of the walk from `after`: read up to [`PAGE_ROWS`] snapshots (and
-/// [`PAGE_BYTES`] past the first), then in one write store their prompts,
-/// compare-and-swap each row that held one, and move the cursor past the page.
-/// Returns the page and the new cursor.
 pub async fn share_page(db: &LocalDb, after: i64) -> DbResult<(SharingPage, i64)> {
     let started = Instant::now();
     let read: Vec<(i64, String)> = db
@@ -345,7 +273,6 @@ pub async fn share_page(db: &LocalDb, after: i64) -> DbResult<(SharingPage, i64)
         .await?;
     let mut page = SharingPage {
         rows_read: read.len(),
-        // A page cut by its byte bound is not the end, whatever its length.
         done: read.len() < PAGE_ROWS
             && read.iter().map(|(_, text)| text.len()).sum::<usize>() < PAGE_BYTES,
         read: started.elapsed(),
