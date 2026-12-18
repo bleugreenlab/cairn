@@ -1,5 +1,3 @@
-//! Action configuration database queries.
-
 use cairn_db::turso::params;
 
 use crate::models::{
@@ -87,21 +85,8 @@ pub async fn list_action_configs(
     .map_err(|e| format!("Failed to query action_configs: {e}"))
 }
 
-/// Resolve the effective action set for a project: workspace actions inherited,
-/// project actions shadowing by name, then per-project disabled names removed.
-///
-/// This is the action analog of the file-type `list_for_context` shadowing. The
-/// raw [`list_action_configs`] stays a literal per-scope query for the editor;
-/// callers that want the agent-facing effective set use this resolver.
-///
-/// Cross-scope by construction (CAIRN-2573): a team project's own actions live in
-/// its synced replica, but workspace-scoped actions and the per-project disable
-/// overrides never leave the PRIVATE database — workspace `action_configs` are
-/// private-lineage only, and `config_disables` is `Private`/`DeferredShared`
-/// (CAIRN-2210), absent from the team schema. `workspace_db` therefore serves the
-/// inherited workspace actions and the disabled-name set, while `project_db`
-/// serves the project's own actions. For a local project the caller passes the
-/// same handle for both.
+// WHY: Team project actions live in the owning replica, but inherited workspace
+// actions and disable overrides are private and must be read from the local database.
 pub async fn list_action_configs_for_context(
     workspace_db: &LocalDb,
     project_db: &LocalDb,
@@ -115,7 +100,6 @@ pub async fn list_action_configs_for_context(
     {
         by_name.insert(action.name.clone(), action);
     }
-    // Project actions shadow workspace actions of the same name.
     for action in list_action_configs(project_db, None, Some(project_id), include_builtins).await? {
         by_name.insert(action.name.clone(), action);
     }
@@ -131,14 +115,6 @@ pub async fn list_action_configs_for_context(
     Ok(actions)
 }
 
-/// Copy an existing action (from any scope) into a target scope under a chosen
-/// name. Same name as an inherited workspace action + project target shadows it;
-/// a new name is additive. Hard copy: a fresh UUID, no link to the source.
-///
-/// Cross-scope by construction (CAIRN-2573): the source may live in one database
-/// (a team project's replica, or the private DB for a workspace/local source) and
-/// the target in another. `source_db` is read; `target_db` receives the copy. For
-/// a same-scope copy the caller passes the same handle for both.
 pub async fn copy_action_config(
     source_db: &LocalDb,
     target_db: &LocalDb,
@@ -494,7 +470,6 @@ mod tests {
             .await
             .unwrap();
 
-        // New name in workspace: an independent, additive action with a fresh id.
         let additive = copy_action_config(&db, &db, &ws.id, "deploy-staging", None)
             .await
             .unwrap();
@@ -503,7 +478,6 @@ mod tests {
         assert_eq!(additive.command_template.as_deref(), Some("echo ws"));
         assert!(!additive.is_builtin);
 
-        // Same name into a project: shadows the inherited workspace action.
         let shadow = copy_action_config(&db, &db, &ws.id, "deploy", Some("p1"))
             .await
             .unwrap();
@@ -516,10 +490,6 @@ mod tests {
 
     #[tokio::test]
     async fn context_composes_across_workspace_and_project_dbs() {
-        // Team split (CAIRN-2573): workspace actions + disable overrides live in
-        // the private DB (workspace_db); the project's own actions live in a
-        // separate DB (project_db). The resolver reads each half from its own
-        // handle.
         let workspace_db = db().await;
         let project_db = db().await;
         seed_project(&project_db, "p1").await;
@@ -533,7 +503,6 @@ mod tests {
         create_action_config(&project_db, input("deploy", "echo proj", Some("p1")))
             .await
             .unwrap();
-        // A per-project disable override lives in the private (workspace) DB.
         crate::config_disables::disable_config(&workspace_db, "p1", "action", "build")
             .await
             .unwrap();
@@ -541,7 +510,6 @@ mod tests {
         let ctx = list_action_configs_for_context(&workspace_db, &project_db, "p1", false)
             .await
             .unwrap();
-        // `build` is disabled; `deploy` is shadowed by the project row.
         assert_eq!(ctx.len(), 1);
         assert_eq!(ctx[0].name, "deploy");
         assert_eq!(ctx[0].command_template.as_deref(), Some("echo proj"));
@@ -549,8 +517,6 @@ mod tests {
 
     #[tokio::test]
     async fn copy_reads_source_db_writes_target_db() {
-        // Cross-scope copy (CAIRN-2573): source in one DB, target scope in
-        // another. The copy must land in target_db and never in source_db.
         let source_db = db().await;
         let target_db = db().await;
         seed_project(&target_db, "p1").await;
@@ -564,7 +530,6 @@ mod tests {
         assert_eq!(copied.project_id.as_deref(), Some("p1"));
         assert_ne!(copied.id, source.id);
 
-        // The copy exists in the target DB only.
         assert!(get_action_config(&target_db, &copied.id)
             .await
             .unwrap()

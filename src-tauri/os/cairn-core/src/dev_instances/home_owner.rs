@@ -1,27 +1,3 @@
-//! Who may touch a dev-instance home.
-//!
-//! A home (`~/.cairn-dev-<key>`) is keyed by the canonical branch, so every
-//! launch of a branch reaches the same home whoever asks for it. That keying is
-//! deliberate (docs/dev-instances.md, "Launch model"): it is what keeps a home,
-//! its database, ports and build cache stable as commits land. Which checkout a
-//! launch came from therefore says nothing about whose home it reaches. What
-//! does is who launched it. A launch that reaches an existing home starts its
-//! runner against that home's database, migrations included, and `--seed empty`
-//! stops the home's runner and moves its database aside. So an agent's launch
-//! may use a home only when the same job created it. The operator may use any.
-//!
-//! Who launched comes from the runner's own admission of the launch (the
-//! operator credential, or the one-time ticket and the run behind it), never
-//! from the launching shell. The rule is enforced here, in the runner, rather
-//! than in `scripts/dev-instance-runtime.ts`: the runtime that runs is the one
-//! at the commit being launched, so a check there could not protect a home
-//! whose branch predates it, while the runner is always the current build.
-//!
-//! The creator record lives in the home and is written in the same rename that
-//! creates the home, so no home this module creates is ever observable without
-//! its record. A home with no record predates the rule (or was made by a local
-//! `--here` launch, which only the operator can run), and is the operator's.
-
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,17 +9,12 @@ use super::launch_ticket::Issuer;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
-/// The file inside an instance home naming who created it.
 pub const CREATOR_RECORD: &str = "creator.json";
 
-/// Who a launch is made by, as the runner admitted it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum LaunchActor {
-    /// The operator credential, or a terminal no run created.
     Operator,
-    /// A job: the run a ticket was issued to, or the run that created the
-    /// terminal it was issued to. `node` is descriptive, for messages.
     #[serde(rename_all = "camelCase")]
     Job {
         job_id: String,
@@ -52,8 +23,6 @@ pub enum LaunchActor {
     },
 }
 
-/// Two actors are the same when they are both the operator, or the same job.
-/// A job's node URI is how it is named, not who it is.
 impl PartialEq for LaunchActor {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -78,12 +47,6 @@ impl LaunchActor {
     }
 }
 
-/// Who a launch admitted with `issuer` is made by. `None` is the operator
-/// credential. A ticket names a run, directly or as the creator of the terminal
-/// it went to, and that run's job is the actor. A terminal no run created was
-/// started by the app or `/api/invoke`, which is the operator. A run that names
-/// no job cannot be attributed, and the launch is refused rather than treated
-/// as the operator's.
 pub async fn launch_actor(
     orch: &Orchestrator,
     issuer: Option<&Issuer>,
@@ -128,14 +91,11 @@ pub async fn launch_actor(
     Ok(LaunchActor::Job { job_id, node })
 }
 
-/// The home a selector's instance lives in under `home_root`, the OS home.
-/// Mirrors the runtime's `join(HOME, .cairn-dev-${slugify(branch)})`.
 pub fn instance_home(home_root: &Path, selector: &str) -> Option<PathBuf> {
     dev_instance_slug(selector)
         .map(|key| home_root.join(format!("{DEV_INSTANCE_HOME_PREFIX}{key}")))
 }
 
-/// What an existing home says about who created it.
 #[derive(Debug)]
 enum Creator {
     Recorded(LaunchActor),
@@ -165,16 +125,12 @@ fn creator_record(actor: &LaunchActor) -> Vec<u8> {
     bytes
 }
 
-/// Create `home` with `actor`'s record already inside it: the record is written
-/// into a staging directory beside the home, and the rename that publishes the
-/// staging directory as the home is the creation. `Ok(false)` when another
-/// launch created the home first; its record is then the one that counts.
 fn create_with_record(home_root: &Path, home: &Path, actor: &LaunchActor) -> std::io::Result<bool> {
     let name = home
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // A slug never contains '.', so no staging name can be read as an instance key.
+    // WHY: The dot keeps staging names outside the dev-instance slug grammar.
     let staging = home_root.join(format!("{name}.claiming-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir(&staging)?;
     let published =
@@ -191,8 +147,6 @@ fn create_with_record(home_root: &Path, home: &Path, actor: &LaunchActor) -> std
     published
 }
 
-/// Whether `actor` may use the existing `home`, judged before anything in it
-/// is touched.
 fn admit(
     home: &Path,
     selector: &str,
@@ -228,11 +182,6 @@ fn admit(
     ))
 }
 
-/// Claim the home `selector`'s instance lives in under `home_root` for `actor`,
-/// before anything about the launch has changed. An absent home is created with
-/// `actor`'s record; an existing one is admitted only for the operator or for
-/// the job that created it. `commit_id` is what the launch resolved to, named
-/// in a refusal's remedy.
 pub fn claim_instance_home(
     home_root: &Path,
     selector: &str,
@@ -242,8 +191,6 @@ pub fn claim_instance_home(
     let home = instance_home(home_root, selector).ok_or_else(|| {
         format!("Refused: selector '{selector}' names no instance key. Nothing was changed.")
     })?;
-    // Two rounds: if another launch publishes the home between our look and our
-    // rename, the second look judges the record that launch wrote.
     for _ in 0..2 {
         match std::fs::symlink_metadata(&home) {
             Ok(_) => {
@@ -302,8 +249,6 @@ mod tests {
         }
     }
 
-    /// Everything an operator's instance home and its neighbours hold, as bytes,
-    /// so "unchanged" can be asserted rather than sampled.
     fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         let mut pending = vec![root.to_path_buf()];
@@ -321,8 +266,6 @@ mod tests {
         files
     }
 
-    /// A HOME holding a populated `main` home, its registry entry, and, when
-    /// `creator` is given, a creator record. `None` is a legacy home.
     fn home_root_with_main(creator: Option<&LaunchActor>) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join(".cairn-dev-main");
@@ -359,7 +302,6 @@ mod tests {
         .build()
     }
 
-    /// A run of a job, each named `id`, as the runner records them.
     async fn run_of_job(orch: &Orchestrator, id: &str, number: i64) {
         let db = &orch.db.local;
         db.execute(
@@ -413,11 +355,6 @@ mod tests {
         }
     }
 
-    /// Every event a launch session emits for `actor`, run to completion
-    /// against `home_root`. The test orchestrator has no executor, so a launch
-    /// the home admits ends at `colocatedExecutorUnavailable`, and anything
-    /// past the claim (the lease, the runtime and with it the runtime's
-    /// stop-runner and backup paths) shows up as `acquiring` or `starting`.
     async fn launch_events(
         orch: &Orchestrator,
         home_root: &Path,
@@ -490,9 +427,6 @@ mod tests {
         }
     }
 
-    /// A job's own home stays its own across turns, so its relaunch with
-    /// `--seed empty` goes on to the runtime, whose backup-and-replace is
-    /// `backupInstanceDatabase` in scripts/dev-instance-runtime.ts.
     #[tokio::test]
     async fn a_job_relaunches_the_home_it_created() {
         let orch = orchestrator().await;
@@ -510,7 +444,6 @@ mod tests {
         for seed in SEEDS {
             admitted(&launch_events(&orch, root.path(), seed, branch, job("job-a")).await);
         }
-        // Another job asking for the same branch is refused, and the operator is not.
         refusal(&launch_events(&orch, root.path(), "empty", branch, job("job-b")).await);
         admitted(&launch_events(&orch, root.path(), "empty", branch, LaunchActor::Operator).await);
     }
@@ -545,10 +478,6 @@ mod tests {
         assert!(claim_instance_home(root.path(), "main", COMMIT, &LaunchActor::Operator).is_ok());
     }
 
-    /// The incident (cairn/5949, 11-05): a launch with no `--branch` from a clone
-    /// whose branch is `main`, by a terminal an agent's run created, resolved to
-    /// the `main` instance and, with `--seed empty`, moved the operator's
-    /// `~/.cairn-dev-main` database aside.
     #[tokio::test]
     async fn an_agents_terminal_launching_main_from_a_clone_cannot_empty_the_operators_main() {
         let orch = orchestrator().await;

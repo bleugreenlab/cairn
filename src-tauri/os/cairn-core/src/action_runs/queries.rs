@@ -43,8 +43,7 @@ fn condition_evaluation_from_row(row: &cairn_db::turso::Row) -> DbResult<Conditi
         .text(3)?
         .parse::<ConditionOutcome>()
         .map_err(DbError::Row)?;
-    // A non-routed row stores `result_port = ''` only because the column is
-    // NOT NULL; it is not a port and never leaves this mapper.
+    // WHY: The NOT NULL column uses an empty string for non-routed outcomes.
     let result_port = row.text(4)?;
     Ok(ConditionEvaluation {
         id: row.text(0)?,

@@ -1,22 +1,16 @@
-//! Queries over the `config_disables` table.
-
 use std::collections::HashSet;
 
 use cairn_db::turso::params;
 
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// One inherited artifact a project has disabled.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisabledConfig {
-    /// One of `recipe` | `agent` | `skill` | `action`.
     pub entity_type: String,
-    /// The shadow key: id for file types, name for actions.
     pub config_key: String,
 }
 
-/// Disable an inherited workspace artifact for one project. Idempotent.
 pub async fn disable_config(
     db: &LocalDb,
     project_id: &str,
@@ -51,7 +45,6 @@ pub async fn disable_config(
     .map_err(|e| format!("Failed to disable config: {e}"))
 }
 
-/// Re-enable a previously disabled inherited artifact for one project. Idempotent.
 pub async fn enable_config(
     db: &LocalDb,
     project_id: &str,
@@ -83,16 +76,12 @@ pub async fn enable_config(
     .map_err(|e| format!("Failed to enable config: {e}"))
 }
 
-/// Move legacy skill/recipe/agent disables into the repository-owned project policy.
-/// Rows are deleted only after the config save succeeds; action rows are untouched.
-/// Store-backed projects began after contextual disables moved into project
-/// settings, and a store write is an attributed transaction this background
-/// step has no author for, so they are left as they are.
 pub async fn migrate_contextual_disables(
     db: &LocalDb,
     project_id: &str,
     source: &crate::config::project_source_context::ProjectSourceContext,
 ) -> Result<usize, String> {
+    // WHY: This background migration has no author for a config-store transaction.
     if source.is_workspace() {
         return Ok(0);
     }
@@ -129,8 +118,6 @@ pub async fn migrate_contextual_disables(
     Ok(contextual.len())
 }
 
-/// The set of disabled shadow keys for one (project, entity_type) — the hot path
-/// for resolution filters.
 pub async fn list_disabled_keys(
     db: &LocalDb,
     project_id: &str,
@@ -150,9 +137,6 @@ pub async fn list_disabled_keys(
     Ok(keys.into_iter().collect())
 }
 
-/// Every disabled artifact for a project, across all entity types — for the
-/// settings UI, which must *render* inherited items as disabled even though the
-/// agent-facing resolution paths *hide* them.
 pub async fn list_disabled_configs(
     db: &LocalDb,
     project_id: &str,
@@ -192,19 +176,16 @@ mod tests {
     async fn disable_enable_roundtrip_is_scoped_and_idempotent() {
         let db = db().await;
         disable_config(&db, "proj", "skill", "ui").await.unwrap();
-        // Idempotent: a second disable does not error or duplicate.
         disable_config(&db, "proj", "skill", "ui").await.unwrap();
 
         let keys = list_disabled_keys(&db, "proj", "skill").await.unwrap();
         assert!(keys.contains("ui"));
         assert_eq!(keys.len(), 1);
 
-        // A different project does not see the disable.
         assert!(list_disabled_keys(&db, "other", "skill")
             .await
             .unwrap()
             .is_empty());
-        // A different entity type in the same project does not see it.
         assert!(list_disabled_keys(&db, "proj", "agent")
             .await
             .unwrap()

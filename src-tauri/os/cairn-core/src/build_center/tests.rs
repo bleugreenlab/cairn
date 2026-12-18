@@ -125,7 +125,6 @@ async fn the_tail_is_served_only_for_an_acting_rebuild() {
     let db = db().await;
     let root = tempfile::tempdir().unwrap();
     record_launch_intent(&db, "req-1", launch()).await.unwrap();
-    // Acting, nothing logged yet.
     assert_eq!(
         build_log_tail(&db, root.path(), "req-1", 5).await.unwrap(),
         Some(vec![])

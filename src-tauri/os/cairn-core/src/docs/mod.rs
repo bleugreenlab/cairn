@@ -1,5 +1,3 @@
-//! Documentation operations — filesystem scanning and DB reference queries.
-
 use cairn_common::ids;
 use cairn_db::turso::params;
 use std::fs;
@@ -8,16 +6,13 @@ use std::path::Path;
 use crate::models::{DocContent, DocFile, DocReference};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Validate that a path is within the repo and doesn't contain path traversal
 fn validate_doc_path(repo_path: &Path, doc_path: &str) -> Result<std::path::PathBuf, String> {
-    // Reject paths with .. to prevent traversal
     if doc_path.contains("..") {
         return Err("Invalid path: path traversal not allowed".to_string());
     }
 
     let full_path = repo_path.join(doc_path);
 
-    // Ensure the resolved path is still within the repo
     let canonical_repo = repo_path
         .canonicalize()
         .map_err(|e| format!("Failed to resolve repo path: {}", e))?;
@@ -31,14 +26,11 @@ fn validate_doc_path(repo_path: &Path, doc_path: &str) -> Result<std::path::Path
     Ok(full_path)
 }
 
-/// Check if a path matches a glob pattern
 fn matches_glob(path: &Path, pattern: &str) -> bool {
     if pattern.ends_with('/') {
-        // Directory pattern
         let dir_name = pattern.trim_end_matches('/');
         path.starts_with(dir_name)
     } else if pattern.contains('*') {
-        // Wildcard pattern
         if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
             let pattern_ext = pattern.trim_start_matches('*');
             file_name.ends_with(pattern_ext)
@@ -46,12 +38,10 @@ fn matches_glob(path: &Path, pattern: &str) -> bool {
             false
         }
     } else {
-        // Exact match
         path == Path::new(pattern)
     }
 }
 
-/// Recursively scan a directory for markdown files
 fn scan_directory_impl(
     repo_root: &Path,
     current_path: &Path,
@@ -70,20 +60,17 @@ fn scan_directory_impl(
         let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
         let entry_path = entry.path();
 
-        // Skip hidden files and directories
         if let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) {
             if name.starts_with('.') {
                 continue;
             }
         }
 
-        // Get path relative to repo root
         let relative_path = entry_path
             .strip_prefix(repo_root)
             .map_err(|e| format!("Failed to get relative path: {}", e))?;
 
         if entry_path.is_dir() {
-            // Check if this directory matches any root pattern
             let should_scan = roots.iter().any(|root| matches_glob(relative_path, root));
 
             if should_scan {
@@ -102,7 +89,6 @@ fn scan_directory_impl(
                 }
             }
         } else if entry_path.extension().and_then(|e| e.to_str()) == Some("md") {
-            // Check if this file matches any root pattern
             let should_include = roots.iter().any(|root| matches_glob(relative_path, root));
 
             if should_include {
@@ -120,7 +106,6 @@ fn scan_directory_impl(
         }
     }
 
-    // Sort: directories first, then files, alphabetically
     files.sort_by(|a, b| match (a.is_directory, b.is_directory) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
@@ -130,12 +115,10 @@ fn scan_directory_impl(
     Ok(files)
 }
 
-/// Scan a repository for documentation files based on configured doc roots.
 pub(crate) fn scan_docs(repo_path: &Path, roots: &[String]) -> Result<Vec<DocFile>, String> {
     scan_directory_impl(repo_path, repo_path, roots)
 }
 
-/// Read a documentation file's content.
 pub(crate) fn read_doc(repo_path: &Path, doc_path: &str) -> Result<DocContent, String> {
     let full_path = validate_doc_path(repo_path, doc_path)?;
 
@@ -148,11 +131,9 @@ pub(crate) fn read_doc(repo_path: &Path, doc_path: &str) -> Result<DocContent, S
     })
 }
 
-/// Write a documentation file. Does not handle git commit (caller's responsibility).
 pub(crate) fn write_doc(repo_path: &Path, doc_path: &str, content: &str) -> Result<(), String> {
     let full_path = validate_doc_path(repo_path, doc_path)?;
 
-    // Ensure parent directory exists
     if let Some(parent) = full_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {}", e))?;
     }
@@ -160,7 +141,6 @@ pub(crate) fn write_doc(repo_path: &Path, doc_path: &str, content: &str) -> Resu
     fs::write(&full_path, content).map_err(|e| format!("Failed to write file: {}", e))
 }
 
-/// Attach a doc reference to an issue.
 pub async fn attach_doc(
     db: &LocalDb,
     issue_id: &str,
@@ -192,7 +172,6 @@ pub async fn attach_doc(
     })
 }
 
-/// Detach a doc reference by ID.
 pub async fn detach_doc(db: &LocalDb, reference_id: &str) -> Result<(), String> {
     let reference_id = reference_id.to_string();
     db.write(|conn| {
@@ -210,7 +189,6 @@ pub async fn detach_doc(db: &LocalDb, reference_id: &str) -> Result<(), String> 
     .map_err(|e| format!("Failed to detach doc: {e}"))
 }
 
-/// List doc references for an issue.
 pub async fn list_doc_references(
     db: &LocalDb,
     issue_id: &str,
