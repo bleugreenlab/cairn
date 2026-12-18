@@ -1,12 +1,3 @@
-//! Each kind, seeded from its source rows, opens; its cause resolved the way
-//! the owning surface resolves it, the entry reads resolved and leaves the
-//! open view without the operator touching the center.
-//!
-//! Resolutions are applied as the row writes their command paths commit
-//! (`answer_prompt_id` sets `response` and `answered_at`, a permission answer
-//! sets `status` and `responded_at`, and so on): the derivation reads rows, so
-//! the rows are the contract. Dismissals go through the real store.
-
 use super::*;
 
 #[tokio::test]
@@ -84,8 +75,6 @@ fn release_failures_resolve_when_verified_or_superseded() {
             .map(|(_, at)| at)
             .expect("a failed attempt")
     };
-    // A fails as a draft, then B (newer) is verified: A is superseded at B's
-    // verification, and a later retry of A (refused, superseded) changes nothing.
     let superseded = [
         attempt("a", "0.14.1", false, 1_000, false),
         attempt("b", "0.14.2", false, 2_000, true),
@@ -93,21 +82,17 @@ fn release_failures_resolve_when_verified_or_superseded() {
     ];
     assert_eq!(resolved(&superseded, "a"), Some(2_000));
     assert_eq!(resolved(&superseded, "a-retry"), Some(3_000));
-    // An older version verified later does not resolve a newer failure, nor
-    // does a successful rehearsal resolve a failed release.
     let older = [
         attempt("a", "0.14.2", false, 1_000, false),
         attempt("b", "0.14.1", false, 2_000, true),
         attempt("r", "0.14.2", true, 3_000, true),
     ];
     assert_eq!(resolved(&older, "a"), None);
-    // Versions compare by number, not text.
     let numeric = [
         attempt("a", "0.9.0", false, 1_000, false),
         attempt("b", "0.10.0", false, 2_000, true),
     ];
     assert_eq!(resolved(&numeric, "a"), Some(2_000));
-    // A failed rehearsal stays open until a later rehearsal succeeds.
     let rehearsals = [
         attempt("r1", "0.14.1", true, 1_000, false),
         attempt("r0", "0.14.1", true, 500, true),
@@ -117,7 +102,6 @@ fn release_failures_resolve_when_verified_or_superseded() {
     assert_eq!(resolved(&rehearsals[..2], "r1"), None);
 }
 
-/// The frontend reads these names; a rename here is a contract break there.
 #[test]
 fn the_wire_shape_is_camel_case_with_snake_case_kinds() {
     let entry = OperatorNotification {
@@ -155,9 +139,6 @@ fn the_wire_shape_is_camel_case_with_snake_case_kinds() {
     );
 }
 
-/// A PR-ready entry carries the line its coordinating thread wrote about the
-/// issue, the newest one when there are several; an entry no line points at
-/// carries none.
 #[tokio::test]
 async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
     let dir = tempfile::tempdir().unwrap();
@@ -236,7 +217,6 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
     );
 }
 
-/// A hold source that reports one hold, with or without an override.
 struct OneHold {
     name: &'static str,
     override_label: Option<&'static str>,
@@ -261,9 +241,6 @@ impl HoldSource for OneHold {
     }
 }
 
-/// A hold with nothing to override carries no override on the wire, which is
-/// what tells the center to render no button; one with an override names it.
-/// A source without one never reaches an override: the default refuses.
 #[test]
 fn a_hold_without_an_override_serializes_none_and_refuses_one() {
     let registry = HoldRegistry::default();
@@ -296,9 +273,6 @@ fn a_hold_without_an_override_serializes_none_and_refuses_one() {
         .contains("offers no override"));
 }
 
-/// Tenet 1314: a planner whose turn ended without its plan waits on its own
-/// agent, not on the operator, so it is no entry. Writing the plan makes it an
-/// approval, which is.
 #[tokio::test]
 async fn a_job_blocked_on_its_missing_output_is_not_an_entry() {
     let db = cairn_core_base::storage::migrated_test_db("notif-missing-output").await;
@@ -351,10 +325,6 @@ async fn a_job_blocked_on_its_missing_output_is_not_an_entry() {
     assert!(derive().await.is_empty());
 }
 
-/// cairn/5519: a thread's non-blocking question stays open after its turn has
-/// moved on, links its own URI and carries its context; it resolves on an
-/// answer, a handled or moot closure (by the operator or its condition), and
-/// a withdrawal. A blocking question off the current turn is not listed.
 #[tokio::test]
 async fn a_threads_non_blocking_question_stays_open_across_turns_and_resolves_every_way() {
     let db = cairn_core_base::storage::migrated_test_db("notif-thread-question").await;

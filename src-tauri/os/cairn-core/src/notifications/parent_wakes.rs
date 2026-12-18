@@ -1,20 +1,3 @@
-//! Delivery of the wakes a child thread's parent is owed (tenet 1510). The
-//! notification setters owe one (`cairn_db::stored_status::parent_wakes`)
-//! instead of writing an operator entry when a question or a failed turn
-//! arises on a job whose reporting line is a parent, and the operator's own
-//! acts on a child owe one where each is recorded: a message to it, a Stop of
-//! its session, closing it. This module turns each into one message to the
-//! parent. A sitting of operator messages is one passive line; every other
-//! wake wakes the parent.
-//!
-//! The gate sweep pass runs [`deliver_due`] and sleeps no longer than
-//! [`next_due_after`]; the asking path runs [`deliver_due_in`] right after a
-//! question commits, so a parent hears of it at once. A failed attempt (the
-//! parent closed, a store error) is retried on later passes, and a question or
-//! failure still undelivered `FALLBACK_AFTER_SECS` after it fell due is
-//! written as the operator's entry instead, labelled with the child. An
-//! operator act that cannot be delivered is dropped: he did it himself.
-
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -24,9 +7,6 @@ use cairn_db::stored_status::parent_wakes::{
 };
 use cairn_db::turso::params;
 
-/// The operator pressed Stop on job `job_id`: when it is a child thread's
-/// session, owe its parent a wake. Runs on a blocking thread; a failure is
-/// logged and never fails the stop, which has already happened.
 pub(crate) fn operator_stopped(orch: &Orchestrator, job_id: &str) {
     let dbs = orch.db.clone();
     let job = job_id.to_string();
@@ -47,15 +27,12 @@ pub(crate) fn operator_stopped(orch: &Orchestrator, job_id: &str) {
     }
 }
 
-/// Deliver every wake due by `now`, in every open database.
 pub(crate) async fn deliver_due(orch: &Orchestrator, now: i64) {
     for db in orch.db.all_dbs().await {
         deliver_due_in(orch, &db, now).await;
     }
 }
 
-/// Deliver every wake due by `now` in `db`. A read first, so a pass with
-/// nothing due writes nothing.
 pub(crate) async fn deliver_due_in(orch: &Orchestrator, db: &LocalDb, now: i64) {
     match db
         .read(|conn| Box::pin(async move { parent_wakes::any_due(conn, now).await }))
@@ -83,8 +60,6 @@ pub(crate) async fn deliver_due_in(orch: &Orchestrator, db: &LocalDb, now: i64) 
     }
 }
 
-/// The soonest attempt after `now` still owed, in any open database: the gate
-/// sweep loop's sleep bound for it.
 pub(crate) async fn next_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
     let mut soonest: Option<i64> = None;
     for db in orch.db.all_dbs().await {
@@ -176,7 +151,6 @@ async fn deliver(orch: &Orchestrator, db: &LocalDb, wake: &DueWake, now: i64) {
             .await
         }
     };
-    // Unrecorded, the claim lapses and a later pass tries again.
     if let Err(error) = recorded {
         log::error!(
             "{} {} owed to parent thread {}: could not record the attempt: {error}",
@@ -187,10 +161,8 @@ async fn deliver(orch: &Orchestrator, db: &LocalDb, wake: &DueWake, now: i64) {
     }
 }
 
-/// What a wake tells the parent, who it is from, and whether it wakes it.
 struct Message {
     content: String,
-    /// The asking run, for a question: the parent's mute on it governs.
     asker_run: Option<String>,
     child_path: String,
     urgency: DeliveryUrgency,
@@ -207,9 +179,6 @@ impl Message {
     }
 }
 
-/// The wake's message, or `None` when its cause no longer needs the parent (a
-/// question answered or withdrawn before the pass reached it, or an operator
-/// act on a child that has since moved out from under this parent).
 async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String> {
     let child_id = wake.child_thread_id.clone();
     let (project, home, parent_now) = db
@@ -273,10 +242,7 @@ async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String
     }
 }
 
-/// The transcript event an operator message landed as, once it has: the
-/// address that shows what was said. A thread's `chat/turn/N` addresses only
-/// its first session, and a thread rotates sessions, so the event address is
-/// the one that stays true.
+// WHY: Thread chat turn addresses resolve against the first session; the event identifies the transcript across session rotations.
 async fn operator_message_address(db: &LocalDb, message_id: &str) -> Option<String> {
     let id = message_id.to_string();
     let (run_id, sequence) = db
@@ -310,7 +276,6 @@ fn utc(at: i64, format: &str) -> String {
         .unwrap_or_else(|| at.to_string())
 }
 
-/// One passive line for a sitting of operator messages to a child.
 fn sitting_content(child: &str, detail_json: &str, address: Option<&str>) -> String {
     let what = match Sitting::parse(detail_json) {
         Some(sitting) if sitting.count > 1 => format!(
@@ -402,7 +367,6 @@ async fn question_message(
     }))
 }
 
-/// The first question's text on one line, at most 200 characters.
 fn first_question(questions_json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(questions_json)
         .ok()
@@ -423,7 +387,6 @@ fn first_question(questions_json: &str) -> String {
         .unwrap_or_else(|| "(no question text)".to_string())
 }
 
-/// A failed turn's message, from the failure's stored detail.
 fn failure_content(child: &str, detail_json: &str) -> String {
     let detail = serde_json::from_str::<serde_json::Value>(detail_json).unwrap_or_default();
     let field = |key: &str| detail.get(key).and_then(serde_json::Value::as_str);

@@ -1,15 +1,3 @@
-//! Entries from what is stored: the notification rows
-//! (`operator_notifications`, written where each cause changes by
-//! `cairn_db::stored_status::notifications`), the operator's own messages, the
-//! registered holds, the private desktop release ledger, and the threads' headlines.
-//!
-//! A row says whether its cause is open and when it resolved; this module only
-//! renders it. Display is resolved by primary-key joins to the cause's own row
-//! and its job, so the line and address always say what those rows say now.
-//! The builders here are shared with the read-time oracle the tests compare
-//! against, so the two can differ only in which entries exist, never in how
-//! one reads.
-
 use super::{
     HoldRegistry, NotificationAction, NotificationKind, NotificationState, NotificationView,
     OperatorNotification, PermissionActionRequest, ProjectRef, ReviewWait,
@@ -24,11 +12,8 @@ use cairn_db::turso::{params, Row};
 use cairn_uri as uri;
 use std::collections::HashSet;
 
-/// The longest summary line, in characters.
 const SUMMARY_CHARS: usize = 160;
 
-/// Where a job lives, for its address and its label. Selected beside any
-/// statement that has a job aliased `j` and [`PLACE_JOINS`] in its FROM.
 pub(super) const PLACE_COLUMNS: &str =
     "j.id, j.node_name, j.uri_segment, parent.uri_segment, e.seq,
     i.number, i.status, i.updated_at, th.name,
@@ -39,8 +24,6 @@ pub(super) const PLACE_JOINS: &str = "LEFT JOIN jobs parent ON parent.id = j.par
     LEFT JOIN issues i ON i.id = j.issue_id
     LEFT JOIN threads th ON th.id = COALESCE(j.thread_id, parent.thread_id)";
 
-/// Read from [`PLACE_COLUMNS`]. `job_id` is `None` only where the job is
-/// LEFT JOINed and absent.
 pub(super) struct JobPlace {
     pub(super) job_id: Option<String>,
     node_name: Option<String>,
@@ -48,19 +31,12 @@ pub(super) struct JobPlace {
     parent_segment: Option<String>,
     exec_seq: Option<i64>,
     issue_number: Option<i64>,
-    /// The issue's status and last write, which only the oracle's resolution
-    /// time reads; the store records the real one.
     #[cfg(test)]
     issue_status: Option<String>,
     #[cfg(test)]
     issue_updated_at: Option<i64>,
-    /// The thread's home, from its name and its parent's.
     thread_home: Option<cairn_uri::ThreadHome>,
-    /// The job's parent is itself a task, so the joined columns name only one
-    /// of the generations its address carries.
     nested: bool,
-    /// The job's canonical home, resolved from its whole ancestry for a
-    /// nested job by [`resolve_nested_places`].
     home: Option<String>,
 }
 
@@ -88,8 +64,6 @@ impl JobPlace {
         })
     }
 
-    /// When the job's issue merged or closed, if it did, as the read-time
-    /// derivation took it.
     #[cfg(test)]
     pub(super) fn issue_resolved_at(&self) -> Option<i64> {
         issue_resolved_at(self.issue_status.as_deref(), self.issue_updated_at)
@@ -125,7 +99,6 @@ impl JobPlace {
         }
     }
 
-    /// The address of the job's named artifact, or the job's own address.
     fn artifact_uri(&self, project_key: &str, output_name: Option<&str>) -> String {
         if let (Some(home), Some(name)) = (&self.home, output_name) {
             return format!("{home}/{name}");
@@ -152,7 +125,6 @@ impl JobPlace {
         }
     }
 
-    /// "#5508 builder", "thread design", "review in thread design".
     fn label(&self) -> String {
         let who = self
             .node_name
@@ -215,7 +187,6 @@ pub(super) fn entry(
             NotificationState::Resolved
         },
         state_at: resolved_at,
-        // A resolved entry has nothing left to act on.
         action: if open { action } else { None },
         deferred_until: None,
         stale: false,
@@ -223,16 +194,6 @@ pub(super) fn entry(
     }
 }
 
-/// Give each entry the line a thread wrote about its cause: the newest live
-/// headline whose `ref` is the entry's source, or failing that the issue the
-/// source sits under (a PR's artifact, a node's review). An entry whose source
-/// already named its line (a message to the operator linked to a headline)
-/// keeps it.
-///
-/// Any thread in the project counts, not only the one the entry's job lives
-/// in: a builder's PR has no thread of its own, and the thread that writes
-/// about it is the one coordinating the work. The `ref` is what binds them.
-/// An unreadable headline store costs the line, never the entry.
 pub(super) async fn attach_headlines(
     db: &LocalDb,
     project: &ProjectRef,
@@ -258,11 +219,6 @@ pub(super) async fn attach_headlines(
     }
 }
 
-/// A message to the operator that states a default: open until he answers
-/// it, resolved inside the window after. Read from the private database,
-/// where his messages live whichever database the project's other sources
-/// come from. The entry carries the message's linked headline line itself,
-/// since that headline's `ref` need not be the message.
 pub(super) async fn operator_messages(
     local: &LocalDb,
     project: &ProjectRef,
@@ -290,7 +246,6 @@ pub(super) async fn operator_messages(
     Ok(entries)
 }
 
-/// The line of the headline a message links, if its store still has it.
 async fn linked_headline(
     message: &crate::operator::Message,
 ) -> Option<crate::threads::headlines::HeadlineAbout> {
@@ -311,7 +266,6 @@ async fn linked_headline(
     Some(crate::threads::headlines::HeadlineAbout { line, uri })
 }
 
-/// The first question's text from a stored `questions` payload.
 pub(super) fn first_question(questions: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(questions).ok()?;
     let list = value
@@ -407,8 +361,6 @@ pub(super) fn tenet_entry(
     )
 }
 
-/// A rewording of approved tenet `number`, as revision `revision`, awaiting
-/// the operator; its entry is its own, beside the tenet's original one.
 pub(super) fn tenet_rewording_entry(
     project: &ProjectRef,
     number: i64,
@@ -475,11 +427,6 @@ pub(super) fn pr_entry(
     )
 }
 
-/// Per turn: a warm run hosts many turns, and a dismissal closes one failure,
-/// not every later one in the same run. `cause` is why the unowned-running
-/// sweep did not continue it (its `Cause::tag`), when it reported one. A
-/// refused launch has no turn: `source_id` names its job, and `reason` is the
-/// refusal.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn failure_entry(
     project: &ProjectRef,
@@ -613,9 +560,6 @@ fn review_entry(project: &ProjectRef, row: &StoredRow) -> Option<OperatorNotific
     ))
 }
 
-/// The stored-entry statement; `{filter}` names the rows and binds the
-/// project as `?1`. Every join is by primary key, to the cause's own row and
-/// the job it belongs to.
 const STORED_SQL: &str =
     "SELECT n.kind, n.source_id, n.at, COALESCE(n.resolved_at, n.issue_resolved_at),
         n.stale_at, n.deferral_id, n.resurfaced_by, n.detail_json, n.job_id,
@@ -646,14 +590,6 @@ fn stored_sql(index: &str, filter: &str) -> String {
         .replace("{FILTER}", filter)
 }
 
-/// The three stored reads: open now; resolved by their own resolution inside
-/// the window; and resolved by their issue's inside the window. Each seeks the
-/// partial index its filter names, so an open read never visits a row on a
-/// resolved issue or an ended job.
-///
-/// A closed review records its resolution, so the evictor reaches it, but
-/// neither resolved read shows it: the center has only ever listed a review
-/// while it awaits the operator.
 pub(super) fn stored_statements() -> [String; 3] {
     [
         stored_sql("idx_operator_notifications_open", OPEN_SQL),
@@ -670,7 +606,6 @@ pub(super) fn stored_statements() -> [String; 3] {
     ]
 }
 
-/// One stored row, before rendering.
 struct StoredRow {
     kind: String,
     source_id: String,
@@ -771,8 +706,6 @@ fn render(
             row.permission?,
             resolved_at,
         )),
-        // A rewording's row is keyed by its revision and carries what it
-        // renders; a proposal's joins its tenet.
         "tenet" if row.detail.get("revision").is_some() => Some(tenet_rewording_entry(
             project,
             row.detail.get("number")?.as_i64()?,
@@ -858,8 +791,6 @@ fn render(
     }
 }
 
-/// Every stored entry of one project open now, and for the "all" view those
-/// resolved since `since`. The open view runs the open statement alone.
 pub(super) async fn stored(
     db: &LocalDb,
     project: &ProjectRef,
@@ -904,12 +835,6 @@ pub(super) async fn stored(
         .collect())
 }
 
-/// Give each place whose job is a task of a task its canonical home.
-///
-/// The place's joined columns carry one parent generation, which is the whole
-/// address of a node or a direct task; a deeper task's address carries every
-/// generation down from its node, so it is taken from the one job-to-home
-/// resolution instead. Delegation is rarely nested, so this is usually a no-op.
 async fn resolve_nested_places<'a>(db: &LocalDb, places: impl Iterator<Item = &'a mut JobPlace>) {
     for place in places.filter(|place| place.nested) {
         if let Some(job_id) = place.job_id.as_deref() {
@@ -921,16 +846,12 @@ async fn resolve_nested_places<'a>(db: &LocalDb, places: impl Iterator<Item = &'
     }
 }
 
-/// One settled desktop release attempt, as the failure rule reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ReleaseAttempt {
     pub id: String,
     pub version: String,
-    /// A rehearsal (`shadow`) or a release (`live`).
     pub rehearsal: bool,
     pub ended_at: i64,
-    /// A release: verified public (`verify` on `all` succeeded). A rehearsal:
-    /// every row it laid out succeeded.
     pub succeeded: bool,
 }
 
@@ -940,11 +861,6 @@ fn version_parts(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(parsed)
 }
 
-/// Every failed attempt and when it resolved (`None`: still open). A failed
-/// release resolves when a later attempt verifies the same version public, or
-/// once a newer version is verified public: it is superseded, and the actor
-/// refuses to publish it over the newer one. A failed rehearsal resolves at
-/// the next rehearsal that succeeded or release that verified.
 pub(super) fn release_resolutions(
     attempts: &[ReleaseAttempt],
 ) -> Vec<(&ReleaseAttempt, Option<i64>)> {
@@ -975,9 +891,6 @@ pub(super) fn release_resolutions(
         .collect()
 }
 
-/// Failed desktop releases and rehearsals, open until [`release_resolutions`]
-/// resolves them. Ledger times are milliseconds; the notification center uses
-/// seconds.
 pub(super) async fn release_failures(
     local: &LocalDb,
     project: &ProjectRef,
@@ -1037,7 +950,6 @@ pub(super) async fn release_failures(
         .collect())
 }
 
-/// What the registered hold sources report for the project.
 pub(super) fn holds(registry: &HoldRegistry, project: &ProjectRef) -> Vec<OperatorNotification> {
     registry
         .holds_for(&project.id)

@@ -1,10 +1,3 @@
-//! The stored notification center against the derivation it replaced
-//! ([`super::oracle`]): each production writer, driven for real on a seeded
-//! database, must leave `operator_notifications` (read by
-//! [`super::read_project`]) saying exactly what the oracle derives from the
-//! source rows, and must keep each job's input counters equal to the count of
-//! its rows.
-
 use super::*;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
@@ -51,13 +44,9 @@ fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
 async fn seeded(name: &str) -> (Arc<LocalDb>, Orchestrator) {
     let db = Arc::new(migrated_test_db(name).await);
     db.execute_script(SEED).await.unwrap();
-    // A raw insert is not a writer: give the seeded job the stored facts its
-    // rows imply, as the migration's backfill would.
     cairn_db::stored_status::jobs::seed_from_sources_for_test(&db)
         .await
         .unwrap();
-    // The derivation windows a failure by its turn's creation; the store by
-    // its resolution. A turn created now is inside both.
     db.execute(
         "UPDATE turns SET created_at = ?1, updated_at = ?1 WHERE id = 't1'",
         (chrono::Utc::now().timestamp() - 5,),
@@ -69,7 +58,6 @@ async fn seeded(name: &str) -> (Arc<LocalDb>, Orchestrator) {
     (db, orch)
 }
 
-/// What an entry shows, compared field by field.
 type Shown = (
     String,
     NotificationKind,
@@ -101,20 +89,12 @@ fn shown(entries: Vec<OperatorNotification>) -> Vec<Shown> {
     shown
 }
 
-/// Stored equals derived, and every job's counters equal their rows, and the
-/// sidebar rows read from them equal the old read-time derivation.
 async fn assert_stored_is_derived(db: &LocalDb, step: &str) {
     cairn_core_base::jobs::queries::sidebar_oracle::assert_thread_status_is_derived(db, "p", step)
         .await;
     cairn_core_base::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(db, "p", step)
         .await;
-    // The oracle reads an issue's resolution time from `issues.updated_at`; the
-    // store records the real one (`merged_at` / `closed_at`). They are equal
-    // when the resolve writes them, but any later write to the issue row (an
-    // ask or answer re-deriving its attention) moves `updated_at` on, and when
-    // that lands in a later wall-clock second the two disagree by one second.
-    // Put the oracle's proxy back on the real resolution time so the
-    // comparison still checks every other field exactly.
+    // WHY: Later issue writes move the oracle's updated_at proxy without changing the stored resolution time.
     db.execute(
         concat!(
             "UPDATE issues SET updated_at = COALESCE(merged_at, closed_at, done_at, updated_at)
@@ -251,8 +231,6 @@ async fn ask_background(orch: &Orchestrator) -> String {
     newest_prompt(&orch.db.local, true).await
 }
 
-/// A blocking ask commits its prompt and yields its turn before it waits for
-/// the answer; the test takes the committed state and drops the waiter.
 async fn ask_blocking(orch: &Orchestrator) -> Option<String> {
     let before: i64 = orch
         .db
@@ -264,8 +242,6 @@ async fn ask_blocking(orch: &Orchestrator) -> Option<String> {
         )
         .await
         .unwrap();
-    // The ask waits for its answer once its prompt commits; the timeout drops
-    // that wait.
     let _ = tokio::time::timeout(
         std::time::Duration::from_millis(1500),
         crate::authorization::prompts::ask_questions(
@@ -429,7 +405,6 @@ async fn review_visibility_and_deferral_follow_the_pending_version() {
     let _ = cairn_db::stored_status::take_delivered_on_this_thread();
     let v1 = write_artifact(&db).await;
     assert_review_announced();
-    // An active thread owns the gate even without a session.
     assert_reviews(&db, None).await;
     db.execute(
         "UPDATE issues SET parent_thread_id = NULL, parent_issue_id = 'i-parent' WHERE id = 'i'",
@@ -438,7 +413,6 @@ async fn review_visibility_and_deferral_follow_the_pending_version() {
     .await
     .unwrap();
     assert_reviews(&db, None).await;
-    // Without a coordinating job the same pending version falls back to the operator.
     db.execute(
         "UPDATE jobs SET status = 'cancelled' WHERE id = 'j-parent'",
         (),
@@ -667,8 +641,6 @@ async fn cancel_turns(orch: &Orchestrator) {
     .unwrap();
 }
 
-/// One case per writer family, each through the production writer, each
-/// compared with the oracle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_writer_family_stores_what_the_oracle_derives() {
     let (db, orch) = seeded("stored-table").await;
@@ -690,14 +662,11 @@ async fn every_writer_family_stores_what_the_oracle_derives() {
         })
     };
     crash.await.unwrap();
-    // The seeded job is in the unowned-running sweep's shape, so the crash is
-    // owed a continuation: a debt the oracle cannot see, and no entry.
     assert!(
         open_failures(&db).await.is_empty(),
         "an owed crash is no entry"
     );
     assert_eq!(debt(&db, "t1").await.0, 0);
-    // The successor resolves the failure strictly after it.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     next_turn(&orch).await;
     assert_stored_is_derived(&db, "successor turn").await;
@@ -748,8 +717,6 @@ async fn every_writer_family_stores_what_the_oracle_derives() {
     assert_stored_is_derived(&db, "issue reopened").await;
 }
 
-/// The open view runs the open statement alone; "all" adds the two resolved
-/// ones. Either way the open view shows exactly what "all" shows open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_open_view_skips_the_resolved_statements() {
     let (db, orch) = seeded("stored-view-statements").await;
@@ -758,9 +725,7 @@ async fn the_open_view_skips_the_resolved_statements() {
     propose(&orch, 2).await;
     let now = chrono::Utc::now().timestamp() + 1;
     let (holds, dismissals) = (HoldRegistry::default(), HashMap::new());
-    // The counter is the whole database's, and the orchestrator's background
-    // work reads it too. Those reads only ever add, so the fewest statements
-    // over a few repetitions is the read's own count.
+    // WHY: Background work shares this statement counter and can only add reads.
     let mut read = Vec::new();
     for view in [NotificationView::Open, NotificationView::All] {
         let mut counted = Vec::new();
@@ -789,13 +754,8 @@ async fn the_open_view_skips_the_resolved_statements() {
     );
 }
 
-/// The open view's read, six statements: the project's key, the operator's
-/// messages, the open stored statement, the headlines, and the desktop release
-/// ledger's attempts (derived on read, so one statement in either view).
 const OPEN_VIEW_STATEMENTS: usize = 6;
 
-/// A fixed-seed walk over the real writers, checked after every step,
-/// including the transitions whose deltas are easiest to double-count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_random_sequence_of_writers_keeps_stored_equal_to_derived() {
     let (db, orch) = seeded("stored-random").await;
@@ -900,9 +860,6 @@ async fn a_random_sequence_of_writers_keeps_stored_equal_to_derived() {
     }
 }
 
-/// The same walk with the job under a thread as well as its issue, so every
-/// writer also moves a thread row: its activity must stay what the old
-/// derivation says, and each move must announce the thread rollup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_random_sequence_on_a_thread_job_keeps_its_thread_row_derived() {
     let (db, orch) = seeded("stored-thread-random").await;
@@ -978,10 +935,6 @@ async fn a_random_sequence_on_a_thread_job_keeps_its_thread_row_derived() {
     }
 }
 
-/// A turn-end attempt a dead process left in flight shows the issue's checks
-/// glyph only until boot: the startup reconciliation fails it through the
-/// stored-state setter, so the glyph clears with no other writer, and the
-/// change is announced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boot_clears_the_checks_glyph_an_attempt_left_by_a_dead_process_shows() {
     let (db, orch) = seeded("stored-boot-checks").await;
@@ -1037,8 +990,6 @@ async fn boot_clears_the_checks_glyph_an_attempt_left_by_a_dead_process_shows() 
     .await;
 }
 
-/// A setter inside a write that then fails leaves nothing behind: no row, no
-/// counter, no announcement.
 #[tokio::test]
 async fn a_rolled_back_write_stores_and_announces_nothing() {
     let db = migrated_test_db("stored-rollback").await;
@@ -1090,8 +1041,6 @@ async fn a_rolled_back_write_stores_and_announces_nothing() {
     assert!(cairn_db::stored_status::take_delivered_on_this_thread().is_empty());
 }
 
-/// The migrations' backfill, replayed over rows written before them, stores
-/// what the oracle derives from those rows.
 #[tokio::test]
 async fn the_backfill_stores_what_the_oracle_derives_from_legacy_rows() {
     use cairn_db::storage::{MigrationRunner, TURSO_MIGRATIONS};
@@ -1152,8 +1101,6 @@ async fn the_backfill_stores_what_the_oracle_derives_from_legacy_rows() {
     MigrationRunner::new(rest).run(&db).await.unwrap();
     assert_stored_is_derived(&db, "backfill").await;
 
-    // A backfilled PR row holds the detail the live writer stores for the same
-    // merge request, and replaying the repair changes nothing.
     async fn details(db: &LocalDb) -> Vec<(String, String)> {
         db.query_all(
             "SELECT kind || ':' || source_id, detail_json FROM operator_notifications ORDER BY 1",
@@ -1192,13 +1139,6 @@ async fn the_backfill_stores_what_the_oracle_derives_from_legacy_rows() {
     assert_eq!(parse(&stored_json).title, "Ship it");
 }
 
-// ---------------------------------------------------------------------------
-// Owed recoveries. The oracle cannot see a debt, so these assert on the
-// stored entries and rows directly.
-// ---------------------------------------------------------------------------
-
-/// Every failure entry the center shows, open or resolved: key, state and
-/// summary.
 async fn failures(db: &LocalDb) -> Vec<(String, NotificationState, String)> {
     read_project(
         db,
@@ -1225,7 +1165,6 @@ async fn open_failures(db: &LocalDb) -> Vec<(String, NotificationState, String)>
         .collect()
 }
 
-/// The failure row of `turn`: `cause_open`, `owed_until`, `detail_json`.
 async fn debt(db: &LocalDb, turn: &str) -> (i64, Option<i64>, String) {
     db.query_one(
         "SELECT cause_open, owed_until, detail_json FROM operator_notifications
@@ -1237,8 +1176,6 @@ async fn debt(db: &LocalDb, turn: &str) -> (i64, Option<i64>, String) {
     .unwrap()
 }
 
-/// A crash the job's process outlived, through the production interruption
-/// writer. Returns the turn's end.
 async fn crash_t1(orch: &Orchestrator) -> i64 {
     let writer = orch.clone();
     tokio::task::spawn_blocking(move || {
@@ -1287,11 +1224,6 @@ async fn claim_retry(orch: &Orchestrator) -> String {
     .expect("the retry claims its successor")
 }
 
-/// A crash on a job the unowned-running sweep will continue is a debt from
-/// the failure write to the successor, and no read between them shows it:
-/// not inside the grace, not after a pass of either sweep before the
-/// deadline. The successor the sweep claims resolves it, and the deadline
-/// passing afterwards opens nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_the_sweep_recovers_never_shows_an_open_failure() {
     let (db, orch) = seeded("stored-owed-recovered").await;
@@ -1313,7 +1245,6 @@ async fn a_crash_the_sweep_recovers_never_shows_an_open_failure() {
         "a gate pass before the deadline"
     );
 
-    // The continuation the sweep launches claims its successor first.
     claim_retry(&orch).await;
     let shown = failures(&db).await;
     assert_eq!(shown.len(), 1, "{shown:#?}");
@@ -1330,8 +1261,6 @@ async fn a_crash_the_sweep_recovers_never_shows_an_open_failure() {
     );
 }
 
-/// The failure write reads the retry chain: an episode whose continuations
-/// are spent is the operator's at once, without waiting for the sweep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spent_budget_at_the_failure_write_opens_at_once() {
     let (db, orch) = seeded("stored-owed-spent").await;
@@ -1352,9 +1281,6 @@ async fn a_spent_budget_at_the_failure_write_opens_at_once() {
     assert_eq!(open[0].0, "agent_failed:t1");
 }
 
-/// A provider found dead is left by the sweep, and a sweep that never runs
-/// settles nothing: either way the gate pass opens the debt at its deadline,
-/// on the loop's sleep bound, and announces it like any other entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_debt_nothing_settles_opens_at_its_deadline_and_is_announced() {
     let (db, orch) = seeded("stored-owed-lapsed").await;
@@ -1366,7 +1292,6 @@ async fn a_debt_nothing_settles_opens_at_its_deadline_and_is_announced() {
         "the gate loop sleeps until the deadline"
     );
 
-    // The process is gone and no run reads live: `Liveness::Dead`.
     db.execute("UPDATE runs SET status = 'crashed' WHERE id = 'r'", ())
         .await
         .unwrap();
@@ -1395,9 +1320,6 @@ async fn a_debt_nothing_settles_opens_at_its_deadline_and_is_announced() {
     );
 }
 
-/// A launch routing refused for its configuration opens one entry on its job,
-/// naming the refusal; a repeat neither duplicates nor reorders it unless the
-/// refusal changed, and the job's next turn resolves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_launch_opens_until_the_jobs_next_turn() {
     let (db, _orch) = seeded("stored-launch-refused").await;
@@ -1450,14 +1372,11 @@ async fn a_refused_launch_opens_until_the_jobs_next_turn() {
     assert_eq!(open_failures(&db).await.len(), 1);
 }
 
-/// The sweep that cannot tell whether the provider lives reports it, and its
-/// report opens the entry with that cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_liveness_report_opens_with_its_cause() {
     let (db, orch) = seeded("stored-owed-unknown").await;
     let ended = crash_t1(&orch).await;
     assert!(failures(&db).await.is_empty());
-    // No process on this host, yet the run still reads live.
     unowned_sweep(
         &orch,
         ended + crate::orchestrator::lifecycle::UNOWNED_OWED_SECS - 1,
@@ -1476,8 +1395,6 @@ async fn an_unknown_liveness_report_opens_with_its_cause() {
     assert_eq!(debt(&db, "t1").await.1, None);
 }
 
-/// The Codex capacity retry's failure write, as `settle_capacity_failed_turn`
-/// makes it.
 async fn capacity_failure(db: &LocalDb) -> i64 {
     db.write(|conn| {
         Box::pin(async move {
@@ -1508,9 +1425,6 @@ async fn capacity_failure(db: &LocalDb) -> i64 {
     .unwrap()
 }
 
-/// A failure the capacity retry owes is no entry while the debt stands; its
-/// claimed successor resolves it, and the retry that gives up (its claimed
-/// turn never started) hands the failure to the operator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owed_retry_opens_no_failure_until_it_gives_up() {
     let (db, orch) = seeded("stored-owed-retry").await;
@@ -1550,9 +1464,6 @@ async fn an_owed_retry_opens_no_failure_until_it_gives_up() {
     );
 }
 
-/// A capacity retry that never claimed its successor (its host stopped
-/// between the failure write and the claim) opens at its deadline, not
-/// before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unclaimed_capacity_retry_opens_only_at_its_deadline() {
     let (db, orch) = seeded("stored-owed-unclaimed").await;
@@ -1565,12 +1476,6 @@ async fn an_unclaimed_capacity_retry_opens_only_at_its_deadline() {
     assert_eq!(open[0].0, "agent_failed:t1");
 }
 
-// ---------------------------------------------------------------------------
-// A child thread's own attention is its parent's (tenet 1510)
-// ---------------------------------------------------------------------------
-
-/// The seeded project with a child thread `latency` under `design`, created
-/// through the thread-create path; returns the child's session job.
 async fn with_child(name: &str) -> (Arc<LocalDb>, Orchestrator, String) {
     let (db, orch) = seeded(name).await;
     let child = crate::threads::crud::create_with_admission(
@@ -1600,8 +1505,6 @@ fn request_for(run: &str) -> crate::callback::types::McpCallbackRequest {
     .unwrap()
 }
 
-/// A session, a live run and a running turn `turn` on `job`, made its current
-/// one; `sequence` is the session's among the job's.
 async fn running_turn(db: &LocalDb, job: &str, turn: &str, sequence: i64) {
     let now = chrono::Utc::now().timestamp();
     db.execute_script(format!(
@@ -1617,8 +1520,6 @@ async fn running_turn(db: &LocalDb, job: &str, turn: &str, sequence: i64) {
     .unwrap();
 }
 
-/// Turn `turn` failed now, through the one call every turn-state writer
-/// makes. Returns its end.
 async fn fail(db: &LocalDb, turn: &str, owner: stored::FailureOwner) -> i64 {
     let turn = turn.to_string();
     let now = chrono::Utc::now().timestamp();
@@ -1657,7 +1558,6 @@ async fn told(db: &LocalDb, needle: &str) -> usize {
         .count()
 }
 
-/// A wake's state and how many attempts failed.
 async fn wake(db: &LocalDb, kind: &str, source: &str) -> Option<(String, i64)> {
     db.query_all(
         "SELECT state, attempts FROM parent_wakes WHERE kind = ?1 AND source_id = ?2",
@@ -1688,10 +1588,6 @@ async fn set_parent_status(db: &LocalDb, status: &str) {
     .unwrap();
 }
 
-/// A child thread's failed turn is no operator entry but one message to its
-/// parent, naming the child; a top-level thread's is the operator's, as it
-/// was. A failure an automatic recovery owes a successor is told only if the
-/// recovery never comes: at its deadline, and never once a successor starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_threads_failed_turn_wakes_its_parent_once_and_never_the_operator() {
     let (db, orch, child_job) = with_child("parent-wake-failure").await;
@@ -1759,9 +1655,6 @@ async fn a_child_threads_failed_turn_wakes_its_parent_once_and_never_the_operato
     assert_eq!(operator_rows_for(&db, &child_job).await, 0);
 }
 
-/// A question from a task of a child thread, or from a task of that task, is
-/// no operator entry; the asking path wakes the child's parent once with the
-/// question's address, and the oracle agrees on what the operator is shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_from_a_childs_task_at_depth_one_or_two_wakes_the_parent_once() {
     let (db, orch, child_job) = with_child("parent-wake-questions").await;
@@ -1825,9 +1718,6 @@ async fn a_question_from_a_childs_task_at_depth_one_or_two_wakes_the_parent_once
     assert_stored_is_derived(&db, "questions from a child's tasks").await;
 }
 
-/// A wake the parent cannot take (it is closed) is retried on a later pass
-/// and delivered once; one still undeliverable past the bound is the
-/// operator's entry after all, labelled with the child.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parent_wake_is_retried_then_falls_back_to_the_operator() {
     use cairn_db::stored_status::parent_wakes::FALLBACK_AFTER_SECS;
@@ -1919,10 +1809,6 @@ async fn a_parent_wake_is_retried_then_falls_back_to_the_operator() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The operator's own acts on a child are its parent's to know (cairn/9064)
-// ---------------------------------------------------------------------------
-
 fn operator_principal() -> cairn_common::identity::PrincipalRef {
     cairn_common::identity::PrincipalRef::Human {
         issuer: "test".into(),
@@ -1931,8 +1817,6 @@ fn operator_principal() -> cairn_common::identity::PrincipalRef {
     }
 }
 
-/// The operator's composer message to `job`, attributed as the transport
-/// attributes his; `verified: false` is anyone else's.
 async fn composer_message(db: &Arc<LocalDb>, job: &str, id: &str, verified: bool) {
     let (db, job, id) = (db.clone(), job.to_string(), id.to_string());
     tokio::task::spawn_blocking(move || {
@@ -1962,8 +1846,6 @@ async fn composer_message(db: &Arc<LocalDb>, job: &str, id: &str, verified: bool
     .unwrap();
 }
 
-/// The wakes pushed to `job`, as `content_ref wake`. A waking message to a
-/// thread pushes one; a passive one pushes none and rides the next turn.
 async fn pushes_to(db: &LocalDb, job: &str) -> Vec<String> {
     db.query_all(
         "SELECT content_ref || ' ' || wake FROM attention_pushes WHERE recipient = ?1",
@@ -1991,8 +1873,6 @@ fn count_of(detail: &str) -> i64 {
         .count
 }
 
-/// A sitting is the operator's messages to one child each within the gap of
-/// the last; a longer gap, or a sitting an hour old, starts the next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn operator_messages_to_a_child_group_into_sittings_by_gap_and_length() {
     use cairn_db::stored_status::parent_wakes::{
@@ -2044,10 +1924,6 @@ async fn operator_messages_to_a_child_group_into_sittings_by_gap_and_length() {
     );
 }
 
-/// The operator's messages to a child reach its parent as one passive line
-/// per sitting, naming the child and when, once he has been quiet on it; a
-/// message nobody verified, or one to a top-level thread, owes nothing, and
-/// the operator viewing the child tells nobody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn operator_messages_to_a_child_reach_its_parent_as_one_passive_line() {
     use cairn_db::stored_status::parent_wakes::SITTING_GAP_SECS;
@@ -2125,10 +2001,6 @@ async fn operator_messages_to_a_child_reach_its_parent_as_one_passive_line() {
     assert_eq!(operator_rows_for(&db, &child_job).await, 0);
 }
 
-/// The operator's Stop of a child's session and his closing of the child each
-/// wake its parent once, whether or not a forward is open; a second Stop of
-/// the same turn, a top-level thread's Stop, and an agent's close tell
-/// nobody, and a close after a reopen is told again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_operators_stop_or_close_of_a_child_wakes_its_parent_once() {
     use crate::threads::crud::{update_with_lifecycle, ThreadEditor};
@@ -2226,8 +2098,6 @@ async fn the_operators_stop_or_close_of_a_child_wakes_its_parent_once() {
     assert_eq!(operator_rows_for(&db, &child_job).await, 0);
 }
 
-/// Owing the parent never decides the operator's act: with the ledger gone,
-/// his message to a child is stored and returned, and his close of it stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unwritable_ledger_never_refuses_the_operators_message_or_close() {
     let (db, orch, child_job) = with_child("operator-acts-unwritable").await;

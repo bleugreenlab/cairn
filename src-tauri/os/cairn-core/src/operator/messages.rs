@@ -1,6 +1,3 @@
-//! The `operator_messages` row, its state, and the transitions every source
-//! of *seen* and *answered* goes through.
-
 use cairn_db::turso::params;
 
 use crate::channels::{ledger::OutboundRecord, operator_message};
@@ -8,18 +5,12 @@ use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// The longest claim a message carries, in characters. A longer one is refused
-/// by name, never truncated.
 pub const MAX_CHARS: usize = 400;
 
-/// `cairn://operator/messages/{n}`, by the number the message took.
 pub fn message_uri(number: u64) -> String {
     cairn_uri::build_operator_message_uri(number)
 }
 
-/// The channel a message was sent through: the provider word of a
-/// `cairn://channels/{provider}` row the operator wrote a purpose line for.
-/// Discord is not one: it has no single conversation with the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
     App,
@@ -50,25 +41,19 @@ impl Via {
         }
     }
 
-    /// `cairn://channels/{provider}`.
     pub fn provider_uri(self) -> String {
         format!("cairn://channels/{}", self.as_str())
     }
 
-    /// Whether a send through it is a transport delivery, with an outbound row.
     pub fn is_phone(self) -> bool {
         self != Via::App
     }
 }
 
-/// How the operator came to see a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeenVia {
-    /// The transport's read receipt (iMessage `date_read`).
     Receipt,
-    /// His headline cursor passed the message's headline.
     Cursor,
-    /// He opened it in the app.
     App,
 }
 
@@ -87,7 +72,6 @@ impl SeenVia {
             .find(|via| via.as_str() == word)
     }
 
-    /// `by read receipt`, as a state line reads it.
     pub fn describe(self) -> &'static str {
         match self {
             SeenVia::Receipt => "by read receipt",
@@ -97,12 +81,9 @@ impl SeenVia {
     }
 }
 
-/// Where the operator's answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnsweredVia {
-    /// A reply on the transport, attributed to the message by its guid.
     Reply,
-    /// His reply in the app, on the message's own URI.
     App,
 }
 
@@ -123,18 +104,15 @@ impl AnsweredVia {
     }
 }
 
-/// One message to the operator. Times are epoch seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub id: String,
     pub project_id: String,
-    /// The sender's canonical home: a thread, or an issue node or task.
     pub sender_home: String,
     pub sender_job_id: String,
     pub via: Via,
     pub content: String,
     pub default_text: Option<String>,
-    /// The linked headline's canonical row URI.
     pub headline: Option<String>,
     pub headline_thread_id: Option<String>,
     pub headline_row_id: Option<i64>,
@@ -143,11 +121,7 @@ pub struct Message {
     pub seen_via: Option<SeenVia>,
     pub answered_at: Option<i64>,
     pub answered_via: Option<AnsweredVia>,
-    /// The `channel_inbound` id of a transport reply, or the thread message id
-    /// of an app reply.
     pub answer_ref: Option<String>,
-    /// The number it took on this install: its address. The `id` stays the
-    /// key its delivery and receipts correlate on.
     pub number: u64,
 }
 
@@ -156,8 +130,6 @@ impl Message {
         message_uri(self.number)
     }
 
-    /// Whether it waits on him: a message that states a default is in his
-    /// notification center until he answers it.
     pub fn waits(&self) -> bool {
         self.default_text.is_some()
     }
@@ -165,7 +137,6 @@ impl Message {
 
 const COLUMNS: &str = "id, project_id, sender_home, sender_job_id, via, content, default_text, headline, headline_thread_id, headline_row_id, created_at, seen_at, seen_via, answered_at, answered_via, answer_ref";
 
-/// [`COLUMNS`] and the number the insert stamped, for every read.
 const READ_COLUMNS: &str = "id, project_id, sender_home, sender_job_id, via, content, default_text, headline, headline_thread_id, headline_row_id, created_at, seen_at, seen_via, answered_at, answered_via, answer_ref, number";
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<Message> {
@@ -174,7 +145,6 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<Message> {
         project_id: row.text(1)?,
         sender_home: row.text(2)?,
         sender_job_id: row.text(3)?,
-        // The CHECK admits only the three words.
         via: Via::parse(&row.text(4)?).unwrap_or(Via::App),
         content: row.text(5)?,
         default_text: row.opt_text(6)?,
@@ -194,8 +164,6 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<Message> {
     })
 }
 
-/// The headline a message links: its canonical row URI, and the store row it
-/// names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadlineLink {
     pub uri: String,
@@ -203,7 +171,6 @@ pub struct HeadlineLink {
     pub row_id: i64,
 }
 
-/// A message about to be written.
 #[derive(Debug, Clone)]
 pub struct NewMessage {
     pub id: String,
@@ -217,9 +184,6 @@ pub struct NewMessage {
     pub created_at: i64,
 }
 
-/// The one outbound row a phone `via` writes beside its message: the
-/// operator's configured conversation on that provider and the text exactly as
-/// it goes on the wire.
 #[derive(Debug, Clone)]
 pub struct NewDelivery {
     pub channel: &'static str,
@@ -228,9 +192,6 @@ pub struct NewDelivery {
     pub created_at_ms: i64,
 }
 
-/// Write a message and, for a phone `via`, its pending outbound row, in one
-/// transaction: a message never exists without the delivery it promised, and
-/// a delivery never exists without its message.
 pub async fn insert(
     db: &LocalDb,
     message: &NewMessage,
@@ -302,8 +263,6 @@ pub async fn insert(
     Ok(())
 }
 
-/// The message an address segment names: its number, or a legacy storage id,
-/// which the second field reports so the reply can name the mapping.
 pub async fn resolve(db: &LocalDb, segment: &str) -> Result<Option<(Message, bool)>, String> {
     use cairn_db::storage::address_numbers::{resolve, Numbered};
     let Some(resolved) = resolve(db, Numbered::OperatorMessage, None, segment).await? else {
@@ -314,8 +273,6 @@ pub async fn resolve(db: &LocalDb, segment: &str) -> Result<Option<(Message, boo
         .map(|message| (message, resolved.legacy)))
 }
 
-/// The `Adjusted:` line a reply carries when `segment` named `message` by its
-/// legacy storage id.
 pub fn legacy_line(segment: &str, message: &Message) -> cairn_common::adjustment::Adjustment {
     let received = cairn_uri::CairnResource::OperatorMessage {
         id: segment.to_string(),
@@ -334,7 +291,6 @@ pub async fn get(db: &LocalDb, id: &str) -> Result<Option<Message>, String> {
     .map_err(|error| error.to_string())
 }
 
-/// One sender's messages, newest first; `limit: None` is all of them.
 pub async fn for_sender(
     db: &LocalDb,
     home: &str,
@@ -352,8 +308,6 @@ pub async fn for_sender(
     .map_err(|error| error.to_string())
 }
 
-/// Every message, newest first: the operator's own view. `limit: None` is
-/// all of them.
 pub async fn all(db: &LocalDb, limit: Option<usize>) -> Result<Vec<Message>, String> {
     db.query_all(
         format!(
@@ -366,8 +320,6 @@ pub async fn all(db: &LocalDb, limit: Option<usize>) -> Result<Vec<Message>, Str
     .map_err(|error| error.to_string())
 }
 
-/// The project's messages that wait on the operator: open while unanswered,
-/// and those answered at or after `since`.
 pub async fn waiting(db: &LocalDb, project_id: &str, since: i64) -> Result<Vec<Message>, String> {
     db.query_all(
         format!(
@@ -382,7 +334,6 @@ pub async fn waiting(db: &LocalDb, project_id: &str, since: i64) -> Result<Vec<M
     .map_err(|error| error.to_string())
 }
 
-/// A message's delivery row, if its `via` wrote one.
 pub async fn delivery(db: &LocalDb, message: &Message) -> Result<Option<OutboundRecord>, String> {
     if !message.via.is_phone() {
         return Ok(None);
@@ -396,21 +347,15 @@ pub async fn delivery(db: &LocalDb, message: &Message) -> Result<Option<Outbound
     .await
 }
 
-/// A message's state, from its own row and its delivery row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
-    /// Written, not yet on the transport.
     Sent,
-    /// On the transport (or in the app, which delivers on write).
     Delivered,
-    /// The transport refused it. `retrying` while attempts remain.
     DeliveryFailed {
         error: String,
         attempts: i64,
         retrying: bool,
     },
-    /// He has seen it, and not answered. `via` is absent only when the answer
-    /// path stamped the time.
     Seen {
         via: Option<SeenVia>,
         since: i64,
@@ -432,8 +377,6 @@ impl State {
         }
     }
 
-    /// The state as one line a thread reads: `seen by read receipt 3h ago, no
-    /// reply` is how it knows he knows.
     pub fn describe(&self, now: i64) -> String {
         match self {
             State::Sent => "sent, not yet delivered".to_string(),
@@ -465,7 +408,6 @@ impl State {
     }
 }
 
-/// `just now`, `12m ago`, `3h ago`, `2d ago`.
 pub fn ago(seconds: i64) -> String {
     match seconds.max(0) {
         0..=59 => "just now".to_string(),
@@ -475,8 +417,6 @@ pub fn ago(seconds: i64) -> String {
     }
 }
 
-/// Answered dominates seen, and seen dominates delivery: once he has the
-/// message, how it reached him no longer changes what the sender should do.
 pub fn state(message: &Message, outbound: Option<&OutboundRecord>) -> State {
     if let Some(at) = message.answered_at {
         return State::Answered {
@@ -510,18 +450,12 @@ pub fn state(message: &Message, outbound: Option<&OutboundRecord>) -> State {
     }
 }
 
-/// Which unseen messages a seen source names.
 #[derive(Debug, Clone)]
 pub enum MessageFilter {
-    /// These messages, by id.
     Ids(Vec<String>),
-    /// Messages linked to a headline of `thread_id` at or below `through`.
     HeadlineThrough { thread_id: String, through: i64 },
 }
 
-/// Mark every unseen message `filter` names as seen `via` at `at`, and send
-/// each one's sender a passive notice. Returns the messages that moved; a
-/// message already seen moves nothing and earns no second notice.
 pub async fn record_seen(
     orch: &Orchestrator,
     filter: MessageFilter,
@@ -583,8 +517,6 @@ pub async fn record_seen(
     Ok(seen)
 }
 
-/// The operator's headline cursor on `thread_id` moved through `through`:
-/// every message linked to a headline it now covers is seen.
 pub async fn cursor_moved(
     orch: &Orchestrator,
     thread_id: &str,
@@ -603,9 +535,6 @@ pub async fn cursor_moved(
     .await
 }
 
-/// Record the operator's answer. A message not yet seen is seen by it, with
-/// no separate seen notice: the answer itself reaches the sender, at steer.
-/// Returns the message, or `None` when it was already answered.
 pub async fn record_answered(
     orch: &Orchestrator,
     id: &str,
@@ -646,9 +575,6 @@ pub async fn record_answered(
     Ok(message)
 }
 
-/// Attach the thread message an answer was delivered as, once the answer is
-/// recorded: the answer is recorded before it is delivered, so the id it was
-/// delivered under is only known afterward.
 pub async fn attach_answer_ref(db: &LocalDb, id: &str, answer_ref: &str) -> Result<(), String> {
     db.execute(
         "UPDATE operator_messages SET answer_ref = ?2 WHERE id = ?1 AND answer_ref IS NULL",
@@ -659,9 +585,6 @@ pub async fn attach_answer_ref(db: &LocalDb, id: &str, answer_ref: &str) -> Resu
     .map_err(|error| format!("failed to attach the answer's message: {error}"))
 }
 
-/// The thread a sender home names when it is a thread's own home (not one of
-/// its tasks): the thread's database and id. A thread is addressed by name,
-/// so whichever session it holds when something arrives receives it.
 async fn sender_thread(
     orch: &Orchestrator,
     home: &str,
@@ -681,15 +604,9 @@ async fn sender_thread(
     Ok(Some((db, thread_id)))
 }
 
-/// How an answer reached the message's sender, which its header says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerHeader<'a> {
-    /// The operator answered this message itself: in the app, or by a native
-    /// reply on a transport.
     Reply,
-    /// The operator texted without a reply-to on `provider`, and the text was
-    /// routed here only because this message is the latest any thread sent
-    /// him there in 24 hours. It may not be about the message at all.
     Inferred { provider: &'a str },
 }
 
@@ -704,11 +621,6 @@ impl AnswerHeader<'_> {
     }
 }
 
-/// Deliver the operator's answer to the job that sent the message, headed by
-/// how it reached the sender. A thread's own session takes it through the
-/// thread's append, which steers it; any other sender (an issue node, or a
-/// task of a thread or node) takes it on its own job, never a sibling or its
-/// issue's root. Returns the thread message id when there is one.
 pub async fn deliver_answer(
     orch: &Orchestrator,
     message: &Message,
@@ -751,7 +663,6 @@ pub async fn deliver_answer(
     Ok(None)
 }
 
-/// A change the app's views and the notification center must see.
 fn announce(orch: &Orchestrator, messages: &[Message]) {
     let mut projects = messages
         .iter()
@@ -766,14 +677,10 @@ fn announce(orch: &Orchestrator, messages: &[Message]) {
     );
 }
 
-/// The idempotency key of a message's one seen notice.
 pub fn seen_notice_key(id: &str) -> String {
     format!("operator-seen:{id}")
 }
 
-/// The job a message's notices reach: a thread sender's current session,
-/// addressed by the thread's name as [`deliver_answer`] addresses it, or the
-/// sending job itself for an issue node or a task.
 async fn notice_recipient(orch: &Orchestrator, message: &Message) -> Result<String, String> {
     match sender_thread(orch, &message.sender_home).await? {
         Some((db, thread_id)) => crate::threads::ensure_thread_session(&db, &thread_id).await,
@@ -781,12 +688,6 @@ async fn notice_recipient(orch: &Orchestrator, message: &Message) -> Result<Stri
     }
 }
 
-/// The sender's passive notice that he saw it. It rides along with the
-/// sender's next turn rather than waking it: being seen changes nothing the
-/// sender must do now, and a waiting message's default still stands. It is
-/// addressed to a job, never a run, because `record_seen` has already stamped
-/// the message: a sender with no run now must still find it when it next
-/// wakes, since nothing queues it again.
 async fn notify_seen(orch: &Orchestrator, message: &Message, via: SeenVia) {
     let job_id = match notice_recipient(orch, message).await {
         Ok(job_id) => job_id,

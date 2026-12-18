@@ -1,14 +1,3 @@
-//! The notification center as it was derived at read time, kept only as the
-//! oracle the stored entries (`operator_notifications`, written by
-//! `cairn_db::stored_status::notifications`) are tested against. One
-//! derivation per kind; each reads its source rows and decides, from the row
-//! alone, whether the cause is open now or when it resolved.
-//!
-//! It differs from the derivation it preserves in one deliberate way: there is
-//! no 30 s settle for a failed turn. A failure an automatic recovery owes a
-//! successor is never written as an entry, which is what the clock stood in
-//! for (harness ruling, cairn://p/cairn/messages/cbbf4bc4).
-
 use super::derive::{entry, issue_resolved_at, JobPlace, PLACE_COLUMNS, PLACE_JOINS};
 use super::{
     NotificationKind, OperatorNotification, PermissionActionRequest, ProjectRef, RECENT_WINDOW_SECS,
@@ -21,8 +10,6 @@ fn db_error(error: DbError) -> String {
     error.to_string()
 }
 
-/// Every entry one project's sources derive at `now`, with dismissals applied,
-/// exactly as [`super::read_project`] assembles the stored ones.
 pub(crate) async fn derive_snapshot(
     db: &LocalDb,
     local: &LocalDb,
@@ -60,7 +47,6 @@ pub(crate) async fn derive_snapshot(
     Ok(super::finish(entries, dismissals, since))
 }
 
-/// Rows a kind reads: those open now, and those resolved inside the window.
 async fn open_and_recent<T: Send + 'static>(
     db: &LocalDb,
     select: &str,
@@ -257,9 +243,6 @@ async fn tenets(
         .collect())
 }
 
-/// Rewordings of approved tenets: open while awaiting, resolved when answered
-/// or withdrawn. A revision that never went to the operator has no
-/// `closed_at` and is no entry.
 async fn tenet_rewordings(
     db: &LocalDb,
     project: &ProjectRef,
@@ -459,9 +442,6 @@ async fn agent_failures(
         .collect())
 }
 
-/// Whether the operator is shown the `kind` entry from `source_id` on
-/// `job_id`: its job reports to the operator, or the wake owed to a child
-/// thread's parent instead fell back to him (tenet 1510).
 async fn operators(
     db: &LocalDb,
     kind: &'static str,
