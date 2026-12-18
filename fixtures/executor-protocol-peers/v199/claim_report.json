@@ -1,7 +1,0 @@
-{
-  "description": "Derived from the v198 fixture: v199 added the object-plane mirror (new frames), not this frame.",
-  "frame": {
-    "type": "claim",
-    "entry_id": "entry-v199"
-  }
-}

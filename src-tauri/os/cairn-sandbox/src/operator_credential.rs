@@ -659,7 +659,12 @@ impl Confinement {
         command: &mut std::process::Command,
     ) -> std::io::Result<()> {
         match self {
-            Self::OperatorAct | Self::Unconfined | Self::CredentialFloor => Ok(()),
+            Self::OperatorAct => Ok(()),
+            Self::Unconfined | Self::CredentialFloor => {
+                #[cfg(target_os = "linux")]
+                crate::linux::seccomp::add_kernel_floor(command);
+                Ok(())
+            }
             Self::Fenced(policy) => crate::install_pre_exec(command, policy),
             Self::SandboxHost => {
                 #[cfg(target_os = "macos")]
@@ -672,6 +677,8 @@ impl Confinement {
                     ));
                 }
                 let _ = private_roots;
+                #[cfg(target_os = "linux")]
+                crate::linux::seccomp::add_kernel_floor(command);
                 Ok(())
             }
         }

@@ -16,7 +16,6 @@ pub struct EdgeWitness {
 fn gate_of(edge: EdgeId) -> Option<PeerFeature> {
     match edge {
         EdgeId::ExecutorInferenceRead => Some(PeerFeature::ExecutorPrivateRoots),
-        EdgeId::OperatorLoginReachable => Some(PeerFeature::WithheldLogins),
         _ => None,
     }
 }

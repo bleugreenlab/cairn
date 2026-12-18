@@ -88,7 +88,8 @@ mod unix {
             return Err(refusal);
         }
         // WHY: Linux confinement is a `pre_exec` hook, which a direct
-        // `posix_spawn` cannot run.
+        // `posix_spawn` cannot run, so this spawn also goes without the Linux
+        // kernel floor an unconfined spawn otherwise carries.
         if !matches!(config.confinement, Confinement::Unconfined) {
             return Err("an inherited secret is delivered only to an unconfined spawn".to_string());
         }

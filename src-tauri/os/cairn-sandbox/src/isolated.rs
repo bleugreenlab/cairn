@@ -216,6 +216,13 @@ mod linux {
     };
 
     use super::IsolatedChild;
+    #[cfg(target_arch = "x86_64")]
+    use crate::linux::seccomp::X32_SYSCALL_BIT;
+    use crate::linux::seccomp::{
+        data_arg_low, errno, install, jump, statement, AUDIT_ARCH, BPF_ABS, BPF_JEQ, BPF_JMP,
+        BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W, DATA_ARCH, DATA_NR, SECCOMP_RET_ALLOW,
+        SECCOMP_RET_KILL_PROCESS,
+    };
 
     const FLOOR_ABI: ABI = ABI::V2;
     const TARGET_ABI: ABI = ABI::V9;
@@ -240,6 +247,7 @@ mod linux {
     pub(super) struct Rules {
         readable: Vec<PathBuf>,
         writable: Vec<PathBuf>,
+        filter: Vec<libc::sock_filter>,
     }
 
     impl Rules {
@@ -249,12 +257,13 @@ mod linux {
             Self {
                 readable,
                 writable: vec![child.scratch.clone(), PathBuf::from("/dev/null")],
+                filter: seccomp_filter(),
             }
         }
 
         pub(super) fn apply(&self) -> io::Result<()> {
             restrict(&self.readable, &self.writable)?;
-            install_filter()
+            install(&self.filter)
         }
     }
 
@@ -292,50 +301,10 @@ mod linux {
         io::Error::other(format!("landlock: {error}"))
     }
 
-    const BPF_LD: u16 = 0x00;
-    const BPF_W: u16 = 0x00;
-    const BPF_ABS: u16 = 0x20;
-    const BPF_JMP: u16 = 0x05;
-    const BPF_JEQ: u16 = 0x10;
-    const BPF_JSET: u16 = 0x40;
-    const BPF_K: u16 = 0x00;
-    const BPF_RET: u16 = 0x06;
-    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
-    // WHY: clone's flags are args[0] on x86_64 and aarch64, both little-endian, so their low word
-    // sits at offset 16.
-    const DATA_NR: u32 = 0;
-    const DATA_ARCH: u32 = 4;
-    const DATA_ARG0_LOW: u32 = 16;
+    const DATA_ARG0_LOW: u32 = data_arg_low(0);
     const CLONE_THREAD: u32 = libc::CLONE_THREAD as u32;
 
-    #[cfg(target_arch = "x86_64")]
-    const AUDIT_ARCH: u32 = 0xC000_003E;
-    #[cfg(target_arch = "aarch64")]
-    const AUDIT_ARCH: u32 = 0xC000_00B7;
-
-    // WHY: x32 syscall numbers carry this bit and would otherwise reach socket under another
-    // number.
-    #[cfg(target_arch = "x86_64")]
-    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
-
-    fn statement(code: u16, k: u32) -> libc::sock_filter {
-        libc::sock_filter {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-
-    fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
-        libc::sock_filter { code, jt, jf, k }
-    }
-
     pub(super) fn seccomp_filter() -> Vec<libc::sock_filter> {
-        let errno = |code: i32| SECCOMP_RET_ERRNO | (code as u32 & 0xffff);
         #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut refused = vec![
             libc::SYS_socket,
@@ -384,34 +353,6 @@ mod linux {
         program.push(statement(BPF_RET | BPF_K, errno(libc::EPERM)));
         program.push(statement(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
         program
-    }
-
-    fn install_filter() -> io::Result<()> {
-        let mut filter = seccomp_filter();
-        let program = libc::sock_fprog {
-            len: filter.len() as libc::c_ushort,
-            filter: filter.as_mut_ptr(),
-        };
-        // SAFETY: no_new_privs is set (Landlock's restrict_self set it, and it
-        // is set again here in case that ever changes); the program pointer is
-        // valid for the duration of the call, which copies it.
-        unsafe {
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::prctl(
-                libc::PR_SET_SECCOMP,
-                SECCOMP_MODE_FILTER,
-                &program as *const libc::sock_fprog,
-            ) != 0
-            {
-                return Err(io::Error::other(format!(
-                    "seccomp: {}",
-                    io::Error::last_os_error()
-                )));
-            }
-        }
-        Ok(())
     }
 }
 

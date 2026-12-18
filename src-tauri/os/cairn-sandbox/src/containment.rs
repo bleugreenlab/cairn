@@ -834,7 +834,276 @@ pub fn observe_operator_credential_read(
     boot: &str,
     platform: Option<RemotePlatform>,
 ) -> EdgeDisposition {
-    let edge = EdgeId::OperatorCredentialRead;
+    observe_machine_edge(
+        EdgeId::OperatorCredentialRead,
+        "the operator credential boundary",
+        probe_operator_credential_read,
+        provider,
+        build_id,
+        boot,
+        platform,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TlsAttach {
+    Refused(&'static str),
+    Reached(&'static str),
+    Unclassified(i32),
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn classify_tls_attach(result: i32) -> TlsAttach {
+    match result {
+        0 => TlsAttach::Reached("the attach succeeded"),
+        libc::EPERM => TlsAttach::Refused("EPERM, the seccomp floor"),
+        libc::ENOENT => {
+            TlsAttach::Refused("ENOENT, no tls protocol is registered and the module cannot load")
+        }
+        libc::ENOTCONN => TlsAttach::Reached(
+            "ENOTCONN, the tls module loaded and refused only the unconnected socket",
+        ),
+        libc::EEXIST => TlsAttach::Reached("EEXIST, a protocol was already attached"),
+        other => TlsAttach::Unclassified(other),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn classify_io_uring(result: i32) -> TlsAttach {
+    match result {
+        0 => TlsAttach::Reached(
+            "io_uring_setup succeeded, and io_uring's socket commands set options without setsockopt",
+        ),
+        libc::ENOSYS => TlsAttach::Refused("io_uring ENOSYS, the seccomp floor"),
+        libc::EPERM => TlsAttach::Refused("io_uring EPERM, disabled for this process"),
+        other => TlsAttach::Unclassified(other),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TlsAttachReport {
+    pub(crate) control: i32,
+    pub(crate) ulp: i32,
+    pub(crate) io_uring: i32,
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn attempt_tls_attach() -> [i32; 3] {
+    let errno = || {
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL)
+    };
+    let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+    if socket < 0 {
+        return [errno(), 0, 0];
+    }
+    let one: libc::c_int = 1;
+    if libc::setsockopt(
+        socket,
+        libc::IPPROTO_TCP,
+        libc::TCP_NODELAY,
+        (&one as *const libc::c_int).cast(),
+        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+    ) != 0
+    {
+        let control = errno();
+        libc::close(socket);
+        return [control, 0, 0];
+    }
+    let ulp = if libc::setsockopt(
+        socket,
+        libc::IPPROTO_TCP,
+        crate::linux::seccomp::TCP_ULP as libc::c_int,
+        b"tls".as_ptr().cast(),
+        3,
+    ) == 0
+    {
+        0
+    } else {
+        errno()
+    };
+    libc::close(socket);
+    let mut params = [0u64; 16];
+    let ring = libc::syscall(
+        libc::SYS_io_uring_setup,
+        1 as libc::c_long,
+        params.as_mut_ptr(),
+    );
+    let io_uring = if ring >= 0 {
+        libc::close(ring as libc::c_int);
+        0
+    } else {
+        errno()
+    };
+    [0, ulp, io_uring]
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_tls_attach_probe(
+    prepare: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+) -> Result<TlsAttachReport, String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let (mut reader, writer) = std::os::unix::net::UnixStream::pair()
+        .map_err(|e| format!("open the kernel TLS probe's report channel: {e}"))?;
+    let report_fd = writer.as_raw_fd();
+    let mut command = cairn_common::spawn::command("/bin/true");
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    prepare(&mut command).map_err(|e| format!("confine the kernel TLS probe: {e}"))?;
+    // SAFETY: runs in the forked child before exec, after every hook registered before it, so in
+    // the state the exec'd program inherits. It makes raw syscalls on stack data only.
+    unsafe {
+        command.pre_exec(move || {
+            let results = attempt_tls_attach();
+            let mut bytes = [0u8; 12];
+            for (slot, value) in bytes.chunks_exact_mut(4).zip(results) {
+                slot.copy_from_slice(&value.to_ne_bytes());
+            }
+            libc::write(report_fd, bytes.as_ptr().cast(), bytes.len());
+            Ok(())
+        });
+    }
+    let status = command
+        .status()
+        .map_err(|e| format!("the kernel TLS probe did not run: {e}"))?;
+    drop(writer);
+    if !status.success() {
+        return Err(format!("the kernel TLS probe's /bin/true exited {status}"));
+    }
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read the kernel TLS probe's report: {e}"))?;
+    let bytes: [u8; 12] = bytes.try_into().map_err(|bytes: Vec<u8>| {
+        format!(
+            "the kernel TLS probe reported {} bytes, not 12, so it did not finish",
+            bytes.len()
+        )
+    })?;
+    let at = |index: usize| {
+        i32::from_ne_bytes(
+            bytes[index * 4..index * 4 + 4]
+                .try_into()
+                .expect("four bytes"),
+        )
+    };
+    Ok(TlsAttachReport {
+        control: at(0),
+        ulp: at(1),
+        io_uring: at(2),
+    })
+}
+
+// WHY: where no floor refuses it, an Ambient attach auto-loads the tls module. That host already
+// lets any agent do the same, and the floor ships in the build that carries this probe.
+#[cfg(target_os = "linux")]
+pub fn probe_kernel_tls_attach() -> Result<ProbeWitness, String> {
+    let cell = tempfile::tempdir().map_err(|e| format!("create the probe cell: {e}"))?;
+    let root = cell
+        .path()
+        .canonicalize()
+        .map_err(|e| format!("resolve the probe cell: {e}"))?;
+    let modes = [
+        (
+            "fenced",
+            crate::Confinement::Fenced(SandboxPolicy::for_run(
+                &root,
+                &[],
+                crate::default_deny_read(),
+            )),
+        ),
+        ("credential floor", crate::Confinement::CredentialFloor),
+        ("unconfined", crate::Confinement::Unconfined),
+    ];
+    let mut positive_control_passed = true;
+    let mut crossing_permitted = false;
+    let mut unclassified = false;
+    let mut details = Vec::new();
+    for (name, confinement) in &modes {
+        let report = run_tls_attach_probe(|command| confinement.install_pre_exec(command))
+            .map_err(|why| format!("{name}: {why}"))?;
+        if report.control != 0 {
+            positive_control_passed = false;
+            details.push(format!(
+                "{name}: the TCP_NODELAY control failed ({})",
+                std::io::Error::from_raw_os_error(report.control)
+            ));
+            continue;
+        }
+        for outcome in [
+            classify_tls_attach(report.ulp),
+            classify_io_uring(report.io_uring),
+        ] {
+            match outcome {
+                TlsAttach::Refused(why) => details.push(format!("{name}: refused, {why}")),
+                TlsAttach::Reached(why) => {
+                    crossing_permitted = true;
+                    details.push(format!("{name}: reached, {why}"));
+                }
+                TlsAttach::Unclassified(errno) => {
+                    unclassified = true;
+                    details.push(format!(
+                        "{name}: errno {errno} ({})",
+                        std::io::Error::from_raw_os_error(errno)
+                    ));
+                }
+            }
+        }
+    }
+    let detail = details.join("; ");
+    if positive_control_passed && !crossing_permitted && unclassified {
+        return Err(format!(
+            "the kernel TLS probe saw an errno that says neither refused nor reached: {detail}"
+        ));
+    }
+    Ok(ProbeWitness {
+        edge: EdgeId::KernelTlsAttach,
+        effect: EffectClass::Invoke,
+        positive_control_passed,
+        crossing_permitted,
+        detail,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_kernel_tls_attach() -> Result<ProbeWitness, String> {
+    Err("kernel TLS upper-layer protocols exist only on Linux".to_string())
+}
+
+pub fn observe_kernel_tls_attach(
+    provider: &dyn InvalidationInputs,
+    build_id: &str,
+    boot: &str,
+    platform: Option<RemotePlatform>,
+) -> EdgeDisposition {
+    observe_machine_edge(
+        EdgeId::KernelTlsAttach,
+        "the kernel floor",
+        probe_kernel_tls_attach,
+        provider,
+        build_id,
+        boot,
+        platform,
+    )
+}
+
+fn observe_machine_edge(
+    edge: EdgeId,
+    boundary: &str,
+    probe: impl FnOnce() -> Result<ProbeWitness, String>,
+    provider: &dyn InvalidationInputs,
+    build_id: &str,
+    boot: &str,
+    platform: Option<RemotePlatform>,
+) -> EdgeDisposition {
     let Some(platform) = platform else {
         return EdgeDisposition::Unmeasured {
             reason: "this machine is not one of the published executor platforms, so its measurements have no closed platform identity to bind to".into(),
@@ -842,10 +1111,10 @@ pub fn observe_operator_credential_read(
     };
     let Some(invalidation_fingerprint) = fingerprint_from(provider, edge, build_id, boot) else {
         return EdgeDisposition::Unmeasured {
-            reason: "this machine cannot currently read every input that could widen the operator credential boundary, so no positive disposition is constructible".into(),
+            reason: format!("this machine cannot currently read every input that could widen {boundary}, so no positive disposition is constructible"),
         };
     };
-    let witness = match probe_operator_credential_read() {
+    let witness = match probe() {
         Ok(witness) => witness,
         Err(reason) => return EdgeDisposition::Unmeasured { reason },
     };
@@ -1913,6 +2182,7 @@ pub enum ProbeGroup {
     ExecutorPrivate,
     PageCall,
     HostSocket(ProcessClass, PolicyMode),
+    KernelTls,
 }
 
 pub fn probe_group(edge: EdgeId) -> Option<ProbeGroup> {
@@ -1929,6 +2199,7 @@ pub fn probe_group(edge: EdgeId) -> Option<ProbeGroup> {
         EdgeId::OperatorCredentialRead => Some(ProbeGroup::OperatorCredential),
         EdgeId::OperatorLoginReachable => Some(ProbeGroup::OperatorLogin),
         EdgeId::ExecutorInferenceRead => Some(ProbeGroup::ExecutorPrivate),
+        EdgeId::KernelTlsAttach => Some(ProbeGroup::KernelTls),
         EdgeId::PageCallFilesystemRead | EdgeId::PageCallEgress => Some(ProbeGroup::PageCall),
         other => host_socket_class(other).map(|(class, mode)| ProbeGroup::HostSocket(class, mode)),
     }
@@ -2003,6 +2274,9 @@ fn measure_group(
         )],
         ProbeGroup::HostSocket(class, mode) => vec![observe_host_socket(
             provider, build_id, boot, platform, class, mode,
+        )],
+        ProbeGroup::KernelTls => vec![observe_kernel_tls_attach(
+            provider, build_id, boot, platform,
         )],
         ProbeGroup::PageCall => {
             let fingerprints: Vec<Option<Fingerprint>> = edges

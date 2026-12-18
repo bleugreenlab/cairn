@@ -1202,9 +1202,10 @@ pub enum EdgeId {
     /// Any cell reading or listing the executor's inference directory: a
     /// running server's keys and the adapters staged for it.
     ExecutorInferenceRead,
+    KernelTlsAttach,
 }
 impl EdgeId {
-    pub const COUNT: usize = 79;
+    pub const COUNT: usize = 80;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -1467,6 +1468,11 @@ const EXECUTOR_PRIVATE_INPUTS: &[InvalidationInput] = &[
     InvalidationInput::SandboxProfile,
     InvalidationInput::MountTopology,
     InvalidationInput::ExecutorPrivateRoots,
+];
+const KERNEL_FLOOR_INPUTS: &[InvalidationInput] = &[
+    InvalidationInput::ExecutorBuild,
+    InvalidationInput::BootGeneration,
+    InvalidationInput::SandboxProfile,
 ];
 // CONTAINMENT_INVENTORY_BEGIN
 pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
@@ -3369,6 +3375,33 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    // The attach auto-loads the `tls` module and reaches its code, a local
+    // root path on unpatched kernels. io_uring's socket commands reach the
+    // same option without setsockopt, so the edge holds only where both are
+    // refused.
+    EdgeDefinition {
+        id: EdgeId::KernelTlsAttach,
+        key: EdgeKey {
+            source: TrustDomain::Cell,
+            destination: TrustDomain::ExecutorHost,
+            direction: Direction::GuestToDest,
+            carrier: Carrier::Socket,
+            process_class: ProcessClass::BatchSpawn,
+            effect: EffectClass::Invoke,
+            policy_mode: PolicyMode::NotApplicable,
+        },
+        authentication: Authentication::None,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::SandboxProfile,
+        scoping: EdgeScoping::Machine,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Machine,
+        audit_evidence: AuditEvidence::NetworkProbe,
+        revocation: Revocation::ProcessExit,
+        invalidation_inputs: KERNEL_FLOOR_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3456,6 +3489,7 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::ExecutorBlobServeIngress,
     EdgeId::OperatorLoginReachable,
     EdgeId::ExecutorInferenceRead,
+    EdgeId::KernelTlsAttach,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -11816,7 +11850,10 @@ pub struct LearnedResourceEstimate {
 /// executor still hands every fenced spawn the operator's GitHub login and
 /// reports no edge for it, which would read as merely unmeasured. The runner
 /// says on `cairn://executors` that such a machine predates the withholding.
-/// Older executors: gated by [`PeerFeature::WithheldLogins`].
+/// Older executors: raises the minimum to this version, because cairn/9890's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor runs
+/// v206 or later (`cairn://executors`, 12-17).
 ///
 /// cairn/9127 does not move the number. The runner no longer adds the
 /// machine's build-service client env (`RUSTC_WRAPPER`, `SCCACHE_*`,
@@ -12260,7 +12297,22 @@ pub struct LearnedResourceEstimate {
 /// edge for it, which reads as merely unmeasured; the containment gate says
 /// such a machine predates the boundary.
 /// Older executors: gated by [`PeerFeature::ExecutorPrivateRoots`].
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 207;
+///
+/// Version 208 (cairn/9890) adds a Linux kernel floor and the containment
+/// edge [`EdgeId::KernelTlsAttach`] that measures it. Every non-operator
+/// Linux spawn (fenced, [`ProcessSandboxMode::CredentialFloor`],
+/// [`ProcessSandboxMode::Unconfined`] and branch code) now runs with
+/// `no_new_privs` and a seccomp filter that refuses
+/// `setsockopt(IPPROTO_TCP, TCP_ULP)` with `EPERM` and io_uring with `ENOSYS`;
+/// only an accepted operator act
+/// ([`ProcessSandboxMode::OperatorUnsandboxed`]) carries none. The edge is a
+/// new enum variant an older peer cannot decode, and the floor changes what a
+/// check lane on Linux can do: setuid and file-capability helpers no longer
+/// elevate there. What a runner gets wrong talking to an older executor: that
+/// executor runs credential-floor and unconfined spawns with no floor and
+/// never reports the edge, so its evidence about it is unmeasured.
+/// Older executors: gated by [`PeerFeature::KernelFloor`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 208;
 
 #[cfg(test)]
 #[test]
@@ -12375,10 +12427,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Fenced spawns withheld the operator's signed-in logins, and the
-    /// [`EdgeId::OperatorLoginReachable`] edge that measures it. An older peer
-    /// still hands them the login; `cairn://executors` says so on its row.
-    WithheldLogins,
     /// A batch item's own stop grace ([`ProcessBatchItem::stop_grace_ms`]),
     /// the teardown record a stopped command's outcome carries, and a stopping
     /// executor's stop of its running commands with their results retained.
@@ -12408,11 +12456,14 @@ pub enum PeerFeature {
     /// [`EdgeId::ExecutorInferenceRead`] edge that measures it. An older peer
     /// still lets any cell read a running server's keys.
     ExecutorPrivateRoots,
+    /// The Linux kernel floor on every non-operator spawn and the
+    /// [`EdgeId::KernelTlsAttach`] edge that measures it. An older peer runs
+    /// unfenced spawns with no floor and never reports the edge.
+    KernelFloor,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::WithheldLogins,
         Self::OperatorActStop,
         Self::PreviewTemp,
         Self::StandingGrants,
@@ -12420,6 +12471,7 @@ impl PeerFeature {
         Self::MergeQueueLanes,
         Self::IdleMemoryFallback,
         Self::ExecutorPrivateRoots,
+        Self::KernelFloor,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12430,7 +12482,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::WithheldLogins => "WithheldLogins",
             Self::OperatorActStop => "OperatorActStop",
             Self::PreviewTemp => "PreviewTemp",
             Self::StandingGrants => "StandingGrants",
@@ -12438,13 +12489,13 @@ impl PeerFeature {
             Self::MergeQueueLanes => "MergeQueueLanes",
             Self::IdleMemoryFallback => "IdleMemoryFallback",
             Self::ExecutorPrivateRoots => "ExecutorPrivateRoots",
+            Self::KernelFloor => "KernelFloor",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::WithheldLogins => "the operator's signed-in logins withheld from fenced runs",
             Self::OperatorActStop => {
                 "an operator act's stop grace and the record of a stop Cairn made"
             }
@@ -12458,6 +12509,9 @@ impl PeerFeature {
             }
             Self::IdleMemoryFallback => "admission to an idle machine past its available memory",
             Self::ExecutorPrivateRoots => "cells refused the executor's inference directory",
+            Self::KernelFloor => {
+                "the Linux kernel floor that refuses kernel TLS attach to every non-operator spawn"
+            }
         }
     }
 }
@@ -12588,32 +12642,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v199/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v200/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v199/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v200/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v199/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v200/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v199 Hello decodes as a Hello");
+            panic!("a v200 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v199"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v200"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v199 batch Result decodes as a completed outcome");
+            panic!("a v200 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);

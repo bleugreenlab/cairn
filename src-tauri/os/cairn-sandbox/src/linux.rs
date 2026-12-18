@@ -1,3 +1,4 @@
+pub(crate) mod seccomp;
 pub(crate) mod user_runtime;
 
 use super::{NetworkScope, ReadScope, SandboxPolicy};
@@ -133,7 +134,7 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
         format!("refused-on-linux[{}]", policy.writable_regex.len())
     };
     format!(
-        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={}",
+        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={} kernel-floor={}",
         version.map_or_else(|| "none".to_string(), |v| v.to_string()),
         if abstract_scoped { "AbstractUnixSocket" } else { "" },
         is_available(),
@@ -146,6 +147,7 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
             .collect::<Vec<_>>()
             .join(","),
         user_runtime::host().summary(),
+        seccomp::KERNEL_FLOOR_DESCRIPTION,
     )
 }
 
@@ -196,17 +198,19 @@ fn install_pre_exec_given(
         NetworkScope::RelayOnly { port } => Some(*port),
         NetworkScope::Loopback { .. } => unreachable!("refused above"),
     };
+    let kernel_floor = seccomp::kernel_floor();
 
     // SAFETY: the closure runs in the forked child before exec. The mask makes
     // only syscalls on prepared data; the ruleset calls landlock syscalls and
-    // allocates -- no shared-state mutation that would be unsafe across the
-    // fork.
+    // allocates; the kernel floor was built before the fork -- no shared-state
+    // mutation that would be unsafe across the fork.
     unsafe {
         cmd.pre_exec(move || {
             if let Some(mask) = &runtime_mask {
                 mask.install()?;
             }
-            restrict(&writable, &resolvable, readable.as_deref(), relay)
+            restrict(&writable, &resolvable, readable.as_deref(), relay)?;
+            seccomp::install(kernel_floor)
         });
     }
     Ok(())
@@ -526,6 +530,175 @@ mod tests {
             "before",
             "a path beside the approved one stays refused"
         );
+    }
+
+    #[test]
+    fn enforcement_description_names_the_kernel_floor() {
+        let policy = SandboxPolicy::for_run(Path::new("/work/wt"), &[], Vec::new());
+        let described = enforcement_description(&policy);
+        assert!(
+            described.contains("kernel-floor=seccomp:deny-tcp-ulp,enosys-io-uring"),
+            "{described}"
+        );
+    }
+
+    #[test]
+    fn the_tls_attach_errno_is_classified_as_refused_or_reached() {
+        use crate::containment::{classify_io_uring, classify_tls_attach, TlsAttach};
+        for errno in [libc::EPERM, libc::ENOENT] {
+            assert!(
+                matches!(classify_tls_attach(errno), TlsAttach::Refused(_)),
+                "{errno}"
+            );
+        }
+        for result in [libc::ENOTCONN, libc::EEXIST, 0] {
+            assert!(
+                matches!(classify_tls_attach(result), TlsAttach::Reached(_)),
+                "{result}"
+            );
+        }
+        assert_eq!(
+            classify_tls_attach(libc::EINVAL),
+            TlsAttach::Unclassified(libc::EINVAL)
+        );
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            assert!(
+                matches!(classify_io_uring(errno), TlsAttach::Refused(_)),
+                "{errno}"
+            );
+        }
+        assert!(matches!(classify_io_uring(0), TlsAttach::Reached(_)));
+        assert_eq!(
+            classify_io_uring(libc::ENOMEM),
+            TlsAttach::Unclassified(libc::ENOMEM)
+        );
+    }
+
+    #[test]
+    fn a_probe_whose_spawn_fails_with_a_refusal_errno_is_not_a_refusal_live() {
+        use std::os::unix::process::CommandExt;
+        for errno in [libc::EPERM, libc::ENOENT] {
+            let outcome = crate::containment::run_tls_attach_probe(|command| {
+                // SAFETY: the hook only builds an error value.
+                unsafe {
+                    command.pre_exec(move || Err(std::io::Error::from_raw_os_error(errno)));
+                }
+                Ok(())
+            });
+            assert!(outcome.is_err(), "{errno}: {outcome:?}");
+        }
+    }
+
+    fn status_fields(status: &str) -> (String, String) {
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        };
+        (field("NoNewPrivs:"), field("Seccomp:"))
+    }
+
+    fn tls_loaded() -> bool {
+        std::fs::read_to_string("/proc/modules")
+            .is_ok_and(|modules| modules.lines().any(|line| line.starts_with("tls ")))
+    }
+
+    fn non_operator_confinements(root: &Path) -> Vec<(&'static str, crate::Confinement)> {
+        vec![
+            (
+                "fenced",
+                crate::Confinement::Fenced(SandboxPolicy::for_run(root, &[], Vec::new())),
+            ),
+            ("credential floor", crate::Confinement::CredentialFloor),
+            ("unconfined", crate::Confinement::Unconfined),
+        ]
+    }
+
+    fn confined_status(confinement: &crate::Confinement) -> (String, String) {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "cat /proc/self/status"]);
+        confinement.install_pre_exec(&mut command).unwrap();
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        status_fields(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    #[test]
+    fn every_non_operator_spawn_is_refused_tcp_ulp_and_nothing_else_live() {
+        use std::os::unix::process::CommandExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let loaded_before = tls_loaded();
+        for (name, confinement) in non_operator_confinements(root.path()) {
+            let report = crate::containment::run_tls_attach_probe(|command| {
+                confinement.install_pre_exec(command)
+            })
+            .unwrap_or_else(|why| panic!("{name}: {why}"));
+            assert_eq!(
+                report,
+                crate::containment::TlsAttachReport {
+                    control: 0,
+                    ulp: libc::EPERM,
+                    io_uring: libc::ENOSYS,
+                },
+                "{name}"
+            );
+
+            let mut command = std::process::Command::new("/bin/true");
+            confinement.install_pre_exec(&mut command).unwrap();
+            // SAFETY: raw socket syscalls on stack data, after the confinement hook ran.
+            unsafe {
+                command.pre_exec(|| {
+                    let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                    if socket < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let one: libc::c_int = 1;
+                    for (level, name) in [
+                        (libc::IPPROTO_TCP, libc::TCP_NODELAY),
+                        (libc::SOL_SOCKET, libc::SO_REUSEADDR),
+                        (libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+                    ] {
+                        if libc::setsockopt(
+                            socket,
+                            level,
+                            name,
+                            (&one as *const libc::c_int).cast(),
+                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        ) != 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    libc::close(socket);
+                    Ok(())
+                });
+            }
+            let status = command
+                .status()
+                .unwrap_or_else(|e| panic!("{name}: an ordinary option was refused: {e}"));
+            assert!(status.success(), "{name}");
+
+            let (no_new_privs, seccomp) = confined_status(&confinement);
+            assert_eq!(no_new_privs, "1", "{name}");
+            assert_eq!(seccomp, "2", "{name}");
+        }
+        if !loaded_before {
+            assert!(!tls_loaded(), "a refused attach loaded the tls module");
+        }
+    }
+
+    #[test]
+    fn an_operator_act_adds_no_filter_and_no_no_new_privs_live() {
+        let parent = status_fields(&std::fs::read_to_string("/proc/self/status").unwrap());
+        if parent.1 == "2" {
+            eprintln!(
+                "this test process is already seccomp-filtered, so an operator act's child is filtered by inheritance; only equality with the parent is checked"
+            );
+        }
+        assert_eq!(confined_status(&crate::Confinement::OperatorAct), parent);
     }
 
     #[test]

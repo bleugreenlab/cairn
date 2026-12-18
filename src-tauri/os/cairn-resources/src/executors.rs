@@ -2196,10 +2196,7 @@ pub(crate) fn render_executor_with_kills(
         health.advertisement.observed_at_unix_ms,
         health.heartbeat_age_ms,
     ));
-    out.push_str(&withheld_login_line(
-        capabilities,
-        executor.protocol_version,
-    ));
+    out.push_str(&withheld_login_line(capabilities));
     out.push_str(&render_macos_fence(
         capabilities,
         health.advertisement.observed_at_unix_ms,
@@ -8929,23 +8926,11 @@ fn render_containment(
 }
 
 /// Whether this machine's fenced runs hold the operator's GitHub login, in one
-/// line: what its `OperatorLoginReachable` edge measured, or that its executor
-/// predates the withholding and still hands the login to every fenced run.
+/// line: what its `OperatorLoginReachable` edge measured.
 /// An operator moving or signing out a login reads here that it worked.
-fn withheld_login_line(
-    capabilities: &ExecutorCapabilities,
-    protocol_version: Option<u32>,
-) -> String {
-    use cairn_common::executor_protocol::{EdgeDisposition, EdgeId, PeerFeature, PeerProtocol};
+fn withheld_login_line(capabilities: &ExecutorCapabilities) -> String {
+    use cairn_common::executor_protocol::{EdgeDisposition, EdgeId};
     const LINE: &str = "- Operator GitHub login from fenced runs";
-    let predates = protocol_version
-        .and_then(PeerProtocol::accept)
-        .is_some_and(|peer| !peer.supports(PeerFeature::WithheldLogins));
-    if predates {
-        return format!(
-            "{LINE}: not withheld; this executor predates the withholding, so every fenced run on it holds the login until it updates\n"
-        );
-    }
     let edge = EdgeId::OperatorLoginReachable;
     let Some(containment) = capabilities.containment.as_ref() else {
         return format!("{LINE}: not measured yet\n");
@@ -10683,14 +10668,13 @@ pub(crate) mod tests {
     }
 
     /// The login line says refused only while the refusal is current; once a
-    /// login file or keychain moved its fingerprint it says so, and an executor
-    /// that predates the withholding is named as not withholding at all.
+    /// login file or keychain moved its fingerprint it says so.
     #[test]
     fn the_login_line_says_refused_only_while_the_refusal_is_current() {
         use cairn_common::executor_protocol::{
             ContainmentObservations, EdgeDisposition, EdgeFingerprint, EdgeId, EdgeObservation,
-            EffectClass, Fingerprint, FingerprintAlgorithm, ObservedEffect, PeerFeature,
-            PositiveScope, ProbeVersion, RemotePlatform,
+            EffectClass, Fingerprint, FingerprintAlgorithm, ObservedEffect, PositiveScope,
+            ProbeVersion, RemotePlatform,
         };
         let edge = EdgeId::OperatorLoginReachable;
         let definition = edge.definition();
@@ -10735,19 +10719,16 @@ pub(crate) mod tests {
         let capabilities = &mut executor.health.advertisement.capabilities;
         capabilities.containment = Some(matrix("probed"));
         assert_eq!(
-            withheld_login_line(capabilities, None),
+            withheld_login_line(capabilities),
             "- Operator GitHub login from fenced runs: refused\n"
         );
         capabilities.containment = Some(matrix("a login reappeared"));
-        let stale = withheld_login_line(capabilities, None);
+        let stale = withheld_login_line(capabilities);
         assert!(
             stale.starts_with("- Operator GitHub login from fenced runs: not current:")
                 && !stale.contains(": refused\n"),
             "{stale}"
         );
-        let older =
-            withheld_login_line(capabilities, Some(PeerFeature::WithheldLogins.since() - 1));
-        assert!(older.contains("predates the withholding"), "{older}");
     }
 
     /// A refusal whose inputs moved under it is marked stale on the page and
