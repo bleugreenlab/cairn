@@ -97,7 +97,6 @@ pub async fn record_file_changes(
     );
 }
 
-/// One agent write the `file_changes` ledger just recorded.
 pub struct RecordedFileChange {
     pub id: String,
     pub job_id: String,
@@ -108,10 +107,6 @@ pub struct RecordedFileChange {
     pub deletions: i32,
 }
 
-/// Mint the `file_changed` fact for a recorded agent write. The job's project
-/// and node are read inside the spawned task, so the write handler waits on
-/// nothing. The writing job is the fact's actor, so its own standing triggers
-/// never wake it.
 pub fn spawn_file_changed_mint(
     orch: &Orchestrator,
     db: std::sync::Arc<cairn_core_base::storage::LocalDb>,

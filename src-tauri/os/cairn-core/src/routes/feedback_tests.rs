@@ -1,7 +1,3 @@
-//! Pure feedback helpers, tested without a store. The tests that write labels
-//! through the resource surface live in cairn-resources'
-//! `tests/main/from_core/routes_feedback.rs`.
-
 pub use super::testing::*;
 use super::*;
 use serde_json::json;
@@ -17,7 +13,6 @@ fn an_event_is_cited_by_its_uri_or_by_name_never_by_a_longer_id() {
     assert!(!cites_event("12", 12));
 }
 
-/// One `post-relevance` message firing of post 1 to `sink`, journaling `history`.
 fn post_firing(
     history: &str,
     status: &str,
@@ -45,8 +40,6 @@ fn post_firing(
     }
 }
 
-/// A post's attribution cites only picks whose message actually fired: the
-/// pick dropped as the fact's actor, and a failed delivery, cite nothing.
 #[test]
 fn a_delivered_decision_cites_only_the_picks_whose_message_fired() {
     let history = json!([{
@@ -182,8 +175,6 @@ fn an_interrupted_dispatch_with_nothing_journaled_names_the_restart() {
     );
 }
 
-/// `addresses` keeps only the picks that have one, so a literal-option pick
-/// naming no thread must not shift the thread pick onto its citation.
 #[test]
 fn a_pick_without_an_address_does_not_lend_its_citation_to_the_next() {
     let history = json!([{
@@ -219,9 +210,6 @@ fn a_citation_carries_its_revision() {
     assert_eq!(citation_revision("devops (native)"), None);
 }
 
-/// A route's options, sinks and deliveries name a child thread by its own
-/// address (`cairn://p/P/parent/child`, what `chartered_options` builds from
-/// the child's home), and each counts as a thread, as its parent does.
 #[test]
 fn a_child_threads_address_is_a_thread_to_route_to() {
     const PARENT: &str = "cairn://p/cairn/execution";

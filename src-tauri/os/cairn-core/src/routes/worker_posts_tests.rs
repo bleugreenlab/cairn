@@ -47,8 +47,6 @@ async fn watch_issue(db: &LocalDb, job: &str) {
     .await
     .unwrap();
 }
-/// Acceptance 1. One row, one wake per watcher of the cited issue, once even
-/// for a watcher that also watches Posts, and never the author's own home.
 #[tokio::test]
 async fn a_post_citing_an_issue_wakes_each_watcher_once_and_never_its_author() {
     let temp = tempfile::tempdir().unwrap();
@@ -97,9 +95,6 @@ async fn a_post_citing_an_issue_wakes_each_watcher_once_and_never_its_author() {
     assert_eq!(events_received(&db, "watcher2-run").await.len(), 1);
     assert!(events_received(&db, "writer-run").await.is_empty());
 }
-/// `addressed` is true exactly when a post names a home (thread, node, or
-/// qualified `project/thread`). A post that cites only an issue, another post
-/// or the project's `/all` address named no one.
 #[tokio::test]
 async fn addressed_is_true_exactly_when_a_post_names_a_home() {
     let temp = tempfile::tempdir().unwrap();
@@ -123,9 +118,6 @@ async fn addressed_is_true_exactly_when_a_post_names_a_home() {
         );
     }
 }
-/// Acceptance 3, as the worker's rule over post rows: a project post reaches no
-/// home outside its project by mention or by watch; a workspace post reaches
-/// both.
 #[tokio::test]
 async fn a_project_post_stays_in_its_project_and_a_workspace_post_reaches_all() {
     let temp = tempfile::tempdir().unwrap();
@@ -149,8 +141,6 @@ async fn a_project_post_stays_in_its_project_and_a_workspace_post_reaches_all() 
         vec![job("outsider", Some("mentions")), job("reader", None)]
     );
 }
-/// Acceptance 5. The wake hands over the writing; the row holds only the
-/// registry's stored fields, no body.
 #[tokio::test]
 async fn the_wake_carries_the_writing_and_the_row_holds_no_body() {
     let temp = tempfile::tempdir().unwrap();
@@ -216,8 +206,6 @@ async fn the_wake_carries_the_writing_and_the_row_holds_no_body() {
         "{}",
         received[0]
     );
-    // The author's words travel attributed and quoted, never as the
-    // deliverer's instruction.
     assert!(
         received[0].contains("wrote (quoted as written;")
             && received[0].contains("> Test post to see if the wake works"),
@@ -239,7 +227,6 @@ async fn the_wake_carries_the_writing_and_the_row_holds_no_body() {
         replies[0]
     );
 }
-/// Acceptance 6. The posts domain mints; it never writes attention itself.
 #[test]
 fn the_posts_domain_mints_and_never_pushes() {
     let source = include_str!("../orchestrator/wakes/posts.rs");
@@ -250,8 +237,6 @@ fn the_posts_domain_mints_and_never_pushes() {
         );
     }
 }
-/// A muted Posts watch is still told, quietly: the wake rides along with the
-/// next run instead of rousing it.
 #[tokio::test]
 async fn a_muted_posts_watch_rides_along() {
     let temp = tempfile::tempdir().unwrap();
@@ -277,9 +262,6 @@ async fn a_muted_posts_watch_rides_along() {
     assert_eq!(events_received(&db, "reader-run").await.len(), 1);
     assert_eq!(push_wakes(&db, "reader").await, vec!["passive"]);
 }
-/// A mention wakes a home whose Posts watch is muted, alone or when it lands
-/// in a wake the muted watch already opened: the more specific reason claims
-/// the recipient.
 #[tokio::test]
 async fn a_mention_wakes_a_home_whose_posts_watch_is_muted() {
     let temp = tempfile::tempdir().unwrap();
@@ -329,7 +311,6 @@ async fn a_mention_wakes_a_home_whose_posts_watch_is_muted() {
     );
     assert_eq!(push_wakes(&db, "reader").await, vec!["wake", "wake"]);
 }
-/// Two comments before a drain are one wake to the author, carrying the newer.
 #[tokio::test]
 async fn two_comments_in_one_window_are_one_wake_carrying_the_newer() {
     let temp = tempfile::tempdir().unwrap();
@@ -369,9 +350,6 @@ async fn two_comments_in_one_window_are_one_wake_carrying_the_newer() {
         received[0]
     );
 }
-/// A post past the log's list bound still addresses its last reference, and a
-/// trigger still matches on that last reference: reference sets are stored
-/// whole.
 #[tokio::test]
 async fn a_reference_past_the_list_bound_still_addresses_and_matches() {
     let temp = tempfile::tempdir().unwrap();
@@ -403,11 +381,6 @@ async fn a_reference_past_the_list_bound_still_addresses_and_matches() {
         vec![job("watcher", Some("mentions")), job("watcher2", None)]
     );
 }
-/// An explicit or migrated Posts watch is exactly the scope a
-/// `{fact: post_created}` standing trigger derives. Rebuilding the trigger
-/// defers to the row the node holds, its mute included, instead of colliding
-/// with it; and a mute on a derived trigger survives the rebuild that
-/// re-derives it.
 #[tokio::test]
 async fn a_posts_watch_and_the_equivalent_trigger_are_one_row_whose_mute_holds() {
     let temp = tempfile::tempdir().unwrap();
@@ -463,9 +436,6 @@ async fn a_posts_watch_and_the_equivalent_trigger_are_one_row_whose_mute_holds()
         vec![("suppressed".to_string(), 1)]
     );
 }
-/// The author's home is excluded as it resolves when the row is indexed: a
-/// thread that posts naming itself and then rotates sessions is not handed its
-/// own writing on the new session, by mention or by watch.
 #[tokio::test]
 async fn a_rotated_author_home_is_not_woken_by_its_own_post() {
     let temp = tempfile::tempdir().unwrap();
@@ -498,9 +468,6 @@ async fn a_rotated_author_home_is_not_woken_by_its_own_post() {
     assert_eq!(woke(&db, &post_uri(&own)).await, vec![job("reader", None)]);
     assert!(events_received(&db, "watcher-b-run").await.is_empty());
 }
-/// A post that names the project's `/all` address is not a broadcast: it
-/// reaches only the thread it names directly, and no other thread through the
-/// project.
 #[tokio::test]
 async fn a_post_naming_the_project_audience_reaches_only_whom_it_names() {
     let temp = tempfile::tempdir().unwrap();

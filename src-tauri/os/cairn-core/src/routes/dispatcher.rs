@@ -21,13 +21,8 @@ use cairn_core_base::storage::NewRouteFiring;
 
 const MAX_FIRINGS_PER_FACT: usize = 100;
 
-/// The most addresses one message sink delivers to on one firing when its
-/// target is bound to a list (a decision's admitted picks). Each address past
-/// it is journaled as dropped rather than silently ignored.
 pub const MAX_TARGETS_PER_SINK: usize = 8;
 
-/// A response whose backend never answers, for proving that a hung route
-/// delays nothing but its own row.
 #[cfg(any(test, feature = "test-utils"))]
 pub const HANGING_RESPONSE: &str = "test-hang";
 
@@ -38,26 +33,17 @@ pub const HANG_AFTER_DELIVERY: &str = "test-hang-after-delivery";
 pub struct RouteContext<'a> {
     pub project_id: Option<&'a str>,
     pub project_path: Option<&'a Path>,
-    /// The fact log row this dispatch acts on, when it is log-driven.
     pub event: Option<LoggedEvent<'a>>,
 }
 
-/// A fact log row as a dispatch names it: `id` joins every firing the row
-/// produced, and `uri` is what sink bodies and bindings read as
-/// [`EVENT_FIELD`](super::EVENT_FIELD). The row, not the firing, is the
-/// correlation key: a firing is journaled at its effect, one per address, in
-/// a ring buffer, so it neither exists when a body renders nor lasts.
 #[derive(Debug, Clone, Copy)]
 pub struct LoggedEvent<'a> {
     pub id: i64,
     pub uri: &'a str,
 }
 
-/// What a dry run binds as `event` when its sample has no fact log row. It is
-/// deliberately not a URI, so it cannot be mistaken for one in a preview.
 pub const EVENT_PLACEHOLDER: &str = "<event: this dry run has no fact log row>";
 
-/// Where a message sink delivers: a project or issue stream, or a thread.
 #[derive(Debug, Clone, PartialEq)]
 enum MessageTarget {
     Stream {
@@ -70,7 +56,6 @@ enum MessageTarget {
     },
 }
 
-/// A message target and the canonical URI the journal records for it.
 fn resolve_message_target(target: &str) -> Result<(MessageTarget, String), String> {
     match parse_uri(target) {
         Some(CairnResource::Project { project }) => {
@@ -105,8 +90,6 @@ fn resolve_message_target(target: &str) -> Result<(MessageTarget, String), Strin
     }
 }
 
-/// The canonical URI a route's deliveries name it by: the reference a thread
-/// mutes to silence that one route.
 fn route_uri(route: &crate::config::routes::FileRoute, fact: &RouteFact) -> String {
     match fact.fields.get("project").and_then(Value::as_str) {
         Some(project) if route.is_project_scoped() => {
@@ -116,13 +99,6 @@ fn route_uri(route: &crate::config::routes::FileRoute, fact: &RouteFact) -> Stri
     }
 }
 
-/// Append a route's message to `target`, authored as the route. A thread
-/// hears it as the route's judgment at the sink's `urgency`: `queue` waits for
-/// the thread's next turn, waking it if idle, and `passive` wakes nobody and
-/// rides along with that next turn. Neither steers the turn in progress: a
-/// route raises a delivery, never the operator's voice and never an
-/// interruption. A project or issue stream has its own delivery, which the
-/// urgency does not change.
 async fn deliver_message(
     orch: &Orchestrator,
     route_id: &str,
@@ -178,15 +154,12 @@ async fn deliver_message(
     }
 }
 
-/// What a firing's journal row names as its sink: a sink node, or the
-/// decision whose answers matched no outgoing edge.
 #[derive(Clone, Copy)]
 enum FiringSink<'a> {
     Route(&'a RouteSink),
     Decision(&'a str),
 }
 
-/// One route's attempt on one fact, as the journal records it.
 #[derive(Clone, Copy)]
 struct Firing<'a> {
     route_id: &'a str,
@@ -198,10 +171,6 @@ struct Firing<'a> {
     fact_log_id: Option<i64>,
 }
 
-/// What came of the attempt. `payload` is the content the firing carried to its
-/// sink and is kept whether or not delivery succeeded: an operator reading a
-/// failed firing wants to see what did not arrive, and `status` already says
-/// that it did not.
 struct Outcome {
     status: &'static str,
     drop_reason: Option<&'static str>,
@@ -260,12 +229,9 @@ impl Outcome {
     }
 }
 
-/// Why a sink will not deliver to an address it resolved on a firing.
 #[derive(Debug, Clone, PartialEq)]
 struct SinkDrop {
-    /// `unbound_target`, `undeliverable`, `fan_out_limit`, or `actor`.
     reason: &'static str,
-    /// The address it resolved to, when it resolved to one.
     sink_ref: Option<String>,
     error: String,
 }
@@ -284,7 +250,6 @@ impl SinkDrop {
     }
 }
 
-/// One address a message sink resolved to on a firing, or why not.
 #[derive(Debug, Clone, PartialEq)]
 enum TargetPlan {
     Deliver {
@@ -302,7 +267,6 @@ fn describe_binding(binding: &ArgumentBinding) -> String {
     }
 }
 
-/// The addresses a bound sink address resolved to on one firing's fields.
 fn bound_addresses(
     bindings: &Bindings<'_>,
     binding: &ArgumentBinding,
@@ -339,9 +303,6 @@ fn bound_addresses(
     Ok(addresses)
 }
 
-/// Where a message sink delivers on one firing, address by address: its
-/// literal, or every address its binding resolved to up to
-/// [`MAX_TARGETS_PER_SINK`].
 fn message_targets(bindings: &Bindings<'_>, target: &Bindable<String>) -> Vec<TargetPlan> {
     let addresses = match target {
         Bindable::Fixed(target) => vec![target.clone()],
@@ -371,12 +332,6 @@ fn message_targets(bindings: &Bindings<'_>, target: &Bindable<String>) -> Vec<Ta
         .collect()
 }
 
-/// [`message_targets`] with every address that is the fact's own actor
-/// dropped as `actor`: a route never hands a home its own writing, the rule
-/// the index lane applies to wakes. Addresses and the actor are compared as
-/// resolved homes, so a thread URI and its session's node URI are one home.
-/// Only a source that declares an actor field has one; the others' targets
-/// pass through unchanged. In a fan-out only the actor's address drops.
 async fn message_targets_for_fact(
     orch: &Orchestrator,
     bindings: &Bindings<'_>,
@@ -421,9 +376,6 @@ async fn message_targets_for_fact(
     checked
 }
 
-/// The conversation a bound channel destination resolved to on one firing:
-/// one address, parsed, among the configured conversations, on a provider
-/// that can append to it.
 async fn bound_conversation(
     orch: &Orchestrator,
     bindings: &Bindings<'_>,
@@ -480,68 +432,40 @@ async fn bound_conversation(
     }
 }
 
-/* ------------------------------------------------------------- graph walk */
-
-/// How a response node's work is actually done. It is injected rather than
-/// called directly so the part worth testing — which content reaches which sink
-/// along which path — can be exercised without a model backend.
 type ResponseFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 type RunResponse<'f> = &'f (dyn Fn(&str, Value) -> ResponseFuture + Sync);
 
-/// How a decision node's questions are asked, injected for the same reason.
-/// The production closure resolves option sources and calls the facet.
 type DecisionFuture = Pin<Box<dyn Future<Output = DecisionRun> + Send>>;
 type RunDecision<'f> = &'f (dyn Fn(&DecisionNode, String) -> DecisionFuture + Sync);
 
-/// What one sink node receives: the content its own path produced, and the
-/// record of the response nodes that produced it.
 struct Delivery<'a> {
     node_id: &'a str,
     sink: &'a RouteSink,
-    /// Ordinal among the route's sinks, which is what numbers the channel
-    /// delivery key.
     position: usize,
     fields: BTreeMap<String, Value>,
     transforms: Vec<Value>,
 }
 
-/// A decision whose answers matched none of its outgoing edges: the firing
-/// stops there and journals the answers, never a silent no-op.
 struct Unrouted<'a> {
     node_id: &'a str,
-    /// The path's record up to and including the decision.
     history: Vec<Value>,
-    /// What the decision judged.
     input: String,
 }
 
-/// Everything one fact makes of one route's graph.
 struct Walk<'a> {
     deliveries: Vec<Delivery<'a>>,
-    /// Each response node's output, by node index, so a downstream binding can
-    /// read a specific node rather than only the content flowing into it.
     outputs: HashMap<usize, String>,
     nodes: Vec<Value>,
-    /// Every edge's verdict: whether its source was reached, whether it was
-    /// taken, and the failing tests when it was not.
     edges: Vec<Value>,
     unrouted: Vec<Unrouted<'a>>,
 }
 
-/// The content and record a path carries into the node below it.
 #[derive(Debug, Clone, Default)]
 struct Carried {
-    /// The content a response produced on this path; `None` keeps the fact's
-    /// own `text`.
     text: Option<String>,
     history: Vec<Value>,
 }
 
-/// The fields a node works on: the fact's, the content arriving on its path as
-/// `text`, the `answers.*` of every decision that dominates it, nearest last so
-/// it wins a shared question name, and `event`, the fact log row's URI, when
-/// the dispatch has one. This is the one definition of what a node can read,
-/// shared by edge clauses, bindings, and sink addresses.
 pub(crate) fn node_fields(
     graph: &RouteGraph<'_>,
     index: usize,
@@ -565,8 +489,6 @@ pub(crate) fn node_fields(
     fields
 }
 
-/// Whether a fact standing at an edge's source with `fields` takes the edge,
-/// and, when it does not, each failing test.
 fn edge_verdict(
     edge: &GraphEdge<'_>,
     fact: &RouteFact,
@@ -599,7 +521,6 @@ fn edge_verdict(
     (false, failures)
 }
 
-/// A bound value as text for a decision to judge.
 fn text_value(value: Value) -> String {
     match value {
         Value::String(text) => text,
@@ -608,7 +529,6 @@ fn text_value(value: Value) -> String {
     }
 }
 
-/// How a node's argument bindings resolve on the path that reached it.
 struct Bindings<'a> {
     graph: &'a RouteGraph<'a>,
     fields: &'a BTreeMap<String, Value>,
@@ -666,21 +586,6 @@ fn text_of(fields: &BTreeMap<String, Value>) -> &str {
         .unwrap_or_default()
 }
 
-/// Walk the route's graph for one fact.
-///
-/// A fact enters at every matching trigger and flows down the edges. Each node
-/// is evaluated once, in topological order, so a prefix shared by several
-/// branches — the expensive part, since a response node is a model call — is
-/// computed once no matter how many sinks hang off it. A node's content is
-/// whatever its one producing predecessor made (validation guarantees there is
-/// at most one), which is what lets two sinks below the same trigger receive
-/// different things.
-///
-/// An edge is taken when its source was reached and its `when` holds over the
-/// source's fields; a node is reached when any edge into it was taken. A
-/// decision passes the content that reached it on unchanged and adds its
-/// answers to the fields of everything it dominates. A decision none of whose
-/// edges is taken is collected as unrouted, so the firing journals it.
 async fn walk<'a>(
     graph: &'a RouteGraph<'a>,
     fact: &RouteFact,
@@ -726,8 +631,6 @@ async fn walk<'a>(
                     nodes.push(serde_json::json!({"nodeId":node.id,"kind":config.type_name(),"reached":false}));
                     None
                 } else {
-                    // The path that carried content wins; validation allows at
-                    // most one producer, so only plain fact paths can tie.
                     let inherited = arrivals
                         .iter()
                         .filter_map(|from| carried.get(from))
@@ -770,8 +673,6 @@ async fn walk<'a>(
                                         "status": "failed",
                                         "error": error,
                                     }));
-                                    // A failed step is recorded and the path
-                                    // continues with the content that reached it.
                                     outputs.insert(index, text_of(&fields).to_owned());
                                     nodes.push(serde_json::json!({"nodeId":node.id,"kind":"response","reached":true,"status":"failed","output":outputs[&index],"error":error}));
                                 }
@@ -800,9 +701,6 @@ async fn walk<'a>(
                             let outcomes = decisions::outcomes(&asked.asked, &asked.result);
                             let summary = decisions::summary(&outcomes);
                             let error = asked.result.as_ref().err().map(ToString::to_string);
-                            // The questions as asked carry the resolved
-                            // options and their revisions, so every firing
-                            // beneath records which versions were chosen among.
                             history.push(serde_json::json!({
                                 "decision": node.id,
                                 "status": if error.is_some() { "failed" } else { "ok" },
@@ -886,13 +784,10 @@ async fn walk<'a>(
 pub struct RouteTestResult {
     pub matched: bool,
     pub nodes: Vec<Value>,
-    /// Every edge's verdict: `{from, to, reached, taken, failures}`.
     pub edges: Vec<Value>,
     pub sink_previews: Vec<Value>,
 }
 
-/// A decision runner that resolves option sources against `project_id` and
-/// asks through the orchestrator's one decide path.
 fn production_decide(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -906,9 +801,6 @@ fn production_decide(
     }
 }
 
-/// Prepare once, before address resolution and fanout. The snapshot and the
-/// delivery must describe the same string, while absent bodies keep the
-/// upstream text/snapshot conventions (including missing or empty text).
 #[derive(Debug)]
 struct PreparedText {
     text: String,
@@ -940,7 +832,6 @@ fn prepare_sink_text(
     }
 }
 
-/// Whether a sink's body template names `event`.
 fn body_names_event(sink: &RouteSink) -> bool {
     let (RouteSink::Message {
         body: Some(body), ..
@@ -956,8 +847,6 @@ fn body_names_event(sink: &RouteSink) -> bool {
     })
 }
 
-/// What a sink would do with one firing, without doing it: the address it
-/// resolved, or why it would drop.
 async fn sink_preview(
     orch: &Orchestrator,
     delivery: &Delivery<'_>,
@@ -1032,8 +921,6 @@ async fn sink_preview(
     }
 }
 
-/// Execute a supplied draft through real Responses while stopping before every
-/// externally visible delivery and before the route firing journal.
 pub async fn test_definition(
     orch: &Orchestrator,
     definition: &super::RouteDefinition,
@@ -1070,10 +957,6 @@ pub async fn test_definition(
         })
     };
     let decide = production_decide(orch, context.project_id);
-    // The sample is the source's latest log row, so the dry run binds that
-    // row's URI. A sample with no row binds a marked placeholder instead: a
-    // body naming `event` always renders in production, so the preview must
-    // not report it unbound.
     let event = context.event.map_or(EVENT_PLACEHOLDER, |event| event.uri);
     let walked = walk(&graph, &fact, presence, &run, &decide, Some(event)).await;
     let matched = graph
@@ -1101,8 +984,6 @@ pub async fn test_definition(
         sink_previews,
     })
 }
-
-/* ---------------------------------------------------------------- delivery */
 
 async fn fire_issue_sink(
     orch: &Orchestrator,
@@ -1161,8 +1042,6 @@ async fn fire_issue_sink(
                     None,
                     None,
                     None,
-                    // A freshly dispatched issue has no prior attempt to
-                    // supersede.
                     crate::execution::recipe::LaunchIntent::NewAttempt,
                     Vec::new(),
                 )
@@ -1228,7 +1107,6 @@ async fn fire_label_sink(
         })
         .await
         .map_err(|error| error.to_string())?;
-    // Attaching may mint labels, which are workspace rows.
     orch.notifier.emit_change("labels");
     let emitter = &orch.services.emitter;
     let _ = emitter.emit(
@@ -1258,19 +1136,10 @@ pub struct ChannelSubmission {
     pub initiated_by: Option<String>,
     #[serde(default)]
     pub destination: Option<crate::channels::ConversationAddress>,
-    /// The fact log row this submission came from, so its outcome joins the row.
     #[serde(default)]
     pub fact_log_id: Option<i64>,
 }
 
-/// Run every route in `routes` whose trigger matches one fact log row.
-///
-/// This is the route lane's body. Route files are never read here: the caller
-/// hands in the cached [`RouteSet`](super::index::RouteSet) for the row's
-/// scope. Channel submissions are collected into the caller's `submissions`
-/// rather than delivered, as each route produces them, so whatever the routes
-/// before a failure prepared is still the caller's to hand over -- whether the
-/// failure is an error or the caller cancelling this future at its timeout.
 pub async fn dispatch_row(
     orch: &Orchestrator,
     fact: &RouteFact,
@@ -1298,8 +1167,6 @@ async fn dispatch_into(
     let mut firing_count = 0;
     for route in routes.routes_for(&fact.source) {
         let graph = RouteGraph::new(&route.definition)?;
-        // Whether the route fires at all is settled before any response node
-        // runs: a trigger that does not match must cost nothing.
         if !graph
             .triggers()
             .any(|index| trigger_matches(graph.node(index), fact, presence))
@@ -1329,8 +1196,6 @@ async fn dispatch_into(
             .await
             .map_err(|e| e.to_string())?
             {
-                // A dedupe drop is one decision for the whole route: the fact
-                // never reached any sink, so it records once, not once per sink.
                 let first = graph
                     .sinks()
                     .next()
@@ -1385,9 +1250,6 @@ async fn dispatch_into(
         let decide = production_decide(orch, context.project_id);
         let walked = walk(&graph, fact, presence, &run, &decide, event).await;
 
-        // A decision whose answers took no edge stops the firing there. It is
-        // journaled once, with the answers and what was judged, so a refusal
-        // or an abstention is visible rather than a silent nothing.
         for unrouted in &walked.unrouted {
             record(
                 orch,
@@ -1413,9 +1275,6 @@ async fn dispatch_into(
             .await?;
         }
 
-        // Each sink records its own outcome on its own path's content: one sink
-        // failing neither blocks the others nor speaks for them, and the journal
-        // keeps a row per delivery.
         for delivery in &walked.deliveries {
             let firing = Firing {
                 route_id: &route.id,
@@ -1477,12 +1336,8 @@ async fn dispatch_into(
                         }
                     };
                     submissions.push(ChannelSubmission {
-                        // The once-only delivery key. A second channel sink needs
-                        // its own, so the position is appended — but the FIRST
-                        // keeps the historical form, because fact identities are
-                        // deliberately stable across observations and a new key
-                        // shape would miss the ledger row for every fact already
-                        // delivered, re-notifying all of them once on upgrade.
+                        // WHY: Position zero uses the persisted ledger key so previously
+                        // delivered facts are not sent again.
                         binding_ref: match delivery.position {
                             0 => format!("route:{}:{}", route.id, fact.identity),
                             position => {
@@ -1513,9 +1368,6 @@ async fn dispatch_into(
                 RouteSink::Message {
                     target, urgency, ..
                 } => {
-                    // A bound list fans out here, one delivery and one journal
-                    // row per address, so a decision asked once can reach
-                    // several targets while every other sink still fires once.
                     let uri = route_uri(route, fact);
                     for plan in message_targets_for_fact(orch, &bindings, target, fact).await {
                         match plan {
@@ -1637,8 +1489,6 @@ pub async fn record_channel_outcome(
     Ok(())
 }
 
-/// The channel sink a submission was addressed by, as resolved: a bound
-/// destination is journaled as the conversation it resolved to.
 fn submission_sink(submission: &ChannelSubmission) -> RouteSink {
     RouteSink::Channel {
         destination: Bindable::Fixed(submission.destination.clone().map_or(
@@ -1683,8 +1533,6 @@ async fn record(
     transforms_json: Option<String>,
     outcome: Outcome,
 ) -> Result<cairn_core_base::storage::RouteFiringRecord, String> {
-    // A sink's declared address is the fallback ref; a firing that reached the
-    // sink reports the address it actually landed on.
     let (sink_kind, declared_ref) = match firing.sink {
         FiringSink::Route(RouteSink::Channel { destination, .. }) => (
             "channel",
@@ -1698,8 +1546,6 @@ async fn record(
         }
         FiringSink::Route(RouteSink::Issue { .. }) => ("issue", None),
         FiringSink::Route(RouteSink::Label { .. }) => ("label", None),
-        // `sink_kind` is free text in the journal, so a decision that routed
-        // nowhere names itself without a schema change.
         FiringSink::Decision(node_id) => ("decision", Some(node_id.to_string())),
     };
     cairn_core_base::storage::insert_route_firing(
@@ -1730,7 +1576,6 @@ async fn record(
     .map_err(|e| e.to_string())
 }
 
-/// The post-transform content a text sink hands over.
 fn text_payload(fields: &BTreeMap<String, Value>) -> Option<String> {
     fields
         .get("text")
@@ -1738,7 +1583,6 @@ fn text_payload(fields: &BTreeMap<String, Value>) -> Option<String> {
         .and_then(cairn_core_base::storage::firing_snapshot)
 }
 
-/// An issue sink's payload is the issue it proposes, which is its title.
 fn issue_payload(fields: &BTreeMap<String, Value>) -> Option<String> {
     fields
         .get("title")
@@ -1747,15 +1591,11 @@ fn issue_payload(fields: &BTreeMap<String, Value>) -> Option<String> {
         .and_then(cairn_core_base::storage::firing_snapshot)
 }
 
-/// Fixtures the dispatcher's tests share with the resource-surface tests in
-/// cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
     pub use crate::routes::definition::FIXTURE_B;
 
-    /// Run the route lane's body directly on a fact, through the same cached
-    /// route set the worker uses.
     pub async fn dispatch(
         orch: &Orchestrator,
         fact: RouteFact,
@@ -1793,8 +1633,6 @@ pub mod testing {
         }
     }
 
-    /// Log `fact` as the worker would find it, in `project_id`, and return the
-    /// row's id and the URI dispatch binds as `event`.
     pub async fn logged(
         orch: &Orchestrator,
         fact: &RouteFact,
@@ -1844,9 +1682,6 @@ pub mod testing {
              INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
                VALUES('i', 'p', 42, 'Target', 'active', 1, 1);";
 
-    /// A workspace whose one decision offer is a native Decisions server
-    /// answering from `replies`, with the project, issues 12, 34 and 42, and
-    /// `routes` installed. Selection, the call, and admission all run for real.
     pub async fn deciding_workspace(
         replies: Vec<Value>,
         routes: &[(&str, &str)],
@@ -2023,8 +1858,6 @@ mod tests {
         unreachable!("this route asks no decision")
     }
 
-    /// A decision runner that answers every question with `answer`, so the
-    /// walk's routing is exercised without a provider.
     fn answering(
         answer: crate::models::decision::DecisionAnswer,
     ) -> impl Fn(&DecisionNode, String) -> DecisionFuture + Sync {
@@ -2108,9 +1941,6 @@ mod tests {
         assert_eq!(edge["taken"], true);
     }
 
-    /// The route-side failure contract: a refusal, a pick below threshold, and
-    /// answers no edge accepts all fire nothing and are collected as unrouted
-    /// with the answers on the record.
     #[tokio::test]
     async fn a_refusal_a_low_pick_and_an_unmatched_edge_set_route_nowhere() {
         let fixture = definition(crate::routes::definition::FIXTURE_A);
@@ -2220,9 +2050,6 @@ mod tests {
         ));
     }
 
-    /// The motivating branch: one trigger, one edge through a response node to a
-    /// channel sink and another straight to a message sink. The two sinks are
-    /// meant to receive different things.
     #[tokio::test]
     async fn two_branches_off_one_trigger_carry_their_own_content_to_their_own_sink() {
         let definition = definition(
@@ -2323,7 +2150,6 @@ mod tests {
             None,
         )
         .await;
-        // The second step saw the first step's input, because the first failed.
         assert_eq!(
             seen.lock().unwrap()[1]["text"],
             Value::String("original".into())
@@ -2431,14 +2257,10 @@ mod tests {
                 .unwrap();
         assert_eq!(firing.status, "fired");
         assert_eq!(firing.sink_ref.as_deref(), Some("cairn://p/cairn/42"));
-        // The journal keeps the content, not just the address it landed on, so
-        // the firing still reads after the target's messages are compacted.
         assert_eq!(firing.fact_summary.as_deref(), Some("routed update"));
         assert_eq!(firing.payload_text.as_deref(), Some("routed update"));
     }
 
-    /// Each sink journals its own row on its own path: the branch through a
-    /// response node records that step, the branch that skipped it does not.
     #[tokio::test]
     async fn every_sink_journals_its_own_row_for_the_path_that_reached_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -2475,9 +2297,6 @@ mod tests {
                 .find(|firing| firing.sink_ref.as_deref() == Some(target))
                 .unwrap_or_else(|| panic!("a row for {target}"))
         };
-        // There is no model backend in a test, so the response step fails and its
-        // branch carries the fact through — but the record of that step belongs
-        // to that branch alone.
         assert!(row("cairn://p/cairn/42")
             .transforms_json
             .as_deref()
@@ -2541,8 +2360,6 @@ mod tests {
         );
     }
 
-    /// A dedupe drop is one decision for the whole route, so a branching route
-    /// still records exactly one drop.
     #[tokio::test]
     async fn dedupe_records_one_drop_however_many_sinks_the_route_has() {
         let temp = tempfile::tempdir().unwrap();
@@ -2900,8 +2717,6 @@ mod tests {
         let (orch, _) = orchestrator(temp.path(), &[]).await;
         let template = "Routed to {{answers.thread.citations}}.\nVia {{conversationLabel}} from {{senderLabel}}. If this isn't yours, say so.\n{{text}}";
         let route = body_route("message", Some(template));
-        // Exercise the delivery's existing flat fields, including producer text,
-        // instead of looking answers up again from the graph.
         let definition = definition(&body_route("message", None));
         let graph = RouteGraph::new(&definition).unwrap();
         let sink: RouteSink = serde_json::from_value(
@@ -3319,8 +3134,6 @@ mod tests {
             Some(0)
         );
     }
-
-    /* ------------------------------------------- decisions, end to end */
 
     async fn issue_messages(orch: &Orchestrator, number: i32) -> Option<String> {
         orch.db

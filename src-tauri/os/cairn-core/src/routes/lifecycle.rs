@@ -6,14 +6,6 @@ use crate::orchestrator::{AttentionEvent, Orchestrator};
 
 const ATTENTION_QUEUE: usize = 256;
 
-/// Every spelling by which a predicate can name one of the issue's labels.
-///
-/// A label reference is its slug id or its display name everywhere else a label
-/// is named — the label sink resolves either (`labels::attach`). Predicate
-/// matching, by contrast, is
-/// plain value equality, so the fact has to carry both spellings for either to
-/// match: the route editor picks display names out of the workspace vocabulary,
-/// while a hand-written route tends to spell a label by its slug.
 fn label_values(labels: &[Label]) -> serde_json::Value {
     let mut seen = std::collections::HashSet::new();
     serde_json::Value::Array(
@@ -41,12 +33,6 @@ fn attention_fact(
     let summary = event.fact.summary();
     RouteFact {
         source: "attention".into(),
-        // Attention is a state fact, not an emission event. Recomputing the same
-        // review-ready state can mint a new `updated_at` on every poll, so time is
-        // deliberately excluded from identity. The semantic state and detail URI
-        // change when the fact itself changes. Labels are likewise excluded: they
-        // describe the issue rather than its attention state, so relabelling must
-        // not re-fire the routes that ignore labels entirely.
         identity: format!(
             "{}:{}:{}:{}:{}:{}",
             event.issue_uri, key.kind, event.attention, event.status, detail_uri, fact_json
@@ -208,9 +194,6 @@ mod tests {
         );
     }
 
-    /// Both spellings of every attached label reach a predicate, and a clause
-    /// naming any one of them matches — array-against-array is membership, per
-    /// the predicate grammar.
     #[test]
     fn a_clause_naming_any_attached_label_matches_by_slug_or_display_name() {
         let label = |id: &str, name: &str| Label {
@@ -238,8 +221,6 @@ mod tests {
             test_origin(),
         );
 
-        // A label whose display name already is its slug contributes one value,
-        // not a duplicated pair.
         assert_eq!(
             fact.fields["label"],
             serde_json::json!(["needs-review", "Needs Review", "ui"])
@@ -259,21 +240,16 @@ mod tests {
             )
         };
 
-        // The slug a hand-written route spells, and the display name the editor
-        // picks out of the workspace vocabulary, name the same label.
         assert!(matches_clause(
             "- { fact: attention, label: [needs-review] }"
         ));
         assert!(matches_clause(
             "- { fact: attention, label: [Needs Review] }"
         ));
-        // Membership across a multi-label issue: one named label suffices.
         assert!(matches_clause("- { fact: attention, label: [ui, absent] }"));
         assert!(!matches_clause("- { fact: attention, label: [absent] }"));
     }
 
-    /// Attention is a state projection recomputed on every poll: the log keeps
-    /// one row per transition, never one per observation.
     #[tokio::test]
     async fn attention_state_is_recorded_once_per_transition() {
         let temp = tempfile::tempdir().unwrap();
@@ -389,9 +365,6 @@ mod tests {
         );
     }
 
-    /// The end-to-end guarantee the `label` trigger field is offered on: a
-    /// label-filtered attention route fires for an issue carrying the label and
-    /// stays silent for one that does not.
     #[tokio::test]
     async fn label_filtered_attention_route_fires_only_for_the_labelled_issue() {
         let temp = tempfile::tempdir().unwrap();
@@ -458,9 +431,6 @@ mod tests {
     }
 }
 
-/// Mint one attention event into the fact log. The issue is the subject the
-/// source's transition dedupe keys on, so re-observing an unchanged state adds
-/// no row while a state that changes and changes back adds one each time.
 pub async fn mint_attention(orch: &Orchestrator, event: AttentionEvent) -> Result<(), String> {
     let parsed = parse_uri(&event.issue_uri)
         .ok_or_else(|| format!("invalid attention issue URI: {}", event.issue_uri))?;
@@ -478,9 +448,6 @@ pub async fn mint_attention(orch: &Orchestrator, event: AttentionEvent) -> Resul
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("could not resolve attention issue {}", event.issue_uri))?;
-    // A failed label read propagates rather than degrading to "no labels": an
-    // empty list is indistinguishable from an unlabelled issue, and silently
-    // withholding a label is exactly the failure that made this field useless.
     let issue_id = event.issue_id.clone();
     let labels = db
         .read(move |conn| {

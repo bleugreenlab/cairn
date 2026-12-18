@@ -1,26 +1,7 @@
-//! The structural references a fact row's `mentions` field holds.
-//!
-//! One vocabulary for every source that carries `mentions`, so one predicate
-//! shape (`mentions: <uri>`) matches a post, a comment, and a thread's own
-//! utterance alike. A reference is structural or it is nothing: there is no
-//! prose or keyword reading here.
-
 use cairn_core_base::storage::LocalDb;
 
-/// Every structural reference in `text`, canonical and deduplicated, in the
-/// order first written.
-///
-/// Two shapes count. Any candidate [`cairn_uri::scan_uris`] hands to
-/// the one URI parser and gets back a resource, so prose about "cairn://" that
-/// does not parse names nothing. And a project-qualified thread name
-/// (`project/thread`, or `project/parent/child` for a child thread), which is
-/// how people name a thread in prose, included
-/// only when that thread exists: `src/lib` parses as a thread URI too, and a
-/// path is not a mention. A bare thread name is ordinary language and never a
-/// reference.
-///
-/// Only that a thread exists is checked here. Which job a mention reaches is
-/// decided at delivery, so the row never freezes a session that may rotate.
+// WHY: A path such as src/lib also parses as a thread URI;
+// require a known thread before treating it as a mention.
 pub(crate) async fn structural_mentions(db: &LocalDb, text: &str) -> Vec<String> {
     let mut mentions: Vec<String> = Vec::new();
     for found in cairn_uri::scan_uris(text) {
@@ -96,8 +77,6 @@ mod tests {
         );
     }
 
-    /// A child is named in prose by its project and both its names, and the
-    /// mention is the child's address, not its parent's.
     #[tokio::test]
     async fn a_qualified_child_thread_name_mentions_the_child() {
         let db = db().await;

@@ -1,12 +1,3 @@
-//! A route definition: a node+edge DAG from runtime facts to sinks.
-//!
-//! Routes share the conceptual node vocabulary recipes use — trigger, response,
-//! sink — but they are a strictly loop-free, stateless, depth-one lifecycle, so
-//! the config types here are siblings of the recipe ones rather than the same
-//! types. Recipe-only config (checkpoint and artifact slots, branch and
-//! execution settings) would make states no route can execute representable in
-//! a route file, and validation would have to forbid them field by field.
-
 use super::decision::{answer_field, check_clause_value, split_answer_key, AnswerField};
 use super::graph::RouteGraph;
 use super::predicate::{
@@ -58,10 +49,6 @@ impl<'de> Deserialize<'de> for ChannelDestination {
     }
 }
 
-/// Where a node sits on the authoring canvas. Absent in a hand-written file:
-/// the editor derives a layout from the graph's shape and writes positions back
-/// on the next save, so hand-authored and canvas-authored routes are one object
-/// rather than two formats.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NodePosition {
     pub x: f32,
@@ -71,8 +58,6 @@ pub struct NodePosition {
 #[derive(Debug, Clone)]
 pub struct RouteNode {
     pub id: String,
-    /// The operator's label for this node. Empty means "call it what it is",
-    /// which is what a hand-written file usually wants.
     pub name: String,
     pub position: Option<NodePosition>,
     pub config: RouteNodeConfig,
@@ -87,14 +72,8 @@ pub enum RouteNodeConfig {
         response: String,
         args: BTreeMap<String, ArgumentBinding>,
     },
-    /// Ask typed questions about the content and make the answers known to
-    /// everything below as `answers.<question>.*`. A decision selects and
-    /// generates nothing: the content that reached it passes on unchanged,
-    /// and its outgoing edges choose where by their `when` clauses.
     Decision {
         decision: DecisionNode,
-        /// The text the questions judge. Unset reads the content arriving on
-        /// the decision's path.
         input: Option<ArgumentBinding>,
     },
     Sink {
@@ -124,8 +103,6 @@ impl RouteNodeConfig {
         matches!(self, Self::Sink { .. })
     }
 
-    /// Whether this node makes content of its own, as opposed to passing the
-    /// fact through unchanged.
     pub fn produces_content(&self) -> bool {
         matches!(self, Self::Response { .. })
     }
@@ -136,10 +113,6 @@ impl RouteNodeConfig {
 pub struct RouteEdge {
     pub from: String,
     pub to: String,
-    /// When a fact that reached `from` goes on to `to`: clauses in the
-    /// trigger grammar, OR'd, over the fact's fields, the content (`text`),
-    /// and the `answers.*` of every decision above. Empty is unconditional.
-    /// One clause reads and writes as a bare map, several as a list.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "edge_when")]
     pub when: Vec<TriggerClause>,
 }
@@ -187,14 +160,6 @@ mod edge_when {
     }
 }
 
-/// A sink address: a literal, written exactly as before, or bound like a
-/// response argument to a fact field or an upstream node's output and
-/// resolved per firing.
-///
-/// A literal serializes as the bare value, so a route that never binds an
-/// address reads and re-saves byte for byte as it did before addresses could
-/// be bound. `{ value: ... }` is the literal spelled as a binding, and reads
-/// as the literal.
 #[derive(Debug, Clone)]
 pub enum Bindable<T> {
     Fixed(T),
@@ -254,17 +219,9 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Bindable<T> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", untagged)]
 pub enum ArgumentBinding {
-    Field {
-        field: String,
-    },
-    /// Another node's output. A chain already carries the node above it as
-    /// `text`; this is how a node reads a specific upstream node instead.
-    Node {
-        from: String,
-    },
-    Value {
-        value: Value,
-    },
+    Field { field: String },
+    Node { from: String },
+    Value { value: Value },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,9 +239,6 @@ pub enum RouteSink {
         target: Bindable<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<String>,
-        /// How a delivery to a thread reaches it. Absent is `queue`, and a
-        /// `queue` sink writes no key, so a route that never sets it re-saves
-        /// unchanged.
         #[serde(default, skip_serializing_if = "SinkUrgency::is_queue")]
         urgency: SinkUrgency,
     },
@@ -300,10 +254,6 @@ pub enum RouteSink {
     },
 }
 
-/// How a message sink's delivery reaches a thread: `queue` wakes an idle thread
-/// for a turn of its own, and `passive` wakes nobody and rides along with the
-/// thread's next wake. A route speaks from facts, not as a person, so it never
-/// steers or interrupts a turn; those values are refused when a route is read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SinkUrgency {
@@ -338,12 +288,6 @@ impl<'de> Deserialize<'de> for SinkUrgency {
     }
 }
 
-/// A dedupe window that reads and writes as the same compact string (`10m`).
-///
-/// Editing any field of a route rewrites its whole YAML file, so an asymmetric
-/// duration — parsed from `10m` but emitted as `{secs, nanos}` — turns a valid
-/// route into an unparseable one on the next save. The string form is the only
-/// wire form, in the config file and in the settings surface alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DedupeWindow(Duration);
 
@@ -376,13 +320,7 @@ impl<'de> Deserialize<'de> for DedupeWindow {
         #[serde(untagged)]
         enum Raw {
             Window(String),
-            /// `Duration`'s derived shape, which the asymmetric serializer above
-            /// used to write into route files — making them unloadable on the
-            /// next read. Accepting it lets such a file load and repair itself
-            /// the next time the route is saved.
-            Rewritten {
-                secs: u64,
-            },
+            Rewritten { secs: u64 },
         }
         match Raw::deserialize(deserializer)? {
             Raw::Window(raw) => parse_duration(&raw)
@@ -401,8 +339,6 @@ pub fn parse_definition(input: &str, registry: &FactRegistry) -> Result<RouteDef
 }
 
 impl RouteDefinition {
-    /// The route's sink nodes in definition order, which is the order their
-    /// deliveries are attempted.
     pub fn sinks(&self) -> impl Iterator<Item = &RouteSink> {
         self.nodes.iter().filter_map(|node| match &node.config {
             RouteNodeConfig::Sink { sink } => Some(sink),
@@ -428,8 +364,6 @@ impl RouteDefinition {
         if self.name.trim().is_empty() {
             return Err("route name cannot be empty".into());
         }
-        // Building the graph is the structural half: unique ids, resolvable
-        // edges, no cycles. The route-specific invariants follow.
         let graph = RouteGraph::new(self)?;
         if graph.triggers().next().is_none() {
             return Err("route must declare at least one trigger node".into());
@@ -457,9 +391,6 @@ impl RouteDefinition {
         if !graph.reaches_sink(index) {
             return Err(format!("node '{id}' reaches no sink"));
         }
-        // A node's content is whichever producing node fed it. Two of them would
-        // leave no answer to "whose text", so a merge is refused here rather
-        // than resolved arbitrarily at fire time.
         if graph.producers(index).len() > 1 {
             return Err(format!(
                 "node '{id}' takes content from more than one response node, which leaves its input ambiguous"
@@ -518,17 +449,11 @@ impl RouteDefinition {
     }
 }
 
-/// Why an `answers.*` key does not resolve at a node.
 enum AnswerLookup {
-    /// No decision guaranteed to have run there asks this question.
     Undeclared(String),
     Invalid(String),
 }
 
-/// The answer field `key` reads at `at`: a field of a question asked by a
-/// decision that dominates `at` (or is `at`, when `include_self`). Being
-/// merely above is not enough, for the same reason as a `{from}` binding: a
-/// path around the decision would reach `at` with the answer never asked.
 fn answer_at(
     graph: &RouteGraph<'_>,
     at: usize,
@@ -554,7 +479,6 @@ fn answer_at(
     }
 }
 
-/// The refusal for an `answers.*` key that does not resolve, naming `what`.
 fn answer_refusal(what: &str, key: &str, lookup: AnswerLookup) -> String {
     match lookup {
         AnswerLookup::Undeclared(question) => {
@@ -564,11 +488,6 @@ fn answer_refusal(what: &str, key: &str, lookup: AnswerLookup) -> String {
     }
 }
 
-/// Every edge's condition, checked against what reaches the node it leaves:
-/// a fact field must be carried by every fact source arriving there, and an
-/// `answers.*` key must be a field of a question some decision guaranteed to
-/// have run there asks. An edge leaving a decision must say when it is
-/// taken; a refusal or a failure then acts on nothing unless an edge says so.
 fn validate_edges(graph: &RouteGraph<'_>, registry: &FactRegistry) -> Result<(), String> {
     for edge in graph.edges() {
         let (from, to) = (graph.node(edge.from), graph.node(edge.to));
@@ -646,10 +565,6 @@ fn validate_edge_test(
     Ok(())
 }
 
-/// A bound sink address must name something that can hold that kind of
-/// address: a fact field the registry marks as one, an answer field that
-/// carries message targets, or an upstream node's output, which is parsed
-/// when the firing resolves it.
 fn validate_bound_address(
     graph: &RouteGraph<'_>,
     index: usize,
@@ -694,8 +609,6 @@ fn validate_bound_address(
     }
 }
 
-/// Every sink is validated on its own terms: one bad sink names itself
-/// rather than failing the route with a message about "the sink".
 fn validate_sink(
     graph: &RouteGraph<'_>,
     index: usize,
@@ -817,9 +730,6 @@ fn validate_sink(
     Ok(())
 }
 
-/// A binding is checked against what actually reaches this node: a field must
-/// be carried by every trigger upstream of it, and a node reference must name a
-/// producing node above it in the graph.
 fn validate_binding(
     graph: &RouteGraph<'_>,
     index: usize,
@@ -832,8 +742,6 @@ fn validate_binding(
             answer_at(graph, index, false, field)
                 .map_err(|lookup| answer_refusal(what, field, lookup))?;
         }
-        // Every trigger's dispatch binds the row URI, so `event` reaches every
-        // node whatever sources and decisions lie above it.
         ArgumentBinding::Field { field } if field == EVENT_FIELD => {}
         ArgumentBinding::Field { field } => {
             let available = graph
@@ -855,12 +763,6 @@ fn validate_binding(
                     "{what} reads node '{from}', which is not a response node"
                 ));
             }
-            // Being somewhere above the consumer is not enough: a response on one
-            // branch leaves its output missing for a fact that arrives through a
-            // different trigger. The referenced node has to run on every path
-            // that reaches this one, or the binding resolves to nothing at fire
-            // time — exactly the runtime-only failure this validation exists to
-            // prevent.
             if !graph.dominates(source, index) {
                 return Err(format!(
                     "{what} reads node '{from}', which does not run on every path that reaches it"
@@ -871,8 +773,6 @@ fn validate_binding(
     }
     Ok(())
 }
-
-/* ------------------------------------------------------------ serialization */
 
 impl Serialize for RouteNode {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -912,10 +812,6 @@ impl Serialize for RouteNode {
     }
 }
 
-/// A node as written. Every config key is optional here and the conversion below
-/// admits only the ones its type allows, so `deny_unknown_fields` still catches
-/// a typo while `RouteNodeConfig` stays closed: a trigger carrying a sink is a
-/// named error, not a representable value.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawNode {
@@ -1031,9 +927,6 @@ struct LegacyTransform {
     args: BTreeMap<String, ArgumentBinding>,
 }
 
-/// A route as written, in either serialization. The graph form is the only one
-/// emitted; the linear `when`/`transforms`/`to` form is read once and healed, so
-/// a file written before the graph existed loads and re-saves as a graph.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawDefinition {
@@ -1084,9 +977,6 @@ impl<'de> Deserialize<'de> for RouteDefinition {
     }
 }
 
-/// The linear form as a graph: triggers OR into the head of the transform chain,
-/// the chain runs in order, and its tail fans out to every sink. That is exactly
-/// what the old dispatcher did, so a healed route fires identically.
 fn heal(
     when: Vec<TriggerClause>,
     transforms: Vec<LegacyTransform>,
@@ -1146,10 +1036,6 @@ fn heal(
     (nodes, edges)
 }
 
-/// The legacy `to` key took one sink as a bare map or several as a sequence.
-/// Dispatching on the shape rather than using an untagged enum keeps serde's own
-/// precise message ("unknown variant `channl`", "missing field `target`"), which
-/// is what the invalid-route panel shows an operator.
 fn deserialize_legacy_sinks<'de, D>(deserializer: D) -> Result<Option<Vec<RouteSink>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1194,8 +1080,6 @@ fn parse_duration(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(seconds))
 }
 
-/// The acceptance fixture: positions, literal URI options, and a message sink
-/// bound to the pick, behind an edge condition with a comparison.
 #[cfg(test)]
 pub(crate) const FIXTURE_A: &str = r#"name: Pick an issue
 description: Decide which issue should hear about an unaddressed channel message.
@@ -1216,9 +1100,6 @@ edges:
   - { from: pick, to: deliver, when: { answers.target.outcome: admitted, answers.target.confidence: { gte: 0.6 } } }
 "#;
 
-/// cairn/4896's ambient-routing shape: chartered-thread options with top-k,
-/// a delivery bound to the admitted addresses, and acknowledgements bound to
-/// the conversation, one per outcome.
 #[cfg(any(test, feature = "test-utils"))]
 pub const FIXTURE_B: &str = r#"name: Ambient routing
 description: Route unaddressed ambient channel messages to the threads that own them.
@@ -1273,7 +1154,6 @@ mod tests {
         assert!(emitted.contains("gte: 0.6"), "{emitted}");
         let reparsed = parse(&emitted).unwrap();
         assert_eq!(serde_yaml::to_string(&reparsed).unwrap(), emitted);
-        // An unconditional edge writes no `when` at all.
         assert_eq!(
             serde_json::to_value(&reparsed.edges[0]).unwrap(),
             serde_json::json!({"from": "inbound", "to": "pick"})
@@ -1450,8 +1330,6 @@ mod tests {
 
     #[test]
     fn answers_on_an_edge_no_declaring_decision_dominates_are_refused_by_name() {
-        // The sink takes a literal here, so the edge is the only reader of
-        // the answer that a path around the decision reaches.
         let skipped = FIXTURE_A
             .replace(
                 "target: { field: answers.target.pick }",
@@ -1465,14 +1343,10 @@ mod tests {
             parse(&skipped).unwrap_err(),
             "edge 'inbound' → 'deliver' reads answers.target.outcome, but no decision above it asks 'target'"
         );
-        // The same key on the decision's own edge, under another name, is not
-        // a question it asks either.
         let renamed = FIXTURE_A.replace("answers.target.outcome", "answers.goal.outcome");
         assert!(parse(&renamed)
             .unwrap_err()
             .contains("no decision above it asks 'goal'"));
-        // A sink whose address reads the answer while a second path skips the
-        // decision cannot be sure it was asked.
         let bypass = FIXTURE_A
             .replace(
                 "  - { id: deliver,",
@@ -1569,7 +1443,6 @@ mod tests {
         assert!(parse(&unknown_shape)
             .unwrap_err()
             .contains("an address is a literal, or a binding"));
-        // A literal spelled as a binding reads as the literal.
         let spelled = parse(&graph_route(
             "{ kind: message, target: { value: 'cairn://p/cairn/1' } }",
             "",
@@ -1637,7 +1510,6 @@ mod tests {
             let yaml = graph_route(&format!("{{ kind: {kind}, body: '{{{{event}}}}' }}"), "");
             assert!(parse(&yaml).is_ok(), "{yaml}");
         }
-        // Below a decision too, and as an argument binding.
         let below = FIXTURE_B.replace(
             "target: { field: answers.thread.addresses } }",
             "target: { field: answers.thread.addresses }, body: 'Re {{event}}' }",
@@ -1646,7 +1518,6 @@ mod tests {
         assert!(
             parse(&FIXTURE_B.replace("input: { field: text }", "input: { field: event }")).is_ok()
         );
-        // It is not a delivery address.
         let addressed = graph_route("{ kind: message, target: { field: event } }", "");
         assert!(parse(&addressed)
             .unwrap_err()
@@ -1721,7 +1592,6 @@ mod tests {
         let RouteNodeConfig::Sink { sink } = config else {
             panic!("a sink");
         };
-        // A literal serializes as the bare value it always was.
         assert_eq!(
             serde_json::to_value(sink).unwrap(),
             serde_json::json!({"kind": "message", "target": "cairn://p/cairn/1"})
@@ -1744,9 +1614,6 @@ mod tests {
         );
     }
 
-    /// A one-trigger, one-sink graph over `sink`, with `tail` appended as
-    /// further top-level keys — a `dedupe` window, say. Tests that need a
-    /// different shape spell their graph out instead.
     fn graph_route(sink: &str, tail: &str) -> String {
         format!(
             "name: test\ndescription: test\nnodes:\n  - id: trigger-1\n    type: trigger\n    when: {{ fact: attention }}\n  - id: sink-1\n    type: sink\n    sink: {sink}\nedges:\n  - {{ from: trigger-1, to: sink-1 }}\n{tail}"
@@ -1788,7 +1655,6 @@ mod tests {
             SinkUrgency::Passive
         );
 
-        // `queue` is the absent key, and `passive` survives a save.
         let emitted =
             |sink: String| serde_yaml::to_string(&parse(&graph_route(&sink, "")).unwrap()).unwrap();
         assert!(!emitted(format!("{{ {thread}, urgency: queue }}")).contains("urgency"));
@@ -1833,8 +1699,6 @@ mod tests {
             ]
         );
 
-        // The healed definition is emitted in the graph serialization, and
-        // re-reading it changes nothing: healing happens once, not every load.
         let emitted = serde_yaml::to_string(&healed).unwrap();
         assert!(!emitted.contains("transforms:"), "emitted: {emitted}");
         assert!(emitted.contains("dedupe: 10m"), "emitted: {emitted}");
@@ -1853,7 +1717,6 @@ mod tests {
     #[test]
     fn positions_round_trip_through_the_yaml() {
         let parsed = parse(&graph_route("{ kind: channel, register: notify }", "")).unwrap();
-        // A hand-written file carries no positions, and none are invented.
         assert!(parsed.nodes.iter().all(|node| node.position.is_none()));
         assert!(!serde_yaml::to_string(&parsed).unwrap().contains("position"));
 
@@ -1966,7 +1829,6 @@ mod tests {
         )
         .unwrap_err()
         .contains("at least one sink"));
-        // The second sink is the invalid one, and it is still rejected.
         let two_sinks = "name: test\ndescription: test\nnodes:\n  - id: trigger-1\n    type: trigger\n    when: { fact: attention }\n  - id: sink-1\n    type: sink\n    sink: { kind: channel, register: notify }\n  - id: sink-2\n    type: sink\n    sink: { kind: issue, labels: [] }\nedges:\n  - { from: trigger-1, to: sink-1 }\n  - { from: trigger-1, to: sink-2 }\n";
         assert!(parse(two_sinks).unwrap_err().contains("at least one label"));
     }
@@ -2020,10 +1882,6 @@ mod tests {
             .contains("unknown node 'nowhere'"));
     }
 
-    /// Being above the consumer is not the same as running before it. A second
-    /// trigger feeding the consumer directly means a fact can arrive with the
-    /// referenced output never produced — so the binding is refused at load
-    /// rather than resolving to nothing at fire time.
     #[test]
     fn a_node_binding_is_refused_when_a_second_trigger_can_skip_the_node_it_reads() {
         let skippable = "name: test\ndescription: test\nnodes:\n  - id: trigger-a\n    type: trigger\n    when: { fact: attention }\n  - id: trigger-b\n    type: trigger\n    when: { fact: github_comment }\n  - id: condense\n    type: response\n    response: conveyor\n  - id: consumer\n    type: response\n    response: conveyor\n    args:\n      text: { from: condense }\n  - id: sink-1\n    type: sink\n    sink: { kind: channel, register: notify }\nedges:\n  - { from: trigger-a, to: condense }\n  - { from: condense, to: consumer }\n  - { from: trigger-b, to: consumer }\n  - { from: consumer, to: sink-1 }\n";
@@ -2031,8 +1889,6 @@ mod tests {
             .unwrap_err()
             .contains("does not run on every path"));
 
-        // Route the second trigger through the same node and the binding holds,
-        // because now every path to the consumer runs it.
         let funnelled = skippable.replace(
             "  - { from: trigger-b, to: consumer }\n",
             "  - { from: trigger-b, to: condense }\n",
@@ -2040,8 +1896,6 @@ mod tests {
         assert!(parse(&funnelled).is_ok());
     }
 
-    /// The same rule protects a sink: a label sink whose issue address reads a
-    /// node that may not have run would fail its delivery, not fall back.
     #[test]
     fn a_sink_binding_is_held_to_the_same_rule_as_a_response_argument() {
         let skippable = "name: test\ndescription: test\nnodes:\n  - id: trigger-a\n    type: trigger\n    when: { fact: attention }\n  - id: trigger-b\n    type: trigger\n    when: { fact: attention }\n  - id: address\n    type: response\n    response: conveyor\n  - id: sink-1\n    type: sink\n    sink: { kind: label, issue: { from: address }, labels: [signal] }\nedges:\n  - { from: trigger-a, to: address }\n  - { from: address, to: sink-1 }\n  - { from: trigger-b, to: sink-1 }\n";
@@ -2053,10 +1907,7 @@ mod tests {
     #[test]
     fn a_field_binding_must_be_carried_by_every_trigger_that_feeds_it() {
         let both = "name: test\ndescription: test\nnodes:\n  - id: trigger-1\n    type: trigger\n    when: { fact: github_comment }\n  - id: trigger-2\n    type: trigger\n    when: { fact: attention }\n  - id: sink-1\n    type: sink\n    sink: { kind: label, issue: { field: detailUri }, labels: [signal] }\nedges:\n  - { from: trigger-1, to: sink-1 }\n  - { from: trigger-2, to: sink-1 }\n";
-        // `detailUri` is an attention field; the github_comment trigger also
-        // feeds this sink, so the binding cannot be satisfied.
         assert!(parse(both).unwrap_err().contains("detailUri"));
-        // With only the attention trigger feeding it, the same binding is fine.
         let narrowed = both
             .replace(
                 "  - id: trigger-1\n    type: trigger\n    when: { fact: github_comment }\n",
@@ -2118,8 +1969,6 @@ mod tests {
             Some(Duration::from_secs(600))
         );
 
-        // Saving a route rewrites its file from the parsed definition, so the
-        // emitted YAML has to parse back into the same window.
         let yaml = serde_yaml::to_string(&parsed).unwrap();
         assert!(yaml.contains("dedupe: 10m"), "emitted YAML was: {yaml}");
         assert_eq!(parse(&yaml).unwrap().dedupe, parsed.dedupe);

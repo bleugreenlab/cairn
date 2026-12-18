@@ -1,23 +1,3 @@
-//! The source-keyed trigger index the fact log worker matches rows against.
-//!
-//! Two kinds of consumer declare interest in a fact source: enabled route
-//! triggers (route YAML) and thread standing triggers (persisted as `fact`
-//! wake subscriptions). Both are loaded once and held keyed by source, so a
-//! row only visits consumers that declared its source, and route YAML is read
-//! when it changes rather than once per fact.
-//!
-//! Route freshness has two inputs: every writer of route files calls
-//! [`invalidate_trigger_index`], and a cached route set expires after
-//! [`INDEX_TTL_SECS`] regardless, which bounds how long a hand edit of a route
-//! file goes unseen. That expiry is measured on the clock the caller passes in
-//! (the orchestrator's `services.clock`), never on the wall clock directly, so
-//! a test's clock decides whether a slow run crosses it. Thread consumers are rebuilt deep inside thread session setup,
-//! where no orchestrator is at hand, so they validate themselves instead: each
-//! pass reads the live `fact` subscription rows and reuses the parsed
-//! consumers only when those rows are exactly the ones they were parsed from.
-//! A count or rowid fingerprint is not enough: a rebuild deletes and reinserts
-//! rows, and an edit that keeps the clause count can reuse the same rowids.
-
 use crate::config::library_roots;
 use crate::config::project_source_context::ProjectSourceContext;
 use std::collections::HashMap;
@@ -34,25 +14,17 @@ use crate::orchestrator::Orchestrator;
 
 pub(crate) const INDEX_TTL_SECS: i64 = 30;
 
-/// The orchestrator's handle on the fact log: the two lanes' wake signals and
-/// the trigger index both lanes read.
 #[derive(Clone, Default)]
 pub struct FactLogHandle {
-    /// Poked by every mint; wakes the index lane.
     pub(crate) notify: Arc<Notify>,
-    /// Poked whenever the index lane queues a row for routes.
     pub(crate) route_notify: Arc<Notify>,
     pub index: Arc<TriggerIndex>,
 }
 
-/// Drop every cached consumer list so the next row reloads it. Route writers
-/// and thread-trigger writers call this; it is the one invalidation seam.
 pub fn invalidate_trigger_index(orch: &Orchestrator) {
     orch.fact_log.index.invalidate();
 }
 
-/// The enabled routes in one route scope, keyed by the fact source each
-/// route's triggers name.
 pub struct RouteSet {
     routes: Vec<FileRoute>,
     by_source: HashMap<String, Vec<usize>>,
@@ -86,7 +58,6 @@ impl RouteSet {
         Self { routes, by_source }
     }
 
-    /// Routes with at least one trigger on `source`, in load order.
     pub fn routes_for(&self, source: &str) -> impl Iterator<Item = &FileRoute> {
         self.by_source
             .get(source)
@@ -95,7 +66,6 @@ impl RouteSet {
             .map(|&position| &self.routes[position])
     }
 
-    /// Every trigger clause on `source` across those routes.
     pub(crate) fn clauses_for<'s>(
         &'s self,
         source: &'s str,
@@ -108,18 +78,11 @@ impl RouteSet {
     }
 }
 
-/// A thread whose definition declares a standing trigger, compiled to one
-/// `fact` wake subscription.
 #[derive(Debug, Clone)]
 pub(crate) struct ThreadConsumer {
     pub(crate) job_id: String,
-    /// The project the consumer's job belongs to, read once with the
-    /// subscription so jurisdiction is a comparison rather than a per-row
-    /// lookup. `None` when the job's project cannot be resolved.
     pub(crate) project_id: Option<String>,
     pub(crate) project_key: Option<String>,
-    /// The subscription's `source_ref`: the clause's canonical JSON, which is
-    /// what the wake carries so delivery resolves this exact subscription.
     pub(crate) clause_ref: String,
     pub(crate) clause: TriggerClause,
 }
@@ -133,8 +96,6 @@ impl ThreadConsumer {
         }
     }
 
-    /// Whether `fact`, from a row in `row_project_id`, is within this
-    /// consumer's jurisdiction (see [`scope_exclusion`]).
     pub(crate) fn admits(&self, fact: &Fact<'_>, row_project_id: Option<&str>) -> bool {
         scope_exclusion(
             self.clause.get("project"),
@@ -147,24 +108,17 @@ impl ThreadConsumer {
 
 pub(crate) type ThreadConsumers = HashMap<String, Vec<ThreadConsumer>>;
 
-/// The live `fact` subscriptions as (job id, clause JSON): what a cached set of
-/// consumers was parsed from, and the check that it still applies.
 type SubscriptionFingerprint = Vec<(String, String)>;
 type CachedThreads = (SubscriptionFingerprint, Arc<ThreadConsumers>);
-/// A project id and the definitions root its source resolved to; `None` for
-/// a project-less fact.
 type RouteCacheKey = Option<(String, PathBuf)>;
 
 struct Cached<T> {
     generation: u64,
-    /// Unix seconds on the caller's clock when this value was loaded.
     loaded_at: i64,
     value: Arc<T>,
 }
 
 impl<T> Cached<T> {
-    /// A clock that stepped backwards counts as stale: reloading costs one
-    /// directory read, while trusting the entry could hide an edit past the TTL.
     fn fresh(&self, generation: u64, now: i64) -> Option<Arc<T>> {
         (self.generation == generation
             && (0..INDEX_TTL_SECS).contains(&now.saturating_sub(self.loaded_at)))
@@ -175,9 +129,6 @@ impl<T> Cached<T> {
 #[derive(Default)]
 pub struct TriggerIndex {
     generation: AtomicU64,
-    /// Keyed by project id and the definitions root its source resolved to: a
-    /// workspace project's root names the store commit it pinned, so a new
-    /// commit is a new key rather than a stale hit.
     routes: Mutex<HashMap<RouteCacheKey, Cached<RouteSet>>>,
     threads: tokio::sync::Mutex<Option<CachedThreads>>,
 }
@@ -187,11 +138,6 @@ impl TriggerIndex {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The route set for a fact's project, read through the config source
-    /// `project` selects (`None` for a project-less fact): project routes
-    /// shadow workspace routes, exactly as `config::routes::list_routes`
-    /// decides. `now` is unix seconds on the orchestrator's clock and decides
-    /// whether a cached set has expired.
     pub fn routes(
         &self,
         config_dir: &Path,
@@ -232,9 +178,8 @@ impl TriggerIndex {
         &self,
         db: &cairn_core_base::storage::LocalDb,
     ) -> Result<Arc<ThreadConsumers>, String> {
-        // The freshness check runs once per row, so it reads the subscription
-        // table alone; the project join runs only when the cache is rebuilt. A
-        // job's project never changes, so the check need not include it.
+        // WHY: A job's project cannot change, so per-row cache freshness
+        // can be checked without joining the project table.
         let live = db
             .query_all(
                 "SELECT job_id, source_ref FROM wake_subscriptions
@@ -258,8 +203,6 @@ impl TriggerIndex {
         }
         let rows = db
             .query_all(
-                // A job's project is its issue's, or a thread session's own: the
-                // same COALESCE that names a job's home.
                 "SELECT s.job_id, p.id, p.key, s.source_ref
                    FROM wake_subscriptions s
                    LEFT JOIN jobs j ON j.id = s.job_id
@@ -279,8 +222,6 @@ impl TriggerIndex {
             )
             .await
             .map_err(|error| error.to_string())?;
-        // Fingerprint what was actually parsed: a subscription that changed
-        // between the two reads then fails the next check and rebuilds.
         let parsed: SubscriptionFingerprint = rows
             .iter()
             .map(|(job_id, _, _, clause_ref)| (job_id.clone(), clause_ref.clone()))

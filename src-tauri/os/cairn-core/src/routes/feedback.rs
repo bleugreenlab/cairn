@@ -1,5 +1,3 @@
-//! Decision-route feedback and passive engagement, keyed by event.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -13,26 +11,19 @@ use cairn_core_base::storage::route_feedback::{
 use cairn_core_base::storage::{route_state, FactRow, LocalDb, RouteFiringRecord, RowExt};
 
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// How long after an event its passive engagement is judged.
 pub const ENGAGEMENT_HORIZON_SECONDS: i64 = 48 * 60 * 60;
-/// How long a dispatched fact with no firing yet may hold the cursor: a
-/// non-admitted outcome is journaled only once its acknowledgement has sent.
 const SETTLE_SECONDS: i64 = 10 * 60;
 const BATCH: i64 = 200;
 
-/// What one pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SweepReport {
     pub inserted: u64,
     pub filled: u64,
     pub unrecorded: u64,
     pub engagement_checked: u64,
-    /// The fact the cursor is waiting on, when it stopped short.
     pub held_at: Option<i64>,
 }
 
-/// Run [`sweep_once`] every [`SWEEP_INTERVAL`]. Independent of the Discord
-/// supervisor: the 48-hour checks are due whether or not Discord is up.
 pub fn spawn(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let mut interval = tokio::time::interval(SWEEP_INTERVAL);
@@ -51,15 +42,12 @@ pub fn spawn(orch: Orchestrator) {
     });
 }
 
-/// One pass: record every settled decision outcome past the cursor, then stamp
-/// every row whose engagement horizon has passed. `now` is epoch seconds.
 pub async fn sweep_once(orch: &Orchestrator, now: i64) -> Result<SweepReport, String> {
     let mut report = sweep_outcomes(orch, now).await?;
     report.engagement_checked = check_engagement(orch, now).await?;
     Ok(report)
 }
 
-/// The thread decision as the route's firing journal recorded it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ThreadDecision {
     pub route_id: String,
@@ -74,8 +62,6 @@ pub(crate) struct ThreadDecision {
     pub revision: Option<String>,
     pub addresses: Vec<String>,
     pub citations: Vec<String>,
-    /// Each pick's own address, index-aligned with `picks` and `citations`;
-    /// `addresses` holds only the picks that had one.
     pub pick_addresses: Vec<Option<String>>,
 }
 
@@ -91,7 +77,6 @@ fn strings(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The `rev X` a citation such as `devops (0.9, native, rev abc)` carries.
 fn citation_revision(citation: &str) -> Option<String> {
     let start = citation.rfind("rev ")? + 4;
     let rest = &citation[start..];
@@ -99,9 +84,6 @@ fn citation_revision(citation: &str) -> Option<String> {
     Some(rest[..end].trim().to_string()).filter(|revision| !revision.is_empty())
 }
 
-/// Each pick's address, in pick order. `addresses` keeps only the picks that
-/// had one, so it lines up with `picks` exactly when every pick did; otherwise
-/// each pick's address is read from the option it was asked as.
 fn pick_addresses(
     entry: &Value,
     question: &str,
@@ -135,9 +117,6 @@ fn pick_addresses(
         .collect()
 }
 
-/// Read the thread decision from one journaled decision entry: the outcome
-/// and answers as summarized, the pick's own probability, and the pick's
-/// charter revision from the options the question was asked over.
 fn decision_from_entry(entry: &Value, route: &str, question: &str) -> Option<ThreadDecision> {
     let answer = entry.get("answers")?.get(question)?;
     let outcome = answer.get("outcome")?.as_str()?.to_string();
@@ -215,8 +194,6 @@ fn decision_from_entry(entry: &Value, route: &str, question: &str) -> Option<Thr
     })
 }
 
-/// Whether `uri` names a thread itself, top-level or a child, rather than
-/// something beneath one.
 fn names_thread(uri: &str) -> bool {
     parse_uri(uri)
         .as_ref()
@@ -228,7 +205,6 @@ fn routing_question(question: &Value) -> bool {
     if question.get("source").and_then(Value::as_str) == Some("chartered_threads") {
         return true;
     }
-    // Resolved charter options replace the source declaration in the journal.
     question
         .get("options")
         .and_then(Value::as_array)
@@ -242,8 +218,6 @@ fn routing_question(question: &Value) -> bool {
         })
 }
 
-/// The thread decision any of `firings` journaled; every firing of one fact
-/// carries the same one.
 fn decisions(firings: &[RouteFiringRecord]) -> Vec<ThreadDecision> {
     let mut found = Vec::new();
     for firing in firings {
@@ -282,7 +256,6 @@ fn decisions(firings: &[RouteFiringRecord]) -> Vec<ThreadDecision> {
     found
 }
 
-/// The threads the route delivered `firings` to, in journal order.
 pub(crate) fn delivered_threads(firings: &[RouteFiringRecord]) -> Vec<String> {
     message_threads(firings, |firing| firing.status == "fired")
 }
@@ -321,10 +294,6 @@ fn message_threads(
     threads
 }
 
-/// What one route delivered of a fact: the citation of each pick whose
-/// message firing is `fired`, in rank order. A pick dropped as the fact's
-/// actor, a failed delivery, and a non-admitted outcome cite nothing, so this
-/// never claims a delivery that did not happen.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DeliveredDecision {
     pub route_id: String,
@@ -377,11 +346,6 @@ pub(crate) fn delivered_decisions(firings: &[RouteFiringRecord]) -> Vec<Delivere
     delivered
 }
 
-/// How routes delivered the `source` fact minted for each of `subjects`,
-/// keyed by subject: read by reference through the subject index and the
-/// firing journal, two queries for the whole page. A subject with no fact, no
-/// firing, or no delivered pick is absent. The firing journal is a bounded
-/// ring per route, so an old enough delivery is absent too.
 pub(crate) async fn routings_for_subjects(
     orch: &Orchestrator,
     source: &str,
@@ -474,14 +438,10 @@ fn no_routing_to_label(event: &str, fact: &FactRow) -> String {
     }
 }
 
-/// A fact's mint time in epoch seconds (the log stores milliseconds).
 pub(crate) fn event_at(fact: &FactRow) -> i64 {
     fact.minted_at / 1000
 }
 
-/// The rows one dispatched fact's outcome produces: one per delivered thread when
-/// admitted, otherwise one recipient-less row; a fact whose firings are gone
-/// is counted as unrecorded without inventing a route identity.
 pub(crate) fn outcome_rows(
     project_key: &str,
     fact: &FactRow,
@@ -540,9 +500,6 @@ pub(crate) fn outcome_rows(
             );
         }
     }
-    // A successful thread message is evidence of delivery even when no
-    // routing decision was made. Empty decision identity fields mean absent,
-    // not a synthetic decision or question.
     for firing in firings {
         if !decisions(std::slice::from_ref(firing)).is_empty() {
             continue;
@@ -593,8 +550,6 @@ fn rows_for(
             if row.question_text.is_some() {
                 continue;
             }
-            // Old journal entries may lack instructions. The current definition
-            // is an explicitly approximate snapshot, not historical evidence.
             if let Some(route) = routes
                 .routes_for(&fact.source)
                 .find(|r| r.id == row.route_id)
@@ -675,8 +630,6 @@ fn feedback_firings(
     firings
 }
 
-/// With the bounded journal gone, current route matching is only an estimate;
-/// it never supplies a fabricated historical route/node identity.
 async fn missing_decision_history(
     orch: &Orchestrator,
     fact: &FactRow,
@@ -746,7 +699,6 @@ async fn sweep_outcomes(orch: &Orchestrator, now: i64) -> Result<SweepReport, St
                     report.held_at = Some(fact.id);
                     break;
                 }
-                // No route ran on it, so there is no routing outcome to label.
                 route_state::UNMATCHED | route_state::STALE | route_state::ROUTE_GENERATED => {
                     advanced = fact.id;
                     continue;
@@ -791,10 +743,6 @@ async fn sweep_outcomes(orch: &Orchestrator, now: i64) -> Result<SweepReport, St
     }
 }
 
-/// Whether `text` cites fact `id`: its URI in either scope (`…/events/{id}`,
-/// which also covers a `[#id](…/events/{id})` link), or `event #{id}` /
-/// `event {id}` in prose. A bare number never counts, and neither does a longer
-/// id that starts with this one.
 pub(crate) fn cites_event(text: &str, id: i64) -> bool {
     let lower = text.to_lowercase();
     let id = id.to_string();
@@ -827,7 +775,6 @@ fn like_needles(id: i64) -> [String; 3] {
     ]
 }
 
-/// The project id for `key` in the database that owns the project.
 async fn project_id(db: &LocalDb, key: &str) -> Result<Option<String>, String> {
     db.query_opt_text(
         "SELECT id FROM projects WHERE key = ?1",
@@ -837,19 +784,13 @@ async fn project_id(db: &LocalDb, key: &str) -> Result<Option<String>, String> {
     .map_err(|error| error.to_string())
 }
 
-/// A record that might cite an event, with what attributes it to a thread.
 struct Candidate {
     created_at: i64,
     text: String,
-    /// The thread whose job sent it, when the record names a run directly.
     thread_id: Option<String>,
-    /// The author principal JSON, for records that carry one.
     principal: Option<String>,
 }
 
-/// Every record in the project's database within `[from, to]` (seconds) whose
-/// text may cite fact `id`, oldest first. The LIKE clauses only narrow the
-/// candidates; [`cites_event`] decides.
 async fn candidates(
     db: &LocalDb,
     project_id: &str,
@@ -931,8 +872,6 @@ async fn candidates(
     Ok(found)
 }
 
-/// The thread (by id) an author principal names: its run's job's thread, or
-/// its node when that node is one of `project_key`'s threads.
 async fn principal_thread(
     db: &LocalDb,
     project_id: &str,
@@ -957,7 +896,6 @@ async fn principal_thread(
     thread_id_for_uri(db, project_id, project_key, node).await
 }
 
-/// The id of the thread `uri` addresses, when it is one of `project_key`'s.
 pub(crate) async fn thread_id_for_uri(
     db: &LocalDb,
     project_id: &str,
@@ -974,7 +912,6 @@ pub(crate) async fn thread_id_for_uri(
         .map(|thread| thread.id)
 }
 
-/// The thread ids that authored a record citing the event, earliest first.
 async fn citing_threads(
     db: &LocalDb,
     project_id: &str,
@@ -1019,8 +956,6 @@ async fn check_engagement(orch: &Orchestrator, now: i64) -> Result<u64, String> 
             }
         };
         let (engaged, engaged_by) = match project {
-            // A deleted project's rows are swept with it; until then nothing
-            // can be attributed, so the row is settled unengaged.
             None => (false, None),
             Some(project_id) => {
                 let citing = citing_threads(&db, &project_id, &row.project_key, &row).await?;
@@ -1078,19 +1013,10 @@ async fn check_engagement(orch: &Orchestrator, now: i64) -> Result<u64, String> 
     Ok(checked)
 }
 
-/// Who is labelling: a chartered thread (never a task or node), or the operator.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Labeller {
-    Thread {
-        uri: String,
-        project_key: String,
-    },
-    /// The verified desktop operator, through the channels door, attributed to
-    /// this installation's machine principal exactly as an operator-created
-    /// issue is.
-    Operator {
-        principal_json: String,
-    },
+    Thread { uri: String, project_key: String },
+    Operator { principal_json: String },
 }
 
 impl Labeller {
@@ -1109,15 +1035,8 @@ impl Labeller {
     }
 }
 
-/// A feedback write that speaks for no run and carries no operator credential:
-/// nothing proves who sent it, so it labels nothing.
 const RUN_LESS_LABEL_REFUSAL: &str = "Refused: this request speaks for no run and carries no operator credential, so it cannot label a decision routing. A chartered thread labels its own routings; the operator labels them from the desktop.";
 
-/// The labeller of a feedback write. The verified desktop operator (the
-/// channels door's stamp) labels as the operator; otherwise the write must
-/// carry an authenticated run whose home is a chartered thread. A run-less
-/// write without the operator's stamp, including one from a process holding
-/// only the machine credential, is refused rather than trusted.
 pub async fn labeller(
     orch: &Orchestrator,
     request: &crate::callback::types::McpCallbackRequest,
@@ -1152,7 +1071,6 @@ pub async fn labeller(
     }
 }
 
-/// One feedback write's payload, as the gate admitted it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LabelPayload {
     pub event: Value,
@@ -1171,8 +1089,6 @@ fn optional_text(payload: &Value, key: &str) -> Result<Option<String>, String> {
 }
 
 impl LabelPayload {
-    /// The payload's shape, checked before anything is read: `reroute` needs
-    /// `to`, and `not_mine` refuses one.
     pub fn parse(payload: &Value) -> Result<Self, String> {
         let verdict = optional_text(payload, "verdict")?
             .ok_or("payload.verdict is required: not_mine or reroute.")?;
@@ -1200,7 +1116,6 @@ impl LabelPayload {
     }
 }
 
-/// The fact log id `event` names: an event URI in either scope, or the id.
 fn event_id(event: &Value) -> Result<(i64, Option<String>), String> {
     let refused = || {
         format!(
@@ -1231,7 +1146,6 @@ fn event_id(event: &Value) -> Result<(i64, Option<String>), String> {
     }
 }
 
-/// The dispatched fact a label names, and its project.
 async fn labelled_fact(
     orch: &Orchestrator,
     project: &str,
@@ -1284,7 +1198,6 @@ async fn labelled_fact(
     Ok((fact, project_key))
 }
 
-/// The chartered thread a reroute names, as `(id, canonical URI)`.
 async fn reroute_target(
     db: &LocalDb,
     project_id: &str,
@@ -1328,8 +1241,6 @@ async fn reroute_target(
     Ok((thread.id, uri))
 }
 
-/// The citation form a re-route header repeats: the firing's own citations,
-/// or, once those are evicted, the row's snapshot in the same shape.
 fn original_citations(firings: &[RouteFiringRecord], row: &RouteFeedbackRow) -> String {
     if let Some(decision) = decisions(firings).into_iter().find(|d| {
         d.route_id == row.route_id
@@ -1350,10 +1261,6 @@ fn original_citations(firings: &[RouteFiringRecord], row: &RouteFeedbackRow) -> 
     )
 }
 
-/// Apply one feedback write. A thread labelling its own delivery sets the
-/// label on its row, and a reroute there delivers the original message once to
-/// the target thread. Anyone else (another thread, the operator) records where
-/// the event ended up on its refused-side row, which delivers nothing.
 pub async fn apply_label(
     orch: &Orchestrator,
     request: &crate::callback::types::McpCallbackRequest,
@@ -1541,7 +1448,6 @@ pub async fn apply_label(
 #[path = "feedback_tests.rs"]
 mod tests;
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -1560,8 +1466,6 @@ pub mod testing {
 
     pub const DOCS: &str = "cairn://p/cairn/docs";
 
-    /// An ambient message's inbound record and its fact, settled in `state`,
-    /// minted at `at` (epoch seconds).
     pub async fn fact(
         orch: &Orchestrator,
         n: i64,
@@ -1628,7 +1532,6 @@ pub mod testing {
         id
     }
 
-    /// The journal entry the dispatcher writes for the `pick` decision.
     pub fn journal(outcome: &str, picks: &[(&str, f64)]) -> String {
         let citation = |(name, p): &(&str, f64)| format!("{name} ({p}, native, rev rev-{name})");
         let admitted = outcome == "admitted";

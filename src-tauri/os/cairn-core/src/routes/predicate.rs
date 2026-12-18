@@ -4,9 +4,6 @@ use std::sync::Arc;
 
 use crate::execution::gates::vocabulary::{GateFact, GateVocabulary};
 
-/// One clause in the `when` grammar: an AND of field tests over a named fact
-/// source. Clauses OR with each other wherever a list of them appears — a
-/// route's trigger nodes, a thread definition's standing triggers.
 pub type TriggerClause = BTreeMap<String, Value>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,35 +12,19 @@ pub enum FieldKind {
     List,
 }
 
-/// Where a thread standing trigger is evaluated from, and where the row it is
-/// evaluated against lives. Routes take no scope: a route set is already
-/// selected per project, so only thread evaluation carries one.
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadScope<'a> {
-    /// The project of the thread's job; `None` when it cannot be resolved.
     pub home_project_id: Option<&'a str>,
     pub home_project_key: Option<&'a str>,
-    /// The fact log row's project; `None` for a workspace (project-less) row.
     pub row_project_id: Option<&'a str>,
 }
 
-/// Which scope kept a row from a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeExclusion {
-    /// The clause names no `project`, so the default applied: the thread's own
-    /// project plus project-less rows.
     OwnProject,
-    /// The clause names `project`, which replaces the default and admits only
-    /// rows in the projects it names.
     NamedProjects,
 }
 
-/// The jurisdiction rule for every recipient the fact log's index lane wakes.
-/// `named` is the recipient's `project` test, if it has one. Without one, a
-/// row reaches the recipient when it is project-less or in the recipient's own
-/// project, so a recipient whose project is unknown sees no scoped row. With
-/// one, a row reaches it only when the row belongs to a project and its
-/// `project` field passes that test.
 pub fn scope_exclusion(
     named: Option<&Value>,
     fact: &Fact<'_>,
@@ -88,10 +69,6 @@ fn describe_exclusion(
     }
 }
 
-/// Explain every test in one trigger clause. This shares the exact matcher for
-/// its verdict so editor diagnostics cannot drift from dispatch behavior. A
-/// thread's clause passes its `scope`, and a row outside it is explained first
-/// by which scope excluded it; a route's passes `None`.
 pub fn explain_clause(
     clause: &BTreeMap<String, Value>,
     fact: &Fact<'_>,
@@ -150,13 +127,8 @@ pub fn explain_clause(
     scope_failure.into_iter().chain(field_failures).collect()
 }
 
-/// Where a field's legal values come from. Declaring this with the field is what
-/// lets an editor offer the actual values instead of a free-text box: a closed
-/// enum ships its variants inline, and the collection-backed vocabularies name a
-/// collection the client already knows how to list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldVocabulary {
-    /// Any string: URIs, identifiers, and message text.
     Free,
     Enum(&'static [&'static str]),
     Labels,
@@ -190,16 +162,9 @@ pub struct Fact<'a> {
 pub use crate::orchestrator::wakes::MutedDelivery;
 pub use cairn_core_base::storage::LogDedupe;
 
-/// What kind of address a field's value is, when it is one a sink can deliver
-/// to. A sink address bound to a field is refused at load unless the field
-/// carries the kind of address that sink takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressKind {
-    /// A channel conversation address (`telegram:123`), what a channel sink
-    /// delivers to.
     Conversation,
-    /// A canonical cairn project, issue, or thread URI, what a message sink
-    /// delivers to.
     Target,
 }
 
@@ -215,16 +180,10 @@ impl AddressKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldSpec {
     pub kind: FieldKind,
-    /// The kind of address this field's value is, when it is one.
     pub address: Option<AddressKind>,
-    /// Whether the fact log row carries this field. A field that is not stored
-    /// is still matchable and bindable: the log worker restores it from the
-    /// canonical record the row points at (`routes::log::hydrate`). Content, such
-    /// as a transcript utterance, is never copied into the log.
     pub stored: bool,
 }
 
-/// A source-owned passive engagement check over an event's observation window.
 pub type EngagementSignal = for<'a> fn(
     &'a cairn_core_base::storage::LocalDb,
     &'a cairn_core_base::storage::FactRow,
@@ -239,53 +198,17 @@ pub type EngagementSignal = for<'a> fn(
 pub struct SourceSpec {
     pub fields: HashMap<&'static str, FieldSpec>,
     pub dedupe: LogDedupe,
-    /// The longest stored scalar for this source, when it is not the log's
-    /// default bound. Only a source whose row is the sole local copy of its
-    /// content sets this, and then to the external record's own limit, so a
-    /// route never sees less than the producer observed.
     pub max_stored_chars: Option<usize>,
-    /// Stored fields whose values are canonical URIs naming who the fact is
-    /// addressed to. The index lane expands each to the jobs it reaches now and
-    /// wakes them with no standing trigger, beside the clause consumers and
-    /// under the same actor, jurisdiction, and one-wake-per-row rules. Empty
-    /// for a source whose rows address no one. Being an addressee does not
-    /// stop a field being matched: a post's `mentions` wakes the homes it
-    /// names and also matches a clause like `{fact: post_created, mentions: …}`.
     pub addressees: &'static [&'static str],
-    /// The stored field naming the home whose own writing a row is, beside
-    /// the minting job. The index lane resolves it when the row is indexed and
-    /// excludes that job too, so a home that rotated sessions between mint and
-    /// indexing is still never woken by its own words.
     pub actor_home: Option<&'static str>,
-    /// Extra passive engagement checks owned by this source. Event citations
-    /// are common to every source and are checked separately by the route sweep.
     pub engagement_signals: &'static [EngagementSignal],
-    /// Whether list fields are stored whole rather than cut at the log's list
-    /// bound. Set for sources whose lists are reference sets the lane resolves
-    /// or matches (`mentions`): a cut list would silently drop recipients and
-    /// matches past the bound. Each entry is still bounded.
     pub whole_lists: bool,
-    /// What a recipient that muted this source's wake still receives.
     pub muted: MutedDelivery,
-    /// For a source whose content an outsider writes: the label fields its
-    /// row summary is composed from. `mint` ignores such a producer's summary
-    /// and joins these fields' values, each reduced to a short identifier
-    /// (see [`label_summary`]), so a summary interpolated into a wake message
-    /// can never carry text a stranger chose. `None` for a source whose
-    /// producer's summary is trusted.
     pub untrusted: Option<&'static [&'static str]>,
 }
 
-/// Longest label value an untrusted summary carries.
 const MAX_LABEL_CHARS: usize = 64;
 
-/// An untrusted source's summary: its label fields' values, each limited to
-/// identifier characters and a short length, joined by spaces. Absent and
-/// non-scalar labels are left out.
-///
-/// A field named `...Label` is one Cairn composed from its own names (a
-/// conversation's `#channels · cairn · Discord`), never from what an outsider
-/// wrote, so it also keeps its spaces and `·` separators.
 pub fn label_summary(labels: &[&str], fields: &BTreeMap<String, Value>) -> Option<String> {
     let parts: Vec<String> = labels
         .iter()
@@ -322,7 +245,6 @@ pub fn label_summary(labels: &[&str], fields: &BTreeMap<String, Value>) -> Optio
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// GitHub's own limit on an issue or pull request comment body.
 const GITHUB_COMMENT_MAX_CHARS: usize = 65_536;
 
 impl SourceSpec {
@@ -331,14 +253,6 @@ impl SourceSpec {
     }
 }
 
-/// Which question a fact source answers, and therefore which authoring surface
-/// composes from it.
-///
-/// One registry holds the whole fact space. The surface says what a source is
-/// FOR, not which registry it lives in: a `Trigger` source is matched against a
-/// live event by [`matches`], a `Gate` source is level-resolved by query in
-/// [`crate::execution::gates::vocabulary`]. Keeping both in one registry is what
-/// stops a second predicate vocabulary growing beside this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactSurface {
     Trigger,
@@ -347,23 +261,10 @@ pub enum FactSurface {
 
 #[derive(Debug, Clone)]
 struct TriggerSource {
-    /// Declaration order, so a refusal can name the vocabulary in the order it
-    /// is documented rather than in hash order.
     order: usize,
     spec: SourceSpec,
 }
 
-/// The whole fact space, across both surfaces.
-///
-/// The two halves are stored differently on purpose. Trigger sources are field
-/// declarations plus how the fact log stores them — dispatch matches them
-/// generically, so there is no per-source code to own. A gate source carries a
-/// RESOLVER, so the registry HOLDS the gate vocabulary rather than copying field
-/// metadata out of it: registering a resolver is then the same act as
-/// registering its authoring metadata, and there is exactly one place either can
-/// be added. Copying would make `register` update the resolver a sweep uses
-/// while leaving the shape an author is offered stale — two registries wearing
-/// one name.
 #[derive(Debug, Clone)]
 pub struct FactRegistry {
     triggers: HashMap<&'static str, TriggerSource>,
@@ -371,13 +272,8 @@ pub struct FactRegistry {
 }
 
 const FILE_CHANGE_STATUSES: &[&str] = &["added", "modified", "deleted", "renamed"];
-/// How a `channel_message` reached its target: the conversation's structural
-/// or ambient binding, or no binding at all (a reply, or unaddressed text
-/// routed to the last thread that messaged the operator or to the default
-/// project's oldest open thread).
 const CHANNEL_BINDING_KINDS: &[&str] = &["structural", "ambient", "none"];
 
-/// The value vocabulary for one fact field. Fields not named here are free text.
 fn vocabulary_for(source: &str, field: &str) -> FieldVocabulary {
     use crate::execution::gates::vocabulary::{GATE_PR_STATES, GATE_RESOLUTIONS, GATE_VERDICTS};
     match (source, field) {
@@ -413,10 +309,6 @@ fn fields(entries: &[(&'static str, FieldKind, bool)]) -> HashMap<&'static str, 
         .collect()
 }
 
-/// The fields whose values a sink can deliver to, by source. A message sink
-/// takes a canonical project, issue, or thread URI; a channel sink takes a
-/// conversation address. Other URIs (an event, a post, a GitHub URL) are not
-/// delivery targets and are not listed.
 const ADDRESS_FIELDS: &[(&str, &str, AddressKind)] = &[
     ("attention", "detailUri", AddressKind::Target),
     ("post_created", "owningThread", AddressKind::Target),
@@ -445,13 +337,6 @@ impl Default for FactRegistry {
                 ("text", Scalar, STORED),
             ]),
         };
-        // The relay holds GitHub events only in memory, so the row is the only
-        // local copy of the comment (its canonical record is the comment on
-        // GitHub, at `url`). The comment text is stored once, whole, up to
-        // GitHub's own limit; `body` is the same text under a provenance header
-        // and is rebuilt from the stored fields rather than stored twice.
-        // Anyone who can comment on a mapped repository writes this content,
-        // so the summary is built from labels, never from the comment.
         let github_comment = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: Some(GITHUB_COMMENT_MAX_CHARS),
@@ -492,16 +377,6 @@ impl Default for FactRegistry {
                 ("deletions", Scalar, STORED),
             ]),
         };
-        // A post row is an index entry: the writing stays in `posts` and
-        // `post_comments` and is rendered into the wake from there. Authors
-        // and mentions are home or resource URIs, resolved to a job only at
-        // delivery, so a thread that rotated sessions receives on the new one.
-        // A muted Posts watch is still told, quietly (CAIRN-1900).
-        // `addressed` is true when `mentions` names a home (node, task or
-        // thread URI); an issue, post, diff or file URI is a citation and does
-        // not count.
-        // `text` is the post as its wake renders it, hydrated from the post
-        // record and never stored.
         let post_created = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: None,
@@ -525,9 +400,6 @@ impl Default for FactRegistry {
                 ("text", Scalar, HYDRATED),
             ]),
         };
-        // A comment is not a feed event: it addresses the post's author and
-        // whoever it names, and reaches anyone else only
-        // through a trigger.
         let post_commented = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: None,
@@ -546,12 +418,6 @@ impl Default for FactRegistry {
                 ("mentions", List, STORED),
             ]),
         };
-        // An event an ingress endpoint delivered over the relay. The row is a
-        // pointer into `ingress_events`, which holds the body; the endpoint's
-        // name already says how its sender was established (only verified or
-        // first-party events are minted), and the row's project column is the
-        // endpoint's project, so neither is a field. Bodies come from
-        // outsiders, so the summary is `{endpoint} {type}`.
         let ingress = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: None,
@@ -569,11 +435,6 @@ impl Default for FactRegistry {
                 ("body", Scalar, HYDRATED),
             ]),
         };
-        // A message a person sent into a channel conversation that the router
-        // admitted: delivered to a target, or unaddressed text in an ambient
-        // conversation (`addressed: false`, target = the project root). The row
-        // points at its `channel_inbound` record, which holds the text. The
-        // sender writes the text, so the summary is built from labels.
         let channel_message = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: None,
@@ -599,11 +460,6 @@ impl Default for FactRegistry {
                 ("text", Scalar, HYDRATED),
             ]),
         };
-        // A machine the self-update stranded (`fleet::unreturned`): one row
-        // per machine and directed build, minted once the runner's single
-        // restart over the machine's bootstrap has an outcome. Project-less,
-        // so a thread's clause that omits `project` sees it. Every field is
-        // the runner's own words, and the summary is the fleet page's line.
         let executor_update_unreturned = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: None,
@@ -623,12 +479,6 @@ impl Default for FactRegistry {
                 ("detailUri", Scalar, STORED),
             ]),
         };
-        // A notice addressed to a whole project rather than to a list of
-        // threads: one row, which the index lane expands to the project's
-        // open top-level threads, each told passively. `audience` is the
-        // project's `/all` address. A rebuild notice is Cairn's own words; a
-        // broadcast is a principal of the project writing (`author`, a thread
-        // URI or `operator`), whose own thread is not told.
         let project_notice = SourceSpec {
             dedupe: LogDedupe::Unique,
             max_stored_chars: None,
@@ -684,9 +534,6 @@ impl Default for FactRegistry {
     }
 }
 
-/// One fact source and its fields, ordered for display. The settings surface
-/// composes its trigger controls from this, so the authoring vocabulary and the
-/// vocabulary `validate_clause` enforces are the same list.
 #[derive(Debug, Clone)]
 pub struct FactSourceShape {
     pub fact: &'static str,
@@ -698,21 +545,14 @@ pub struct FactFieldShape {
     pub name: &'static str,
     pub kind: FieldKind,
     pub vocabulary: FieldVocabulary,
-    /// The kind of address the field carries, when a sink can deliver to it.
     pub address: Option<AddressKind>,
 }
 
 impl FactRegistry {
-    /// The TRIGGER sources, which is what the settings surface composes its
-    /// trigger controls from. Gate facts are level-resolved and belong to the
-    /// `after:` authoring surface, not to this one.
     pub fn describe(&self) -> Vec<FactSourceShape> {
         self.describe_surface(FactSurface::Trigger)
     }
 
-    /// A registry over a custom gate vocabulary. The trigger half is fixed —
-    /// those sources are dispatch's, not an author's — so this is the whole of
-    /// what an extension can change.
     pub fn with_gates(gates: GateVocabulary) -> Self {
         Self {
             gates,
@@ -720,14 +560,10 @@ impl FactRegistry {
         }
     }
 
-    /// Register a gate fact. This is the ONE registration point: the resolver a
-    /// sweep will call and the shape an author is offered are the same object,
-    /// so they cannot be added to one surface and missing from the other.
     pub fn register_gate(&mut self, fact: Arc<dyn GateFact>) {
         self.gates.register(fact);
     }
 
-    /// The gate vocabulary this registry resolves `after:` predicates through.
     pub fn gates(&self) -> &GateVocabulary {
         &self.gates
     }
@@ -760,8 +596,6 @@ impl FactRegistry {
                     shape(fact, fields)
                 })
                 .collect(),
-            // Projected from the vocabulary rather than stored, so a resolver
-            // registered at runtime is described here without a second write.
             FactSurface::Gate => self
                 .gates
                 .sources()
@@ -773,8 +607,6 @@ impl FactRegistry {
         sources
     }
 
-    /// The fact names on one surface, in declaration order — the list a refusal
-    /// names so an author learns the vocabulary from being refused.
     pub fn fact_names(&self, surface: FactSurface) -> Vec<&'static str> {
         match surface {
             FactSurface::Trigger => {
@@ -801,19 +633,14 @@ impl FactRegistry {
             .is_some_and(|gate| gate.fields().iter().any(|(name, _)| *name == field))
     }
 
-    /// The kind of address `field` carries on `source`, when it is a delivery
-    /// address.
     pub fn field_address(&self, source: &str, field: &str) -> Option<AddressKind> {
         self.triggers.get(source)?.spec.fields.get(field)?.address
     }
 
-    /// How the fact log stores and delivers one TRIGGER source. Gate facts are
-    /// resolved by query, never logged, so they have no spec.
     pub fn source(&self, source: &str) -> Option<&SourceSpec> {
         self.triggers.get(source).map(|trigger| &trigger.spec)
     }
 
-    /// Every trigger source name, sorted.
     pub fn source_names(&self) -> Vec<&'static str> {
         let mut names = self.fact_names(FactSurface::Trigger);
         names.sort_unstable();
@@ -825,8 +652,6 @@ impl FactRegistry {
         source: &str,
         clause: &BTreeMap<String, Value>,
     ) -> Result<(), String> {
-        // A gate fact is level-resolved, so there is no stream to match it
-        // against and a route may not name one.
         let fields = &self
             .triggers
             .get(source)
@@ -888,18 +713,10 @@ fn clause_matches(clause: &BTreeMap<String, Value>, fact: &Fact<'_>) -> bool {
     })
 }
 
-/// The prefix every decision answer field carries (`answers.<question>.<key>`).
-/// Registry fields never contain a dot, so the two can never collide.
 pub const ANSWERS_PREFIX: &str = "answers.";
 
-/// The field every node of a log-driven dispatch reads as the URI of the fact
-/// log row it acts on, whatever the source. Dispatch binds it, so no source may
-/// declare it: see [`source_fields_problem`].
 pub const EVENT_FIELD: &str = "event";
 
-/// Why a trigger source's declared fields cannot stand, if they cannot. A
-/// declared `event` would shadow, or be shadowed by, the row URI dispatch binds
-/// under that name, so a body naming `{{event}}` would be ambiguous.
 pub(crate) fn source_fields_problem(source: &str, spec: &SourceSpec) -> Option<String> {
     spec.fields.contains_key(EVENT_FIELD).then(|| {
         format!(
@@ -908,16 +725,8 @@ pub(crate) fn source_fields_problem(source: &str, spec: &SourceSpec) -> Option<S
     })
 }
 
-/// The comparison operators a clause value may use, as an operator object on
-/// the value side (`confidence: { gte: 0.2, lt: 0.6 }`). Several in one object
-/// all have to hold.
 pub const COMPARISON_OPERATORS: &[&str] = &["gt", "gte", "lt", "lte"];
 
-/// What is wrong with one clause value's shape, if anything: an operator
-/// object must name only known operators, each over a number, a
-/// `...Prefix` key takes a string, and a list must name at least one value,
-/// because list matching is intersection and an empty list intersects
-/// nothing, so the clause would validate and then never match.
 pub fn clause_value_problem(key: &str, value: &Value) -> Option<String> {
     if value.as_array().is_some_and(Vec::is_empty) {
         let hint = if key == "mentions" {
@@ -955,8 +764,6 @@ pub fn clause_value_problem(key: &str, value: &Value) -> Option<String> {
     })
 }
 
-/// Whether `actual` satisfies every operator in a comparison object. A value
-/// that is not a number satisfies none.
 fn compares(actual: &Value, operators: &serde_json::Map<String, Value>) -> bool {
     let Some(actual) = actual.as_f64() else {
         return false;
@@ -976,7 +783,6 @@ fn compares(actual: &Value, operators: &serde_json::Map<String, Value>) -> bool 
         })
 }
 
-/// A comparison object as a reader would write it: `> 0.5`, `≥ 0.2 and < 0.6`.
 fn describe_comparison(operators: &serde_json::Map<String, Value>) -> String {
     operators
         .iter()
@@ -994,12 +800,6 @@ fn describe_comparison(operators: &serde_json::Map<String, Value>) -> String {
         .join(" and ")
 }
 
-/// One field test. An array on either side means membership: a list field
-/// matches a scalar it contains or an array it intersects, and a scalar field
-/// matches an array that contains it. Scalar against scalar is equality.
-/// Shared unchanged with the `after:` gate vocabulary, so
-/// `resolution: ["merged", "closed"]` means there exactly what it means in a
-/// route trigger.
 pub(crate) fn value_matches(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
         (Value::Array(actual), Value::Array(expected)) => {
@@ -1114,8 +914,6 @@ mod tests {
         }
     }
 
-    /// List matching is intersection, so an empty list matches nothing; it
-    /// is refused where it is written rather than loaded as a dead clause.
     #[test]
     fn an_empty_list_clause_value_is_refused_because_it_can_never_match() {
         let registry = FactRegistry::default();
@@ -1170,9 +968,6 @@ mod tests {
         );
     }
 
-    /// An untrusted source's labels must be stored fields, or the summary
-    /// would silently compose from nothing; and the sources an outsider writes
-    /// are exactly the untrusted ones.
     #[test]
     fn untrusted_sources_compose_summaries_from_stored_labels() {
         let registry = FactRegistry::default();
@@ -1212,8 +1007,6 @@ mod tests {
         assert_eq!(label_summary(&["absent"], &fields), None);
     }
 
-    /// An addressee the registry names must be a stored field, or the index
-    /// lane would expand a value no row ever carries.
     #[test]
     fn every_addressee_names_a_stored_field_and_only_posts_address_anyone() {
         let registry = FactRegistry::default();
@@ -1228,7 +1021,6 @@ mod tests {
         }
     }
 
-    /// An actor home must be a stored field, or the lane could never resolve it.
     #[test]
     fn every_actor_home_names_a_stored_field() {
         let registry = FactRegistry::default();
@@ -1246,13 +1038,10 @@ mod tests {
     #[test]
     fn an_array_on_either_side_of_a_field_test_is_membership() {
         let list = serde_json::json!(["ui", "signal"]);
-        // Scalar clause value against a list field: the list contains it.
         assert!(value_matches(&list, &serde_json::json!("signal")));
         assert!(!value_matches(&list, &serde_json::json!("absent")));
-        // Array clause value against a list field: they intersect.
         assert!(value_matches(&list, &serde_json::json!(["absent", "ui"])));
         assert!(!value_matches(&list, &serde_json::json!(["absent"])));
-        // Scalar against scalar: equality.
         assert!(value_matches(
             &serde_json::json!("active"),
             &serde_json::json!("active")
@@ -1261,7 +1050,6 @@ mod tests {
             &serde_json::json!("active"),
             &serde_json::json!("failed")
         ));
-        // Array clause value against a scalar field: the array contains it.
         assert!(value_matches(
             &serde_json::json!("failed"),
             &serde_json::json!(["failed", "closed"])
@@ -1272,8 +1060,6 @@ mod tests {
         ));
     }
 
-    /// The validator accepts a scalar for a list field, so the matcher must
-    /// honor it: `label: signal` fires for an issue carrying `signal`.
     #[test]
     fn a_scalar_label_clause_matches_an_attention_fact_carrying_that_label() {
         let registry = FactRegistry::default();
@@ -1330,7 +1116,6 @@ mod tests {
             scope_exclusion(named.as_ref(), &fact, &scope(home, row))
         };
         use ScopeExclusion::{NamedProjects, OwnProject};
-        // Default: own project and workspace rows.
         assert_eq!(check(None, "cairn", Some("p"), Some("p")), None);
         assert_eq!(check(None, "cairn", Some("p"), None), None);
         assert_eq!(check(None, "other", Some("p"), Some("q")), Some(OwnProject));
@@ -1339,7 +1124,6 @@ mod tests {
             Some(OwnProject),
             "an unresolved home project sees no scoped row"
         );
-        // Named: exactly those projects, by key, scalar or list.
         let other = Some(serde_json::json!("other"));
         assert_eq!(check(other.clone(), "other", Some("p"), Some("q")), None);
         assert_eq!(
@@ -1425,9 +1209,6 @@ mod tests {
     #[test]
     fn the_gate_facts_live_in_this_registry_and_stay_off_the_trigger_surface() {
         let registry = FactRegistry::default();
-        // A gate fact is level-resolved, not matched against a stream, so a
-        // route may not name one as its trigger, and the fact log has no spec
-        // for it.
         for fact in registry.fact_names(FactSurface::Gate) {
             assert!(registry
                 .validate_clause(fact, &BTreeMap::new())
@@ -1440,9 +1221,6 @@ mod tests {
 
     #[test]
     fn the_registry_describes_exactly_what_the_gate_vocabulary_declares() {
-        // One declaration for a gate fact's fields: the resolver's own
-        // `fields()`. If these ever disagree, the registry describes a field the
-        // resolver refuses or misses one it accepts.
         let registry = FactRegistry::default();
         for source in registry.gates().sources() {
             let described = registry
@@ -1467,11 +1245,6 @@ mod tests {
 
     #[test]
     fn registering_a_resolver_extends_the_shared_registry_not_a_copy_of_it() {
-        // The contract the whole `after:` extension point rests on: registering
-        // ONE resolver must move the authoring surface too. A registry that
-        // copied field metadata at construction would pass every test above and
-        // still fail this one, because the copy is taken before the resolver
-        // exists.
         use crate::execution::gates::vocabulary::test_support::DecisionFact;
 
         let mut registry = FactRegistry::default();
@@ -1494,8 +1267,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["decision", "state"]
         );
-        // And it is still refused on the trigger surface, which registering a
-        // gate resolver must not widen.
         assert!(registry
             .validate_clause("decision", &BTreeMap::new())
             .unwrap_err()

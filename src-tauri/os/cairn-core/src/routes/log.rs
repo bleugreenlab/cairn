@@ -1,21 +1,3 @@
-//! Minting facts into the durable fact log, and restoring a row to the fact it
-//! recorded.
-//!
-//! A producer that observes something routable calls [`mint`] (or
-//! [`spawn_mint`] where it must not wait at all) instead of dispatching it. The
-//! mint is one local insert: the row lands, the fact log worker is poked, and
-//! the producer returns. Matching, thread wakes, and route dispatch all happen
-//! later, in the worker, off the producer's path.
-//!
-//! A row holds only the registry's stored fields, bounded. Content fields are
-//! declared `stored: false` and restored by [`hydrate`] from the canonical
-//! record the row points at, so the log never becomes a second copy of a
-//! message or of a file. The one exception is a source with no local
-//! record at all (a relayed GitHub comment): its row stores the content once,
-//! bounded only by the external record's own limit, because clipping it would
-//! hand routes less than the producer saw. An `ingress` row stores no body:
-//! its canonical local record is the `ingress_events` row it points at.
-
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -24,33 +6,19 @@ use super::{FactRegistry, Presence, RouteFact, SourceSpec};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{FactRow, NewFact};
 
-/// Longest stored scalar, matching the firing journal's snapshot bound.
 const MAX_STORED_CHARS: usize = cairn_core_base::storage::SNAPSHOT_CHARS;
-/// Longest stored list.
 const MAX_STORED_LIST: usize = 64;
-/// Longest stored summary.
 const MAX_SUMMARY_CHARS: usize = 280;
 
-/// One fact to mint, as its producer decided it.
 pub struct Mint<'a> {
     pub fact: RouteFact,
-    /// A navigable pointer to the canonical record this fact is about.
     pub record_ref: String,
-    /// The canonical record's raw key, which outlives any change to the
-    /// resource grammar `record_ref` is written in.
     pub record_id: Option<String>,
-    /// The producer's project, from its own context. `None` only for a fact
-    /// that resolves to no project.
     pub project_id: Option<&'a str>,
-    /// Operator presence when the fact was decided.
     pub presence: Presence,
-    /// The job whose action caused this fact. Its own thread is never woken by it.
     pub actor_job_id: Option<&'a str>,
 }
 
-/// [`Mint`] with owned fields, for [`spawn_mint`]. `presence: None` resolves
-/// operator presence inside the spawned task, so a producer that must not
-/// await anything does not await that either.
 pub struct MintOwned {
     pub fact: RouteFact,
     pub record_ref: String,
@@ -74,7 +42,6 @@ pub fn presence_from_str(value: &str) -> Presence {
     }
 }
 
-/// The operator's single, provider-independent presence.
 pub async fn operator_presence() -> Presence {
     if crate::channels::operator_presence_status().await.presence
         == crate::channels::OperatorPresence::Present
@@ -110,9 +77,6 @@ fn bound_value(value: Value, max_chars: usize, max_list: usize) -> Value {
     }
 }
 
-/// The fields a row stores: registry fields marked stored, each bounded.
-/// Anything the registry does not declare, and every hydrated field, is
-/// dropped here, so no producer can widen what the log holds.
 fn stored_fields(spec: &SourceSpec, fields: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
     let max_chars = spec.max_stored_chars.unwrap_or(MAX_STORED_CHARS);
     let max_list = if spec.whole_lists {
@@ -127,8 +91,6 @@ fn stored_fields(spec: &SourceSpec, fields: BTreeMap<String, Value>) -> BTreeMap
         .collect()
 }
 
-/// Insert one fact into the log. Returns the new row id, or `None` when the
-/// source's dedupe rule recognised the fact as one already recorded.
 pub async fn mint(orch: &Orchestrator, mint: Mint<'_>) -> Result<Option<i64>, String> {
     let registry = FactRegistry::default();
     let spec = registry
@@ -144,8 +106,6 @@ pub async fn mint(orch: &Orchestrator, mint: Mint<'_>) -> Result<Option<i64>, St
         None => (None, None),
     };
     let dedupe = spec.dedupe;
-    // An outsider's content never reaches the summary: for an untrusted source
-    // the producer's summary is ignored and composed from label fields.
     let summary = match spec.untrusted {
         Some(labels) => super::predicate::label_summary(labels, &mint.fact.fields),
         None => mint.fact.summary,
@@ -168,8 +128,6 @@ pub async fn mint(orch: &Orchestrator, mint: Mint<'_>) -> Result<Option<i64>, St
         actor_job_id: mint.actor_job_id.map(str::to_owned),
         origin_principal_json,
         origin_appearance_json,
-        // A fact minted while a route's sink runs is that route's output, so
-        // the loop guard holds for every minter without each one threading it.
         route_provenance: mint
             .fact
             .route_provenance
@@ -185,16 +143,10 @@ pub async fn mint(orch: &Orchestrator, mint: Mint<'_>) -> Result<Option<i64>, St
     Ok(id)
 }
 
-/// Mint without waiting for anything, not even the insert. The route
-/// provenance of the calling task is captured before the spawn, because the
-/// spawned task does not inherit task-locals.
 pub fn spawn_mint(orch: &Orchestrator, mint: MintOwned) {
     spawn_mint_deferred(orch, async move { Ok(mint) });
 }
 
-/// [`spawn_mint`] for a producer whose fact needs reads of its own (the
-/// writing job's project and node): `build` runs inside the spawned task, so
-/// the producer waits on none of it.
 pub fn spawn_mint_deferred<F>(orch: &Orchestrator, build: F)
 where
     F: std::future::Future<Output = Result<MintOwned, String>> + Send + 'static,
@@ -236,13 +188,11 @@ where
     });
 }
 
-/// A row restored to the fact it recorded.
 pub struct Hydrated {
     pub fact: RouteFact,
     pub presence: Presence,
 }
 
-/// The row's stored fact, without hydrated fields.
 pub fn stored_fact(row: &FactRow) -> Result<RouteFact, String> {
     let fields: BTreeMap<String, Value> =
         serde_json::from_str(&row.fields_json).map_err(|error| error.to_string())?;
@@ -261,9 +211,6 @@ pub fn stored_fact(row: &FactRow) -> Result<RouteFact, String> {
     })
 }
 
-/// Restore a row's hydrated fields from the canonical record it points at.
-/// One arm per source that declares a hydrated field; every other source's row
-/// already is its whole fact.
 pub async fn hydrate(orch: &Orchestrator, row: &FactRow) -> Result<Hydrated, String> {
     let mut fact = stored_fact(row)?;
     if row.source == "github_comment" {
@@ -310,10 +257,6 @@ pub async fn hydrate(orch: &Orchestrator, row: &FactRow) -> Result<Hydrated, Str
         let has_owner = fact.fields.contains_key("owningThread");
         fact.fields
             .insert("hasOwningThread".into(), Value::Bool(has_owner));
-        // The same bounded rendering a post wake carries, title included. A
-        // post deleted since its row was minted leaves `text` unbound rather
-        // than failing the row: its stored fields still match, and whatever
-        // reads `text` reports it missing.
         if let Some(text) =
             crate::orchestrator::wakes::render_post_wake(&orch.db.local, &row.record_ref).await
         {
@@ -326,7 +269,6 @@ pub async fn hydrate(orch: &Orchestrator, row: &FactRow) -> Result<Hydrated, Str
     })
 }
 
-/// Whether matching any of these clauses needs a field the row does not store.
 pub(crate) fn clauses_need_hydration<'c>(
     spec: &SourceSpec,
     clauses: impl IntoIterator<Item = &'c super::TriggerClause>,
@@ -377,7 +319,6 @@ mod tests {
         );
         assert_eq!(stored["label"].as_array().unwrap().len(), MAX_STORED_LIST);
 
-        // A reference set the lane resolves or matches is never cut.
         for source in ["post_created", "post_commented"] {
             let spec = registry.source(source).unwrap();
             let stored = stored_fields(

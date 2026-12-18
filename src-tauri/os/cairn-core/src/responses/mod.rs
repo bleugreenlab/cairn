@@ -1,5 +1,3 @@
-//! Pure Response definition parsing, template rendering, and output validation.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -31,7 +29,6 @@ pub enum ResponseCaller {
         project_id: Option<String>,
         project_path: Option<std::path::PathBuf>,
     },
-    /// A workflow AI condition node. It belongs to an execution, not a run.
     Condition {
         label: String,
         project_id: Option<String>,
@@ -39,11 +36,6 @@ pub enum ResponseCaller {
     },
 }
 
-/// Invoke a built-in response definition without requiring a config file.
-///
-/// Built-ins use the same completion and response-history path as named
-/// responses. The caller supplies a stable reserved id so their invocations
-/// remain inspectable alongside user-authored responses.
 pub async fn invoke_definition(
     orch: &Orchestrator,
     definition: &ResponseDefinition,
@@ -53,11 +45,6 @@ pub async fn invoke_definition(
 ) -> Result<ResponseOutcome, ResponseError> {
     definition.validate().map_err(ResponseError::Upstream)?;
     let (_, _, _, project_id, project_path) = caller.fields();
-    // Runtime eligibility is the backend's own account and model check, made
-    // before anything launches, exactly as for a named response. The closed
-    // catalog check (`validate_runnable_model`) is for authoring: a built-in's
-    // exact pin need not be one the discovery catalog lists. A refusal is
-    // journaled like any other failure, so history shows why it never ran.
     let attempt =
         complete_definition(orch, definition, args, project_id, project_path, None, None).await?;
     let scope_key = project_id
@@ -121,9 +108,6 @@ pub struct ResponseModelSelection {
     pub unavailable_reason: Option<String>,
 }
 
-/// The discovered models a response in this scope can name, each with whether
-/// it can complete now: what [`validate_runnable_model`] checks a named model
-/// against. Pools are offered by the ladder (`cairn://models/ladder`), not here.
 pub(crate) fn model_capabilities(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -132,18 +116,10 @@ pub(crate) fn model_capabilities(
 ) -> ResponseModelCapabilities {
     let catalog = orch.get_model_catalog();
     let mut backends = Vec::new();
-    // Enabled, not supported: a response is authored to run next, so it may
-    // only offer providers this workspace installed.
     let enabled = orch.installed_providers();
-    // Names come from the workspace's provider inventory rather than from the
-    // backend adapter, which is the one place that knows what an operator
-    // called a provider they defined themselves.
     let inventory = orch.provider_catalog();
     for backend_name in enabled.iter().map(String::as_str) {
         let backend = backend_for_name(Some(backend_name));
-        // What each model serves, as the facet answers it at the launch door:
-        // a response is a completion, so a model that does not serve one (an
-        // image model, an embedder) is never a runnable choice.
         let provider = orch.catalog_provider(backend_name, project_id);
         let completes = |model: &str| provider.admit(model, VerbKind::Complete).map(|_| ());
         let availability = backend.response_completion_availability(orch, project_id);
@@ -189,8 +165,6 @@ pub(crate) fn model_capabilities(
                 {
                     selections.push(selection);
                 } else if let Err(refusal) = completes(saved_model) {
-                    // Represented so validation can say why it cannot run,
-                    // naming the model and what it serves instead.
                     selections.push(ResponseModelSelection {
                         kind: "model".into(),
                         value: format!("{backend_name}/{saved_model}"),
@@ -226,9 +200,6 @@ pub fn validate_runnable_model(
     project_id: Option<&str>,
     project_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    // A response naming exactly one model is held to the discovery catalog:
-    // it is authored to run that model, and the catalog says whether it can.
-    // Any other allotment is runnable when selection can place it now.
     if definition.named_model().is_none() {
         return select_response_model(orch, definition, project_id).map(|_| ());
     }
@@ -241,8 +212,6 @@ pub fn validate_runnable_model(
     }
 }
 
-/// The model `definition` completes on now: its allotment, else the
-/// workspace default, selected on the Complete verb.
 fn select_response_model(
     orch: &Orchestrator,
     definition: &ResponseDefinition,
@@ -262,8 +231,6 @@ fn select_response_model(
     .map_err(String::from)
 }
 
-/// Whether `selection`, offered by `backend`, is the one model `definition`
-/// names.
 fn selects(
     definition: &ResponseDefinition,
     backend: &str,
@@ -288,8 +255,6 @@ fn is_offered_model_selection(
     })
 }
 
-/// Why the authored selection can't run, as its backend or the selection itself
-/// reports it. `None` when no enabled backend offers the selection at all.
 fn unrunnable_reason(
     definition: &ResponseDefinition,
     capabilities: &ResponseModelCapabilities,
@@ -322,12 +287,9 @@ pub struct ResponseOutcome {
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
-    /// What a first answer the output contract rejected consumed. The token
-    /// counts above are the accepted answer's alone.
     pub rejected: Option<AttemptTokens>,
 }
 
-/// Tokens one provider request consumed, as far as it reported them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AttemptTokens {
     pub input_tokens: Option<u64>,
@@ -348,35 +310,20 @@ impl AttemptTokens {
     }
 }
 
-/// A caller's bound on a whole model call, and what decided it.
-///
-/// A definition's `timeout` bounds each provider request. A caller that must
-/// itself answer within some window (a `run` item executes on the host and
-/// cannot suspend) bounds the whole call as well. When that bound is what ends
-/// the call, the failure says so with the numbers, so neither the definition
-/// nor the model is blamed for a limit neither of them set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationBound {
     pub limit: Duration,
-    /// Present when a cap above the caller set `limit`, rather than the
-    /// caller's own ask.
     pub cap: Option<BoundCap>,
 }
 
-/// A limit above the caller that overrode what it asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundCap {
-    /// What the cap is called where the reader meets it.
     pub name: &'static str,
-    /// What the caller asked for: more than the cap, or `None` for nothing.
     pub requested: Option<Duration>,
-    /// Why the cap holds, for a reader deciding whether to retry.
     pub why: &'static str,
 }
 
 impl InvocationBound {
-    /// "timed out at ...": the bound, what set it, and each timeout the reader
-    /// might have expected to govern instead.
     pub fn describe(&self, declared: Option<Duration>) -> String {
         let limit = seconds(self.limit);
         let mut context = Vec::new();
@@ -414,8 +361,6 @@ fn seconds(duration: Duration) -> String {
 }
 
 impl InvocationBound {
-    /// What the caller itself asked for: the ask a cap overrode, or the limit
-    /// when no cap did.
     pub fn requested(&self) -> Option<Duration> {
         match &self.cap {
             Some(cap) => cap.requested,
@@ -424,21 +369,9 @@ impl InvocationBound {
     }
 }
 
-/// Why a caller ended its invocation before the invocation ended itself.
-///
-/// An [`InvocationBound`] is fixed when the call starts. Some callers only
-/// learn mid-call that the answer is no longer wanted, or that they can no
-/// longer carry it, and interrupt instead. Either way the invocation ends as
-/// an outcome and is journaled as one. The provider request it abandons is
-/// detached on its blocking thread, which cannot be cancelled, and ends
-/// within its own timeout: the definition's, or what remained of the bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Interruption {
-    /// Nobody is waiting for the answer any more. The reason is journaled.
     Cancelled(String),
-    /// A window above the caller closed before the call's own bound did. The
-    /// call ends exactly as if this cap had been its bound, so its failure
-    /// reads like any other bound's and names what the caller had asked for.
     Capped {
         limit: Duration,
         name: &'static str,
@@ -465,13 +398,8 @@ impl Interruption {
     }
 }
 
-/// The sending half of an interruption: fires once, for every invocation
-/// holding one of its [`InvocationInterrupt`]s. A second interruption is
-/// ignored, so the first reason is the one every invocation journals.
 pub struct Interrupter(tokio::sync::watch::Sender<Option<Interruption>>);
 
-/// The receiving half an invocation watches. Cloned into each invocation of
-/// one caller; an interrupter dropped without firing never fires.
 #[derive(Clone)]
 pub struct InvocationInterrupt(tokio::sync::watch::Receiver<Option<Interruption>>);
 
@@ -493,16 +421,11 @@ impl Interrupter {
 }
 
 impl InvocationInterrupt {
-    /// The interruption, once one has fired.
     pub fn fired(&self) -> Option<Interruption> {
         self.0.borrow().clone()
     }
 
-    /// Resolve once an interruption fires; never, if its interrupter is
-    /// dropped without firing.
     pub async fn wait(&mut self) -> Interruption {
-        // The read guard is released before any further await, which keeps
-        // this future `Send`.
         let fired = self
             .0
             .wait_for(Option::is_some)
@@ -528,21 +451,17 @@ pub enum ResponseError {
     BackendUnavailable(String),
     #[error("response timed out")]
     Timeout,
-    /// The caller's bound on the whole call ran out before the definition's
-    /// own timeout did.
     #[error("response {}", .bound.describe(Some(.declared.to_owned())))]
     OutlivedBound {
         bound: InvocationBound,
         declared: Duration,
     },
-    /// Its caller interrupted it because nobody is waiting for the answer.
     #[error("response cancelled: {0}")]
     Cancelled(String),
     #[error("response output violated its contract: {0}")]
     ContractViolation(String),
     #[error("response failed: {0}")]
     Upstream(String),
-    /// The model does not serve completions; the facet's refusal, verbatim.
     #[error("{0}")]
     Unserved(String),
 }
@@ -583,8 +502,6 @@ impl ResponseCaller {
                 project_id.as_deref(),
                 project_path.as_deref(),
             ),
-            // Journaled as a workflow caller: the workflow engine asked, and
-            // the reserved response id already sets conditions apart.
             Self::Condition {
                 label,
                 project_id,
@@ -621,7 +538,6 @@ pub struct ResponseTestOutcome {
     reasoning_tokens: Option<u64>,
     #[serde(skip)]
     rejected: Option<AttemptTokens>,
-    /// The account that served it, for the journal.
     #[serde(skip)]
     account_id: Option<String>,
 }
@@ -631,22 +547,15 @@ struct CompletionAttempt {
     model: Model,
     backend: String,
     result: Result<ResponseTestOutcome, AttemptFailure>,
-    /// The provider request still running after its caller was released.
-    /// Releasing the caller always ends the attempt in an error.
     detached: Option<DetachedRequest>,
 }
 
-/// Why a completion ended without an accepted answer, with the account the
-/// provider request that ended it ran on. The account is `None` when no request
-/// had chosen one: a refusal before launch, an interruption, or a request still
-/// running when its caller was released.
 #[derive(Debug, PartialEq)]
 pub struct AttemptFailure {
     pub(crate) error: ResponseError,
     pub(crate) account_id: Option<String>,
 }
 
-/// A failure no account served.
 impl From<ResponseError> for AttemptFailure {
     fn from(error: ResponseError) -> Self {
         Self {
@@ -656,14 +565,10 @@ impl From<ResponseError> for AttemptFailure {
     }
 }
 
-/// Why a caller stopped waiting for its provider request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Release {
-    /// Interrupted: nobody is waiting for the answer any more.
     Cancelled,
-    /// Interrupted: a window above the caller closed.
     Capped,
-    /// The caller's own bound ran out.
     Bound,
 }
 
@@ -691,24 +596,16 @@ type CompletionJoin = tokio::task::JoinHandle<(
     std::time::Instant,
 )>;
 
-/// A provider request its caller stopped waiting for, which runs on its
-/// blocking thread until it returns or its own timeout fires.
 struct DetachedRequest {
-    /// Resolves to the request's outcome and the instant it returned.
     task: CompletionJoin,
     released_at: std::time::Instant,
     release: Release,
     backend: String,
     model: String,
-    /// The request's own timeout: the definition's, or what remained of the
-    /// bound when it was sent, whichever was shorter.
     held_to: Duration,
 }
 
 impl DetachedRequest {
-    /// Log one line when the request returns: how long it kept the provider
-    /// busy after its caller left, and how it ended. The journal records the
-    /// release but never sees this end.
     fn watch(self, response_id: &str, journal_id: Option<&str>) {
         let response_id = response_id.to_owned();
         let journal_id = journal_id.unwrap_or("none").to_owned();
@@ -723,7 +620,6 @@ impl DetachedRequest {
                     returned_at,
                 )) => ("timeout", returned_at),
                 Ok((Err(_), returned_at)) => ("error", returned_at),
-                // A panicked request stamped no instant of its own.
                 Err(_) => ("error", std::time::Instant::now()),
             };
             log::info!(
@@ -740,8 +636,6 @@ impl DetachedRequest {
     }
 }
 
-/// Complete a supplied response definition without loading or persisting config,
-/// response history, route state, or any other invocation record.
 pub async fn test_definition(
     orch: &Orchestrator,
     definition: &ResponseDefinition,
@@ -758,14 +652,6 @@ pub async fn test_definition(
         .map_err(|failure| failure.error)
 }
 
-/// Invoke one named, tool-free model completion. Named invocations journal their
-/// outcome after running through the same one-shot pipeline used by draft tests.
-///
-/// `bound` is the caller's limit on the whole call. It is enforced here rather
-/// than around this future, because a call cut off from outside never reaches
-/// its journal write: running out of `bound` is an outcome like any other, and
-/// is recorded as one. `interrupt` ends the call early on the caller's say-so
-/// and is journaled the same way.
 pub async fn invoke(
     orch: &Orchestrator,
     id: &str,
@@ -821,10 +707,6 @@ pub async fn invoke(
     .await
 }
 
-/// Run one completion its caller prepared, with the model it pins, and journal
-/// it under `response_id` as any response is: the door behind
-/// `run cairn://models/complete`. `definition` contributes only what it governs
-/// on this path: the output contract and the per-request timeout.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_prepared(
     orch: &Orchestrator,
@@ -862,9 +744,6 @@ pub(crate) async fn invoke_prepared(
     .await
 }
 
-/// Journal a finished attempt under `response_id` and answer it: the one record
-/// every completion leaves, whoever asked. A failure is journaled too, so the
-/// history says why a call never answered.
 async fn record_attempt(
     orch: &Orchestrator,
     response_id: &str,
@@ -986,9 +865,6 @@ async fn complete_definition(
     .await
 }
 
-/// How a completion is sent: through the sealed launch door
-/// ([`crate::backends::launch::complete`]) after the workspace's own
-/// eligibility checks. Tests may substitute their own.
 fn completion_executor(orch: &Orchestrator) -> CompletionExecutor {
     #[cfg(any(test, feature = "test-utils"))]
     if let Some(executor) = test_completion::executor_for(&orch.config_dir) {
@@ -996,10 +872,8 @@ fn completion_executor(orch: &Orchestrator) -> CompletionExecutor {
     }
     let _ = orch;
     Arc::new(|backend_name, request, orch| {
-        // Run-time eligibility, in order: the workspace has the provider
-        // installed, an account can serve it, and (at the launch door) the
-        // model serves completions. Catalog membership is an authoring
-        // concern and is not checked.
+        // WHY: Exact pins need not appear in the authoring catalog.
+        // The backend decides runtime eligibility before launch.
         if !orch.provider_installed(&backend_name) {
             return Err(ResponseError::BackendUnavailable(format!(
                 "the {backend_name} provider isn't enabled in this workspace; enable it in Settings → Providers"
@@ -1054,7 +928,6 @@ async fn complete_definition_with_executor(
     let rendered = definition.render(args).map_err(classify_render_error)?;
     let (model, extras, backend_name) = match select_response_model(orch, definition, project_id) {
         Ok(record) => {
-            // The definition's own options apply over the selected effort.
             let authored = Preset {
                 model: record.chosen.model.clone(),
                 options: definition.options.clone(),
@@ -1069,8 +942,6 @@ async fn complete_definition_with_executor(
             };
             (record.chosen.model, extras, record.chosen.backend)
         }
-        // Nothing in the allotment can complete now: a refusal, returned as
-        // an attempt so the caller journals it under the authored allotment.
         Err(error) => {
             return Ok(CompletionAttempt {
                 rendered,
@@ -1114,8 +985,6 @@ async fn complete_definition_with_executor(
         options: extras,
         output_schema: output_schema.clone(),
         timeout: definition.timeout,
-        // A named response states no requirements of its own; the workspace's
-        // OpenRouter floor still applies at the launch gate.
         requirements: Default::default(),
     };
     Ok(execute_completion(
@@ -1135,9 +1004,7 @@ async fn complete_definition_with_executor(
     .await)
 }
 
-/// A completion ready to send, and what its journal row records it as.
 pub(crate) struct PreparedCompletion {
-    /// The prompt as the journal shows it.
     pub(crate) rendered: String,
     pub(crate) model: Model,
     pub(crate) backend: String,
@@ -1145,11 +1012,6 @@ pub(crate) struct PreparedCompletion {
     pub(crate) output_schema: Option<Value>,
 }
 
-/// Send a prepared completion through `executor` and keep the answer that meets
-/// `definition`'s output contract: one retry naming the violation when it does
-/// not, the caller's `bound` and `interrupt` ending it early, and a request
-/// still running when the caller is released handed back as detached. Every
-/// completion takes this path, a named response's and a model door's alike.
 async fn execute_completion(
     orch: &Orchestrator,
     definition: &ResponseDefinition,
@@ -1173,8 +1035,6 @@ async fn execute_completion(
         bound: bound.clone(),
         declared: definition.timeout,
     };
-    // The failure that ends the call is the last attempt's, account and all: a
-    // retry that ran on a different account replaces the first one's.
     let mut terminal_error: Option<AttemptFailure> = None;
     let mut accepted = None;
     let mut detached = None;
@@ -1185,10 +1045,6 @@ async fn execute_completion(
             break;
         }
         let mut request_for_attempt = request.clone();
-        // A request handed to a blocking thread cannot be cancelled, so each one
-        // is held to what remains of the caller's bound: abandoned at the
-        // deadline, it ends on its own soon after instead of running out the
-        // definition's full timeout.
         let mut shortened_by_bound = false;
         if let Some((deadline, _)) = deadline {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1201,16 +1057,11 @@ async fn execute_completion(
         let orch_for_attempt = orch.clone();
         let executor_for_attempt = executor.clone();
         let held_to = request_for_attempt.timeout;
-        // The request stamps when it returned, so a detached one's tail is
-        // measured from its own end, not from whenever it is next awaited.
         let mut task = tokio::task::spawn_blocking(move || {
             let completion =
                 executor_for_attempt(backend_for_attempt, request_for_attempt, &orch_for_attempt);
             (completion, std::time::Instant::now())
         });
-        // Whichever ends the call first: the request, the caller's bound, or
-        // the caller interrupting. A request that lands at the same instant
-        // wins, because its answer is already paid for.
         let ended_early = async {
             tokio::select! {
                 () = async {
@@ -1301,8 +1152,6 @@ async fn execute_completion(
                     }
                 }
             }
-            // The provider's timeout fired, but it was the bound's, not the
-            // definition's: name the bound, exactly as if its timer had won.
             Err(AttemptFailure {
                 error: ResponseError::Timeout,
                 account_id,
@@ -1363,15 +1212,10 @@ fn map_completion_error(error: CompletionError) -> ResponseError {
 pub struct ResponseDefinition {
     pub name: String,
     pub description: String,
-    /// The pools and `provider/model` pairs the response completes within.
-    /// Absent: the workspace's default allotment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
-    /// Launch options applied over the selected model's effort.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub options: HashMap<String, PresetOptionValue>,
-    /// Retired model keys, read only so a definition still naming one is
-    /// refused with the instruction rather than run on the default.
     #[serde(default, skip_serializing)]
     pub tier: Option<serde_yaml::Value>,
     #[serde(default, skip_serializing)]
@@ -1433,9 +1277,6 @@ pub(crate) fn default_timeout() -> Duration {
     Duration::from_secs(15)
 }
 
-/// The longest timeout a definition may declare: the ceiling on one `run`
-/// batch, which a response item can suspend all the way up to. Past it the
-/// definition would promise `run` a bound the batch ceiling cuts first.
 pub const MAX_RESPONSE_TIMEOUT: Duration =
     Duration::from_millis(cairn_common::run_contract::RUN_BATCH_CEILING_MS as u64);
 
@@ -1470,7 +1311,6 @@ pub fn parse_definition(markdown: &str) -> Result<ResponseDefinition, String> {
 }
 
 impl ResponseDefinition {
-    /// The one model this response names, when its allotment is exactly that.
     pub fn named_model(&self) -> Option<&crate::models::ModelSelection> {
         match self.models.as_deref() {
             Some([cairn_config::allotment::AllotmentEntry::Model(selection)]) => Some(selection),
@@ -1478,7 +1318,6 @@ impl ResponseDefinition {
         }
     }
 
-    /// The authored allotment as one string, for a refusal's journal entry.
     fn allotment_label(&self) -> String {
         match &self.models {
             Some(models) => models
@@ -1580,8 +1419,6 @@ impl ResponseDefinition {
         Ok(())
     }
 
-    /// The JSON Schema this definition's output must satisfy, or `None` for a
-    /// plain-text contract. Presets resolve from the embedded registry.
     pub fn output_schema(&self) -> Result<Option<Value>, String> {
         match &self.output {
             OutputContract::Named(name) if name == "text" => Ok(None),
@@ -1669,16 +1506,6 @@ impl ResponseDefinition {
     }
 }
 
-/// The assistant turn a few-shot example contributes.
-///
-/// Under a JSON contract the example must be a JSON instance of the schema
-/// (written inline or as a JSON string), and it is written in the schema-order
-/// contract, the order a grammar-constrained provider enforces. An example in
-/// any other key order would teach the model a sequence the grammar truncates,
-/// silently dropping the optional keys listed before the one it wrote; one that
-/// violates the schema teaches output the contract refuses. Both are rejected
-/// or corrected here rather than left for output validation, which cannot see
-/// a foreclosed optional key.
 fn example_output_text(output: &Value, schema: Option<&Value>) -> Result<String, String> {
     let Some(schema) = schema else {
         return Ok(output
@@ -1723,10 +1550,8 @@ fn render_value(value: &Value) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-/// A stand-in provider for tests that drive [`invoke`] from outside this
-/// module, keyed by the orchestrator's config directory so concurrent tests
-/// cannot answer for each other. Keyed rather than task-local because callers
-/// such as a suspended `run` batch invoke from a task of their own.
+// WHY: Suspended run batches invoke from another task, so task-local
+// test overrides cannot reach them. Config directories isolate tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_completion {
     use super::CompletionExecutor;
@@ -1774,8 +1599,6 @@ mod tests {
         .build()
     }
 
-    /// A response is a completion: a model that serves only `image` (Codex's
-    /// image offer, an OpenRouter image model) is never one of its choices.
     #[tokio::test]
     async fn capabilities_offer_no_image_only_model() {
         use cairn_models::types::catalog::{DiscoveredModel, ProviderModelCatalog};
@@ -1827,21 +1650,14 @@ mod tests {
         assert_eq!(exact("openrouter"), ["chat/model"]);
     }
 
-    /// An orchestrator whose Codex is signed in with an API key and whose
-    /// discovery listed its image model, with a definition pinned to it.
     async fn codex_image_orchestrator() -> Orchestrator {
         codex_image_orchestrator_discovered(true).await
     }
 
-    /// As above; `discovered` false leaves the catalog cold, as at startup.
     async fn codex_image_orchestrator_discovered(discovered: bool) -> Orchestrator {
         use cairn_models::types::catalog::ProviderModelCatalog;
         let orch = test_orchestrator().await;
         assert!(orch.provider_enabled("codex"));
-        // Saved through the store rather than `add_account`, which also starts
-        // a detached rediscovery of every provider. That refresh would race the
-        // catalog seeded below (a failed Codex discovery marks the entry
-        // errored, hiding its models) and fetch real provider listings.
         let mut store = orch.get_credential_store().unwrap_or_else(|| {
             cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir)
         });
@@ -1903,7 +1719,6 @@ mod tests {
         .await
         .unwrap_err();
         match &refused {
-            // Selection refuses it before any launch, naming why.
             ResponseError::BackendUnavailable(text) => {
                 assert_names_the_image_model(text);
             }
@@ -1934,8 +1749,6 @@ mod tests {
         parse_definition("---\nname: Test\ndescription: test response\nvariables:\n  - name: required\n    required: true\n  - name: optional\n    default: fallback\noutput: text\n---\n{{required}} / {{ optional }}").unwrap()
     }
 
-    /// A definition whose JSON contract lists `title` and `content` as required
-    /// and `summary` as optional, with one example.
     fn plan_definition(example_output: &str) -> Result<ResponseDefinition, String> {
         parse_definition(&format!(
             "---\nname: Plan\ndescription: plan response\nvariables:\n  - name: subject\n    required: true\noutput: plan\nexamples:\n  - input:\n      subject: parser\n    output: {example_output}\n---\nPlan {{{{subject}}}}"
@@ -1944,9 +1757,6 @@ mod tests {
 
     #[test]
     fn a_json_example_is_shown_in_the_order_the_grammar_enforces() {
-        // Authored summary-first, and inline (which YAML then sorts): either way
-        // the model must see required keys first, or the example teaches it to
-        // write a key that forecloses `summary` under a constrained decoder.
         for authored in [
             r#"'{"summary":"s","content":"c","title":"t"}'"#,
             "{ summary: s, content: c, title: t }",
@@ -1962,8 +1772,6 @@ mod tests {
         }
     }
 
-    /// A definition whose inline JSON contract is `output_schema`, with one
-    /// example whose output is `example_output`.
     fn schema_definition(
         output_schema: &Value,
         example_output: &Value,
@@ -1976,9 +1784,6 @@ mod tests {
 
     #[test]
     fn an_example_under_a_nullable_object_is_shown_in_its_object_branchs_order() {
-        // `anyOf: [object, null]` is how an optional nested object is usually
-        // written. The wire orders the object branch required-first, so the
-        // example must too, even though sorting puts `summary` first.
         let schema = json!({
             "type": "object",
             "required": ["result"],
@@ -2031,7 +1836,6 @@ mod tests {
     fn an_example_that_cannot_teach_its_json_contract_is_refused() {
         plan_definition("'Title: t'").unwrap_err();
         plan_definition("{ title: t }").unwrap_err();
-        // A text contract takes its example verbatim.
         let text = parse_definition(
             "---\nname: T\ndescription: t\noutput: text\nexamples:\n  - input: {}\n    output: 'Title: t'\n---\nWrite",
         )
@@ -2124,9 +1928,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A definition may declare up to the run-batch ceiling, which a `run`
-    /// call reaches by suspending; one past it is refused where it is written
-    /// (both write paths parse through here), naming the ceiling.
     #[test]
     fn a_definition_timeout_past_the_run_batch_ceiling_is_refused() {
         let ceiling = MAX_RESPONSE_TIMEOUT.as_secs();
@@ -2138,9 +1939,6 @@ mod tests {
         .unwrap_err();
     }
 
-    /// An interruption releases the caller while the provider is still working,
-    /// as an attempt, so `invoke` journals it. A cancellation names its reason;
-    /// a cap reads like any bound and carries the caller's own ask.
     #[tokio::test]
     async fn an_interruption_ends_the_attempt_with_its_cause() {
         let orch = test_orchestrator().await;
@@ -2206,10 +2004,6 @@ mod tests {
         capped.result.unwrap_err();
     }
 
-    /// A request that outlives its released caller logs one line when it
-    /// finally returns, naming the invocation's journal row, why the caller
-    /// left, and how long the provider stayed busy after. A request that
-    /// answers its caller logs nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_detached_request_logs_its_tail_once_it_returns() {
         const TARGET: &str = "cairn_core::responses";
@@ -2224,8 +2018,6 @@ mod tests {
             )
             .unwrap();
         }
-        // The detached request returns only when the test opens the gate,
-        // well after its caller was released.
         let (open_gate, gate) = std::sync::mpsc::channel::<()>();
         let gate = Mutex::new(gate);
         test_completion::install(
@@ -2316,9 +2108,6 @@ mod tests {
         assert_eq!(field("journal_id"), journal[0].id);
     }
 
-    /// A provider timeout that fires because the bound shortened the request
-    /// is the bound's doing, and is named as such; one the definition's own
-    /// timeout governed stays a plain timeout.
     #[tokio::test]
     async fn a_provider_timeout_is_attributed_to_whichever_bound_set_it() {
         let orch = test_orchestrator().await;
@@ -2403,9 +2192,6 @@ mod tests {
         assert_eq!(attempt.backend, "ghost");
     }
 
-    /// A provider failure is journaled on the account that served it, so an
-    /// account-level refusal (terms not accepted, signed out) names the account
-    /// to fix. A refusal before anything launched names none.
     #[tokio::test]
     async fn a_failed_invocation_journals_the_account_it_ran_on() {
         const TERMS: &str = "API Error: 400 We've updated our Consumer Terms and Privacy Policy.";
@@ -2473,8 +2259,6 @@ mod tests {
         assert_eq!(row.account_id, None, "no account was ever chosen");
     }
 
-    /// The call's failure is the last attempt's, account included: a retry
-    /// that ran on a different account replaces the first attempt's.
     #[tokio::test]
     async fn a_retry_fails_on_the_account_it_ran_on() {
         let orch = test_orchestrator().await;

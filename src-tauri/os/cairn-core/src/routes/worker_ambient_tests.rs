@@ -8,14 +8,11 @@ use cairn_core_base::storage::RowExt;
 use cairn_uri::{build_project_uri, CairnResource};
 use serde_json::json;
 use std::collections::BTreeMap;
-/// The route's id: the shipped file's stem.
 pub const ROUTE: &str = "ambient-channel";
 pub const PROJECT: &str = "cairn";
 pub const FIRST: &str = "discord:1/2";
 pub const SECOND: &str = "discord:3/4";
-/// How the route's body names an ambient conversation of `PROJECT`.
 pub const AMBIENT_LABEL: &str = "#ambient · cairn · Discord";
-/// The project's chartered threads, in option (name) order.
 pub const CHARTERS: [(&str, &str); 10] = [
     ("api", "The public API."),
     ("billing", "Plans and invoices."),
@@ -47,16 +44,12 @@ pub fn charter(name: &str) -> &'static str {
         .map(|(_, charter)| *charter)
         .unwrap()
 }
-/// The route exactly as the core pack ships it, read when the test runs.
 pub fn shipped_route() -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packs/core/routes/ambient-channel.yaml");
     std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()))
 }
-/// A workspace whose one decision offer is a native Decisions server answering
-/// from `replies`, with project `cairn`, the shipped route installed, Discord
-/// enabled, and both fixture conversations bound ambient to the project.
 pub async fn ambient_workspace(
     replies: Vec<Value>,
     threads: &[&str],
@@ -93,8 +86,6 @@ pub async fn install(orch: &Orchestrator, threads: &[&str]) {
     for batch in threads {
         orch.db.local.execute_batch(batch).await.unwrap();
     }
-    // Merged into the settings the provider was saved in, so the decision
-    // offer survives.
     let mut settings = crate::config::settings::load_settings(&orch.config_dir);
     settings.channels.discord.enabled = true;
     crate::config::settings::save_settings(&orch.config_dir, &settings).unwrap();
@@ -112,7 +103,6 @@ pub async fn install(orch: &Orchestrator, threads: &[&str]) {
         .unwrap());
     }
 }
-/// One message as a channel router admits it.
 pub struct Inbound<'a> {
     pub id: &'a str,
     provider: &'a str,
@@ -135,8 +125,6 @@ impl<'a> Inbound<'a> {
         }
     }
 }
-/// Record `inbound` and mint its `channel_message` the way the router's
-/// admission does: the inbound row is the record, the fact names it.
 pub async fn seed(orch: &Orchestrator, inbound: &Inbound<'_>) -> i64 {
     let received_at = 1_790_000_000_000;
     let target = build_project_uri(PROJECT);
@@ -199,15 +187,10 @@ pub async fn seed(orch: &Orchestrator, inbound: &Inbound<'_>) -> i64 {
     .unwrap()
     .expect("a channel_message row")
 }
-/// What the lane did with one seeded message.
 pub struct Routed {
     pub row: FactRow,
-    /// This route's channel submissions, as handed to the Discord router.
     pub acknowledgements: Vec<ChannelSubmission>,
 }
-/// Seed `inbound`, drain the fact log, and keep what reached the router. The
-/// stored row must not carry the message text: the lane hydrates it from the
-/// inbound record.
 pub async fn route(orch: &Orchestrator, inbound: &Inbound<'_>) -> Routed {
     let mut capture = RouteSubmissionCapture::new("discord").await;
     let id = seed(orch, inbound).await;
@@ -241,7 +224,6 @@ pub async fn route(orch: &Orchestrator, inbound: &Inbound<'_>) -> Routed {
         acknowledgements,
     }
 }
-/// `(thread name, route sender, content)` of every thread message, by name.
 pub async fn thread_messages(orch: &Orchestrator) -> Vec<(String, String, String)> {
     orch.db
         .local
@@ -275,8 +257,6 @@ pub fn delivered(citations: &str, event: &str, text: &str) -> String {
         "Decision: {citations}.\nVia {AMBIENT_LABEL}, from operator. Event {event}.\nIf this isn't yours, answer the event: write cairn:@/events/feedback {{event: \"{event}\", verdict: not_mine | reroute, to?}}.\n\n{text}\n"
     )
 }
-/// A non-admitted outcome: no thread hears of it, and nothing is journaled as
-/// delivered, dropped, or unrouted.
 pub async fn assert_nothing_delivered(orch: &Orchestrator) {
     assert_eq!(route_messages(orch).await, 0);
     assert!(thread_messages(orch).await.is_empty());
@@ -286,9 +266,6 @@ pub async fn assert_nothing_delivered(orch: &Orchestrator) {
         "no delivery, and no dropped or unrouted firing: {firings:#?}"
     );
 }
-/// Addressed ambient text, unaddressed text in a structural conversation, and
-/// ambient text on another provider are not this route's: nothing is asked,
-/// delivered, acknowledged, or journaled.
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_outside_unaddressed_ambient_discord_do_not_fire_the_route() {
     let (orch, server) = ambient_workspace(vec![], &[&chartered()]).await;

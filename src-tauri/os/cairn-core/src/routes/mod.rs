@@ -1,5 +1,3 @@
-//! Declarative fact routing.
-
 pub mod decision;
 mod definition;
 pub mod dispatcher;
@@ -54,10 +52,6 @@ tokio::task_local! {
     static ROUTE_PROVENANCE: String;
 }
 
-/// Snapshot the local installation identity at an autonomous fact boundary.
-///
-/// Producers call this when the fact is decided; sinks must never reconstruct
-/// provenance later from mutable fact fields or ambient identity.
 pub fn installation_machine_origin(
     orch: &crate::orchestrator::Orchestrator,
 ) -> Result<cairn_core_base::issues::authorship::IssueAuthorship, String> {
@@ -79,25 +73,14 @@ pub(crate) fn current_provenance() -> Option<String> {
     ROUTE_PROVENANCE.try_with(Clone::clone).ok()
 }
 
-/// Runtime fact envelope. Provenance is structural: route-produced facts are
-/// visible to other consumers but never admitted to another route firing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteFact {
     pub source: String,
     pub identity: String,
     pub fields: BTreeMap<String, serde_json::Value>,
-    /// Immutable decision-time identity captured by the producer. This remains
-    /// outside matchable fields so response transforms cannot rewrite who acted.
-    /// It is skipped from route journals and outbound channel records because
-    /// the full appearance snapshot is storage-internal provenance.
     #[serde(skip)]
     pub origin: Option<cairn_core_base::issues::authorship::IssueAuthorship>,
-    /// What this fact says, in the producer's own words. Identity is a key and
-    /// `fields` can hold a serialized envelope, so neither is readable on its
-    /// own; the producer knows what the fact meant and renders it here for the
-    /// firing journal. This is envelope metadata, deliberately outside `fields`
-    /// so it never widens the matchable fact registry.
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]

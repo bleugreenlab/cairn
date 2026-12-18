@@ -1,38 +1,3 @@
-//! The fact log worker: consumes `fact_log` in id order through two lanes.
-//!
-//! The **index lane** visits every new row once. It wakes the threads whose
-//! standing triggers match (through the ordinary targeted wake path, so
-//! dormancy, fencing, and mute rules apply) and decides whether any route
-//! trigger matches, queueing the row for the route lane if one does. It never
-//! runs a route, so a slow route cannot delay a thread wake.
-//!
-//! The **route lane** runs matched rows one at a time, in id order, each
-//! under a timeout. It hands the channel submissions a row produces to the
-//! channel routers: the addressed conversation's provider, or every provider
-//! for an undirected sink.
-//!
-//! A source may also declare **addressee** fields: URIs naming who a row is
-//! for (a post's mentions, a commented post's author, a project, an issue). The
-//! index lane hands them and the matching clause consumers to the one
-//! recipient resolver (`cairn_attention::wakes::recipients`), which merges
-//! every route by stable recipient (a thread, never one of its sessions) at
-//! the highest level any route reached it at, keeping every reason.
-//!
-//! Each recipient a row is owed to gets one **delivery receipt** per row,
-//! unique per (fact, recipient), and the row is folded into that recipient's
-//! pending wake for the source (`fact_log_wakes`) in the same transaction.
-//! Wakes are **coalesced**: the tick delivers a wake once its settle window
-//! closes, so a 30-file commit is one wake, not 30, rendered from its
-//! receipts as one line per fact (bounded, the rest counted and pointed at).
-//! The session a wake lands on is resolved at delivery.
-//!
-//! Route dispatch is at-most-once: a row the runner was dispatching when it
-//! stopped becomes `interrupted` on restart and is never re-fired. Indexing
-//! and wake delivery are idempotent instead, because receipts are: a row
-//! caught mid-index is indexed again, and a wake caught mid-delivery is
-//! delivered again, into the same message if its receipts were already bound
-//! to one.
-
 use crate::config::project_source_context::ProjectSourceContext;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -64,7 +29,6 @@ const PRUNE_BATCH: i64 = 1000;
 const MAX_RECORDED_WAKES: usize = 32;
 const DAY_MS: i64 = 86_400_000;
 
-/// The worker's bounds, from the workspace `eventLog` settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventLogPolicy {
     pub(crate) default_retention_ms: i64,
@@ -153,7 +117,6 @@ impl EventLogPolicy {
         policy
     }
 
-    /// The settle window and cap for a coalesced wake on `source`.
     pub(crate) fn wake_window(&self, source: &str) -> WakeWindow {
         WakeWindow {
             settle_ms: self
@@ -166,7 +129,6 @@ impl EventLogPolicy {
     }
 }
 
-/// Start both lanes and the hourly prune. Started once per runner.
 pub fn spawn_fact_log_worker(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let policy = EventLogPolicy::load(&orch.config_dir);
@@ -208,8 +170,6 @@ async fn index_loop(orch: Orchestrator, policy: EventLogPolicy) {
     loop {
         let pass_orch = orch.clone();
         let pass_policy = policy.clone();
-        // Pending wakes persist, so the first pass after a restart delivers
-        // whatever came due while the runner was down.
         let pass = crate::orchestrator::base_advance::supervised_sweep_pass(async move {
             if let Err(error) = index_pass(&pass_orch, &pass_policy).await {
                 log::warn!("fact log index pass failed: {error}");
@@ -254,7 +214,6 @@ async fn route_loop(orch: Orchestrator, policy: EventLogPolicy) {
     }
 }
 
-/// Index every unindexed row. Returns how many rows it indexed.
 pub async fn index_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<usize, String> {
     let mut indexed = 0;
     while let Some(row) = cairn_core_base::storage::claim_for_index(
@@ -281,7 +240,6 @@ pub async fn index_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<
     Ok(indexed)
 }
 
-/// Dispatch every queued row. Returns how many rows it claimed.
 pub(crate) async fn route_pass(
     orch: &Orchestrator,
     policy: &EventLogPolicy,
@@ -304,7 +262,6 @@ pub(crate) async fn route_pass(
     }
 }
 
-/// The canonical URI of one fact log row.
 pub fn fact_row_uri(project_key: Option<&str>, id: i64) -> String {
     match project_key {
         Some(project) => cairn_uri::build_project_event_uri(project, id),
@@ -312,8 +269,6 @@ pub fn fact_row_uri(project_key: Option<&str>, id: i64) -> String {
     }
 }
 
-/// The canonical URI of one fact log row, attributed to the row's project:
-/// what dispatch binds as [`EVENT_FIELD`](super::EVENT_FIELD).
 pub async fn event_uri(orch: &Orchestrator, row: &FactRow) -> String {
     fact_row_uri(project_key(orch, row).await.as_deref(), row.id)
 }
@@ -333,9 +288,6 @@ pub async fn project_key(orch: &Orchestrator, row: &FactRow) -> Option<String> {
         })
 }
 
-/// The config source a fact's project selects (`None` for a project-less
-/// fact). A project whose source cannot be resolved is an error: its rows
-/// must not be matched against the workspace's routes alone.
 pub(super) async fn project_source(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -374,8 +326,6 @@ async fn index_row(
     let consumers = orch.fact_log.index.threads(&orch.db.local).await?;
     let presence = super::log::presence_from_str(&row.presence);
     let stored = stored_fact(&row)?;
-    // Jurisdiction reads only stored fields (`project` is always stored), so
-    // a consumer outside it never forces hydration.
     let threads: Vec<&super::index::ThreadConsumer> = {
         let stored = Fact {
             source: &stored.source,
@@ -395,8 +345,6 @@ async fn index_row(
     let host: std::sync::Arc<dyn cairn_attention::runtime::RecipientHost> =
         std::sync::Arc::new(crate::attention_host::CoreRecipients);
     let mut recipients = cairn_attention::wakes::Audience::default();
-    // The addressee field that first reached each recipient: what the
-    // recipient's wake reads as.
     let mut via: BTreeMap<StableRecipient, &'static str> = BTreeMap::new();
     let mut unresolved = Vec::new();
     for field in spec.addressees {
@@ -407,8 +355,6 @@ async fn index_row(
                     audience.source = Some(SourceRef::issue(&uri));
                     db
                 }
-                // Only a project-wide notice reaches the whole project; any
-                // other row that names its `/all` address is citing it.
                 Ok(Addressed::Project { db, project_id })
                     if row.source == crate::project_notice::PROJECT_NOTICE =>
                 {
@@ -468,8 +414,6 @@ async fn index_row(
         presence,
     };
 
-    // Standing triggers: each consumer has already applied its own `project`
-    // test (`ThreadConsumer::admits`), so its reason is not jurisdictional.
     let mut triggered = fact_audience(&row, &actors);
     let census_only = row.source == crate::project_notice::PROJECT_NOTICE;
     for consumer in threads.iter().filter(|_| !census_only) {
@@ -541,8 +485,6 @@ async fn index_row(
     Ok(())
 }
 
-/// The audience one row's routes share: its project for jurisdiction, and
-/// its own actors excluded.
 fn fact_audience(row: &FactRow, actors: &[StableRecipient]) -> FactAudience {
     let mut audience = FactAudience::new(&row.source, Wake::Wake, Wake::Wake);
     audience.project_id = row.project_id.clone();
@@ -551,8 +493,6 @@ fn fact_audience(row: &FactRow, actors: &[StableRecipient]) -> FactAudience {
     audience
 }
 
-/// Merge one resolution into the row's recipients, remembering the addressee
-/// field that first reached each.
 fn absorb(
     recipients: &mut cairn_attention::wakes::Audience,
     via: &mut BTreeMap<StableRecipient, &'static str>,
@@ -569,7 +509,6 @@ fn absorb(
     }
 }
 
-/// The clause a trigger or addressee reason is a subscription of.
 fn reason_clause(source: &str, reason: &Reason) -> Option<String> {
     match reason {
         Reason::Trigger { consumer } => Some(consumer.clone()),
@@ -578,10 +517,6 @@ fn reason_clause(source: &str, reason: &Reason) -> Option<String> {
     }
 }
 
-/// Apply the recipient's own persisted rows on a trigger or addressee clause:
-/// a muted row lowers only its own reason (to passive when the source rides
-/// along, away entirely otherwise), and an unsubscribed row removes it. Every
-/// other reason stands. `None` when no reason is left.
 async fn apply_clause_rows(
     orch: &Orchestrator,
     row: &FactRow,
@@ -650,13 +585,6 @@ fn is_project_notice_receipt(receipt: &Receipt) -> bool {
         .is_some_and(|rest| rest.starts_with(':'))
 }
 
-/// The clause a recipient's wake reads as: its loudest reason, an addressee
-/// field before the project before a subscription or the parent edge before a
-/// trigger on a tie, so the delivered line names the most specific route.
-///
-/// A project-wide notice's thread takes [`PASSIVE_PROJECT_FACT_REF_PREFIX`]
-/// under the field that named the project, so a node can mute project-wide
-/// notices on their own.
 fn wake_clause(source: &str, candidate: &Candidate, field: Option<&str>) -> String {
     let rank = |reason: &Reason| match reason {
         Reason::Addressed { .. } => 0,
@@ -697,10 +625,6 @@ fn wake_clause(source: &str, candidate: &Candidate, field: Option<&str>) -> Stri
     }
 }
 
-/// The recipients whose own write a row is: the job that minted it, and the
-/// home the source's declared actor field names. Both are stable recipients,
-/// so a thread that rotated sessions between mint and indexing is not handed
-/// its own writing on the new session.
 async fn actor_recipients(
     orch: &Orchestrator,
     row: &FactRow,
@@ -725,10 +649,6 @@ async fn actor_recipients(
     actors
 }
 
-/// The home a fact's declared actor field names, resolved to the stable
-/// recipient it is now: the one resolution both the index lane and a route's
-/// message sink compare against, so two URI forms of one home are one actor.
-/// `None` when the source declares no actor field or the fact's names no home.
 pub(super) async fn actor_home_recipient(
     orch: &Orchestrator,
     spec: &super::SourceSpec,
@@ -746,7 +666,6 @@ pub(super) async fn actor_home_recipient(
         .map_err(|error| format!("actor home {home}: {error}"))
 }
 
-/// The URIs one addressee field of a stored fact holds: a scalar or a list.
 fn addressee_uris(fields: &BTreeMap<String, Value>, field: &str) -> Vec<String> {
     match fields.get(field) {
         Some(Value::String(uri)) => vec![uri.clone()],
@@ -759,15 +678,10 @@ fn addressee_uris(fields: &BTreeMap<String, Value>, field: &str) -> Vec<String> 
     }
 }
 
-/// The receipt key of a logged fact: its source and row. A row is one fact;
-/// a transition-deduped source records a state that recurs as a new row, so
-/// the row, not the identity, is what tells a recurrence from a re-index.
 pub(crate) fn fact_log_key(row: &FactRow) -> String {
     format!("fact_log:{}:{}", row.source, row.id)
 }
 
-/// Write the receipt `row` owes `candidate`, fold the row into its pending
-/// wake, and record both on the row.
 async fn fold_wake(
     orch: &Orchestrator,
     wakes: &mut Vec<Value>,
@@ -828,7 +742,6 @@ async fn fold_wake(
     wakes.push(record);
 }
 
-/// The job a recipient reads as now: a thread's current session, or the job.
 async fn recipient_job(orch: &Orchestrator, recipient: &StableRecipient) -> Option<String> {
     match recipient {
         StableRecipient::Job(job) => Some(job.clone()),
@@ -849,10 +762,6 @@ async fn recipient_job(orch: &Orchestrator, recipient: &StableRecipient) -> Opti
     }
 }
 
-/// Deliver every coalesced wake due by `due_by_ms`. Returns how many it
-/// claimed. Each wake is claimed before it is sent; a claim a restart caught
-/// is delivered again, and its receipts keep that from delivering anything
-/// twice.
 pub async fn flush_due_wakes(orch: &Orchestrator, due_by_ms: i64) -> Result<usize, String> {
     flush_due_wakes_with(orch, due_by_ms, &|recipient, project_id| {
         wake_deferral(orch, recipient, project_id)
@@ -860,19 +769,15 @@ pub async fn flush_due_wakes(orch: &Orchestrator, due_by_ms: i64) -> Result<usiz
     .await
 }
 
-/// The predicate the drain asks whether to wake a recipient yet.
 pub(crate) type DeferralFn<'a> =
     dyn Fn(&StableRecipient, Option<&str>) -> Option<DeferUntil> + Send + Sync + 'a;
 
-/// [`flush_due_wakes`] under a given deferral predicate.
 pub async fn flush_due_wakes_with(
     orch: &Orchestrator,
     due_by_ms: i64,
     deferral: &DeferralFn<'_>,
 ) -> Result<usize, String> {
     let mut flushed = 0;
-    // A wake requeued during this pass is not claimed again in it, so a
-    // recipient that cannot take its wake yet never spins the pass.
     let mut seen = std::collections::HashSet::new();
     while let Some(wake) = cairn_core_base::storage::claim_due_fact_wake(
         &orch.db.local,
@@ -918,19 +823,10 @@ pub async fn flush_due_wakes_with(
     Ok(flushed)
 }
 
-/// How long a wake the recipient could not take waits before the next
-/// attempt.
 const WAKE_RETRY_MS: i64 = 30_000;
 
-/// How long a receipt is held across a reversible refusal before it is
-/// dropped. A held receipt is not polled: its wake is parked until the
-/// horizon and brought due by the reversal itself ([`rearm_held_wakes`], on a
-/// thread reopening). At the horizon it gets one last attempt, and a recipient
-/// still not deliverable then drops it, the drop listed on its `/wakes`.
 pub const HELD_HORIZON_MS: i64 = 7 * 24 * 60 * 60_000;
 
-/// Bring due now the pending wakes that carry `recipient`'s held receipts: the
-/// reversal they wait for (a thread reopened) has happened.
 pub async fn rearm_held_wakes(orch: &Orchestrator, recipient: &StableRecipient) {
     let now = chrono::Utc::now().timestamp_millis();
     let rearmed = orch
@@ -955,17 +851,10 @@ pub async fn rearm_held_wakes(orch: &Orchestrator, recipient: &StableRecipient) 
     }
 }
 
-/// Whether a receipt waits out a reversible refusal instead of being dropped:
-/// a one-shot subscription's firing, which a closed thread keeps until it
-/// reopens. Every other fact a closed recipient was owed is not resurrected.
 fn waits_out_refusal(receipt: &Receipt) -> bool {
     receipt.fact_key.starts_with(REBUILD_WAKE_KEY_PREFIX)
 }
 
-/// Refuse a wake's receipts: those that wait out a reversible refusal stay
-/// queued with the reason (listed on the recipient's `/wakes`) and the wake is
-/// asked again later, up to [`HELD_HORIZON_MS`]; every other receipt, and a
-/// held one past the horizon, is dropped and never resurrected.
 async fn refuse(
     db: &cairn_core_base::storage::LocalDb,
     receipts: &[Receipt],
@@ -999,8 +888,6 @@ async fn refuse(
     if held.is_empty() {
         return finished("dropped", job_id);
     }
-    // Parked until the first held receipt's horizon, unless the reversal
-    // re-arms it sooner.
     let horizon = held
         .iter()
         .map(|receipt| receipt.created_at.saturating_add(HELD_HORIZON_MS))
@@ -1012,16 +899,15 @@ async fn refuse(
     WakeSettlement::Requeued { at_ms: horizon }
 }
 
-/// What delivering one claimed wake left it as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WakeSettlement {
     Finished {
         action: String,
         job_id: Option<String>,
     },
-    /// Owed again at `at_ms`: its recipient could not take it yet, or more
-    /// receipts joined it while it was being delivered.
-    Requeued { at_ms: i64 },
+    Requeued {
+        at_ms: i64,
+    },
 }
 
 fn finished(action: &str, job_id: Option<String>) -> WakeSettlement {
@@ -1031,7 +917,6 @@ fn finished(action: &str, job_id: Option<String>) -> WakeSettlement {
     }
 }
 
-/// The urgency a receipt level delivers at.
 fn urgency_for(level: Wake) -> DeliveryUrgency {
     match level {
         Wake::Passive => DeliveryUrgency::Passive,
@@ -1040,21 +925,6 @@ fn urgency_for(level: Wake) -> DeliveryUrgency {
     }
 }
 
-/// Deliver one claimed wake from its receipts.
-///
-/// 1. A receipt already bound to a message (an attempt a crash or a failure
-///    left unsettled) re-settles exactly that message first, alone.
-/// 2. Each queued receipt's project reasons are re-validated against the
-///    recipient as it stands now; a receipt left with no reason is withdrawn.
-/// 3. The recipient's current session is resolved now, never at indexing.
-/// 4. The existing gates refuse a closed, fenced, cancelled or resolved
-///    recipient, whose receipts are dropped and never resurrected.
-/// 5. A deferral (startup recovery, the boot ramp) holds a waking receipt
-///    without touching its level, until it clears or its deadline passes; a
-///    busy recipient sees it passively at its next boundary, which delivers it.
-/// 6. One message carries the receipts, under an id derived from the
-///    recipient and the sorted fact keys, settled with its push and receipts
-///    in one transaction (`parent_wake::deliver_direct`).
 async fn deliver_wake(
     orch: &Orchestrator,
     wake: &FactWake,
@@ -1151,9 +1021,6 @@ async fn deliver_wake(
     if owed.is_empty() {
         return finished("withdrawn", None);
     }
-    // A receipt for a row this recipient was already told about at least as
-    // loudly (a firing delivered beside its project notice, then the notice
-    // indexed) was carried by that message; it is settled, not sent again.
     let mut uncovered = Vec::with_capacity(owed.len());
     for receipt in owed {
         match cairn_attention::wakes::receipt_coverage(db, &receipt).await {
@@ -1161,8 +1028,6 @@ async fn deliver_wake(
             Ok(Coverage::Covered(by)) => {
                 let _ = cairn_attention::wakes::settle_covered_receipt(db, &receipt.id, &by).await;
             }
-            // The sibling is bound to its message; a failed settlement keeps
-            // it bound and retries at the wake retry, so ask no sooner.
             Ok(Coverage::InFlight) => return retry,
             Err(error) => {
                 log::warn!(
@@ -1211,7 +1076,6 @@ async fn deliver_wake(
         }
     }
     if job_issue_is_resolved(&owning, &job_id).await {
-        // A resolved issue can reopen, so a firing waits for it.
         return refuse(db, &owed, "its issue is resolved", true, Some(job_id)).await;
     }
 
@@ -1269,8 +1133,6 @@ async fn deliver_wake(
     .await
 }
 
-/// Settle one message carrying `bound` receipts, then requeue the wake if
-/// receipts joined it meanwhile, so they go in a later message alone.
 async fn send_wake(
     orch: &Orchestrator,
     wake: &FactWake,
@@ -1316,7 +1178,6 @@ async fn send_wake(
             if left {
                 return WakeSettlement::Requeued { at_ms: now };
             }
-            // A passive line rides along with the recipient's next run.
             let action = if urgency == DeliveryUrgency::Passive {
                 "suppressed"
             } else {
@@ -1324,9 +1185,6 @@ async fn send_wake(
             };
             finished(action, Some(job_id))
         }
-        // A settlement refusal carries no type to judge reversibility by; the
-        // reversible refusals (a closed thread, no session) were caught by
-        // `deliverable_job`'s typed gate above, so this one is final.
         DeliveryOutcome::Refused(why) => refuse(db, bound, &why, false, Some(job_id)).await,
         DeliveryOutcome::Failed(why) => {
             log::warn!("wake {} to {}: {why}", wake.id, recipient.key());
@@ -1337,9 +1195,6 @@ async fn send_wake(
     }
 }
 
-/// The job a delivery to `recipient` lands on now, in the recipient's own
-/// database: a thread's newest session, established when it has none and the
-/// delivery would wake it, or the job itself.
 async fn deliverable_job(
     orch: &Orchestrator,
     recipient: &StableRecipient,
@@ -1365,7 +1220,6 @@ async fn deliverable_job(
     .map_err(|error| error.to_string())
 }
 
-/// Whether the job belongs to a merged or closed issue. Fails closed.
 async fn job_issue_is_resolved(db: &cairn_core_base::storage::LocalDb, job_id: &str) -> bool {
     use cairn_attention::runtime::RecipientHost;
     let job_id = job_id.to_string();
@@ -1381,15 +1235,6 @@ async fn job_issue_is_resolved(db: &cairn_core_base::storage::LocalDb, job_id: &
     .unwrap_or(true)
 }
 
-/// Whether to wake `recipient` yet: the one deferral seam the drain asks.
-///
-/// Every source is bounded, so a predicate that never clears still admits at
-/// its deadline. While the runner's startup recovery has not finished, a
-/// wake waits for it, at most until the end of the boot ramp horizon. While
-/// the boot ramp's spawn window is full, a wake that would launch another
-/// process waits for a slot, bounded the same way. Only an authenticated
-/// direct operator message is not deferred, and it never comes through here:
-/// it is a direct delivery, not a fact.
 pub(crate) fn wake_deferral(
     orch: &Orchestrator,
     _recipient: &StableRecipient,
@@ -1415,25 +1260,11 @@ pub(crate) fn wake_deferral(
     None
 }
 
-/// What one wake says, and who says it.
 struct WakeText {
     message: String,
-    /// The writer, when every line is a project-wide notice one writer sent:
-    /// the direct is persisted from them, so every surface names who wrote
-    /// it. `None` sends it as the system's.
     sender: Option<String>,
 }
 
-/// A wake's message, rendered from the receipts it carries: one line per fact
-/// (a recipient's receipts for one row are one fact, at their loudest), then
-/// the writing the newest post row points at.
-///
-/// A project-wide notice that reached the recipient through its project reads
-/// as a project line, and so does a rebuild firing beside its boot's rebuild
-/// notice. A firing with no notice reads in its own words, and any other row
-/// as an `[Event]` line. Past
-/// [`cairn_attention::message_render::MAX_WAKE_LINES`] the rest is counted and
-/// pointed at: the events view holding the wake's rows.
 async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]) -> WakeText {
     use crate::orchestrator::wakes::{POST_COMMENTED, POST_CREATED};
     let mut groups: Vec<(Option<i64>, Vec<&Receipt>)> = Vec::new();
@@ -1503,14 +1334,11 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
             newest_post = Some(row);
         }
     }
-    // Only an address is a sender: a notice the operator sent names them in
-    // its line and is delivered as the system's, never as operator input.
     let sender = (all_notices && authors.len() == 1)
         .then(|| authors.into_iter().next().flatten())
         .flatten()
         .filter(|author| author.starts_with("cairn://"));
     let more_link = events_range_uri(orch, wake).await;
-    // A wake pending before receipts carries its rows under one receipt.
     let hidden = if backfilled {
         usize::try_from(wake.count)
             .unwrap_or_default()
@@ -1529,10 +1357,6 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
     WakeText { message, sender }
 }
 
-/// Whether the project is what reaches the recipient with a fact's receipts,
-/// as loudly as anything. Not when a louder route reached it, or a direct
-/// address at the same level, so the line names the route that actually woke
-/// it.
 fn project_reached(receipts: &[&Receipt]) -> bool {
     let reasons = || receipts.iter().flat_map(|receipt| receipt.reasons.iter());
     let Some(loudest) = reasons().map(|reached| reached.level).max() else {
@@ -1549,14 +1373,12 @@ fn project_reached(receipts: &[&Receipt]) -> bool {
     project
 }
 
-/// What a project-wide notice row says about itself.
 struct RowNotice {
     project: String,
     kind: String,
     author: Option<String>,
 }
 
-/// The project-wide notice a row is, when its source is `project_notice`.
 fn row_notice(row: &FactRow) -> Option<RowNotice> {
     if row.source != crate::project_notice::PROJECT_NOTICE {
         return None;
@@ -1570,7 +1392,6 @@ fn row_notice(row: &FactRow) -> Option<RowNotice> {
     })
 }
 
-/// The events view holding every row a wake folded.
 async fn events_range_uri(orch: &Orchestrator, wake: &FactWake) -> String {
     let project = match wake.project_id.clone() {
         Some(id) => orch
@@ -1592,19 +1413,12 @@ async fn events_range_uri(orch: &Orchestrator, wake: &FactWake) -> String {
     )
 }
 
-/// One standing trigger clause of a thread, evaluated against one row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClauseVerdict {
     pub clause_ref: String,
-    /// Why the row would not wake the thread through this clause; empty when
-    /// it would.
     pub reasons: Vec<String>,
 }
 
-/// Evaluate the standing triggers of the thread at `home_uri` on `row`'s
-/// source exactly as the index lane would: the same consumers, hydration,
-/// scope rule, and matcher, so a reason given here is the reason the lane
-/// acted on. Empty when the thread has no trigger on the row's source.
 pub async fn explain_thread_triggers(
     orch: &Orchestrator,
     row: &FactRow,
@@ -1645,7 +1459,6 @@ pub async fn explain_thread_triggers(
         fields: &fact.fields,
         presence: super::log::presence_from_str(&row.presence),
     };
-    // The consumers whose thread is an actor of the row.
     let mut consumer_threads = std::collections::HashSet::new();
     for consumer in &own {
         if let Ok(recipient) =
@@ -1683,9 +1496,6 @@ pub async fn explain_thread_triggers(
         .collect())
 }
 
-/// The addressee field through which `row` names the home at `home_uri`, if
-/// it names it at all. Such a home is woken by the row itself, whatever its
-/// standing triggers say, subject to the same actor and jurisdiction rules.
 pub async fn addressed_via(
     orch: &Orchestrator,
     row: &FactRow,
@@ -1735,7 +1545,6 @@ pub async fn addressed_via(
     Ok(None)
 }
 
-/// Dispatch one claimed row; returns the state and note it settles in.
 async fn run_route_row(
     orch: &Orchestrator,
     row: FactRow,
@@ -1762,8 +1571,6 @@ async fn run_route_row(
         Ok(routes) => routes,
         Err(error) => return (route_state::FAILED, Some(format!("routes: {error}"))),
     };
-    // The submissions live outside the timed future: a timeout cancels the
-    // route that hung, not the deliveries the routes before it prepared.
     let mut submissions = Vec::new();
     let event = event_uri(orch, &row).await;
     let result = tokio::time::timeout(
@@ -1809,10 +1616,6 @@ async fn run_route_row(
     }
 }
 
-/// Give each channel submission to the channel routers. A sink addressed to
-/// one conversation reaches that conversation's provider (the channel runtime
-/// filters on the destination); an undirected sink reaches every provider.
-/// Each provider's router gates, defers, delivers, and journals its own copy.
 async fn hand_over(
     orch: &Orchestrator,
     submissions: Vec<super::ChannelSubmission>,
@@ -1870,7 +1673,6 @@ async fn prune_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<(), 
             tokio::task::yield_now().await;
         }
     }
-    // A settled receipt is history once its fact is: the default retention.
     let receipt_cutoff = now.saturating_sub(policy.default_retention_ms);
     for db in orch.db.all_dbs().await {
         while cairn_core_base::storage::prune_delivery_receipts(&db, receipt_cutoff, PRUNE_BATCH)
@@ -1881,7 +1683,6 @@ async fn prune_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<(), 
             tokio::task::yield_now().await;
         }
     }
-    // The records `ingress` rows point at keep the rows' own retention.
     let ingress_cutoff = now.saturating_sub(
         policy
             .retention_ms
@@ -1897,22 +1698,17 @@ async fn prune_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<(), 
     Ok(())
 }
 
-/// Run both lanes until neither has work left, delivering every pending wake
-/// as though its window had closed. Tests mint, then drain.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn drain_fact_log(orch: &Orchestrator) {
     drain_fact_log_within(orch, EventLogPolicy::default().dispatch_timeout).await;
 }
 
-/// [`drain_fact_log`] with the route lane bounded by `dispatch_timeout`.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn drain_fact_log_within(orch: &Orchestrator, dispatch_timeout: Duration) {
     let policy = EventLogPolicy {
         dispatch_timeout,
         ..EventLogPolicy::default()
     };
-    // Bounded: a wake whose recipient never takes it is requeued forever, and
-    // a drain that treats every wake as due would otherwise never settle.
     for _ in 0..64 {
         let indexed = index_pass(orch, &policy).await.expect("index pass");
         let routed = route_pass(orch, &policy).await.expect("route pass");
@@ -1923,7 +1719,6 @@ pub async fn drain_fact_log_within(orch: &Orchestrator, dispatch_timeout: Durati
     }
 }
 
-/// A project with an issue node that writes files and a thread that watches.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod fixture {
     use std::path::Path;
@@ -1950,8 +1745,6 @@ pub mod fixture {
         orchestrator_with(temp, routes, TestServicesBuilder::new()).await
     }
 
-    /// [`orchestrator`] over the given services, for a test that needs a git
-    /// or HTTP mock of its own.
     pub async fn orchestrator_with(
         temp: &Path,
         routes: &[(&str, &str)],
@@ -1966,9 +1759,6 @@ pub mod fixture {
         .await
     }
 
-    /// [`orchestrator_with`] over the given surface hosts, for a test whose
-    /// flow reaches a surface (such as the pull-request host) in the
-    /// background.
     pub async fn orchestrator_with_ports(
         temp: &Path,
         routes: &[(&str, &str)],
@@ -1976,8 +1766,6 @@ pub mod fixture {
         ports: crate::surface_ports::SurfacePorts,
     ) -> (Orchestrator, Arc<LocalDb>) {
         let config = temp.join("config");
-        // A bare config dir: no pack sync runs here, so the only routes are
-        // the ones each test declares.
         std::fs::create_dir_all(config.join("routes")).unwrap();
         for (name, body) in routes {
             std::fs::write(config.join(format!("routes/{name}.yaml")), body).unwrap();
@@ -2002,7 +1790,6 @@ pub mod fixture {
         (orch, db)
     }
 
-    /// Give `job` the thread standing triggers in `triggers` (JSON clauses).
     pub async fn standing_triggers(db: &LocalDb, job: &str, triggers: &str) {
         let triggers: Vec<crate::routes::TriggerClause> = serde_json::from_str(triggers).unwrap();
         let job = job.to_string();
@@ -2020,8 +1807,6 @@ pub mod fixture {
         .unwrap();
     }
 
-    /// Record one agent write the way the write handler does and wait for its
-    /// fact to land. Returns the `file_changes` id.
     pub async fn agent_write(
         orch: &Orchestrator,
         db: &Arc<LocalDb>,
@@ -2073,7 +1858,6 @@ pub mod fixture {
 #[path = "worker_posts_tests.rs"]
 pub mod posts_tests;
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod posts_testing {
     pub use super::fixture::*;
@@ -2089,9 +1873,6 @@ pub mod posts_testing {
 
     pub const WRITER_HOME: &str = "cairn://p/cairn/42/1/builder";
 
-    /// Beside the fixture's `writer` node and `ui` thread (`watcher`): a run for
-    /// the writer, two more threads in `cairn` (`other` is `watcher2`, `feed` is
-    /// `reader`), and a project `other` whose `ui` thread is `outsider`.
     pub async fn homes(db: &LocalDb) {
         db.execute_batch(
             "INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('writer-run','writer','running',1,1);
@@ -2172,7 +1953,6 @@ pub mod posts_testing {
         (author, appearance)
     }
 
-    /// Write a post the way the write sites do: the row, then its fact.
     pub async fn post(
         orch: &Orchestrator,
         project: Option<&str>,
@@ -2259,8 +2039,6 @@ pub mod posts_testing {
         serde_json::from_str(&row.fields_json).unwrap()
     }
 
-    /// Who a row woke, as `(job, via)` sorted by job: `via` names the addressee
-    /// field that reached a job, `None` a standing trigger.
     pub async fn woke(db: &LocalDb, identity: &str) -> Vec<(String, Option<String>)> {
         let wakes: Vec<Value> = row_of(db, identity)
             .await
@@ -2317,7 +2095,6 @@ pub mod ambient_tests;
 #[path = "worker_post_relevance_tests.rs"]
 pub mod post_relevance_tests;
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod post_relevance_testing {
     use super::posts_testing::post;
@@ -2332,7 +2109,6 @@ pub mod post_relevance_testing {
     use serde_json::json;
     use std::sync::Arc;
 
-    /// The route's id: the shipped file's stem.
     pub const ROUTE: &str = "post-relevance";
 
     pub const PROJECT: &str = "cairn";
@@ -2341,7 +2117,6 @@ pub mod post_relevance_testing {
 
     pub const FEED: &str = r#"{"fact":"post_created"}"#;
 
-    /// The project's chartered threads, in option (name) order.
     pub const CHARTERS: [(&str, &str); 10] = [
         ("api", "The public API."),
         ("billing", "Plans and invoices."),
@@ -2363,7 +2138,6 @@ pub mod post_relevance_testing {
             .unwrap()
     }
 
-    /// The route exactly as the core pack ships it, read when the test runs.
     pub fn shipped_route() -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packs/core/routes/post-relevance.yaml");
@@ -2375,9 +2149,6 @@ pub mod post_relevance_testing {
         format!("j-{thread}")
     }
 
-    /// Project `cairn`, its ten chartered threads each with a running session,
-    /// and `reader`, an unchartered thread that watches the Posts feed. The
-    /// shipped route is installed as a workspace route when `with_route`.
     pub async fn install(orch: &Orchestrator, with_route: bool) {
         std::fs::create_dir_all(orch.config_dir.join("routes")).unwrap();
         if with_route {
@@ -2411,8 +2182,6 @@ pub mod post_relevance_testing {
             .await;
     }
 
-    /// A workspace whose one decision offer is a native Decisions server answering
-    /// from `replies`, with the route installed.
     pub async fn workspace(replies: Vec<Value>) -> (Orchestrator, Arc<Scripted>) {
         let (orch, scripted, _) = decide_fixtures::workspace_with_server(
             crate::credentials::CustomProtocol::Decisions,
@@ -2425,8 +2194,6 @@ pub mod post_relevance_testing {
         (orch, scripted)
     }
 
-    /// Every chartered thread's probability: `named` as given, the remaining mass
-    /// spread evenly over the rest.
     pub fn distribution(named: &[(&str, f64)]) -> Vec<(&'static str, f64)> {
         let rest = (1.0 - named.iter().map(|(_, p)| p).sum::<f64>())
             / (CHARTERS.len() - named.len()) as f64;
@@ -2439,7 +2206,6 @@ pub mod post_relevance_testing {
             .collect()
     }
 
-    /// A Decisions reply picking `choice` over [`distribution`]`(named)`.
     pub fn choice_reply(choice: &str, named: &[(&str, f64)]) -> Value {
         json!({
             "model": "typesafe-ai/jev",
@@ -2451,7 +2217,6 @@ pub mod post_relevance_testing {
         })
     }
 
-    /// One post as the lane saw it.
     pub struct Published {
         pub post: Post,
         pub row: FactRow,
@@ -2471,8 +2236,6 @@ pub mod post_relevance_testing {
         }
     }
 
-    /// Publish a post where posts are written, drain the log, and keep its row.
-    /// The stored row never carries the writing: the lane hydrates `text`.
     pub async fn publish(
         orch: &Orchestrator,
         project: Option<&str>,
@@ -2514,7 +2277,6 @@ pub mod post_relevance_testing {
         (post, stored.id)
     }
 
-    /// `(thread name, sender, content)` of every thread message, by name.
     pub async fn thread_messages(orch: &Orchestrator) -> Vec<(String, String, String)> {
         orch.db
             .local
@@ -2528,8 +2290,6 @@ pub mod post_relevance_testing {
             .unwrap()
     }
 
-    /// `(recipient job, urgency)` of every direct message `sender` wrote: the
-    /// delivery a wake persists for a session.
     pub async fn directs_from(orch: &Orchestrator, sender: &str) -> Vec<(String, Option<String>)> {
         orch.db
             .local
@@ -2543,7 +2303,6 @@ pub mod post_relevance_testing {
             .unwrap()
     }
 
-    /// How many pushes marked their turn as the operator's own.
     pub async fn operator_pushes(orch: &Orchestrator) -> i64 {
         orch.db
             .local
@@ -2556,7 +2315,6 @@ pub mod post_relevance_testing {
             .unwrap_or_default()
     }
 
-    /// Who the row woke, as `(job, via)` sorted by job.
     pub fn woke(row: &FactRow) -> Vec<(String, Option<String>)> {
         let wakes: Vec<Value> = row
             .wakes_json
@@ -2585,7 +2343,6 @@ pub mod post_relevance_testing {
         firings
     }
 
-    /// The one decision record a firing's journal carries.
     pub fn decision_record(firing: &cairn_core_base::storage::RouteFiringRecord) -> Value {
         let history: Vec<Value> = serde_json::from_str(
             firing
@@ -2606,8 +2363,6 @@ pub mod post_relevance_testing {
         entry.clone()
     }
 
-    /// The one unrouted firing a non-admitted outcome journals, as
-    /// `(outcome, reason)`.
     pub async fn one_unrouted(orch: &Orchestrator, published: &Published) -> (String, String) {
         let firings = firings(orch).await;
         let [firing] = firings.as_slice() else {
@@ -2635,7 +2390,6 @@ pub mod post_relevance_testing {
         )
     }
 
-    /// The message the route delivers, whole.
     pub async fn delivered(orch: &Orchestrator, citations: &str, published: &Published) -> String {
         let text = crate::orchestrator::wakes::render_post_wake(&orch.db.local, &published.uri())
             .await
@@ -2654,7 +2408,6 @@ pub mod post_relevance_testing {
     pub const UNADDRESSED: &str = "The release notes build fails on every tag since Tuesday.";
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     pub use super::fixture::*;
@@ -2789,8 +2542,6 @@ mod tests {
             "the pointer reaches the canonical row"
         );
     }
-    /// The cache of thread consumers must follow an edit that keeps the same
-    /// number of clauses, which a rebuild can store under the same rowids.
     #[tokio::test]
     async fn editing_a_standing_trigger_replaces_the_cached_clause() {
         let temp = tempfile::tempdir().unwrap();
@@ -2833,8 +2584,6 @@ mod tests {
         );
         assert_eq!(wakes(replaced).await, None, "the replaced clause is gone");
     }
-    /// A relayed comment has no other local record, so its row is the whole
-    /// comment: a long mention must reach the bundled route's issue intact.
     #[tokio::test]
     async fn a_long_mention_reaches_its_issue_whole_and_is_stored_once() {
         let temp = tempfile::tempdir().unwrap();
@@ -2904,7 +2653,6 @@ mod tests {
         )
         .await;
 
-        // The producer's whole obligation is one insert.
         let stuck = tokio::time::timeout(Duration::from_secs(1), mint_github(&orch, 1))
             .await
             .expect("minting never waits on a route")
@@ -2924,7 +2672,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(row(&db, stuck).await.route_state, route_state::RUNNING);
 
-        // While the route lane is stuck, a later row still wakes its thread.
         let later = tokio::time::timeout(Duration::from_secs(5), async {
             let id = agent_write(&orch, &db, "writer", "src/a/x.rs").await;
             index_pass(&orch, &policy).await.unwrap();
@@ -2950,7 +2697,6 @@ mod tests {
         );
         lane.abort();
 
-        // The route lane's own bound gives up on a hung row.
         let bounded = mint_github(&orch, 2).await.unwrap();
         index_pass(&orch, &policy).await.unwrap();
         let policy = EventLogPolicy {
@@ -2964,8 +2710,6 @@ mod tests {
             (route_state::FAILED, Some("timeout"))
         );
     }
-    /// A second project, key `other`, with two thread sessions:
-    /// `other-watcher` and `other-writer`.
     async fn other_project_thread(db: &cairn_core_base::storage::LocalDb) {
         db.execute_batch(
             "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('q','w','Other','other','/tmp/other',1,1);
@@ -3025,8 +2769,6 @@ mod tests {
             "the other project's thread is never woken"
         );
 
-        // The consumer's project comes from the index query's join, so the
-        // check per row is a comparison.
         let consumers = orch.fact_log.index.threads(&db).await.unwrap();
         let mut projects: Vec<(&str, Option<&str>, Option<&str>)> = consumers["file_changed"]
             .iter()
@@ -3060,8 +2802,6 @@ mod tests {
             .unwrap(),
         )
     }
-    /// Naming `project` replaces the own-project default rather than adding to
-    /// it: the A thread watching B hears B and no longer hears A.
     #[tokio::test]
     async fn a_clause_naming_another_project_replaces_the_own_project_scope() {
         let temp = tempfile::tempdir().unwrap();
@@ -3084,8 +2824,6 @@ mod tests {
             "an explicit project replaces the default scope"
         );
     }
-    /// The thread-scoped explanation is reachable: an event read with
-    /// `?explain=<thread>` names which scope kept the row out, or that it wakes.
     #[tokio::test]
     async fn a_clause_naming_a_list_of_projects_hears_each_of_them() {
         let temp = tempfile::tempdir().unwrap();
@@ -3105,9 +2843,6 @@ mod tests {
         assert_eq!(file_change_wakes(&db, &in_other).await, vec!["watcher"]);
         assert_eq!(file_change_wakes(&db, &in_own).await, vec!["watcher"]);
     }
-    /// A project-less row reaches every consumer on the default scope, in any
-    /// project, and no consumer that names projects, even when the row's own
-    /// `project` field would pass that test.
     #[tokio::test]
     async fn a_project_less_row_wakes_default_scope_threads_in_every_project_only() {
         let temp = tempfile::tempdir().unwrap();

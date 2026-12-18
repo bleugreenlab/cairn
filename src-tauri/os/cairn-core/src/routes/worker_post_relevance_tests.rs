@@ -1,6 +1,3 @@
-//! Route relevance tests that need only the engine. Callback read-fence cases
-//! run with the real host in the resource integration tests.
-
 #![cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub use super::post_relevance_testing::*;
 use super::posts_tests::{agent, human};
@@ -12,11 +9,9 @@ use crate::orchestrator::decide_fixtures::{self, Scripted};
 use cairn_uri::build_thread_uri;
 use serde_json::json;
 use std::sync::Arc;
-/// The URI the route's deliveries name it by, which a thread mutes.
 fn route_uri() -> String {
     cairn_uri::build_route_uri(ROUTE)
 }
-/// A workspace whose one decision offer is a logprobs chat server.
 async fn logprobs_workspace(named: &[(&str, f64)]) -> (Orchestrator, Arc<Scripted>) {
     let (orch, scripted, _) = decide_fixtures::workspace_with_server(
         crate::credentials::CustomProtocol::OpenAiChatCompletions,
@@ -28,8 +23,6 @@ async fn logprobs_workspace(named: &[(&str, f64)]) -> (Orchestrator, Arc<Scripte
     install(&orch, true).await;
     (orch, scripted)
 }
-/// A chat reply whose first token's logprobs put [`distribution`]`(named)`
-/// on the option labels (`A` for the first chartered thread, and so on).
 fn logprobs_reply(named: &[(&str, f64)]) -> Value {
     let labelled: Vec<(String, f64)> = distribution(named)
         .iter()
@@ -48,8 +41,6 @@ fn logprobs_reply(named: &[(&str, f64)]) -> Value {
         }]}
     }]})
 }
-/// A workspace post has no project, so there are no chartered threads to
-/// choose among: it journals `unanswerable` and asks nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_post_is_unanswerable_without_asking() {
     let (orch, server) = workspace(vec![]).await;
@@ -75,9 +66,6 @@ async fn a_workspace_post_is_unanswerable_without_asking() {
     );
     assert_eq!(published.row.project_id, None);
 }
-/// Acceptance 4: the floors are keyed by method. devops at 0.55 normalizes to
-/// 0.5, over the native floor (0.4) and under the logprobs floor (0.6), so the
-/// same probabilities deliver when measured natively and not by logprobs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_confidence_between_the_floors_delivers_under_native_and_not_under_logprobs() {
     let named = [("devops", 0.55)];
@@ -109,8 +97,6 @@ async fn a_confidence_between_the_floors_delivers_under_native_and_not_under_log
         "'route' picked 'devops' with logprobs confidence 0.50, below the logprobs threshold 0.60"
     );
 }
-/// Acceptance 5: the route's message obeys a mute on its sender, the route,
-/// and only that. A muted Posts feed governs feed wakes, not the route.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_that_muted_the_route_keeps_the_message_without_a_wake_and_a_feed_mute_does_not_silence_it(
 ) {
@@ -177,10 +163,6 @@ async fn a_thread_that_muted_the_route_keeps_the_message_without_a_wake_and_a_fe
         "a muted Posts feed does not mute the route"
     );
 }
-/// A child's post reaches its parent thread passively. The owner delivery
-/// keeps the conversation record and a passive direct, dispatches no turn for
-/// the idle thread, and is carried by the thread's next wake. A post the
-/// classifier routes still wakes its thread at `queue`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_delivery_rides_along_and_the_classified_delivery_wakes() {
     let (orch, _) = workspace(vec![choice_reply("devops", &[("devops", 0.82)])]).await;
@@ -253,8 +235,6 @@ async fn the_owner_delivery_rides_along_and_the_classified_delivery_wakes() {
         "the thread's next wake drains it"
     );
 }
-/// The funnel's other senders are unchanged: the operator's own message is
-/// still the operator's turn, steering.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operator_message_to_a_thread_still_steers_as_the_operator() {
     let (orch, _) = workspace(vec![]).await;
@@ -274,8 +254,6 @@ async fn an_operator_message_to_a_thread_still_steers_as_the_operator() {
     );
     assert_eq!(operator_pushes(&orch).await, 1);
 }
-/// A post row minted directly with `author` as given, for a URI form the
-/// post write path would have canonicalized away.
 async fn publish_minted(orch: &Orchestrator, author: &str) -> Published {
     let (principal, appearance) = human();
     let post = orch
@@ -328,14 +306,8 @@ async fn publish_minted(orch: &Orchestrator, author: &str) -> Published {
         .unwrap();
     Published { post, row }
 }
-/// A route never hands a thread its own post. The author's thread is pick 1
-/// of 2; it drops as `actor` and pick 2 is delivered, and the Playground
-/// preview shows the drop. Homes are compared resolved, so the author's home
-/// written as `cairn://p/CAIRN/devops` (a different string naming the same
-/// thread) drops just the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_authors_own_thread_is_dropped_as_actor_and_the_other_pick_delivered() {
-    // devops 0.48 and docs 0.47 normalize to 0.42 and 0.41, both admitted.
     let tie = [("devops", 0.48), ("docs", 0.47)];
     for author in ["cairn://p/cairn/devops", "cairn://p/CAIRN/devops"] {
         let (orch, server) = workspace(vec![
@@ -344,7 +316,6 @@ async fn the_authors_own_thread_is_dropped_as_actor_and_the_other_pick_delivered
         ])
         .await;
         let published = if author == "cairn://p/cairn/devops" {
-            // Through the real write path, which stores the canonical form.
             publish(&orch, Some("p"), UNADDRESSED, agent(author)).await
         } else {
             publish_minted(&orch, author).await
@@ -433,9 +404,6 @@ async fn the_authors_own_thread_is_dropped_as_actor_and_the_other_pick_delivered
         );
     }
 }
-/// On an install with no decide offer the shipped route still loads, the
-/// editor shows the blocking diagnostic, a firing journals `unanswerable`,
-/// and the feed still carries the post.
 #[tokio::test(flavor = "multi_thread")]
 async fn with_no_decide_offer_the_route_is_incomplete_and_the_feed_still_carries_the_post() {
     let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
@@ -466,8 +434,6 @@ async fn with_no_decide_offer_the_route_is_incomplete_and_the_feed_still_carries
         woke(&published.row)
     );
 }
-/// An enrolled outside agent, holding the correspondent profile and named
-/// "operator" to try to pass as one, writes through the real dispatcher.
 pub async fn client_request(
     orch: &Orchestrator,
     name: &str,
@@ -509,15 +475,12 @@ pub async fn client_request(
         cairn_attention::message_render::client_uri(&client.id),
     )
 }
-/// Replies written in the same second are each read once, in write order,
-/// across pages: the inbox cursor is write order, not the timestamp.
 #[tokio::test(flavor = "multi_thread")]
 async fn same_second_replies_are_each_read_once_across_pages() {
     let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
     install(&orch, false).await;
     let (_, uri) = client_request(&orch, "dig", true, "read_batch", json!({})).await;
     let client_id = uri.rsplit('/').next().unwrap().to_string();
-    // Ids that sort against write order, so the order cannot come from them.
     for (id, content) in [("c", "first"), ("b", "second"), ("a", "third")] {
         let direct = cairn_attention::direct::NewDirect {
             cause: crate::models::WakeCause::Addressed,

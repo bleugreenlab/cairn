@@ -1,16 +1,8 @@
-//! Project reference management — external git repos and local directories.
-//!
-//! References are configured per-project in `.cairn/config.yaml` but clones are
-//! stored globally at `~/.cairn/references/{name}/`. Multiple projects can share
-//! the same clone. Removing a reference from a project only updates config — the
-//! clone persists for other projects.
-
 pub use cairn_config::project_reference::ProjectReference;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Status of a resolved reference.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceStatus {
@@ -21,19 +13,15 @@ pub struct ReferenceStatus {
     pub exists: bool,
 }
 
-/// A globally cloned reference (discovered by scanning the references directory).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalReference {
     name: String,
     path: String,
-    /// Git remote URL, if this is a git clone.
     git_url: Option<String>,
-    /// Description from contents.yaml.
     description: Option<String>,
 }
 
-/// Contents of `references/contents.yaml` — maps reference name to description.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct ContentsFile(BTreeMap<String, String>);
 
@@ -44,17 +32,14 @@ pub enum ReferenceType {
     Local,
 }
 
-/// Get the global references directory: `{config_dir}/references/`
 fn get_references_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("references")
 }
 
-/// Path to the global reference metadata file.
 fn contents_path(config_dir: &Path) -> PathBuf {
     get_references_dir(config_dir).join("contents.yaml")
 }
 
-/// Load the contents.yaml metadata file.
 fn load_contents(config_dir: &Path) -> ContentsFile {
     let path = contents_path(config_dir);
     if !path.exists() {
@@ -66,7 +51,6 @@ fn load_contents(config_dir: &Path) -> ContentsFile {
         .unwrap_or_default()
 }
 
-/// Save the contents.yaml metadata file.
 fn save_contents(config_dir: &Path, contents: &ContentsFile) -> Result<(), String> {
     let dir = get_references_dir(config_dir);
     std::fs::create_dir_all(&dir)
@@ -77,7 +61,6 @@ fn save_contents(config_dir: &Path, contents: &ContentsFile) -> Result<(), Strin
         .map_err(|e| format!("Failed to write contents.yaml: {}", e))
 }
 
-/// Save a reference's description to the global contents.yaml.
 pub fn save_reference_description(
     config_dir: &Path,
     name: &str,
@@ -92,11 +75,6 @@ pub fn save_reference_description(
     save_contents(config_dir, &contents)
 }
 
-/// Resolve a reference to its absolute path on disk.
-/// - Git references: `{config_dir}/references/{name}/`
-/// - Local references: expanded `~` path
-///
-/// Returns `None` if the path doesn't exist.
 fn resolve_reference_path(config_dir: &Path, reference: &ProjectReference) -> Option<PathBuf> {
     let path = if reference.git.is_some() {
         get_references_dir(config_dir).join(&reference.name)
@@ -111,8 +89,6 @@ fn resolve_reference_path(config_dir: &Path, reference: &ProjectReference) -> Op
     }
 }
 
-/// Clone a git reference to the global directory.
-/// Uses `--depth 1` for speed. If the clone already exists, returns it as-is.
 pub fn clone_reference(config_dir: &Path, reference: &ProjectReference) -> Result<PathBuf, String> {
     let git_url = reference
         .git
@@ -121,13 +97,11 @@ pub fn clone_reference(config_dir: &Path, reference: &ProjectReference) -> Resul
 
     let clone_dir = get_references_dir(config_dir).join(&reference.name);
 
-    // Create parent directory
     if let Some(parent) = clone_dir.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create references directory: {}", e))?;
     }
 
-    // Don't clone if already exists
     if clone_dir.exists() {
         return Ok(clone_dir);
     }
@@ -156,7 +130,6 @@ pub fn clone_reference(config_dir: &Path, reference: &ProjectReference) -> Resul
     Ok(clone_dir)
 }
 
-/// Refresh a git reference by pulling latest changes.
 pub fn refresh_reference(config_dir: &Path, reference: &ProjectReference) -> Result<(), String> {
     if reference.git.is_none() {
         return Err("Cannot refresh a local reference".to_string());
@@ -183,8 +156,6 @@ pub fn refresh_reference(config_dir: &Path, reference: &ProjectReference) -> Res
     Ok(())
 }
 
-/// Remove a global clone directory. Only call for cleanup — removing a reference
-/// from a project should NOT delete the clone (other projects may use it).
 pub fn remove_reference_clone(config_dir: &Path, name: &str) -> Result<(), String> {
     let clone_dir = get_references_dir(config_dir).join(name);
 
@@ -197,8 +168,6 @@ pub fn remove_reference_clone(config_dir: &Path, name: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Get status for all configured references.
-/// Description is resolved from: per-project config > contents.yaml > empty.
 pub fn list_reference_status(
     config_dir: &Path,
     references: &[ProjectReference],
@@ -228,8 +197,6 @@ pub fn list_reference_status(
         .collect()
 }
 
-/// List all globally cloned references by scanning `{config_dir}/references/`.
-/// Descriptions are read from `contents.yaml`.
 pub fn list_global_references(config_dir: &Path) -> Vec<GlobalReference> {
     let references_dir = get_references_dir(config_dir);
     if !references_dir.exists() {
@@ -255,14 +222,8 @@ pub fn list_global_references(config_dir: &Path) -> Vec<GlobalReference> {
             None => continue,
         };
 
-        // The remote of this reference, when it is a clone at all. Ask git only
-        // once the directory is known to be a repository root: run from a plain
-        // directory, `git remote get-url` does not fail — it walks up to the
-        // nearest enclosing repository and reports *that* remote with exit 0. A
-        // reference dropped into `~/.cairn/references` by hand would otherwise be
-        // labelled a clone of whatever repository happens to contain the config
-        // directory. A worktree or submodule stores `.git` as a file rather than a
-        // directory, so test existence rather than directory-ness.
+        // WHY: Git walks up to an enclosing repository from a plain directory.
+        // Worktrees and submodules can use a .git file rather than a directory.
         let git_url = path
             .join(".git")
             .exists()
@@ -291,8 +252,6 @@ pub fn list_global_references(config_dir: &Path) -> Vec<GlobalReference> {
     results
 }
 
-/// Build the "Project References" prompt section for agent injection.
-/// Returns empty string if no references are available.
 pub(crate) fn build_references_prompt(
     config_dir: &Path,
     references: &[ProjectReference],
@@ -333,7 +292,6 @@ pub(crate) fn build_references_prompt(
     section
 }
 
-/// Expand `~` to the user's home directory.
 fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -479,17 +437,14 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let references_dir = get_references_dir(temp.path());
 
-        // Create some fake reference dirs
         create_reference_clone(temp.path(), "alpha");
         create_reference_clone(temp.path(), "beta");
-        // Create a file (should be ignored)
         std::fs::write(references_dir.join("not-a-dir.txt"), "").unwrap();
 
         let globals = list_global_references(temp.path());
         assert_eq!(globals.len(), 2);
         assert_eq!(globals[0].name, "alpha");
         assert_eq!(globals[1].name, "beta");
-        // No git remote since these aren't real git repos
         assert!(globals[0].git_url.is_none());
     }
 
@@ -560,7 +515,6 @@ mod tests {
     fn test_clone_reference_returns_existing_without_recloning() {
         let temp = TempDir::new().unwrap();
         let clone_dir = create_reference_clone(temp.path(), "repo");
-        // Place a marker file so we can verify it wasn't wiped
         std::fs::write(clone_dir.join("marker.txt"), "exists").unwrap();
 
         let reference = example_git_reference("repo", Some("Already cloned"));
@@ -568,7 +522,6 @@ mod tests {
         let result = clone_reference(temp.path(), &reference);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), clone_dir);
-        // Marker file should still be there (no re-clone happened)
         assert!(clone_dir.join("marker.txt").exists());
     }
 
@@ -597,7 +550,6 @@ mod tests {
     #[test]
     fn test_build_references_prompt_filters_missing() {
         let temp = TempDir::new().unwrap();
-        // Create only the "docs" reference dir, not "missing"
         create_reference_clone(temp.path(), "docs");
 
         let references = vec![
@@ -630,11 +582,9 @@ mod tests {
         let statuses = list_reference_status(temp.path(), &references);
         assert_eq!(statuses.len(), 2);
 
-        // Git reference
         assert!(matches!(statuses[0].reference_type, ReferenceType::Git));
         assert!(statuses[0].exists);
 
-        // Local reference
         assert!(matches!(statuses[1].reference_type, ReferenceType::Local));
         assert!(statuses[1].exists);
     }
@@ -644,10 +594,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         create_reference_clone(temp.path(), "repo");
 
-        // Save a description in contents.yaml
         save_reference_description(temp.path(), "repo", "From contents.yaml").unwrap();
 
-        // ProjectReference without description — should fall back to contents.yaml
         let references = vec![example_git_reference("repo", None)];
 
         let statuses = list_reference_status(temp.path(), &references);
@@ -659,10 +607,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         create_reference_clone(temp.path(), "repo");
 
-        // Save a description in contents.yaml
         save_reference_description(temp.path(), "repo", "From contents.yaml").unwrap();
 
-        // ProjectReference WITH description — config should win over contents.yaml
         let references = vec![example_git_reference("repo", Some("From config"))];
 
         let statuses = list_reference_status(temp.path(), &references);
@@ -682,7 +628,6 @@ mod tests {
 
         let prompt = build_references_prompt(temp.path(), &references);
         assert!(prompt.contains("**my-repo**"));
-        // Falls back to using the name as description
         assert!(prompt.contains("my-repo"));
     }
 
@@ -697,7 +642,6 @@ mod tests {
     fn test_save_reference_description_empty_removes() {
         let temp = TempDir::new().unwrap();
 
-        // Save then remove
         save_reference_description(temp.path(), "repo", "Some desc").unwrap();
         save_reference_description(temp.path(), "repo", "").unwrap();
         let contents = load_contents(temp.path());

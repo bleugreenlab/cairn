@@ -1,12 +1,3 @@
-//! The route side of a decision node: the answer fields a decision makes
-//! known to everything below it, and the resolution of a declared option
-//! source into ordinary options before the question is asked.
-//!
-//! No decision type is defined here. The node, its questions, the answers and
-//! the threshold rules are `cairn_domain::decision`'s; this module only turns
-//! them into the flat `answers.<question>.<field>` keys the clause language
-//! and argument bindings read.
-
 use std::collections::BTreeMap;
 
 use cairn_uri::{parse_uri, CairnResource};
@@ -20,7 +11,6 @@ use crate::models::decision::{
 };
 use crate::orchestrator::{DecisionDiagnostic, DecisionFailure, NamedDecision, Orchestrator};
 
-/// What became of one question, the five values of `answers.<q>.outcome`.
 pub const OUTCOMES: &[&str] = &[
     "admitted",
     "below_threshold",
@@ -29,47 +19,32 @@ pub const OUTCOMES: &[&str] = &[
     "failed",
 ];
 
-/// The values of `answers.<q>.measuredBy`.
 pub const MEASURED_BY: &[&str] = &["native", "logprobs"];
 
-/// How many digest characters an option's `revision` carries.
 const REVISION_CHARS: usize = 12;
 
-/// The values an answer field can hold, which is what an edge clause over it
-/// is checked against.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnswerValues {
-    /// A number; the only kind a comparison operator applies to.
     Number,
     Bool,
-    /// One of a closed set of strings.
     Closed(Vec<String>),
-    /// Any string: a sourced question's option values, known only once the
-    /// source is resolved at fire time.
     Any,
 }
 
-/// One `answers.<question>.<field>` key a decision makes known.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnswerField {
-    /// The whole key, `answers.<question>.<field>`.
     pub key: String,
     pub values: AnswerValues,
-    /// Whether the field holds a list (`picks`, `addresses`).
     pub list: bool,
-    /// Whether a message sink can deliver to the field's values.
     pub address: bool,
 }
 
-/// `answers.<question>.<rest>` as its question and the rest, when `key` is an
-/// answer key at all.
 pub fn split_answer_key(key: &str) -> Option<(&str, &str)> {
     key.strip_prefix(ANSWERS_PREFIX)?
         .split_once('.')
         .filter(|(question, rest)| !question.is_empty() && !rest.is_empty())
 }
 
-/// Whether a value is an address a message sink can deliver to.
 pub(crate) fn is_message_target(value: &str) -> bool {
     parse_uri(value).is_some_and(|resource| {
         matches!(
@@ -86,9 +61,6 @@ fn choice_options(question: &DecisionQuestion) -> Option<&[DecisionOption]> {
     }
 }
 
-/// Every answer field one question makes known, in a stable order. A
-/// sourced choice's probabilities are listed as `probability.*`: its option
-/// values are not known until the source resolves.
 pub fn answer_vocabulary(question: &DecisionQuestion) -> Vec<AnswerField> {
     let key = |rest: &str| format!("{ANSWERS_PREFIX}{}.{rest}", question.name);
     let closed =
@@ -145,7 +117,6 @@ pub fn answer_vocabulary(question: &DecisionQuestion) -> Vec<AnswerField> {
     fields
 }
 
-/// The answer field `rest` names on `question`, or why it names none.
 pub fn answer_field(question: &DecisionQuestion, rest: &str) -> Result<AnswerField, String> {
     let vocabulary = answer_vocabulary(question);
     let prefix = format!("{ANSWERS_PREFIX}{}.", question.name);
@@ -181,9 +152,6 @@ pub fn answer_field(question: &DecisionQuestion, rest: &str) -> Result<AnswerFie
     ))
 }
 
-/// Whether `value` is a legal right-hand side for `field` in a clause.
-/// Comparison operators apply to numbers only; a closed set admits only its
-/// own values.
 pub fn check_clause_value(field: &AnswerField, value: &Value) -> Result<(), String> {
     let key = &field.key;
     if let Value::Object(_) = value {
@@ -225,8 +193,6 @@ pub fn check_clause_value(field: &AnswerField, value: &Value) -> Result<(), Stri
     Ok(())
 }
 
-/// What became of one question on one firing: the five-valued outcome and
-/// everything the answer reported, before it is flattened into fields.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionOutcome {
@@ -250,7 +216,6 @@ pub struct QuestionOutcome {
     pub probabilities: Vec<(String, f64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
-    /// Why nothing was admitted, when nothing was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -275,8 +240,6 @@ impl QuestionOutcome {
     }
 }
 
-/// Each asked question's outcome, in question order. A node-level failure
-/// is every question's outcome; a question the reply left out failed.
 pub(crate) fn outcomes(
     asked: &DecisionNode,
     result: &Result<Decision, DecisionFailure>,
@@ -420,8 +383,6 @@ fn question_outcome(
     }
 }
 
-/// The flat `answers.<question>.<field>` keys the outcomes make known to
-/// every node a decision dominates.
 pub fn answer_fields(outcomes: &[QuestionOutcome]) -> BTreeMap<String, Value> {
     let mut fields = BTreeMap::new();
     for outcome in outcomes {
@@ -459,7 +420,6 @@ pub fn answer_fields(outcomes: &[QuestionOutcome]) -> BTreeMap<String, Value> {
     fields
 }
 
-/// The outcomes keyed by question, as a trace or a journal row shows them.
 pub fn summary(outcomes: &[QuestionOutcome]) -> Value {
     Value::Object(
         outcomes
@@ -474,8 +434,6 @@ pub fn summary(outcomes: &[QuestionOutcome]) -> Value {
     )
 }
 
-/// The first [`REVISION_CHARS`] hex characters of the SHA-256 of `text`: a
-/// version that changes exactly when the text does.
 pub fn revision(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest
@@ -503,7 +461,6 @@ impl UnroutableThread {
     }
 }
 
-/// Why a thread cannot own routed work, if it is not active with a non-empty charter.
 pub fn unroutable_reason(thread: &crate::models::Thread) -> Option<UnroutableThread> {
     if thread.status != crate::models::ThreadStatus::Active {
         Some(UnroutableThread::Closed)
@@ -518,10 +475,6 @@ pub fn unroutable_reason(thread: &crate::models::Thread) -> Option<UnroutableThr
     }
 }
 
-/// The chartered threads of a project as choice options: every active thread
-/// with a non-empty jurisdiction, by name, each carrying its jurisdiction as
-/// the description, its URI as the address, and the jurisdiction's digest as
-/// the revision.
 pub fn chartered_options(
     project_key: &str,
     threads: &[crate::models::Thread],
@@ -546,10 +499,6 @@ pub fn chartered_options(
     options
 }
 
-/// `authored` with every declared option source resolved into ordinary
-/// options against `project_id`'s threads, so the facet receives a literal
-/// question. A source that cannot resolve (no project, or no chartered
-/// thread) is unanswerable as configured.
 pub(crate) async fn resolve_sources(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -615,13 +564,6 @@ async fn chartered_threads(
     Ok(chartered_options(&key, &threads))
 }
 
-/// A route's decision nodes as their capability is measured: option sources
-/// resolved against `project_id` when one is in scope. A source that cannot
-/// resolve here (no project yet, or no chartered thread) is measured with
-/// stand-in options instead, with a note when there is a project to say why:
-/// whether any offer serves `decide` and whether the node's `models` resolve
-/// do not depend on the option values, so those still block the save, while
-/// the real options are resolved again, and journaled, on every firing.
 async fn measured_decisions(
     orch: &Orchestrator,
     definition: &RouteDefinition,
@@ -663,9 +605,6 @@ async fn measured_decisions(
     (measured, notes)
 }
 
-/// `decision` with each sourced choice given placeholder options in place of
-/// its source: as many as its `topK` admits, and never fewer than two, so the
-/// question stays a well-formed choice.
 fn with_stand_in_options(decision: &DecisionNode) -> DecisionNode {
     let mut asked = decision.clone();
     for question in &mut asked.questions {
@@ -698,9 +637,6 @@ fn named(measured: &[(String, String, DecisionNode)]) -> Vec<NamedDecision<'_>> 
         .collect()
 }
 
-/// Where each of a route's decision nodes stands, from what is already known
-/// about the catalog: the editor's Incomplete-panel report. No provider is
-/// asked.
 pub async fn route_decision_diagnostics(
     orch: &Orchestrator,
     definition: &RouteDefinition,
@@ -711,10 +647,6 @@ pub async fn route_decision_diagnostics(
     notes
 }
 
-/// Refuse a route whose decision nodes nothing in scope can answer, naming
-/// the node and the fixes. Called where a route is authored, never where one
-/// is loaded: a shipped decision route still loads on an install with no
-/// decide offer, and its firings journal `unanswerable`.
 pub async fn refuse_unanswerable_decisions(
     orch: &Orchestrator,
     definition: &RouteDefinition,
@@ -725,7 +657,6 @@ pub async fn refuse_unanswerable_decisions(
         return Ok(());
     }
     let (orch, project_id) = (orch.clone(), project_id.map(str::to_owned));
-    // Selection may probe an unconfirmed chat logprobs offer, which blocks.
     let problems = tokio::task::spawn_blocking(move || {
         orch.named_decision_problems(&named(&measured), project_id.as_deref())
     })
@@ -737,17 +668,12 @@ pub async fn refuse_unanswerable_decisions(
     }
 }
 
-/// One decision node's run on one firing: the questions as asked (sources
-/// resolved) and what came of asking them.
 #[derive(Debug, Clone)]
 pub(crate) struct DecisionRun {
     pub asked: DecisionNode,
     pub result: Result<Decision, DecisionFailure>,
 }
 
-/// Resolve `authored`'s sources and ask it about `input` through the
-/// orchestrator's one decide path, the recipe consumer's selection, probe
-/// and observation included.
 pub(crate) async fn run(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -871,9 +797,7 @@ mod tests {
 
     #[test]
     fn presentation_top_k_matches_revisions_and_probabilities_by_value() {
-        // A 0.61 runner-up over two options has chance-normalized confidence 0.22.
         let asked = node(presentation_choice(2), Some(0.2));
-        // Option declaration, probability report and admitted rank deliberately differ.
         let result = presentation_answer(&[("execution", 0.61), ("devops", 0.82)], 0.82);
         let fields = assert_presentation_parity(&asked, &result);
         assert_eq!(
@@ -1062,7 +986,6 @@ mod tests {
             fields["answers.target.probability.cairn://p/cairn/12"],
             json!(0.1)
         );
-        // Every key the fields carry is one the vocabulary declares.
         let vocabulary = answer_vocabulary(&asked.questions[0]);
         for key in fields.keys() {
             let (_, rest) = split_answer_key(key).unwrap();
@@ -1151,9 +1074,6 @@ mod tests {
         assert_ne!(revision("How it ships."), revision("How it ships!"));
     }
 
-    /// The operator-ruled refusal belongs at authoring time: with no offer
-    /// serving `decide`, saving the route is refused and the editor's report
-    /// blocks with the facet's no-offer text.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_route_decision_nothing_can_answer_is_refused_and_diagnosed() {
         let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
@@ -1176,9 +1096,6 @@ mod tests {
         assert!(diagnostic.blocking);
         assert_eq!(diagnostic.node_id, "pick");
 
-        // A sourced question with no project in scope resolves its options
-        // per firing, but whether anything serves `decide` does not depend on
-        // them: a workspace-scoped chartered-threads route is refused too.
         let sourced =
             crate::routes::parse_definition(crate::routes::definition::FIXTURE_B, &registry)
                 .unwrap();
