@@ -1615,6 +1615,19 @@ pub async fn settle_run_batch(
                             integration,
                             ..
                         } => {
+                            if patch_unavailable.is_none() {
+                                if let Some((run, db)) = routed.as_ref() {
+                                    crate::routes::file_changes::record_file_changes(
+                                        orch,
+                                        db.clone(),
+                                        &run.job_id,
+                                        &crate::routes::file_changes::file_changes_from_patch(
+                                            &patch,
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
                             let rungs = climb_landing_rungs(
                                 orch,
                                 &LandingRungs {

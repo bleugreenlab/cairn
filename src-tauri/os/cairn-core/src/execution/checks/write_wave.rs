@@ -2877,6 +2877,17 @@ async fn fold_fixer_delta(
         "worktree-changed",
         serde_json::json!({"path": fold.cwd, "source": "write-check-fix"}),
     );
+    if let Ok(db) =
+        cairn_core_base::routing::owning_db_for_job(&orch.db, &fold.run_context.job_id).await
+    {
+        crate::routes::file_changes::record_file_changes(
+            orch,
+            db,
+            &fold.run_context.job_id,
+            &crate::routes::file_changes::file_changes_from_patch(&published.patch),
+        )
+        .await;
+    }
     let _ = orch.services.emitter.emit(
         "db-change",
         crate::notify::check_result_cache_db_change(

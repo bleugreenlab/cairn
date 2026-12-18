@@ -6,14 +6,13 @@ use cairn_core::internal::callback::write_report::{
     IndexedFailure, IndexedResult, TargetHash,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::routes::file_changes::{spawn_file_changed_mint, RecordedFileChange};
+use cairn_core::routes::file_changes::{record_file_changes, FileChangeInput};
 use cairn_core_base::git::diff::PatchEnvelopeFileChange;
 use cairn_core_base::git::file_targets::{
     did_you_mean_block, normalize_change_target, resolve_change_target, resolve_logical_file_target,
 };
 use cairn_core_base::storage::RowExt;
 use cairn_core_base::text_edits::text_match;
-use cairn_db::turso::params;
 use cairn_vcs::PublicationIdentity;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -310,55 +309,6 @@ async fn get_agent_commit_prefix_async(
     }
 }
 
-async fn record_file_change_for_job(
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
-    job_id: &str,
-    file_path: &str,
-    status: &str,
-    additions: i32,
-    deletions: i32,
-    previous_path: Option<&str>,
-) -> Result<String, String> {
-    let job_id = job_id.to_string();
-    let file_path = file_path.to_string();
-    let status = status.to_string();
-    let previous_path = previous_path.map(str::to_string);
-    let id = uuid::Uuid::new_v4().to_string();
-    db.write(|conn| {
-        let id = id.clone();
-        let job_id = job_id.clone();
-        let file_path = file_path.clone();
-        let status = status.clone();
-        let previous_path = previous_path.clone();
-        Box::pin(async move {
-            let now = chrono::Utc::now().timestamp() as i32;
-            conn.execute(
-                "
-                INSERT INTO file_changes (
-                    id, job_id, file_path, status, additions, deletions, previous_path, created_at
-                )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                ",
-                params![
-                    id.as_str(),
-                    job_id.as_str(),
-                    file_path.as_str(),
-                    status.as_str(),
-                    additions,
-                    deletions,
-                    previous_path.as_deref(),
-                    now
-                ],
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(id)
-}
-
 pub(super) fn reverted_file_changes(
     resolution: &cairn_core::internal::runs::branch::BranchResolution,
     landed_head: &str,
@@ -399,39 +349,13 @@ pub(super) fn reverted_file_changes(
         .collect()
 }
 
-pub(crate) async fn record_agent_file_change(
+pub(crate) async fn record_agent_file_changes(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    file_path: &str,
-    status: &str,
-    additions: i32,
-    deletions: i32,
-    previous_path: Option<&str>,
+    changes: &[FileChangeInput],
 ) -> Result<(), String> {
     let (context, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
-    let id = record_file_change_for_job(
-        db.clone(),
-        &context.job_id,
-        file_path,
-        status,
-        additions,
-        deletions,
-        previous_path,
-    )
-    .await?;
-    spawn_file_changed_mint(
-        orch,
-        db,
-        RecordedFileChange {
-            id,
-            job_id: context.job_id,
-            path: file_path.to_string(),
-            previous_path: previous_path.map(str::to_owned),
-            status: status.to_string(),
-            additions,
-            deletions,
-        },
-    );
+    record_file_changes(orch, db, &context.job_id, changes).await;
     Ok(())
 }
 

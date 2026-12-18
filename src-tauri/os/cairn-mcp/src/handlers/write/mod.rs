@@ -11,7 +11,7 @@ mod workspace_store;
 
 use self::file_mutations::{
     apply_logical_file_batch, apply_prepared_logical, finalize_file_commit,
-    record_agent_file_change, reverted_file_changes, CommitOutcome, FileBatchSuccess,
+    record_agent_file_changes, reverted_file_changes, CommitOutcome, FileBatchSuccess,
 };
 use self::preview::{handle_apply_change, preview_change};
 use cairn_common::authorization::AuthorityRequest;
@@ -3228,20 +3228,18 @@ async fn handle_write_attempt(
                 .and_then(|report| report.sha.as_ref())
                 .is_some()
             {
-                for change in &recorded_changes {
-                    if let Err(error) = record_agent_file_change(
-                        orch,
-                        request,
-                        &change.path,
-                        change.status,
-                        change.additions,
-                        change.deletions,
-                        None,
-                    )
-                    .await
-                    {
-                        log::warn!("Failed to record file change: {error}");
-                    }
+                let inputs: Vec<_> = recorded_changes
+                    .iter()
+                    .map(|change| cairn_core::routes::file_changes::FileChangeInput {
+                        path: change.path.clone(),
+                        previous_path: None,
+                        status: change.status.to_string(),
+                        additions: change.additions,
+                        deletions: change.deletions,
+                    })
+                    .collect();
+                if let Err(error) = record_agent_file_changes(orch, request, &inputs).await {
+                    log::warn!("Failed to record file changes: {error}");
                 }
             }
 

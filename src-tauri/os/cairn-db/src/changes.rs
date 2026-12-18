@@ -501,6 +501,17 @@ fn job_row_db_change(
     Value::Object(payload)
 }
 
+pub async fn file_changes_db_change_for_job(db: &LocalDb, job_id: &str, action: &str) -> Value {
+    let scope = load_job_scope(db, job_id).await;
+    job_row_db_change(
+        "file_changes",
+        action,
+        "jobId",
+        Some(job_id),
+        scope.as_ref(),
+    )
+}
+
 pub fn prompt_db_change(action: &str, prompt_id: Option<&str>, scope: &JobScope) -> Value {
     job_row_db_change("prompts", action, "promptId", prompt_id, Some(scope))
 }

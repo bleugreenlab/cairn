@@ -252,6 +252,135 @@ pub mod slot_publication_testing {
     #[cfg(test)]
     #[tokio::test]
     #[serial_test::serial(jj)]
+    async fn a_committed_run_records_its_landed_files_for_the_node() {
+        let Some(fx) = straddle(
+            None,
+            &[("mine.rs", "the batch's work\n"), ("added.rs", "new\n")],
+        )
+        .await
+        else {
+            eprintln!("skipping a_committed_run_records_its_landed_files: jj not resolvable");
+            return;
+        };
+        let emitted =
+            std::sync::Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
+        let orch = orchestrator_with_services(
+            &fx,
+            cairn_core::surface_testing::surface_ports(),
+            cairn_core_base::services::testing::TestServicesBuilder::new()
+                .with_emitter(emitted.clone())
+                .build(),
+        )
+        .await;
+        seed_publisher_agent(&orch).await;
+        let batch = bind_adoptable_batch(
+            &orch,
+            &fx,
+            "run-feature",
+            FEATURE_JOB,
+            "22345678-1234-1234-1234-123456789abc",
+        )
+        .await;
+        let items = serde_json::json!([{
+            "header": "edit", "body": "", "succeeded": true, "suspended": false,
+            "exitCode": 0, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1
+        }]);
+        let settled = cairn_core::internal::runs::batches::settlement::testing::settle_routed_result(
+            &orch,
+            &batch.id,
+            &batch.persisted,
+            1,
+            CellOutcome::Completed {
+                request_id: batch.id.clone(),
+                attempt_id: batch.attempt.clone(),
+                exit_code: Some(0),
+                output: items.to_string(),
+                timed_out: false,
+                metadata: serde_json::from_value(serde_json::json!({
+                    "slotId": "home", "cellEpoch": 7, "startedAtUnixMs": 1, "finishedAtUnixMs": 2
+                }))
+                .unwrap(),
+                mutation_delta: Some(Box::new(cairn_common::executor_protocol::MutationDelta {
+                    base_commit: batch.base.clone(),
+                    delta_commit: fx.delta.delta_commit.clone(),
+                    upload_receipt: None,
+                })),
+                sandbox_denials: Vec::new(),
+                tracked_modifications: None,
+                node_scratch: None,
+            },
+        )
+        .await;
+        let text = settled_envelope(settled);
+        let landed = fx.bookmark();
+        assert!(
+            text.contains(&format!("Committed changes ({landed}) +2/-1")),
+            "{text}"
+        );
+
+        let rows = orch
+            .db
+            .local
+            .read(|conn| {
+                Box::pin(async move {
+                    let mut rows = conn
+                        .query(
+                            "SELECT file_path, status, additions, deletions FROM file_changes
+                             WHERE job_id = ?1 ORDER BY file_path",
+                            (FEATURE_JOB,),
+                        )
+                        .await?;
+                    let mut out = Vec::new();
+                    while let Some(row) = rows.next().await? {
+                        out.push((row.text(0)?, row.text(1)?, row.opt_i64(2)?, row.opt_i64(3)?));
+                    }
+                    Ok(out)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "added.rs".to_string(),
+                    "added".to_string(),
+                    Some(1),
+                    Some(0)
+                ),
+                (
+                    "mine.rs".to_string(),
+                    "modified".to_string(),
+                    Some(1),
+                    Some(1)
+                ),
+            ]
+        );
+        let expected = serde_json::json!({"filesChanged": 2, "additions": 2, "deletions": 1});
+        let summaries = cairn_core_base::diff::execution_change_summaries(&orch.db.local, "exec-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&summaries[FEATURE_JOB]).unwrap(),
+            expected
+        );
+        let node = cairn_core_base::diff::node_change_summary(&orch.db.local, FEATURE_JOB)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(&node).unwrap(), expected);
+        let announced: Vec<_> = emitted
+            .events_named("db-change")
+            .into_iter()
+            .filter(|payload| payload["table"] == "file_changes")
+            .collect();
+        assert_eq!(announced.len(), 1, "{announced:?}");
+        assert_eq!(announced[0]["jobId"], FEATURE_JOB);
+        assert_eq!(announced[0]["executionId"], "exec-1");
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    #[serial_test::serial(jj)]
     async fn a_failed_committing_batch_publishes_its_edits_and_reports_both() {
         use cairn_core_base::git::commit_report::run_commit_sha;
 

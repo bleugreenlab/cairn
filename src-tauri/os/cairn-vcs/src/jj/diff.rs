@@ -134,13 +134,14 @@ pub fn parse_changed_lines(diff: &str) -> Vec<(String, Vec<(u32, u32)>)> {
         }
         if !in_hunk {
             if let Some(p) = line.strip_prefix("+++ ") {
+                let p = p.strip_suffix('\t').unwrap_or(p);
                 if p == "/dev/null" {
                     *deleted = true;
                 } else {
                     *path = Some(strip_diff_prefix(p));
                 }
             } else if let Some(p) = line.strip_prefix("rename to ") {
-                *path = Some(unquote_diff_path(p));
+                *path = Some(decode_diff_path(p));
             }
             continue;
         }
@@ -193,21 +194,23 @@ pub fn parse_git_diff(diff: &str) -> Vec<GraphFileChange> {
         }
         if let Some(p) = line.strip_prefix("rename from ") {
             b.renamed = true;
-            b.old_path = Some(unquote_diff_path(p));
+            b.old_path = Some(decode_diff_path(p));
         } else if let Some(p) = line.strip_prefix("rename to ") {
             b.renamed = true;
-            b.new_path = Some(unquote_diff_path(p));
+            b.new_path = Some(decode_diff_path(p));
         } else if line.starts_with("new file mode") {
             b.added = true;
         } else if line.starts_with("deleted file mode") {
             b.deleted = true;
         } else if let Some(p) = line.strip_prefix("--- ") {
+            let p = p.strip_suffix('\t').unwrap_or(p);
             if p == "/dev/null" {
                 b.added = true;
             } else {
                 b.old_path = Some(strip_diff_prefix(p));
             }
         } else if let Some(p) = line.strip_prefix("+++ ") {
+            let p = p.strip_suffix('\t').unwrap_or(p);
             if p == "/dev/null" {
                 b.deleted = true;
             } else {
@@ -282,6 +285,9 @@ impl DiffBlock {
 }
 
 fn parse_diff_header_paths(header: &str) -> (Option<String>, Option<String>) {
+    if let Some(path) = same_path_header(header) {
+        return (Some(path.clone()), Some(path));
+    }
     let tokens: Vec<&str> = header.split_whitespace().collect();
     if tokens.len() == 2 {
         (
@@ -293,19 +299,74 @@ fn parse_diff_header_paths(header: &str) -> (Option<String>, Option<String>) {
     }
 }
 
-fn strip_diff_prefix(path: &str) -> String {
-    let path = path
-        .strip_prefix("a/")
-        .or_else(|| path.strip_prefix("b/"))
-        .unwrap_or(path);
-    unquote_diff_path(path)
+fn same_path_header(header: &str) -> Option<String> {
+    let mid = header.len() / 2;
+    if header.len().is_multiple_of(2)
+        || !header.is_char_boundary(mid)
+        || header.as_bytes()[mid] != b' '
+    {
+        return None;
+    }
+    let side = |half: &str| {
+        let half = decode_diff_path(half);
+        half.strip_prefix("a/")
+            .or_else(|| half.strip_prefix("b/"))
+            .map(str::to_string)
+    };
+    let old = side(&header[..mid])?;
+    (side(&header[mid + 1..])? == old).then_some(old)
 }
 
-fn unquote_diff_path(path: &str) -> String {
-    let trimmed = path.trim();
-    trimmed
+fn strip_diff_prefix(path: &str) -> String {
+    let path = decode_diff_path(path);
+    if let Some(stripped) = path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")) {
+        return stripped.to_string();
+    }
+    path
+}
+
+fn decode_diff_path(raw: &str) -> String {
+    let Some(inner) = raw
         .strip_prefix('"')
-        .and_then(|p| p.strip_suffix('"'))
-        .unwrap_or(trimmed)
-        .to_string()
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return raw.to_string();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut rest = inner.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        let Some((&escape, tail)) = rest.split_first() else {
+            bytes.push(b'\\');
+            break;
+        };
+        rest = tail;
+        bytes.push(match escape {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 0x0b,
+            b'0'..=b'7' => {
+                let digits = rest
+                    .iter()
+                    .take(2)
+                    .take_while(|digit| (b'0'..=b'7').contains(*digit))
+                    .count();
+                let value = std::iter::once(escape)
+                    .chain(rest[..digits].iter().copied())
+                    .fold(0u32, |acc, digit| acc * 8 + u32::from(digit - b'0'));
+                rest = &rest[digits..];
+                value as u8
+            }
+            other => other,
+        });
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }

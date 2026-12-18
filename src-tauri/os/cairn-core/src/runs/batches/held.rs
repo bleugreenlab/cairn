@@ -480,6 +480,7 @@ pub struct LandedHeld {
     /// publication obligation still has to be discharged: local content
     /// equality says nothing about the remote.
     already: bool,
+    published_onto: Option<String>,
 }
 
 /// Whether a drain moved the branch.
@@ -597,7 +598,12 @@ pub async fn drain_held_publications(
         )
         .await
         {
-            Ok(SlotPublicationOutcome::Published { landed, export, .. }) => {
+            Ok(SlotPublicationOutcome::Published {
+                landed,
+                export,
+                published_onto,
+                ..
+            }) => {
                 record_landed_here(&orch.db.local, &row.attempt_id, &landed.head).await;
                 release_ref(&row).await;
                 head = landed.head.clone();
@@ -606,6 +612,7 @@ pub async fn drain_held_publications(
                     head: landed.head,
                     export,
                     already: false,
+                    published_onto: Some(published_onto),
                 })));
             }
             // Only a keyed re-drive asks for this; a held row carries no key.
@@ -617,6 +624,7 @@ pub async fn drain_held_publications(
                     head,
                     export,
                     already: true,
+                    published_onto: None,
                 })));
             }
             // Already on the branch here, perhaps landed by a drain that never
@@ -630,6 +638,7 @@ pub async fn drain_held_publications(
                     head: carried,
                     export: Ok(()),
                     already: true,
+                    published_onto: None,
                 })));
             }
             Err(PublishFailure::Conflicted { head: at, paths }) => {
@@ -868,6 +877,7 @@ async fn settle_landed(
         head,
         export,
         already,
+        published_onto,
     } = landed;
     let db = match row.job_id.as_deref() {
         Some(job_id) => cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
@@ -875,6 +885,30 @@ async fn settle_landed(
             .ok(),
         None => None,
     };
+    if let (Some(onto), Some(job_id), Some(db)) = (
+        published_onto.as_deref(),
+        row.job_id.as_deref(),
+        db.as_ref(),
+    ) {
+        match crate::runs::publication::git_output(
+            &row.repository_path,
+            &["diff", "--no-ext-diff", "--binary", onto, &head],
+            "capture republished held delta patch",
+        ) {
+            Ok(patch) => {
+                crate::routes::file_changes::record_file_changes(
+                    orch,
+                    db.clone(),
+                    job_id,
+                    &crate::routes::file_changes::file_changes_from_patch(&patch),
+                )
+                .await;
+            }
+            Err(error) => {
+                log::warn!("held commit {head} for job {job_id} landed without file stats: {error}")
+            }
+        }
+    }
     let report = climb_landing_rungs(
         orch,
         &LandingRungs {

@@ -3,7 +3,7 @@
 use crate::merge_requests::context::db_error;
 use crate::merge_requests::landing_journal::PublishedLanding;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, NodeDiffFile};
+use cairn_core_base::storage::{LocalDb, NodeDiffFile, RowExt};
 use cairn_db::turso::params;
 use std::path::Path;
 use uuid::Uuid;
@@ -122,7 +122,7 @@ pub async fn capture_landed_files(
         Ok(()) => {
             let _ = orch.services.emitter.emit(
                 "db-change",
-                serde_json::json!({"table": "file_changes", "action": "insert"}),
+                crate::notify::file_changes_db_change_for_job(db, &job_id, "insert").await,
             );
             log::info!(
                 "Stored {} file changes for job {job_id} from {base}..{tip}",
@@ -142,9 +142,6 @@ struct LandedFileRow {
     previous_path: Option<String>,
 }
 
-/// Store a merged change's rows for issue history tracking, one per path,
-/// replacing what the job already recorded for that path. A binary file has
-/// no line counts, so its `additions` and `deletions` are NULL.
 async fn store_file_changes(
     db: &LocalDb,
     job_id: &str,
@@ -177,50 +174,38 @@ async fn store_file_changes(
             {
                 let mut rows = conn
                     .query(
-                        "SELECT id
-                         FROM file_changes
-                         WHERE job_id = ?1 AND file_path = ?2
-                         LIMIT 1",
+                        "SELECT MIN(created_at) FROM file_changes WHERE job_id = ?1 AND file_path = ?2",
                         params![job_id.as_str(), path.as_str()],
                     )
                     .await?;
-                let existing_id = cairn_core_base::storage::next_text(&mut rows, 0).await?;
+                let first_recorded = match rows.next().await? {
+                    Some(row) => row.opt_i64(0)?,
+                    None => None,
+                };
                 drop(rows);
-
-                if let Some(existing_id) = existing_id {
-                    conn.execute(
-                        "UPDATE file_changes
-                         SET status = ?1, additions = ?2, deletions = ?3, previous_path = ?4
-                         WHERE id = ?5",
-                        params![
-                            status.as_str(),
-                            additions,
-                            deletions,
-                            previous_path.as_deref(),
-                            existing_id.as_str()
-                        ],
-                    )
-                    .await?;
-                } else {
-                    let id = Uuid::new_v4().to_string();
-                    conn.execute(
-                        "INSERT INTO file_changes (
-                            id, job_id, file_path, status, additions, deletions,
-                            previous_path, created_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![
-                            id.as_str(),
-                            job_id.as_str(),
-                            path.as_str(),
-                            status.as_str(),
-                            additions,
-                            deletions,
-                            previous_path.as_deref(),
-                            now
-                        ],
-                    )
-                    .await?;
-                }
+                conn.execute(
+                    "DELETE FROM file_changes WHERE job_id = ?1 AND file_path = ?2",
+                    params![job_id.as_str(), path.as_str()],
+                )
+                .await?;
+                let id = Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT INTO file_changes (
+                        id, job_id, file_path, status, additions, deletions,
+                        previous_path, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        id.as_str(),
+                        job_id.as_str(),
+                        path.as_str(),
+                        status.as_str(),
+                        additions,
+                        deletions,
+                        previous_path.as_deref(),
+                        first_recorded.unwrap_or(now)
+                    ],
+                )
+                .await?;
             }
 
             Ok(())
@@ -234,7 +219,6 @@ async fn store_file_changes(
 mod tests {
     use super::*;
     use crate::merge_requests::testing::merge_journal_test_db;
-    use cairn_core_base::storage::RowExt;
 
     fn git(repo: &Path, args: &[&str]) -> String {
         let output = crate::env::git()
@@ -282,6 +266,15 @@ mod tests {
         )
         .await
         .unwrap();
+        for id in ["write-1", "write-2"] {
+            db.execute(
+                "INSERT INTO file_changes (id, job_id, file_path, status, additions, deletions, created_at)
+                 VALUES (?1, 'job', 'a.txt', 'modified', 5, 3, 1)",
+                (id,),
+            )
+            .await
+            .unwrap();
+        }
         store_file_changes(&db, "job", &files).await.unwrap();
         store_file_changes(&db, "job", &files).await.unwrap();
 
@@ -290,14 +283,20 @@ mod tests {
                 Box::pin(async move {
                     let mut rows = conn
                         .query(
-                            "SELECT file_path, status, additions, deletions
+                            "SELECT file_path, status, additions, deletions, created_at = 1
                              FROM file_changes WHERE job_id = 'job' ORDER BY file_path",
                             (),
                         )
                         .await?;
                     let mut out = Vec::new();
                     while let Some(row) = rows.next().await? {
-                        out.push((row.text(0)?, row.text(1)?, row.opt_i64(2)?, row.opt_i64(3)?));
+                        out.push((
+                            row.text(0)?,
+                            row.text(1)?,
+                            row.opt_i64(2)?,
+                            row.opt_i64(3)?,
+                            row.i64(4)? == 1,
+                        ));
                     }
                     Ok(out)
                 })
@@ -307,10 +306,11 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                ("a.txt".into(), "modified".into(), Some(1), Some(1)),
-                ("logo.bin".into(), "added".into(), None, None),
+                ("a.txt".into(), "modified".into(), Some(1), Some(1), true),
+                ("logo.bin".into(), "added".into(), None, None, false),
             ],
-            "one row per path, and a binary file carries no line counts"
+            "one row per path replacing every earlier row for it and keeping when it was first \
+             recorded, and a binary file carries no line counts"
         );
     }
 }
