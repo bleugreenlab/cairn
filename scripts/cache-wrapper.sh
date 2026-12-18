@@ -64,7 +64,7 @@ sanitize_sccache_tempdir() {
   # when the server transport is TCP. Keep that rendezvous path safely short and
   # live: long-lived runners can inherit a managed build slot's TMPDIR after the
   # slot and its scratch directory have been released.
-  if [ -n "${TMPDIR:-}" ] && { [ ${#TMPDIR} -gt 80 ] || [ ! -d "$TMPDIR" ]; } && stable_tempdir_writable; then
+  if [ -n "${TMPDIR:-}" ] && { [ ${#TMPDIR} -gt 80 ] || [ ! -d "$TMPDIR" ]; } && stable_tempdir_usable; then
     use_stable_tempdir
   fi
 }
@@ -74,12 +74,25 @@ sanitize_sccache_tempdir() {
 # their own in for /tmp.
 STABLE_TMPDIR="${CACHE_WRAPPER_STABLE_TMPDIR:-/tmp}"
 
-# Whether this process can create a file in the stable temp directory. A fenced
-# spawn sees the host's /tmp but may not write it (docs/worktree-fence.md), so
-# there the fallback would trade a compile that works for one that is refused:
-# keep the TMPDIR Cairn granted instead.
-stable_tempdir_writable() {
-  [ -d "$STABLE_TMPDIR" ] || return 1
+stable_tempdir_usable() {
+  local stable inherited runner
+  stable=$(cd -P -- "$STABLE_TMPDIR" 2>/dev/null && pwd -P) || return 1
+  if sccache_tempdir_is_ephemeral "$STABLE_TMPDIR" || sccache_tempdir_is_ephemeral "$stable"; then
+    return 1
+  fi
+  if [ -n "${TMPDIR:-}" ]; then
+    if ! inherited=$(cd -P -- "$TMPDIR" 2>/dev/null && pwd -P); then
+      case "$TMPDIR" in
+        /*) inherited=${TMPDIR%/} ;;
+        *) inherited=$(pwd -P)/${TMPDIR%/} ;;
+      esac
+    fi
+    case "$stable/" in "$inherited/"*) return 1 ;; esac
+  fi
+  if [ -n "${RUNNER_TEMP:-}" ]; then
+    runner=$(cd -P -- "$RUNNER_TEMP" 2>/dev/null && pwd -P) || runner=${RUNNER_TEMP%/}
+    case "$stable/" in "$runner/"*) return 1 ;; esac
+  fi
   probe=$(mktemp "$STABLE_TMPDIR/.cache-wrapper-probe.XXXXXX" 2>/dev/null) || return 1
   rm -f "$probe"
 }
@@ -91,33 +104,26 @@ use_stable_tempdir() {
   export TMPDIR TMP TEMP
 }
 
-# Whether TMPDIR belongs to a scope that gets reclaimed: an executor build
-# cell's scratch directory, or a per-job scratch directory. Both live inside a
-# Cairn home, and the glob spans every one of them -- `.cairn`, `.cairn-dev`,
-# and a dev instance's `.cairn-dev-<key>` -- because a directory reclaimed under
-# one is exactly as fatal to a daemon that outlives it as under another.
 sccache_tempdir_is_ephemeral() {
-  case "${TMPDIR:-}" in
-    */.cairn*/build-slots/*) return 0 ;;
-    */.cairn*/scratch/*) return 0 ;;
+  if [ -n "${RUNNER_TEMP:-}" ]; then
+    case "${1%/}/" in "${RUNNER_TEMP%/}/"*) return 0 ;; esac
+  fi
+  case "/${1#/}/" in
+    */.cairn*/build-slots/* | */.cairn*/scratch/* | */.cairn*/tmp/* | */cairn-executor/tmp/* | \
+    */cairn-executor/build-slots/* | */cairn-cell-tmp-*/* | */cairn-rust-tests-*/* | */optimize-eval-*/*) return 0 ;;
     *) return 1 ;;
   esac
 }
 
+daemon_needs_stable_tempdir() {
+  [ -n "${TMPDIR:-}" ] || return 1
+  [ "${CAIRN_COMMAND_SUPERVISED:-}" = 1 ] || sccache_tempdir_is_ephemeral "$TMPDIR"
+}
+
 stabilize_daemon_tempdir() {
-  # A CLIENT may use an ephemeral temp directory safely: it outlives the compile.
-  # A SERVER may not. sccache's server keeps the TMPDIR it was launched with for
-  # its entire life and creates a temp directory there for every cache-miss
-  # compile it runs, on behalf of every build on the machine. So a server
-  # auto-started from within a build cell keeps pointing at that cell's scratch
-  # path long after the cell is reclaimed, and then kills every compile routed to
-  # it with `Failed to create temp dir` — a failure that surfaces in third-party
-  # crates and looks unrelated to whatever change is under test. Called only on
-  # the paths where sccache may start a server; the temp directory a client
-  # inherits is otherwise left alone.
-  if sccache_tempdir_is_ephemeral && stable_tempdir_writable; then
-    use_stable_tempdir
-  fi
+  daemon_needs_stable_tempdir || return 0
+  stable_tempdir_usable || return 1
+  use_stable_tempdir
 }
 
 # Whether cargo capped this compile's lints, which it does for every registry
@@ -315,7 +321,9 @@ if command -v sccache >/dev/null 2>&1; then
   # configuration at all. See docs/dev-instances.md.
   export SCCACHE_DIR
   sanitize_sccache_transport
-  sanitize_sccache_tempdir
+  if [ -n "${CAIRN_BUILD_SERVICE_CLIENT:-}${CAIRN_SANDBOXED:-}" ] || ! daemon_needs_stable_tempdir; then
+    sanitize_sccache_tempdir
+  fi
 
   # sccache REFUSES the call outright when CARGO_INCREMENTAL names anything but
   # 0 -- "incremental compilation is prohibited: Unset CARGO_INCREMENTAL to
@@ -389,7 +397,8 @@ if command -v sccache >/dev/null 2>&1; then
   # Neither: the developer's own checkout, or CI. Preserve the original behavior
   # — sccache may auto-start its own server here, which is safe because nothing
   # confines it and nothing supervises the port it uses.
-  stabilize_daemon_tempdir
+  # WHY: The compile client can auto-start a daemon even after a successful port probe.
+  stabilize_daemon_tempdir || exec "$@"
   # Start the server here, with its standard fds detached, rather than letting
   # the compile below auto-start it. run_sccache filters stderr through a
   # process substitution, and a server started by that compile inherits the
