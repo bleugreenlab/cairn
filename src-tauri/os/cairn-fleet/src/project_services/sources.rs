@@ -29,7 +29,6 @@ pub trait ServiceSourceHost: Send + Sync {
     ) -> Result<Arc<dyn ServiceSource>, String>;
 }
 
-/// Opens one owner's service packages.
 #[async_trait]
 pub trait SourceProvider: Send + Sync {
     async fn open(
@@ -39,7 +38,6 @@ pub trait SourceProvider: Send + Sync {
         owner: &ServiceOwner,
     ) -> Result<Arc<dyn ServiceSource>, String>;
 
-    /// Every installed pack's service source, by pack id.
     fn packs(&self, host: &dyn ServiceSourceHost) -> Vec<(String, Arc<dyn ServiceSource>)> {
         PackServiceSource::installed(host.config_dir())
             .into_iter()
@@ -53,8 +51,6 @@ pub trait SourceProvider: Send + Sync {
     }
 }
 
-/// The production sources: the project's selected committed configuration
-/// source, a thread's own store, or an installed pack.
 pub struct OwnerSources;
 
 #[async_trait]
@@ -80,14 +76,6 @@ pub trait ApplySourceHost: ServiceSourceHost + ServiceRestartHost + ScheduleHost
     async fn project_service_key(&self, project_id: &str) -> Result<String, String>;
 }
 
-/// Apply an owner's current source to every service it declares or this
-/// runner runs for it: the one place a source change becomes starts,
-/// replacements, and stops.
-///
-/// `deploy` names a service whose write this change is. A thread's write is
-/// its deploy, so that service starts if it is idle, whatever its start
-/// policy, unless it was stopped explicitly. A serving service is replaced
-/// either way.
 pub async fn apply(
     host: &impl ApplySourceHost,
     supervisor: &ServiceSupervisor,
@@ -130,7 +118,6 @@ pub async fn apply(
             return;
         }
     };
-    // (start policy, whether it schedules anything)
     let declared: HashMap<String, (StartPolicy, bool)> = listings
         .iter()
         .filter_map(|listing| {
@@ -143,8 +130,7 @@ pub async fn apply(
         })
         .collect();
     let db = host.project_schedule_db(project_id).await;
-    // A listing that failed to parse keeps its rows: an invalid declaration
-    // is not a removed one.
+    // WHY: Keep schedules for invalid declarations; a parse failure is not a removal.
     let listed: Vec<String> = listings.iter().map(|listing| listing.id.clone()).collect();
     if let Err(error) = match &db {
         Ok(db) => schedule::retain_services(db, project_id, owner, &listed).await,
@@ -169,7 +155,6 @@ pub async fn apply(
         let cell = supervisor.cell(project_id, &key, owner, &id);
         let _ops = cell.ops.lock().await;
         let Some((start, _)) = declared.get(&id).copied() else {
-            // Its rows went with `retain_services`; the task sees none and ends.
             schedule::wake_schedule((*host).clone(), &cell);
             let current = {
                 let mut state = cell.state.lock().unwrap();
@@ -259,8 +244,6 @@ pub async fn apply(
                 if wanted && !sticky && idle {
                     match boot(host, &cell, &package, reason).await {
                         Ok(incarnation) => install(host, &cell, incarnation),
-                        // Not left `starting`: nothing is, and the next call or
-                        // start reads the source again.
                         Err(error) => {
                             let mut state = cell.state.lock().unwrap();
                             if state.current.is_none() {

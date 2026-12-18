@@ -1,17 +1,3 @@
-//! Service declarations an installed pack ships: `services/<id>/service.yaml`
-//! in the pack's source. A pack-owned service is the one kind that may be a
-//! machine service: one resident per machine (`placement: per-machine`), where
-//! which machines is the operator's fleet row, `buildSlots.machineServices`; or
-//! delivered to every machine and launched on demand (`placement: fleet`),
-//! where the row holds only per-machine overrides.
-//!
-//! Only the declaration is read here, and always from the app's own bundle. A
-//! service is never mirrored into the config directory, which agents can write,
-//! because a declaration names artifact URLs, hashes and a command. The lock
-//! decides what is declared: an item recorded as removed is not. A per-machine
-//! override runs the shipped declaration with the operator's own binary. A pack
-//! installed from a URL or a local directory declares no services.
-
 use std::path::{Path, PathBuf};
 
 use super::declaration::{
@@ -21,20 +7,14 @@ use super::declaration::{
 use cairn_config::fleet::MachineServiceKey;
 use cairn_packs::PackItemKind;
 
-/// One installed pack's service declarations.
 pub struct PackServiceSource {
     pack: String,
     revision: String,
-    /// `None` when the pack is not installed or its source is not readable
-    /// here, which lists nothing: every cell it owned drains.
     root: Option<PathBuf>,
-    /// The workspace and the lock that decide which of the source's services
-    /// are declared. `None` only for a source a test builds from a directory.
     installed: Option<(PathBuf, cairn_packs::PackLock)>,
 }
 
 impl PackServiceSource {
-    /// The pack `pack` as this workspace has it installed.
     pub fn open(config_dir: &Path, pack: &str) -> Self {
         match installed_lock(config_dir, pack) {
             Some(lock) => Self::of_lock(config_dir, lock),
@@ -56,7 +36,6 @@ impl PackServiceSource {
         }
     }
 
-    /// A pack whose source is the directory `root`.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn at_root(pack: &str, root: PathBuf) -> Self {
         Self {
@@ -67,7 +46,6 @@ impl PackServiceSource {
         }
     }
 
-    /// Every installed pack, by id.
     pub fn installed(config_dir: &Path) -> Vec<Self> {
         cairn_packs::lock::installed_packs(config_dir)
             .into_iter()
@@ -84,7 +62,6 @@ impl PackServiceSource {
         self.root.as_ref().map(|root| root.join(PACK_SERVICES_DIR))
     }
 
-    /// Whether the user took the service `id` out of this pack.
     fn is_removed(&self, id: &str) -> bool {
         self.installed
             .as_ref()
@@ -111,7 +88,6 @@ fn installed_lock(config_dir: &Path, pack: &str) -> Option<cairn_packs::PackLock
     cairn_packs::lock::read_lock(config_dir, pack)
 }
 
-/// Where an installed pack's source tree is on this machine.
 fn source_root(config_dir: &Path, lock: &cairn_packs::PackLock) -> Option<PathBuf> {
     match lock.source.kind {
         cairn_packs::lock::PackSourceKind::Bundled => cairn_packs::source_dir(config_dir)
@@ -143,7 +119,6 @@ impl ServiceSource for PackServiceSource {
             let Some(id) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            // A directory without a manifest is not a service.
             let Some(bytes) = self.manifest_bytes(&id)? else {
                 continue;
             };
@@ -182,25 +157,17 @@ impl ServiceSource for PackServiceSource {
         .map(Some)
     }
 
-    /// A pack's service runs from the app bundle's own declaration, which
-    /// nothing in the workspace can edit, so its artifact is never refused.
     fn refusal(&self, _id: &str) -> Option<String> {
         None
     }
 }
 
-/// One machine service an installed pack declares, by `<pack>/<service>`.
 pub struct DeclaredMachineService {
     pub key: MachineServiceKey,
-    /// The declaration, or why it does not parse: an invalid declaration is
-    /// listed rather than hidden, so status can say why nothing runs.
     pub package: Result<ServicePackage, String>,
-    /// Why the pack's own artifact may not run; see [`ServiceSource::refusal`].
     pub refusal: Option<String>,
 }
 
-/// Every machine service (per-machine or fleet) the installed packs declare, in
-/// key order.
 pub fn declared_machine_services(config_dir: &Path) -> Vec<DeclaredMachineService> {
     let mut declared = Vec::new();
     for source in PackServiceSource::installed(config_dir) {
@@ -226,7 +193,6 @@ fn machine_services_in(source: &PackServiceSource) -> Vec<DeclaredMachineService
                 Ok(declaration) if declaration.placement != Placement::Single => source
                     .package(&listing.id)
                     .and_then(|package| package.ok_or_else(|| "its declaration vanished".into())),
-                // A single-instance pack service is not a machine service.
                 Ok(_) => return None,
                 Err(error) => Err(error),
             };
@@ -240,7 +206,6 @@ fn machine_services_in(source: &PackServiceSource) -> Vec<DeclaredMachineService
         .collect()
 }
 
-/// The declaration of `key`, if an installed pack ships it.
 pub fn declared_machine_service(
     config_dir: &Path,
     key: &MachineServiceKey,
@@ -250,10 +215,6 @@ pub fn declared_machine_service(
         .find(|declared| &declared.key == key)
 }
 
-/// Why no installed pack declares `key`, in the terms that point at the fix:
-/// the pack is not installed, the user removed the service, the pack came from
-/// a source that cannot declare services, or this build's app bundle lacks a
-/// declaration the pack's own manifest names.
 pub fn undeclared_reason(config_dir: &Path, key: &MachineServiceKey) -> String {
     let (pack, service) = (&key.pack, &key.service);
     let Some(lock) = installed_lock(config_dir, pack) else {
@@ -296,8 +257,6 @@ mod tests {
         (dir, source)
     }
 
-    /// The declaration this repository ships must stay valid, and say what
-    /// the published artifacts are.
     #[test]
     fn the_bundled_axon_declaration_parses() {
         let (_dir, source) = pack_with(&[("axon", AXON)]);
@@ -325,7 +284,6 @@ mod tests {
         assert!(source.package("notes").unwrap().is_none());
     }
 
-    /// `pack` installed from a bundle shipping one service: (home, resources).
     fn installed_pack(dir: &Path, manifest: &str) -> (PathBuf, PathBuf) {
         let (home, resources) = (dir.join("home"), dir.join("resources"));
         let root = resources.join("packs/kit");
@@ -368,10 +326,6 @@ mod tests {
         assert!(source.package("probe").unwrap().is_none());
     }
 
-    /// A workspace that installed the pack before it shipped this service has
-    /// a lock with no item for it. The service is declared all the same, from
-    /// the bundle and unrefused, so delivery does not wait for a sync; the next
-    /// sync records the item and still writes nothing into the workspace.
     #[test]
     fn a_lock_from_before_the_pack_shipped_the_service_still_declares_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -415,9 +369,6 @@ mod tests {
         assert!(declared_machine_service(&home, &key()).is_none());
     }
 
-    /// A bundle built without a service's declaration installs its pack with
-    /// the manifest alone. Nothing declares the service, and the reason says
-    /// the build lost it rather than that it was never installed.
     #[test]
     fn a_declaration_missing_from_the_bundle_is_named_as_missing_from_this_build() {
         let dir = tempfile::tempdir().unwrap();
@@ -440,7 +391,6 @@ mod tests {
 
         assert!(declared_machine_service(&home, &key()).is_none());
 
-        // The rebuilt bundle carries it: declared at once, from the bundle.
         std::fs::create_dir_all(root.join("services/probe")).unwrap();
         std::fs::write(root.join("services/probe/service.yaml"), AXON).unwrap();
         assert!(declared_machine_service(&home, &key()).is_some());

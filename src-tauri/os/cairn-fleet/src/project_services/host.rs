@@ -1,7 +1,3 @@
-//! The production service launch host: a service process is a resident process
-//! under a service lease, one lease per (project, owner, service), reused by
-//! every incarnation so a rolling replace runs both generations in one cell.
-
 use async_trait::async_trait;
 use cairn_common::executor_protocol::{
     OwnerDeathPolicy, ProcessSandboxMode, ResidencyFootprint, ResidentProcessCwdRoot,
@@ -48,8 +44,6 @@ fn holder_label(spec: &LaunchSpec) -> String {
     }
 }
 
-/// The package under `service/`, with `@cairn/sdk` beside it so the entry's
-/// bare import resolves.
 fn runtime_assets(
     host: &dyn LeaseLaunchHost,
     spec: &LaunchSpec,
@@ -68,7 +62,6 @@ fn runtime_assets(
     Ok(assets)
 }
 
-// WHY: Service process confinement applies regardless of service purpose.
 fn launch_for(host: &dyn LeaseLaunchHost, spec: &LaunchSpec) -> Result<ResidentLaunch, String> {
     if let Some(native) = &spec.native {
         return Ok(native_launch(native));
@@ -78,12 +71,6 @@ fn launch_for(host: &dyn LeaseLaunchHost, spec: &LaunchSpec) -> Result<ResidentL
     Ok(launch)
 }
 
-/// A machine service's resident: outside any fence, because it exists to
-/// reach the machine (Axon talks to the accessibility daemon's socket). The
-/// pack's pinned artifact runs unconfined; an override runs under the
-/// operator credential floor, so a binary of someone's naming cannot read the
-/// operator's authority secret. It carries no environment of Cairn's and no
-/// relay: a native resident holds no bearer.
 fn native_launch(native: &crate::project_services::declaration::NativeLaunch) -> ResidentLaunch {
     ResidentLaunch::with_mode(
         native.program.clone(),
@@ -92,9 +79,6 @@ fn native_launch(native: &crate::project_services::declaration::NativeLaunch) ->
     )
 }
 
-/// Whether the service's process spawns under a fence, read from the launch
-/// it gets, so its residency is placed only on a machine that can apply one.
-/// A project or thread service always does; a machine service never does.
 fn spawns_fenced(spec: &LaunchSpec) -> bool {
     match &spec.native {
         Some(native) => native_launch(native),
@@ -121,27 +105,10 @@ fn process_for(spec: &LaunchSpec) -> ResidentLaunch {
         sandbox_mode: ProcessSandboxMode::Confined,
         cwd_root: ResidentProcessCwdRoot::ResidencyScratch,
         relay: None,
-        // The service protocol is one JSON frame per stdout line. That holds by
-        // `serve()`'s convention, not by construction: a raw write to fd 1 lands
-        // here too, and a multi-line secret in it would be released in pieces
-        // (cairn/5852).
         stdout_framing: ResidentStreamFraming::Lines,
     }
 }
 
-/// Where a service may run: its declaration's `executor`, by machine name,
-/// platform, and toolchains, exactly as a `run` selector would place it.
-///
-/// A declaration that names a machine is held to it. One that does not leaves
-/// the choice to the fleet, which ranks a services-only machine first, then
-/// the runner's own, then any other only when the forecast says home is
-/// clearly slower (the `services` route of the placement profile). Since the
-/// resident is a `bun` process, an unnamed selector also requires the `bun`
-/// toolchain, so the fleet never chooses a machine whose probe did not
-/// measure one.
-///
-/// A service elsewhere reaches Cairn through its executor's resident relay,
-/// with bearers bound to that relay, so placement is a choice and not a pin.
 fn service_selector(spec: &LaunchSpec) -> cairn_common::executor_protocol::ExecutorSelector {
     use cairn_common::executor_protocol::ExecutorSelector;
     if let ServiceOwner::Pack { machine, .. } = &spec.owner {
@@ -160,14 +127,8 @@ fn service_selector(spec: &LaunchSpec) -> cairn_common::executor_protocol::Execu
     }
 }
 
-/// How long a service free to run anywhere waits, once in a runner's life, for
-/// the colocated executor to attach before placing without it.
 const FIRST_COLOCATED_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// What the supervisor is told about a refused placement or start. Only a
-/// refusal the substrate made without judging the service is `Unplaced`: a
-/// residency the fleet would not grant, a start it could not route, or a
-/// start the executor would not admit.
 fn launch_error(error: ServicePlacementError) -> LaunchError {
     match &error {
         ServicePlacementError::Unroutable(_)
@@ -188,8 +149,7 @@ impl LeaseHost {
             return Ok(lease.clone());
         }
         let selector = service_selector(spec);
-        // Held outside the map's lock: a runner whose executor never comes makes
-        // each service wait out the bound, not every service in turn.
+        // WHY: Wait outside the lease-map lock so services wait for the executor concurrently.
         if selector.name.is_none() {
             host.wait_for_first_colocated_attach(FIRST_COLOCATED_ATTACH_WAIT)
                 .await;
@@ -199,8 +159,6 @@ impl LeaseHost {
             return Ok(lease.clone());
         }
         let label = holder_label(spec);
-        // A machine service claims nothing, as desktop automation did: it is
-        // the machine's own program, not work admitted onto the machine.
         let footprint = if spec.native.is_some() {
             ResidencyFootprint {
                 memory_bytes: 0,
@@ -254,25 +212,14 @@ impl ServiceHost for LeaseHost {
     ) -> Result<HostProcess, LaunchError> {
         let mut launch = launch_for(host, spec)?;
         let lease = self.lease(host, spec).await?;
-        // Before the relay below is bound to the lease's machine: a home that
-        // will not start this process is left now, so the grant names the
-        // machine the process actually runs on.
+        // WHY: Settle placement before registering the relay so its grant names the final executor.
         lease.settle_home(&launch).await.map_err(launch_error)?;
-        // Generation-keyed, so a replacement starts beside the generation it
-        // replaces rather than over it.
         let key = format!("svc-{}", spec.generation);
-        // On another machine the service calls back through its executor's
-        // relay, which accepts only bearers of this incarnation's runs. A
-        // native resident has neither a bearer nor a relay.
         let relayed = match spec.native {
             Some(_) => None,
             None => match resident_callback(host, lease.executor_id().as_deref()) {
                 ResidentCallback::Relayed { executor_id } => Some(executor_id),
-                // A service reaches Cairn only through its executor's relay,
-                // which keeps its bearer out of its launch environment. With
-                // no route there is no relay to name, and the start would
-                // carry the bearer in its environment to whichever machine
-                // took it, so it waits for a route instead.
+                // WHY: Do not launch without a relay route; a direct launch would pass the bearer in its environment.
                 ResidentCallback::Direct { .. } => {
                     return Err(LaunchError::Unplaced(
                         "no executor routes this service's residency, so it has no callback relay"
@@ -315,8 +262,7 @@ impl ServiceHost for LeaseHost {
         let mut machine_lost = lease.machine_lost_signal();
         cairn_common::task::spawn(async move {
             loop {
-                // Biased: a report and the stream's closure can arrive together,
-                // and the supervisor stops reading at the exit the closure becomes.
+                // WHY: Deliver a pending machine-loss report before stream closure ends the supervisor's reader.
                 let event = tokio::select! {
                     biased;
                     Ok(()) = machine_lost.changed() => {
@@ -461,7 +407,6 @@ pub trait LeaseLaunchHost: Send + Sync {
     async fn record_native_launch(&self, service_key: &str, machine: &str, native: &NativeLaunch);
 }
 
-/// Places service processes and carries their pipes.
 #[async_trait]
 pub trait ServiceHost: Send + Sync {
     async fn callback(
@@ -474,8 +419,6 @@ pub trait ServiceHost: Send + Sync {
         host: &dyn LeaseLaunchHost,
         spec: &LaunchSpec,
     ) -> Result<HostProcess, LaunchError>;
-    /// Run `program args` once where `spec` is placed, as a native service's
-    /// status probe.
     async fn probe(
         &self,
         host: &dyn LeaseLaunchHost,
@@ -485,19 +428,9 @@ pub trait ServiceHost: Send + Sync {
         timeout: std::time::Duration,
     ) -> Result<ProbeOutput, String>;
     fn machines(&self, host: &dyn LeaseLaunchHost) -> Vec<MachineView>;
-    /// The service has stopped; give back whatever its placement holds.
     async fn release(&self, project_id: &str, owner: &ServiceOwner, service: &str);
 }
 
-/// The one decision a project service's launch makes about its callback, from
-/// the executor it is placed on.
-///
-/// Every placed service is relayed, this runner's own colocated executor
-/// included, as terminals, REPLs and workflows are. The executor holds the
-/// service's bearer and attaches it to what the service sends on its lineage
-/// callback socket, so on macOS and Linux no bearer sits in the service's
-/// launch environment. A service with no placement is answered `Direct`, and a
-/// leased start refuses it as unplaced rather than launch it with its bearer.
 fn resident_callback(
     host: &dyn LeaseLaunchHost,
     placed_executor: Option<&str>,
@@ -548,9 +481,6 @@ pub mod testing {
 mod tests {
     use super::*;
     use cairn_common::executor_protocol::ResidentProcessIoMode;
-    /// A machine service's holder carries `/` and `@`. The storage key splits
-    /// on its first `:` only, and the executor names the scratch it keys by the
-    /// owner id only after `safe_component`, so both take the id as it is.
     #[test]
     fn a_machine_service_holder_round_trips_through_its_storage_key() {
         use cairn_common::executor_protocol::{RepositoryLocator, ResidencyHolder};
@@ -569,9 +499,6 @@ mod tests {
         assert_eq!(scratch.repository_id(), id);
     }
 
-    /// Only the substrate's own refusals reach the supervisor as `Unplaced`:
-    /// a start it could not route, a residency it would not grant, and a start
-    /// the executor would not admit.
     #[test]
     fn only_the_substrates_refusals_are_unplaced() {
         for unplaced in [
@@ -590,8 +517,6 @@ mod tests {
         }
     }
 
-    /// The structural half of confinement: the process is a pipe, never a
-    /// listener, and always confined.
     #[test]
     fn a_service_process_is_a_confined_pipe() {
         let package = crate::project_services::declaration::package_from_files(
@@ -665,8 +590,6 @@ mod tests {
         assert!(process.sandbox_policy.is_none());
     }
 
-    /// A thread's service is launched by the same path as a project's: the
-    /// same confined pipe and the same placement rule. It holds a lease of its own, never its project namesake's.
     #[test]
     fn a_thread_service_process_is_the_same_confined_pipe_on_its_own_lease() {
         let uri = "cairn://p/cairn/spanish/services/echo";
@@ -692,8 +615,6 @@ mod tests {
             native: None,
         };
 
-        // A machine service's override runs under the credential floor, the
-        // pack's pinned artifact unconfined, and neither carries a policy.
         use crate::project_services::declaration::NativeLaunch;
         let overriding = native_launch(&NativeLaunch::overriding(
             "/opt/probe".to_string(),

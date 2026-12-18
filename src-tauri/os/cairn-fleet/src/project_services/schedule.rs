@@ -1,40 +1,3 @@
-//! Scheduled methods: the `schedule` a service's manifest declares, called by
-//! the supervisor on a fixed cadence as the service's owner, with no turn.
-//!
-//! A thread runs code without a turn only through a service (tenet 1313).
-//! On-demand code is a method call; scheduled code is a `schedule` entry
-//! naming a method; wakes stay attention. So this module never starts a turn
-//! and wakes the owner at most once per failure streak (through the engine,
-//! whose one other caller is a service whose always-on machine was lost).
-//!
-//! Streak notices coalesce. A notice opens a quiet window ([`NoticeWindow`],
-//! [`NOTICE_WINDOW_SECS`]): a later streak inside it whose failure kind (the
-//! call's error code) was already reported sends nothing, one of a new kind
-//! sends one notice naming every kind seen, and the owner acting on the
-//! service (a source or manifest write, or an explicit start, stop, or
-//! restart) ends the window, so the failure after a fix attempt is news. A
-//! substrate incident that alternates slow successes and failures then wakes
-//! the owner once per kind rather than once per streak. Every occurrence is
-//! still recorded on the row and in the log.
-//!
-//! Each declared entry is a `service_schedules` row holding its anchored
-//! recurrence and what its last occurrence did. [`sync`] keeps the rows in step
-//! with the declarations whenever the supervisor applies an owner's source, so
-//! a runner restart resumes each cadence instead of re-anchoring it. An
-//! occurrence is claimed in the database before the call is made, so a restart
-//! mid-call or a second runner cannot run one occurrence twice; an occurrence
-//! missed while no runner was up is run once, not once per missed interval.
-//! A call the placement substrate refused (`placement_unavailable`) gives its
-//! claim back ([`unclaim`]) and is retried, a bounded number of times, rather
-//! than settled: the refusal is the substrate's, not the service's failure.
-//!
-//! A scheduled call is an ordinary call (through the service supervisor): it boots
-//! an idle `on_demand` service, passes the concurrency gate, executes under a
-//! delegated run whose caller acts for the owner (the project for a project's
-//! service, the owning thread for a thread's, so the method writes the owner's
-//! thread database under the store's one ownership rule), and writes the same
-//! `service_log` call row as any call.
-
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,8 +32,6 @@ pub trait ScheduleHost: Send + Sync + 'static {
     ) -> Result<(), String>;
 }
 
-/// The cell's schedule rows may have changed: start its schedule task, or
-/// tell the running one to read them again.
 pub fn wake_schedule(host: impl ScheduleHost, cell: &Arc<Cell>) {
     let mut task = cell.schedule_task.lock().unwrap();
     task.epoch += 1;
@@ -82,8 +43,6 @@ pub fn wake_schedule(host: impl ScheduleHost, cell: &Arc<Cell>) {
     cairn_common::task::spawn(run_schedule(host, cell.clone()));
 }
 
-/// One cell's cadence: sleep until its next occurrence, run what is due, and
-/// end once the cell schedules nothing.
 async fn run_schedule(host: impl ScheduleHost, cell: Arc<Cell>) {
     loop {
         let epoch = cell.schedule_task.lock().unwrap().epoch;
@@ -128,9 +87,6 @@ async fn run_schedule(host: impl ScheduleHost, cell: Arc<Cell>) {
     }
 }
 
-/// Run every occurrence of `rows` due at `now` (epoch seconds), one after
-/// another. Answers how many were due and not deferred: a deferred occurrence
-/// stays due, and the task waits for a wake or its recheck to try it again.
 pub async fn fire_due(
     host: &impl ScheduleHost,
     cell: &Arc<Cell>,
@@ -148,18 +104,12 @@ pub async fn fire_due(
     due_count
 }
 
-/// An occurrence as a log row names it.
 pub fn occurrence_at(due: i64) -> String {
     chrono::DateTime::from_timestamp(due, 0)
         .map(|at| at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(|| due.to_string())
 }
 
-/// Claim occurrence `due` of one entry, call its method as the owner, record
-/// the outcome, and tell the owning thread if a failure streak begins that
-/// its schedule's quiet window does not cover.
-/// Answers false when the occurrence was deferred, unclaimed, to run later:
-/// before the project pass, or after a placement refusal.
 async fn fire_occurrence(
     host: &impl ScheduleHost,
     cell: &Cell,
@@ -198,8 +148,6 @@ async fn fire_occurrence(
             return true;
         }
     }
-    // The occurrence a failure streak's notice names: this one, or the one
-    // placement refusals began at when they end in a failure.
     let mut began_at = due;
     let outcome = if cell.state.lock().unwrap().sticky_stop {
         Outcome::Skipped(
@@ -242,8 +190,7 @@ async fn fire_occurrence(
             },
         }
     };
-    // The newest source the owner gave the service, which a failed
-    // replacement leaves as the last one read rather than the one serving.
+    // WHY: Use the last source read, not the serving source: a failed replacement still counts as an owner's rewrite.
     let source_hash = {
         let state = cell.state.lock().unwrap();
         state.last_source_hash.clone().or_else(|| {
@@ -253,7 +200,6 @@ async fn fire_occurrence(
                 .map(|current| current.source_hash.clone())
         })
     };
-    // However the occurrence settled, nothing of it is left to retry.
     cell.placement_retries
         .lock()
         .unwrap()
@@ -287,12 +233,6 @@ async fn fire_occurrence(
     true
 }
 
-/// Occurrence `due` was refused by the placement substrate, which says nothing
-/// about the service. Give back its claim, so it stays due and the schedule
-/// task's recheck tries it again, and log that it will. Answers the occurrence
-/// the refusals began at once they stop being a retry, to be recorded as a
-/// failure: the first try and every retry were refused, or the substrate is
-/// still refusing when a later occurrence comes due.
 async fn retry_unplaced(
     host: &impl ScheduleHost,
     cell: &Cell,
@@ -328,7 +268,6 @@ async fn retry_unplaced(
     )
     .await
     {
-        // Left claimed it would never run: record it rather than lose it.
         tracing::warn!(error = %unclaim, service = %cell.service, "could not release a refused occurrence");
         return Some(retry.due);
     }
@@ -348,29 +287,17 @@ async fn retry_unplaced(
     None
 }
 
-/// Bound on how much of a failure the streak notice quotes; the service log
-/// keeps the call row and the status keeps the full last error.
 const NOTICE_ERROR_CHARS: usize = 1_500;
 
-/// How long a streak notice keeps later streaks of the kinds it reported quiet.
 pub const NOTICE_WINDOW_SECS: i64 = 24 * 60 * 60;
 
-/// What one entry's failure notices have reported since the notice that
-/// opened the window, and every streak and failed occurrence since, the quiet
-/// ones included. Kept as the row's `notice_window` JSON, so a runner restart
-/// neither reopens nor forgets it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoticeWindow {
-    /// Epoch seconds the opening notice was sent.
     pub opened_at: i64,
-    /// Failure kinds the window's notices named, in the order they were seen.
     pub kinds: Vec<String>,
     pub streaks: i64,
     pub failures: i64,
-    /// The service's source when the window opened: a different one is the
-    /// owner having rewritten it, its manifest included.
     pub source_hash: Option<String>,
-    /// The owner explicitly started, stopped, or restarted the service.
     pub closed: bool,
 }
 
@@ -379,9 +306,6 @@ impl NoticeWindow {
         self.opened_at + NOTICE_WINDOW_SECS
     }
 
-    /// Whether a streak beginning now, under `source_hash`, stays quiet when
-    /// its kind was already reported. An unknown source on either side is no
-    /// evidence of a rewrite.
     pub fn quiet(&self, now: i64, source_hash: Option<&str>) -> bool {
         !self.closed
             && now < self.closes_at()
@@ -392,22 +316,17 @@ impl NoticeWindow {
     }
 }
 
-/// The notice an occurrence's outcome calls for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
-    /// A streak began with no quiet window open, and opened `window`.
-    /// `previous` is the window before it when that one held more than one
-    /// streak, so the counts its quiet streaks gathered reach the owner.
     Streak {
         window: NoticeWindow,
         previous: Option<NoticeWindow>,
     },
-    /// A streak began inside a quiet window with a kind it had not reported.
-    NewKind { window: NoticeWindow },
+    NewKind {
+        window: NoticeWindow,
+    },
 }
 
-/// The window once an occurrence has settled, and the notice it calls for.
-/// `prior_failures` is the length of the streak before this occurrence.
 fn next_window(
     prior_failures: i64,
     window: Option<NoticeWindow>,
@@ -467,18 +386,15 @@ fn window_json(window: &Option<NoticeWindow>) -> Option<String> {
         .map(|window| serde_json::to_string(window).expect("a notice window serializes"))
 }
 
-/// One declared entry's cadence and last outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleRow {
     pub entry_key: String,
     pub method: String,
     pub args: Value,
     pub every_ms: i64,
-    /// Epoch seconds the recurrence is anchored at.
     pub anchor_at: i64,
     pub last_fired_occurrence_at: Option<i64>,
     pub last_run_at: Option<i64>,
-    /// `ok`, `failed`, or `skipped` (the service was stopped).
     pub last_status: Option<String>,
     pub last_error: Option<String>,
     pub consecutive_failures: i64,
@@ -486,19 +402,16 @@ pub struct ScheduleRow {
 }
 
 impl ScheduleRow {
-    /// The newest occurrence at or before `now` that has not been run.
     pub fn due_at(&self, now: i64) -> Option<i64> {
         cairn_attention::wakes::due_occurrence(self.anchor_at, self.every_ms, now)
             .filter(|due| self.last_fired_occurrence_at.is_none_or(|last| *due > last))
     }
 
-    /// The first occurrence after `now`.
     pub fn next_due_at(&self, now: i64) -> Option<i64> {
         cairn_attention::wakes::next_occurrence(self.anchor_at, self.every_ms, now)
     }
 }
 
-/// An interval as a person writes it: `15m`, `1h`, `2d`.
 pub fn every_text(every_ms: i64) -> String {
     const UNITS: [(i64, &str); 4] = [
         (86_400_000, "d"),
@@ -533,7 +446,6 @@ fn row_of(row: &cairn_db::turso::Row) -> DbResult<ScheduleRow> {
     })
 }
 
-/// A service's schedule rows, in method order.
 pub async fn list(
     db: &LocalDb,
     project_id: &str,
@@ -569,8 +481,6 @@ pub async fn list(
     .map_err(|error| format!("Failed to read the service's schedule: {error}"))
 }
 
-/// Every service of `project_id` with schedule rows, and its owner. A row
-/// whose owning thread no longer exists is left out: nothing can call it.
 pub async fn scheduled_services(
     db: &LocalDb,
     project_id: &str,
@@ -611,10 +521,6 @@ pub async fn scheduled_services(
     .map_err(|error| format!("Failed to list scheduled services: {error}"))
 }
 
-/// Bring a service's rows in step with its declared `entries` (empty when the
-/// service is no longer declared). A new entry's first occurrence is one
-/// interval after it was first seen; an unchanged entry keeps its anchor and
-/// its history. Answers whether the service has any entry left.
 pub async fn sync(
     db: &LocalDb,
     project_id: &str,
@@ -701,8 +607,6 @@ pub async fn sync(
     .map_err(|error| format!("Failed to record the service's schedule: {error}"))
 }
 
-/// Drop the rows of every service `owner` no longer declares, including one
-/// removed while no runner was up to see it go.
 pub async fn retain_services(
     db: &LocalDb,
     project_id: &str,
@@ -747,8 +651,6 @@ pub async fn retain_services(
     .map_err(|error| format!("Failed to prune service schedules: {error}"))
 }
 
-/// Claim occurrence `due` of one entry. True when this caller now owns it:
-/// the claim is durable before the call is made.
 pub async fn claim(
     db: &LocalDb,
     project_id: &str,
@@ -787,9 +689,6 @@ pub async fn claim(
     .map_err(|error| format!("Failed to claim a scheduled occurrence: {error}"))
 }
 
-/// Give back the claim on occurrence `due`, so it is due again, restoring
-/// `prior` as the last occurrence fired. Only this claim is undone: a later
-/// occurrence claimed since stands.
 pub async fn unclaim(
     db: &LocalDb,
     project_id: &str,
@@ -829,25 +728,13 @@ pub async fn unclaim(
     .map_err(|error| format!("Failed to release a scheduled occurrence: {error}"))
 }
 
-/// How an occurrence ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Ok,
-    /// `kind` is the call's error code, which tells one cause of failure
-    /// from another; `error` is the full text recorded.
-    Failed {
-        kind: String,
-        error: String,
-    },
-    /// Not called: the service was stopped explicitly. Neither a success nor a
-    /// failure, so a streak neither ends nor grows.
+    Failed { kind: String, error: String },
     Skipped(String),
 }
 
-/// Record an occurrence's outcome, under the service's current `source_hash`.
-/// Answers the notice it calls for: one only when it began a failure streak
-/// (a failure after a success, or the first one ever) that no quiet window
-/// covers, or whose kind the window has not reported.
 #[allow(clippy::too_many_arguments)]
 pub async fn settle(
     db: &LocalDb,
@@ -888,7 +775,6 @@ pub async fn settle(
                 )
                 .await?;
             let Some(row) = rows.next().await? else {
-                // The entry was removed while its call ran.
                 return Ok(None);
             };
             let (prior, window) = (row.i64(0)?, window_of(row.opt_text(1)?));
@@ -925,9 +811,6 @@ pub async fn settle(
     .map_err(|error| format!("Failed to record a scheduled outcome: {error}"))
 }
 
-/// The owner explicitly started, stopped, or restarted `service`: end every
-/// quiet window its entries hold, so the next streak is news whatever its
-/// kind. The windows keep their counts for the next notice to report.
 pub async fn end_notice_windows(
     db: &LocalDb,
     project_id: &str,
@@ -993,7 +876,6 @@ fn kinds_text(kinds: &[String]) -> String {
         .join(", ")
 }
 
-/// A window's counts as a notice or the status page reports them.
 pub fn window_summary(window: &NoticeWindow) -> String {
     format!(
         "{} streaks, {} failed occurrences since {} (kinds: {})",
@@ -1004,8 +886,6 @@ pub fn window_summary(window: &NoticeWindow) -> String {
     )
 }
 
-/// The text of the notice a failure streak sends its owning thread, for the
-/// streak that began at occurrence `due` failing with `error`.
 pub fn streak_notice(
     home: &str,
     service: &str,
@@ -1105,8 +985,6 @@ mod tests {
         }
     }
 
-    /// Syncing keeps an unchanged entry's anchor and history, anchors a new
-    /// one an interval out, and drops an entry no longer declared.
     #[tokio::test]
     async fn sync_keeps_cadence_across_declarations() {
         let db = cairn_core_base::storage::migrated_test_db("service-schedules.db").await;
@@ -1131,7 +1009,6 @@ mod tests {
             .await
             .unwrap());
 
-        // A second entry joins; the first keeps its anchor and claim.
         let prune = entry("prune", 86_400_000);
         sync(
             &db,
@@ -1150,7 +1027,6 @@ mod tests {
         let added = rows.iter().find(|row| row.method == "prune").unwrap();
         assert_eq!(added.anchor_at, 5_000 + 86_400);
 
-        // An entry gone from the declaration goes; a service gone goes whole.
         sync(&db, "p", &owner, "board", &[prune], 6_000)
             .await
             .unwrap();
@@ -1166,8 +1042,6 @@ mod tests {
         }
     }
 
-    /// A `board` service with one `tick` entry every five minutes, and that
-    /// entry's key.
     async fn board(name: &str) -> (LocalDb, String) {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         crate::project_services::testing::seed_project(&db).await;
@@ -1209,8 +1083,6 @@ mod tests {
             .remove(0)
     }
 
-    /// The first failure begins a streak and notifies; the next does not; a
-    /// skip neither grows nor ends it; a success ends it.
     #[tokio::test]
     async fn a_streak_notifies_once() {
         let (db, key) = board("service-schedule-streak.db").await;
@@ -1234,9 +1106,6 @@ mod tests {
         assert_eq!(board_row(&db).await.consecutive_failures, 0);
     }
 
-    /// Inside the window a new streak of a reported kind is quiet, a new kind
-    /// notifies naming every kind seen, and the window counts every streak
-    /// and every failed occurrence, the quiet ones included.
     #[tokio::test]
     async fn a_window_quiets_known_kinds_and_names_a_new_one() {
         let (db, key) = board("service-schedule-window.db").await;
@@ -1270,9 +1139,6 @@ mod tests {
         assert_eq!(row.consecutive_failures, 1);
     }
 
-    /// Past the window, after a rewrite, or after an explicit start, stop, or
-    /// restart, a streak notifies afresh, carrying the counts of the window
-    /// before it when that held more than one streak.
     #[tokio::test]
     async fn a_window_ends_with_time_a_rewrite_or_an_owner_action() {
         let (db, key) = board("service-schedule-window-end.db").await;
@@ -1292,7 +1158,6 @@ mod tests {
         assert_eq!((previous.streaks, previous.failures), (2, 2));
         settle_as(&db, &key, Outcome::Ok, "v1", late + 300).await;
 
-        // A manifest or source write changes the service's source hash.
         let rewritten = settle_as(&db, &key, failed("deadline"), "v2", late + 600).await;
         assert!(
             matches!(rewritten, Some(Notice::Streak { previous: None, .. })),

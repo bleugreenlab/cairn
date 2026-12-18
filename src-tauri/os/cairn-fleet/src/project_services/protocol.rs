@@ -1,12 +1,3 @@
-//! The wire between the runner and a service process: NDJSON over the
-//! resident process's own pipes. Runner frames go to stdin; service frames come
-//! back on stdout; stderr is the service's log.
-//!
-//! A pipe is the transport because it is private to the process. There is no
-//! listening endpoint for a page, another local process, or another machine to
-//! reach, and the process's life is the pipe's life, so a crash fails every
-//! in-flight call at once rather than leaving it to a timeout.
-
 use cairn_common::identity::PrincipalRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,33 +7,19 @@ use std::time::{Duration, Instant};
 pub const MAX_PARAMS_BYTES: usize = 1024 * 1024;
 
 pub const PROTOCOL_VERSION: u32 = 1;
-/// The longest line either side may send. A longer one is reported and
-/// discarded rather than buffered.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
-/// How many protocol violations within [`VIOLATION_WINDOW`] kill an
-/// incarnation.
 pub const VIOLATION_LIMIT: usize = 3;
 pub const VIOLATION_WINDOW: Duration = Duration::from_secs(10);
 
-/// Who a call is from, as data the service may use for its own further
-/// decisions. None of it is a grant: the runner has already decided what the
-/// call may do, and the authority it carries is [`CallAuthority`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallerFrame {
     pub kind: CallerKind,
-    /// The home whose authority the call was made in the context of: a page's
-    /// owning thread, the calling agent's home, or for a scheduled call the
-    /// service's owner (its thread, or its project). Attributed context, not
-    /// proof of who acted.
     pub acting_for: String,
-    /// For an agent call, the authenticated acting incarnation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<PrincipalRef>,
-    /// For a page call, the runner-witnessed viewer classification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer: Option<Value>,
-    /// For a page call, the page and version that made it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instrument: Option<Instrument>,
 }
@@ -52,7 +29,6 @@ pub struct CallerFrame {
 pub enum CallerKind {
     Page,
     Agent,
-    /// The supervisor, calling a `schedule` entry on the owner's behalf.
     Schedule,
 }
 
@@ -73,9 +49,6 @@ pub struct Instrument {
     pub version: i64,
 }
 
-/// The credential a call executes under: a bearer for a delegation run whose
-/// authority is the service's intersected with the caller's. A call without
-/// one can compute and answer, and every Cairn request it makes is refused.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallAuthority {
@@ -83,7 +56,6 @@ pub struct CallAuthority {
     pub token: String,
 }
 
-/// Never prints the token.
 impl std::fmt::Debug for CallAuthority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CallAuthority")
@@ -92,7 +64,6 @@ impl std::fmt::Debug for CallAuthority {
     }
 }
 
-/// Runner to service.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunnerFrame {
@@ -110,7 +81,6 @@ pub enum RunnerFrame {
         caller: Box<CallerFrame>,
         #[serde(skip_serializing_if = "Option::is_none")]
         authority: Option<CallAuthority>,
-        /// Unix milliseconds.
         deadline_ms: u64,
     },
     Cancel {
@@ -120,7 +90,6 @@ pub enum RunnerFrame {
 }
 
 impl RunnerFrame {
-    /// One line, newline-terminated.
     pub fn encode(&self) -> Vec<u8> {
         let mut line = serde_json::to_vec(self).expect("runner frames always serialize");
         line.push(b'\n');
@@ -128,7 +97,6 @@ impl RunnerFrame {
     }
 }
 
-/// A service's error answer.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServiceError {
     pub message: String,
@@ -136,7 +104,6 @@ pub struct ServiceError {
     pub code: Option<String>,
 }
 
-/// Service to runner.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServiceFrame {
@@ -171,7 +138,6 @@ impl ServiceFrame {
     }
 }
 
-/// The start of `bytes` as text, for a log line that names what was wrong.
 pub fn preview(bytes: &[u8], max: usize) -> String {
     let cut = bytes.len().min(max);
     let mut text = String::from_utf8_lossy(&bytes[..cut]).into_owned();
@@ -181,25 +147,16 @@ pub fn preview(bytes: &[u8], max: usize) -> String {
     text
 }
 
-/// One line out of a byte stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
     Complete(Vec<u8>),
-    /// A line longer than the assembler's cap: its first `cap` bytes and how
-    /// long it was in total. The rest was never buffered.
-    Oversized {
-        prefix: Vec<u8>,
-        total: usize,
-    },
+    Oversized { prefix: Vec<u8>, total: usize },
 }
 
-/// Reassembles lines from the byte chunks a resident process's output events
-/// carry, which split anywhere.
 #[derive(Debug)]
 pub struct LineAssembler {
     cap: usize,
     buffer: Vec<u8>,
-    /// Bytes of the current line beyond `cap`, counted but not kept.
     overflow: usize,
 }
 
@@ -233,7 +190,6 @@ impl LineAssembler {
         lines
     }
 
-    /// What is left when the stream ends without a final newline.
     pub fn finish(&mut self) -> Option<Line> {
         (!self.buffer.is_empty() || self.overflow > 0).then(|| self.take())
     }
@@ -255,14 +211,12 @@ impl LineAssembler {
     }
 }
 
-/// Counts protocol violations in a sliding window.
 #[derive(Debug, Default)]
 pub struct ViolationWindow {
     at: VecDeque<Instant>,
 }
 
 impl ViolationWindow {
-    /// Record one violation; true when the incarnation must be killed.
     pub fn record(&mut self, now: Instant) -> bool {
         while self
             .at
@@ -372,7 +326,6 @@ mod tests {
         let start = Instant::now();
         assert!(!window.record(start));
         assert!(!window.record(start + Duration::from_secs(1)));
-        // Both have aged out by the third, so the count starts over.
         assert!(!window.record(start + Duration::from_secs(12)));
         assert!(!window.record(start + Duration::from_secs(13)));
         assert!(window.record(start + Duration::from_secs(14)));

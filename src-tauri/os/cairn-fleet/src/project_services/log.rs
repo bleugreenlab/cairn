@@ -1,27 +1,10 @@
-//! The `service_log` table: what a service did, as a person reads it at
-//! `cairn://p/<project>/services/<id>/log` (or, for a thread's service,
-//! `cairn://p/<project>/<thread>/services/<name>/log`). Rows are keyed by
-//! project, owner, and service, so a thread's service and a project service of
-//! the same name keep separate logs.
-//!
-//! Three kinds of row share it. `lifecycle` rows are the supervisor's
-//! transitions and refusals, each naming its actor. `stderr` rows are the
-//! service's own log lines. `call` rows record one call each: who, which
-//! method, the outcome, and how long it took, never the params or the value.
-//!
-//! Everything a service process wrote is untrusted and model-visible once
-//! read, so text and detail pass through the structural sanitizer before they
-//! are stored.
-
 use cairn_common::security::sanitize::{RedactionPolicy, Sanitizer};
 use cairn_db::turso::params;
 use serde_json::Value;
 
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Rows kept per service; older ones are pruned as each new one lands.
 pub const RETAINED_PER_SERVICE: usize = 5_000;
-/// The longest `text` stored, in bytes.
 pub const TEXT_MAX_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,13 +33,9 @@ impl LogKind {
     }
 }
 
-/// One row to record.
 #[derive(Debug, Clone)]
 pub struct LogEntry<'a> {
-    /// Empty for a machine service, which belongs to no project and is stored
-    /// with a NULL `project_id`.
     pub project_id: &'a str,
-    /// [`super::ServiceOwner::key`]: the owning thread's id, or empty.
     pub owner_thread: &'a str,
     pub service: &'a str,
     pub generation: u64,
@@ -65,7 +44,6 @@ pub struct LogEntry<'a> {
     pub detail: Value,
 }
 
-/// One stored row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogRow {
     pub generation: i64,
@@ -75,7 +53,6 @@ pub struct LogRow {
     pub created_at: i64,
 }
 
-/// The `project_id` a row is stored under: NULL for a machine service.
 fn stored_project(project_id: &str) -> Option<String> {
     (!project_id.is_empty()).then(|| project_id.to_string())
 }
@@ -93,7 +70,6 @@ fn clip(text: &mut String, max: usize) {
     text.push_str(MARK);
 }
 
-/// Sanitize, cap, and return what would be stored for `entry`.
 pub fn prepare(entry: &LogEntry<'_>, policy: &RedactionPolicy) -> (String, String) {
     let mut sanitizer = Sanitizer::structural(policy);
     let mut text = entry.text.to_string();
@@ -108,7 +84,6 @@ pub fn prepare(entry: &LogEntry<'_>, policy: &RedactionPolicy) -> (String, Strin
     (text, detail)
 }
 
-/// Record one row, then prune the service's log to its newest rows.
 pub async fn record(
     db: &LocalDb,
     policy: &RedactionPolicy,
@@ -187,8 +162,6 @@ pub async fn record_retaining(
     .map_err(|error| format!("Failed to record service log row: {error}"))
 }
 
-/// A service's log rows, oldest first: the newest `limit` that match, or
-/// every match when `limit` is `None`.
 pub async fn list(
     db: &LocalDb,
     project_id: &str,
@@ -212,18 +185,12 @@ pub async fn list(
     .map(|page| page.rows)
 }
 
-/// One page of a service's matching log rows, oldest first.
 pub struct LogPage {
     pub rows: Vec<LogRow>,
-    /// Matching rows before this page.
     pub offset: usize,
-    /// Every matching row.
     pub total: usize,
 }
 
-/// The page of a service's matching log rows that starts `offset` rows after
-/// the oldest, or, with no `offset`, the newest `limit` of them. No `limit` is
-/// every match from `offset` (from the oldest when `offset` is absent too).
 #[allow(clippy::too_many_arguments)]
 pub async fn page(
     db: &LocalDb,
@@ -405,8 +372,6 @@ mod tests {
             .is_empty());
     }
 
-    /// A thread's service keeps its own log beside a project service of the
-    /// same name, and pruning one never touches the other.
     #[tokio::test]
     async fn a_thread_service_and_a_project_service_of_one_name_keep_separate_logs() {
         let (_dir, db) = db().await;

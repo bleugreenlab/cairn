@@ -19,38 +19,23 @@ pub enum ServiceRunRole {
     },
 }
 
-/// What a call's delegated run may do: the service's authority intersected
-/// with its caller's, as far as that intersection can be represented.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DelegatedScope {
-    /// An agent in the service's own project: project resources, under the
-    /// service's fence, with the narrowings the callback admission rules applies,
-    /// plus the database of the agent's own thread when it is one.
     ProjectAgent {
         thread: Option<cairn_uri::ThreadHome>,
     },
-    /// A thread's service called by that thread itself: its schedule, its
-    /// session, or one of its tasks. Everything [`DelegatedScope::ProjectAgent`]
-    /// admits for the thread, plus the `target` items the thread can use from a
-    /// turn: MCP tools (a machine service's included) and skill scripts, each under the
-    /// target's own gates and each logged. A service call has no turn to answer
-    /// a prompt, so one that would prompt is refused instead (tenet 1313's
-    /// ruling on cairn/5624).
-    Owner { thread: cairn_uri::ThreadHome },
-    /// A page's call: the owning thread's database, read and written, plus
-    /// verdict-only `command` and `code` batches, which the run tool places
-    /// only as page-call batches (scratch-only, read-allowlisted, relay-only,
-    /// on an executor that has proven that policy). Nothing else: no files,
-    /// no other resource, no tool targets, no commit, branch, or placement
-    /// choice (the page-call admission rules).
-    PageCall { thread: cairn_uri::ThreadHome },
-    /// Nothing. The call may still be served; any Cairn request made for it
-    /// is refused with `reason`.
-    Empty { reason: String },
+    Owner {
+        thread: cairn_uri::ThreadHome,
+    },
+    PageCall {
+        thread: cairn_uri::ThreadHome,
+    },
+    Empty {
+        reason: String,
+    },
 }
 
 impl DelegatedScope {
-    /// The thread whose database a call may write, if any.
     pub fn writable_thread(&self) -> Option<&cairn_uri::ThreadHome> {
         match self {
             DelegatedScope::ProjectAgent { thread } => thread.as_ref(),
@@ -60,12 +45,10 @@ impl DelegatedScope {
     }
 }
 
-/// The thread a home acts in: the thread itself or one of its tasks.
 fn acting_thread(home: &str) -> Option<cairn_uri::ThreadHome> {
     acting_thread_of(home).map(|(_, home)| home)
 }
 
-/// [`acting_thread`], with the project the thread is in.
 fn acting_thread_of(home: &str) -> Option<(String, cairn_uri::ThreadHome)> {
     let parsed = cairn_uri::parse_uri(home)?;
     let (project, home, path) = cairn_uri::thread_home_path(&parsed)?;
@@ -74,14 +57,6 @@ fn acting_thread_of(home: &str) -> Option<(String, cairn_uri::ThreadHome)> {
     .then_some((project, home))
 }
 
-/// Whether `caller` may call a service `owner` owns, or why not.
-///
-/// A project service takes any caller its project's gates let through. A
-/// thread's service is its thread's: it serves the thread itself, the
-/// thread's tasks, and the thread's pages, and no one else. That is what keeps
-/// a call's authority inside the owning thread's: the delegation a call gets
-/// ([`delegation_for`]) is computed for the thread the caller acts for, which
-/// is then always the owner.
 pub fn admit_caller(
     owner: &super::ServiceOwner,
     project_key: &str,
@@ -101,27 +76,12 @@ pub fn admit_caller(
     }
 }
 
-/// The authority a call executes under. The one place that decision is made,
-/// for every kind of caller, and it has three answers: the owning thread's own
-/// call ([`DelegatedScope::Owner`]), another agent's call
-/// ([`DelegatedScope::ProjectAgent`]), and a page's call
-/// ([`DelegatedScope::PageCall`]).
-///
-/// The thread a call acts for owns the call's data: a page's service reads
-/// and writes the page's thread database, and an agent's service writes the
-/// agent's own thread database. That a page's call reaches its owning
-/// thread's database without the viewer's grants entering into it is the
-/// operator's decision on cairn/5518; that it may also run code, only as a
-/// page-call batch, is the operator's ruling on cairn/5709 (tenet 1330).
-/// Nothing else a page's call can reach comes from the owner.
 pub fn delegation_for(
     owner: &super::ServiceOwner,
     caller: &super::protocol::CallerFrame,
 ) -> DelegatedScope {
     let thread = acting_thread(&caller.acting_for);
     match caller.kind {
-        // The thread that owns the service, calling it itself (its schedule,
-        // its session, its tasks), reaches what it reaches from a turn.
         CallerKind::Agent | CallerKind::Schedule
             if matches!(
                 (owner, &thread),
@@ -132,9 +92,6 @@ pub fn delegation_for(
                 thread: thread.expect("matched Some above"),
             }
         }
-        // Any other agent, and a project's schedule (which acts for the
-        // project and so writes no thread's database), keeps the narrowed
-        // agent scope.
         CallerKind::Agent | CallerKind::Schedule => DelegatedScope::ProjectAgent { thread },
         CallerKind::Page => match thread {
             Some(thread) => DelegatedScope::PageCall { thread },
@@ -147,7 +104,6 @@ pub fn delegation_for(
     }
 }
 
-/// A live service run, as the gate needs to know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRun {
     pub project_id: String,
@@ -165,53 +121,26 @@ impl ServiceRun {
     }
 }
 
-/// Every live service run this runner supervises, by run id.
-///
-/// Process-local on purpose, like the bearers the runs authenticate with: a
-/// restart drops both, and startup finalizes the rows a predecessor left live.
 #[derive(Debug, Default)]
 pub struct ServiceRuns {
     runs: RwLock<HashMap<String, ServiceRun>>,
-    /// Runs already shown not to belong to a service. A run's job never
-    /// changes, so a confirmation holds for the run's life; the set is a
-    /// bound on lookups, not a source of authority.
+    // WHY: Run ownership is immutable; this cache avoids repeated lookups and grants no authority.
     ordinary: RwLock<std::collections::HashSet<String>>,
-    /// What each live delegated run has written, so the call's logs name it.
     writes: RwLock<HashMap<String, Vec<String>>>,
-    /// A prompt a live delegated run would have raised, refused instead. The
-    /// call it belongs to fails with it whatever the method answered.
     prompts: RwLock<HashMap<String, String>>,
-    /// The `run` batches each live delegated run has in flight, so the call's
-    /// end stops them rather than letting them run to their item timeout.
     in_flight: RwLock<HeldBatches>,
-    /// Every batch each live delegated run started, so the call's logs name
-    /// the code it ran: its request id, and the refusal it settled with when
-    /// it never ran.
     started: RwLock<HashMap<String, Vec<StartedBatch>>>,
-    /// Runs whose call has begun ending. A batch that reaches `hold_batch`
-    /// after this is not held but refused, so the gap between `stop_batches`
-    /// and `remove` cannot leak a batch that runs to its own timeout.
     ended: RwLock<std::collections::HashSet<String>>,
 }
 
-/// A `run` batch a service run started, as the call's end needs it: a way to
-/// stop it. Defined here so `project_services` does not depend on the run
-/// handler's internals.
 pub trait BatchStop: Send + Sync {
-    /// Interrupt the batch's items and cancel its placement and its fleet
-    /// request. A verdict-only batch publishes nothing, so it settles through
-    /// the ordinary cancelled outcome.
     fn stop(&self, host: &dyn BatchStopHost);
 }
 
-/// A batch a delegated run started: its request id, and the refusal it settled
-/// with when it never ran.
 type StartedBatch = (String, Option<String>);
 
-/// One in-flight batch: its request id and the way to stop it.
 type HeldBatch = (String, std::sync::Arc<dyn BatchStop>);
 
-/// The in-flight batches of each live delegated run, by request id.
 #[derive(Default)]
 struct HeldBatches(HashMap<String, Vec<HeldBatch>>);
 
@@ -231,7 +160,6 @@ impl std::fmt::Debug for HeldBatches {
     }
 }
 
-/// Ordinary runs remembered before the set is cleared and relearned.
 const ORDINARY_RUNS_REMEMBERED: usize = 50_000;
 
 impl ServiceRuns {
@@ -277,7 +205,6 @@ impl ServiceRuns {
         }
     }
 
-    /// Record that `run_id` would have raised a prompt, and was refused.
     pub fn note_prompt_refusal(&self, run_id: &str, refusal: &str) {
         self.prompts
             .write()
@@ -286,7 +213,6 @@ impl ServiceRuns {
             .or_insert_with(|| refusal.to_string());
     }
 
-    /// The first prompt `run_id` was refused, forgotten as it is taken.
     pub fn take_prompt_refusal(&self, run_id: &str) -> Option<String> {
         self.prompts
             .write()
@@ -294,13 +220,6 @@ impl ServiceRuns {
             .remove(run_id)
     }
 
-    /// Hold a batch `run_id` started until it settles or the call ends.
-    /// Nothing is held for a run the supervisor does not hold: an ordinary
-    /// run's batches are not a call's.
-    /// Hold a batch until it settles or the call ends, returning whether it
-    /// was held. `false` means the call has ended (or was never a held run):
-    /// its caller must stop the batch itself rather than leave it running,
-    /// because nothing else now will.
     pub fn hold_batch(
         &self,
         run_id: &str,
@@ -334,9 +253,6 @@ impl ServiceRuns {
         true
     }
 
-    /// Let go of a batch that settled on its own, keeping the refusal it
-    /// settled with when it never ran, so the call's logs can say why in the
-    /// words the fleet used.
     pub fn release_batch(&self, run_id: &str, request_id: &str, refusal: Option<String>) {
         if let Some(refusal) = refusal {
             if let Some(entry) = self
@@ -361,12 +277,9 @@ impl ServiceRuns {
         }
     }
 
-    /// Stop every batch `run_id` still has in flight. The handles are taken
-    /// out under the lock and stopped after it is dropped, because stopping
-    /// takes the fleet's locks and may emit events.
+    // WHY: Drop the batch-map lock before stopping handles; stopping takes fleet locks and may emit events.
     pub fn stop_batches(&self, host: &dyn BatchStopHost, run_id: &str) -> usize {
-        // Mark the call ended first, so a batch that reaches `hold_batch`
-        // between here and `remove` is refused rather than held unstopped.
+        // WHY: Mark the call ended before draining handles so a concurrent batch cannot outlive it.
         self.ended
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -378,10 +291,7 @@ impl ServiceRuns {
             .0
             .remove(run_id)
             .unwrap_or_default();
-        // Record why each stopped batch did not run, before its own task's
-        // `release_batch` would: the call's log is taken (`take_batches`)
-        // right after this, and a batch the call cancelled must read as
-        // stopped, never as "ran".
+        // WHY: Record cancellation before the call takes its log snapshot; the batch task may settle later.
         if !batches.is_empty() {
             let mut started = self
                 .started
@@ -402,8 +312,6 @@ impl ServiceRuns {
         batches.len()
     }
 
-    /// Every batch `run_id` started, with the refusal of each that never ran,
-    /// forgotten as it is taken.
     pub fn take_batches(&self, run_id: &str) -> Vec<(String, Option<String>)> {
         self.started
             .write()
@@ -412,7 +320,6 @@ impl ServiceRuns {
             .unwrap_or_default()
     }
 
-    /// What `run_id` wrote, forgotten as it is taken.
     pub fn take_writes(&self, run_id: &str) -> Vec<String> {
         self.writes
             .write()
@@ -449,8 +356,6 @@ impl ServiceRuns {
 }
 
 impl ServiceRun {
-    /// Whether this run is a page's call, whose `run` batches the run tool
-    /// must place only as page-call batches.
     pub fn is_page_call(&self) -> bool {
         matches!(
             self.role,

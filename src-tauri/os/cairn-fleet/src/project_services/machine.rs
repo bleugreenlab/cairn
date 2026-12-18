@@ -29,54 +29,37 @@ use tokio::{
 
 pub const MACHINE_ABSENT: &str = "machine absent";
 
-/// A bidirectional byte stream suitable for an MCP client transport.
 pub trait DuplexIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 
 impl<T> DuplexIo for T where T: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 
-/// Factory for a machine-local MCP facade reached through service placement.
-///
-/// The gateway asks for a stream only when its machine-scoped pool has no live
-/// connection. The fleet owns placement; transport owns the MCP protocol lifecycle.
 #[async_trait]
 pub trait PlacedFacade: Send + Sync {
-    /// Stable identity used by the gateway connection pool.
     fn key(&self) -> &str;
 
-    /// What a person calls the facade in the gateway's own diagnostics.
     fn label(&self) -> String {
         self.key().to_string()
     }
 
-    /// Open a fresh byte stream to the facade process on that machine.
     async fn open(&self) -> Result<Box<dyn DuplexIo>, String>;
 }
 
-/// A tool advertised by an external MCP server.
-///
-/// These definitions are untrusted server content. They may be persisted in
-/// the bound catalog store and returned by authorized resource reads, but never
-/// rendered into trusted prompt instructions.
+// WHY: Tool definitions are untrusted external content, not trusted prompt instructions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolDef {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// JSON Schema for the tool's arguments (the `inputSchema`), surfaced so the
-    /// agent can construct a correct `run` payload.
     pub input_schema: serde_json::Value,
 }
 
-/// What the last probe of a resident found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeOutcome {
     Ready,
     NotReady {
         reason: Option<String>,
-        /// The reason is one the declaration says a person must act on.
         waiting_for_operator: bool,
     },
-    /// The probe ran and did not answer: no JSON, an error, a timeout.
     NoAnswer {
         reason: String,
     },
@@ -86,24 +69,17 @@ pub enum ProbeOutcome {
 pub struct ProbeReport {
     pub at_ms: i64,
     pub outcome: ProbeOutcome,
-    /// The resident's MCP tools, listed when it was ready.
     pub catalog: Vec<McpToolDef>,
 }
 
-/// A machine service cell's own state.
 pub struct MachineCell {
     pub key: MachineServiceKey,
     pub machine: String,
     pub probe: StdMutex<Option<ProbeReport>>,
-    /// Why the service cannot start here, from the last attempt to read what
-    /// this machine runs; cleared when one succeeds.
     pub blocked: StdMutex<Option<String>>,
-    /// The state last announced to open windows, so an unchanged probe stays
-    /// silent.
     pub announced: StdMutex<Option<InstanceState>>,
     pub probe_task: AtomicBool,
     pub wake: Notify,
-    /// No longer selected: its probe task ends and nothing starts it again.
     pub retired: AtomicBool,
     pub facade: OnceLock<Arc<dyn PlacedFacade>>,
 }
@@ -126,15 +102,11 @@ impl MachineCell {
         })
     }
 
-    /// `<pack>/<service>@<machine>`: the instance's name everywhere it is
-    /// keyed, the gateway's pool included.
     pub fn instance_key(&self) -> String {
         format!("{}@{}", self.key, self.machine)
     }
 }
 
-/// A machine service instance's state, derived live from its cell, its probe
-/// and its machine's report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstanceState {
     NotInstalled { reason: String },
@@ -148,7 +120,6 @@ pub enum InstanceState {
 }
 
 impl InstanceState {
-    /// The state as a short phrase: `ready`, `waiting for the operator: …`.
     pub fn sentence(&self) -> String {
         match self {
             Self::NotInstalled { reason } => format!("not installed: {reason}"),
@@ -164,7 +135,6 @@ impl InstanceState {
         }
     }
 
-    /// This state on `machine`, as the wire carries it.
     pub fn verdict(&self, machine: &str) -> MachineVerdict {
         let (state, reason) = match self {
             Self::NotInstalled { reason } => (MachineStateTag::NotInstalled, Some(reason.clone())),
@@ -187,7 +157,6 @@ impl InstanceState {
     }
 }
 
-/// What a person reads for the reasons a resident commonly waits on.
 fn operator_reason(reason: &str) -> String {
     match reason {
         "permission-denied" | "accessibility-permission-denied" => {
@@ -199,11 +168,9 @@ fn operator_reason(reason: &str) -> String {
     }
 }
 
-/// Why an override is not started on a machine whose executor cannot floor it.
 const OVERRIDE_NEEDS_FLOOR: &str =
     "this executor predates floored overrides, so the override is not started; update it";
 
-/// One pack's services as one machine runs them.
 pub struct MachineSource {
     pub pack: String,
     pub machine: String,
@@ -257,8 +224,6 @@ impl ServiceSource for MachineSource {
     }
 }
 
-/// What `machine` runs for `key`, and the part of the source it is: the
-/// override path, or the artifact's sha256. An error is why nothing can run.
 fn resolve_program(
     key: &MachineServiceKey,
     machine: &str,
@@ -307,8 +272,6 @@ fn resolve_program(
     }
 }
 
-/// Read a probe's stdout through the declaration's JSON pointers. Any exit
-/// that printed JSON is an answer; the declaration says what it means.
 pub fn interpret(probe: &super::declaration::ProbeSpec, output: &ProbeOutput) -> ProbeOutcome {
     let Ok(status) = serde_json::from_slice::<Value>(&output.stdout) else {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -349,14 +312,9 @@ pub fn interpret(probe: &super::declaration::ProbeSpec, output: &ProbeOutput) ->
     }
 }
 
-/// What the installed packs say about one key.
 pub struct Declared {
-    /// The shipped declaration or why it does not parse; `None` when no
-    /// installed pack declares the key.
     pub package: Option<Result<ServicePackage, String>>,
-    /// Why the pack's own artifact may not run.
     pub refusal: Option<String>,
-    /// Why nothing declares the key, when nothing does.
     pub absent: Option<String>,
 }
 
@@ -385,8 +343,6 @@ impl Declared {
     }
 }
 
-/// The artifact the pack declares for this machine, and what the machine reports
-/// holding for `key`: that artifact when it holds it, else whatever it does hold.
 pub fn holding<'a>(
     key: &MachineServiceKey,
     declared: &'a Declared,
@@ -414,7 +370,6 @@ pub fn holding<'a>(
     (artifact_sha, report)
 }
 
-/// An instance's state, for everything that reports or announces one.
 pub fn derive_state(
     selection: &MachineSelection,
     declared: &Declared,
@@ -424,7 +379,6 @@ pub fn derive_state(
     probe: Option<&ProbeReport>,
 ) -> InstanceState {
     let attached = view.is_some();
-    // A machine away from the runner has no executor to judge yet.
     let floors = view.is_none_or(|view| view.floors_service_residents);
     let runs_artifact = selection.override_command().is_none();
     if !runs_artifact && !floors {
@@ -533,16 +487,9 @@ fn live_state(
     }
 }
 
-/// How long one probe one-shot may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-/// How often a cell looks at what the fleet says about its machine. Attaching,
-/// detaching and a changed install report arrive unannounced, and a resident
-/// that stays ready is only probed every `probe.every`.
 const MACHINE_POLL: Duration = Duration::from_secs(1);
-/// How often a cell that cannot start (nothing installed, crashed) looks again.
 const BLOCKED_POLL: Duration = Duration::from_secs(10);
-/// The longest a resident that is not ready goes between probes, so a
-/// permission an operator grants is noticed promptly.
 const NOT_READY_POLL: Duration = Duration::from_secs(30);
 
 #[async_trait]
@@ -559,10 +506,6 @@ pub trait MachineServiceHost: ServiceRestartHost + ServiceSourceHost {
     ) -> Option<Result<Vec<McpToolDef>, String>>;
 }
 
-/// Bring every machine service in step with the row, the installed packs,
-/// and the attached machines: start what is selected and runnable, roll what
-/// changed, and drain what is no longer selected. Each cell's own probe task
-/// keeps it there between passes.
 pub fn apply<'a>(
     host: &'a impl MachineServiceHost,
     reason: &'a str,
@@ -606,7 +549,6 @@ async fn apply_selected(host: &impl MachineServiceHost, reason: &str) {
                 continue;
             };
             for (machine, selection) in row.machines_for(&key) {
-                // Left out rather than blocked, so one already running drains.
                 if refused && selection.override_command().is_none() {
                     continue;
                 }
@@ -646,8 +588,6 @@ async fn apply_selected(host: &impl MachineServiceHost, reason: &str) {
     }
 }
 
-/// Stop a cell that is no longer selected (or whose pack went away), give
-/// back its lease, and forget it.
 async fn drain(host: &impl MachineServiceHost, cell: &Arc<Cell>, reason: &str) {
     let Some(machine_cell) = cell.machine.as_ref() else {
         return;
@@ -683,9 +623,6 @@ async fn drain(host: &impl MachineServiceHost, cell: &Arc<Cell>, reason: &str) {
         .await;
 }
 
-/// Start the cell when it should be serving and is not, or replace it when
-/// what the machine runs has changed. Does nothing while the machine is away,
-/// while the cell backs off or has failed, or once it is retired.
 async fn ensure_cell(host: &impl MachineServiceHost, cell: &Arc<Cell>, reason: &str) {
     let Some(machine_cell) = cell.machine.as_ref() else {
         return;
@@ -709,8 +646,6 @@ async fn ensure_cell(host: &impl MachineServiceHost, cell: &Arc<Cell>, reason: &
     };
     let serving_hash = {
         let mut state = cell.state.lock().unwrap();
-        // An incarnation that ended without the cell being told (a retired
-        // one the gateway let go of) holds nothing.
         if state
             .current
             .as_ref()
@@ -736,8 +671,6 @@ async fn ensure_cell(host: &impl MachineServiceHost, cell: &Arc<Cell>, reason: &
             let startable = {
                 let mut state = cell.state.lock().unwrap();
                 if state.last_source_hash.as_deref() != Some(package.source_hash.as_str()) {
-                    // What the machine runs changed: whatever failed before
-                    // was about something else.
                     state.crashes.clear();
                     if matches!(
                         state.status,
@@ -754,13 +687,9 @@ async fn ensure_cell(host: &impl MachineServiceHost, cell: &Arc<Cell>, reason: &
             }
             match boot(host, cell, &package, reason).await {
                 Ok(incarnation) => install(host, cell, incarnation),
-                // The substrate refused it and no process started: placed
-                // again on its own backoff, spending none of the crash budget.
                 Err(error) if error.code == PLACEMENT_UNAVAILABLE => {
                     retry_placement(host, cell, &error.message).await;
                 }
-                // A resident that cannot start is crashing as far as backoff
-                // is concerned: retrying it every pass would be a hot loop.
                 Err(error) => {
                     let generation = cell.state.lock().unwrap().generation;
                     crashed(
@@ -787,7 +716,6 @@ fn attached(host: &impl MachineServiceHost, machine: &str) -> bool {
     machine_view(host, machine).is_some()
 }
 
-/// Start the cell's probe task, or wake the running one.
 fn spawn_probe(host: &impl MachineServiceHost, cell: &Arc<Cell>) {
     let Some(machine_cell) = cell.machine.as_ref() else {
         return;
@@ -799,27 +727,19 @@ fn spawn_probe(host: &impl MachineServiceHost, cell: &Arc<Cell>) {
     cairn_common::task::spawn(probe_loop((*host).clone(), cell.clone()));
 }
 
-/// One cell's probe, for as long as it is selected: keep it started, and ask
-/// the resident what state it is in, every `probe.every` while it is ready
-/// and sooner while it is not. A probe that does not answer degrades the
-/// cell; it is never counted as a crash.
 async fn probe_loop(host: impl MachineServiceHost, cell: Arc<Cell>) {
     let machine_cell = cell.machine.as_ref().expect("only machine cells probe");
     loop {
         if machine_cell.retired.load(Ordering::Acquire) {
             break;
         }
-        // Read before the pass acts on it, so a change during the pass ends the
-        // wait after it.
+        // WHY: Sample fleet state before acting so a change during the pass interrupts its wait.
         let seen = machine_view(&host, &machine_cell.machine);
-        // Nothing watches the copy, so this pass is where an edit is noticed.
-        // Apply is what leaves a refused cell out, and it drains this one.
+        // WHY: No watcher observes edits to the installed copy; reconcile refusals on this pass.
         if machine_artifact_refused(&host, machine_cell).await {
             apply(&host, "its copy was edited").await;
         }
         ensure_cell(&host, &cell, "runner (machine service)").await;
-        // A resident survives a link gap, and a probe of a machine that is away
-        // can only time out.
         let pause = match cell
             .serving()
             .filter(|_| attached(&host, &machine_cell.machine))
@@ -847,8 +767,6 @@ async fn probe_loop(host: impl MachineServiceHost, cell: Arc<Cell>) {
     machine_cell.probe_task.store(false, Ordering::Release);
 }
 
-/// Wait out `pause`, ending early if the cell is woken or its machine no longer
-/// looks the way it did in `seen`.
 async fn wait_for_next_pass(
     host: &impl MachineServiceHost,
     machine_cell: &MachineCell,
@@ -884,7 +802,6 @@ fn spec_for(cell: &Cell, incarnation: &Incarnation) -> LaunchSpec {
     }
 }
 
-/// Run the declaration's probe and read its answer.
 async fn probe_status(host: &impl MachineServiceHost, spec: &LaunchSpec) -> ProbeOutcome {
     let (Some(probe), Some(launch)) = (
         spec.declaration
@@ -913,8 +830,6 @@ async fn probe_status(host: &impl MachineServiceHost, spec: &LaunchSpec) -> Prob
     }
 }
 
-/// Probe a serving resident, and list its tools when it is ready and speaks
-/// MCP. A listing that fails keeps the catalog it had.
 pub async fn probe_once(
     host: &impl MachineServiceHost,
     cell: &Arc<Cell>,
@@ -948,8 +863,6 @@ pub async fn probe_once(
     }
 }
 
-/// A native resident is booted once its process has started and its probe
-/// has answered within [`READY_TIMEOUT`], whatever state the answer reports.
 pub async fn first_probe(
     host: &impl MachineServiceHost,
     cell: &Arc<Cell>,
@@ -999,7 +912,6 @@ pub async fn first_probe(
 
 const DUPLEX_CAPACITY: usize = 64 * 1024;
 
-/// The cell's one facade, made on first use.
 pub fn facade_for(
     host: &impl ServiceRestartHost,
     cell: &Arc<Cell>,
@@ -1016,16 +928,9 @@ pub fn facade_for(
     Some(facade.clone())
 }
 
-/// The gateway's way into an `mcp-stdio` resident: the cell's serving
-/// incarnation's stdio, one connection at a time.
-///
-/// The cell owns it, which is what makes "one facade per instance" a fact
-/// rather than a convention: a second facade on one instance was a second
-/// claimant on its lease, and the claimants' renewal loops displaced one
-/// another until the machine's admission queue filled (CAIRN-4205).
 struct MachineServiceFacade<H> {
     host: H,
-    /// Weak, because the cell holds the facade.
+    // WHY: The cell owns the facade; a strong back-reference would keep the retired cell alive.
     cell: Weak<Cell>,
     key: String,
     label: String,
@@ -1055,8 +960,6 @@ impl<H: ServiceRestartHost> PlacedFacade for MachineServiceFacade<H> {
     }
 }
 
-/// A serving incarnation no gateway connection has taken yet. An MCP session
-/// is one per process, so one already taken is let go and replaced.
 async fn fresh_incarnation(
     host: &impl ServiceRestartHost,
     cell: &Arc<Cell>,
@@ -1083,8 +986,6 @@ async fn fresh_incarnation(
     Err(format!("{label}: no fresh process could be started"))
 }
 
-/// Let go of a resident whose gateway connection ended, so the next one
-/// starts fresh. Not a crash: the runner ended it.
 async fn detach(
     host: &impl ServiceRestartHost,
     cell: &Arc<Cell>,
@@ -1116,9 +1017,6 @@ async fn detach(
     }
 }
 
-/// Carry bytes between the gateway's half of the duplex and the resident.
-/// The resident's exit drops its sink, which ends this and so the gateway's
-/// stream; the gateway closing its half lets the resident go.
 async fn pump(
     host: impl ServiceRestartHost,
     cell: Arc<Cell>,
@@ -1170,39 +1068,24 @@ async fn machine_artifact_refused(
     .unwrap_or(false)
 }
 
-/// One machine service on one machine.
 #[derive(Clone)]
 pub struct MachineServiceInstance {
     pub key: MachineServiceKey,
     pub machine: String,
     pub state: InstanceState,
-    /// `override <path> (set by ...)`, `installed <version> (pack)`, or
-    /// `not installed: <reason>`, naming who chose it as the row records.
     pub provenance: String,
-    /// The pack artifact this machine holds, when it is the one declared.
     pub installed_version: Option<String>,
-    /// The binary the selection runs instead of the pack's artifact.
     pub override_command: Option<String>,
-    /// Who made the selection, when the row recorded it.
     pub set_by: Option<cairn_config::fleet::SetBy>,
     pub catalog: Vec<McpToolDef>,
     pub probed_at_ms: Option<i64>,
-    /// Whether it serves MCP to this runner's gateway: a per-machine resident
-    /// with `transport: mcp-stdio`, or a fleet service's host instance.
     pub serves_mcp: bool,
-    /// The gateway's way in, while the cell exists.
     pub facade: Option<Arc<dyn PlacedFacade>>,
-    /// `placement: fleet`: delivered to the machine, never a resident.
     pub fleet: bool,
-    /// For a fleet service's host instance that is ready, what the host
-    /// launches on demand.
     pub launch: Option<NativeLaunch>,
 }
 
 impl MachineServiceInstance {
-    /// The state as a short phrase. A fleet instance that is ready describes
-    /// the artifact, not the capability: it is installed, and whether what it
-    /// needs is present is the program's to say when it is called.
     pub fn sentence(&self) -> String {
         match (&self.state, self.fleet) {
             (InstanceState::Ready, true) => "installed".to_string(),
@@ -1223,8 +1106,6 @@ impl std::fmt::Debug for MachineServiceInstance {
     }
 }
 
-/// Every machine `key` has an instance on, with its state: the machines the row
-/// selects it on, or for a fleet service every machine it is delivered to.
 pub fn instances(
     host: &impl MachineServiceHost,
     key: &MachineServiceKey,
@@ -1245,8 +1126,6 @@ pub fn instances(
         .collect()
 }
 
-/// Every machine service on `machine`, with its state: the per-machine ones the
-/// row selects there, and every fleet service.
 pub fn instances_on(host: &impl MachineServiceHost, machine: &str) -> Vec<MachineServiceInstance> {
     let row = host.selected_machine_services();
     let views = host.machine_service_supervisor().host().machines(host);
@@ -1256,7 +1135,6 @@ pub fn instances_on(host: &impl MachineServiceHost, machine: &str) -> Vec<Machin
         .into_iter()
         .filter_map(|(key, selection)| {
             let declared = declared(host, key);
-            // A fleet key's row entry is an override, not a selection.
             (declared.placement() != Some(Placement::Fleet))
                 .then(|| instance(host, key, &name, selection, &declared, &views))
         })
@@ -1276,8 +1154,6 @@ pub fn instances_on(host: &impl MachineServiceHost, machine: &str) -> Vec<Machin
     instances
 }
 
-/// The keys of every machine service with an instance anywhere: each one the
-/// row names, and every fleet service.
 pub fn selected_keys(host: &impl MachineServiceHost) -> Vec<MachineServiceKey> {
     let mut keys: Vec<MachineServiceKey> = host
         .selected_machine_services()
@@ -1290,21 +1166,14 @@ pub fn selected_keys(host: &impl MachineServiceHost) -> Vec<MachineServiceKey> {
     keys
 }
 
-/// The public name of the machine this runner runs on: its colocated executor,
-/// which shares the runner's home. Only it can launch a fleet service today.
 pub const HOST_MACHINE: &str = LOCAL_EXECUTOR_NAME;
 
-/// One fleet service an installed pack declares.
 pub struct FleetService {
     pub key: MachineServiceKey,
     pub package: ServicePackage,
-    /// Why the pack's own artifact may not run; see [`ServiceSource::refusal`].
     pub refusal: Option<String>,
 }
 
-/// Every fleet service the installed packs declare, in key order: the one place
-/// that enumerates them, for delivery, instances, and readiness alike. A
-/// declaration that does not parse is not one, since nothing says it is fleet.
 pub fn fleet_services(host: &impl MachineServiceHost) -> Vec<FleetService> {
     let mut services = Vec::new();
     for (pack, source) in host.machine_service_supervisor().sources().packs(host) {
@@ -1340,8 +1209,6 @@ pub fn fleet_services(host: &impl MachineServiceHost) -> Vec<FleetService> {
     services
 }
 
-/// The machines a fleet service has an instance on: the host, every attached or
-/// enrolled machine, and any the row overrides it on, by name.
 fn fleet_machines(
     key: &MachineServiceKey,
     row: &MachineServicesConfig,
@@ -1363,8 +1230,6 @@ fn fleet_machines(
     machines.into_iter().collect()
 }
 
-/// A fleet service on one machine. There is no cell: the state is the
-/// machine's install report, or the operator's override.
 fn fleet_instance(
     host: &impl MachineServiceHost,
     key: &MachineServiceKey,
@@ -1444,8 +1309,6 @@ fn fleet_instance(
     }
 }
 
-/// A fleet instance's state, from what its machine reports holding. Never
-/// `Starting`, `WaitingForOperator` or `Degraded`: nothing runs to be in them.
 fn fleet_state(
     key: &MachineServiceKey,
     machine: &str,
@@ -1468,8 +1331,6 @@ fn fleet_state(
         }
         Some(Ok(_)) => {}
     }
-    // The host launches an override itself; another machine's is only as
-    // present as the machine.
     if override_command.is_some() {
         return if view.is_some() || machine == HOST_MACHINE {
             InstanceState::Ready
@@ -1512,10 +1373,6 @@ fn fleet_state(
     }
 }
 
-/// What the host launches for a fleet service: the operator's override when
-/// one is set, else the pack's artifact as installed under `home`, marker
-/// checked, with the declaration's arguments. Never a PATH lookup. Not
-/// MCP-shaped: anything that launches a fleet service on demand reads this.
 fn fleet_launch(
     home: &std::path::Path,
     key: &MachineServiceKey,
@@ -1634,7 +1491,6 @@ fn instance(
     }
 }
 
-/// The version a machine holds, when it holds the artifact the pack declares.
 fn installed_version(
     report: Option<&InstalledMachineService>,
     artifact_sha: Option<&str>,
@@ -1645,7 +1501,6 @@ fn installed_version(
         .map(|report| report.version.clone())
 }
 
-/// An instance's own sentence for what it runs and who chose it.
 fn provenance(
     host: &impl MachineServiceHost,
     instance: (&MachineServiceKey, &str),
@@ -1661,8 +1516,6 @@ fn provenance(
     let set_by = selection.and_then(|selection| selection.set_by.as_ref());
     match (override_command, installed_version, report) {
         (Some(command), _, _) => format!("override {command} ({})", setter(set_by)),
-        // A fleet service's artifact has no row entry and so no setter; a
-        // selection made before attribution says nothing rather than guess.
         (None, Some(version), _) => match set_by {
             Some(set_by) => format!("installed {version} (pack; {})", setter(Some(set_by))),
             None => format!("installed {version} (pack)"),
@@ -1687,26 +1540,18 @@ fn provenance(
     }
 }
 
-/// Tell open windows this instance's state changed, if it has since the last
-/// time this was asked.
-///
-/// The comparison is what keeps a five-minute probe that keeps saying `ready`
-/// from refetching every catalog in every window. Returns whether it announced.
 pub fn announce_state(host: &impl MachineServiceHost, cell: &Arc<Cell>) -> bool {
     let Some(machine_cell) = cell.machine.as_ref() else {
         return false;
     };
     let row = host.selected_machine_services();
     let key = &machine_cell.key;
-    // An unselected machine reports no instance, and the write that unselected
-    // it told open windows itself.
     let Some(selection) = row.selection(key, &machine_cell.machine) else {
         return false;
     };
     let declared = declared(host, key);
     let view = machine_view(host, &machine_cell.machine);
     let (_, report) = holding(key, &declared, view.as_ref());
-    // As `instance` reads it: a drained cell has left the set.
     let current = host
         .machine_service_supervisor()
         .existing("", &cell.owner, &cell.service);

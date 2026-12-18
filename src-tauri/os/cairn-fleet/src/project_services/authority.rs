@@ -277,7 +277,6 @@ fn classify_delegated(
                 return Err(refused("read without naming targets".to_string()));
             }
             for path in paths {
-                // WHY: A home-relative attachment can resolve outside the service home.
                 let target = without_query(path);
                 let allowed = target.starts_with("https://")
                     || target.starts_with("http://")

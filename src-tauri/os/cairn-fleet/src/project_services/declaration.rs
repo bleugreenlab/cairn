@@ -1,17 +1,3 @@
-//! What a project service is, as its repository declares it.
-//!
-//! A service is a package at `.cairn/services/<id>/`: a `service.yaml`
-//! manifest beside a Bun entry built on `@cairn/sdk/service`. This module owns
-//! the manifest's schema and validation, the package's source hash (the value a
-//! running incarnation is compared against to decide whether it is current),
-//! and the [`ServiceSource`] seam through which the supervisor reads packages.
-//!
-//! The seam exists so that *where* a package comes from stays a property of
-//! the selected source. [`BaseTipSource`] reads an InTree project's default-branch
-//! tip; [`WorkspaceSource`] reads a pinned configuration-store commit under
-//! `services/`. Both reuse bounded object reads and never read working files.
-//! Nothing outside this module may assume the base tip.
-
 use cairn_codec::objects::{ObjectReadError, ObjectStore, TreeEntryKind};
 use cairn_common::executor_protocol::ExecutorSelector;
 use serde::Deserialize;
@@ -20,9 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// The manifest filename inside a service package.
 pub const MANIFEST_FILE: &str = "service.yaml";
-/// The entry a manifest that names none runs.
 pub const DEFAULT_ENTRY: &str = "main.ts";
 
 pub const DEFAULT_MEMORY_MB: u32 = 256;
@@ -32,30 +16,22 @@ pub const MAX_CALL_TIMEOUT_SECONDS: u32 = 300;
 const MAX_CONCURRENCY: u32 = 64;
 const MAX_MEMORY_MB: u32 = 8 * 1024;
 
-/// A scheduled method runs at most this often and at least this rarely: the
-/// interval grammar thread automations had, which `schedule` replaces.
 pub const MIN_SCHEDULE_EVERY_MS: i64 = 5 * 60 * 1_000;
 pub const MAX_SCHEDULE_EVERY_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 const MAX_SCHEDULE_ENTRIES: usize = 16;
-/// How long an `on_demand` incarnation may sit with no call before it is
-/// stopped, when its manifest names no `idleStopAfter`.
 pub const DEFAULT_IDLE_STOP_AFTER: Duration = Duration::from_secs(5 * 60);
 const MIN_IDLE_STOP_AFTER: Duration = Duration::from_secs(60);
 const MAX_IDLE_STOP_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// A package is shipped to its executor as runtime assets, so it is bounded
-/// well inside the protocol's own asset limits, leaving room for the SDK.
+// WHY: Leave room under the executor's runtime asset limits for the SDK.
 const MAX_PACKAGE_FILES: usize = 128;
 const MAX_PACKAGE_BYTES: usize = 8 * 1024 * 1024;
 
-/// When a service's first incarnation starts.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StartPolicy {
-    /// On its first call, or an explicit start.
     #[default]
     OnDemand,
-    /// When the runner starts, and whenever the declaration appears.
     Launch,
 }
 
@@ -68,9 +44,6 @@ impl StartPolicy {
     }
 }
 
-/// The placement a service may ask for: a machine by name, or a platform,
-/// refined by toolchains. Deliberately narrower than [`ExecutorSelector`], whose
-/// containment and nested-sandbox fields are not a package's to choose.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ServiceExecutor {
@@ -93,7 +66,6 @@ struct ServiceLimitsManifest {
     call_timeout_seconds: Option<u32>,
 }
 
-/// One `schedule` entry as written.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScheduleManifestEntry {
@@ -103,7 +75,6 @@ struct ScheduleManifestEntry {
     args: Option<serde_json::Value>,
 }
 
-/// What runs a service, as written.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum RuntimeKind {
@@ -112,18 +83,12 @@ enum RuntimeKind {
     Native,
 }
 
-/// How many instances of a service run.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Placement {
-    /// One instance, wherever its `executor` places it.
     #[default]
     Single,
-    /// One resident on each machine the fleet row selects it on.
     PerMachine,
-    /// Delivered to every attached machine whose target the declaration ships,
-    /// with no row selection. Never a resident: it holds no lease and has no
-    /// cell, and whatever consumes it launches it on demand.
     Fleet,
 }
 
@@ -137,25 +102,18 @@ impl Placement {
     }
 }
 
-/// What a service's stdio carries.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Transport {
-    /// The service protocol, one JSON frame per line (`@cairn/sdk/service`).
     Ndjson,
-    /// An MCP server on stdio, which the gateway reaches through the cell.
     McpStdio,
-    /// Nothing: the process is supervised and probed, and its stdout dropped.
     None,
 }
 
-/// Whether a service holds a Cairn callback bearer.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Callback {
-    /// A standing run and bearer, as every bun service has.
     Cairn,
-    /// No run, no bearer, no `CAIRN_*` environment.
     None,
 }
 
@@ -190,7 +148,6 @@ struct ProbeManifest {
     waiting_for_operator: Vec<String>,
 }
 
-/// `service.yaml` as written.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ServiceManifest {
@@ -227,87 +184,59 @@ struct ServiceManifest {
     probe: Option<ProbeManifest>,
 }
 
-/// The largest artifact a declaration may name: the install plane's own cap.
 pub const MAX_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARGS: usize = 32;
 const MIN_PROBE_EVERY: Duration = Duration::from_secs(60);
 const MAX_PROBE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// One published artifact of a native service, for one target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeArtifact {
     pub url: String,
     pub sha256: String,
     pub size: u64,
     pub archive: Option<cairn_common::archive::ArchiveKind>,
-    /// The executable's path inside the unpacked artifact, `/`-separated.
     pub executable: String,
 }
 
-/// How the supervisor asks a native service what state it is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeSpec {
-    /// Run on the executable as a one-shot; its stdout must be JSON.
     pub args: Vec<String>,
     pub every: Duration,
-    /// A JSON pointer to the boolean that means "ready".
     pub ready: String,
-    /// JSON pointers tried in order for the reason it is not ready.
     pub reason: Vec<String>,
-    /// Reasons that mean a person has to act on the machine (grant a
-    /// permission, log in), as opposed to the service being degraded.
     pub waiting_for_operator: Vec<String>,
 }
 
-/// A pinned native executable a pack ships per target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSpec {
-    /// The resident's arguments.
     pub args: Vec<String>,
     pub version: String,
-    /// Run on the installed executable; its output must contain `version`.
     pub prove: Vec<String>,
-    /// By the artifact plane's target triple.
     pub targets: BTreeMap<String, NativeArtifact>,
-    /// Present exactly for `placement: per-machine`: a fleet service has no
-    /// resident to probe. Read through [`NativeSpec::resident_probe`].
     probe: Option<ProbeSpec>,
 }
 
 impl NativeSpec {
-    /// How a resident is asked its state: `Some` for a per-machine service,
-    /// `None` for a fleet service, which is never a resident.
     pub fn resident_probe(&self) -> Option<&ProbeSpec> {
         self.probe.as_ref()
     }
 }
 
-/// What runs a validated service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Runtime {
-    /// `bun` importing `entry` from the package, built on `@cairn/sdk/service`.
-    Bun {
-        entry: String,
-    },
+    Bun { entry: String },
     Native(NativeSpec),
 }
 
-/// A method the supervisor calls on a fixed cadence, with no caller but the
-/// service's owner and no turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleEntry {
-    /// The interval as written, for display.
     pub every: String,
     pub every_ms: i64,
     pub method: String,
-    /// The call's params.
     pub args: serde_json::Value,
 }
 
 impl ScheduleEntry {
-    /// What identifies the entry across versions of its declaration: method,
-    /// interval, and args. Reordering entries keeps each one's cadence;
-    /// changing any of the three makes a new entry with a new anchor.
     pub fn key(&self) -> String {
         let mut hasher = Sha256::new();
         for part in [
@@ -340,15 +269,11 @@ impl Default for ServiceLimits {
 }
 
 impl ServiceLimits {
-    /// Calls beyond `concurrency` wait in a queue this deep before the service
-    /// answers `busy`.
     pub fn queue_depth(&self) -> u32 {
         self.concurrency.saturating_mul(2)
     }
 }
 
-/// A validated declaration: everything the supervisor needs to place and
-/// start a service, with every default resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceDeclaration {
     pub id: String,
@@ -359,21 +284,15 @@ pub struct ServiceDeclaration {
     pub transport: Transport,
     pub callback: Callback,
     pub start: StartPolicy,
-    /// `None` lets the fleet choose.
     pub executor: Option<ExecutorSelector>,
     pub env: BTreeMap<String, String>,
     pub limits: ServiceLimits,
-    /// Methods the supervisor calls on a cadence.
     pub schedule: Vec<ScheduleEntry>,
-    /// How long an idle incarnation lives: `Some` for an `on_demand`
-    /// service, `None` for a `launch` service, which never idle-stops.
     pub idle_stop_after: Option<Duration>,
-    /// The manifest exactly as committed, for the resource read.
     pub manifest_text: String,
 }
 
 impl ServiceDeclaration {
-    /// The bun entry, or `None` for a native service.
     pub fn entry(&self) -> Option<&str> {
         match &self.runtime {
             Runtime::Bun { entry } => Some(entry),
@@ -389,34 +308,23 @@ impl ServiceDeclaration {
     }
 }
 
-/// A declaration together with the files it runs, read at one revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServicePackage {
     pub declaration: ServiceDeclaration,
-    /// Package-relative paths, sorted, with their bytes.
     pub files: Vec<(String, Vec<u8>)>,
     pub source_hash: String,
-    /// For a native service, what this one machine runs: set by the machine's
-    /// source, whose `source_hash` then covers it too.
     pub launch: Option<NativeLaunch>,
 }
 
-/// The native executable one machine runs, and how it was chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeLaunch {
-    /// The absolute override, or a managed-program intent the executor
-    /// resolves under its home.
     pub program: String,
     pub args: Vec<String>,
-    /// `CredentialFloor` for an override, a binary of someone's naming whose
-    /// bytes nothing pins; `Unconfined` for the pack's pinned artifact.
     pub sandbox_mode: cairn_common::executor_protocol::ProcessSandboxMode,
     pub source: LaunchSource,
-    /// Who selected it, as the row records.
     pub set_by: Option<cairn_config::fleet::SetBy>,
 }
 
-/// Whether a native launch runs the pack's artifact or an override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchSource {
     Artifact,
@@ -433,9 +341,6 @@ impl LaunchSource {
 }
 
 impl NativeLaunch {
-    /// The pack's pinned artifact, unconfined: it is pinned by sha256 and
-    /// reviewed, and the pack-artifact floor waits on its own measurement
-    /// (`docs/services.md`).
     pub fn artifact(
         program: String,
         args: Vec<String>,
@@ -450,7 +355,6 @@ impl NativeLaunch {
         }
     }
 
-    /// An override, under the operator credential floor whoever set it.
     pub fn overriding(
         program: String,
         args: Vec<String>,
@@ -466,46 +370,29 @@ impl NativeLaunch {
     }
 }
 
-/// One entry in a source's listing. A malformed declaration is listed with its
-/// error rather than hidden, so the index can say why a service will not start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceListing {
     pub id: String,
     pub declaration: Result<ServiceDeclaration, String>,
 }
 
-/// Where service packages come from.
-///
-/// One value describes one revision of one project's packages. Every method is
-/// synchronous because the only implementation reads the object store, which
-/// is blocking; callers run them off the async runtime.
 pub trait ServiceSource: Send + Sync {
-    /// The revision this source reads, as it is shown to a person.
     fn revision(&self) -> &str;
-    /// Every declared service, sorted by id.
     fn list(&self) -> Result<Vec<ServiceListing>, String>;
-    /// One service's declaration and files; `None` when it is not declared.
     fn package(&self, id: &str) -> Result<Option<ServicePackage>, String>;
-    /// Why the source refuses to run what it ships for `id`, when it does. A
-    /// selection that brings its own binary still may.
     fn refusal(&self, _id: &str) -> Option<String> {
         None
     }
 }
 
-/// Where a package came from, as its errors name it: a directory in the
-/// repository, or a thread-owned service's resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageOrigin {
     package: String,
     manifest: String,
-    /// Whether a pack owns the service: only a pack may declare one resident
-    /// per machine, because only the operator's fleet row selects machines.
     pack_owned: bool,
 }
 
 impl PackageOrigin {
-    /// `.cairn/services/<id>` at the base tip.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn repository(id: &str) -> Self {
         let services_dir = cairn_config::project_source::tree_rel("services");
@@ -516,8 +403,6 @@ impl PackageOrigin {
         }
     }
 
-    /// A thread-owned service, whose manifest is its payload's `title`,
-    /// `description`, `entry`, and `manifest` rather than a file.
     pub fn thread(uri: &str) -> Self {
         Self {
             package: uri.to_string(),
@@ -526,7 +411,6 @@ impl PackageOrigin {
         }
     }
 
-    /// `services/<id>` in the installed pack `pack`.
     pub fn pack(pack: &str, id: &str) -> Self {
         Self {
             package: format!("pack {pack}: {PACK_SERVICES_DIR}/{id}"),
@@ -536,11 +420,8 @@ impl PackageOrigin {
     }
 }
 
-/// The directory a pack's service declarations live under, in its source.
 pub const PACK_SERVICES_DIR: &str = "services";
 
-/// Whether `id` may name a service: a lowercase letter, then up to 62
-/// lowercase letters, digits, or hyphens.
 pub fn is_valid_service_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     !bytes.is_empty()
@@ -551,8 +432,6 @@ pub fn is_valid_service_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// Parse and validate a manifest for the service `id`, naming `origin` in its
-/// errors.
 pub fn parse_service_manifest_in(
     origin: &PackageOrigin,
     id: &str,
@@ -671,10 +550,6 @@ fn transport_word(transport: Transport) -> &'static str {
     }
 }
 
-/// A `runtime: native` declaration: a pinned executable per target and no
-/// Cairn callback. `per-machine` runs one resident per selected machine with a
-/// probe that says whether it is ready; `fleet` is delivered to every machine
-/// and launched by whatever consumes it, so it has no probe.
 fn parse_native(
     origin: &PackageOrigin,
     id: &str,
@@ -909,8 +784,6 @@ fn resolve_probe(probe: ProbeManifest) -> Result<ProbeSpec, String> {
     })
 }
 
-/// An executable's place inside its unpacked artifact: a plain relative path
-/// that stays inside it, and for a bare file (no archive) a single name.
 fn validate_executable(executable: &str, archived: bool) -> Result<(), String> {
     let plain = !executable.is_empty()
         && !executable.starts_with('/')
@@ -1032,8 +905,7 @@ fn validate_entry(entry: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The runner owns every `CAIRN_*` variable a service sees; a declaration that
-/// could set one could impersonate another run or point the SDK elsewhere.
+// WHY: A manifest that sets SDK routing or run variables can impersonate another run.
 fn validate_env_key(key: &str) -> Result<(), String> {
     let bytes = key.as_bytes();
     let well_formed = !bytes.is_empty()
@@ -1078,11 +950,6 @@ fn resolve_limits(limits: &ServiceLimitsManifest) -> Result<ServiceLimits, Strin
     })
 }
 
-/// sha256 over the package's (path, bytes) pairs in path order.
-///
-/// Each field is length-prefixed so no two different packages can frame to the
-/// same byte stream, and sorting first makes the hash a property of the
-/// package's contents rather than of the order a tree walk produced them in.
 pub fn source_hash(files: &[(String, Vec<u8>)]) -> String {
     let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1096,8 +963,6 @@ pub fn source_hash(files: &[(String, Vec<u8>)]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Assemble a repository package from fixture files. The manifest and the
-/// entry it names must both be present.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn package_from_files(
     id: &str,
@@ -1106,7 +971,6 @@ pub fn package_from_files(
     package_from_files_in(&PackageOrigin::repository(id), id, files)
 }
 
-/// Assemble a package from its files, using `origin` in errors.
 pub fn package_from_files_in(
     origin: &PackageOrigin,
     id: &str,
@@ -1157,12 +1021,6 @@ pub fn package_from_files_in(
     })
 }
 
-/// Packages as they stand at the tip of a project's default branch.
-///
-/// Merging to the base branch is what puts code here, so a running service
-/// always runs code that has been through review and the operator's merge
-/// policy, and "restart when the source changes" is a hash comparison against
-/// this source after each base advance.
 pub struct BaseTipSource {
     repo_path: PathBuf,
     commit: String,
@@ -1170,7 +1028,6 @@ pub struct BaseTipSource {
 }
 
 impl BaseTipSource {
-    /// A source at `commit` in the repository at `repo_path`.
     pub fn at_commit(repo_path: PathBuf, commit: String) -> Result<Self, String> {
         let source = Self {
             repo_path,
@@ -1181,8 +1038,7 @@ impl BaseTipSource {
         Ok(source)
     }
 
-    /// The object store is opened per read: it is not `Sync`, and a source is
-    /// shared with whichever blocking task reads it.
+    // WHY: Open the object store per read; it is not `Sync` across blocking tasks.
     fn store(&self) -> Result<ObjectStore, String> {
         ObjectStore::new(&self.repo_path, None)
             .map_err(|error| format!("open repository object store: {error}"))
@@ -1223,7 +1079,6 @@ impl ServiceSource for BaseTipSource {
             let manifest_path = format!("{services_dir}/{}/{MANIFEST_FILE}", entry.name);
             let text = match store.read_path_at_commit(&self.commit, &manifest_path, &limits) {
                 Ok(bytes) => bytes,
-                // A directory without a manifest is not a service.
                 Err(ObjectReadError::PathNotFound(_)) => continue,
                 Err(error) => return Err(error.to_string()),
             };
@@ -1275,7 +1130,6 @@ impl ServiceSource for BaseTipSource {
     }
 }
 
-/// Packages from one pinned, committed Workspace snapshot, never its working files.
 pub struct WorkspaceSource(BaseTipSource);
 
 impl WorkspaceSource {
@@ -1298,11 +1152,8 @@ impl ServiceSource for WorkspaceSource {
     }
 }
 
-/// The keys a thread service's payload may carry.
 const PAYLOAD_KEYS: &[&str] = &["title", "description", "files", "entry", "manifest"];
 
-/// The package a stored (or about-to-be-stored) payload builds, validated by
-/// the same rules as a repository package. `uri` names it in errors.
 pub fn thread_package(
     name: &str,
     uri: &str,
@@ -1379,7 +1230,6 @@ pub fn thread_package(
     }
     let entry = text_field("entry")?.unwrap_or_else(|| DEFAULT_ENTRY.to_string());
     manifest.insert("entry".into(), Value::String(entry));
-    // JSON is YAML, so the one manifest parser reads it.
     let manifest_text = serde_json::to_string_pretty(&Value::Object(manifest))
         .map_err(|error| format!("the manifest does not serialize: {error}"))?;
     package_files.push((MANIFEST_FILE.to_string(), manifest_text.into_bytes()));
@@ -1403,7 +1253,6 @@ mod tests {
             .collect()
     }
 
-    /// The reference packages this repository ships must stay valid.
     #[test]
     fn the_in_repo_reference_services_parse() {
         for (id, manifest, main) in [
@@ -1456,7 +1305,6 @@ probe:
         parse_service_manifest_in(&PackageOrigin::pack("probe", "probe"), "probe", text)
     }
 
-    /// Each refusal names the key it is about.
     #[test]
     fn the_native_rules_refuse_with_the_key_named() {
         for (edit, _) in [
@@ -1505,7 +1353,6 @@ probe:
         }
     }
 
-    /// [`NATIVE`] as a fleet service: the same keys, and no probe.
     fn fleet() -> String {
         let probe_at = NATIVE.find("probe:\n").unwrap();
         NATIVE[..probe_at].replace("placement: per-machine", "placement: fleet")
@@ -1694,7 +1541,6 @@ probe:
         reordered.reverse();
         assert_eq!(source_hash(&a), source_hash(&reordered));
 
-        // Moving a byte from a path into the content must not collide.
         let framed_a = files(&[("ab", "c")]);
         let framed_b = files(&[("a", "bc")]);
         assert_ne!(source_hash(&framed_a), source_hash(&framed_b));
@@ -1738,7 +1584,6 @@ probe:
         git(repo, &["commit", "-m", "services"]);
         let first = git(repo, &["rev-parse", "HEAD"]);
 
-        // Uncommitted edits are invisible to the source.
         write(
             repo,
             ".cairn/services/echo/main.ts",

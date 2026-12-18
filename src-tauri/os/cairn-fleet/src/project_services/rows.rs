@@ -1,16 +1,3 @@
-//! The durable identity of a service: one `jobs` row per (project, owner,
-//! service), and one `runs` row per incarnation and per delegated call.
-//!
-//! The job's home is `cairn://p/<project>/services/<id>`, or for a thread's
-//! service `cairn://p/<project>/<thread>/services/<name>` (see
-//! `cairn_db::lineage::home_uri_for_job_conn`), so every run under it
-//! authenticates as `PrincipalRef::Agent { node: <that home>, run_id }`. The
-//! job has no issue, thread, or execution: a thread's service names its owner
-//! in `service_thread_id`, never `thread_id`, which would make the job one of
-//! the thread's own. Its status is `service` and its runs' start mode is
-//! `service`, so neither agent recovery nor the stale-run reaper mistakes them
-//! for an agent whose process went missing.
-
 use cairn_common::ids;
 use cairn_db::turso::params;
 
@@ -21,7 +8,6 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// The service's job, created on first use.
 pub async fn ensure_service_job(
     db: &LocalDb,
     project_id: &str,
@@ -82,7 +68,6 @@ pub async fn ensure_service_job(
     .map_err(|error| format!("Failed to ensure the service job: {error}"))
 }
 
-/// A new live run under the service's job.
 pub async fn mint_run(db: &LocalDb, project_id: &str, job_id: &str) -> Result<String, String> {
     let run_id = ids::mint_child(job_id);
     let (project_id, job_id, id) = (project_id.to_string(), job_id.to_string(), run_id.clone());
@@ -111,7 +96,6 @@ pub async fn mint_run(db: &LocalDb, project_id: &str, job_id: &str) -> Result<St
     Ok(run_id)
 }
 
-/// Finalize a service run. Idempotent: an already-final run is left alone.
 pub async fn finalize_run(db: &LocalDb, run_id: &str, exit_reason: &str) -> Result<(), String> {
     let (run_id, reason) = (run_id.to_string(), exit_reason.to_string());
     db.write(move |conn| {
@@ -131,8 +115,6 @@ pub async fn finalize_run(db: &LocalDb, run_id: &str, exit_reason: &str) -> Resu
     .map_err(|error| format!("Failed to finalize a service run: {error}"))
 }
 
-/// Finalize every service run a predecessor runner left live. Supervisor
-/// state is not persisted, so at startup none of them has a supervisor.
 pub async fn finalize_orphaned_runs(db: &LocalDb) -> Result<u64, String> {
     db.write(move |conn| {
         Box::pin(async move {
@@ -165,10 +147,6 @@ mod tests {
         (dir, db)
     }
 
-    /// A thread's service is a job of its own, beside a project service of the
-    /// same name, whose home sits under the thread. It is not one of the
-    /// thread's jobs: `thread_id` stays empty, so it never inherits what a
-    /// thread job may do or appears in the thread's task list.
     #[tokio::test]
     async fn a_thread_service_job_is_homed_under_its_thread_without_being_the_threads() {
         let (_dir, db) = db().await;

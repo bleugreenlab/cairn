@@ -48,11 +48,7 @@ type BootFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Arc<Incarnation>, CallError>> + Send + 'a>,
 >;
 
-/// Start a new incarnation of `package` and wait for it to be ready. It is not
-/// installed as the serving incarnation; the caller decides that.
-///
-/// Boxed because it is recursive through its own event reader: a crash
-/// schedules a restart, which boots again.
+// WHY: Boxed because the event reader can restart the service and boot again.
 pub fn boot<'a>(
     host: &'a impl ServiceBootHost,
     cell: &'a Arc<Cell>,
@@ -87,8 +83,6 @@ async fn boot_incarnation(
         env: Vec::new(),
         native: package.launch.clone(),
     };
-    // A service with no callback (every native one) gets no job, no run, no
-    // bearer, and no `CAIRN_*` environment: nothing of Cairn's reaches it.
     let standing = match package.declaration.callback {
         Callback::Cairn => {
             Some(prepare_standing_run(host, cell, generation, package, &mut spec, actor).await?)
@@ -110,8 +104,6 @@ async fn boot_incarnation(
     };
     let audience = match &standing {
         Some(standing) => standing.audience.clone(),
-        // Never presented: a resident with no callback holds no bearer. The
-        // runner's own loopback stands in so the field keeps one shape.
         None => host.inactive_callback_audience()?,
     };
 
@@ -145,9 +137,6 @@ async fn boot_incarnation(
         process.events,
     ));
 
-    // Readiness is the transport's: a `ready` frame for the service protocol,
-    // and for a native resident, its probe answering at all, whatever state
-    // it reports.
     let outcome = match package.declaration.transport {
         Transport::Ndjson => greet(cell, &package.source_hash, &incarnation, &mut phase_rx).await,
         Transport::McpStdio | Transport::None => {
@@ -179,7 +168,6 @@ async fn boot_incarnation(
     Ok(incarnation)
 }
 
-/// A Cairn-callback service's standing run for one incarnation.
 pub struct Standing {
     pub run_id: String,
     pub audience: LeaseAudience,
@@ -245,10 +233,7 @@ pub async fn on_exit(
     .await;
 }
 
-/// Record a crash and decide what follows it: a restart after backoff, or
-/// `failed` once crashes come too fast.
-///
-/// Boxed for the same reason as [`boot`]: a failed restart crashes again.
+// WHY: Boxed because a failed restart can reenter crash handling.
 pub fn crashed<'a>(
     host: &'a impl ServiceRestartHost,
     cell: &'a Arc<Cell>,
@@ -326,17 +311,7 @@ async fn restart_after_backoff(
     }
 }
 
-/// Wait, then try an automatic restart again that the substrate refused to
-/// place.
-///
-/// The refusal is about the fleet (no residency granted, no route to the
-/// executor), and no process started, so it is not a crash and does not
-/// count toward [`CRASH_LIMIT`]: a service whose machine is briefly
-/// unplaceable must not end up `failed` for it. It backs off on its own
-/// count instead, and keeps trying until a placement succeeds or an operator
-/// stops it.
-///
-/// Boxed for the same reason as [`crashed`]: a refused retry retries again.
+// WHY: Boxed because an unplaced retry can schedule another retry.
 pub fn retry_placement<'a>(
     host: &'a impl ServiceRestartHost,
     cell: &'a Arc<Cell>,
@@ -370,8 +345,6 @@ pub fn retry_placement<'a>(
     })
 }
 
-/// A serving incarnation, starting one if the service is idle. Refuses a
-/// stopped or failed service.
 pub async fn ensure_serving(
     host: &impl ServiceRestartHost,
     cell: &Arc<Cell>,
@@ -439,8 +412,7 @@ pub async fn ensure_serving(
     }
 }
 
-/// Replace the serving incarnation with `package`, or start it if none is
-/// serving. The caller holds `cell.ops`.
+// WHY: The caller holds `cell.ops` across boot and the serving-generation swap.
 pub async fn replace(
     host: &impl ServiceRestartHost,
     cell: &Arc<Cell>,
@@ -579,8 +551,6 @@ async fn prepare_standing_run(
         .collect();
     env.extend([
         ("CAIRN_RUN_ID".to_string(), run_id.clone()),
-        // A run bearer, never the machine secret: it speaks for this run alone
-        // and is revoked when the incarnation ends.
         ("CAIRN_MCP_SECRET".to_string(), token),
         (
             "CAIRN_ENV".to_string(),
@@ -588,7 +558,6 @@ async fn prepare_standing_run(
         ),
         ("CAIRN_SERVICE".to_string(), cell.service.clone()),
     ]);
-    // A service elsewhere is told its callback by the executor that relays it.
     if let super::types::ResidentCallback::Direct { url } = &callback {
         env.push(("CAIRN_CALLBACK_URL".to_string(), url.clone()));
     }

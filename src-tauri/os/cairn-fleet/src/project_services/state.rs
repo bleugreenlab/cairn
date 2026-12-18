@@ -32,27 +32,16 @@ pub enum Phase {
 
 pub type Reply = oneshot::Sender<Result<Value, CallError>>;
 
-/// One running process of a service.
 pub struct Incarnation {
     pub generation: u64,
-    /// The standing run, for a service with a Cairn callback; a native
-    /// resident has none.
     pub run_id: Option<String>,
     pub source_hash: String,
     pub declaration: ServiceDeclaration,
-    /// What its stdio carries, which decides how its stdout is read.
     pub transport: Transport,
-    /// A native service's executable, which its probe runs too.
     pub launch: Option<NativeLaunch>,
-    /// Where an `mcp-stdio` resident's stdout goes: the one gateway
-    /// connection attached to it, once one is.
     pub stdout_sink: StdMutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
-    /// Whether a gateway connection has taken this process's stdio. An MCP
-    /// session is one per process, so a second connection gets a fresh one.
     pub attached: AtomicBool,
     pub executor: String,
-    /// Where this process calls back, as the audience its bearers are bound
-    /// to: each call's delegated bearer is minted for it too.
     pub callback_audience: LeaseAudience,
     pub input: Arc<dyn HostInput>,
     pub pending: StdMutex<HashMap<String, Reply>>,
@@ -61,10 +50,7 @@ pub struct Incarnation {
     pub drained_notify: Notify,
     pub gate: Arc<Semaphore>,
     pub waiting: AtomicUsize,
-    /// Set when the runner means for this process to end, so its exit is
-    /// not a crash: boot failure, drain, stop, replacement. A violation kill
-    /// leaves it unset on purpose, so a misbehaving service backs off and
-    /// fails like one that crashed.
+    // WHY: Leave this unset for protocol violation kills so misbehavior spends crash budget.
     pub retiring: AtomicBool,
     pub started_at: Instant,
 }
@@ -107,8 +93,6 @@ pub struct CellState {
     pub generation: u64,
     pub current: Option<Arc<Incarnation>>,
     pub crashes: VecDeque<Instant>,
-    /// Automatic restarts the substrate has refused to place in a row. Kept
-    /// apart from `crashes`: a process that never started did not crash.
     pub placement_refusals: u32,
     pub restarts: u64,
     pub backoff_until: Option<Instant>,
@@ -117,9 +101,6 @@ pub struct CellState {
     pub recent: VecDeque<CallRecord>,
 }
 
-/// Whether a cell's schedule task runs. `epoch` is bumped, under the same
-/// lock, every time the cell's schedule rows may have changed, so a task that
-/// found no rows can exit without missing rows written meanwhile.
 impl CellState {
     pub fn record_crash(&mut self, generation: u64, what: &str) -> Option<(Duration, u64)> {
         if self
@@ -182,6 +163,7 @@ impl CellState {
 #[derive(Default)]
 pub struct ScheduleTask {
     pub running: bool,
+    // WHY: The epoch prevents an exiting task from missing a concurrent schedule write.
     pub epoch: u64,
 }
 
@@ -190,36 +172,18 @@ pub struct Cell {
     pub project_key: String,
     pub owner: ServiceOwner,
     pub service: String,
-    /// Serializes start, replace, and stop.
     pub ops: tokio::sync::Mutex<()>,
     pub state: StdMutex<CellState>,
-    /// Calls admitted and not yet ended, whichever incarnation serves them.
-    /// The idle stop reads it under `state`'s lock, and a call counts itself
-    /// before it looks for a serving incarnation, so no call can find one the
-    /// idle stop is taking.
     pub in_flight: AtomicUsize,
-    /// When a call last began or ended, or an incarnation was installed.
     pub last_activity: StdMutex<Instant>,
     pub schedule_task: StdMutex<ScheduleTask>,
     pub schedule_changed: Notify,
-    /// Whether a deferred occurrence has been logged this runner, so a
-    /// project service whose schedule waits on the startup catch-up writes
-    /// one row rather than one per recheck.
     pub deferral_noted: AtomicBool,
-    /// Scheduled occurrences the placement substrate refused, by entry key:
-    /// each is left due and tried again rather than recorded as failed.
     pub placement_retries: StdMutex<BTreeMap<String, PlacementRetry>>,
-    /// The newest generation of a service deleted under this name. Its log
-    /// went with it, so a row a draining process of that generation or an
-    /// earlier one writes afterwards is dropped rather than starting the log
-    /// again; a service written again later boots a higher generation.
+    // WHY: Late rows from a draining generation must not recreate the log of a deleted service.
     pub deleted_through: AtomicU64,
-    /// Sends a call's first attempt to this incarnation, standing in for the
-    /// race where a replacement lands between choosing one and sending.
     #[cfg(any(test, feature = "test-utils"))]
     pub force_first_pick: StdMutex<Option<Arc<Incarnation>>>,
-    /// A machine service's per-machine state: its probe, its facade, and why
-    /// it cannot start. `None` for every other owner.
     pub machine: Option<MachineCell>,
 }
 
@@ -248,7 +212,6 @@ impl Cell {
     ) -> (bool, String) {
         let booting = incarnation.phase() == Phase::Booting;
         let _ = incarnation.phase.send(Phase::Exited);
-        // The attached gateway connection sees its stream end.
         incarnation.stdout_sink.lock().unwrap().take();
         let generation = incarnation.generation;
         let code_text = code.map_or("no exit code".to_string(), |code| {
@@ -258,8 +221,6 @@ impl Cell {
             "service_crashed",
             format!("the service exited ({code_text}, {detail}) while the call was in flight"),
         ));
-        // A machine service whose machine went away did nothing wrong: it waits
-        // for the machine, and starts again when it attaches.
         let machine_absent = executor_lost && self.machine.is_some();
         if machine_absent {
             let mut state = self.state.lock().unwrap();
@@ -276,7 +237,6 @@ impl Cell {
         (expected, code_text)
     }
 
-    /// The service's home: its resource, and the home its runs act under.
     pub fn home(&self) -> String {
         self.owner.home(&self.project_key, &self.service)
     }
@@ -291,7 +251,6 @@ impl Cell {
     }
 }
 
-/// A cell's key: (project id, [`ServiceOwner::key`], service).
 pub type CellKey = (String, String, String);
 
 pub fn cell_key(project_id: &str, owner: &ServiceOwner, service: &str) -> CellKey {
@@ -302,21 +261,15 @@ pub fn cell_key(project_id: &str, owner: &ServiceOwner, service: &str) -> CellKe
     )
 }
 
-/// One reconciliation lock per `(project, owner)`.
 pub type SourceApplyLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
 pub struct ServiceSupervisor {
     host: RwLock<Arc<dyn ServiceHost>>,
     sources: RwLock<Arc<dyn SourceProvider>>,
     pub cells: StdMutex<HashMap<CellKey, Arc<Cell>>>,
-    /// Lock before pinning a source so overlapping notifications cannot publish
-    /// an older snapshot after a newer reconciliation for the same owner.
+    // WHY: Lock before pinning a source so overlapping notifications cannot publish an older snapshot after a newer reconciliation for the same owner.
     pub source_apply: StdMutex<SourceApplyLocks>,
-    /// Set when the project pass of runner start begins, after the startup
-    /// catch-up has brought every base tip current. Until then a project
-    /// service's scheduled occurrence is deferred, not run from a stale tip.
     pub projects_current: AtomicBool,
-    /// Serializes machine service reconciliation passes.
     pub machine_apply: tokio::sync::Mutex<()>,
 }
 
@@ -405,7 +358,6 @@ impl ServiceSupervisor {
             .collect()
     }
 
-    /// A service's status, or `None` when this runner has never touched it.
     pub fn status(
         &self,
         project_id: &str,
@@ -440,7 +392,6 @@ impl ServiceSupervisor {
     }
 }
 
-/// A call counted against its cell's idle stop from admission to its end.
 pub struct InFlight(Arc<Cell>);
 
 impl InFlight {
@@ -453,8 +404,7 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        // The clock first, so an idle check that sees no call in flight also
-        // sees this one's end.
+        // WHY: Publish the end time before dropping the count so idle stop cannot see zero with a stale clock.
         *self.0.last_activity.lock().unwrap() = Instant::now();
         self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
     }

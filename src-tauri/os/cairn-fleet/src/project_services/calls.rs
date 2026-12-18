@@ -19,16 +19,12 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// Added to a retiring incarnation's call timeout before it is stopped.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
-/// Drain an incarnation: let its in-flight calls finish, then stop it.
 pub async fn retire(incarnation: Arc<Incarnation>) {
     incarnation.retiring.store(true, Ordering::Release);
     if incarnation.phase() == Phase::Exited {
         return;
     }
-    // Only the service protocol has a drain to ask for; anything else is
-    // stopped, as a resident always was.
     if incarnation.transport != Transport::Ndjson {
         incarnation.input.kill().await;
         return;
@@ -68,7 +64,6 @@ pub fn handle_frame(incarnation: &Incarnation, line: &[u8]) -> Result<(), String
             error,
         } => {
             let Some(reply) = incarnation.pending.lock().unwrap().remove(&id) else {
-                // A late answer to a call the runner already gave up on.
                 return Ok(());
             };
             let outcome = if ok {
@@ -93,8 +88,6 @@ pub fn handle_frame(incarnation: &Incarnation, line: &[u8]) -> Result<(), String
     Ok(())
 }
 
-/// A place in the incarnation's concurrency gate, or `busy` when its queue is
-/// full. The permit belongs to the incarnation that will run the call.
 pub async fn admit(
     service: &str,
     incarnation: &Arc<Incarnation>,
@@ -134,7 +127,6 @@ pub async fn send_call(
             "the call's deadline passed before it was sent",
         ));
     }
-    // Presented as the frame that carries it is built, once per frame sent.
     let token = present().map_err(|error| CallError::new("service_unavailable", error))?;
     let id = format!("c-{}", uuid::Uuid::new_v4().simple());
     let (reply, answer) = oneshot::channel();
@@ -184,11 +176,6 @@ pub async fn send_call(
     result
 }
 
-/// A service's answer, judged against the deadline it was given. An answer
-/// taken after the deadline means the call overran it: the runtime's timer
-/// fired late (a starved orchestrator does), so what the service said is not
-/// the call's outcome, only its detail. It fails with `deadline`, as it would
-/// have had the timer been on time.
 pub fn settle_answer(
     outcome: Result<Value, CallError>,
     deadline: Instant,
@@ -218,10 +205,6 @@ pub trait IdleStopHost: Send + Sync {
     fn service_host(&self) -> Arc<dyn ServiceHost>;
 }
 
-/// Stop generation `generation` once it has had no call in flight for
-/// `idle`. Not a sticky stop: the next call or scheduled tick starts the
-/// service again. Ends without stopping anything once the generation is no
-/// longer the one serving.
 pub async fn idle_watch(host: impl IdleStopHost, cell: Arc<Cell>, generation: u64, idle: Duration) {
     loop {
         let quiet_for = cell.last_activity.lock().unwrap().elapsed();
@@ -230,7 +213,6 @@ pub async fn idle_watch(host: impl IdleStopHost, cell: Arc<Cell>, generation: u6
             continue;
         }
         if cell.in_flight.load(Ordering::SeqCst) > 0 {
-            // The call's end resets the clock.
             tokio::time::sleep(idle).await;
             continue;
         }
@@ -265,10 +247,8 @@ pub async fn idle_watch(host: impl IdleStopHost, cell: Arc<Cell>, generation: u6
     }
 }
 
-/// How long a new incarnation has to answer `hello` with `ready`.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Send `hello` and wait for `ready`, within [`READY_TIMEOUT`].
 pub async fn greet(
     cell: &Cell,
     source_hash: &str,
@@ -332,7 +312,6 @@ pub trait IncarnationEventHost: Send + Sync {
     );
 }
 
-/// One incarnation's output, until it exits.
 pub async fn read_events(
     host: impl IncarnationEventHost,
     cell: Arc<Cell>,
@@ -421,15 +400,12 @@ async fn stderr_row(host: &impl IncarnationEventHost, cell: &Cell, generation: u
         .await;
 }
 
-/// What a call touched, for its logs.
 #[derive(Debug, Default)]
 pub struct CallTouched {
     pub writes: Vec<String>,
     pub batches: Vec<CallBatch>,
 }
 
-/// When a call was admitted, and when a generation was serving it: the
-/// boundary between placement wait and the time the deadline bounds.
 #[derive(Clone, Copy)]
 struct CallSpan {
     started: Instant,
@@ -546,8 +522,6 @@ async fn call_body(
         &request.owner,
         &request.service,
     );
-    // Who may call is the owner's to decide, and it is decided before the
-    // service is started for the call.
     if let Err(refusal) =
         super::runs::admit_caller(&request.owner, &request.project_key, &request.caller)
     {
@@ -578,10 +552,6 @@ async fn call_body(
     let serving = Instant::now();
     let deadline = serving + timeout;
 
-    // Everything slow about a call happens before an incarnation is chosen, so
-    // nothing stands between choosing the serving one and sending to it. The
-    // delegation is minted for the first incarnation's audience; a retry that
-    // lands on one whose lease was re-placed is minted a bearer for its own.
     let mut delegation = match host
         .delegate_service_call(
             &cell,
@@ -616,10 +586,7 @@ async fn call_body(
             }
         };
         served_by = incarnation.clone();
-        // A recovered lease moves the service to another machine, whose relay
-        // refuses a bearer bound to the old one. The call's run is the same;
-        // only where its credential may be presented changes, and every bearer
-        // of the run dies with it at `end_run`.
+        // WHY: A recovered lease can move to a relay that refuses the old bearer; keep the run but reissue its credential.
         if incarnation.callback_audience != delegation.audience {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match host.rebind_service_credential(
@@ -650,11 +617,7 @@ async fn call_body(
         })
         .await;
         drop(permit);
-        // A generation that was being retired when the call reached it never
-        // ran it: it refused (`draining`), was gone before the frame landed
-        // (`service_unavailable`), or exited having drained without it
-        // (`service_crashed`). Once, the call goes to the generation now
-        // serving. A call a generation accepted is never sent twice.
+        // WHY: Retirement is the only path eligible for replay; a normal service crash is not.
         let retired_without_running = incarnation.retiring.load(Ordering::Acquire)
             && matches!(&outcome, Err(error) if matches!(
                 error.code.as_str(),
