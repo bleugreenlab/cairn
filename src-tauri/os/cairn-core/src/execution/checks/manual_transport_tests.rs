@@ -61,7 +61,6 @@ fn commit_owned_policy_selects_new_paths_falls_back_and_fails_closed() {
         &[(EXECUTOR_WIRE_POLICY_FILE, &policy.to_string())],
         "branch policy",
     );
-    // The worktree is deliberately not the checked head.
     std::fs::write(repo.join(EXECUTOR_WIRE_POLICY_FILE), "not JSON").unwrap();
     let bundle: BTreeMap<String, Option<String>> = serde_json::from_str(
         &executor_base_content_bundle(&jj, repo, &base, &head, &changes).unwrap(),
@@ -83,7 +82,6 @@ fn commit_owned_policy_selects_new_paths_falls_back_and_fails_closed() {
         change_fingerprint(&[], Some(&original)),
         "a policy change must not reuse a key omitting the newly shipped base blobs"
     );
-    // A head predating the file uses BASE's policy, not a compiled default.
     let fallback = executor_base_content_entries(&jj, repo, &head, &missing, &changes).unwrap();
     assert!(fallback
         .iter()
@@ -140,8 +138,6 @@ fn executor_bundle_ignores_replaced_base_blobs() {
     assert_eq!(bundle.len(), 1);
 }
 
-/// A protocol source at `version`, in the shape the ledger derives it from:
-/// a heading for the version above the constant that reads it.
 fn protocol(version: u32) -> String {
     format!(
         "/// Version {version} changes the test wire.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = {version};\n"
@@ -162,9 +158,6 @@ fn changed_paths(env: &[(String, String)]) -> BTreeSet<String> {
         .collect()
 }
 
-/// A branch forked at protocol 40 that changes a wire file and bumps to 41
-/// must be compared with 40 even after main independently reaches 41. The
-/// target's tip would compare 41 with 41 and fail a correct change.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn explicit_revision_is_measured_from_its_fork_point_not_the_advanced_target() {
@@ -234,8 +227,6 @@ async fn explicit_revision_is_measured_from_its_fork_point_not_the_advanced_targ
     );
 }
 
-/// A stacked child is measured against its parent's branch: the parent's work
-/// is not the child's change.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn stacked_child_is_measured_against_its_parent_branch() {
@@ -274,8 +265,6 @@ async fn stacked_child_is_measured_against_its_parent_branch() {
 
 const LINT_CONFIG: &str = "checks:\n  lint:\n    command: bun run check:lint\n    executor: {requiredToolchains: [bun]}\n    when: review\n    impact:\n    - src/**\n";
 
-/// One lane's entry in the shipped baseline document, which names each entry
-/// by the parser that lane's script writes.
 fn lint_entry(env: &[(String, String)], parser: &str) -> serde_json::Value {
     let document: serde_json::Value = serde_json::from_str(
         value(
@@ -295,10 +284,6 @@ fn lint_entry(env: &[(String, String)], parser: &str) -> serde_json::Value {
         .clone()
 }
 
-/// A recorded lint row under `check`'s key at `baseline`'s base, written by
-/// `parser`. Rows of one key differ by environment, so each parser's row
-/// takes its own. It ran on the runner's platform, the verdict platform of a
-/// check that declares none.
 fn lint_row(baseline: &serde_json::Value, check: &str, parser: &str, findings: &[&str]) -> String {
     let document = serde_json::json!({
         "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
@@ -317,11 +302,6 @@ fn lint_row(baseline: &serde_json::Value, check: &str, parser: &str, findings: &
 
 const BOTH_LINTS_CONFIG: &str = "checks:\n  lint:\n    command: bun run check:lint\n    executor: {requiredToolchains: [bun]}\n    when: review\n    impact:\n    - src/**\n  rust-lint:\n    command: bun run check:rust\n    executor: {requiredToolchains: [bun, rust]}\n    when: review\n    impact:\n    - src-tauri/**/*.rs\n";
 
-/// rust-lint is the second base-subtracting check (tenet 1515). A branch's
-/// rust-lint lane carries only its own entry, read from rows recorded under
-/// `rust-lint` by the `rust-lint` parser: neither eslint's row for the same
-/// base nor a row of another parser under rust-lint's own name stands as its
-/// baseline.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_branch_rust_lint_lane_reads_rust_lint_rows_only() {
@@ -390,8 +370,6 @@ async fn a_branch_rust_lint_lane_reads_rust_lint_rows_only() {
     let unrecorded = lint_entry(&env, "rust-lint");
     assert_eq!(unrecorded["fingerprints"], serde_json::Value::Null);
 
-    // eslint's row for the same base, and an eslint-written row filed under
-    // rust-lint's own key, are both someone else's set.
     let eslint = lint_entry(&transport("lint").await.unwrap(), "eslint");
     db.execute_script(lint_row(
         &eslint,
@@ -426,9 +404,6 @@ async fn a_branch_rust_lint_lane_reads_rust_lint_rows_only() {
     );
 }
 
-/// A branch's lint lane carries its fork point's recorded finding set, read
-/// back from the store under the input key the base's own row was recorded
-/// at. Before any row records one, it carries the named absence instead.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
@@ -506,9 +481,6 @@ async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
     assert!(found.get("missing").is_none());
 }
 
-/// A run of the base against itself (main's cadence, a `--branch main`
-/// baseline) says so explicitly: the own-base document is the one signal
-/// that earns the whole-tree verdict, so its absence never does.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_lint_run_of_the_base_itself_ships_the_own_base_document() {
@@ -552,8 +524,6 @@ async fn a_lint_run_of_the_base_itself_ships_the_own_base_document() {
     );
 }
 
-/// The key a branch lint run is reused and recorded under, and the baseline
-/// its transport carries, from one resolved change.
 async fn lint_lane(
     bin: &str,
     home: &Path,
@@ -599,13 +569,6 @@ fn record_lint_tree_findings(baseline: &serde_json::Value, findings: &[&str]) ->
     lint_row(baseline, "lint", "eslint", findings)
 }
 
-/// cairn/6374 and cairn/9077: one head tree measured against two bases ships
-/// each base's own recorded set, and a base's set arriving after a run
-/// recorded its absence ships on the next run. The key is the measurement's,
-/// the same across all of them: the verdict differs by base, so it is judged
-/// against the base's set when read (`lint_baseline::judge_recorded_row_conn`)
-/// and a row recorded against one base never answers another unless its tree
-/// is clean, which no base can make red.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_lint_lane_ships_its_bases_set_under_one_measurement_key() {
@@ -640,7 +603,6 @@ async fn a_lint_lane_ships_its_bases_set_under_one_measurement_key() {
     .unwrap();
     let home = home.path();
 
-    // Neither base has recorded its set: both lanes report no verdict.
     let (main_unrecorded, main_baseline) =
         lint_lane(&bin, home, repo, &head, "main", db.clone()).await;
     let (parent_unrecorded, parent_baseline) =
@@ -679,8 +641,6 @@ async fn a_lint_lane_ships_its_bases_set_under_one_measurement_key() {
     }
 }
 
-/// An integration target that does not resolve refuses the run; it never
-/// degrades to another base.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn unresolvable_integration_target_refuses() {
@@ -708,8 +668,6 @@ async fn unresolvable_integration_target_refuses() {
     .unwrap_err();
 }
 
-/// The run row names the job's own integration target, read from the
-/// database it is handed: the owning one, which for a team job is its replica.
 #[tokio::test]
 async fn run_row_carries_a_stacked_childs_integration_target() {
     let db = cairn_core_base::storage::migrated_test_db("manual-run-row.db").await;

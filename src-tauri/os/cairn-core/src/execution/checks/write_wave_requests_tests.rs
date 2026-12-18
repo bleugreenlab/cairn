@@ -1,15 +1,3 @@
-//! A write wave driven end to end against a colocated fake executor:
-//! [`await_write_check_wave`] over [`run_write_checks_after_seal_inner`] on a
-//! real jj-coordinated project whose sealed write selects two declared fixers
-//! and three verdicts, with no cached verdicts.
-//!
-//! What it pins is the request shape of the write cadence: each fixer is its
-//! own change-returning request, chained on the previous fixer's fold; each
-//! verdict is its own pure-verdict request on the commit the chain ended at,
-//! all in flight at once, each recorded as its own request settles; and a
-//! verdict that rewrites the tree without declaring `fixes` is reported, never
-//! folded.
-
 use super::*;
 use crate::runs::branch::BranchResolution;
 use cairn_common::executor_protocol::{
@@ -26,12 +14,8 @@ use tokio::sync::mpsc;
 const JOB: &str = "job";
 const BRANCH: &str = "agent/feature";
 const VERDICTS: [&str; 3] = ["alpha", "beta", "gamma"];
-/// The verdict whose result the machine holds until the test releases it.
 const HELD: &str = "beta";
-/// The verdict that writes to the tree without declaring `fixes`.
 const UNDECLARED: &str = "gamma";
-/// A deadlock guard, never an oracle: every wait below is for an event the
-/// wave produces in well under a second.
 const DEADLINE: Duration = Duration::from_secs(60);
 
 fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
@@ -45,8 +29,6 @@ fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
     git_stdout(repo, &["rev-parse", "HEAD"])
 }
 
-/// Each fixer owns one file, so neither's fold moves the other's key; the
-/// verdicts read everything.
 fn contract() -> String {
     let mut config = String::from(
         "checks:\n  \
@@ -61,14 +43,10 @@ fn contract() -> String {
     config
 }
 
-/// What a fixer leaves its file as.
 fn fixed(path: &str) -> String {
     format!("formatted {path}\n")
 }
 
-/// The delta a fixer of `path` returns on `base`: a commit off `base` with
-/// the file in its fixed form, or `None` when `base` already has it, as a
-/// real formatter returns no change on a formatted tree.
 fn rewrite(repo: &Path, base: &str, path: &str) -> Option<String> {
     rewrite_as(repo, base, path, &fixed(path))
 }
@@ -128,7 +106,6 @@ fn rewrite_as(repo: &Path, base: &str, path: &str, content: &str) -> Option<Stri
     ))
 }
 
-/// The colocated machine's answer to a one-item batch that exited zero.
 fn answered(
     request: &CellRequest,
     header: &str,
@@ -213,7 +190,6 @@ fn answered(
     }
 }
 
-/// What the machine saw of one granted request.
 #[derive(Debug)]
 struct Grant {
     suite: String,
@@ -289,8 +265,6 @@ fn connect_machine(
                             answered(&request, &header, generation, None, delta),
                         );
                     } else {
-                        // A pure-verdict cell discards what its command
-                        // wrote and reports it, as the executor does.
                         let tracked = (suite == UNDECLARED).then(|| TrackedModificationEvidence {
                             paths: vec!["a.txt".into()],
                             files_changed: 1,
@@ -320,7 +294,6 @@ fn connect_machine(
         release_held.notified().await;
         let (request, outcome) = held.expect("beta was granted");
         answer(&request, outcome);
-        // Kept open so the executor stays attached while the wave finishes.
         executor
     })
 }
@@ -420,8 +393,6 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
         Some(1),
         "restart delivers the newest summary once, retaining the folded notice"
     );
-    // B already delivered a newer pass before restart. A's retained older
-    // failure must not resurrect as a warning after B leaves the delivery queue.
     db.execute(
         "UPDATE write_check_waves SET delivered=0,superseded=0,
         summary='Checks: ✗ fmt-a',verdicts_json='[[\"fmt-a\",false]]'
@@ -479,8 +450,6 @@ async fn assert_superseded_summary_restart(orch: &Orchestrator, config_dir: &Pat
     );
 }
 
-/// Observation rows: check name to the commits it was recorded at, with the
-/// output tail of the last.
 async fn observations(db: &LocalDb) -> BTreeMap<String, (Vec<String>, String)> {
     db.read(|conn| {
         Box::pin(async move {
@@ -504,9 +473,6 @@ async fn observations(db: &LocalDb) -> BTreeMap<String, (Vec<String>, String)> {
     .unwrap()
 }
 
-/// A jj-coordinated project whose `main` declares `contract` and whose
-/// `BRANCH` carries one sealed write leaving `a.txt` and `b.txt` unformatted,
-/// with `job` as the job that wrote it.
 struct Project {
     _home: tempfile::TempDir,
     _project: tempfile::TempDir,
@@ -648,13 +614,6 @@ async fn project(bin: &str, job: &str, contract: &str) -> Project {
     }
 }
 
-/// Two fixers and three verdicts on one write. The fixers run as two chained
-/// change-returning requests, the second on the first's fold, and their
-/// folds land as two commits. The verdicts run as three single-suite
-/// pure-verdict requests on the second fold, all in flight at once; alpha's
-/// and gamma's verdicts are recorded while beta's is still out. Gamma
-/// rewrote a file without declaring `fixes`: its rewrite is reported with its
-/// verdict and never folded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_as_it_settles() {
@@ -674,10 +633,6 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     } = project(&bin, JOB, &contract()).await;
     let mut orch = orch;
 
-    // The colocated machine claims every offer and reports each grant. A
-    // fixer is answered at once with its rewrite. The verdicts are held until
-    // all three are granted; then every one but beta is answered, and beta
-    // waits for the test.
     let (grants_tx, mut grants) = mpsc::unbounded_channel::<Grant>();
     let release_held = Arc::new(tokio::sync::Notify::new());
     let mut machine = connect_machine(&orch, &repo, grants_tx.clone(), release_held.clone());
@@ -718,8 +673,6 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         .await
     });
 
-    // 1. Two fixers, two chained change-returning requests: fmt-a on the
-    // sealed commit, fmt-b on the commit fmt-a's fold landed.
     let first = tokio::time::timeout(DEADLINE, grants.recv())
         .await
         .unwrap()
@@ -928,8 +881,6 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         "fmt-a's fold is a commit of its own on the sealed commit"
     );
 
-    // 2. Three verdicts, three pure-verdict requests, all on fmt-b's fold and
-    // all granted before any of them is answered.
     let fold_b = verdict_grants[0].base_commit.clone();
     assert_eq!(
         verdict_grants
@@ -959,8 +910,6 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         "distinct requests: {seen:?}"
     );
 
-    // 3. Alpha's and gamma's verdicts are recorded while beta's request is
-    // still out, and the wave waits for beta.
     let db = orch.db.local.clone();
     let answered = tokio::time::timeout(DEADLINE, async {
         loop {
@@ -979,7 +928,6 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     );
     assert!(!wave.is_finished(), "the wave waits for beta");
 
-    // Repeated boot scans cannot compete with the live wave for sequencing.
     write_wave::rearm_at_boot(&orch).await;
     write_wave::rearm_at_boot(&orch).await;
     assert!(!wave.is_finished());
@@ -995,8 +943,6 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         "no check ran twice: neither fold invalidated the other fixer"
     );
 
-    // 4. Every lane is recorded once, at the commit the chain ended at, and
-    // the branch carries both fixers' rewrites and nothing of gamma's.
     let recorded = observations(&db).await;
     for name in ["fmt-a", "fmt-b", "alpha", "beta", "gamma"] {
         let (commits, _) = recorded
@@ -1030,17 +976,12 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         );
     }
 
-    // 5. Gamma's rewrite is reported with its verdict, through the executor's
-    // tracked-modification evidence, and was discarded.
     let (_, gamma_tail) = &recorded[UNDECLARED];
     assert!(
         gamma_tail.contains("note: check modified tracked paths: a.txt")
             && gamma_tail.contains("changes were discarded"),
         "{gamma_tail}"
     );
-    // A coordinator lost after recording but before successor/delivery can replay
-    // the original sealed wave even though the branch is now at its final fold.
-    // Durable lane identities and fold checkpoints must make this a read-only replay.
     let row_ids = db
         .query_all(
             "SELECT id FROM check_requests WHERE consumer='write' ORDER BY id",
@@ -1113,9 +1054,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         .unwrap();
     assert_eq!(Some(stored), replay);
     drop(ticket);
-    // Taken while the wave is still undelivered: the deliveries below retire
-    // the job's settled requests to what a delivered wave's readers need, and
-    // the retirement case at the end reopens this one as a crash left it.
+    // WHY: Capture the context before delivery compacts it so the simulated crash can restore the raw delta.
     let first_context = db
         .query_text(
             "SELECT context_json FROM check_requests WHERE id=?1",
@@ -1127,9 +1066,6 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     assert_superseded_summary_restart(&orch, &config_dir, &bin).await;
     let recorded = observations(&db).await;
 
-    // A retired job cannot replay a publication, even when the crash left a raw
-    // delta and no fold checkpoint. The row must say the historical outcome is
-    // unknown rather than claim that the fold never happened.
     db.execute("UPDATE jobs SET status='cancelled' WHERE id='job'", ())
         .await
         .unwrap();
@@ -1138,7 +1074,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     db.execute("UPDATE check_requests SET state='running',outcome_json=NULL,observation_id=NULL,
         context_json=json_set(?2,'$.recorded',json('false'),'$.final_recording',NULL,'$.terminal',NULL,'$.fold',NULL)
         WHERE id=?1",(first_request.clone(),first_context)).await.unwrap();
-    // The raw reopen bypasses the job's stored open-request count.
+    // WHY: The raw reopen bypasses the job's stored open-request count.
     cairn_db::stored_status::jobs::seed_from_sources_for_test(&db)
         .await
         .unwrap();
@@ -1192,15 +1128,11 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     );
 }
 
-/// One declared fixer, of `a.txt`, and no verdicts: a wave whose only work is
-/// folding that fixer's delta.
 fn one_fixer_contract() -> String {
     "checks:\n  fmt-a:\n    command: fix a.txt\n    when: write\n    fixes: true\n    verdictPlatforms: []\n    impact:\n      - a.txt\n"
         .into()
 }
 
-/// A colocated machine that claims every offer and answers each grant with
-/// `delta`'s answer for it: given the request and the connection generation.
 fn answer_fixers(
     orch: &Orchestrator,
     delta: impl Fn(&CellRequest, u64) -> Option<crate::fleet::MutationDelta> + Send + 'static,
@@ -1246,7 +1178,6 @@ fn answer_fixers(
     })
 }
 
-/// Drive `project`'s sealed write through its write wave to the summary.
 async fn run_wave(project: &Project) -> Option<String> {
     let job = project.run_context.job_id.as_str();
     let ticket = project.orch.late_write_checks.open(job, "tool-use");
@@ -1312,10 +1243,6 @@ fn branch_head(project: &Project) -> String {
     )
 }
 
-/// A fixer's delta whose upload receipt names no staged upload (the specimen:
-/// an earlier attempt consumed it) can never be installed again. The fold is
-/// refused on its one attempt, the refusal is recorded as the fold's outcome,
-/// and the wave finishes with a summary saying the fix was not published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_fold_whose_upload_receipt_is_spent_is_refused_once_and_the_wave_finishes() {
@@ -1383,8 +1310,6 @@ async fn a_fold_whose_upload_receipt_is_spent_is_refused_once_and_the_wave_finis
     );
 }
 
-/// A storage failure on the same publication path can clear: the fold retries
-/// it, and the fix lands once it does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_fold_retries_a_storage_failure_and_lands_once_it_clears() {

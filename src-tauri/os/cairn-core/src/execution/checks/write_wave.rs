@@ -30,15 +30,11 @@ pub(super) fn crash_after_record_for_test(id: &str) {
     CRASH_AFTER_RECORD.lock().unwrap().insert(id.to_string());
 }
 
-/// Per job: fold publication attempts counted, and how many of the next ones
-/// fail as a storage failure would.
 #[cfg(test)]
 static FOLD_ATTEMPTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Count `job`'s fold publication attempts from now, failing the first
-/// `storage_failures` of them before they reach the publisher.
 #[cfg(test)]
 pub(super) fn count_fold_attempts_for_test(job: &str, storage_failures: usize) {
     FOLD_ATTEMPTS
@@ -47,7 +43,6 @@ pub(super) fn count_fold_attempts_for_test(job: &str, storage_failures: usize) {
         .insert(job.to_string(), (0, storage_failures));
 }
 
-/// The fold publication attempts counted for `job`, ending the count.
 #[cfg(test)]
 pub(super) fn take_fold_attempts_for_test(job: &str) -> usize {
     FOLD_ATTEMPTS
@@ -66,8 +61,6 @@ pub(super) fn crash_after_raw_for_test(id: &str) {
     CRASH_AFTER_RAW.lock().unwrap().insert(id.to_string());
 }
 
-/// A wave's summary with its folds attributed once, at wave level: each
-/// fixer's fold is its own commit, and the files are every fold's together.
 pub(super) fn format_fixed_batch_summary(
     summary: &str,
     commits: &[String],
@@ -86,8 +79,6 @@ pub(super) fn format_fixed_batch_summary(
     )
 }
 
-/// One line per fixer whose fix to a pending rebase conflict's files was left
-/// out of its fold, naming the files and why.
 pub(super) fn format_withheld_fixes(withheld: &[(String, Vec<String>)]) -> Option<String> {
     if withheld.is_empty() {
         return None;
@@ -125,21 +116,6 @@ pub(super) fn delta_patch_excerpt(repo: &Path, delta: &crate::fleet::MutationDel
         .unwrap_or_else(|| "(delta patch unavailable)".into())
 }
 
-/// Whether a fold is fully explained by the declared fixer that produced it.
-///
-/// A fold carries its fixer's verdict onto the folded tree only because that
-/// fixer produced the tree. A folded path outside every given fixer's INPUT
-/// SET means the fixer rewrote something it never declared, so its verdict
-/// cannot be keyed to the landed tree and must be re-verified. Uncertainty (an
-/// uncompilable glob, or no fixer at all) resolves to NOT attributed: that
-/// costs one extra verification run, never a verdict recorded against a tree
-/// it never saw.
-///
-/// The fold is the only mutation evidence a fixer's request produces, so
-/// attribution rests on the same declaration the result cache already rests
-/// on: the declared inputs and `fixes` are the trust boundary, as everywhere
-/// else. A check that does not declare `fixes` is a pure verdict: whatever it
-/// writes is discarded and reported (`tracked_modifications`), never folded.
 pub(super) fn fix_is_attributed_to_declared_fixers(
     paths: &[String],
     fixers: &[&InputSelector],
@@ -150,30 +126,6 @@ pub(super) fn fix_is_attributed_to_declared_fixers(
             .all(|path| fixers.iter().any(|fixer| fixer.matches(path)))
 }
 
-/// Whether a lane's verdict still describes the tree one fixer's fold landed.
-///
-/// Two independent proofs, either of which suffices:
-///
-/// - the fold left the lane's impact-filtered inputs untouched, so its cache
-///   key is unchanged — the same argument the result cache itself rests on; or
-/// - the lane is the fixer whose output this fold is (`produced_fold`), and the
-///   fold is attributed to it. Producing this tree is what it just did, and
-///   re-checking it against that is precisely the redundant second run this
-///   rule exists to delete.
-///
-/// Every other verdict in hand, an earlier fixer's included, was about the
-/// tree before this fold, so it carries only on an unchanged key. That is why
-/// an earlier fixer never carries a later one's rewrite: Prettier passes, then
-/// `eslint --fix` rewrites the same file and folds, and Prettier's key moved.
-///
-/// `fix_landed_on_tested_base` is false when the branch advanced while the
-/// fixer ran and the fold merged onto the newer head. The folded commit then
-/// carries code the fixer never executed, so only an unchanged key carries.
-///
-/// The fixer proof covers the TREE only. A base-relative check was handed the
-/// change of the commit it was planned at, so it carries across a fold only
-/// when its key, which names that change, did not move. A base-subtracting
-/// check is the same: it was handed the base finding set its key names.
 pub(super) fn verdict_survives_fix(
     fix_landed_on_tested_base: bool,
     produced_fold: bool,
@@ -254,8 +206,6 @@ pub(super) fn split_write_check_batch_outcome(
                 ),
             }
         }
-        // The composed failure travels whole: flattening it to text here would
-        // discard the operator half before it ever reaches the log.
         other => {
             let failure = check_result_from_cell_outcome(other, account, None)
                 .err()
@@ -280,19 +230,13 @@ pub(super) fn batch_failure_results(
     ((0..expected).map(|_| Err(failure.clone())).collect(), None)
 }
 
-/// Everything a write wave's synchronous planning unit reads, resolved before it
-/// runs.
 pub(super) struct WriteWavePlanning {
     pub(super) jj: JjEnv,
     pub(super) repository: PathBuf,
-    /// The object database contracts are read from, the base's included.
     pub(super) object_repository: PathBuf,
-    /// The commit the wave evaluates: the one the triggering call sealed.
     pub(super) head: String,
     pub(super) base: String,
-    /// The contract `head` declares.
     pub(super) contract: ChecksContract,
-    /// The revision that contract was loaded under.
     pub(super) governing_revision: ConfigRevision,
     pub(super) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
     pub(super) db: Arc<LocalDb>,
@@ -300,37 +244,20 @@ pub(super) struct WriteWavePlanning {
     pub(super) job_id: String,
 }
 
-/// A write wave's plan, every part of it derived from one commit.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct PlannedWriteWave {
-    /// The applicable `when:write` checks, each paired with its cache key on
-    /// `sealed_commit`'s tree.
     pub(super) keyed: Vec<(CheckPlan, String)>,
     pub(super) tree_hash: String,
-    /// The commit the slot materializes and the observations are recorded under.
     pub(super) sealed_commit: String,
-    /// Absent only on pre-sealing legacy InTree waves.
     #[serde(default)]
     pub(super) governing_revision: Option<ConfigRevision>,
-    /// The pairs every lane's processes receive. Never written: the stored
-    /// snapshot names them by `transport_ref` (`durable::save`), and a wave
-    /// stored before cairn/8783 carries them inline, read as they are.
     #[serde(default, skip_serializing)]
     pub(super) transport: Vec<(String, String)>,
-    /// The digest of `transport`'s stored bytes, held by the wave's slot-0
-    /// owner edge. Absent from a delivered wave's stored snapshot, which never
-    /// launches a lane again (`durable::DELIVERED_SNAPSHOT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) transport_ref: Option<String>,
 }
 
-/// Plan a write wave against `planning.head`: its changed files since `base`,
-/// the checks they select, and each check's cache key on that tree. `None` when
-/// nothing applies (or the change set is unreadable); `Some(Err)` when a
-/// selected check's transport cannot be built.
-///
-/// Synchronous: VCS inspection and the cache bridge wait on subprocesses and
-/// joined threads, so callers run it off the async runtime's workers.
+// WHY: VCS inspection and cache reads block on subprocesses and joined threads; async callers must offload planning.
 pub(super) fn plan_write_wave(
     planning: WriteWavePlanning,
 ) -> Option<Result<PlannedWriteWave, String>> {
@@ -340,7 +267,6 @@ pub(super) fn plan_write_wave(
         object_repository,
         head,
         base,
-        // Unsupported checks are never planned, so planning has no use for them.
         contract:
             ChecksContract {
                 checks,
@@ -364,10 +290,6 @@ pub(super) fn plan_write_wave(
     if changed.is_empty() && workspace_policy.is_none() {
         return None;
     }
-    // The sealed tree's entry listing feeds BOTH halves of input resolution:
-    // the manifest blobs the dependency closures are derived from, and the
-    // per-check filtered-tree cache component. One read serves both, and it
-    // is skipped entirely when no check declares inputs at all.
     let entries = if workspace_policy.is_some() || any_check_declares_inputs(checks.values()) {
         tree_entries(&jj, &repository, &head).ok()
     } else {
@@ -379,15 +301,10 @@ pub(super) fn plan_write_wave(
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
-    // VCS reads use the bare coordinate store; the toolchain probe needs the
-    // checkout, where rustup sees the same pin the projection and review
-    // cadence probe.
+    // WHY: Probe toolchains in the checkout so rustup sees its pin; read VCS objects from the coordinate store.
     let expected_toolchain =
         crate::execution::check_identity::expected_planning_toolchain(&checks, &object_repository);
     let plans = if workspace_policy.is_some() {
-        // Configuration inputs can change without a matching code delta. Keep
-        // the planner's whole-suite fallback and let effective-input reuse
-        // decide whether a Workspace lane already has an answer.
         let mut plans = plan_checks(&checks, &inputs, &changed, &expected_toolchain);
         crate::execution::selection::consider_workspace_inputs(&mut plans);
         plans
@@ -437,10 +354,6 @@ pub(super) fn plan_write_wave(
         base_entries: base_entries.as_deref(),
         base_findings: base_findings.as_ref(),
     };
-    // The narrowing baseline is this JOB's last green run of each check, not the
-    // project's most recent row of any status. Both qualifiers carry weight: a
-    // sibling branch's tree is not an anchor on this branch's lineage, and a red
-    // run must not displace the green one it superseded.
     let baseline_by_check: HashMap<String, CheckResultCacheEntry> =
         list_latest_passing_check_results_for_job(db.clone(), &job_id)
             .unwrap_or_default()
@@ -518,22 +431,16 @@ pub(super) fn plan_write_wave(
     }))
 }
 
-/// Where a write wave's change is read: `changed` is everything `head` changed
-/// since `base`, both resolved in the logical `repository`.
 pub(super) struct WaveChange<'a> {
-    /// The definition the wave was sealed with, which keys the base's findings.
     pub(super) governing: &'a crate::execution::lint_baseline::BaselineGoverning,
     pub(super) jj: &'a JjEnv,
     pub(super) repository: &'a Path,
-    /// The object database the base's checks contract is read from.
     pub(super) object_repository: &'a Path,
     pub(super) base: &'a str,
     pub(super) head: &'a str,
     pub(super) changed: &'a [GraphFileChange],
 }
 
-/// The base finding set the write-cadence checks of `change.head` ship and key
-/// by, when one of them subtracts its base.
 pub(super) fn wave_base_findings(
     change: &WaveChange<'_>,
     planned: &[&str],
@@ -556,16 +463,6 @@ pub(super) fn wave_base_findings(
     )
 }
 
-/// The transport the write-cadence checks of `change.head` receive: its
-/// changed files, the executor-protocol base bundle when a planned check is
-/// shipped one, and the lint baseline ([`wave_base_findings`]) when one
-/// subtracts its base.
-///
-/// It describes the commit the checks run at and no other. A wave whose fix
-/// lands on a head that moved while it ran verifies at that newer head, so it
-/// builds this again there: the change of the commit it was planned at omits
-/// whatever the newer head added, and a check judging additions would read
-/// those as files the change never touched.
 pub(super) fn write_wave_transport(
     change: &WaveChange<'_>,
     planned: &[&str],
@@ -587,9 +484,6 @@ pub(super) fn write_wave_transport(
     Ok(transport)
 }
 
-/// Give every substrate failure in a settled batch the time its request was
-/// actually outstanding. A completed check carries its executor's own measured
-/// duration and is left alone.
 pub(super) fn stamp_substrate_elapsed(
     results: &mut HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>>,
     elapsed: std::time::Duration,
@@ -601,22 +495,6 @@ pub(super) fn stamp_substrate_elapsed(
     }
 }
 
-/// Run the affected `when:write` checks after a source-touching commit has been
-/// sealed, streaming their output live and returning a compact inline pass/fail
-/// summary to append to the originating tool result.
-///
-/// Returns `None` whenever nothing applied: no run context (so no streaming
-/// target), no `checks` contract, no resolvable changed-file set, an empty
-/// change set, or no `when:write` check whose impact the change set matches (a
-/// doc-only / non-source commit). A cache hit returns the stored verdict without
-/// re-running.
-///
-/// The wave runs as its own task and the caller waits for it only while a
-/// verdict is plausibly imminent (see [`await_write_check_wave`]). The commit
-/// is already sealed when this is called, so the caller's result must not depend on the checks settling:
-/// a wave that outlives the bound keeps running, keeps `/checks` reporting
-/// it as in flight, and records its verdicts (and publishes any fix commit)
-/// on its own, while the caller returns a pending line in its place.
 pub async fn run_write_checks_after_seal(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -635,11 +513,7 @@ async fn run_write_checks_after_seal_for_suite(
     target: WriteCheckTarget<'_>,
     only_suite: Option<String>,
 ) -> Option<String> {
-    // No run context ⇒ no run id to stream against and no job to anchor the diff.
     let run_context = run_context?.clone();
-    // The committing call's own turn, read while the call is in flight: the
-    // wave's origin is fixed here, before planning, and never re-read. A read
-    // that fails seats the wave deferred rather than ahead of shipping work.
     let paced = match crate::execution::pacing::run_paced_origin(orch, &run_context.run_id).await {
         Ok(paced) => paced,
         Err(error) => {
@@ -651,8 +525,6 @@ async fn run_write_checks_after_seal_for_suite(
         }
     };
     let guard = WriteChecksInFlightGuard::new(orch, &run_context.job_id);
-    // Opened before the wave is spawned, so a fold that finds the branch moved
-    // to this commit sees the wave planning from the moment the commit landed.
     let claims = orch.lane_claims.open_wave(&run_context.job_id);
     let ticket = Arc::new(
         orch.late_write_checks
@@ -693,7 +565,6 @@ async fn run_write_checks_after_seal_for_suite(
             cairn_core_base::routing::owning_db_for_job(&inline_orch.db, inline_ticket.job_id())
                 .await
         {
-            // A pending response cannot acknowledge a future summary.
             let id =
                 durable::resolve_key(&db, inline_ticket.job_id(), inline_ticket.wave_id()).await;
             let acknowledged = db.execute("UPDATE write_check_waves SET delivered=1 WHERE id=?1 AND completed=1 AND summary=?2",
@@ -706,22 +577,15 @@ async fn run_write_checks_after_seal_for_suite(
     answer
 }
 
-/// The commit a write-cadence wave evaluates.
 pub enum WriteCheckTarget<'a> {
-    /// The call sealed `commit` on `branch`. `branch` is the resolution the
-    /// call prepared against, so its `commit_id` is the branch's PRE-write tip:
-    /// only its coordinates are taken, and the wave evaluates `commit`.
     Sealed {
         branch: &'a crate::runs::branch::BranchResolution,
         commit: &'a str,
     },
-    /// The calling session's own branch head, resolved when the wave starts.
     CurrentHead,
 }
 
 impl WriteCheckTarget<'_> {
-    /// The branch resolved AT the sealed commit, or `None` when the wave is to
-    /// resolve the session's head itself.
     pub(super) fn sealed_resolution(&self) -> Option<crate::runs::branch::BranchResolution> {
         match self {
             Self::Sealed { branch, commit } => Some(crate::runs::branch::BranchResolution {
@@ -733,19 +597,12 @@ impl WriteCheckTarget<'_> {
     }
 }
 
-/// The longest a committing `write` or `run` waits inline for its when:write
-/// checks. Stated in the write time contract so the callback layers wrapping
-/// the host can size themselves above it.
 pub(super) const WRITE_CHECK_INLINE_WAIT: std::time::Duration =
     std::time::Duration::from_millis(cairn_common::write_contract::WRITE_CHECK_INLINE_WAIT_MS);
 
-/// The two bounds a committing call's inline wait for its write checks keeps,
-/// both counted from the call.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct InlineWaitBounds {
-    /// How long to wait while no lane of the wave has been admitted.
     pub(super) start: std::time::Duration,
-    /// How long to wait in all once one has.
     pub(super) total: std::time::Duration,
 }
 
@@ -756,19 +613,11 @@ pub(super) const WRITE_CHECK_INLINE_WAIT_BOUNDS: InlineWaitBounds = InlineWaitBo
     total: WRITE_CHECK_INLINE_WAIT,
 };
 
-/// How a committing call's inline wait for its write checks ended, by the
-/// names the `write_check_inline_wait` profiler span records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InlineWaitOutcome {
-    /// The wave's summary came back inside the wait.
     Served,
-    /// No lane was admitted within the start bound.
     PendingNotStarted,
-    /// A lane was running when the total bound expired.
     PendingRunning,
-    /// A lane had been admitted, but none was running when the total bound
-    /// expired: the wave was back in the queue, or preparing the batch that
-    /// re-verifies its fix.
     PendingAtBound,
 }
 
@@ -783,9 +632,6 @@ impl InlineWaitOutcome {
     }
 }
 
-/// How a wait that expired ended, from whether any lane was ever admitted and
-/// where the wave stood at expiry. Admission is latched: a wave that ran and
-/// then went back to provisioning had already earned the full wait.
 pub(super) fn classify_expired_wait(admitted: bool, stage: WaveStage) -> InlineWaitOutcome {
     match (admitted, stage) {
         (false, _) => InlineWaitOutcome::PendingNotStarted,
@@ -794,31 +640,12 @@ pub(super) fn classify_expired_wait(admitted: bool, stage: WaveStage) -> InlineW
     }
 }
 
-/// A wait that expired before its wave settled.
 pub(super) struct PendingWave {
     pub(super) outcome: InlineWaitOutcome,
     pub(super) waited: std::time::Duration,
     pub(super) progress: WaveProgress,
 }
 
-/// Detach `wave` and wait for it only while its verdict is plausibly
-/// imminent. Until `progress` reports a lane admitted (claimed by an
-/// executor), the wait lasts at most `bounds.start`; once one has been, it
-/// lasts up to `bounds.total`, counted from the call. A wave answered from the
-/// cache settles at once and is returned at once.
-///
-/// The in-flight guard moves into the detached task, so the job stays "write
-/// checks in flight" for exactly as long as the wave really runs, whether or
-/// not anyone is still waiting on it. Dropping the caller (a transport
-/// timeout, an interrupt) therefore no longer cancels checks for a commit that
-/// has already landed.
-///
-/// Some outcomes live only in the wave's return value (a fold conflict and its
-/// recovery patch, a non-convergent fix), so ownership of that value never
-/// rests with the caller. A supervisor owns the wave from the start and offers
-/// its result over a channel; if the caller is no longer receiving (it answered
-/// pending, or was itself dropped before the bound), the supervisor hands the
-/// result to `deliver_late` instead. Exactly one of the two receives it.
 pub(super) async fn await_write_check_wave<F, D, DF>(
     guard: WriteChecksInFlightGuard,
     bounds: InlineWaitBounds,
@@ -831,10 +658,6 @@ where
     D: FnOnce(String) -> DF + Send + 'static,
     DF: std::future::Future<Output = ()> + Send + 'static,
 {
-    // Its duration is the wait's. A caller dropped mid-wait closes it still
-    // reading `caller_dropped`. The phase fields attribute that duration from
-    // the marks the wave publishes ([`WavePhases`]); one the wave never
-    // reached stays empty.
     let span = tracing::info_span!(
         target: "profiler",
         "write_check_inline_wait",
@@ -882,8 +705,6 @@ where
             biased;
             offered = &mut inline => break Some(offered),
             changed = progress.changed(), if watching => {
-                // The wave drops its sender as it finishes; its outcome still
-                // arrives on `inline`.
                 watching = changed.is_ok();
                 admitted = progress.borrow_and_update().admitted;
                 if admitted && clock.first_admission.is_none() {
@@ -909,15 +730,11 @@ where
             );
             claim_offered_outcome(offered)
         }
-        // The supervisor always sends unless the runtime is shutting down.
         Some(Err(_)) => {
             record_inline_wait(&span, "wave_lost", &last, admitted, &clock);
             None
         }
         None => {
-            // Close before deciding: a result offered in the instant the bound
-            // elapsed is still ours to return, and anything after the close is
-            // refused and goes to late delivery instead.
             inline.close();
             if let Ok(offered) = inline.try_recv() {
                 record_inline_wait(
@@ -952,8 +769,6 @@ where
     }
 }
 
-/// The inline wait's own clock: when it began, and how long it had waited
-/// when it first saw a lane admitted.
 pub(super) struct InlineWaitClock {
     pub(super) started_unix_ms: u64,
     pub(super) first_admission: Option<std::time::Duration>,
@@ -975,8 +790,6 @@ pub(super) fn record_inline_wait(
     record_wave_phases(span, progress, clock, unix_time_ms_for_checks());
 }
 
-/// Attribute the wait to the wave's phases: planning, everything else before
-/// the first lane is dispatched, each lane's queue and run, and recording.
 fn record_wave_phases(
     span: &tracing::Span,
     progress: &WaveProgress,
@@ -999,8 +812,6 @@ fn record_wave_phases(
             dispatched.saturating_sub(clock.started_unix_ms),
         );
     }
-    // The board's own stamp is exact; the wait's sighting is the fallback for
-    // progress that did not come through a board.
     let first_admission = phases
         .admitted_unix_ms
         .map(|admitted| admitted.saturating_sub(clock.started_unix_ms))
@@ -1033,15 +844,9 @@ pub(super) fn whole_ms(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// A wave's final summary as offered to its caller, with the receipt the caller
-/// must return for the offer to count as delivered.
 pub(super) type OfferedOutcome = (Option<String>, tokio::sync::oneshot::Sender<()>);
 
-/// Offer a wave's outcome to its caller and keep ownership of it until the
-/// caller acknowledges receipt. A successful `send` only means the value was
-/// buffered: a caller cancelled before it polls the receiver drops the value
-/// unread. Only an explicit receipt proves the caller holds it; anything else
-/// (a refused send, a receiver dropped with the value inside) is late delivery.
+// WHY: A successful send only buffers the summary; cancellation before receipt must still trigger late delivery.
 pub(super) async fn hand_off_wave_outcome<D, DF>(
     offer: tokio::sync::oneshot::Sender<OfferedOutcome>,
     summary: Option<String>,
@@ -1062,9 +867,6 @@ pub(super) async fn hand_off_wave_outcome<D, DF>(
     }
 }
 
-/// Take an offered outcome and acknowledge it in the same synchronous step, so
-/// no cancellation point separates holding the value from the supervisor
-/// learning that it is held.
 pub(super) fn claim_offered_outcome((summary, receipt): OfferedOutcome) -> Option<String> {
     let _ = receipt.send(());
     summary
@@ -1085,16 +887,6 @@ pub(super) fn settled_wave_summary(
     }
 }
 
-/// Hand a wave's final summary to the agent whose commit it checked, after that
-/// agent's call already returned pending. A failure wakes an idle agent at its
-/// next turn boundary; a pass rides along passively. A superseded node is never
-/// woken (the turn-end cadence's resurrection fence, CAIRN-4665): its message is
-/// still written, passively, so the outcome stays readable.
-///
-/// A wave a newer wave of the same job has superseded sends nothing; the newer
-/// wave's summary names it instead ([`crate::execution::late_write_checks`]).
-/// Each wave is delivered at most once, keyed by its recipient and the call
-/// that started it, so a repeated hand-off cannot write a second copy.
 pub(super) async fn deliver_late_write_check_summary(
     orch: Orchestrator,
     run_id: String,
@@ -1177,18 +969,12 @@ pub(super) async fn deliver_late_write_check_summary(
     }
 }
 
-/// The wave a late summary reports on.
 pub(super) struct LateWave<'a> {
-    /// The commit it evaluated, or `None` when it ended before planning.
     pub(super) commit: Option<&'a str>,
-    /// The committing call that started it.
     pub(super) wave_id: &'a str,
-    /// The earlier waves this summary stands in for.
     pub(super) superseded: Option<&'a crate::execution::late_write_checks::SupersededWaves>,
 }
 
-/// The one delivery a wave's late summary may make. The recipient is part of
-/// the key, so no other job's delivery can ever answer for it.
 pub(super) fn late_write_check_key(job_id: &str, wave_id: &str) -> String {
     format!("write-checks:{job_id}:{wave_id}")
 }
@@ -1248,10 +1034,6 @@ pub(super) fn late_write_check_message(wave: &LateWave<'_>, summary: &str) -> St
     )
 }
 
-/// The line a committing call carries when its write checks outlive the inline
-/// wait. It says why they are pending (`why`, from [`pending_wave_reason`]) so
-/// a held lane reads differently from a slow suite, then leads with the fact
-/// the agent most needs: the commit landed.
 pub(super) fn pending_write_checks_summary(why: &str) -> String {
     format!(
         "Checks: \u{22EF} pending ({why}) \u{2014} the commit above landed; its when:write checks continue \
@@ -1261,8 +1043,6 @@ pub(super) fn pending_write_checks_summary(why: &str) -> String {
     )
 }
 
-/// Why a wave is still pending when its wait expired: what holds it, or where
-/// it is running and for how long.
 pub(super) fn pending_wave_reason(wave: &PendingWave, now_unix_ms: u64) -> String {
     let waited = describe_ms(whole_ms(wave.waited));
     let progress = &wave.progress;
@@ -1342,10 +1122,7 @@ pub(super) async fn run_write_checks_after_seal_inner(
     cwd: &str,
     sealed_resolution: Option<&crate::runs::branch::BranchResolution>,
     progress: tokio::sync::watch::Sender<WaveProgress>,
-    // Held until this function returns, which is after every verdict the wave
-    // records has been recorded.
     claims: WaveClaims,
-    // Its wave id is the committing call's tool_use_id.
     ticket: &crate::execution::late_write_checks::WaveTicket,
 ) -> Option<String> {
     run_write_checks_after_seal_filtered(
@@ -1362,8 +1139,6 @@ pub(super) async fn run_write_checks_after_seal_inner(
     .await
 }
 
-/// `origin` is the committing turn's paced origin, read when the wave opened;
-/// `None` where none was read (a recovered wave carries its own).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_write_checks_after_seal_filtered(
     orch: &Orchestrator,
@@ -1371,10 +1146,7 @@ pub(super) async fn run_write_checks_after_seal_filtered(
     cwd: &str,
     sealed_resolution: Option<&crate::runs::branch::BranchResolution>,
     progress: tokio::sync::watch::Sender<WaveProgress>,
-    // Held until this function returns, which is after every verdict the wave
-    // records has been recorded.
     claims: WaveClaims,
-    // Its wave id is the committing call's tool_use_id.
     ticket: &crate::execution::late_write_checks::WaveTicket,
     only_suite: Option<&str>,
     origin: Option<bool>,
@@ -1406,16 +1178,12 @@ pub(super) async fn run_owned_write_wave(
     cwd: &str,
     sealed_resolution: Option<&crate::runs::branch::BranchResolution>,
     progress: tokio::sync::watch::Sender<WaveProgress>,
-    // Held until this function returns, which is after every verdict the wave
-    // records has been recorded.
     claims: WaveClaims,
-    // Its wave id is the committing call's tool_use_id.
     ticket: &crate::execution::late_write_checks::WaveTicket,
     only_suite: Option<&str>,
     origin: Option<bool>,
 ) -> Option<String> {
     let phase_marks = progress.clone();
-    // Construct the phase driver's large future outside this poll frame.
     let summary = off_frame(|| {
         drive_write_wave(
             orch,
@@ -1432,8 +1200,6 @@ pub(super) async fn run_owned_write_wave(
     .await;
     let completing = std::time::Instant::now();
     off_frame(|| complete_owned_write_wave(orch, run_context, ticket, summary.as_deref())).await;
-    // Published before the wave returns, so an inline wait that is served its
-    // summary reads it.
     phase_marks.send_modify(|current| {
         let since = current.phases.recording_since.unwrap_or(completing);
         current.phases.record_ms = Some(whole_ms(since.elapsed()));
@@ -1441,7 +1207,6 @@ pub(super) async fn run_owned_write_wave(
     summary
 }
 
-/// Retire a finished wave's fixer custody and checkpoint its summary.
 async fn complete_owned_write_wave(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -1492,16 +1257,12 @@ pub(super) async fn drive_write_wave(
     cwd: &str,
     sealed_resolution: Option<&crate::runs::branch::BranchResolution>,
     progress: tokio::sync::watch::Sender<WaveProgress>,
-    // Held until this function returns, which is after every verdict the wave
-    // records has been recorded.
     mut claims: WaveClaims,
-    // Its wave id is the committing call's tool_use_id.
     ticket: &crate::execution::late_write_checks::WaveTicket,
     only_suite: Option<&str>,
     origin: Option<bool>,
 ) -> Option<String> {
     let tool_use_id = ticket.wave_id();
-    // No run context ⇒ no run id to stream against and no job to anchor the diff.
     let run_context = run_context?;
     let owning_db = cairn_core_base::routing::owning_db_for_job(&orch.db, &run_context.job_id)
         .await
@@ -1524,11 +1285,6 @@ pub(super) async fn drive_write_wave(
     let project_path = std::path::PathBuf::from(repo_path);
     let repo_root = project_path.as_path();
 
-    // 1. Resolve the sealed commit this cadence is about, BEFORE anything reads a
-    // check definition. VCS inspection, cargo-metadata planning, and the
-    // synchronous cache bridge all wait on subprocesses or joined threads, so
-    // gather the DB anchors asynchronously and keep the complete synchronous
-    // planning unit off Tokio runtime workers.
     let wave_id = durable::resolve_key(&owning_db, &run_context.job_id, tool_use_id).await;
     let recovered = durable::retry("snapshot", || durable::load(&owning_db, &wave_id)).await;
     let live_base = match &recovered {
@@ -1553,8 +1309,6 @@ pub(super) async fn drive_write_wave(
         .ok()?,
     };
 
-    // Acquisition seals a new lane; recovery names the retained immutable snapshot.
-    // Legacy waves predate Workspace execution and therefore name InTree only.
     let contract = match &recovered {
         Some(snapshot) => {
             let revision = snapshot
@@ -1623,8 +1377,6 @@ pub(super) async fn drive_write_wave(
     }
     let object_repository = logical.object_repository_path.clone();
 
-    // Kept for re-keying onto each fixer's fold: the fold lands in the same
-    // repository, and its change is read against the same base.
     let repository_path = logical.repository_path.clone();
     let planning_base = live_base.unwrap_or_else(|| logical.default_commit_id.clone());
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
@@ -1689,30 +1441,15 @@ pub(super) async fn drive_write_wave(
     }
     ticket.planned(&sealed_commit);
 
-    // The planning unit above is synchronous and sits on the critical path of
-    // every source-touching commit, between the sealed commit and the agent
-    // getting its tool result. Its elapsed time is logged because that is exactly
-    // where CAIRN-3108 hid: a quadratic cache read inside it pinned a
-    // blocking-pool thread for ~59 SECONDS per commit while every subsystem that
-    // does log stayed silent, so the stall was invisible in the logs for days.
-    // Expect tens of milliseconds; seconds here means something in planning has
-    // started scaling with history again.
     log::info!(
         "when:write checks: planned {} check(s) in {}ms; cache-filtering before submission",
         keyed.len(),
         planning_elapsed.as_millis()
     );
 
-    // The live status-line emitter. `run_planned_checks` calls this with a full
-    // checklist snapshot on every state transition; we forward each snapshot to
-    // the frontend as a `check-status` event keyed by the committing call id.
-    // Follows the `db-change` emit idiom below.
     let emitter = orch.services.emitter.clone();
     let notify_run_id = run_context.run_id.clone();
     let notify_tool_use_id = tool_use_id.to_string();
-    // Per-check effective timeout, aligned to plan index (the `execute` closure
-    // is indexed the same way). A check's schema `timeout` overrides the write
-    // cadence default.
     let timeouts: Vec<u32> = keyed
         .iter()
         .map(|(plan, _)| {
@@ -1730,9 +1467,6 @@ pub(super) async fn drive_write_wave(
     };
     let saved_transport = transport.clone();
     let mut process_env = write_check_transport_env(&cell_env, transport);
-    // Reuse follows the suite's declared trust set, not the environment of the
-    // executor that a miss may eventually select. Filter hits before placement so
-    // a stored verdict consumes no build-slot capacity.
     let miss_indices: Vec<usize> = recovered
         .as_ref()
         .map(|snapshot| snapshot.misses.clone())
@@ -1798,8 +1532,6 @@ pub(super) async fn drive_write_wave(
             .map(|index| lane_key(&run_context.project_id, &keyed[*index])),
         &sealed_commit,
     );
-    // The board takes `progress`; the wave keeps a sender for the marks it
-    // sets after the board exists.
     let phase_marks = progress.clone();
     progress.send_modify(|current| {
         current.phases.suite_count = Some(keyed.len());
@@ -1823,7 +1555,6 @@ pub(super) async fn drive_write_wave(
         progress,
     );
     let status_board = CheckStatusBoard::for_write_wave(&keyed, status_notify);
-    // `/checks` reads each write lane from its own request while the wave runs.
     let _published_board = orch
         .write_wave_boards
         .publish(&run_context.job_id, &status_board);
@@ -1865,9 +1596,6 @@ pub(super) async fn drive_write_wave(
             )
         });
     phase_marks.send_modify(|current| current.phases.fixer_count = Some(split.fixers.len()));
-    // What each lane already has, by plan index, before the verdicts run: a
-    // fixer's own run, and a fixer the write cell cannot run, which is a
-    // lane-configuration error whose sentence names the config line to change.
     let mut ran: HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>> = split
         .refused
         .iter()
@@ -1917,17 +1645,10 @@ pub(super) async fn drive_write_wave(
         }
     };
 
-    // 1. The declared fixers, chained. Each is its own change-returning
-    // request on the commit the previous fixer's fold landed, so it sees every
-    // rewrite before it, and its own rewrite lands as a commit of its own
-    // before the next fixer runs. The verdicts wait for the chain, so every one
-    // of them is about the tree that lands, and each check runs once.
     let mut tree_hash = tree_hash;
     let mut commit = sealed_commit.clone();
     let mut folds: Vec<crate::runs::publication::PublishedSlotDelta> = Vec::new();
-    // Each fixer whose fix to a pending conflict's files was left out.
     let mut withheld: Vec<(String, Vec<String>)> = Vec::new();
-    // Lanes whose answer in hand describes a tree a later fold replaced.
     let mut stale: BTreeSet<usize> = BTreeSet::new();
     let mut answered_elsewhere: Vec<ClaimedElsewhere> = Vec::new();
     if let Some(requests) = requests.as_ref() {
@@ -2044,7 +1765,6 @@ pub(super) async fn drive_write_wave(
             if !published.withheld.is_empty() {
                 withheld.push((fixer.clone(), published.withheld.clone()));
                 if published.paths.is_empty() {
-                    // Nothing landed: the wave goes on at the commit it ran on.
                     continue;
                 }
             }
@@ -2106,9 +1826,6 @@ pub(super) async fn drive_write_wave(
                     .iter()
                     .map(|lane| lane_key(&run_context.project_id, &keyed[*lane])),
             );
-            // The fixers after this one and every verdict run on the fold, and
-            // a refusal is about no tree, so only an answer already in hand can
-            // have gone stale.
             let unanswered: BTreeSet<usize> = split.fixers[position + 1..]
                 .iter()
                 .chain(&split.verifiers)
@@ -2136,10 +1853,6 @@ pub(super) async fn drive_write_wave(
     }
     let observation_commit = commit;
 
-    // 2. After a fold every lane still to answer is keyed to the commit the
-    // chain ended at, which the planning-time cache filter never saw, and on a
-    // moved head that head's own wave is usually verifying the same lanes at
-    // the same keys: wait for those, and run only what is still a miss.
     let saved_convergence = durable::retry("convergence checkpoint", || {
         durable::convergence(&owning_db, &wave_id)
     })
@@ -2201,10 +1914,6 @@ pub(super) async fn drive_write_wave(
         }
     }
 
-    // 3. A fixer whose answer a later fold made stale runs once more, on the
-    // tree that landed. A rewrite then is never folded: a wave folds each
-    // fixer at most once, which is what bounds the fix loop, and a second
-    // rewrite is reported as non-convergent instead of chased.
     if let (false, Some(requests)) = (rerun_fixers.is_empty(), requests.as_ref()) {
         log::info!(
             "when:write checks: a later fold invalidated {:?}; re-running them against {observation_commit}",
@@ -2277,11 +1986,6 @@ pub(super) async fn drive_write_wave(
         );
     }
 
-    // 4. The verdicts, all at once: each lane is its own pure-verdict request
-    // placed by its own selector and platforms, and each is recorded the moment
-    // its own request settles. A verdict is reproducible from the commit
-    // alone, so what a check that does not declare `fixes` writes is discarded
-    // and reported with its result, never folded.
     if let Some(requests) = requests.as_ref() {
         let at = LaneAt {
             commit: &observation_commit,
@@ -2323,8 +2027,6 @@ pub(super) async fn drive_write_wave(
     if CRASH_AFTER_RECORD.lock().unwrap().remove(&wave_id) {
         panic!("simulated runner loss after final fixer observations, before verifier successors");
     }
-    // A recorded verdict cannot answer a check whose current pin is unknown.
-    // Keep this runner-local fact out of the durable plan and reusable key.
     for (index, (plan, _)) in keyed.iter_mut().enumerate() {
         if let Some(warning) = unknown_name(plan) {
             plan.reuse_refusal = Some(warning.clone());
@@ -2384,8 +2086,6 @@ pub(super) async fn drive_write_wave(
             let keyed = lane_keyed.clone();
             let process_env = lane_env.clone();
             async move {
-                // A fixer's answer (or a refusal) is already in hand. An
-                // uncached retry always runs afresh, as a verdict.
                 if !command.starts_with(UNCACHED_RETRY_PREFIX) {
                     if let Some(result) = ran.lock().unwrap().remove(&index) {
                         return result;
@@ -2440,10 +2140,6 @@ pub(super) async fn drive_write_wave(
         current.phases.recording_since = Some(std::time::Instant::now());
     });
 
-    // Nudge any open Checks settings view (and other `check_result_cache`
-    // consumers) to re-read the freshly stored verdicts. The turn-end cadence
-    // emits the same signal; the write cadence must too, or per-commit results
-    // never surface live in the settings editor.
     let _ = orch.services.emitter.emit(
         "db-change",
         crate::notify::check_result_cache_db_change(
@@ -2509,8 +2205,6 @@ pub(super) async fn drive_write_wave(
         Some(lines) => format!("{summary}\n{lines}"),
         None => summary,
     };
-    // The fixes are attributed once, at wave level: each fold is its own
-    // commit, named there, and the per-check verdicts stay verdicts.
     if folds.is_empty() {
         return Some(summary);
     }
@@ -2524,9 +2218,6 @@ pub(super) async fn drive_write_wave(
     Some(format_fixed_batch_summary(&summary, &commits, &paths))
 }
 
-/// What every request one write wave submits shares. Each lane is its own
-/// request for one suite, keyed by job and suite so it returns to the cell its
-/// own last run left, and reporting on its own lane of the wave's board.
 pub(super) struct WriteWaveRequests {
     pub(super) run_context: RunContext,
     pub(super) repository: String,
@@ -2536,17 +2227,12 @@ pub(super) struct WriteWaveRequests {
     pub(super) governing_revision: ConfigRevision,
     pub(super) sealed_workspace_check:
         Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
-    /// The build slot's environment: the cell request's, without the transport.
     pub(super) cell_env: Vec<(String, String)>,
     pub(super) tool_use_id: String,
     pub(super) board: CheckStatusBoard,
-    /// Deferred for a paced wave, so its lanes wait behind shipping work.
     pub(super) seat: crate::fleet::seat::CheckSeat,
 }
 
-/// The commit one lane's request runs at: that commit's tree, every plan's key
-/// on it, and each process's environment there, which is the slot's plus the
-/// transport of that commit's own change ([`write_check_transport_env`]).
 pub(super) struct LaneAt<'a> {
     pub(super) commit: &'a str,
     pub(super) tree_hash: &'a str,
@@ -2555,9 +2241,6 @@ pub(super) struct LaneAt<'a> {
 }
 
 impl WriteWaveRequests {
-    /// Lane `index`'s request at `at`. Whether it asks for a verdict or runs a
-    /// fixer is the submission's choice ([`submit_planned_check`] or
-    /// [`submit_planned_fix`]), never the request's shape.
     pub(super) fn request(
         &self,
         index: usize,
@@ -2619,8 +2302,6 @@ impl WriteWaveRequests {
                 executor: configured.executor.clone(),
                 verdict_platforms: crate::execution::check_identity::verdict_platforms(configured),
                 resource_class: plan.resource_class,
-                // A write check is bounded by the head it runs on, not by a
-                // fleet of candidate environments.
                 infra_scopes: InfraScopes::head_only(&context.job_id, at.commit),
                 avoid_executor_ids: Vec::new(),
             },
@@ -2633,20 +2314,10 @@ impl WriteWaveRequests {
     }
 }
 
-/// How a write wave's cache misses divide by what kind of request each is.
-///
-/// A declared fixer (`fixes: true`) returns its changes to fold into the
-/// branch, and a fold publishes only from the write cell, so a fixer whose
-/// `verdictPlatforms` exclude the write cell's platform is refused with the
-/// config line to change. Every other check is a verdict, reproducible from
-/// the commit alone, placed by its own selector and platforms.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct WriteWaveSplit {
-    /// Declared fixers, in plan order: the order they chain in.
     pub(super) fixers: Vec<usize>,
-    /// Verdicts, run concurrently once every fixer has folded.
     pub(super) verifiers: Vec<usize>,
-    /// Declared fixers the write cell cannot run, with the sentence saying why.
     pub(super) refused: Vec<(usize, String)>,
 }
 
@@ -2684,13 +2355,9 @@ pub(super) fn split_write_wave(
     split
 }
 
-/// One fixer request's answer.
 pub(super) struct FixerOutcome {
-    /// The lane's result.
     pub(super) result: Result<CheckExecResult, CheckExecutionFailure>,
-    /// The rewrite it returned, if it changed tracked files.
     pub(super) delta: Option<crate::fleet::MutationDelta>,
-    /// The cell request and store that rewrite is published from.
     pub(super) cell: Option<(CellRequest, PathBuf)>,
 }
 
@@ -2720,7 +2387,6 @@ pub(super) fn fixer_outcome(
     }
 }
 
-/// One fixer's delta, and where it is published from.
 pub(super) struct FixerFold<'a> {
     pub(super) run_context: &'a RunContext,
     pub(super) repo_root: &'a Path,
@@ -2736,8 +2402,6 @@ enum FixerFoldFailure {
     Retryable(String),
 }
 
-/// Publish one fixer's delta as a commit of its own on the job's branch.
-/// `Err` is the summary the wave returns instead, when it cannot land.
 async fn fold_fixer_delta(
     orch: &Orchestrator,
     fold: FixerFold<'_>,
@@ -2780,8 +2444,6 @@ async fn fold_fixer_delta(
             )))
         }
     };
-    // This narrows a retry after a raced retirement; the publisher still makes
-    // the authoritative decision under the store lock immediately before sealing.
     match crate::runs::branch::publication_authority(
         &orch.db,
         &fold.run_context.job_id,
@@ -2805,10 +2467,6 @@ async fn fold_fixer_delta(
             return Err(FixerFoldFailure::Retryable(reason))
         }
     }
-    // A fixer computes from the tree it ran on, which during a pending replay
-    // conflict is the pre-replay tip; its rewrite of a conflicting file can
-    // only restore the recorded side and undo the resolution, so that part
-    // of the fix waits for the replay. The rest still folds.
     let withheld = crate::orchestrator::conflict_session::pending_conflict_paths(&db, &branch)
         .await
         .map_err(|error| {
@@ -2845,8 +2503,6 @@ async fn fold_fixer_delta(
         Err(CheckDeltaRefusal::Retryable(error)) => {
             return Err(FixerFoldFailure::Retryable(error));
         }
-        // Recorded once as the fold's outcome, so the diff is carried here and
-        // never in a retried error.
         Err(CheckDeltaRefusal::Spent(error)) => {
             log::warn!(
                 "write checks discarded {}'s fix for job {}: {error}",
@@ -2899,24 +2555,13 @@ async fn fold_fixer_delta(
     Ok(published)
 }
 
-/// A write wave re-keyed onto the commit one fixer's fold landed.
 pub(super) struct FixedWave {
-    /// The wave's plans paired with their cache key on the folded tree. A lane
-    /// the fold invalidated also carries its re-planned command.
     pub(super) keyed: Vec<(CheckPlan, String)>,
-    /// Whole-tree hash of the folded commit, re-stamped onto every row.
     pub(super) tree_hash: String,
-    /// The plan indices whose verdict the fold invalidated.
     pub(super) invalidated: Vec<usize>,
-    /// Each check process's environment at the folded commit: the slot's, plus
-    /// the transport of the folded commit's own change.
     pub(super) process_env: Vec<(String, String)>,
 }
 
-/// How long a fold waits for another write wave to record a lane it is
-/// verifying at the same input key. Longer than one lane's default budget plus
-/// its queueing, since the claimant's whole wave has to finish; past it, the
-/// fold runs the lane itself, which costs a duplicate and never a verdict.
 pub(super) const FOLD_HANDOFF_WAIT: std::time::Duration =
     std::time::Duration::from_millis(2 * DEFAULT_WRITE_CHECK_TIMEOUT_MS as u64);
 
@@ -2928,17 +2573,6 @@ pub(super) fn lane_key(project_id: &str, (plan, input_hash): &(CheckPlan, String
     }
 }
 
-/// Of `candidates`, the lanes a fold must still run itself, and the lanes
-/// another write wave answered.
-///
-/// A fold onto a head the branch moved to re-keys its lanes to that head, whose
-/// own wave is usually verifying the same lanes at the same keys. So the fold
-/// first waits for any other wave holding one of these keys to record, and only
-/// then asks the result cache what is still a miss. The cache, not the claim,
-/// decides: a claimant that recorded leaves a reusable verdict the fold's
-/// recording reuses and names, and one that left none (its lane died, or its own
-/// fold re-keyed the lane away) leaves the lane a miss the fold runs. Nothing is
-/// verified twice, and nothing goes unverified.
 pub(super) async fn lanes_left_to_run(
     db: Arc<LocalDb>,
     claims: &mut WaveClaims,
@@ -2995,8 +2629,6 @@ pub(super) async fn lanes_left_to_run(
     (left, answered)
 }
 
-/// The line a wave's summary carries for the lanes its fold reused from another
-/// wave, naming that wave's commit, or `None` when it reused none.
 pub(super) fn format_answered_elsewhere(answered: &[ClaimedElsewhere]) -> Option<String> {
     if answered.is_empty() {
         return None;
@@ -3024,9 +2656,6 @@ pub(super) fn format_answered_elsewhere(answered: &[ClaimedElsewhere]) -> Option
     ))
 }
 
-/// What re-planning a wave against the fixed commit yields: every plan paired
-/// with its re-derived result key, the indices whose verdict the fix invalidated,
-/// the fixed commit's tree hash, and its transport.
 pub(super) type Replan = (
     Vec<(CheckPlan, String)>,
     Vec<usize>,
@@ -3034,22 +2663,18 @@ pub(super) type Replan = (
     Vec<(String, String)>,
 );
 
-/// Everything re-planning a wave onto the commit its fix landed reads.
 pub(super) struct FixReplanning {
     pub(super) jj: JjEnv,
     pub(super) repository: PathBuf,
     pub(super) object_repository: PathBuf,
     pub(super) base: String,
-    /// The commit the fix was published as.
     pub(super) head: String,
     pub(super) checks: HashMap<String, CheckCommand>,
     pub(super) extra_inputs: HashMap<String, Vec<String>>,
-    /// The revision the wave's contract was sealed under; folds never switch it.
     pub(super) governing_revision: ConfigRevision,
     pub(super) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
     pub(super) plans: Vec<CheckPlan>,
     pub(super) keys_before: Vec<String>,
-    /// The plan index of the fixer whose output the fold is.
     pub(super) folded_by: usize,
     pub(super) fixed_paths: Vec<String>,
     pub(super) fix_landed_on_tested_base: bool,
@@ -3057,11 +2682,7 @@ pub(super) struct FixReplanning {
     pub(super) project_id: String,
 }
 
-/// Re-key every plan of a wave onto its fixed commit, name the ones the fix
-/// invalidated, and build the transport that commit's lanes carry.
-///
-/// Synchronous: VCS inspection and the store wait on subprocesses and joined
-/// threads, so the caller runs it on the blocking pool.
+// WHY: VCS inspection and store reads block, so re-planning also runs off the async workers.
 pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String> {
     let FixReplanning {
         jj,
@@ -3099,17 +2720,10 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
         crate::execution::inputs::workspace_runner_support(&snapshot)?;
     }
 
-    // Attribution is a property of the fold: the question is whether the
-    // fixer that produced it can account for every path in it. It is asked
-    // against the FOLDED tree's inputs, which is the tree the verdicts are
-    // being keyed to.
     let attributed = fix_is_attributed_to_declared_fixers(
         &fixed_paths,
         &[inputs.for_check(&plans[folded_by].name)],
     );
-    // The fixed commit's own change. When the fix landed on a head that moved
-    // while the wave ran, it differs from the change the wave was planned with,
-    // and every key and lane from here on is about it.
     let changed = logical_changed_files(&jj, &repository, &base, &head)
         .map_err(|error| format!("the changed files of {base}..{head} are unreadable: {error}"))?;
     let planned: Vec<&str> = plans.iter().map(|plan| plan.name.as_str()).collect();
@@ -3175,9 +2789,6 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
             rekeyed.push((plan, key_after));
             continue;
         }
-        // The fix changed this check's inputs and nothing proves it saw them.
-        // Re-plan against the fixed commit so a `{changedFiles}` selector
-        // covers the fixed paths too, then run it once.
         let mut replanned =
             replan_one_check(&plan.name, check, &inputs, &changed, &expected_toolchain)
                 .unwrap_or_else(|| plan.clone());
@@ -3191,39 +2802,21 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
     Ok((rekeyed, invalidated, tree_hash, transport))
 }
 
-/// The wave as one fixer's fold finds it.
 pub(super) struct FoldRekey<'a> {
     pub(super) run_context: &'a RunContext,
     pub(super) checks: &'a HashMap<String, CheckCommand>,
-    /// Node-level extra inputs, so every selector resolves afresh against the
-    /// tree the fold actually landed.
     pub(super) extra_inputs: &'a HashMap<String, Vec<String>>,
     pub(super) governing_revision: &'a ConfigRevision,
     pub(super) workspace_policy:
         Option<&'a crate::config::project_settings::ExecutionProjectPolicy>,
-    /// Every plan with its key on the tree before the fold.
     pub(super) keyed: &'a [(CheckPlan, String)],
     pub(super) cell_env: &'a [(String, String)],
     pub(super) repository: &'a Path,
     pub(super) object_repository: &'a Path,
-    /// The immutable base the original sealed wave was planned against.
     pub(super) base: &'a str,
     pub(super) folded_by: usize,
 }
 
-/// Re-key a wave onto the commit one fixer's fold landed, naming the lanes
-/// whose verdict the fold invalidated. Nothing is run here: the fixers still to
-/// chain and every verdict run on the folded commit anyway, and the caller
-/// re-verifies whatever answer in hand went stale.
-///
-/// Survival is decided per lane by [`verdict_survives_fix`]. In the ordinary
-/// case, a declared formatter rewriting files inside its own `impact`, its own
-/// verdict survives and nothing else has answered yet, so the fold costs no
-/// further run.
-///
-/// Planning is bound to `fix.commit`, the commit the fold was published as,
-/// never to whatever the branch head is by the time this runs: a detached wave
-/// can outlive several later commits.
 pub(super) async fn rekey_wave_onto_fix(
     orch: &Orchestrator,
     fold: FoldRekey<'_>,
@@ -3252,8 +2845,6 @@ pub(super) async fn rekey_wave_onto_fix(
         tokio::task::spawn_blocking(move || replan_onto_fix(planning))
             .await
             .map_err(|error| format!("join the post-fix planning unit: {error}"))??;
-    // The keys these lanes were planned under will never be recorded now, so
-    // no other fold should wait on them.
     claims.release(
         invalidated
             .iter()

@@ -40,55 +40,33 @@ pub(crate) struct CheckContractSnapshot {
     pub(crate) context: ManualCheckCacheContext,
     pub(super) sealed_coordinate: crate::execution::cache::SealedCheckCoordinate,
     pub(super) repository_path: String,
-    /// What the sealed head changed since its fork point with the run's
-    /// attribution target ([`manual_attribution_target`]). The key above names
-    /// it for a base-relative check, and the transport is built from it.
     pub(super) change: BaseRelativeChange,
-    /// The immutable configuration snapshot captured when this lane was sealed.
     pub(super) governing_revision: ConfigRevision,
     pub(super) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
     pub(super) sealed_workspace_check:
         Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
     pub(super) configured_check: CheckCommand,
-    /// Where this run may be placed and whose answer counts, after the
-    /// request's override was applied to `configured_check`. The configured
-    /// check itself stays untouched: it is what the cache key is computed from.
     pub(super) placement: crate::execution::check_placement::EffectiveCheckPlacement,
     pub(super) plan: CheckPlan,
-    /// Set when `plan` is the change's related selection rather than the
-    /// whole suite: what it was selected from, which every reply names.
     pub(super) related: Option<RelatedSelection>,
     pub(super) timeout_ms: u64,
-    /// How a manual run captured the commit it judges. `None` for the main
-    /// cadence and the pinBump lanes, which are handed an exact commit.
     pub(super) capture: Option<CheckCapture>,
 }
 
-/// How a manual check's judged commit was captured, reported in its result so
-/// a verdict always names the exact head and base it is about.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckCapture {
-    /// `managed` when the named branch was prepared against its base first,
-    /// `exact` when the revision was captured as it stands.
     pub authority: String,
     pub revision: String,
     pub head_before: Option<String>,
-    /// The judged commit. For an exact capture it is also the head before.
     pub head_after: String,
-    /// The Git tree object id of `head_after`, for a managed capture. Distinct
-    /// from the logical tree hash a check result reports as `treeHash`.
     pub git_tree: Option<String>,
     pub base_branch: Option<String>,
     pub base_commit: Option<String>,
     pub advanced: bool,
     pub attempts: Option<u32>,
-    /// Incomplete follow-up of an accepted install, such as a failed export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// The live base commit a clean carry was computed onto and declined,
-    /// because the branch's own patch replays onto it unchanged. `base_commit`
-    /// is then the older base the judged head contains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declined_onto: Option<String>,
     pub provenance: String,
@@ -123,16 +101,6 @@ impl CheckCapture {
     }
 }
 
-/// Why a check requested from a thread session cannot resolve its own coordinate.
-///
-/// A manual check records a verdict against a sealed commit, and the commit it
-/// seals is the one the requesting run's job points at. A thread session points
-/// at none of its own: it runs on the project's base branch and owns no branch,
-/// by design (see [`crate::threads`]). So this is a structural refusal, not a
-/// lookup failure — and the reader can act on it, because naming a coordinate
-/// explicitly supplies the sealed commit the job cannot.
-/// What a related-selection run was selected from: the changed files its
-/// inputs matched, since the base it was measured against.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RelatedSelection {
@@ -141,8 +109,6 @@ pub(crate) struct RelatedSelection {
 }
 
 impl RelatedSelection {
-    /// The population a related run judged, as every verdict surface names
-    /// it, so its green never reads as a whole-suite one.
     pub(crate) fn label(&self, parsed: Option<&ParsedCheckResult>) -> String {
         let base: String = self.base.chars().take(12).collect();
         let files = match self.files {
@@ -171,24 +137,16 @@ pub(super) fn thread_session_coordinate_refusal(check_name: &str) -> String {
     )
 }
 
-/// The durable coordinates a manual run resolves from its run row.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ManualRunRow {
     pub(super) job_id: String,
     pub(super) project_id: String,
     pub(super) project_key: String,
     pub(super) repository_path: String,
-    /// The branch the job's work merges into: its parent issue's branch for a
-    /// stacked child, the project default otherwise. The same expression the
-    /// rendered diff and the merge gate resolve a node's base from.
     pub(super) integration_target: String,
-    /// The branch the job minted for itself, when it has one.
     pub(super) branch: Option<String>,
 }
 
-/// Read a manual run's coordinates from `db`, which must be the run's OWNING
-/// database. A team job lives wholly in its team replica, so asking the private
-/// database for it finds nothing.
 #[cfg(test)]
 pub(super) async fn load_manual_run_row(
     db: &LocalDb,
@@ -198,7 +156,6 @@ pub(super) async fn load_manual_run_row(
     load_manual_job_row(db, &job_id).await
 }
 
-/// The job a run works for, read from the run's owning database.
 pub(crate) async fn job_of_run(db: &LocalDb, run_id: &str) -> Result<String, String> {
     db.query_opt_text(
         "SELECT job_id FROM runs WHERE id = ?1 AND job_id IS NOT NULL",
@@ -209,9 +166,6 @@ pub(crate) async fn job_of_run(db: &LocalDb, run_id: &str) -> Result<String, Str
     .ok_or_else(|| format!("run {run_id} has no resolvable job coordinate"))
 }
 
-/// Read a job's check coordinates from `db`, which must be the job's OWNING
-/// database. A check request names the job whose head it judges, not the run
-/// that filed it, so a request re-driven after its run ended still resolves.
 pub(super) async fn load_manual_job_row(
     db: &LocalDb,
     job_id: &str,
@@ -251,41 +205,24 @@ pub(super) async fn load_manual_job_row(
     .map_err(|error| error.to_string())
 }
 
-/// The revision a manual check judges, as the check-run handler classified it
-/// before any observation existed.
 #[derive(Debug, Clone)]
 pub(crate) enum ManualCheckRevision {
-    /// The requesting job's own head. When the job owns a managed branch, the
-    /// run prepares it against its declared base first, exactly once, and a
-    /// check request records the commit that preparation produced.
     OwnHead,
-    /// The requesting job's logical head exactly as it stands. A lookup that
-    /// only reads (the cache context) never prepares anything.
     OwnHeadLiteral,
-    /// An exact revision, already captured at its commit.
     Captured(Box<CapturedRevision>),
-    /// A managed branch named with `--branch`, the requester's or another
-    /// owner's, prepared once when the run starts.
     Managed(Box<TypedRevision>),
 }
 
-/// The commit a manual check judges and what its change is measured against,
-/// captured once and carried unchanged through contract loading, keying,
-/// execution, and recording.
 pub(super) struct ManualCheckCoordinate {
     pub(super) commit: String,
     pub(super) attribution_label: String,
-    /// The exact commit to measure from, when the capture fixed one.
     pub(super) attribution_commit: Option<String>,
     pub(super) capture: Option<CheckCapture>,
 }
 
-/// Preparation refusals remain typed until the request's durable terminal reply.
 #[derive(Debug)]
 pub(crate) enum ManualCheckError {
     Capture(crate::runs::branch::RevisionCaptureError),
-    /// The check request closed before its resolution and seat were
-    /// recorded; whoever closed it settled it.
     RequestClosed,
     Other(String),
 }
@@ -306,8 +243,6 @@ impl std::fmt::Display for ManualCheckError {
     }
 }
 
-/// `request_number` is the check request this capture serves, when it serves
-/// one: a carry it causes names that request to the branch's owner.
 pub(super) async fn capture_manual_check_coordinate(
     orch: &Orchestrator,
     row: &ManualRunRow,
@@ -324,8 +259,6 @@ pub(super) async fn capture_manual_check_coordinate(
         ManualCheckRevision::Managed(revision) => {
             off_frame(|| capture_managed_for_check(orch, *revision, request_named)).await?
         }
-        // A job with no branch of its own works directly on its base, which it
-        // does not manage: its head is taken as it stands.
         ManualCheckRevision::OwnHead => match row.branch.as_deref() {
             Some(branch) => {
                 let revision = crate::runs::branch::resolve_own_branch_revision(
@@ -358,13 +291,8 @@ pub(super) async fn capture_manual_check_coordinate(
     })
 }
 
-/// The check request a capture serves, as the branch owner's notes name it.
 pub(super) struct CheckRequestNamed {
-    /// Its address, its suite, and who filed it, because a request may name
-    /// another node's branch and move that owner's head.
     named: String,
-    /// The job that filed it, when a job did: an owner filing on its own
-    /// branch is not told what its own answer says.
     requester_job_id: Option<String>,
 }
 
@@ -394,8 +322,6 @@ async fn check_request_named(
     }
 }
 
-/// The job's logical head as it stands, measured against its integration
-/// target: a job with no managed branch of its own, or a pure lookup.
 pub(super) async fn own_logical_head(
     orch: &Orchestrator,
     row: &ManualRunRow,
@@ -439,7 +365,6 @@ pub(super) async fn capture_managed_for_check(
         .map_err(ManualCheckError::Capture)
 }
 
-/// The managed store a manual check resolves and reads in, initialized if absent.
 pub(super) async fn manual_check_store(
     orch: &Orchestrator,
     project_path: &Path,
@@ -455,9 +380,6 @@ pub(super) async fn manual_check_store(
     .map_err(|error| format!("manual check coordinate repository task failed: {error}"))?
 }
 
-/// Resolve every mutable input to a manual check exactly once. The returned owned
-/// values are the contract carried through cache lookup, execution, and recording;
-/// callers must not consult the live project config again during this operation.
 pub(super) async fn resolve_manual_check_contract_snapshot(
     orch: &Orchestrator,
     job_id: &str,
@@ -471,9 +393,6 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
         .await
         .map_err(|error| error.to_string())?;
     let row = load_manual_job_row(&db, job_id).await?;
-    // Capture the coordinate FIRST: the captured commit supplies the content to
-    // check AND the definition to check it with, and nothing after this point
-    // resolves the requested name again.
     let coordinate = off_frame(|| {
         capture_manual_check_coordinate(orch, &row, revision, check_name, request_number)
     })
@@ -528,29 +447,16 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
         )
     })
     .await?;
-    // Re-driving captures the immutable commit by id, not the original branch
-    // name. Keep the capture that was sealed with the request, rather than
-    // rewriting its provenance and refusing an otherwise identical contract.
     snapshot.capture = recorded_context
         .map(|context| context.capture)
         .unwrap_or(coordinate.capture);
     Ok(snapshot)
 }
 
-/// The forms `--branch` takes, named in each refusal that would otherwise leave
-/// the caller guessing which one it got wrong.
 pub(super) const MANUAL_CHECK_BRANCH_FORMS: &str = "--branch takes a branch name (`main`, \
      `agent/cairn-123-builder-0`), a commit id, or a node URI \
      (`cairn://p/PROJECT/ISSUE/EXEC/NODE`), the same forms `read ?branch=` and `run branch:` take";
 
-/// Classify the revision a check request names with `--branch`, in the project
-/// of the job it resolves against.
-///
-/// Filing calls this before the request's row exists, so a revision that
-/// names nothing is refused before anything is queued. An exact revision is
-/// captured here, at its commit; a managed branch is only classified, because
-/// preparing it can take the whole preparation budget and belongs to the
-/// request's driver, which prepares it exactly once.
 pub(crate) async fn classify_manual_check_revision(
     orch: &Orchestrator,
     job_id: &str,
@@ -590,40 +496,21 @@ pub(super) fn manual_check_branch_refusal(
         | BranchRefResolutionError::Ambiguous { .. } => {
             format!("{error}. {MANUAL_CHECK_BRANCH_FORMS}.")
         }
-        // A conflicted or lost branch, or an unsettled store, was named
-        // correctly; its refusal carries its own way forward, and a list of
-        // forms would only bury it.
         BranchRefResolutionError::Conflicted { .. }
         | BranchRefResolutionError::OwnBranchLost { .. }
         | BranchRefResolutionError::UnsettledStore { .. } => error.to_string(),
     }
 }
 
-/// Who a configured check run belongs to and what it is measured against.
-///
-/// `job_id` is the identity the observation records. For a manual run it is the
-/// requesting run's job; for the main cadence it is the synthetic
-/// `main:{project_id}` owner, which names no job row.
 pub(crate) struct CheckRunTarget {
     pub(crate) job_id: String,
     pub(crate) project_id: String,
     pub(crate) project_key: String,
     pub(crate) repository_path: String,
-    /// The branch whose fork point with the evaluated commit is this run's
-    /// base: a managed revision's declared integration target, the project
-    /// default for an exact one, the job's target for its own literal head.
     pub(crate) attribution_target: String,
-    /// The exact commit of `attribution_target` to measure from, when the
-    /// capture fixed one. `None` resolves the target by name.
     pub(crate) attribution_commit: Option<String>,
 }
 
-/// Resolve every mutable input to one configured check at one already-resolved
-/// commit: the definition that commit declares, its placement, its plan (the
-/// change's related selection unless `selection` names the full suite or there
-/// is no change to select from; see `manual_check_plan`), and its input key.
-/// This is the run-independent half of the trusted manual producer, shared
-/// with the main cadence so both record the same shape.
 pub(crate) async fn resolve_check_contract_at_commit(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -709,8 +596,6 @@ pub(crate) async fn resolve_check_contract_at_revision(
             Some(unsupported) => format!("check {check_name:?} {}", unsupported.notice),
             None => format!("configured check {check_name:?} was not found"),
         })?;
-    // Refused here, before anything is planned: a request this check cannot
-    // answer must not cost a tree read, let alone a lane.
     let placement = crate::execution::check_placement::resolve_check_placement(
         check_name,
         check,
@@ -794,8 +679,6 @@ pub(crate) async fn resolve_check_contract_at_revision(
         .len(),
         base: change.base.clone(),
     });
-    // Reuse answers only what this request may count: the narrowed platforms,
-    // and for a named machine, that machine's own observations.
     plan.verdict_platforms = placement.verdict_platforms.clone();
     plan.verdict_executor_ids = placement
         .executor_name
@@ -838,20 +721,6 @@ pub(crate) async fn resolve_check_contract_at_revision(
     })
 }
 
-/// The base-relative inputs a check of `head` ships to whichever cell runs it.
-///
-/// The base is the fork point of the sealed `head` itself with `target`: the
-/// merge base, so a target that advanced after the fork contributes neither
-/// attribution nor comparison content, and computed from the head being checked
-/// rather than whatever a branch bookmark points at now. Attribution and the
-/// protocol bundle read that one immutable commit. Every resolution failure is
-/// an error: substituting another base would produce a verdict about a
-/// different change. The runner computes this because the script cannot: a
-/// remote cell's checkout is a detached head with no base ref to ask.
-///
-/// With `baseline_store` (the store and project the run records into), a check
-/// judged against its base's findings also carries that base's recorded set
-/// ([`crate::execution::lint_baseline`]).
 #[cfg(test)]
 pub(super) async fn base_relative_transport(
     jj_binary_path: &str,
@@ -880,24 +749,15 @@ pub(super) async fn base_relative_transport(
         .map_err(|error| format!("manual check transport task failed: {error}"))?
 }
 
-/// The change a run of `head` is measured against: everything it changed since
-/// its fork point with an integration target. Resolved once, before the run is
-/// keyed, so the key a base-relative check is looked up under and the transport
-/// its command reads come from the same diff.
 #[derive(Clone)]
 pub(crate) struct BaseRelativeChange {
     pub(super) jj: JjEnv,
-    /// The logical repository `base` and `head` resolve in.
     pub(super) repository: PathBuf,
     pub(super) base: String,
     pub(super) head: String,
     pub(super) target: String,
     pub(super) changed: Vec<GraphFileChange>,
-    /// The selected base path/blob pairs, read only for a check Cairn ships base content
-    /// to, whose key names the base blobs that content came from.
     pub(super) base_entries: Option<Vec<(String, Option<String>)>>,
-    /// The base finding set a base-subtracting check is shipped, read once so
-    /// its key and its transport name the same set.
     pub(super) base_findings: Option<crate::execution::lint_baseline::LintBaselines>,
 }
 
@@ -923,12 +783,7 @@ impl BaseRelativeChange {
     }
 }
 
-/// `jj` pinned for a read addressed only by the immutable `commits` in
-/// `repository`. An unpinned command (even `jj git root`, or a diff between two
-/// commit ids) loads the store at its head and merges a split operation log on
-/// the way, which a read must never do. A plain Git checkout has no operation
-/// log, so its reads run unpinned. A commit no operation indexes is an error,
-/// never a fall back to the moving head.
+// WHY: Even commit-addressed jj reads can reconcile a split operation log unless pinned.
 pub(crate) fn immutable_read_jj(
     jj: &JjEnv,
     repository: &Path,
@@ -945,15 +800,6 @@ pub(crate) fn immutable_read_jj(
     })
 }
 
-/// `target` labels the integration target; `target_revision` is what the fork
-/// point is computed from: the same name, or the exact commit a capture fixed so
-/// a target that moves after capture cannot change this run's base.
-///
-/// With `baseline_store` (the store and project the run records into), a check
-/// judged against its base's findings reads that base's recorded set here,
-/// before the run is keyed ([`crate::execution::lint_baseline`]), under the
-/// definition `governing` that the run's own contract was loaded with.
-// Each argument is a distinct, already-resolved fact about this one run.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_base_relative_change(
     jj_binary_path: &str,
@@ -1031,11 +877,6 @@ pub(super) async fn resolve_base_relative_change(
     .map_err(|error| format!("manual check change task failed: {error}"))?
 }
 
-/// The transport a run of one check ships for `change`: its changed files, and
-/// the executor-protocol base bundle or the lint baseline when the check is
-/// one that receives it. The baseline is the one `change` was keyed with.
-///
-/// Synchronous: it reads the object database.
 pub(super) fn base_relative_transport_for(
     change: &BaseRelativeChange,
     check_name: &str,
@@ -1062,10 +903,6 @@ pub(super) fn base_relative_transport_for(
     Ok(env)
 }
 
-/// The one item a manual run submits, less the per-attempt command and stream.
-/// Built once, so every attempt carries the transport computed for this run.
-// Each argument is a distinct, already-resolved fact about this one run;
-// bundling them would only rename the parameter list.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn manual_check_batch_item(
     check_name: &str,
@@ -1102,12 +939,6 @@ pub(super) fn manual_check_batch_item(
     }
 }
 
-/// Resolve manual check evidence from an authenticated run's durable coordinate.
-/// The logical head is sealed by construction, so process cwd and loose host files
-/// cannot influence cache ownership or the computed tree.
-///
-/// A lookup only reads: it keys the job's logical head as it stands and never
-/// prepares the branch against its base.
 pub async fn manual_check_cache_context(
     orch: &Orchestrator,
     run_id: &str,
@@ -1131,17 +962,6 @@ pub async fn manual_check_cache_context(
     .context)
 }
 
-/// Result of a trusted, agent-initiated configured check run.
-///
-/// Every identity in this response was derived by the runner from the authenticated
-/// run coordinate and the project's live checks contract. Callers never supply a
-/// command, content hash, environment fingerprint, or verdict.
-///
-/// The observation fields report what the run RECORDED, carried out of the
-/// recorder itself. They are never re-derived from a second lookup: the key a
-/// requesting machine computes does not describe a verdict another machine
-/// produced, so a lookup-derived reply calls a spilled check unrecorded while its
-/// row sits in the database.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualConfiguredCheckResult {
@@ -1149,131 +969,57 @@ pub struct ManualConfiguredCheckResult {
     pub commit_sha: String,
     pub tree_hash: String,
     pub input_hash: String,
-    /// The environment identity the recorded observation is keyed by. Empty when
-    /// a legacy remote executor did not report one, and when this run recorded
-    /// nothing at all.
     pub environment_fingerprint: String,
-    /// The observation this run recorded, or `None` when it recorded none: a
-    /// suppressed check never ran, and a failed write leaves a real verdict
-    /// standing without a durable row behind it.
     #[serde(skip)]
     pub observation_id: Option<String>,
-    /// Canonical, resolvable citation for the durable observation.
     pub observation_ref: Option<String>,
-    /// Host-clock label for the source observation's actual run instant.
     pub ran_at: Option<String>,
-    /// Whether the recorded observation may answer a later run of this check on
-    /// these inputs without executing it.
     pub reusable: bool,
-    /// Why this verdict was not recorded as reusable evidence, when the producer
-    /// knows the concrete cause.
     pub not_recorded: Option<String>,
-    /// `fresh` when this run produced the verdict, `cached` when a stored
-    /// observation answered it without running anything, and `unmet` when the
-    /// verdict came from a placement this request did not demand.
     pub disposition: String,
     pub passed: bool,
-    /// Whether the successful exit is a verdict under the shared lane
-    /// classification, including an exit-code-only validator.
     pub verified: bool,
     pub unverified_reason: Option<String>,
-    /// `fast tier: N ran, D deferred` when the run was the rust-tests fast
-    /// tier, so a reader never takes its green for a whole-suite one.
     pub tier: Option<String>,
-    /// Set when the run judged the change's related selection rather than the
-    /// whole suite: what it was selected from and how many tests ran, so a
-    /// reader never takes its verdict for a whole-suite one.
     pub selection: Option<String>,
     pub exit_code: Option<i32>,
-    /// Set when the run produced NO VERDICT about the tree.
     pub no_verdict: Option<ManualCheckNoVerdict>,
     #[serde(skip)]
     pub(crate) left_running: Option<crate::fleet::LeftRunningAttempt>,
     #[serde(skip)]
     pub(crate) consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
-    /// Whether the runner's stop may have ended this run, kept from the
-    /// outcome so a request driver can leave a stop-cut request open for the
-    /// next boot to re-drive instead of settling it.
     #[serde(skip)]
     pub(crate) stop_ending: super::StopEnding,
-    /// Why Cairn cancelled this run, when it did and recorded why.
     #[serde(skip)]
     pub(crate) cancelled: Option<crate::fleet::CancelCause>,
     pub output_tail: String,
-    /// The machine whose run is the recorded verdict: this run's, or for a
-    /// reused verdict the source observation's. A mis-placed lane is visible
-    /// here without reading its log.
     pub executor: Option<CheckMachine>,
-    /// The platform the recorded verdict counts from.
     pub verdict_platform: Option<String>,
-    /// The versions of the check's runtime instruments the recorded verdict was
-    /// produced under (`bun 1.4.4`), named beside its machine because they are
-    /// part of which verdict it is. `None` when the check declares no
-    /// instrument or no observation was recorded.
     pub runtime: Option<String>,
-    /// Why the batch pin this request inherited was not applied, when it
-    /// contradicted the suite's configuration.
     pub placement_note: Option<String>,
-    /// Why the reported verdict does not answer the placement this request
-    /// demanded, when it does not. Such a verdict is not this request's answer.
     pub placement_unmet: Option<String>,
-    /// How the judged commit was captured: the head before and after any
-    /// preparation and the exact base it contains.
     pub capture: Option<CheckCapture>,
 }
 
-/// A machine as a check result names it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckMachine {
-    /// The public name `cairn://executors` lists.
     pub name: String,
     pub os: String,
 }
 
-/// Why a manual run has no verdict to report.
-///
-/// An infrastructure failure and a suppression are facts about Cairn, not results
-/// about the caller's change. Each has to render as itself: reporting either as a
-/// red — or as a complaint about recording — hides the only thing the reader can
-/// act on.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualCheckNoVerdict {
-    /// `infrastructure` when Cairn's own machinery failed around the check,
-    /// `suppressed` when Cairn declined to run it after repeated failures,
-    /// `empty` when its selection matched no tests, and otherwise the stored
-    /// failure kind of a run that died without a verdict (`killed`,
-    /// `environment`, `unclassified`, `cancelled`).
     pub kind: String,
-    /// The consecutive infrastructure failures behind a `suppressed` decision.
     pub after_failures: Option<i64>,
-    /// The named cause, composed for the reader where the failure happened.
     pub cause: String,
 }
 
-/// [`ManualCheckNoVerdict::kind`] when Cairn declined to run the check.
 pub(crate) const NO_VERDICT_SUPPRESSED: &str = "suppressed";
 
 pub(crate) const NO_VERDICT_LEFT_RUNNING: &str = "awaiting_adoption";
 
-/// Build the manual reply from the outcome the run returned.
-///
-/// Everything here comes from the evaluation itself — its verdict, and the
-/// observation its recorder wrote. A second lookup could only re-derive a key the
-/// recorder may not have used, which is exactly how a verdict that ran on another
-/// machine came back as "not recorded".
-///
-/// `command` is the configured command the run executed. Whether its green is
-/// verified is the `/checks` board's own answer
-/// ([`verdict_evidence_with_expectation`] over the lane's [`row_existence`]): a
-/// green with no structured result is verified only for a command that is not a
-/// test runner (a build, a type check, a validator script), and an unknown
-/// command (a request recorded before its command was kept) is held to the test
-/// runner's bar.
-///
-/// [`verdict_evidence_with_expectation`]: crate::execution::checks_status::verdict_evidence_with_expectation
-/// [`row_existence`]: crate::execution::checks_status::row_existence
 pub(super) fn manual_configured_check_result(
     check_name: &str,
     project_key: &str,
@@ -1364,16 +1110,6 @@ pub(super) fn manual_configured_check_result(
     }
 }
 
-/// Name a failed run that produced no verdict, by the classification the wake
-/// body, the turn-end checks section, and the merge gate share
-/// ([`row_existence`]). A run killed by a signal, one whose selection matched
-/// nothing, and one that died in Cairn's machinery all end without judging the
-/// change, so none of them may come back as a red.
-///
-/// A successful exit is never one: whether its green is verified is reported
-/// beside it as `verified` and `unverified_reason`.
-///
-/// [`row_existence`]: crate::execution::checks_status::row_existence
 pub(super) fn manual_check_no_verdict(outcome: &CheckOutcome) -> Option<ManualCheckNoVerdict> {
     use crate::execution::checks_status::{row_existence, LaneExistence};
     if let Some(
@@ -1423,29 +1159,18 @@ pub(super) fn manual_check_no_verdict(outcome: &CheckOutcome) -> Option<ManualCh
     })
 }
 
-/// One step of a manual check's progress, as its requester is shown it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualCheckProgressUpdate {
-    /// `parked`, `queued`, `running`, or the check's own board state.
     pub state: String,
     pub diagnostic: String,
-    /// The machine running it, once one has claimed it.
     pub executor: Option<String>,
-    /// When the current state began.
     pub since_unix_ms: Option<u64>,
-    /// The fleet request the check was submitted as, once it has been.
     pub request_id: Option<String>,
-    /// What holds a queued check, in the declining machines' own words.
     pub held_by: Option<String>,
 }
 
 pub(crate) type ManualCheckProgress = Arc<dyn Fn(ManualCheckProgressUpdate) + Send + Sync>;
 
-/// What a manual check's requester is shown for one board update.
-///
-/// The board's own diagnostic passes through. Replacing a running check's
-/// "running on fedora since 09:48:09Z" with "running configured check" would
-/// drop the one fact the requester is polling for.
 pub(super) fn manual_progress_update(
     checks: &[CheckStatusEntry],
     phase: CheckPhaseStatus,
@@ -1473,33 +1198,22 @@ pub(super) fn manual_progress_update(
     }
 }
 
-/// One manual check request: the configured suite, the revision it names
-/// (captured at most once, by its driver), and the durable check request its
-/// answer is recorded under, when it has one.
 pub(crate) struct ManualCheckRequest<'a> {
     pub check_name: &'a str,
     pub revision: ManualCheckRevision,
     pub placement: Option<crate::execution::check_placement::CheckPlacementOverride>,
     pub retry: bool,
-    /// How much of the suite the request asked for.
     pub selection: RequestedSelection,
-    /// The `check_requests` row this run resolves and records under.
     pub check_request: Option<ManualCheckRequestRow<'a>>,
-    /// The seat the run is placed in.
     pub seat: ManualSeat<'a>,
 }
 
-/// Where a manual run's seat comes from.
 pub(crate) enum ManualSeat<'a> {
-    /// A seat the caller fixed.
     Chosen(crate::fleet::seat::CheckSeat),
-    /// Tenet 1530: judged on the captured commit and recorded with it.
     Requested(&'a super::requests::seat::SeatJudge),
 }
 
 impl ManualSeat<'_> {
-    /// The seat placement receives for `judged_commit`, and the judgment the
-    /// request's row records with that commit when the seat was judged.
     pub(super) async fn resolve(
         self,
         orch: &Orchestrator,
@@ -1515,30 +1229,13 @@ impl ManualSeat<'_> {
     }
 }
 
-/// The durable check request a manual run serves: its row id, and the number
-/// that addresses it within its project.
 #[derive(Clone, Copy)]
 pub(crate) struct ManualCheckRequestRow<'a> {
     pub id: &'a str,
     pub number: u64,
-    /// Whether a complete red already recorded for this suite at the judged
-    /// commit answers the request before anything is placed
-    /// ([`recorded_red_at_commit`]): an explicitly requested check filed
-    /// without `retry`.
     pub answer_from_record: bool,
 }
 
-/// Write what a check request's one capture resolved to onto its row: the
-/// judged commit (for a managed revision, the head its preparation produced),
-/// its tree and input key, and the capture itself for the request's page.
-///
-/// The commit is fixed the first time it is written: a re-driven request
-/// judges that commit again, never a head that moved on while the runner was
-/// down, and a capture that resolved elsewhere is refused.
-///
-/// A `seat` judged on that commit is written in the same update, so the row
-/// never holds a judged commit beside a seat judged on another. Only an open
-/// request is seated: a closed one answers [`ManualCheckError::RequestClosed`].
 pub(super) async fn record_request_resolution(
     db: &LocalDb,
     handle: &str,
@@ -1561,10 +1258,6 @@ pub(super) async fn record_request_resolution(
             .collect(),
     };
     let context = serde_json::to_string(&recovery).map_err(|error| error.to_string())?;
-    // The verdict environment the request's own plan reuses under, written
-    // with its key: once a row has a tree and key, a verdict landing for it is
-    // judged by the ordinary reuse lookup (`requests::answered`), which needs
-    // it. `None` when its inputs are never reusable.
     let reuse_environment = contract
         .plan
         .allows_key_reuse()
@@ -1621,8 +1314,6 @@ pub(super) async fn record_request_resolution(
     Ok(())
 }
 
-/// The capture a check request recorded with its resolution, if it recorded
-/// one: how its judged commit was captured, including the head before a carry.
 pub(crate) async fn recorded_request_capture(
     db: &LocalDb,
     project_id: &str,
@@ -1641,15 +1332,6 @@ pub(crate) async fn recorded_request_capture(
         .capture
 }
 
-/// Execute one named configured suite at the revision a check request names,
-/// against the head of `job_id`, reporting progress as it goes.
-///
-/// This is the trusted manual producer. It deliberately accepts no raw command or
-/// caller-asserted result metadata: the durable job resolves ownership, the
-/// one capture of `revision` fixes the commit, the contract that commit declares
-/// supplies the command, and the normal planned-check path computes identities,
-/// performs conservative reuse, executes misses, parses results, and records
-/// immutable observations.
 pub(crate) async fn run_manual_configured_check_with_progress(
     orch: &Orchestrator,
     job_id: &str,
@@ -1743,8 +1425,6 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     .map_err(Into::into)
 }
 
-/// Filing refuses an unknown request name, so this answers only a name that
-/// stopped being enrolled after filing (a rename or removal in between).
 fn request_pin_refusal(
     orch: &Orchestrator,
     pin: Option<&crate::execution::check_placement::CheckPlacementOverride>,
@@ -1758,9 +1438,6 @@ fn request_pin_refusal(
     )
 }
 
-/// The request's own no-verdict answer for an unknown request name. Nothing is
-/// offered to placement or recorded for the lane, so the suite's standing
-/// verdict at this head is untouched.
 fn request_pin_refused_result(
     check_name: &str,
     contract: CheckContractSnapshot,
@@ -1785,30 +1462,8 @@ fn request_pin_refused_result(
     result
 }
 
-/// [`ManualConfiguredCheckResult::disposition`] of a request answered by a red
-/// already in the ledger at its exact commit, without placing anything.
 pub(crate) const RECORDED_DISPOSITION: &str = "recorded";
 
-/// The answer the ledger already holds for an explicit check request: the
-/// newest complete verdict of the suite at the exact commit the request
-/// judges, when that verdict is a red the code owns.
-///
-/// The ordinary reuse path answers only an identical input key, and a request
-/// is keyed by the suite's whole-suite command, so a turn-end lane's red over a
-/// filtered selection never answered it: the request ran the suite again. A
-/// red of any selection does answer the whole suite, because every test it
-/// failed is a test the whole suite runs. A green does not: a filtered or
-/// fast-tier pass says nothing about the tests it did not select, so a newest
-/// green leaves the request to run (an identical whole-suite green is reused by
-/// the cache path as before, and a whole-suite green at the same tree answers a
-/// related request of a check whose related run is a filter of the whole, see
-/// [`recorded_whole_suite_green_at_tree`]).
-///
-/// Only a verdict answers. A row with a `failure_kind` (timeout, spawn error,
-/// signal death, infrastructure, runner error, environment, cancellation) or
-/// one recorded incomplete is not one and is never read here, so such a stop
-/// always reruns. The verdict must come from a platform the suite counts and
-/// satisfy any placement the request demanded; otherwise the request runs.
 async fn recorded_red_at_commit(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -1871,15 +1526,11 @@ async fn recorded_red_at_commit(
     answer_from_record(orch, contract, found)
 }
 
-/// The columns [`recorded_outcome`] reads, in its order.
 const RECORDED_ANSWER_COLUMNS: &str =
     "id,number,tree_hash,input_hash,environment_fingerprint,reusable,ran_at,
      exit_code,verdict,verdict_result_json,output_tail,duration_ms,
      executor_id,verdict_platform,toolchain_fingerprint";
 
-/// A recorded verdict row ([`RECORDED_ANSWER_COLUMNS`]) as the outcome a
-/// request answered from the record carries: the outcome, its tree and key,
-/// and where it ran.
 fn recorded_outcome(
     row: &cairn_db::turso::Row,
     suite: &str,
@@ -1925,9 +1576,6 @@ fn recorded_outcome(
     Ok((outcome, row.text(2)?, row.text(3)?, machine))
 }
 
-/// The request's answer from a verdict the ledger holds, or `None` when that
-/// verdict is no verdict for it after all (a non-verdict, or a placement the
-/// request demanded that the verdict's machine does not meet).
 fn answer_from_record(
     orch: &Orchestrator,
     contract: &CheckContractSnapshot,
@@ -1971,17 +1619,6 @@ fn answer_from_record(
     Some(result)
 }
 
-/// The answer a whole-suite green already in the ledger gives a request for
-/// the suite's related selection at the same tree, so nothing is placed.
-///
-/// Sound only where the related selection is a filter over the whole suite by
-/// construction ([`crate::execution::lint_baseline::whole_suite_green_answers_related`]):
-/// then the related run at this tree is a subset of tests the whole suite ran
-/// and passed under the same runner build, verdict environment and in-tree
-/// contract. The whole-suite row must be a real verdict on the whole suite:
-/// complete, reusable, no failure kind, nothing deferred, and at least one test
-/// executed (a zero-test row is never green). The red direction never answers
-/// this way: a whole-suite red may fail a test outside the selection.
 async fn recorded_whole_suite_green_at_tree(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -2064,8 +1701,6 @@ async fn recorded_whole_suite_green_at_tree(
     answer_from_record(orch, contract, found)
 }
 
-/// Say on the request row that the ledger answered it, so nothing reads the
-/// resolution's provisional `fresh` as a run it placed.
 async fn note_recorded_disposition(db: &LocalDb, handle: &str, project_id: &str) {
     if let Err(error) = db
         .execute(
@@ -2080,8 +1715,6 @@ async fn note_recorded_disposition(db: &LocalDb, handle: &str, project_id: &str)
     }
 }
 
-/// The physical batch item a restarted runner re-attaches a check run to: the
-/// grant it joins, the machine running it, and its position in that batch.
 #[derive(Clone, Debug)]
 pub(crate) struct AdoptedAttempt {
     pub(crate) request_id: String,
@@ -2091,9 +1724,6 @@ pub(crate) struct AdoptedAttempt {
     pub(crate) item_count: usize,
 }
 
-/// Replay one physical batch item through the same check engine used before
-/// the restart. The persisted plan preserves partial selections and definition
-/// commits; the result's own provenance supplies its verdict environment.
 pub(crate) async fn execute_adopted_check_item(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -2130,8 +1760,6 @@ pub(crate) async fn execute_adopted_check_item(
     recording
         .governing_revision
         .validate_for_project(&claim.project_id)?;
-    // InTree adoption records its retained plan without requiring the original
-    // checkout. Workspace recovery additionally requires the retained store snapshot.
     if matches!(
         recording.governing_revision,
         ConfigRevision::WorkspaceCommit { .. }
@@ -2170,8 +1798,6 @@ pub(crate) async fn execute_adopted_check_item(
         return Err("a single-command adoption contract names multiple batch items".into());
     }
     orch.fleet.defer_result_ack(&identity.0).retain();
-    // Binding can end because the fleet settled loss, not because a command
-    // produced a verdict. Decide that before entering the shared recorder.
     let executed = orch.fleet.bind_adopted(identity.clone(), &executor).await;
     let current = cairn_core_base::storage::check_lane_adoptions::lookup(
         &orch.db.local,
@@ -2261,8 +1887,6 @@ pub(crate) async fn execute_adopted_check_item(
             .record_check_claim_observation(&identity, &recording.plan.name, &observation.id)
             .await?;
     }
-    // A refusal the recorder met settled the claim `lost`; the request answers
-    // that loss rather than a verdict whose recording was refused.
     if let Some(lost) = cairn_core_base::storage::check_lane_adoptions::lookup(
         &orch.db.local,
         &identity.0,
@@ -2287,9 +1911,6 @@ pub(crate) async fn execute_adopted_check_item(
     ))
 }
 
-/// Whether a claim carries everything [`record_unowned_adoption`] needs: a
-/// complete recording contract for every item, and no recorded reason it
-/// cannot be adopted.
 pub(crate) fn recordable_without_adopter(
     claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
 ) -> bool {
@@ -2301,14 +1922,6 @@ pub(crate) fn recordable_without_adopter(
             .is_some_and(|evidence| evidence.starts_with("not adoptable:"))
 }
 
-/// Record the retained result of a claim no live consumer is left to adopt:
-/// every consumer withdrew, or the request that owned it was settled and then
-/// deleted by retention. The run happened at the sealed coordinates its
-/// recording contract names, so each item is recorded through the same
-/// recorder an adopter uses, unattached to any handle that is gone; no request
-/// or write continuation is re-filed. Once every item is recorded the claim
-/// finishes and the executor's result is acknowledged. An item that cannot be
-/// recorded settles the claim `lost` naming why, which also releases it.
 pub(crate) async fn record_unowned_adoption(
     orch: &Orchestrator,
     claim: cairn_core_base::storage::check_lane_adoptions::Claim,
@@ -2347,26 +1960,15 @@ pub(crate) async fn record_unowned_adoption(
     }
 }
 
-/// The producer a configured check run records itself as.
 pub(crate) struct CheckRunProducer {
     pub(crate) identity: CheckProducer,
     pub(crate) adopt: Option<AdoptedAttempt>,
-    /// Diagnostic stream label, without consumer or cadence authority.
     pub(crate) tool_use_id: String,
-    /// How the run's build cell names its owner on the Work surface.
     pub(crate) node_kind: String,
-    /// The real job this run serves, when there is one. The main cadence has
-    /// none: its `main:{project}` identity names no job row.
     pub(crate) owner_job_id: Option<String>,
-    /// How this run waits for room among other waiting work, and the
-    /// standing question it answers when at most one live answer may exist at
-    /// a time.
     pub(crate) seat: crate::fleet::seat::CheckSeat,
 }
 
-/// What a resolved contract submits for its verdict, less each attempt's
-/// command and stream: the item every attempt carries, the rank it waits at,
-/// and whose request it is.
 #[derive(Clone)]
 pub(super) struct ContractSubmission {
     producer: CheckProducer,
@@ -2383,7 +1985,6 @@ pub(super) struct ContractSubmission {
 }
 
 impl ContractSubmission {
-    /// The request one attempt submits.
     pub(super) fn request(
         self,
         command: String,
@@ -2421,12 +2022,6 @@ impl ContractSubmission {
     }
 }
 
-/// The [`ContractSubmission`] of a resolved contract run as `producer`: the
-/// base-relative transport it ships, the suppression counters it is live
-/// against, and its rank (a merge-queue lane's write-check rank, the
-/// executor's rank above review; every other configured run's review rank).
-/// A run submits it; merge-queue readiness prices it
-/// ([`contract_verdict_wire`]).
 pub(super) async fn contract_submission(
     orch: &Orchestrator,
     contract: &CheckContractSnapshot,
@@ -2504,8 +2099,6 @@ pub(super) async fn contract_submission(
     })
 }
 
-/// The wire a run of `contract` as `producer` would submit, built exactly as
-/// the run builds it, for merge-queue readiness to price without placing.
 pub(super) async fn contract_verdict_wire(
     orch: &Orchestrator,
     contract: &CheckContractSnapshot,
@@ -2526,9 +2119,6 @@ pub(super) async fn contract_verdict_wire(
     .map_err(|refusal| refusal.to_string())
 }
 
-/// Execute one resolved configured-check contract and record its observation.
-/// The executing half of the trusted manual producer, shared with the main
-/// cadence.
 pub(crate) async fn execute_check_contract(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -2553,8 +2143,6 @@ pub(crate) async fn execute_check_contract(
         }
         let mut result = execute_adopted_check_item(orch, db, &claim, adopt.item_index).await?;
         result.selection = contract.related.as_ref().map(|related| related.label(None));
-        // The claim is matched by suite and input hash, not commit, so the
-        // contract's capture is reported only when it names the judged head.
         result.capture = contract
             .capture
             .filter(|capture| capture.head_after == result.commit_sha);
@@ -2661,8 +2249,6 @@ pub(crate) async fn execute_check_contract(
     let outcome = outcomes.into_iter().next().ok_or_else(|| {
         format!("Cairn lost the result of {check_name}. Run the same command again.")
     })?;
-    // The engine's one recorder has returned. Only now may a remote result
-    // release the executor's retained attempt and its granted cell.
     let attempts = attempts.lock().unwrap().clone();
     for identity in attempts {
         if let Some(claim) = orch.fleet.check_claim(&identity) {
@@ -2727,19 +2313,11 @@ pub(super) struct ManualCheckRecoveryContext {
     #[serde(default)]
     pub(super) governing_revision: Option<ConfigRevision>,
     pub(super) project_key: String,
-    /// The configured command the request ran, so a recovered reply judges its
-    /// green by the same bar the live one did. Absent from requests recorded
-    /// before it was kept; those recover as if it were a test runner.
     #[serde(default)]
     pub(super) command: Option<String>,
     pub(super) placement: crate::execution::check_placement::EffectiveCheckPlacement,
-    /// How the request captured the commit it judged, so a recovered reply
-    /// names the same head and base the live one did. Absent from requests
-    /// recorded before it was kept.
     #[serde(default)]
     pub(super) capture: Option<CheckCapture>,
-    /// What a related-selection run was selected from, so a recovered reply
-    /// names its selection as the live one did. Absent for a whole-suite run.
     #[serde(default)]
     pub(super) related: Option<RelatedSelection>,
     pub(super) runtime_instruments: Vec<String>,
@@ -2785,8 +2363,6 @@ pub(super) fn enrich_manual_check_result(
     result.placement_note = placement.note.clone();
 }
 
-/// Recover the exact source attached directly or by shared publication identity.
-/// A commit alias can move on retry, so coordinates cannot answer a handle.
 pub(crate) async fn recover_manual_check_result(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -2835,8 +2411,6 @@ pub(crate) async fn recover_manual_check_result(
             consumer_guard: None,
             cancelled: None,
             name: check_name.clone(),
-            // The exit, not the stored `verdict` word: whether the green is a
-            // verdict is the run's own declaration, which the result judges.
             passed: row.i64(11)? == 0 && row.opt_text(13)?.is_none(),
             exit_code: Some(row.i64(11)? as i32),
             failure_kind: row.opt_text(13)?.as_deref().and_then(CheckFailureKind::from_stored),

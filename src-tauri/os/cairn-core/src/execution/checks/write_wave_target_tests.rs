@@ -13,12 +13,7 @@ fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
     git_stdout(repo, &["rev-parse", "HEAD"])
 }
 
-/// A write prepares against the branch's tip, so the resolution it holds
-/// after sealing still names the parent. The wave it fires has to plan, key,
-/// and materialize the sealed commit, whose tree is the one carrying the
-/// edit. The parent here already selects the check on its own changes, the
-/// specimen shape: evaluating it yields a plausible verdict about a tree that
-/// lacks the edit, recorded under the wrong commit.
+// WHY: The parent must also select the check so a stale resolution yields a plausible verdict, not an obvious miss.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
@@ -132,8 +127,6 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
         .unwrap();
     assert!(shipped.contains("src/lib.rs"), "{shipped:?}");
 
-    // What the pre-write resolution would have evaluated: a real plan for
-    // the same check, keyed to a different tree that lacks the edit.
     let stale = plan_at(&prepared_against.commit_id).await;
     assert_eq!(stale.sealed_commit, parent);
     assert_ne!(stale.tree_hash, wave.tree_hash);
@@ -255,9 +248,6 @@ fn key_of<'a>(wave: &'a [(CheckPlan, String)], name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("{name} is planned"))
 }
 
-/// A pure rename (R100) ships its destination. When the source existed at
-/// the base, the rename is also a deletion the change made, so the source
-/// ships too.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_pure_rename_ships_its_destination_and_any_source_the_base_had() {
@@ -335,14 +325,6 @@ async fn a_pure_rename_ships_its_destination_and_any_source_the_base_had() {
     }
 }
 
-/// The cairn/5942 specimen. A wave planned at a head that added
-/// `0002_x.sql` folds its formatter fix after the branch moved on to a head
-/// that renamed it to `NEXT_x.sql`, so the fix lands on that newer head and
-/// the wave re-verifies there. It must re-verify with the newer head's
-/// change: the change it was planned with names `0002_x.sql`, and
-/// check:migrations reads a `NEXT_` file missing from it as one this change
-/// did not add. And the re-verified verdict must be keyed exactly as the
-/// newer head's own wave keys it, so neither answers for the other wrongly.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
@@ -472,8 +454,6 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
     let _ = moved_to;
 }
 
-/// A bare coordinate store has no checkout toolchain pin. It must not make a
-/// write wave accept a verdict that the node projection refuses under that pin.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses_the_parent() {
@@ -489,8 +469,7 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
     std::fs::create_dir_all(&repo).unwrap();
     init_project(&repo);
     crate::config::trust_for_test(&repo, "project");
-    // A unique pin scopes the synthetic runtime expectation below, without
-    // changing PATH or depending on the executor's installed toolchains.
+    // WHY: Use a unique pin to isolate the synthetic toolchain expectation from PATH and installed toolchains.
     let pin = format!(
         "[toolchain]\npath = {:?}\n",
         f.root.path().join("fixture-toolchain")
@@ -519,8 +498,7 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
     );
     let jj = cairn_core_base::jj::environment(&bin, f.root.path());
     let store = coordinate(&jj, f.root.path(), &repo);
-    // A newly initialized jj workspace may materialize the checkout's pin.
-    // The resident logical store in this specimen has no checkout pin.
+    // WHY: A new jj workspace can materialize the pin; this fixture needs a resident store without it.
     let store_pin = store.join("rust-toolchain.toml");
     if store_pin.exists() {
         std::fs::remove_file(store_pin).unwrap();
@@ -559,7 +537,6 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
     };
     let mut original = coordinate(&a, &at_a.tree_hash);
     original.expected_toolchain = f.tools.clone();
-    // Existing evidence from the parent's old write wave, under the unpinned host.
     f.observe(&original, true, "parent-pass");
 
     f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
@@ -579,8 +556,6 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
     );
     let mut current = coordinate(&b, &at_b.tree_hash);
     current.expected_toolchain = f.tools.clone();
-    // The same predicate that filters write requests decides whether to execute.
-    // A genuine miss is completed here with a synthetic passing runner result.
     if reusable_verdict_for_plan(
         f.db.clone(),
         "project-a",

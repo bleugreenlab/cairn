@@ -1,27 +1,3 @@
-//! Check requests: one durable row for every requested suite verdict.
-//!
-//! A check request is the same thing whoever asks: one suite on one revision,
-//! optionally pinned to a machine or platform, with a requester. Its row in
-//! `check_requests` is written when the request is accepted, before anything
-//! is resolved, prepared or placed, and it is the only record of the request's
-//! state: what it waits behind while queued, the machine running it, and the
-//! answer it settled with. Nothing about a request lives only in memory.
-//!
-//! One driver moves a row through its life: `accepted` (resolving and
-//! preparing its revision), `queued` (submitted to the fleet), `running` (a
-//! machine claimed it), then a terminal state written exactly once under the
-//! `state IN (open)` guard. A runner restart re-drives every row that was never
-//! granted under the same id, and hands every granted one to the lane adoption
-//! path; a granted row settles `lost` only on death evidence the runner holds
-//! (its machine reported the item gone, or the machine was removed), never on a
-//! restart or a timer alone.
-//!
-//! An agent files a request with `write cairn:~/checks` (or `cairn check run`,
-//! which is that write), then either waits for it with `run waitFor
-//! kind:"checks"` on the request's URI or ends its turn and is woken with the
-//! outcome ([`delivery`]). Nothing is placed, charged or held on the
-//! requester's behalf except the check itself.
-
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -73,7 +49,6 @@ impl From<CheckRequestSpec> for CheckRequestInput {
     }
 }
 
-/// The states a request can still leave.
 pub(crate) const OPEN_STATES: &str = "('accepted','queued','granted','running')";
 
 const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,consumer,
@@ -82,18 +57,14 @@ const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,sele
     accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason,
     merge_queue_batch_id,merge_queue_lane,merge_queue_recovery,merge_queue_isolation";
 
-// SELECTs that append extra fields start after the row decoder's last column.
 const SEAT_REASON_COLUMN: usize = 35;
 const MERGE_QUEUE_ISOLATION_COLUMN: usize = 39;
 const ROW_COLUMN_COUNT: usize = MERGE_QUEUE_ISOLATION_COLUMN + 1;
 
-/// This runner's identity on the rows it drives, the one the team admission
-/// authority leases ordinary work to.
 pub(crate) fn this_runner() -> String {
     std::env::var("CAIRN_RUNNER_ID").unwrap_or_else(|_| "local-runner".into())
 }
 
-/// One `check_requests` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRequestRow {
     pub id: String,
@@ -127,15 +98,11 @@ pub struct CheckRequestRow {
     pub state_since_ms: i64,
     pub updated_ms: i64,
     pub publication_id: Option<String>,
-    /// The explicit cadence that filed this request.
     pub cadence: Option<String>,
-    /// The number it took within its project when it was filed: its address.
     pub number: u64,
-    /// How much of the suite it asked for.
     pub selection: RequestedSelection,
     pub seat: Option<String>,
     pub seat_reason: Option<String>,
-    /// The merge-queue batch and lane this request is, when it is one.
     pub merge_queue: Option<MergeQueueRowLane>,
 }
 
@@ -187,7 +154,6 @@ impl CheckRequestRow {
         })
     }
 
-    /// The request's canonical address.
     pub fn uri(&self, project_key: &str) -> String {
         request_uri(project_key, self.number)
     }
@@ -196,18 +162,10 @@ impl CheckRequestRow {
         is_open_state(&self.state)
     }
 
-    /// Since when no machine has held this request, or `None` while one
-    /// does (or it has settled). `state_since_ms` moves on every state change,
-    /// so a lane that ran and returned the request to the queue restarts this
-    /// clock: only time with no lane running counts. Time spent resolving the
-    /// revision before the request first queued is not counted once it queues.
     pub(crate) fn unplaced_since_ms(&self) -> Option<i64> {
         matches!(self.state.as_str(), "accepted" | "queued").then_some(self.state_since_ms)
     }
 
-    /// Why the request is waiting, one clause per machine or reason, in the
-    /// words of its own record: the latest refusal account its placement
-    /// wrote, or its progress diagnostic before any machine refused it.
     pub(crate) fn placement_reasons(&self) -> Vec<String> {
         let account = self
             .held_by
@@ -221,7 +179,6 @@ impl CheckRequestRow {
             .collect()
     }
 
-    /// The placement decision recorded for an explicitly requested check.
     pub fn seat_clause(&self) -> Option<String> {
         let reason = self.seat_reason.as_deref()?;
         match self.seat.as_deref()? {
@@ -234,7 +191,6 @@ impl CheckRequestRow {
         }
     }
 
-    /// The placement the request asked for, if any.
     pub(crate) fn placement(&self) -> Option<CheckPlacementOverride> {
         let stored: StoredPlacement = serde_json::from_str(self.selector_json.as_deref()?).ok()?;
         CheckPlacementOverride::new(stored.selector, stored.source).ok()
@@ -255,10 +211,6 @@ fn stored_placement(placement: &CheckPlacementOverride) -> String {
     .expect("a placement selector serializes")
 }
 
-/// A check request's answer as its readers are shown it: where a pending
-/// request stands, or the answer it settled with. The serialized form is the
-/// `observation` every client of `cairn check` has read since the manual
-/// producer existed, with `cancelled` and `lost` added.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(
     rename_all = "camelCase",
@@ -275,8 +227,6 @@ pub enum CheckRequestAnswer {
         executor: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         since_unix_ms: Option<u64>,
-        /// What a lane adopted across a restart is waiting to learn before it
-        /// can settle, when nothing has been heard from its machine since.
         #[serde(skip_serializing_if = "Option::is_none", default)]
         waiting_to_learn: Option<String>,
     },
@@ -286,7 +236,6 @@ pub enum CheckRequestAnswer {
         executor: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         since_unix_ms: Option<u64>,
-        /// The machine's latest refusal, verbatim, and how many it has made.
         #[serde(skip_serializing_if = "Option::is_none", default)]
         held_by: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -304,9 +253,6 @@ pub enum CheckRequestAnswer {
         base_commit: String,
         paths: Vec<String>,
     },
-    /// The branch conflicts with its base only in declared regenerable
-    /// paths: its owner's replay takes the branch's bytes and regenerates
-    /// them, so no verdict is owed at this head.
     RegenerationPending {
         branch: String,
         head: String,
@@ -317,18 +263,15 @@ pub enum CheckRequestAnswer {
     Failed {
         error: String,
     },
-    /// Withdrawn or stopped by someone with the authority to: never a verdict.
     Cancelled {
         reason: String,
     },
-    /// The lane it was running on is gone, on the evidence named.
     Lost {
         evidence: String,
     },
 }
 
 impl CheckRequestAnswer {
-    /// The answer a settled row recorded, when it recorded one.
     pub fn of_settled(row: &CheckRequestRow) -> Option<Self> {
         serde_json::from_str(row.outcome_json.as_deref()?).ok()
     }
@@ -391,7 +334,6 @@ fn answer_from_error(error: ManualCheckError) -> CheckRequestAnswer {
     }
 }
 
-/// What a requester asks for.
 #[derive(Debug, Clone)]
 pub struct CheckRequestSpec {
     pub consumer: super::CheckConsumer,
@@ -399,38 +341,23 @@ pub struct CheckRequestSpec {
     pub project_id: String,
     pub project_key: String,
     pub suite: String,
-    /// What `--branch` named, or `None` for the subject job's own head.
     pub revision: Option<String>,
-    /// The job whose head (or project) the request resolves against.
     pub subject_job_id: String,
     pub placement: Option<CheckPlacementOverride>,
     pub retry: bool,
-    /// The authenticated principal that asked: a node URI or `operator`.
     pub requester_ref: String,
     pub requester_job_id: Option<String>,
-    /// Explicit filing cadence: write, main_cadence, handoff, carried, or requested.
-    /// Requester labels are attribution only, never cadence authority.
     pub cadence: Option<&'static str>,
-    /// How much of the suite to run: the change's related selection by
-    /// default, the whole suite only when named (tenet 1498).
     pub selection: RequestedSelection,
-    /// The filer's run serves a paced turn (`execution::pacing`): stored on
-    /// the row as `paced_origin`, so the request never seats above deferred,
-    /// on first drive or any re-drive.
     pub paced_origin: bool,
 }
 
-/// A filed request, as its requester is answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiledRequest {
     pub id: String,
     pub uri: String,
     pub suite: String,
-    /// An identical open request already existed and this is it.
     pub joined: bool,
-    /// What filing already knows the request will do to a managed branch:
-    /// one clause saying it is behind its base and its head will move
-    /// ([`pending_carry`]). `None` when nothing will be carried.
     pub carry: Option<String>,
     pub replacements: Vec<ReplacedRequest>,
 }
@@ -443,12 +370,10 @@ pub struct ReplacedRequest {
     pub filing_sha: String,
 }
 
-/// The canonical address of a check request, by its number.
 pub fn request_uri(project_key: &str, number: u64) -> String {
     cairn_uri::build_project_check_request_uri(project_key, number)
 }
 
-/// The exact `run` item that waits for a request to settle with its verdict.
 pub fn wait_line(uri: &str) -> String {
     format!("run({{commands:[{{waitFor:{{kind:\"checks\",ref:\"{uri}\",on:\"verdict\"}}}}]}})")
 }
@@ -457,15 +382,12 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// The database a project's requests live in.
 pub async fn request_db(orch: &Orchestrator, project_id: &str) -> Result<Arc<LocalDb>, String> {
     cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())
 }
 
-/// Whether a request in `state` can still be granted or answered: the
-/// [`OPEN_STATES`] set.
 fn is_open_state(state: &str) -> bool {
     matches!(state, "accepted" | "queued" | "granted" | "running")
 }
@@ -501,9 +423,6 @@ pub async fn load_request(
     .map_err(|error| format!("read check request {id}: {error}"))
 }
 
-/// The request an address segment names: its number within the project, or a
-/// legacy storage id, which `legacy` reports so the reply can name the
-/// mapping.
 pub async fn load_request_by_segment(
     db: &LocalDb,
     project_id: &str,
@@ -519,7 +438,6 @@ pub async fn load_request_by_segment(
         .map(|row| (row, resolved.legacy)))
 }
 
-/// The open request whose lane the fleet knows by `fleet_request`, if one is.
 pub(crate) async fn open_request_for_fleet_request(
     db: &LocalDb,
     fleet_request: &str,
@@ -545,8 +463,6 @@ async fn load_request_by_id(db: &LocalDb, id: &str) -> Result<Option<CheckReques
     .map_err(|error| format!("read check request {id}: {error}"))
 }
 
-/// The requests a node filed, open first, then the most recently settled,
-/// from whichever database (private or a team replica) holds them.
 pub async fn requests_of_requester(
     orch: &Orchestrator,
     requester_job_id: &str,
@@ -559,10 +475,6 @@ pub async fn requests_of_requester(
     Ok(rows)
 }
 
-/// The requests a job filed that are still open, oldest first. This is the
-/// one answer to "what does `<job>/checks/requests` hold": its read renders
-/// it and a `checks` wait `on:"settled"` at that address arms on it, so the
-/// two cannot disagree about what is open.
 pub async fn open_requests_of_requester(
     orch: &Orchestrator,
     requester_job_id: &str,
@@ -574,9 +486,6 @@ pub async fn open_requests_of_requester(
     Ok(rows)
 }
 
-/// Up to `limit` of the requests `requester_job_id` filed that were open at
-/// `since_ms`, oldest first: accepted by then, and still open or settled since
-/// (`state_since_ms` is when a settled request reached its final state).
 pub async fn requests_of_requester_open_since(
     orch: &Orchestrator,
     requester_job_id: &str,
@@ -643,8 +552,6 @@ async fn requests_of_requester_in(
     Ok(rows)
 }
 
-/// The requests one cadence filed for a job, newest first: what that cadence
-/// reads back to know which head each suite last ran on.
 pub(crate) async fn requests_of_cadence(
     db: &LocalDb,
     requester_job_id: &str,
@@ -668,8 +575,6 @@ pub(crate) async fn requests_of_cadence(
     .map_err(|error| format!("read the {cadence} requests of job {requester_job_id}: {error}"))
 }
 
-/// The open handoff and carried-head requests for one issue's jobs.
-/// Other cadences retain their own cancellation and wave-completion owners.
 pub(crate) async fn open_cadence_requests_of_issue(
     db: &LocalDb,
     issue_id: &str,
@@ -687,9 +592,6 @@ pub(crate) async fn open_cadence_requests_of_issue(
     .map_err(|error| format!("read the open requests of issue {issue_id}: {error}"))
 }
 
-/// Open requests this runner drives that are pinned to a machine, oldest
-/// first, each with the database it lives in: what waits on the runner for
-/// that machine, which the machine's own queue never shows.
 pub async fn requests_pinned_to(
     orch: &Orchestrator,
     executor_name: &str,
@@ -715,17 +617,6 @@ pub async fn requests_pinned_to(
     Ok(pinned)
 }
 
-// --- filing ----------------------------------------------------------------
-
-/// File one check request: the single seam every requester calls.
-///
-/// The revision is fixed first ([`accepted_revision`]), so a name that
-/// resolves to nothing is refused before any row exists, and the commit an
-/// exact request judges is on the row from the start. A managed revision (a
-/// named managed branch, or the job's own managed branch) is prepared once, by
-/// the driver, which then writes the commit that preparation produced. An open request from the
-/// same requester for the same suite, revision, placement and commit is
-/// returned instead of a second one.
 pub async fn file_check_request(
     orch: &Orchestrator,
     input: impl Into<CheckRequestInput>,
@@ -745,8 +636,7 @@ pub async fn file_check_request(
         return Err("configured suite name must not be empty".into());
     }
     if supersession::eligible(&spec) {
-        // Keep acceptance, fleet arbitration and driver startup together even
-        // if the filing transport drops its caller.
+        // WHY: Finish acceptance and fleet arbitration even if the filing transport drops its caller.
         let orch = orch.clone();
         return cairn_common::task::to_completion(off_frame(move || async move {
             let _guard = supersession::filing_guard(&spec).await;
@@ -778,10 +668,6 @@ async fn file_requested(
             );
         }
     }
-    // An explicit revision that is the filer's own head as it files is a
-    // request about its head, which a later head's verdict can answer
-    // (`answered`). Recorded beside the capture; it changes neither the
-    // capture nor supersession, which stay keyed by the named revision.
     let filed_at_own_head = match (&spec.revision, &coordinate) {
         (Some(_), Coordinate::Commit(commit))
             if spec.requester_job_id.as_deref() == Some(spec.subject_job_id.as_str()) =>
@@ -827,9 +713,6 @@ async fn file_requested(
     })
 }
 
-/// Check explicit pins against the definition visible at filing, without
-/// preparing (and possibly moving) a managed branch. The driver still checks
-/// placement against the definition at the commit it actually captures.
 async fn validate_filing_placement(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -838,9 +721,6 @@ async fn validate_filing_placement(
     revision: &ManualCheckRevision,
 ) -> Result<(), String> {
     use crate::runs::branch::RevisionAuthority;
-    // A name the fleet has never enrolled is refused whatever the pin's source:
-    // filed, it would only reach the lane as a configuration warning the
-    // suite's own configuration never earned.
     if let Some(refusal) = spec.placement.as_ref().and_then(|pin| {
         crate::execution::check_placement::unknown_request_pin(pin, |name| {
             orch.fleet.unknown_executor_name_diagnostic(name)
@@ -931,8 +811,6 @@ async fn validate_filing_placement(
         load(fork.base).await?.unwrap_or_default()
     };
     if checks.get(suite) == ancestor.get(suite) {
-        // The target's definition is inherited when the branch has not
-        // changed this suite. Keep branch-only alternatives visible as well.
         let mut carried = target;
         for (name, check) in checks {
             if name != suite && ancestor.get(&name) != Some(&check) {
@@ -943,23 +821,14 @@ async fn validate_filing_placement(
     }
     validate(&checks)?;
     if target.get(suite) != ancestor.get(suite) {
-        // Neither side alone describes the carried definition. Don't
-        // publish a request already ruled out by either changed definition.
         validate(&target)?;
     }
     Ok(())
 }
 
-/// How many commits [`pending_carry`] counts, and how long it may read.
 const CARRY_COUNT_CAP: usize = 1000;
 const CARRY_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// What a request on a managed branch will do to that branch, as far as filing
-/// can tell: a branch behind its declared base is carried onto it by the
-/// driver's capture, so its head moves. Only the capture knows the head it
-/// moves to; filing knows the branch is behind. `None` when the revision names
-/// no managed branch, the branch already contains its base, or the read fails:
-/// a filing reply never waits on this.
 pub(crate) async fn pending_carry(
     orch: &Orchestrator,
     subject_job_id: &str,
@@ -1040,21 +909,6 @@ async fn carry_clause(orch: &Orchestrator, db: &LocalDb, owner: &str) -> Option<
     ))
 }
 
-/// The revision a request judges, as acceptance fixes it, and the coordinate
-/// its row is keyed by: what `--branch` names, or the subject job's own head.
-///
-/// A job that owns a managed branch has its own head judged as that managed
-/// revision: the driver's one capture carries the branch onto its declared
-/// base, and the commit that capture produced is written to the row, so a
-/// re-drive after a restart judges exactly that commit (see
-/// [`revision_for_redrive`]). The head the request was filed at only keys it:
-/// a filing at a later head is a request of its own. A job with no branch of
-/// its own works directly on its base, which it does not manage, so its head
-/// is captured exactly as it stands now.
-///
-/// A thread's jobs own no branch, so a request on one of them that names no
-/// revision names nothing to judge. That is refused here, before any row
-/// exists, rather than accepted and failed by the driver.
 pub(crate) async fn accepted_revision(
     orch: &Orchestrator,
     subject_job_id: &str,
@@ -1072,8 +926,6 @@ pub(crate) async fn accepted_revision(
             Err(JobLogicalHeadError::Branchless {
                 thread_owned: true, ..
             }) => return Err(THREAD_REQUEST_NEEDS_A_REVISION.to_string()),
-            // Any other unreadable head is the driver's to report, which it
-            // does against the head it then finds.
             Err(_) => ManualCheckRevision::OwnHead,
         },
     };
@@ -1084,8 +936,6 @@ pub(crate) async fn accepted_revision(
     Ok((revision, coordinate))
 }
 
-/// Whether a job's own head is a branch it manages, by the same reading the
-/// driver's capture of [`ManualCheckRevision::OwnHead`] decides it with.
 async fn owns_managed_branch(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -1096,9 +946,6 @@ async fn owns_managed_branch(orch: &Orchestrator, job_id: &str) -> Result<bool, 
         .is_some())
 }
 
-/// Why a check request from a thread that names no revision is refused: only
-/// when no base branch could be read to stand in for it (the agent path files
-/// one on the base, see `dispatch::checks`).
 pub const THREAD_REQUEST_NEEDS_A_REVISION: &str = "Nothing was filed: a thread has no \
      branch of its own, so a check request filed from one has no head to judge and must name \
      the revision it is about. Add revision to the payload, a branch name (`main`), a commit id, \
@@ -1106,26 +953,19 @@ pub const THREAD_REQUEST_NEEDS_A_REVISION: &str = "Nothing was filed: a thread h
      {suite:\"<suite>\", revision:\"main\"}. From a shell: \
      `cairn check run <suite> --branch <revision>`.";
 
-/// What an accepted request is about, as far as acceptance can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Coordinate {
-    /// The commit it judges, captured at acceptance.
     Commit(String),
-    /// The job's own managed head it was filed at. It keys the request; the
-    /// commit it judges is the one the driver's preparation produces.
     FiledAt(String),
-    /// A named managed branch, resolved when the driver prepares it.
     Unresolved,
 }
 
 pub struct Accepted {
     pub id: String,
-    /// The number the row took when it was inserted: its address.
     pub number: u64,
     pub joined: bool,
 }
 
-/// The accepted (or joined) row, with the number its insert stamped on it.
 async fn accepted(db: &LocalDb, id: String, joined: bool) -> Result<Accepted, String> {
     use cairn_db::storage::address_numbers::{number_of, Numbered};
     let number = number_of(db, Numbered::CheckRequest, None, &id)
@@ -1134,8 +974,6 @@ async fn accepted(db: &LocalDb, id: String, joined: bool) -> Result<Accepted, St
     Ok(Accepted { id, number, joined })
 }
 
-/// The identity an open request is joined by. Two filings that differ in any
-/// part of it, including the commit they are about, are two requests.
 pub(crate) fn open_key(spec: &CheckRequestSpec, suite: &str, coordinate: &Coordinate) -> String {
     let coordinate = match coordinate {
         Coordinate::Commit(commit) | Coordinate::FiledAt(commit) => Some(commit.as_str()),
@@ -1158,9 +996,6 @@ pub(crate) fn open_key(spec: &CheckRequestSpec, suite: &str, coordinate: &Coordi
     .to_string()
 }
 
-/// Insert the request, or join the open one with the same identity. One
-/// statement decides which: the unique `open_key` makes two racing filings
-/// one row, and a settled row has released its key.
 pub async fn accept(
     db: &LocalDb,
     spec: &CheckRequestSpec,
@@ -1170,10 +1005,6 @@ pub async fn accept(
     accept_row(db, spec, suite, coordinate, None, None, false, None).await
 }
 
-/// [`accept`], for a planned lane: the row also takes its immutable
-/// `context`, and the transport payload its context refers to is attached to
-/// the row in the transaction that inserts it. A filing that joins an existing
-/// row attaches nothing; that row keeps the transport it was filed with.
 async fn accept_with_context(
     db: &LocalDb,
     spec: &CheckRequestSpec,
@@ -1185,10 +1016,6 @@ async fn accept_with_context(
     accept_row(db, spec, suite, coordinate, stable_id, context, false, None).await
 }
 
-/// The one insert-or-join behind [`accept`] and [`accept_with_context`].
-/// `filed_at_own_head` and a merge-queue lane's facts are written by the
-/// insert itself, so the row is never visible without them, and a filing that
-/// joins an open row leaves the original filing's values as they were.
 #[allow(clippy::too_many_arguments)]
 async fn accept_row(
     db: &LocalDb,
@@ -1225,8 +1052,6 @@ async fn accept_row(
         Coordinate::FiledAt(head) => Some(head.clone()),
         _ => None,
     };
-    // The open row can settle between a refused insert and the read of its
-    // id, which frees the key; the next insert then takes it.
     for _ in 0..3 {
         let id = stable_id
             .map(str::to_string)
@@ -1295,7 +1120,6 @@ async fn accept_row(
                             values,
                         )
                         .await?;
-                    // A requester in another database is not counted, as before.
                     if let (true, Some(job)) = (inserted > 0, requester.as_deref()) {
                         let _ = cairn_db::stored_status::jobs::add_open_check_requests(conn, job, 1)
                             .await?;
@@ -1303,9 +1127,6 @@ async fn accept_row(
                     if let (true, Some(transport)) = (inserted > 0, transport.as_ref()) {
                         attach_transport(conn, &project_id, &id, transport).await?;
                     }
-                    // Ordinary or operator demand joining an open request a
-                    // paced run filed makes it ordinary; paced demand joining
-                    // an ordinary request never demotes it.
                     if inserted == 0 && !paced_origin {
                         conn.execute(
                             "UPDATE check_requests SET paced_origin = 0
@@ -1347,9 +1168,6 @@ async fn accept_row(
     ))
 }
 
-/// Hold a newly inserted request's launch transport, inside the transaction
-/// that inserted it. An edge already under this id belongs to a row that is
-/// gone (only a cascade deletes one without releasing it) and goes first.
 async fn attach_transport(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -1376,18 +1194,12 @@ async fn attach_transport(
     }
 }
 
-// --- the driver --------------------------------------------------------------
-
-/// The live driver of each open request, so a restart re-arm or a cancel
-/// never starts a second one beside it. Only a guard: the row is the state.
 static DRIVERS: LazyLock<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Settlements, so a wait on a request learns of one without polling.
 static SETTLED: LazyLock<tokio::sync::watch::Sender<u64>> =
     LazyLock::new(|| tokio::sync::watch::channel(0).0);
 
-/// A receiver that changes whenever any request settles.
 pub fn subscribe_settlements() -> tokio::sync::watch::Receiver<u64> {
     SETTLED.subscribe()
 }
@@ -1396,8 +1208,6 @@ fn driving(id: &str) -> bool {
     DRIVERS.lock().unwrap().contains_key(id)
 }
 
-/// A runner restart, as far as one request's driver knows: the task that was
-/// driving it is gone with the process that ran it.
 #[cfg(test)]
 pub(crate) fn forget_driver_for_test(id: &str) {
     if let Some(driver) = DRIVERS.lock().unwrap().remove(id) {
@@ -1412,11 +1222,8 @@ pub(crate) fn driving_for_test(id: &str) -> bool {
 
 enum Drive {
     Planned(Option<Box<super::PlannedCheckRequest>>),
-    /// Resolve the revision, submit, and record.
     Fresh(Option<ManualCheckRevision>),
-    /// Re-bind to a lane an earlier runner granted.
     Adopt(Box<cairn_core_base::storage::check_lane_adoptions::Claim>),
-    /// Run a merge-queue lane at its candidate ([`merge_queue::drive`]).
     MergeQueue,
 }
 
@@ -1429,8 +1236,6 @@ fn spawn_driver(
     spawn(orch, db, id, Drive::Fresh(revision));
 }
 
-/// Start the one driver of a request, against the database its row lives in
-/// (the private one, or its project's team replica).
 fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
     let mut drivers = DRIVERS.lock().unwrap();
     if drivers.contains_key(&id) {
@@ -1474,11 +1279,6 @@ async fn load_for_drive(db: &LocalDb, id: &str) -> Option<CheckRequestRow> {
     }
 }
 
-/// The revision a re-driven request judges: the commit it was accepted at or
-/// already resolved to (for a managed revision, the commit its preparation
-/// produced), so a head that moved on while the runner was down is never judged
-/// in its place. Only a request whose driver never reached its capture
-/// captures again.
 async fn revision_for_redrive(
     orch: &Orchestrator,
     row: &CheckRequestRow,
@@ -1491,12 +1291,6 @@ async fn revision_for_redrive(
     }
 }
 
-/// Settle a driver's request with what its lane produced, unless this runner's
-/// stop cut the lane short. A lane left running on its machine keeps the
-/// request open and `running`, and the next runner adopts the lane and settles
-/// it with what that lane produces. A lane the stop ended before it judged
-/// anything keeps the request open too, for the next boot to re-drive under
-/// the same id. A cancel someone asked for still settles.
 async fn conclude(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -1509,9 +1303,6 @@ async fn conclude(
         .ok()
         .flatten()
         .unwrap_or(row);
-    // A verdict with this request's own key landed while it queued, and its
-    // offer was withdrawn for it (`answered`): that verdict is the answer, not
-    // whatever the withdrawn lane reported.
     let answer = match (&row.observation_id, answer) {
         (Some(_), CheckRequestAnswer::Complete { result }) if result.observation_id.is_some() => {
             CheckRequestAnswer::Complete { result }
@@ -1538,14 +1329,6 @@ async fn conclude(
     settle(orch, db, &row, answer).await;
 }
 
-/// Keep a request whose lane this runner's stop ended before it produced a
-/// verdict open, with its id, commit and acceptance time, for the next boot's
-/// re-arm to drive again. A row that had been granted goes back to `queued`:
-/// the lane it was granted is gone, and no claim survives it.
-///
-/// A cancel someone asked for still settles, read from the stored row at this
-/// moment rather than from the row the driver began with: the cancel handler
-/// leaves a request with a live driver for that driver to settle.
 pub(super) async fn leave_for_next_boot(orch: &Orchestrator, db: &LocalDb, id: &str) {
     let written = db
         .execute(
@@ -1667,8 +1450,6 @@ async fn drive_fresh(
             }
         },
     };
-    // The seat is judged on the commit the capture fixes and recorded with it
-    // (tenet 1530); only what the revision itself settles is read here.
     let judge = if row.cadence.as_deref() == Some(REQUESTED_CADENCE) {
         Some(off_frame(|| seat::judge_for(orch, &row, &revision, redrive)).await)
     } else {
@@ -1692,8 +1473,6 @@ async fn drive_fresh(
                 check_request: Some(super::ManualCheckRequestRow {
                     id,
                     number: row.number,
-                    // Only a check someone explicitly asked for: a handoff lane
-                    // compares its own lane key's failures, so it always runs.
                     answer_from_record: !row.retry && row.cadence.as_deref() == Some("requested"),
                 }),
                 seat,
@@ -1702,24 +1481,17 @@ async fn drive_fresh(
         )
     })
     .await;
-    // Every progress write lands before the settlement, so a late `running`
-    // never overwrites a terminal state (the guard refuses it anyway).
     let _ = writer.await;
     let answer = match result {
         Ok(result) => CheckRequestAnswer::Complete {
             result: Box::new(result),
         },
-        // Whoever closed the request settled it.
         Err(ManualCheckError::RequestClosed) => return,
         Err(error) => answer_from_error(error),
     };
     off_frame(|| conclude(orch, &db, id, row, answer)).await;
 }
 
-/// Re-bind a request to the lane an earlier runner granted it, and settle with
-/// what that lane produces. The fleet decides loss: a machine whose first
-/// report omits the item, or that is removed, settles the claim `lost`, and
-/// the request carries that evidence. Until then the row stays `running`.
 async fn drive_adopted(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -1739,9 +1511,6 @@ async fn drive_adopted(
     let mut delivered = false;
     let answer = match result {
         Ok(result) => {
-            // A reloaded lane's recorder leaves delivery to its adopter: this
-            // request's waiter is delivered here, which is what lets the
-            // machine release the result it retained.
             if let Some(observation) = &result.observation_id {
                 deliver_adopted(orch, &claim, &row, observation).await;
                 delivered = true;
@@ -1773,10 +1542,6 @@ async fn drive_adopted(
     if delivered {
         return;
     }
-    // A request that settled without delivering is no longer its lane's
-    // adopter; until its waiter says so, the lane stays owned and its machine
-    // keeps the result unacknowledged. A row still open (left running for the
-    // next runner) keeps its waiter.
     match load_request_by_id(&db, id).await {
         Ok(Some(settled)) if settled.is_open() => {}
         Ok(settled) => {
@@ -1797,8 +1562,6 @@ async fn drive_adopted(
     }
 }
 
-/// Withdraw one request's waiter on an adopted lane, retrying a transient
-/// store failure as delivery does.
 async fn withdraw_adopted(
     orch: &Orchestrator,
     identity: &(String, String),
@@ -1852,7 +1615,6 @@ async fn deliver_adopted(
     }
 }
 
-/// A lost lane's evidence, naming its machine and its last sign of life.
 fn lost_evidence(
     claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
     evidence: &str,
@@ -1883,16 +1645,9 @@ fn clock(ms: i64) -> String {
         .unwrap_or_else(|| ms.to_string())
 }
 
-/// The longest a waiting request's stored diagnostic may go without a rewrite
-/// when nothing a reader acts on has changed. Every placement pass that
-/// re-rejects a waiting request reports a diagnostic whose text embeds the pass
-/// time, so left alone each request rewrites its row at the pass rate. While a
-/// request waits, its row's diagnostic can therefore be this stale.
 pub(crate) const PROGRESS_DIAGNOSTIC_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(20);
 
-/// What a reader of the row acts on: a change in any of these is written at
-/// once; a change in only the diagnostic text waits for the interval.
 #[derive(Clone, PartialEq, Eq)]
 struct ProgressKey {
     state: Option<&'static str>,
@@ -1902,8 +1657,6 @@ struct ProgressKey {
 }
 
 impl ProgressKey {
-    /// A bare board state (`progress_state` of `None`) keeps the state the
-    /// request last reported, so it does not read as a state change.
     fn of(update: &ManualCheckProgressUpdate, previous: Option<&ProgressKey>) -> Self {
         ProgressKey {
             state: progress_state(update).or(previous.and_then(|key| key.state)),
@@ -1914,9 +1667,6 @@ impl ProgressKey {
     }
 }
 
-/// One writer per request, in order, so progress writes never race each other
-/// or the settlement that follows them: the caller awaits the returned handle
-/// (it ends once every sender is dropped) before it settles.
 fn progress_writer(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -1939,14 +1689,6 @@ fn progress_writer(
     })
 }
 
-/// The writer behind `progress_writer`, with the row write injected.
-///
-/// Updates go through a latest-only `watch` slot, so a slow store never builds
-/// a backlog of stale diagnostics: at most one update is pending per request.
-/// The pending update is written immediately when its `ProgressKey` differs
-/// from the last one written, and otherwise once `interval` has passed since
-/// the last write. A diagnostic still pending when the senders drop is
-/// discarded: `settle` writes the terminal answer and evidence itself.
 fn coalescing_progress_writer<W, F>(
     interval: std::time::Duration,
     write: W,
@@ -2007,9 +1749,6 @@ where
     )
 }
 
-/// The row state a board update means: preparing is still `accepted`, waiting
-/// in the fleet's queue is `queued`, a claimed lane is `running`. A bare board
-/// state (`pending`, a verdict word) changes nothing.
 fn progress_state(update: &ManualCheckProgressUpdate) -> Option<&'static str> {
     match update.state.as_str() {
         "parked" => Some("queued"),
@@ -2058,7 +1797,6 @@ pub(crate) async fn record_progress(
     Ok(())
 }
 
-/// Write a request's terminal answer once, then wake everything waiting on it.
 pub async fn settle(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2067,8 +1805,6 @@ pub async fn settle(
 ) {
     settle_row(orch, db, row, answer).await;
     if row.merge_queue.is_some() {
-        // A settled lane frees its lane for the next batch. Told only once
-        // the row has left the open states, so a probe woken by it sees that.
         orch.fleet.note_merge_queue_room_changed();
     }
 }
@@ -2079,8 +1815,6 @@ async fn settle_row(
     row: &CheckRequestRow,
     answer: CheckRequestAnswer,
 ) {
-    // A cancel stands unless the lane recorded a verdict anyway: what the
-    // check said is the truth about the commit, whoever stopped waiting.
     let answer = if let Some(reason) = &row.queued_replacement_reason {
         CheckRequestAnswer::Cancelled {
             reason: reason.clone(),
@@ -2106,8 +1840,7 @@ async fn settle_row(
     let state = answer.settled_state();
     let evidence = answer.evidence();
     let outcome = serde_json::to_string(&answer).expect("a check request answer serializes");
-    // Asked on both sides of the write: a wait that wakes on the settlement can
-    // resolve before the routing below looks, and one can arm during the write.
+    // WHY: Sample waiters on both sides of the terminal write: they can arm during it or disappear on wake.
     let mut requester_parked = delivery::requester_parked(orch, row).await;
     for attempt in 0..5u32 {
         let (id, project_id) = (row.id.clone(), row.project_id.clone());
@@ -2141,14 +1874,10 @@ async fn settle_row(
                         ],
                     )
                     .await?;
-                    // Only the write that moved it out of the open set counts:
-                    // a second settle finds it settled and changes nothing.
                     if let (true, Some(job)) = (settled > 0, requester.as_deref()) {
                         let _ = cairn_db::stored_status::jobs::add_open_check_requests(conn, job, -1)
                             .await?;
                     }
-                    // A settled request never launches again: its launch
-                    // transport goes with the reference `SETTLED_CONTEXT` drops.
                     if settled > 0 {
                         cairn_db::storage::check_transports::release(
                             conn,
@@ -2180,9 +1909,6 @@ async fn settle_row(
     delivery::announce(orch, db, row, &answer, requester_parked).await;
 }
 
-/// The cause of a cancellation the fleet delivered as a lane result: no
-/// observation, and the no-verdict a cancelled check carries. Such a request
-/// was cancelled, so it settles `cancelled` and not as a recorded answer.
 fn fleet_cancelled(answer: &CheckRequestAnswer) -> Option<String> {
     let CheckRequestAnswer::Complete { result } = answer else {
         return None;
@@ -2221,24 +1947,9 @@ fn cancelled_reason(row: &CheckRequestRow, by: &str) -> String {
     }
 }
 
-// --- cancel ----------------------------------------------------------------
-
-/// The refusal every cancel path but the coordinator's abort meets on a
-/// merge-queue lane.
 pub const MERGE_QUEUE_CANCEL_REFUSAL: &str =
     "merge-queue lanes are aborted only by the merge-queue coordinator";
 
-/// Withdraw an open request on `by`'s behalf.
-///
-/// The cancel is written to the row first, so a restart before it takes effect
-/// still honours it. A request not yet submitted settles at once; a queued or
-/// running one has its physical lane withdrawn or stopped, and settles as
-/// cancelled when its driver hears so, never as passed.
-///
-/// Every cancel of a request passes here, so this is where a merge-queue lane
-/// is refused: an operator, a resolution, a requester's stop or a parent
-/// thread never interrupts one (tenet 1547). Only
-/// [`abort_merge_queue_batch`] cancels it.
 pub async fn cancel_check_request(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2251,8 +1962,6 @@ pub async fn cancel_check_request(
     cancel_row(orch, db, row, by).await
 }
 
-/// [`cancel_check_request`] without the merge-queue refusal: the body the
-/// coordinator's abort shares.
 async fn cancel_row(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2285,7 +1994,6 @@ async fn cancel_row(
         ));
     }
     if current.request_id.is_none() {
-        // Not yet submitted: nothing on the fleet to withdraw.
         if let Some(driver) = DRIVERS.lock().unwrap().remove(&current.id) {
             driver.abort();
         }
@@ -2314,11 +2022,6 @@ async fn cancel_row(
     ))
 }
 
-/// The thread the requester's issue is parented to, as `(thread id, canonical
-/// URI)`. Besides the requester, a node on its branch and the operator, it is
-/// the one caller who may cancel the request: it could close the whole issue,
-/// which cancels every request its nodes filed. `None` for a request no node
-/// filed, or one whose node's issue hangs from no thread.
 pub async fn requester_parent_thread(
     db: &LocalDb,
     row: &CheckRequestRow,
@@ -2329,7 +2032,6 @@ pub async fn requester_parent_thread(
     db.read(move |conn| {
         let job_id = job_id.clone();
         Box::pin(async move {
-            // A delegated task's job carries its issue through its parent node.
             let mut rows = conn
                 .query(
                     "SELECT i.parent_thread_id FROM jobs j
@@ -2363,12 +2065,6 @@ pub async fn requester_parent_thread(
     })
 }
 
-/// [`cancel_check_request`] on behalf of the thread the requester's issue is
-/// parented to, `thread` being its canonical URI. That requester has usually
-/// handed off, so the settle wake its filing armed is taken back and it is
-/// told once, passively, who cancelled the request and how far it got, rather
-/// than being resumed to hear it. A requester parked in a wait on the request
-/// is answered by that wait instead.
 pub async fn cancel_check_request_for_parent_thread(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2417,8 +2113,6 @@ fn withdraw_lane(orch: &Orchestrator, request_id: &str) {
     if request_id.is_empty() {
         return;
     }
-    // The fleet finds the request's own consumer under its check subscriber
-    // identity, and stops the lane only when no other request shares it.
     if matches!(
         orch.fleet.cancel_request(request_id),
         crate::fleet::CancelOutcome::Unknown
@@ -2427,9 +2121,6 @@ fn withdraw_lane(orch: &Orchestrator, request_id: &str) {
     }
 }
 
-/// Settle requests owned by the resolved issue's nodes, including completed
-/// producers. Cancellation remains the request driver's authority; the report
-/// reflects the durable row after asking it to cancel, not the request to stop.
 pub(crate) async fn settle_requests_for_resolution(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2512,8 +2203,6 @@ pub(crate) async fn settle_requests_for_resolution(
     Ok(resources)
 }
 
-/// A stopped node's own requests end with it: each is cancelled in the name of
-/// the stop, so a restart does not re-drive work its requester abandoned.
 pub(crate) async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: &str) {
     for db in orch.db.all_dbs().await {
         let rows = db
@@ -2536,21 +2225,6 @@ pub(crate) async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: 
     }
 }
 
-// --- restart -------------------------------------------------------------------
-
-/// Re-arm every open request after a restart, the one place requests recover.
-///
-/// A request never granted is re-driven under the same id from the commit it
-/// already resolved to. A granted one is handed to its lane's adoption: the
-/// fleet's reload kept the claim (a check request owns adoption like the main
-/// cadence does), and the driver re-binds to it and settles with what the lane
-/// produces, or with the fleet's death evidence. A row whose lane already
-/// recorded takes that observation and runs nothing. A cancel issued before the
-/// restart is honoured.
-///
-/// Every open database is scanned, the private one and each team replica, and
-/// only the rows this runner drives are re-armed: a team replica also holds
-/// requests other runners drive, and their lanes are theirs.
 pub(crate) async fn rearm_at_boot(orch: &Orchestrator) {
     orch.fleet.await_restart_adoptions_loaded().await;
     for db in orch.db.all_dbs().await {
@@ -2583,12 +2257,6 @@ pub(crate) async fn rearm_at_boot(orch: &Orchestrator) {
     cairn_common::task::spawn(planned::compact_settled_backlog(orch.clone()));
 }
 
-/// A reloaded lane's request waiter whose request already settled, or was
-/// deleted by retention, has no driver left to adopt it: re-arming reads only
-/// open rows. Left `running`, it keeps the lane owned forever, and the machine
-/// holding its result is never acknowledged. Each such waiter is withdrawn,
-/// which hands any held result to unowned recording. A row this pass cannot
-/// read is left alone; an unread request is not a settled one.
 async fn withdraw_settled_request_adopters(orch: &Orchestrator) {
     let adopters = orch.fleet.reloaded_request_adopters();
     if adopters.is_empty() {
@@ -2670,7 +2338,6 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
         return;
     }
     if row.observation_id.is_some() {
-        // Its lane recorded before the restart; the answer is in the ledger.
         match crate::execution::checks::recover_manual_check_result(
             orch,
             db.clone(),
@@ -2763,9 +2430,6 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
                 .unwrap_or_else(|| format!("its lane on {} was cancelled", claim.machine));
             settle(orch, db, &row, CheckRequestAnswer::Cancelled { reason }).await;
         }
-        // Never granted, or granted and recorded without this row learning
-        // which observation: driving it again reuses that verdict from the
-        // ledger rather than running the check a second time.
         _ if row.merge_queue.is_some() => {
             spawn(orch, db.clone(), row.id.clone(), Drive::MergeQueue)
         }
@@ -2773,9 +2437,6 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
     }
 }
 
-// --- reading -------------------------------------------------------------------
-
-/// A request's answer: its settled one, or where it stands while open.
 pub async fn request_answer(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -2785,11 +2446,6 @@ pub async fn request_answer(
     Ok(judged_answer(&db, &row.project_id, answer).await)
 }
 
-/// A complete answer of a base-subtracting check, its verdict judged as every
-/// surface judges its recorded observation: the run's measurement against the
-/// base it subtracted, whose set may have landed since the run declared it had
-/// none. Any other answer, or one whose observation cannot be read, is
-/// returned as recorded.
 pub(crate) async fn judged_answer(
     db: &LocalDb,
     project_id: &str,
@@ -2842,8 +2498,6 @@ async fn request_answer_as_recorded(
                 .unwrap_or_else(|| format!("settled {} with no recorded answer", row.state)),
         });
     }
-    // Attached by its recorder (or its coalesced publisher) before the driver
-    // wrote the answer: the ledger already holds it.
     if row.observation_id.is_some() || row.publication_id.is_some() {
         if let Ok(result) = crate::execution::checks::recover_manual_check_result(
             orch,
@@ -2927,11 +2581,9 @@ async fn request_answer_as_recorded(
     })
 }
 
-/// How a requester runs a suite whose answer came from the ledger.
 const RUN_AFRESH: &str =
     "To run it afresh, file the request again with retry:true (`cairn check run --retry`).";
 
-/// The settled answer in a few words, never `passed` for a non-verdict.
 pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
     use CheckRequestAnswer as A;
     match answer {
@@ -2946,9 +2598,6 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
                     format!("no verdict ({}): {}", no_verdict.kind, no_verdict.cause)
                 }
             } else if result.disposition == super::RECORDED_DISPOSITION && result.passed {
-                // Only a whole-suite green answers a request from the record,
-                // and it is never presented as a run of the request's own
-                // selection.
                 format!(
                     "answered from the record: {} passed the whole suite at this tree in {reference}, not a run of this request's selection, so nothing was placed. {RUN_AFRESH}",
                     result.check_name,
@@ -2965,8 +2614,6 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
                     result.commit_sha.get(..12).unwrap_or(&result.commit_sha),
                 )
             } else {
-                // A related run names its selection in the verdict itself, so
-                // its green never reads as the whole suite's.
                 let how = match &result.selection {
                     Some(selection) => format!("{}; {selection}", result.disposition),
                     None => result.disposition.clone(),
@@ -2977,8 +2624,6 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
                     String::new()
                 };
                 if result.passed && !result.verified {
-                    // A green its own run disowned is no verdict (tenet 1529),
-                    // named in the words every surface uses.
                     let reason = result
                         .unverified_reason
                         .as_deref()
@@ -3009,13 +2654,10 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
     }
 }
 
-/// A request's state as one short clause: `queued since 09:01Z, pinned to
-/// bgsrv-ub; bgsrv-ub declined it 3 times, latest: …`.
 pub fn standing(row: &CheckRequestRow) -> String {
     render_standing(row, true)
 }
 
-/// Detail pages show the refusal separately, with its count and timestamp.
 pub fn detail_standing(row: &CheckRequestRow) -> String {
     render_standing(row, false)
 }
@@ -3056,8 +2698,6 @@ fn render_standing(row: &CheckRequestRow, include_refusal: bool) -> String {
         "granted" | "running" => match (&row.waiting_to_learn, &row.executor) {
             (Some(waiting), _) => waiting.clone(),
             (None, Some(machine)) => {
-                // A running progress update persists the narrator's linked
-                // machine and cached slot together. Do not discard its slot.
                 match row.diagnostic.as_deref().filter(|text| {
                     text.starts_with("running on ") || text.starts_with("joined ")
                 }) {
@@ -3075,8 +2715,6 @@ fn render_standing(row: &CheckRequestRow, include_refusal: bool) -> String {
     }
 }
 
-/// The JSON a request reads as with `?format=json`: its row's facts and the
-/// `observation` shape `cairn check watch` renders.
 pub async fn request_value(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -3118,7 +2756,6 @@ pub(in crate::execution) fn projected_seat_reason_for_test(
     seat::lane_reason(lane, None).code()
 }
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -3196,7 +2833,6 @@ pub mod testing {
         (root, orch)
     }
 
-    /// An open request row in `state`, then `set` applied to it.
     pub async fn insert_request(orch: &Orchestrator, state: &str, set: &str) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         orch.db
@@ -3219,15 +2855,12 @@ pub mod testing {
                 .await
                 .unwrap();
         }
-        // A raw insert is not a writer: give its requester the count it carries.
         cairn_db::stored_status::jobs::seed_from_sources_for_test(&orch.db.local)
             .await
             .unwrap();
         id
     }
 
-    /// The colocated machine's answer to the one-item batch it was granted:
-    /// the item ran and exited zero.
     pub fn passed_batch(
         request: &crate::fleet::CellRequest,
         header: &str,

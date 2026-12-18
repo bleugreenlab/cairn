@@ -3,11 +3,7 @@ use super::*;
 use cairn_core_base::storage::RowExt;
 const AGENT_BRANCH: &str = "agent/proj-7-builder-0";
 const FOREIGN_NODE_URI: &str = "cairn://p/other/8/1/builder";
-/// A project whose managed store holds `main` and one agent branch a commit
-/// ahead of it, a builder node recording that branch, and a run of it:
-/// everything `--branch` can name. A second project's node records the
-/// same branch name, so a node URI resolving across projects would be
-/// indistinguishable from one resolving correctly.
+// WHY: Use the same branch name in both projects so name-only resolution cannot mask a cross-project lookup.
 struct BranchFixture {
     _root: tempfile::TempDir,
     orch: Orchestrator,
@@ -17,7 +13,6 @@ struct BranchFixture {
     agent: String,
 }
 impl BranchFixture {
-    /// Where each branch points in the managed store right now.
     async fn tips(&self) -> Vec<String> {
         let mut tips = Vec::new();
         for branch in ["main", AGENT_BRANCH] {
@@ -33,8 +28,6 @@ impl BranchFixture {
 async fn branch_fixture(bin: &str) -> BranchFixture {
     branch_fixture_with(bin, |_| {}, "").await
 }
-/// [`branch_fixture`], with `setup` run on the checkout (on `main`) before
-/// the managed store imports it, and `extra_sql` run after the base rows.
 async fn branch_fixture_with(
     bin: &str,
     setup: impl FnOnce(&std::path::Path),
@@ -42,8 +35,6 @@ async fn branch_fixture_with(
 ) -> BranchFixture {
     branch_fixture_from(bin, |_| {}, setup, extra_sql).await
 }
-/// [`branch_fixture_with`], with `shared` run on `main` before the agent
-/// branch forks from it.
 async fn branch_fixture_from(
     bin: &str,
     shared: impl FnOnce(&std::path::Path),
@@ -118,8 +109,6 @@ async fn branch_fixture_from(
         agent,
     }
 }
-/// Classify `requested` as filing does, then capture it as the driver does:
-/// an exact revision is already captured, a managed one is prepared.
 async fn captured(
     orch: &Orchestrator,
     requested: &str,
@@ -143,8 +132,6 @@ async fn captured(
         other => panic!("--branch {requested:?} classified as {other:?}"),
     }
 }
-/// `--branch` takes every form `read ?branch=` and `run branch:` take, and
-/// each lands on the commit that form names.
 #[tokio::test]
 async fn branch_takes_a_branch_name_a_commit_id_and_a_node_uri() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -164,10 +151,6 @@ async fn branch_takes_a_branch_name_a_commit_id_and_a_node_uri() {
         assert_eq!(&resolved.commit_id, expected, "{requested:?}");
     }
 }
-/// The form decides authority, never where a commit sits: the managed
-/// branch's name and its node prepare, while its head's commit id, the
-/// default branch, and a name no live job owns are exact snapshots. None
-/// of the exact forms touches the store's branches.
 #[tokio::test]
 async fn only_a_managed_name_or_node_authorizes_preparation() {
     use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
@@ -211,9 +194,6 @@ async fn only_a_managed_name_or_node_authorizes_preparation() {
         assert_eq!(prepared.head_after, fixture.agent);
     }
 }
-/// A revision that names nothing is refused before a request exists, so the
-/// requester never sees a queued check turn into a failure, and the refusal
-/// names the forms `--branch` takes.
 #[tokio::test]
 async fn an_unresolvable_branch_is_refused_before_anything_is_filed() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -235,8 +215,6 @@ async fn an_unresolvable_branch_is_refused_before_anything_is_filed() {
         .unwrap();
     assert_eq!(filed, 0, "a refused revision filed a request");
 }
-/// A node of another project is refused rather than resolved, even when
-/// its branch name happens to exist here.
 #[tokio::test]
 async fn a_node_of_another_project_is_refused() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -251,8 +229,6 @@ async fn a_node_of_another_project_is_refused() {
     .await
     .unwrap_err();
 }
-/// An exact revision's commit is on the row from the moment it is accepted,
-/// so nothing that moves afterwards can change what the request judges.
 #[tokio::test]
 async fn an_exact_revision_is_resolved_at_acceptance() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -277,8 +253,6 @@ async fn an_exact_revision_is_resolved_at_acceptance() {
     assert_eq!(filed.uri, "cairn://p/proj/check-requests/1");
     let _ = &fixture.repo;
 }
-/// An explicit revision that is the filer's own head as it files is marked as
-/// such; one naming an older commit is not.
 #[tokio::test]
 async fn an_explicit_revision_is_marked_when_it_is_the_filers_head() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -304,9 +278,6 @@ async fn an_explicit_revision_is_marked_when_it_is_the_filers_head() {
     }
 }
 const RECOVERY_CONTEXT: &str = r#"{"project_key":"proj","placement":{"selector":null,"verdict_platforms":[],"executor_name":null,"note":null},"runtime_instruments":[]}"#;
-/// The same requester asking for the same suite on the same revision and
-/// placement while one is open gets that request back, not a second one. A
-/// different requester gets its own row (both later join one physical lane).
 #[tokio::test]
 async fn an_identical_open_request_is_joined_not_duplicated() {
     let (_root, orch) = row_fixture().await;
@@ -341,8 +312,6 @@ async fn an_identical_open_request_is_joined_not_duplicated() {
     assert!(!fresh.joined);
     assert_ne!(fresh.id, open);
 }
-/// Identical filings racing each other get one request: one is accepted and
-/// every other joins it. Once it settles, its identity is free again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identical_filings_racing_each_other_get_one_request() {
     let (_root, orch) = row_fixture().await;
@@ -385,11 +354,6 @@ async fn identical_filings_racing_each_other_get_one_request() {
     assert!(!again.joined, "a settled request is never joined");
     assert_ne!(again.id, id);
 }
-/// A request on a builder's own head, filed while its branch is behind its
-/// base, judges that branch carried onto its base: acceptance pins nothing,
-/// the driver's one capture carries the branch, and the row records the
-/// carried commit, its tree and the capture. A re-drive after a restart judges
-/// that carried commit, without preparing again, even once the head moved on.
 #[tokio::test]
 async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -445,7 +409,6 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         .unwrap();
     assert_eq!(row(orch, &accepted.id).await.commit_sha, None);
 
-    // The driver's one capture.
     let contract = super::super::manual::resolve_manual_check_contract_snapshot(
         orch,
         SUBJECT_JOB,
@@ -557,7 +520,6 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         );
     }
 
-    // The head moves on after the capture.
     let moved = std::process::Command::new(&bin)
         .args(["--ignore-working-copy", "bookmark", "set", AGENT_BRANCH])
         .args(["-r", fixture.main.as_str(), "--allow-backwards", "-R"])
@@ -606,11 +568,6 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
     }
 }
 
-/// A commit filed on a handed-off node's own checks that is that node's
-/// current head is seated as branch review and judged exactly as it stands:
-/// a branch behind its base is not carried, so verdicts on that head stay
-/// valid. Any other commit, a commit on a branchless node's checks, and a
-/// re-drive whose head moved on do not name a node head.
 #[tokio::test]
 async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
     use crate::fleet::seat::CheckSeat;
@@ -675,9 +632,6 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
         );
     }
 
-    // A short id resolves through bookmarks first, so only a full id names
-    // the head: an abbreviation of it, or an unmanaged bookmark spelled as
-    // that abbreviation and pointing at the head, is not one.
     let short = &agent[..12];
     let (abbreviated, _) = accepted_revision(orch, SUBJECT_JOB, Some(short))
         .await
@@ -709,8 +663,6 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
         "a hex-spelled bookmark names no node head"
     );
 
-    // A branchless node that has handed off: the branch gate, not the
-    // handoff gate, decides it.
     orch.db
         .local
         .execute_script(
@@ -732,7 +684,6 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
         NotANodeHead
     );
 
-    // A re-drive reads the filed form back from its spec.
     let mut pinned = filed.clone();
     pinned.commit_sha = Some(agent.clone());
     pinned.revision_spec = Some(agent.clone());
@@ -751,7 +702,6 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
         "a bare branch names no node head"
     );
 
-    // The head moves on after the capture.
     let moved = std::process::Command::new(&bin)
         .args(["--ignore-working-copy", "bookmark", "set", AGENT_BRANCH])
         .args(["-r", fixture.main.as_str(), "--allow-backwards", "-R"])
@@ -766,7 +716,6 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
     );
 }
 
-/// The reason a request is seated for when its capture fixed `commit`.
 async fn judged_reason(
     orch: &Orchestrator,
     row: &CheckRequestRow,
@@ -781,13 +730,9 @@ async fn judged_reason(
         .reason
 }
 
-/// What occupies a branch head and would defer a request judged on it.
 #[derive(Debug, Clone, Copy)]
 enum HeadBusy {
-    /// A review wave planned at the head has published its board, with
-    /// `unit` queued.
     Wave,
-    /// The head's `unit` lane is held by a main compile break.
     Held,
 }
 
@@ -799,8 +744,6 @@ impl HeadBusy {
         }
     }
 
-    /// Occupy `head`, whose change is measured from `base`. A wave stays live
-    /// for as long as the returned slot is held.
     async fn seed(
         self,
         orch: &Orchestrator,
@@ -846,8 +789,6 @@ impl HeadBusy {
                         base_lint: None,
                     }),
                 );
-                // The board the wave publishes once it submits: `unit` waits
-                // for its machine.
                 slot.cancel()
                     .set_wave_board(crate::execution::checks::CheckStatusBoard::observed(
                         "unit",
@@ -886,7 +827,6 @@ impl HeadBusy {
     }
 }
 
-/// Mark job `j` as having handed off a pull request.
 async fn hand_off(orch: &Orchestrator) {
     orch.db
         .local
@@ -899,9 +839,6 @@ async fn hand_off(orch: &Orchestrator) {
         .unwrap();
 }
 
-/// A request that carries its branch onto an advanced base is seated on the
-/// carried head, whatever occupied the head before the carry, and the row
-/// records that seat with the carried commit.
 #[tokio::test]
 async fn a_carried_request_is_seated_on_its_carried_head() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -991,7 +928,6 @@ async fn carried_request_seat(bin: &str, busy: HeadBusy) {
         "{busy:?}"
     );
 
-    // A restart re-judges the recorded carried commit, never the head before it.
     let replay = revision_for_redrive(orch, &seated, SUBJECT_JOB)
         .await
         .unwrap();
@@ -1000,14 +936,10 @@ async fn carried_request_seat(bin: &str, busy: HeadBusy) {
         MissingVerdictOnHandedOffHead,
         "{busy:?}"
     );
-    // The wave the carry asked to stop never finishes here, and releasing its
-    // slot would arm a real successor wave on the carried head.
+    // WHY: Keep the slot held: releasing it would start a real successor wave.
     std::mem::forget(wave);
 }
 
-/// A request on a branch already on its base carries nothing, so whatever
-/// occupies the head seats it, and a request closed before its resolution
-/// is neither seated nor resolved.
 #[tokio::test]
 async fn an_uncarried_request_is_seated_by_its_own_head() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -1089,8 +1021,6 @@ async fn uncarried_request_seat(bin: &str, busy: HeadBusy) {
     );
 }
 
-/// The branch fixture with one commit on `main` the agent branch lacks, which
-/// also declares the `unit` suite: a branch behind its base.
 async fn behind_base_fixture(bin: &str) -> BranchFixture {
     behind_base_fixture_with_platforms(bin, "linux", "macos").await
 }
@@ -1099,7 +1029,6 @@ async fn behind_base_fixture_with_platforms(bin: &str, first: &str, second: &str
     branch_fixture_with(bin, |repo| declare_suites(repo, first, second), "").await
 }
 
-/// Commit the `unit`, `unit-macos`, `main-only` and `outside-impact` suites.
 fn declare_suites(repo: &std::path::Path, first: &str, second: &str) {
     use cairn_core_base::jj::testing::git;
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();
@@ -1112,8 +1041,6 @@ fn declare_suites(repo: &std::path::Path, first: &str, second: &str) {
     git(repo, &["commit", "-q", "-m", "declare the suites"]);
 }
 
-/// The suites declared where the agent branch forks, and `main` one commit
-/// past that: a branch behind its base whose own head declares `unit`.
 async fn declared_behind_base_fixture(bin: &str) -> BranchFixture {
     use cairn_core_base::jj::testing::git;
     branch_fixture_from(
@@ -1129,7 +1056,6 @@ async fn declared_behind_base_fixture(bin: &str) -> BranchFixture {
     .await
 }
 
-/// Every carry note the branch owner has been sent, by content.
 async fn carry_notes(orch: &Orchestrator) -> Vec<String> {
     orch.db
         .local
@@ -1142,11 +1068,6 @@ async fn carry_notes(orch: &Orchestrator) -> Vec<String> {
         .unwrap()
 }
 
-/// A request by one principal on another node's branch, behind its base,
-/// carries that branch. Its owner gets one passive note naming the request,
-/// its suite and filer, and the heads before and after; the filing reply says
-/// the head will move, and the requester's settle notice names the carry. A
-/// re-drive judges the carried commit and tells the owner nothing more.
 #[tokio::test]
 async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -1283,8 +1204,6 @@ async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
     );
 }
 
-/// An own-head request on a branch that already contains its base is the
-/// managed revision too, and its capture rewrites nothing.
 #[tokio::test]
 async fn an_own_head_request_at_its_base_rewrites_nothing() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -1328,9 +1247,6 @@ async fn an_own_head_request_at_its_base_rewrites_nothing() {
     );
     assert!(carry_notes(orch).await.is_empty(), "nothing was carried");
 }
-/// A lane left running on its machine because the runner is shutting down is
-/// not an answer: the request stays open and `running`, says so, and keeps
-/// the fleet request a restart adopts. It is never settled `recorded`.
 #[tokio::test]
 async fn a_lane_left_running_at_shutdown_keeps_its_request_open() {
     let (_root, orch) = row_fixture().await;
@@ -1381,8 +1297,6 @@ async fn a_lane_left_running_at_shutdown_keeps_its_request_open() {
     assert!(after.outcome_json.is_none(), "no answer was written");
     assert_eq!(after.request_id.as_deref(), Some("fleet-left"));
 }
-/// A recorded answer is read from the row alone, and only in its own
-/// project: an opaque id is not authority to read another project's request.
 #[tokio::test]
 async fn a_settled_answer_reads_from_its_row_and_is_project_fenced() {
     let (_root, orch) = row_fixture().await;
@@ -1398,8 +1312,6 @@ async fn a_settled_answer_reads_from_its_row_and_is_project_fenced() {
         .unwrap()
         .is_none());
 }
-/// A row whose recorder attached its ledger source before the driver wrote
-/// the answer (the restart window) recovers that verdict from the ledger.
 #[tokio::test]
 async fn an_attached_ledger_source_recovers_without_a_written_answer() {
     let (_root, orch) = row_fixture().await;
@@ -1434,9 +1346,6 @@ async fn an_attached_ledger_source_recovers_without_a_written_answer() {
         assert_eq!(result["tier"], "fast tier: 9 ran, 3 deferred");
     }
 }
-/// A queued request explains itself from its row: since when, the machine it
-/// is pinned to, and that machine's latest refusal verbatim, which names the
-/// running commands it waits behind (the 78a872da shape).
 #[tokio::test]
 async fn a_pinned_queued_request_names_its_machine_and_its_latest_refusal() {
     let (_root, orch) = row_fixture().await;
@@ -1478,8 +1387,6 @@ async fn a_pinned_queued_request_names_its_machine_and_its_latest_refusal() {
         .unwrap()
         .is_empty());
 }
-/// A cancel recorded before a restart is honoured after it: the request is
-/// settled cancelled, never re-driven, and never reads as a verdict.
 #[tokio::test]
 async fn a_cancel_issued_before_a_restart_is_honoured_after_it() {
     let (_root, orch) = row_fixture().await;
@@ -1491,9 +1398,6 @@ async fn a_cancel_issued_before_a_restart_is_honoured_after_it() {
     assert_eq!(current.state, "cancelled");
     assert!(!driving(&id), "a cancelled request was re-driven");
 }
-/// Cancelling a queued request that was never submitted settles it at once
-/// as cancelled before placement; a running one names its machine and is
-/// incomplete. Neither is a verdict, and a second cancel says it settled.
 #[tokio::test]
 async fn cancel_settles_queued_before_placement_and_running_as_incomplete() {
     let (_root, orch) = row_fixture().await;
@@ -1529,8 +1433,6 @@ async fn cancel_settles_queued_before_placement_and_running_as_incomplete() {
     let settled = row(&orch, &running).await;
     assert_eq!(settled.state, "cancelled");
 }
-/// The control for [`an_edit_or_an_interrupt_leaves_a_request_to_its_verdict`]:
-/// an operator Stop of the requester cancels its queued request, durably.
 #[tokio::test]
 async fn an_operator_stop_cancels_its_requesters_queued_request() {
     let (_root, orch) = row_fixture().await;
@@ -1561,9 +1463,6 @@ async fn an_operator_stop_cancels_its_requesters_queued_request() {
     );
 }
 
-/// The fleet's cancel reaches a request's driver as a lane result with no
-/// observation. The request settles `cancelled`, naming Cairn and the cause,
-/// and never `recorded`.
 #[tokio::test]
 async fn a_request_the_fleet_cancelled_settles_cancelled() {
     let (_root, orch) = row_fixture().await;
@@ -1604,8 +1503,6 @@ async fn a_request_the_fleet_cancelled_settles_cancelled() {
     );
 }
 
-/// A merge-queue lane is refused by every cancel path but the coordinator's
-/// abort, which cancels it once and leaves it settled on a second call.
 #[tokio::test]
 async fn only_the_merge_queue_abort_cancels_a_merge_queue_lane() {
     let (_root, orch) = row_fixture().await;
@@ -1654,9 +1551,6 @@ async fn only_the_merge_queue_abort_cancels_a_merge_queue_lane() {
         .is_empty());
 }
 
-/// A merge-queue lane's settlement wakes readiness only once the row has
-/// left the open states, so a probe woken by that change alone finds the
-/// lane free.
 #[tokio::test]
 async fn a_merge_queue_settlement_wakes_readiness_once_the_lane_is_free() {
     let (_root, orch) = row_fixture().await;
@@ -1691,13 +1585,10 @@ async fn a_merge_queue_settlement_wakes_readiness_once_the_lane_is_free() {
     assert_eq!(open, None, "on that wake alone, the lane reads free");
 }
 
-/// A project whose `main` declares the compile suites `tests` and `lint`.
 async fn readiness_fixture(bin: &str) -> BranchFixture {
     readiness_fixture_with(bin, "").await
 }
 
-/// [`readiness_fixture`], with `policy` (more `.cairn/config.yaml` keys)
-/// declared beside the suites.
 async fn readiness_fixture_with(bin: &str, policy: &str) -> BranchFixture {
     let policy = policy.to_string();
     branch_fixture_with(
@@ -1718,8 +1609,6 @@ async fn readiness_fixture_with(bin: &str, policy: &str) -> BranchFixture {
     .await
 }
 
-/// Sealed `lanes` given as (lane key, suite, the machine an explicit selector
-/// names).
 fn sealed(lanes: &[(&str, &str, Option<&str>)]) -> Vec<SealedLane> {
     lanes
         .iter()
@@ -1735,10 +1624,6 @@ fn sealed(lanes: &[(&str, &str, Option<&str>)]) -> Vec<SealedLane> {
         .collect()
 }
 
-/// Readiness asks about the lanes submission would file: every suite of a
-/// multi-suite batch, a lane its explicit selector routes to one machine
-/// (ready only when that machine has room, however much room another has),
-/// and an open batch found under the lane key its row was filed with.
 #[tokio::test]
 async fn readiness_models_each_sealed_lane_as_submission_files_it() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -1789,9 +1674,6 @@ async fn readiness_models_each_sealed_lane_as_submission_files_it() {
     assert!(ready(unrouted).await);
 }
 
-/// Asking readiness records nothing about the project: a revision that sets
-/// up and populates its worktree leaves the fleet's known requirements and
-/// colocated routing as they were, since no lane may ever be filed.
 #[tokio::test]
 async fn readiness_records_nothing_a_revisions_policy_would_route_by() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -1821,9 +1703,6 @@ async fn readiness_records_nothing_a_revisions_policy_would_route_by() {
     );
 }
 
-/// A lane is priced as its execution would price it: by what its suite has
-/// been learned to need on the machine, with a batch-isolated lane's
-/// exclusive admission within its batch applied over that learned need.
 #[tokio::test]
 async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
     const GIB: u64 = 1 << 30;
@@ -1880,8 +1759,6 @@ async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
     assert!(!ready().await);
 }
 
-/// A row whose lane recorded before the restart takes that observation at
-/// re-arm and runs nothing.
 #[tokio::test]
 async fn a_request_recorded_before_a_restart_takes_its_observation_and_runs_nothing() {
     let (_root, orch) = row_fixture().await;
@@ -1902,8 +1779,6 @@ async fn a_request_recorded_before_a_restart_takes_its_observation_and_runs_noth
     assert!(current.request_id.is_none(), "nothing was submitted");
     assert!(!driving(&id));
 }
-/// The terminal guard writes an answer once: a second settlement of the same
-/// request changes nothing.
 #[tokio::test]
 async fn a_request_settles_exactly_once() {
     let (_root, orch) = row_fixture().await;
@@ -1931,30 +1806,18 @@ async fn a_request_settles_exactly_once() {
     assert_eq!(current.state, "failed");
     assert_eq!(current.evidence.as_deref(), Some("first"));
 }
-/// What the operator or an agent does to the requester's session while its
-/// request is in flight.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SessionAct {
-    /// The operator edits a sent message: the replacement driver's stop.
     Edit,
-    /// A message at `interrupt` urgency ends a generating turn.
     Interrupt,
 }
 
-/// Where the request's lane stands when the act lands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LaneAt {
-    /// Offered to the machine, not yet claimed.
     Offered,
-    /// Claimed and granted: the machine is running it.
     Granted,
 }
 
-/// Editing a sent message or interrupting a turn changes the conversation,
-/// not the commit: a requested check filed before either act, whether its lane
-/// is still offered or already granted, is never told to cancel, runs on the
-/// machine, and settles `recorded` with its observation, told to the requester
-/// once.
 #[test]
 #[serial_test::serial(jj)]
 fn an_edit_or_an_interrupt_leaves_a_request_to_its_verdict() {
@@ -2034,7 +1897,6 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
             })
             .await
             .expect("the request is offered to a machine");
-            // The machine claims the offered lane and is granted it.
             macro_rules! claim {
                 () => {{
                     orch.fleet.handle_executor_message(
@@ -2065,8 +1927,6 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
                 granted = Some(claim!());
             }
 
-            // The act itself; whether the provider interrupt lands is not the
-            // question, so its result is not.
             let _ = match act {
                 SessionAct::Edit => {
                     crate::orchestrator::lifecycle::stop_session_with_confirmed_call_settlement(
@@ -2079,8 +1939,6 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
                     crate::orchestrator::lifecycle::StopReason::Message,
                 ),
             };
-            // A Stop's request cancel runs on a spawned task: give one the time
-            // to land, and read every frame the machine was sent meanwhile.
             let mut cancels = Vec::new();
             while let Ok(Some(frame)) =
                 tokio::time::timeout(std::time::Duration::from_millis(500), machine.recv()).await
@@ -2153,26 +2011,14 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
     );
 }
 
-/// How the first runner ends in
-/// [`a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RunnerEnd {
-    /// The process dies: its driver is gone without settling anything.
     Crash,
-    /// The runner stops in order while the lane waits for a machine.
     Stop,
-    /// The runner stops in order after the colocated machine was granted the
-    /// lane and before it reported.
     StopWhileGranted,
-    /// The runner stops in order after someone cancelled the request.
     StopAfterCancel,
 }
 
-/// Filing from an agent places exactly one thing on the fleet, the lane, and
-/// no run batch. A runner restart before the lane produces a verdict, a crash
-/// or an orderly stop, leaves the same request open, and the next boot
-/// re-drives it, which then runs and records exactly once. A request someone
-/// cancelled still settles cancelled.
 #[test]
 #[serial_test::serial(jj)]
 fn a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant() {
@@ -2244,13 +2090,9 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
             .build()
         };
 
-        // The first runner: the colocated machine is offered the lane and
-        // never claims it.
         let first = runner("search-1");
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
         let first_generation = first.fleet.attach_announced_executor(sender);
-        // The requester is a node, so filing arms its settle wake and every
-        // settlement it hears is a `[Check request settled]` notice.
         seed_waiting_node(&first).await;
         let filed = if consumer == super::super::CheckConsumer::Requested {
             file_check_request(&first, spec("unit", Some("main")))
@@ -2431,7 +2273,6 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
             assert_eq!(cut.commit_sha, queued.commit_sha);
         }
 
-        // The runner is gone: its driver and its in-memory fleet with it.
         forget_driver_for_test(&filed.id);
         drop(machine);
         let second = runner("search-2");
@@ -2488,8 +2329,6 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         })
         .await
         .expect("the re-driven request settles");
-        // The notice is routed after the terminal write; the driver returns
-        // once it has been.
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while driving(&filed.id) {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -2623,7 +2462,6 @@ async fn issue_resolution_only_selects_handoff_and_carried_requests() {
     for cadence in ["requested", "write", "main_cadence", "handoff", "carried"] {
         let mut request = spec("smoke", Some("commit"));
         request.cadence = Some(cadence);
-        // Attribution deliberately gives no clue to filing cadence.
         request.requester_ref = "misleading:write".into();
         accept(&db, &request, "smoke", &Coordinate::Commit("commit".into()))
             .await
@@ -2639,7 +2477,6 @@ async fn issue_resolution_only_selects_handoff_and_carried_requests() {
     assert_eq!(cadences, ["carried", "handoff"]);
 }
 
-/// The requester node of `row_fixture`'s requests, with a run a wake can reach.
 async fn seed_waiting_node(orch: &Orchestrator) {
     orch.db
         .local
@@ -2655,8 +2492,6 @@ async fn seed_waiting_node(orch: &Orchestrator) {
         .unwrap();
 }
 
-/// Run job `j`'s checks wait on `ids`, armed `armed_ago_ms` ago, for at most
-/// `patience`: its answer, or `None` while it is still waiting.
 async fn wait_on_requests(
     orch: &Orchestrator,
     uri: &str,
@@ -2701,13 +2536,6 @@ async fn settle_wakes_told(orch: &Orchestrator) -> i64 {
         .unwrap()
 }
 
-/// cairn/8286, from the 12-05 specimen (check-requests/49219: 827 refusals,
-/// its builder parked six and a half hours). A wait on a request no machine
-/// takes answers `not_placed` once the bound passes, with the request's own
-/// refusal count and per-machine reasons, and leaves the request queued. A
-/// fresh wait on it is not answered at once however long it has queued, and
-/// answers again after the bound with the reasons as they stand then. The
-/// verdict that finally comes wakes the agent exactly once.
 #[tokio::test]
 async fn an_unplaced_request_resumes_its_waiter_and_its_verdict_still_wakes_it_once() {
     use super::NOT_PLACED_BOUND_MS;
@@ -2755,7 +2583,6 @@ async fn an_unplaced_request_resumes_its_waiter_and_its_verdict_still_wakes_it_o
         "nothing was withdrawn"
     );
 
-    // Waiting again restarts the bound: queued for hours, still not answered now.
     assert!(
         wait_on_requests(
             &orch,
@@ -2806,8 +2633,6 @@ async fn an_unplaced_request_resumes_its_waiter_and_its_verdict_still_wakes_it_o
     assert_eq!(settle_wakes_told(&orch).await, 1, "and only once");
 }
 
-/// A request a machine is running is never answered `not_placed`, however
-/// long its suite takes.
 #[tokio::test]
 async fn a_running_request_never_resumes_its_waiter_early() {
     use super::NOT_PLACED_BOUND_MS;
@@ -2827,7 +2652,6 @@ async fn a_running_request_never_resumes_its_waiter_early() {
     assert_eq!(settle_wakes_told(&orch).await, 0);
 }
 
-/// Every settle notice delivered so far, by content.
 async fn settle_notices(orch: &Orchestrator) -> Vec<String> {
     orch.db
         .local
@@ -2840,8 +2664,6 @@ async fn settle_notices(orch: &Orchestrator) -> Vec<String> {
         .unwrap()
 }
 
-/// A second node, `x`, a wake can reach: the subscriber that is not the
-/// requester.
 async fn seed_watching_node(orch: &Orchestrator) {
     orch.db
         .local
@@ -2853,11 +2675,6 @@ async fn seed_watching_node(orch: &Orchestrator) {
         .unwrap();
 }
 
-/// cairn/8322: a requester that files a check and ends its turn is woken with
-/// the outcome, once. Filing arms the wake; the notice carries the suite, the
-/// verdict, the test counts and the observation; replaying the settlement, or
-/// the boot pass that recovers a settlement a restart cut off, tells nothing
-/// more.
 #[tokio::test]
 async fn a_requester_that_ends_its_turn_is_woken_once_with_the_outcome() {
     let (_root, orch) = row_fixture().await;
@@ -2923,8 +2740,6 @@ async fn a_requester_that_ends_its_turn_is_woken_once_with_the_outcome() {
 
     settle(&orch, &orch.db.local, &open, recorded).await;
     delivery::announce_cut_off_settlements(&orch).await;
-    // A restart between the settle write and its routing leaves the wake
-    // armed; the boot pass routes it, and the receipt keeps it one notice.
     crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &filed.uri)
         .await
         .unwrap();
@@ -2932,9 +2747,6 @@ async fn a_requester_that_ends_its_turn_is_woken_once_with_the_outcome() {
     assert_eq!(settle_notices(&orch).await.len(), 1, "told once");
 }
 
-/// A requester parked in a `waitFor` on its request when it settles is
-/// answered by the wait, so it gets no notice; another node that subscribed
-/// to the request is told once. A cancelled request says it has no verdict.
 #[tokio::test]
 async fn a_parked_requester_is_answered_by_its_wait_and_a_subscriber_by_the_notice() {
     let (_root, orch) = row_fixture().await;
@@ -2995,8 +2807,6 @@ async fn a_parked_requester_is_answered_by_its_wait_and_a_subscriber_by_the_noti
         "{}",
         notices[0]
     );
-    // Why no machine took a request that is cancelled is nothing its reader
-    // can act on: the count stands, the reasons do not.
     for expected in [
         "No machine had taken it: 2 refusals.",
         "Nothing runs it again unless it is filed again.",
@@ -3021,8 +2831,6 @@ async fn a_parked_requester_is_answered_by_its_wait_and_a_subscriber_by_the_noti
     assert_eq!(settle_notices(&orch).await.len(), 1, "and only once");
 }
 
-/// Subscribing to a request that has already settled fires at once, and an
-/// address that names no request is refused, naming it.
 #[tokio::test]
 async fn a_subscription_to_a_settled_request_fires_at_once() {
     let (_root, orch) = row_fixture().await;
@@ -3062,9 +2870,6 @@ async fn a_subscription_to_a_settled_request_fires_at_once() {
         .is_none());
 }
 
-/// A requester that ends while its request is still open (its issue merges,
-/// or it is stopped) is told nothing, and no settle wake outlives it: the
-/// resolution and the stop take it back after cancelling the request.
 #[tokio::test]
 async fn an_ending_requester_leaves_no_settle_wake_behind() {
     use crate::transitions::Resolution;
@@ -3112,21 +2917,13 @@ async fn an_ending_requester_leaves_no_settle_wake_behind() {
     assert!(settle_notices(&orch).await.is_empty(), "nothing was told");
 }
 
-/// What is already recorded for the requested suite at the exact commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Recorded {
-    /// A complete code red from a turn-end lane's filtered selection.
     Red,
-    /// The same red, with the request filed `retry:true`.
     RedWithRetry,
-    /// An infrastructure stop: not a verdict.
     InfrastructureStop,
 }
 
-/// A request for a suite and exact commit whose newest complete verdict is a
-/// code red is answered with that observation, whatever selection it ran, and
-/// nothing is placed. `retry:true` runs the suite afresh, and a recorded
-/// infrastructure stop is no verdict, so it runs too.
 #[test]
 #[serial_test::serial(jj)]
 fn a_recorded_red_at_the_exact_commit_answers_a_request_unless_retried_or_infrastructure() {
@@ -3277,23 +3074,14 @@ fn request_against_recorded(recorded: Recorded) {
     });
 }
 
-/// What is already recorded for the suite at the request's tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WholeSuite {
-    /// A whole-suite green of a check whose related run filters its whole.
     Green,
-    /// The same green, but with tests deferred: not the whole suite.
     Deferred,
-    /// A whole-suite row that executed no test: never green.
     NoTests,
-    /// A whole-suite green of a check outside the list.
     OutsideTheList,
 }
 
-/// A related request at a tree whose whole suite already passed is answered
-/// from that row and places nothing, for a check whose related selection is a
-/// filter of its whole suite. A row with tests deferred, a row that ran no
-/// test, and a check outside the list each run afresh.
 #[test]
 #[serial_test::serial(jj)]
 fn a_whole_suite_green_at_the_tree_answers_a_related_request() {
@@ -3369,8 +3157,6 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
             .fixture_compute_budgets()
             .jj_binary_path(bin.clone())
             .build();
-            // The whole-suite row carries what the planner keys this request's
-            // contract with: its tree and its verdict environment.
             let contract = super::super::manual::resolve_manual_check_contract_snapshot(
                 &orch,
                 "j",
@@ -3406,8 +3192,6 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
                          1,1,1,1,1000,10,'main','all passed','{}','full',{deferred},'{}','{}','{environment}','in_tree','main-commit',
                          '{{\"parser\":\"nextest\",\"complete\":true,\"selection\":\"full\",\"passed\":{passed},\"failed\":0,\"skipped\":0,\"failures\":[]}}');",
                     crate::execution::check_identity::gating_platform(),
-                    // Recorded by another build with this build's check
-                    // semantics, which must still answer.
                     "source-v1:another-build",
                     cairn_checkenv::check_semantics_identity(),
                 ))
@@ -3434,8 +3218,6 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
                 let open = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
                 assert!(open.is_open(), "{recorded:?}: {:?}", open.evidence);
                 assert!(open.observation_id.is_none(), "{recorded:?}");
-                // The resolution that gave the row its key gave it, in the same
-                // write, the environment a landing verdict is reused under.
                 let (key, reuse_environment) = local
                     .query_one(
                         "SELECT input_hash, reuse_environment_hash FROM check_requests WHERE id=?1",
@@ -3536,8 +3318,6 @@ fn newer_own_head_filing_withdraws_an_unclaimed_offer() {
         let judged = queued.commit_sha.unwrap();
         assert_ne!(judged, fixture.agent, "the check carried the head");
 
-        // The fleet has the consumer even if its asynchronous progress
-        // writer has not yet committed the submission ID or queued state.
         orch.db
             .local
             .execute(
@@ -3547,7 +3327,6 @@ fn newer_own_head_filing_withdraws_an_unclaimed_offer() {
             .await
             .unwrap();
 
-        // The carried head is already the branch's new logical head.
         let next = file_check_request(orch, spec("unit", None)).await.unwrap();
         assert_eq!(next.replacements.len(), 1);
         assert_eq!(next.replacements[0].uri, old.uri);
@@ -3694,8 +3473,6 @@ async fn replacement_intent_is_scoped_to_earlier_own_head_requests() {
     assert_eq!(retained, expected);
 }
 
-/// A paced filing's mark does not hold an ordinary filer that joins it
-/// deferred; a paced filing joining an ordinary request does not demote it.
 #[tokio::test]
 async fn ordinary_demand_joining_a_paced_request_makes_it_ordinary() {
     let (_root, orch) = row_fixture().await;
