@@ -1,22 +1,3 @@
-//! Shell integration: inject OSC 133 semantic-prompt markers into interactive
-//! shells so the backend can detect when a command is executing.
-//!
-//! Three small scripts (zsh / bash / fish) source the user's real shell config
-//! and then install pre/post-command hooks that emit OSC 133 `C`/`D` markers.
-//! [`apply_shell_integration`] materializes the scripts to a stable per-install
-//! directory and configures a [`CommandBuilder`] to load them via the
-//! shell-appropriate injection vector:
-//!
-//! - **zsh** — a temporary `ZDOTDIR` whose `.zshenv`/`.zshrc` source the user's
-//!   real config (from the original `ZDOTDIR`) and then install the hooks,
-//!   restoring `ZDOTDIR` afterward so nested shells behave.
-//! - **bash** — `--rcfile <script>`; the script sources `~/.bashrc` then hooks.
-//! - **fish** — `--init-command 'source <script>'`.
-//!
-//! Unknown shells are left unmodified (graceful degradation: the terminal simply
-//! never reports busy). Markers are emitted by these scripts and stripped on the
-//! backend by [`super::pty_osc::Osc133Parser`]; xterm never sees the 133 bytes.
-
 use portable_pty::CommandBuilder;
 use std::path::{Path, PathBuf};
 
@@ -25,15 +6,10 @@ const ZSH_ZSHRC: &str = include_str!("zshrc.zsh");
 const BASH_RC: &str = include_str!("bash.bash");
 const FISH_INIT: &str = include_str!("fish.fish");
 
-/// The stable per-install directory where integration scripts are materialized.
 pub fn integration_dir() -> PathBuf {
     cairn_common::paths::cairn_home().join("shell_integration")
 }
 
-/// Materialize the integration scripts under `dir` and configure `cmd` to load
-/// the one matching `shell_path`. Best-effort: any IO failure leaves `cmd`
-/// unmodified so the terminal still spawns (just without busy reporting), and an
-/// unrecognized shell is a silent no-op.
 pub fn apply_shell_integration(cmd: &mut CommandBuilder, shell_path: &str, dir: &Path) {
     match shell_basename(shell_path).as_str() {
         "zsh" => {
@@ -43,7 +19,7 @@ pub fn apply_shell_integration(cmd: &mut CommandBuilder, shell_path: &str, dir: 
             {
                 return;
             }
-            // Preserve the user's ZDOTDIR so our scripts can source their config.
+            // WHY: the injected zsh startup scripts need the original ZDOTDIR to source the user's config.
             if let Some(orig) = std::env::var_os("ZDOTDIR") {
                 cmd.env("CAIRN_ZDOTDIR_ORIG", orig);
             }
@@ -69,7 +45,6 @@ pub fn apply_shell_integration(cmd: &mut CommandBuilder, shell_path: &str, dir: 
     }
 }
 
-/// The lowercased shell name without directory or `.exe` suffix.
 fn shell_basename(shell_path: &str) -> String {
     let name = Path::new(shell_path)
         .file_name()
@@ -79,8 +54,7 @@ fn shell_basename(shell_path: &str) -> String {
     name.trim_end_matches(".exe").to_string()
 }
 
-/// Write `contents` to `path`, creating parent dirs. Always rewrites so an
-/// upgraded binary refreshes the on-disk scripts.
+// WHY: overwriting the installed scripts ensures that a new binary uses its bundled hooks.
 fn write_script(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -88,7 +62,6 @@ fn write_script(path: &Path, contents: &str) -> std::io::Result<()> {
     std::fs::write(path, contents)
 }
 
-/// Single-quote a path for a fish `source` init-command, escaping embedded quotes.
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
@@ -107,7 +80,6 @@ mod tests {
         let dir = std::env::temp_dir().join("cairn-shell-integ-test-unknown");
         let mut cmd = CommandBuilder::new("/bin/dash");
         apply_shell_integration(&mut cmd, "/bin/dash", &dir);
-        // dash is unrecognized: no args were added.
         assert!(cmd.get_argv().len() == 1);
     }
 

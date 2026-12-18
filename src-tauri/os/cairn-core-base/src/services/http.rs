@@ -1,7 +1,3 @@
-//! HTTP client service for external API calls.
-//!
-//! Abstracts HTTP operations to enable testing without real network calls.
-
 use reqwest::header::HeaderMap;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -9,7 +5,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-/// Configuration for HTTP client retry behavior.
 pub struct HttpConfig {
     timeout: Duration,
     max_retries: u32,
@@ -26,14 +21,10 @@ impl Default for HttpConfig {
     }
 }
 
-/// Check if error is retryable (network issues, timeouts, 5xx).
 fn is_retryable_error(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect() || error.is_request()
 }
 
-/// An error and every cause beneath it, joined. reqwest's own text stops at
-/// "error sending request"; the cause that says why ("Network is unreachable",
-/// a DNS failure) is only in the source chain.
 fn error_chain(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
@@ -48,26 +39,10 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
-/// Check if response status is retryable.
 fn is_retryable_status(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)
 }
 
-/// Where a redirect points.
-///
-/// A redirect target is not merely a URL. Providers routinely redirect to a
-/// *capability* URL whose query string carries a signature that is itself the
-/// entire authorization: GitHub's workflow-log download is exactly this,
-/// answering `/logs` with a redirect to blob storage bearing a `?sig=` token.
-/// Anyone holding that URL can fetch the object.
-///
-/// So this type refuses to render itself. It has no `Display`, and its `Debug`
-/// prints only the safe summary — because the ways a URL reaches observed
-/// output are mostly incidental rather than deliberate: a `{url}` interpolated
-/// into an error, a `{:?}` on the response it rode in on, a log line written
-/// while chasing something else. Code that needs to *send* the target asks for
-/// [`Self::as_str`]; code that needs to *describe* one gets scheme, host, and
-/// path, and never the query, fragment, or userinfo.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedirectTarget(String);
 
@@ -76,16 +51,10 @@ impl RedirectTarget {
         Self(url.into())
     }
 
-    /// The complete target. The one way to the full URL, for sending it.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Scheme, host, and path — enough to say where something went, with the
-    /// part that can be a credential dropped.
-    ///
-    /// A target that does not parse is described rather than quoted, since a
-    /// value that is not a URL is not one whose query can be separated out.
     pub fn summary(&self) -> String {
         match reqwest::Url::parse(&self.0) {
             Ok(url) => format!(
@@ -105,30 +74,16 @@ impl std::fmt::Debug for RedirectTarget {
     }
 }
 
-/// HTTP response wrapper.
 #[derive(Debug, Clone, Default)]
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
-    /// Where a redirect points, if this is one.
-    ///
-    /// Carried because this transport does not follow redirects itself (see
-    /// [`RealHttpClient::with_config`]), so a 3xx arrives here as an ordinary
-    /// response and the caller decides what to do about it. See
-    /// [`RedirectTarget`] for why it is not a `String`.
     pub location: Option<RedirectTarget>,
 }
 
 type HttpResultFuture<'a> =
     Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send + 'a>>;
 
-/// What kind of transport failure left a request without a response.
-///
-/// The first five are the network failing to carry the request (the host
-/// could not be reached); a caller may wait them out. `Other` is everything
-/// else that ends a request with no response, a TLS certificate failure, a
-/// proxy's refusal, a protocol error: no wait fixes those, and they stay
-/// ordinary errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
     Connect,
@@ -139,9 +94,6 @@ pub enum TransportKind {
     Other,
 }
 
-/// A request that got no response. `detail` is the raw error chain: it can
-/// carry a URL, so it is for logs and for callers that already rendered
-/// transport errors, never for a reply built from `kind`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpError {
     pub kind: TransportKind,
@@ -169,11 +121,7 @@ impl From<HttpError> for String {
     }
 }
 
-/// The kind of a transport failure, read from the error's own types: the
-/// client's timeout flag and the `io::ErrorKind`s in its source chain. The one
-/// exception is name resolution, whose error hyper-util does not expose as a
-/// type; its `Display` ("dns error") is the only handle on it. A TLS or proxy
-/// failure carries none of these and is `Other`.
+// WHY: hyper-util exposes DNS failures through the error message, not a public type.
 pub fn transport_kind(
     is_timeout: bool,
     error: &(dyn std::error::Error + 'static),
@@ -209,9 +157,7 @@ pub fn transport_kind(
 
 fn reqwest_error(context: &str, error: reqwest::Error) -> HttpError {
     let kind = transport_kind(error.is_timeout(), &error);
-    // A reqwest error renders the request URL, and after a redirect that URL
-    // can be a capability carrying a signed query. `without_url` is reqwest's
-    // own affordance for exactly this.
+    // WHY: reqwest includes the request URL in errors, and a redirect URL can be a credential.
     HttpError::new(
         kind,
         format!("{context}: {}", error_chain(&error.without_url())),
@@ -219,7 +165,6 @@ fn reqwest_error(context: &str, error: reqwest::Error) -> HttpError {
 }
 
 impl HttpResponse {
-    /// A response carrying no `Location`.
     pub fn new(status: u16, body: Vec<u8>) -> Self {
         Self {
             status,
@@ -228,7 +173,6 @@ impl HttpResponse {
         }
     }
 
-    /// A redirect to `location`.
     pub fn redirect(status: u16, location: &str) -> Self {
         Self {
             status,
@@ -237,15 +181,10 @@ impl HttpResponse {
         }
     }
 
-    /// Check if status is 2xx.
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
     }
 
-    /// Where this response redirects to, if it is a redirect with a target.
-    ///
-    /// A 3xx without a `Location` is not actionable, so it is not a redirect as
-    /// far as any caller is concerned.
     pub fn redirect_target(&self) -> Option<&RedirectTarget> {
         match self.status {
             301 | 302 | 303 | 307 | 308 => self.location.as_ref(),
@@ -253,47 +192,27 @@ impl HttpResponse {
         }
     }
 
-    /// Get body as string.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).to_string()
     }
 
-    /// Parse body as JSON.
     pub fn json<T: DeserializeOwned>(&self) -> Result<T, String> {
         serde_json::from_slice(&self.body).map_err(|e| format!("Failed to parse JSON: {}", e))
     }
 }
 
-/// Trait for HTTP operations.
-///
-/// This abstraction allows tests to mock HTTP responses
-/// without making real network requests.
-///
-/// Note: Uses serde_json::Value instead of generics for dyn-compatibility.
-/// We use boxed futures for object safety since async traits
-/// aren't directly object-safe.
 pub trait HttpClient: Send + Sync {
-    /// Perform a GET request.
     fn get(&self, url: &str, headers: HeaderMap) -> HttpResultFuture<'_>;
 
-    /// Perform a POST request with JSON body.
     fn post(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_>;
 
-    /// Perform a PUT request with JSON body.
     fn put(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_>;
 
-    /// Perform a PATCH request with JSON body.
     fn patch(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_>;
 
-    /// Perform a DELETE request.
     fn delete(&self, url: &str, headers: HeaderMap) -> HttpResultFuture<'_>;
 }
 
-/// Which HTTP method a request uses.
-///
-/// Public because a caller that handles its own redirects has to be able to
-/// name the method it is repeating — and, for a 303 or a redirected POST, the
-/// different method it must switch to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
@@ -325,7 +244,6 @@ impl HttpMethod {
     }
 }
 
-/// Production HTTP client using reqwest.
 pub struct RealHttpClient {
     client: reqwest::Client,
     config: HttpConfig,
@@ -336,28 +254,6 @@ impl RealHttpClient {
         Self::with_config(HttpConfig::default())
     }
 
-    /// Build the client.
-    ///
-    /// # Why redirects are refused here
-    ///
-    /// This transport carries credentials. Following a redirect is the decision
-    /// to *resend* a request — headers included — to a URL the server picked,
-    /// and a transport is the wrong layer to make that decision, because it has
-    /// no idea which of the headers it was handed is a bearer token.
-    ///
-    /// It is tempting to rely on the HTTP library for this: reqwest does strip
-    /// sensitive headers when a redirect crosses to a different host. But that
-    /// check compares host and port, *not* scheme, so a same-host
-    /// `https://api.github.com` → `http://api.github.com` redirect keeps the
-    /// `Authorization` header and puts the bearer on the wire in cleartext. A
-    /// credential's containment must not rest on a dependency's heuristic that
-    /// no test here exercises.
-    ///
-    /// So a 3xx arrives at the caller as an ordinary response with its
-    /// `location` filled in, and the caller decides — see
-    /// `security::broker::github`, which revalidates every hop against the
-    /// lease's audience before resending, and drops the credential rather than
-    /// following one off GitHub.
     fn with_config(config: HttpConfig) -> Self {
         Self {
             client: cairn_tls::client_builder()
@@ -388,7 +284,6 @@ impl RealHttpClient {
         })
     }
 
-    /// Execute request with retry logic.
     async fn with_retry<F, Fut>(
         config: &HttpConfig,
         operation: F,
@@ -483,51 +378,29 @@ impl HttpClient for RealHttpClient {
     }
 }
 
-/// Mock HTTP client for testing.
-///
-/// Configure responses for specific URL patterns.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct MockHttpClient {
     responses: std::sync::Mutex<Vec<(String, HttpResponse)>>,
-    /// Sequenced responses keyed by URL pattern. Each matching request consumes
-    /// the next entry; once a sequence is down to its last entry that entry is
-    /// returned for every subsequent request (mirroring an upstream value that
-    /// has settled). Used to model GitHub's async mergeability window, where the
-    /// first GET returns `mergeable: null` and a later GET returns the computed
-    /// value.
     sequences: std::sync::Mutex<Vec<(String, std::collections::VecDeque<HttpResponse>)>>,
-    /// Every request this mock was handed, in order.
     requests: std::sync::Mutex<Vec<RecordedRequest>>,
-    /// URL patterns whose requests fail in transport with the error given.
-    /// Checked before any response.
     failures: std::sync::Mutex<Vec<(String, HttpError)>>,
 }
 
-/// One request a [`MockHttpClient`] received, headers included.
-///
-/// The headers are the point. A test that a credential reached the right place
-/// can be written against a URL, but a test that a credential did *not* reach
-/// somewhere can only be written if the transport remembers what it was handed
-/// — and until this existed, the mock discarded headers, which is precisely why
-/// nothing caught the transport resending an `Authorization` across a redirect.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {
     pub method: HttpMethod,
     pub url: String,
     pub headers: HeaderMap,
-    /// The JSON body of a POST, PUT, or PATCH; `None` for GET and DELETE.
     pub body: Option<Value>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 impl RecordedRequest {
-    /// Whether this request carried any credential at all.
     pub fn is_authenticated(&self) -> bool {
         self.headers.contains_key(reqwest::header::AUTHORIZATION)
     }
 
-    /// The `Authorization` value this request carried, if any.
     pub fn authorization(&self) -> Option<&str> {
         self.headers
             .get(reqwest::header::AUTHORIZATION)
@@ -546,8 +419,6 @@ impl MockHttpClient {
         }
     }
 
-    /// Fail every request to URLs containing the pattern in transport: no
-    /// response arrives at all.
     pub fn fail_to(self, url_contains: &str, kind: TransportKind, detail: &str) -> Self {
         self.failures
             .lock()
@@ -556,20 +427,15 @@ impl MockHttpClient {
         self
     }
 
-    /// Every request received so far, in order.
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.requests.lock().unwrap().clone()
     }
 
-    /// Add a response for any request to URLs containing the pattern.
     pub fn respond_to(self, url_contains: &str, response: HttpResponse) -> Self {
         self.add_response(url_contains, response);
         self
     }
 
-    /// [`Self::respond_to`] through a shared handle, for a response that names
-    /// something the test only learns after the client is installed (a commit
-    /// the run has since made). Patterns added earlier still match first.
     pub fn add_response(&self, url_contains: &str, response: HttpResponse) {
         self.responses
             .lock()
@@ -577,12 +443,6 @@ impl MockHttpClient {
             .push((url_contains.to_string(), response));
     }
 
-    /// Add an ordered sequence of responses for URLs containing the pattern.
-    ///
-    /// Successive matching requests consume successive entries; the final entry
-    /// is then repeated for any further requests. Fixed `respond_to` responses
-    /// take precedence, so a more specific pattern (e.g. `"reviews"`) still
-    /// resolves before a broader sequenced one (e.g. `"/pulls/7"`).
     pub fn respond_to_sequence(self, url_contains: &str, responses: Vec<HttpResponse>) -> Self {
         self.sequences
             .lock()
@@ -601,8 +461,6 @@ impl MockHttpClient {
         {
             return Err(error.clone());
         }
-        // Fixed responses win over sequences so a specific pattern resolves
-        // ahead of a broader sequenced one matching the same URL.
         {
             let responses = self.responses.lock().unwrap();
             for (pattern, response) in responses.iter() {
@@ -680,10 +538,6 @@ impl HttpClient for MockHttpClient {
 mod tests {
     use super::*;
 
-    // =========================================================================
-    // HttpResponse tests
-    // =========================================================================
-
     #[test]
     fn http_response_is_success_200() {
         let resp = HttpResponse::new(200, vec![]);
@@ -707,10 +561,6 @@ mod tests {
         let resp = HttpResponse::new(199, vec![]);
         assert!(!resp.is_success());
     }
-
-    // =========================================================================
-    // Retry logic tests
-    // =========================================================================
 
     #[derive(Debug)]
     struct Wrapped(
@@ -738,8 +588,6 @@ mod tests {
         )
     }
 
-    /// The kind comes from the chain's types; a certificate failure or a
-    /// proxy's refusal is not the network failing.
     #[test]
     fn transport_kinds_are_read_from_the_error_chain() {
         use std::io::ErrorKind;

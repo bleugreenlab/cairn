@@ -1,51 +1,17 @@
-//! This machine's network route: the one authority for "this machine is
-//! offline" (cairn/8685, docs/backends.md "When this machine has no network").
-//!
-//! The evidence is the kernel's own route decision. Connecting an unbound UDP
-//! socket to a fixed external address sends nothing; it only asks the kernel to
-//! pick a route and a source address, and the kernel answers with an explicit
-//! "network unreachable" or "no route to host" when it has none. Only that
-//! answer, for every address family the host can use, counts as no route. A
-//! permission refusal, an unclassified error, or a family the stack does not
-//! support is [`RouteEvidence::Unknown`], never offline.
-//!
-//! A route is not proof the Internet answers: a dead upstream, a captive
-//! portal, a proxy fault or a DNS failure all leave a route in place, and the
-//! launches they break fail exactly as they always did. What this detects is
-//! the confirmed case: no usable route at all.
-//!
-//! Two consecutive no-route observations open an episode, dated at the first
-//! of them; one usable-route observation closes it. Unknown evidence breaks a
-//! run of no-route observations but never closes an episode, so a flaky probe
-//! cannot announce a recovery that did not happen.
-//!
-//! Nothing here starts a sampler: constructors are inert, tests drive
-//! [`EpisodeTracker`] with injected evidence and times, and the worker that
-//! samples the real route lives in `orchestrator::host_network`.
-
 use cairn_db::storage::HostOfflineHold;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Mutex;
 
-/// How often the route is sampled while it is usable.
 pub const ONLINE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
-/// How often it is sampled while an outage is open or being confirmed, so
-/// recovery is noticed within two seconds.
 pub const OUTAGE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The episode key for this machine: the database is device-local, so the
-/// runner's own host is the only one it records.
 pub const LOCAL_HOST: &str = "local";
 
-/// What one sample of the route found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteEvidence {
-    /// At least one address family has a route.
     UsableRoute,
-    /// Every family the host can use answered with an explicit no-route.
     NoRoute,
-    /// Nothing either way; the detail says why.
     Unknown(String),
 }
 
@@ -59,24 +25,18 @@ impl RouteEvidence {
     }
 }
 
-/// One way of asking the host for its route.
 pub trait RouteObserver: Send + Sync {
     fn observe(&self) -> RouteEvidence;
 }
 
-/// What one address family answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FamilyAnswer {
     Route,
     NoRoute,
-    /// The host has no usable stack for this family (no socket, no source
-    /// address): it says nothing about the other family.
     Unusable,
     Unknown(String),
 }
 
-/// The portable adapter: unbound UDP sockets connected to fixed public
-/// resolver addresses, one per family. No packet is sent.
 pub struct UdpRouteObserver {
     v4: SocketAddr,
     v6: SocketAddr,
@@ -110,7 +70,6 @@ fn classify_connect_error(error: &std::io::Error) -> FamilyAnswer {
 fn ask(bind: &str, destination: SocketAddr) -> FamilyAnswer {
     let socket = match UdpSocket::bind(bind) {
         Ok(socket) => socket,
-        // A host without this family cannot open its socket at all.
         Err(error)
             if matches!(
                 error.kind(),
@@ -127,8 +86,7 @@ fn ask(bind: &str, destination: SocketAddr) -> FamilyAnswer {
     }
 }
 
-/// `EAFNOSUPPORT` on this platform, which `std` reports as an uncategorized
-/// error.
+// WHY: std reports EAFNOSUPPORT as an uncategorized error.
 fn address_family_unsupported() -> i32 {
     #[cfg(target_os = "macos")]
     return 47;
@@ -156,29 +114,22 @@ impl RouteObserver for UdpRouteObserver {
     }
 }
 
-/// A state change the tracker decided, for the worker to persist and announce.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EpisodeTransition {
-    /// An outage is confirmed, dated at its first no-route observation.
     Opened { since: i64, evidence: String },
-    /// The route is back.
     Recovered { at: i64, evidence: String },
 }
 
-/// The connectivity state the admission gate reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Connectivity {
-    /// Not yet reconciled at startup, or nothing conclusive observed since.
     Unknown,
     Online,
     Offline(HostOfflineHold),
 }
 
-/// The pure episode rule: what a sequence of observations means.
 #[derive(Debug, Clone)]
 pub struct EpisodeTracker {
     state: Connectivity,
-    /// The first of a run of no-route observations not yet confirmed.
     pending_since: Option<i64>,
 }
 
@@ -192,7 +143,6 @@ impl Default for EpisodeTracker {
 }
 
 impl EpisodeTracker {
-    /// A tracker resuming an episode a previous process left open.
     pub fn resuming(hold: HostOfflineHold) -> Self {
         Self {
             state: Connectivity::Offline(hold),
@@ -204,12 +154,10 @@ impl EpisodeTracker {
         &self.state
     }
 
-    /// Whether a run of no-route observations is waiting for its second.
     pub fn confirming(&self) -> bool {
         self.pending_since.is_some()
     }
 
-    /// Name the episode an [`EpisodeTransition::Opened`] opened, once stored.
     pub fn opened(&mut self, hold: HostOfflineHold) {
         self.state = Connectivity::Offline(hold);
     }
@@ -244,8 +192,6 @@ impl EpisodeTracker {
                 })
             }
             RouteEvidence::Unknown(_) => {
-                // Unknown is neither: it interrupts a confirmation and closes
-                // nothing.
                 self.pending_since = None;
                 None
             }
@@ -253,14 +199,10 @@ impl EpisodeTracker {
     }
 }
 
-/// The live authority: the tracker behind a lock, and the observer the worker
-/// samples. Shared by every clone of the orchestrator.
 pub struct HostNetwork {
     observer: Box<dyn RouteObserver>,
     tracker: Mutex<EpisodeTracker>,
     reconciled: tokio::sync::watch::Sender<bool>,
-    /// Whether a worker samples this authority. A host that never starts one
-    /// (every test fixture) has nothing to wait for at readiness.
     sampled: std::sync::atomic::AtomicBool,
 }
 
@@ -274,7 +216,6 @@ impl HostNetwork {
         }
     }
 
-    /// Claim the one sampling worker. Returns `false` to any later caller.
     pub fn claim_sampler(&self) -> bool {
         !self.sampled.swap(true, std::sync::atomic::Ordering::SeqCst)
     }
@@ -294,8 +235,6 @@ impl HostNetwork {
         self.with_tracker(|tracker| tracker.state().clone())
     }
 
-    /// The outage a launch that needs the network must wait on, if one is
-    /// confirmed open.
     pub fn offline_hold(&self) -> Option<HostOfflineHold> {
         match self.connectivity() {
             Connectivity::Offline(hold) => Some(hold),
@@ -303,7 +242,6 @@ impl HostNetwork {
         }
     }
 
-    /// How long the worker sleeps before the next sample.
     pub fn next_poll(&self) -> std::time::Duration {
         self.with_tracker(|tracker| {
             if tracker.confirming() || matches!(tracker.state(), Connectivity::Offline(_)) {
@@ -322,8 +260,6 @@ impl HostNetwork {
         *self.reconciled.borrow()
     }
 
-    /// Wait, up to `bound`, for the startup reconciliation. Returns whether it
-    /// finished; a host that runs no sampler has nothing to wait for.
     pub async fn wait_reconciled(&self, bound: std::time::Duration) -> bool {
         if !self.sampled.load(std::sync::atomic::Ordering::SeqCst) {
             return true;
@@ -335,7 +271,6 @@ impl HostNetwork {
     }
 }
 
-/// An observer that answers from a script, for tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct ScriptedRouteObserver(pub Mutex<std::collections::VecDeque<RouteEvidence>>);
 
@@ -475,8 +410,6 @@ mod tests {
         ));
     }
 
-    /// The real adapter on whichever machine runs the suite: it must answer,
-    /// and on a networked test host it finds a route.
     #[test]
     fn the_udp_adapter_answers_without_sending() {
         let evidence = UdpRouteObserver::default().observe();
