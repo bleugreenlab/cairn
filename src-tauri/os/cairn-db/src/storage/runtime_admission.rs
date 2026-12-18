@@ -556,6 +556,42 @@ pub async fn pin_leased_claim(
     Ok(pinned)
 }
 
+pub async fn repin_prepared_launch_account(
+    db: &LocalDb,
+    request_id: &str,
+    generation: i64,
+    account_id: Option<&str>,
+) -> DbResult<bool> {
+    let (request_id, account_id) = (request_id.to_string(), account_id.map(str::to_string));
+    let repinned = db
+        .write(move |conn| {
+            let (request_id, account_id) = (request_id.clone(), account_id.clone());
+            Box::pin(async move {
+                let mut fence = conn
+                    .query(
+                        "SELECT 1 FROM runtime_admission_requests WHERE request_id=?1 AND lease_generation=?2 AND state='leased'",
+                        params![request_id.clone(), generation],
+                    )
+                    .await?;
+                if fence.next().await?.is_none() {
+                    return Ok(false);
+                }
+                drop(fence);
+                conn.execute(
+                    "UPDATE prepared_ordinary_launches SET provider_account_id=?2 WHERE request_id=?1",
+                    params![request_id, account_id],
+                )
+                .await?;
+                Ok(true)
+            })
+        })
+        .await?;
+    if repinned {
+        db.provider_admission_changed();
+    }
+    Ok(repinned)
+}
+
 /// Repoint a running pooled session's claim at the server its thread now
 /// lives on, after its own was lost and the thread was resumed on another.
 /// Only a live (`starting` or `active`) claim on a shared server moves.
@@ -2663,6 +2699,94 @@ mod tests {
             run_id: run_id.into(),
             prepared_json: r#"{"prompt":"persisted"}"#.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn an_account_repin_holds_only_under_the_current_lease() {
+        let db = crate::storage::migrated_test_db("repin-prepared-account.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO executions(id,recipe_id,project_id,status,started_at) VALUES('x','recipe','p','running',1);
+             INSERT INTO jobs(id,project_id,execution_id,status,created_at,updated_at) VALUES('j','p','x','running',1,1);
+             INSERT INTO sessions(id,job_id,backend,status,account_id,created_at,updated_at) VALUES('s','j','claude','open','gone',1,1);
+             INSERT INTO runs(id,project_id,job_id,status,session_id,created_at,updated_at) VALUES('r','p','j','live','s',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES('t','s','r','j',1,'pending','follow_up',1,1);",
+        )
+        .await
+        .unwrap();
+        let claim = RuntimeResourceClaim {
+            resident_process_units: 1,
+            server_instance_key: None,
+            logical_stream_units: 1,
+            estimated_memory_bytes: None,
+            requires_network: false,
+        };
+        let launch = PreparedOrdinaryLaunch {
+            launch_branch: None,
+            resume_json: None,
+            request_id: "ordinary".into(),
+            job_id: "j".into(),
+            run_id: "r".into(),
+            session_id: "s".into(),
+            turn_id: "t".into(),
+            execution_id: "x".into(),
+            prompt: "hello".into(),
+            reason: crate::models::TurnStartReason::FollowUp,
+            session_start: PreparedSessionStart::New {
+                session_id: "s".into(),
+            },
+            model: String::new(),
+            agent_config: serde_json::Value::Null,
+            output_schema: None,
+            runtime_capability: PreparedRuntimeCapability {
+                class: PreparedRuntimeClass::DedicatedProcess,
+                lane: "process".into(),
+                host_requirement: PreparedRuntimeHostRequirement::ResidentOn(
+                    PreparedRuntimeHostKind::Runner,
+                ),
+                claim: claim.clone(),
+                supports_warm_reuse: true,
+                provider: Some("claude".into()),
+            },
+            provider_account_id: Some("gone".into()),
+            origin: LaunchOrigin::Background,
+            identity_override: None,
+            created_at: 1,
+        };
+        let mut request = request("ordinary", false, 1);
+        request.launch_key = "ordinary:r".into();
+        enqueue_prepared_ordinary_launch(&db, request, launch, None, None)
+            .await
+            .unwrap();
+        db.execute(
+            "UPDATE runtime_admission_requests SET state='leased', lease_owner='promoter', lease_generation=2, lease_expires_at=9999999999 WHERE request_id='ordinary'",
+            (),
+        )
+        .await
+        .unwrap();
+        async fn account(db: &LocalDb) -> Option<String> {
+            get_prepared_ordinary_launch(db, "ordinary")
+                .await
+                .unwrap()
+                .unwrap()
+                .provider_account_id
+        }
+
+        assert!(
+            !repin_prepared_launch_account(&db, "ordinary", 1, Some("other"))
+                .await
+                .unwrap(),
+            "a replaced lease cannot repin"
+        );
+        assert_eq!(account(&db).await.as_deref(), Some("gone"));
+
+        assert!(
+            repin_prepared_launch_account(&db, "ordinary", 2, Some("other"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(account(&db).await.as_deref(), Some("other"));
     }
 
     #[tokio::test]
