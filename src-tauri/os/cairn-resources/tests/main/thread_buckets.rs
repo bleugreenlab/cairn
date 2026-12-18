@@ -5,7 +5,8 @@ use cairn_core::buckets::BucketBlobStore;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::issues::status::{update_status, ResolutionActor};
 use cairn_core::models::{
-    AgentSnapshot, ExecutionSnapshot, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
+    AgentSnapshot, ExecutionSnapshot, Fence, RecipeSnapshot, RecipeTrigger, TriggerContext,
+    TriggerType,
 };
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
@@ -39,6 +40,7 @@ const SEED: &str = "
     INSERT INTO executions(id, recipe_id, project_id, status, started_at, seq)
       SELECT 'exec-' || id, 'thread', project_id, 'running', 1, 2 FROM jobs WHERE execution_id IS NULL;
     UPDATE jobs SET agent_config_id = 'agent-1', execution_id = COALESCE(execution_id, 'exec-' || id);
+    UPDATE jobs SET agent_config_id = 'agent-deny' WHERE id = 'job-bucket-stranger';
 ";
 
 fn snapshot() -> String {
@@ -61,6 +63,11 @@ fn snapshot() -> String {
         seed_budget_tokens: None,
         seed_eras: None,
     };
+    let deny = AgentSnapshot {
+        id: "agent-deny".to_string(),
+        fence: Some(Fence::Deny),
+        ..agent.clone()
+    };
     ExecutionSnapshot::new(
         RecipeSnapshot {
             id: "recipe".to_string(),
@@ -70,7 +77,10 @@ fn snapshot() -> String {
             nodes: Vec::new(),
             edges: Vec::new(),
         },
-        HashMap::from([("agent-1".to_string(), agent)]),
+        HashMap::from([
+            ("agent-1".to_string(), agent),
+            ("agent-deny".to_string(), deny),
+        ]),
         HashMap::new(),
         TriggerContext {
             issue_id: None,
