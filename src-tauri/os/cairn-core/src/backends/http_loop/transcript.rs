@@ -1,47 +1,17 @@
-//! Cairn's persisted transcript, read back as replayable rows.
-//!
-//! Every HTTP protocol family rebuilds its outgoing conversation from the same
-//! stored events, so WHICH rows replay — and the fact that a user turn's stable
-//! image references must be resolved to bytes before anything can send them — is
-//! one fact, kept here. What each row BECOMES on the wire is protocol-specific
-//! and deliberately not decided here: a chat message, an Anthropic content
-//! block, and a Responses input item are different shapes with different legal
-//! orderings, and flattening them into a common enum would push each family's
-//! exceptions into the others.
-
 use crate::agent_process::stdin::MessageContent;
 use crate::agent_process::stream::TranscriptEvent;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::events::history::{EventFilter, HistoryReader};
 use cairn_core_base::storage::run_db_blocking;
 
-/// One prior transcript row, decoded.
-///
-/// A user turn arrives already resolved: turning `cairn://` image references
-/// into bytes needs the database, so it happens inside the loader's runtime
-/// block rather than being left for each protocol to redo. Every other row is
-/// handed back as the persisted event, for the protocol to map.
 pub(in crate::backends) enum ReplayRow {
     User(MessageContent),
-    /// Boxed because a transcript event is several times the size of a user
-    /// turn, and every row would otherwise pay for the largest variant.
     Event {
         event_type: String,
         event: Box<cairn_models::wire::ReplayEvent>,
     },
 }
 
-/// Load the rows a resumed session replays, oldest first.
-///
-/// `user:launch` carries the task the job was started on. It is bound as a
-/// parameter rather than written into the `IN` list so the replay set cannot
-/// drift from the constant (CAIRN-3408): dropping it here would rebuild a
-/// conversation whose opening instruction is missing, and every turn after the
-/// first would continue without ever having been told what to do.
-///
-/// Blank stored user content is dropped rather than replayed: an empty text
-/// block is rejected by these providers, and replaying one turns a single bad
-/// turn into a conversation that can never resume (CAIRN-3263).
 pub(in crate::backends) fn load_prior_rows(
     orch: &Orchestrator,
     session_id: &str,
@@ -55,8 +25,6 @@ pub(in crate::backends) fn load_prior_rows(
     let project_key = project_key.to_string();
     run_db_blocking(|| async move {
         let session_db = cairn_core_base::projects::crud::owning_db(&orch.db, &project_id).await?;
-        // A session resumed after its issue was resolved and reopened has
-        // archived rows whose `data` is only a stub; the seam restores them.
         let rows = HistoryReader::new(&session_db)
             .session_events(
                 &session_id,
@@ -78,15 +46,10 @@ pub(in crate::backends) fn load_prior_rows(
             let Ok(event) = serde_json::from_str::<TranscriptEvent>(&stored.data) else {
                 continue;
             };
-            // A launch prompt reaches the provider in the same user role it
-            // originally occupied. Namespacing it changed who Cairn says wrote
-            // it, not what the model was told (CAIRN-3408).
             if event_type == "user" || event_type == crate::transcripts::LAUNCH_EVENT_TYPE {
                 let Some(text) = event.content.filter(|text| !text.trim().is_empty()) else {
                     continue;
                 };
-                // The first delivery recorded any unattached-image note; the
-                // replay re-derives the same text without recording it again.
                 let resolved = crate::agent_process::stdin::resolve_stable_images(
                     &orch.db,
                     &project_id,
@@ -154,8 +117,6 @@ mod tests {
         .to_event_json()
     }
 
-    /// A session reopened after its issue was resolved replays its archived
-    /// rows in full, not as the hollow stubs stored in `data`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn archived_prior_rows_replay_in_full() {
         let db = cairn_core_base::storage::migrated_test_db("http-replay-archived.db").await;
@@ -217,7 +178,6 @@ mod tests {
         assert_eq!(event.tool_result.as_deref(), Some("tool output"));
     }
 
-    /// What a replay carries, row by row, for comparing two replays.
     fn shape(rows: &[ReplayRow]) -> Vec<String> {
         rows.iter()
             .map(|row| match row {
@@ -274,8 +234,6 @@ mod tests {
         }
     }
 
-    /// A replay rebuilds the same conversation from a pack as from hot rows,
-    /// leaving out the current run and every type it does not replay.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replay_reads_the_same_through_a_pack() {
         use cairn_core_base::storage::history_pack::testing::{

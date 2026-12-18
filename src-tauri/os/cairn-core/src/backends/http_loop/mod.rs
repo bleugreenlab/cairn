@@ -1,13 +1,3 @@
-//! Application host for in-process HTTP agent turns.
-//!
-//! Each adapter resolves its provider's credentials and endpoint into a
-//! `cairn_models::turn` protocol family and replays Cairn's stored transcript into
-//! that family's native conversation. The facet's `FamilyTurn` owns the rest of
-//! the request side: the loop, fitting, request bodies, replies, and native
-//! appends. Core contributes `CairnEffects`, which streams into the live
-//! transcript, dispatches Cairn tools, and persists events, and it maps the
-//! turn's exit onto lifecycle policy.
-
 mod host;
 mod persist;
 mod tools;
@@ -66,42 +56,20 @@ pub(in crate::backends) struct Connection {
     pub(in crate::backends) api_key: Option<String>,
 }
 
-/// What one provider contributes to an owned-loop turn: its identity, its
-/// credential, the protocol family it speaks (configured with its endpoint,
-/// dialect, and extras), and how Cairn's stored transcript replays into that
-/// family's native conversation.
 pub(in crate::backends) trait WireAdapter {
-    /// The protocol family this provider's requests speak.
     type Family: ProtocolFamily;
 
-    /// Stable backend key stored in transcript `raw` payloads and used to route
-    /// the run to its owning DB (OpenRouter: `"openrouter"`).
-    ///
-    /// Borrowed from the adapter rather than `'static`, because a custom
-    /// provider's key names the account that defines it and is therefore minted
-    /// at configuration time rather than at compile time.
     fn backend_key(&self) -> &str;
 
-    /// Human-readable backend name for logs and transcript error text. For a
-    /// custom provider this is the name its operator gave it, which is what
-    /// makes diagnostics about it legible.
     fn backend_name(&self) -> &str;
-    /// The account this session's requests are made as, when the adapter
-    /// chose one.
     fn account_id(&self) -> Option<String> {
         None
     }
 
-    /// Fallback model id when the session carries none.
     fn default_model(&self) -> &'static str;
 
-    /// Resolve provider connection details and own any missing-configuration error.
     fn connection(&self, orch: &Orchestrator) -> Result<Connection, String>;
 
-    /// Make this turn's requests possible before the first is sent, on the
-    /// turn's own thread: a provider whose model may have to load first waits
-    /// for it here, watching `cancel`. An error fails the turn with its text,
-    /// unless `cancel` was set, which ends the turn as interrupted.
     fn prepare_turn(
         &mut self,
         _orch: &Orchestrator,
@@ -112,11 +80,6 @@ pub(in crate::backends) trait WireAdapter {
         Ok(())
     }
 
-    /// Where this turn's generations go next once the deployment serving
-    /// them is withdrawn, or refuses one for want of capacity, mid-turn: a
-    /// provider whose model can be served elsewhere, or again after a load or
-    /// a wait, answers with how to find it, which waits as
-    /// [`Self::prepare_turn`] does. `None` lets the failure fail the turn.
     fn rerouter(
         &self,
         _orch: &Orchestrator,
@@ -127,23 +90,16 @@ pub(in crate::backends) trait WireAdapter {
         None
     }
 
-    /// The id this turn's requests name for `model` on the wire. A provider
-    /// that serves one model under several names sends the one its engine
-    /// answers to; the transcript and usage keep the name the run chose.
     fn wire_model(&self, model: &str) -> String {
         model.to_string()
     }
 
-    /// The protocol family this turn's requests go through, on `connection`.
     fn family(&self, connection: &Connection) -> Result<Self::Family, String>;
 
-    /// The text a failed generation request reports in the transcript. A
-    /// provider overrides this to say what its bare failures mean.
     fn explain_error(&self, error: CompletionError) -> String {
         error.into_stream_text()
     }
 
-    /// Build the outgoing message array (system + prior transcript + new user).
     fn build_conversation(
         &self,
         orch: &Orchestrator,
@@ -152,18 +108,11 @@ pub(in crate::backends) trait WireAdapter {
         system_prompt: &str,
     ) -> Result<Vec<<Self::Family as ProtocolFamily>::Message>, String>;
 
-    /// The model's real context window, or `None` to disable outgoing trimming.
     fn context_window(&self, orch: &Orchestrator, model: &str) -> Option<i64>;
 }
 
-/// The control registered for an owned-loop run. There is no process to write
-/// to; its one job is the cancel flag the streaming turn polls at SSE line
-/// boundaries. An interrupt flips it, which breaks the SSE reader and drops the
-/// connection (stopping billing). Every other write is refused: a message
-/// starts a new turn, and model and permission changes apply to the next one.
 pub(in crate::backends) struct HttpTurnControl {
     pub(in crate::backends) cancel: Arc<AtomicBool>,
-    /// The provider's display name, for the refusals.
     pub(in crate::backends) provider: String,
 }
 
@@ -186,8 +135,6 @@ impl SessionControl for HttpTurnControl {
         ))
     }
 
-    /// The loop owns its turn, so a stop needs no attribution beyond the
-    /// caller's own settlement.
     fn interrupt(
         &mut self,
         _cause: cairn_models::interface::session::InterruptCause,
@@ -215,10 +162,6 @@ impl SessionControl for HttpTurnControl {
     }
 }
 
-/// Start an owned-loop session: resolve the api key and owning DB, persist the
-/// system prompt, register the run handle (with its cancel stdin), then spawn the
-/// turn loop on a dedicated thread with a panic guard. Generic over the wire
-/// adapter; OpenRouter passes `OpenRouterAdapter`.
 pub(in crate::backends) fn start_session<A>(
     config: SessionConfig,
     orch: &Orchestrator,
@@ -228,9 +171,6 @@ where
     A: WireAdapter + Send + 'static,
 {
     let session_id = config.session_start.session_id().to_string();
-    // Owned rather than borrowed from the adapter, which moves into the turn
-    // thread below. For a custom provider these are configuration — the key its
-    // account minted, the name its operator gave it — not compile-time literals.
     let backend_key = adapter.backend_key().to_string();
     let backend_name = adapter.backend_name().to_string();
     let connection = adapter.connection(orch).inspect_err(|error| {
@@ -245,10 +185,7 @@ where
         config.system_prompt_content.as_deref(),
         config.system_prompt_dynamic_tail.as_deref(),
     );
-    // Resolve the run's owning DB ONCE (CAIRN-2208) and thread it through the
-    // run-state and streaming-transcript writes below. A team run lives wholly in
-    // its synced replica; targeting the private DB would fail the
-    // message_streams→runs foreign key. Fail-closed.
+    // WHY: A team run's transcript must use its synced replica to satisfy the stream-to-run foreign key.
     let run_db = match resolve_run_db(&backend_name, orch, &config.run_id) {
         Ok(db) => db,
         Err(error) => {
@@ -269,10 +206,7 @@ where
             &prompt_segments,
         );
     }
-    // Flatten the same segments that were (or would be) persisted. Each HTTP turn
-    // re-sends the whole message array with no server-side system-prompt
-    // retention, so the full harness contract (Cairn prompt + workspace + agent +
-    // orientation tail) must lead the system message on New and Resume alike.
+    // WHY: Providers receive a fresh conversation each turn, so resume needs the full system prompt too.
     let system_prompt = flatten_prompt_segments(&prompt_segments);
 
     if let Err(error) = set_session_backend_id(&backend_name, &run_db, &session_id, &session_id) {
@@ -298,15 +232,11 @@ where
         handle.model = config.model.as_ref().map(|model| model.to_string());
         handle.facts = Some(cairn_models::interface::session::SessionFacts {
             provider: backend_key.clone(),
-            // An HTTP session's conversation is Cairn's own transcript.
             backend_session_id: Some(session_id.clone()),
             account_id: adapter.account_id(),
             host: cairn_models::interface::LOCAL_HOST.to_string(),
             model: handle.model.clone(),
         });
-        // An HTTP-loop backend owns its turn/tool loop in-process and has no warm
-        // process, so foreground questions and inline delegated tasks suspend the
-        // turn rather than inline-waiting. The blocking handlers key off this flag.
         handle.owns_turn_loop = true;
         if let Err(error) = orch
             .process_state
@@ -372,9 +302,6 @@ fn run_http_turn<A: WireAdapter>(
     let wire_model = adapter.wire_model(&model);
     let conversation = adapter.build_conversation(orch, &config, &session_id, &system_prompt)?;
     let context_window = adapter.context_window(orch, &model);
-    // The window this turn is fitted to, which for a served route can be
-    // smaller than the catalog's; a read in this session is sized by it
-    // (`backends::tool_result_delivery_bytes_for_run`).
     if let Some(window) = context_window {
         orch.process_state
             .set_reported_context_window(&config.run_id, window);
@@ -408,8 +335,6 @@ fn run_http_turn<A: WireAdapter>(
     turn.run()
 }
 
-/// Catch both loop and success-finalization panics, preserving the former
-/// worker's failure boundary while the loop itself only reports an exit.
 fn drive_http_turn(
     orch: &Orchestrator,
     run_id: &str,
@@ -432,7 +357,6 @@ fn drive_http_turn(
     apply_owned_turn_outcome(orch, run_id, session_id, backend_name, failure);
 }
 
-/// Extract a human-readable message from a caught panic payload.
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = panic.downcast_ref::<&str>() {
         (*s).to_string()
@@ -443,11 +367,6 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Push a context-token snapshot to the frontend so the live occupancy gauge
-/// (the radial context dial) updates during the turn, mirroring the Claude and
-/// Codex backends. Fires once per generation when usage is reported, keyed on the
-/// durable session id and carrying the model's real catalog window so the dial
-/// renders its ring rather than a bare token count.
 fn emit_context_snapshot(
     orch: &Orchestrator,
     run_id: &str,
@@ -468,9 +387,6 @@ fn emit_context_snapshot(
     ));
 }
 
-/// One generation's occupancy, read from the same event columns a transcript
-/// stores and through the same calculation the persisted dial uses, so the live
-/// and reloaded dials cannot disagree.
 fn context_state(
     run_id: &str,
     session_id: &str,

@@ -87,8 +87,6 @@ fn codex_mcp_elicitation_preflight_response(
     Ok(Some(response))
 }
 
-/// Every agent holds exactly the three Cairn verbs; a tool the operator
-/// allowed for this run's session ("Allow for Session") is approved too.
 fn codex_mcp_tool_is_allowed(
     orch: &Orchestrator,
     session_id: Option<&str>,
@@ -237,8 +235,7 @@ fn request_codex_permission(
     tool_input: &Value,
     allow_accept_for_session: bool,
 ) -> Result<Value, String> {
-    // Intrinsic prefixing (CAIRN-2210): inherit the owning run's scope so a team
-    // codex permission_request routes back to the replica via routing_db_for_id.
+    // WHY: The owning run's scope routes team permission requests back to the synced replica.
     let request_id = cairn_common::ids::mint_child(run_id);
     let now = chrono::Utc::now().timestamp() as i32;
     let tool_input_json = serde_json::to_string(tool_input).unwrap_or_default();
@@ -391,8 +388,6 @@ mod tests {
         resolve_permission_request, PermissionAnswer, PermissionDecision, PermissionScope,
     };
 
-    /// A tool the operator allowed for one session is auto-accepted for that
-    /// session's runs only.
     #[tokio::test]
     async fn a_tool_allowed_for_one_session_is_not_allowed_for_another() {
         let orch = test_orchestrator().await;

@@ -7,21 +7,6 @@ use std::sync::Arc;
 
 const RESUME_FALLBACK_TRANSCRIPT_CHARS: usize = 24_000;
 
-// Codex's `baseInstructions` and `developerInstructions` payloads are derived by
-// slicing the assembled prompt segments in `backend_impl` (via
-// `base_instructions_from_segments` / `developer_instructions_from_segments`),
-// so sent bytes equal the persisted `system:prompt` segments by construction.
-
-/// The opening text for a thread rebuilt because Codex no longer has the one
-/// the session starts from: the transcript of the Cairn session that thread
-/// belonged to, then the latest message. A resume's thread is its own
-/// session's; a fork's is its parent session's, whose thread it forks.
-///
-/// The transcript is the job's active history, never its audit record: a
-/// message the operator replaced, and everything its exchange produced, is
-/// absent. A replacement that kept the provider thread rewound it into a new
-/// Cairn session, so that thread also holds the retained prefix of the sessions
-/// it replaced; those are followed back through the installed replacements.
 pub(super) fn build_resume_fallback_prompt(
     run_db: &Arc<LocalDb>,
     start: &SessionStart,
@@ -53,8 +38,6 @@ pub(super) fn build_resume_fallback_prompt(
     ))
 }
 
-/// The active-history rows of `session_id` and of the sessions installed
-/// replacements succeeded it from, in canonical source order.
 async fn thread_transcript_rows(
     db: &LocalDb,
     session_id: &str,
@@ -102,7 +85,6 @@ async fn thread_transcript_rows(
         .collect())
 }
 
-/// The session `session_id` continues from.
 fn parent_session(run_db: &Arc<LocalDb>, session_id: &str) -> Option<String> {
     let db = run_db.clone();
     let session_id = session_id.to_string();
@@ -120,9 +102,6 @@ fn parent_session(run_db: &Arc<LocalDb>, session_id: &str) -> Option<String> {
     .flatten()
 }
 
-/// Wrap a prior-session transcript and the latest reply into the fresh-thread
-/// fallback prompt. Pure so the ordering invariant (prior context precedes the
-/// latest message) is unit-testable without a database.
 fn format_resume_fallback_prompt(transcript: &str, latest_user_message: &str) -> String {
     format!(
         "The previous Codex thread could not be resumed, so you are continuing from a transcript snapshot instead.\n\n\
@@ -154,15 +133,11 @@ mod tests {
 
     #[test]
     fn resume_fallback_prompt_includes_prior_context_and_latest_reply() {
-        // The fresh-thread fallback must carry prior user and assistant context
-        // plus the latest reply, in that order — not just system instructions
-        // (CAIRN-2598).
         let transcript = "User: earlier question\nAssistant: earlier answer";
         let prompt = format_resume_fallback_prompt(transcript, "the new reply");
         assert!(prompt.contains("earlier question"));
         assert!(prompt.contains("earlier answer"));
         assert!(prompt.contains("the new reply"));
-        // Prior transcript precedes the latest reply.
         assert!(prompt.find("earlier answer").unwrap() < prompt.find("the new reply").unwrap());
     }
 

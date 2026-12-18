@@ -1,32 +1,14 @@
-//! The host's half of Codex home retention
-//! (`cairn_models::session::codex::retention`): Cairn's record of when the
-//! session bound to each Codex thread was last active, and the schedule passes
-//! run on. Only Cairn's own home, `~/.cairn/codex`, is pruned; the user's
-//! `~/.codex` is never opened.
-
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_models::session::codex::retention::{RetentionReport, RetentionStop};
 use std::time::Duration;
 
-/// How long one pass may spend deleting. Codex's `thread/delete` rescans every
-/// rollout's header, about two seconds a thread on a home of 9,500 rollouts,
-/// so a large backlog is worked off over several passes, each cheaper than the
-/// last.
 pub(crate) const PASS_BUDGET: Duration = Duration::from_secs(10 * 60);
 
-/// The wait after a pass its budget cut short.
 pub(crate) const BACKLOG_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
-/// The wait after a pass that finished: a day of sessions ages past the
-/// window a few dozen threads at a time.
 pub(crate) const STEADY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// Every Codex thread a Cairn session is bound to, with the unix seconds the
-/// session was last active: its own last update or close, or its runs' latest
-/// update, a live run counting as `now`. Not filtered by backend: a thread id
-/// is a UUID no other backend's session id shares, and a session that is
-/// counted needlessly only keeps a thread longer.
 pub(crate) async fn thread_activity(db: &LocalDb, now: i64) -> DbResult<Vec<(String, i64)>> {
     db.query_all(
         "SELECT s.backend_id,

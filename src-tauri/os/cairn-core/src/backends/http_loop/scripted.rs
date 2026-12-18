@@ -1,23 +1,4 @@
-//! A scripted provider for driving real owned-loop turns in tests.
-//!
-//! [`ScriptedComplete`] stands in for the facet's HTTP `Complete`: it answers
-//! each generation with the next queued reply and records the request body it
-//! was handed. [`record_turn`] runs one turn through `run_http_turn` against it
-//! and returns every body serialized, which is what the per-provider golden
-//! tests compare.
-//!
-//! Goldens compare text, and the text is exactly what reaches the wire.
-//! `serde_json`'s `preserve_order` feature is enabled in this workspace only
-//! by build scripts (tree-sitter's, Tauri's), and build-dependency features do
-//! not reach runtime code under Cargo's v2 resolver. So every request `Value`
-//! serializes with its keys sorted, here and in a shipped build alike, and the
-//! order a builder inserts keys in is not observable. `serde_json_sorts_keys`
-//! pins that: if the feature ever reaches runtime, it fails, and the goldens
-//! need re-deriving in whatever order the builders then produce.
-//!
-//! Advertised tools are abbreviated to their names. The schemas come from one
-//! shared definition and do not vary per provider; spelling them out in every
-//! golden would bury the shape these tests exist to watch.
+// WHY: Cargo resolver v2 isolates build-dependency features; runtime serde_json sorts golden request keys.
 
 use super::{run_http_turn, Connection, WireAdapter};
 use crate::agent_process::process::RunHandle;
@@ -39,11 +20,8 @@ use std::sync::{Arc, Mutex};
 
 pub(in crate::backends) const RUN_ID: &str = "scripted-run";
 pub(in crate::backends) const SESSION_ID: &str = "scripted-session";
-/// The tool every scripted call names. No verb answers to it, so the loop
-/// rejects it with a fixed message and nothing is dispatched.
 pub(in crate::backends) const UNKNOWN_TOOL: &str = "frobnicate";
 
-/// Answers each generation from a queue and records what was sent.
 pub(in crate::backends) struct ScriptedComplete {
     replies: Mutex<VecDeque<CompletionReply>>,
     bodies: Arc<Mutex<Vec<Value>>>,
@@ -73,8 +51,6 @@ impl Complete for ScriptedComplete {
     }
 }
 
-/// An orchestrator on a migrated temporary database whose every HTTP
-/// generation is answered by `complete`.
 pub(in crate::backends) async fn orchestrator(
     complete: Arc<dyn Complete>,
 ) -> (Orchestrator, tempfile::TempDir) {
@@ -110,8 +86,6 @@ pub(in crate::backends) async fn orchestrator(
     (orch, db_dir)
 }
 
-/// A live run row and a registered owned-loop handle, which is what the
-/// loop's suspend and terminal-tool reads resolve against.
 pub(in crate::backends) async fn prepare_run(orch: &Orchestrator, run_id: &str, session_id: &str) {
     use cairn_db::turso::params;
     let now = chrono::Utc::now().timestamp() as i32;
@@ -149,7 +123,6 @@ pub(in crate::backends) async fn prepare_run(orch: &Orchestrator, run_id: &str, 
         .register(run_id.to_string(), handle);
 }
 
-/// A fresh session saying "hi" to `model`, with no generation knobs set.
 pub(in crate::backends) fn session_config(model: &str) -> SessionConfig {
     SessionConfig {
         run_id: RUN_ID.to_string(),
@@ -192,12 +165,6 @@ pub(in crate::backends) fn session_config(model: &str) -> SessionConfig {
     }
 }
 
-/// Run one turn of the adapter `make_adapter` builds, answered by `replies`,
-/// and return every request body it sent, serialized.
-///
-/// The adapter is built against the scripted orchestrator so a test can
-/// configure it there first (settings, for one). The connection carries a
-/// fixed key rather than resolving a credential, which no test store holds.
 pub(in crate::backends) async fn record_turn<A>(
     config: SessionConfig,
     replies: Vec<CompletionReply>,
@@ -236,9 +203,6 @@ where
     bodies.into_iter().map(abbreviate_tools).collect()
 }
 
-/// Compare recorded bodies with their goldens. A mismatch prints the actual
-/// bodies one per line, unescaped, so they read (and paste back) as `r#"…"#`
-/// literals.
 #[track_caller]
 pub(in crate::backends) fn assert_golden(actual: &[String], expected: &[&str]) {
     if actual
@@ -271,7 +235,6 @@ fn call_ids(count: usize) -> impl Iterator<Item = String> {
     (1..=count).map(|n| format!("call-{n}"))
 }
 
-/// A chat-completions answer.
 pub(in crate::backends) fn chat_text(text: &str) -> CompletionReply {
     let response: ChatResponse = serde_json::from_value(json!({
         "choices": [{"message": {"role": "assistant", "content": text}}],
@@ -281,7 +244,6 @@ pub(in crate::backends) fn chat_text(text: &str) -> CompletionReply {
     CompletionReply::Chat(response)
 }
 
-/// An Anthropic Messages answer.
 pub(in crate::backends) fn messages_text(text: &str) -> CompletionReply {
     let response: MessagesResponse = serde_json::from_value(json!({
         "content": [{"type": "text", "text": text}],
@@ -291,7 +253,6 @@ pub(in crate::backends) fn messages_text(text: &str) -> CompletionReply {
     CompletionReply::Messages(response)
 }
 
-/// An Anthropic Messages generation making `count` calls to [`UNKNOWN_TOOL`].
 pub(in crate::backends) fn messages_tool_uses(count: usize) -> CompletionReply {
     let uses: Vec<Value> = call_ids(count)
         .map(|id| json!({"type": "tool_use", "id": id, "name": UNKNOWN_TOOL, "input": {}}))

@@ -44,9 +44,6 @@ fn home_relative_tool_targets_pass_through_to_live_host_resolution() {
 
 #[test]
 fn collapse_envelope_text_extracts_run_text_and_drops_images() {
-    // The OpenAI tool-message format is text-only, so the run/read envelope
-    // collapses to its text on the HTTP-loop edge; image blocks are dropped
-    // (they cannot ride a chat-completions tool result).
     let envelope = cairn_common::read::RunBatchEnvelope {
         text: "=== look ===\nAX tree".to_string(),
         images: vec![cairn_common::read::ImageBlock::inline("image/png", "b64")],
@@ -132,16 +129,11 @@ fn tool_call_usage_recorded_only_when_not_streamed() {
     }))
     .unwrap();
 
-    // Non-streamed pure tool-call response: no streamed assistant event
-    // carried this generation's usage, so its tokens must be recorded on the
-    // tool-call event or they vanish from the breakdown.
     let recorded = tool_call_usage(false, Some(&usage)).expect("usage recorded");
     let counts = recorded.token_counts();
     assert_eq!(counts.input, Some(100));
     assert_eq!(counts.output, Some(50));
 
-    // Streamed: the usage already landed on the finalized streamed assistant
-    // event, so recording it again here would double-count.
     assert!(tool_call_usage(true, Some(&usage)).is_none());
 }
 
@@ -159,9 +151,6 @@ fn usage_parses_inline_cost() {
     assert_eq!(usage.token_counts().thinking, Some(20));
 }
 
-/// The loop hands every result back to the model, so every verb it dispatches
-/// is stamped model-facing; a missing stamp would leave the run's queued
-/// steers undelivered until the turn ends.
 #[test]
 fn every_verb_the_loop_dispatches_is_stamped_model_facing() {
     let call = tool_call("read", "{}");
@@ -219,9 +208,6 @@ fn prepare_tool_call_rejects_unknown_name_without_crashing() {
 
 #[test]
 fn prepare_tool_call_unrecoverable_args_reject_not_crash() {
-    // The CAIRN-1784 failure shape: a large write whose JSON was truncated
-    // mid-stream after a key/colon (unrecoverable). It must become a
-    // tool-result error, never a propagated Err that crashes the run.
     let call = tool_call("write", r#"{"changes": [{"target": "file:x", "mode":"#);
     match prepare_tool_call(&call, false) {
         PreparedCall::Reject(output) => {
@@ -234,9 +220,6 @@ fn prepare_tool_call_unrecoverable_args_reject_not_crash() {
 
 #[test]
 fn prepare_tool_call_rejects_truncation_balanced_write() {
-    // Truncation mid-string in a write balances into valid JSON with
-    // shortened content. Dispatching it would write a partial file, so it
-    // must be refused and surfaced as a retry instead.
     let call = tool_call(
         "write",
         r#"{"changes": [{"target": "file:x", "content": "partial body"#,
@@ -254,7 +237,6 @@ fn prepare_tool_call_rejects_truncation_balanced_write() {
 
 #[test]
 fn prepare_tool_call_rejects_truncation_balanced_run() {
-    // A truncated shell command must not run partially (a half-formed `rm`).
     let call = tool_call("run", r#"{"command": "echo hello"#);
     assert!(matches!(
         prepare_tool_call(&call, false),
@@ -264,8 +246,6 @@ fn prepare_tool_call_rejects_truncation_balanced_run() {
 
 #[test]
 fn prepare_tool_call_allows_truncation_balanced_read() {
-    // read is non-destructive: a recovered partial is acceptable rather than
-    // forcing a retry round-trip.
     let call = tool_call("read", r#"{"paths": ["file:a", "file:b"#);
     match prepare_tool_call(&call, false) {
         PreparedCall::Dispatch {
@@ -282,9 +262,6 @@ fn prepare_tool_call_allows_truncation_balanced_read() {
 
 #[test]
 fn prepare_tool_call_rejects_length_capped_write_even_when_valid() {
-    // finish_reason "length" => the generation was cut off. Even though this
-    // write's JSON parses cleanly, the cutoff may have dropped later changes,
-    // so a side-effecting call is refused.
     let call = tool_call(
         "write",
         r#"{"changes": [{"target": "file:x", "mode": "delete"}]}"#,
@@ -293,7 +270,6 @@ fn prepare_tool_call_rejects_length_capped_write_even_when_valid() {
         prepare_tool_call(&call, true),
         PreparedCall::Reject(_)
     ));
-    // The same call dispatches when the generation finished normally.
     assert!(matches!(
         prepare_tool_call(&call, false),
         PreparedCall::Dispatch { .. }
@@ -302,8 +278,6 @@ fn prepare_tool_call_rejects_length_capped_write_even_when_valid() {
 
 #[test]
 fn prepare_tool_call_allows_length_capped_read() {
-    // A length cutoff on a read is harmless: dispatch the (possibly partial)
-    // read rather than forcing a retry.
     let call = tool_call("read", r#"{"paths": ["file:a"]}"#);
     assert!(matches!(
         prepare_tool_call(&call, true),
@@ -313,9 +287,6 @@ fn prepare_tool_call_allows_length_capped_read() {
 
 #[test]
 fn prepare_tool_call_unrecoverable_truncated_gives_split_guidance() {
-    // Unrepairable JSON that was ALSO cut off at the output-token cap
-    // (suspected_truncated) gets the truncation-specific message that tells
-    // the model to split the call, not the generic invalid-JSON message.
     let call = tool_call("write", r#"{"changes": [{"target": "file:x", "mode":"#);
     match prepare_tool_call(&call, true) {
         PreparedCall::Reject(_) => {}
@@ -325,15 +296,6 @@ fn prepare_tool_call_unrecoverable_truncated_gives_split_guidance() {
     }
 }
 
-/// End-to-end storage contract for a streamed reasoning-plus-tool-call turn,
-/// reproducing exactly what `run_http_turn` does on the streaming branch:
-/// the streamed reasoning lands as one finalized assistant event (sequence
-/// S), and the tool call lands as a SEPARATE assistant event carrying
-/// `tool_uses` at the next sequence (S+1). Both must survive and be returned
-/// by the session's transcript load (`list_events_for_session`), so
-/// the read renders alongside the reasoning — the transcript bug (CAIRN-1909)
-/// is reasoning surfacing while the tool call vanishes. The neutral persist
-/// layer takes the adapter's backend key explicitly (here `"openrouter"`).
 #[tokio::test]
 async fn streamed_reasoning_then_tool_call_persists_both_events() {
     use crate::orchestrator::OrchestratorBuilder;
@@ -379,8 +341,6 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
         .await
         .unwrap();
 
-    // Sequence S: the streamed reasoning event, finalized exactly as the live
-    // SSE reader does (open stream, append thinking deltas, finalize).
     use cairn_models::wire::stream::{StreamSink, StreamSummary};
     let mut sink = TranscriptSink::new(
         &orch,
@@ -403,7 +363,6 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
     })
     .unwrap();
 
-    // Sequence S+1: the tool-call assistant event (empty text, tool_uses set).
     let read_call = TurnToolCall {
         id: "call-read-1".to_string(),
         name: "read".to_string(),
@@ -425,7 +384,6 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
     )
     .unwrap();
 
-    // Sequence S+2: the tool result.
     store_tool_result(
         &orch,
         &orch.db.local,
@@ -443,7 +401,6 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
     )
     .unwrap();
 
-    // Load the session's stored transcript in transcript order.
     let events =
         crate::runs::queries::list_events_for_session(orch.db.local.clone(), "session-1").unwrap();
     let parsed: Vec<TranscriptEvent> = events
@@ -451,7 +408,6 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
         .map(|event| serde_json::from_str(&event.data).unwrap())
         .collect();
 
-    // Reasoning surfaces (the part the user already sees).
     assert!(
         parsed.iter().any(|event| event.thinking.is_some()),
         "streamed reasoning event must persist"
@@ -470,7 +426,6 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
         cairn_models::wire::replay::stored_reasoning_details(&replay).unwrap()[0]["data"],
         "opaque-signature"
     );
-    // The tool call must ALSO surface, carrying tool_uses for the read.
     let tool_call = parsed.iter().find(|event| {
         event
             .tool_uses
@@ -485,7 +440,6 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
     assert_eq!(uses.len(), 1);
     assert_eq!(uses[0].id, "call-read-1");
     assert_eq!(uses[0].input["paths"][0], "file:src/lib.rs");
-    // And its result is matchable by tool_use_id for the renderer's pairing.
     assert!(
         parsed
             .iter()
@@ -494,16 +448,6 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
     );
 }
 
-// ===========================================================================
-// Seam tests: drive `run_http_turn` against a scripted provider whose replies
-// arm the loop's boundaries, proving the owned loop drives tool iterations,
-// suspend, terminal-tool, cancellation, and budget finalization end to end.
-// ===========================================================================
-
-/// Golden: what one owned-loop turn writes for each protocol family's usage,
-/// as the event token and cost columns and the stored `raw` payload. Every
-/// writer that takes a usage is driven, so a change to how usage is read can
-/// only land if what is stored stays byte-for-byte the same.
 #[tokio::test]
 async fn each_familys_usage_persists_as_its_golden() {
     use crate::orchestrator::OrchestratorBuilder;
@@ -678,8 +622,6 @@ async fn each_familys_usage_persists_as_its_golden() {
 
 #[test]
 fn live_context_occupancy_counts_every_prompt_part() {
-    // 40 uncached, 128 read from cache, 64 written to it, 25 out. The writes are
-    // part of the prompt the model saw, so the dial must count them.
     let usage = TurnUsage::from_anthropic(Some(40), Some(25), Some(128), Some(64), None);
     let state = super::context_state(
         "run",

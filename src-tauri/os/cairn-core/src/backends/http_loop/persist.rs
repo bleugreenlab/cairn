@@ -1,9 +1,3 @@
-//! Neutral transcript persistence for the HTTP turn loop: open/append/finalize a
-//! streaming assistant event, and store assistant messages, tool-call events,
-//! tool results, and the terminal success result as transcript events. Every
-//! writer takes the adapter's `backend_key` so the stored `raw` payload carries
-//! the right backend tag (de-wired from the old hardcoded OpenRouter constant).
-
 use super::repair;
 use super::tools::render_tool_result;
 use super::{HttpUsageExt, TurnToolCall, TurnUsage};
@@ -126,8 +120,6 @@ impl AssistantStreamState {
             event_type: "assistant".to_string(),
             session_id: Some(session_id.to_string()),
             parent_tool_use_id: None,
-            // None on an empty body so a reasoning-only turn (think then call a
-            // tool) yields a valid thinking-only event instead of content: "".
             content: if text.is_empty() { None } else { Some(text) },
             thinking: (!thinking.is_empty()).then_some(thinking),
             tool_name: None,
@@ -260,15 +252,7 @@ fn single_tool_summary(tool_uses: &[ToolUseInfo]) -> (Option<String>, Option<Val
     }
 }
 
-/// The usage to record on a non-streamed tool-call assistant event.
-///
-/// When the generation's content or reasoning streamed, its usage already landed
-/// on the finalized streamed assistant event (`AssistantStreamState::finalize`),
-/// so attaching it again here would double-count in the token rollup. A
-/// non-streamed tool-call response (no content/reasoning deltas, so no stream was
-/// opened) has no other assistant event for that generation, so its tokens must
-/// be recorded on this event or they are dropped from the usage breakdown even
-/// though the generation's cost is still counted on the cumulative result event.
+// WHY: Stream finalization already records usage; an unstreamed tool generation has no other event to carry it.
 #[cfg(test)]
 pub(super) use cairn_models::turn::tool_call_usage;
 
@@ -318,8 +302,7 @@ pub(super) fn store_assistant_tool_call(
                 "generationId": generation_id,
                 "model": model,
                 "usage": usage,
-                // Replayed verbatim on resume so the tool-requesting assistant
-                // message carries its original thinking block before tool_use.
+                // WHY: Messages replay needs the original thinking block before its tool calls.
                 "reasoningDetails": reasoning_details,
             })),
         },
@@ -450,8 +433,6 @@ fn insert_transcript_event(
     Ok(())
 }
 
-/// Binds protocol output to one application run. Opening stays lazy: a tool-only
-/// generation creates no live text stream.
 pub(in crate::backends) struct TranscriptSink<'a> {
     orch: &'a Orchestrator,
     run_db: Arc<LocalDb>,

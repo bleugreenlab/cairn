@@ -1,9 +1,3 @@
-//! Codex CLI backend implementation.
-//!
-//! Communicates with `codex app-server` over stdio using JSON-RPC.
-//! Cairn starts or resumes a Codex thread, starts turns against that thread,
-//! and translates app-server notifications into Cairn transcript events.
-
 mod backend_impl;
 pub(crate) use backend_impl::{
     codex_image_transport, discover_catalog_blocking, reattach_pooled_session, AttemptGate,
@@ -25,7 +19,6 @@ pub use cairn_models::codex::tokens::{codex_account_identity, CodexAccountIdenti
 
 pub(super) const CODEX_BACKEND_NAME: &str = "Codex";
 
-/// Refusal shown only when no Codex credential is configured.
 pub(crate) const NO_CODEX_CREDENTIAL: &str = "No ChatGPT account is configured. Sign in to a ChatGPT account, or add an OpenAI API key, in Settings → Providers.";
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -43,23 +36,17 @@ use crate::execution::jobs::{GoalIntent, GoalReactivation, GoalReconciliation, J
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GoalPauseCause {
     Paused(GoalPause),
-    /// The operator turned the job's goal off.
     OperatorOff,
-    /// The provider reports Paused and Cairn holds no typed claim.
     Unattributed,
     Complete,
 }
 
-/// What a live Codex thread's goal looks like right now: the provider's status
-/// and Cairn's claim on why it is paused.
 #[derive(Debug, PartialEq, Eq)]
 pub struct GoalObservation {
     pub status: goal::GoalStatus,
     pub claim: Option<GoalPause>,
 }
 
-/// Read a live thread's goal and claim without changing either. `None` when the
-/// session is not a Codex app-server thread or its thread carries no goal.
 pub(crate) fn inspect_app_server_goal(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
     claim: &GoalPauseClaim,
@@ -76,9 +63,6 @@ pub(crate) fn inspect_app_server_goal(
     }))
 }
 
-/// The operator's goal intent outlives every process: a job whose goal is
-/// turned off opens its thread paused, before its first turn can end and let
-/// Codex continue on its own.
 pub(crate) fn apply_goal_intent_at_launch(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
@@ -95,9 +79,6 @@ pub(crate) fn apply_goal_intent_at_launch(
     Ok(())
 }
 
-/// Pause a freshly opened thread's goal before its first turn starts. The pause
-/// needs no claim: the durable intent is what keeps every release path from
-/// lifting it.
 fn pause_goal_before_first_turn(
     control: &mut dyn crate::agent_process::process::SessionControl,
 ) -> Result<(), String> {
@@ -130,19 +111,9 @@ pub(crate) enum GoalReactivationResult {
         cause: GoalPauseCause,
     },
     Active,
-    /// The lift was authorized but Codex did not apply the activation after
-    /// the message was delivered. Not a refusal: the claim stays for the next
-    /// delivery to lift.
     ActivationFailed,
 }
 
-/// The provider owns status; Cairn owns the authorization to lift a pause, and
-/// the operator's durable intent decides whether any lift is allowed at all.
-/// Callers hold stdin and the process-scoped claim throughout this operation.
-///
-/// A delivered message never changes the intent, so with the goal turned off
-/// this keeps (or makes) the goal paused whatever arrived: the message still
-/// runs its own turn, and the goal just does not continue past it.
 pub(crate) fn reactivate_app_server_goal(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
     claim: &mut GoalPauseClaim,
@@ -162,21 +133,7 @@ pub(crate) fn reactivate_app_server_goal(
     }
 }
 
-/// Deliver `input` and, when the pause may be lifted, activate the goal only
-/// after the delivered message's turn has started, all under one hold of the
-/// control and claim.
-///
-/// Codex starts a goal turn as soon as a goal is set active on an idle thread,
-/// and answers `thread/goal/set` before that start. Activating first therefore
-/// races the delivery's `turn/start`: when the goal turn wins, the message is
-/// steered into it instead of opening its own turn. Activated while the
-/// delivered turn runs, the goal continues only when that turn ends
-/// (`a_goal_set_active_mid_turn_starts_no_second_turn` in the Codex contract).
-///
-/// A failed send activates nothing and leaves the claim as it was. A failed
-/// activation after a successful send is not an error, because the message is
-/// delivered: it answers [`GoalReactivationResult::ActivationFailed`], and the
-/// pause stays, its claim intact, for the next delivery to lift.
+// WHY: Activating an idle goal can start its turn before the delivery claims its own.
 pub(crate) fn deliver_and_reactivate_app_server_goal(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
     claim: &mut GoalPauseClaim,
@@ -218,24 +175,16 @@ pub(crate) fn deliver_and_reactivate_app_server_goal(
     )
 }
 
-/// What a reactivation decided before any activation is sent.
 enum GoalReactivationPlan<'a> {
-    /// Nothing to activate: the goal is absent, active, complete, or stays paused.
     Settled(GoalReactivationResult),
-    /// The pause may be lifted on this authority.
     Lift(LiftAuthority<'a>),
 }
 
 enum LiftAuthority<'a> {
-    /// The durable condition that owns the pause resolved.
     Owned(&'a GoalPauseOwner),
-    /// The job is attested runnable and the pause has no sticky owner.
     Unowned,
 }
 
-/// Decide whether the paused goal may be lifted. Everything short of the
-/// activation happens here, pausing included: a pause never starts a turn, so
-/// it is safe before a delivery.
 fn plan_goal_reactivation<'a>(
     app_stdin: &cairn_models::session::codex::CodexControl,
     claim: &mut GoalPauseClaim,
@@ -283,8 +232,6 @@ fn plan_goal_reactivation<'a>(
     }
 }
 
-/// Activate the goal and spend the claim that authorized it. The claim clears
-/// only once the provider acknowledges the activation.
 fn apply_goal_lift(
     app_stdin: &cairn_models::session::codex::CodexControl,
     claim: &mut GoalPauseClaim,
@@ -342,22 +289,15 @@ pub(crate) fn scripted_owned_goal_stdin_for_test(
     (Box::new(stdin), requests, current_turn_id)
 }
 
-/// The one request a [`fake_goal_control_for_test`] provider refuses.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FakeRefusal {
     Nothing,
-    /// A `thread/goal/set` to `paused`.
     Pause,
-    /// A `thread/goal/set` to `active`.
     Activation,
     TurnStart,
 }
 
-/// A Codex control over a provider whose goal starts as `goal` (`None`: the
-/// thread has no goal) and takes every status it is set to, refusing only the
-/// request `refusal` names. A `turn/start` answers with `delivered_turn`.
-/// Every request is recorded.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn fake_goal_control_for_test(
     goal: Option<&'static str>,
@@ -637,12 +577,7 @@ pub(crate) fn scripted_user_stop_stdin_for_test(
     (Box::new(stdin), requests, current_turn_id)
 }
 
-/// Pause a native goal and interrupt its live turn as one stdin-serialized action.
-///
-/// Codex evaluates goal continuation when the interrupted turn becomes idle. The
-/// goal therefore has to become non-continuing before `turn/interrupt` is sent;
-/// issuing the two requests through separate stdin acquisitions leaves room for
-/// another admitted message to reactivate the goal between them.
+// WHY: An interrupted turn can immediately continue its goal; serialize the pause before the interrupt.
 pub(crate) fn pause_goal_and_interrupt_app_server_turn(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
     claim: &mut GoalPauseClaim,
@@ -756,8 +691,6 @@ pub(crate) fn scripted_active_stdin_for_test(
     (Box::new(stdin), requests, current_turn_id)
 }
 
-/// Whether a Codex app-server thread is still serving `provider_turn_id`;
-/// `None` for a control that is not a Codex app-server's and so cannot say.
 pub(crate) fn app_server_serves_turn(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
     provider_turn_id: &str,
@@ -771,15 +704,7 @@ pub(crate) fn app_server_serves_turn(
     app_stdin.serves_turn(provider_turn_id).map(Some)
 }
 
-/// Reconcile the thread's goal with its authoritative job state, if it has a goal.
-///
-/// An objective-less `thread/goal/set` is an *update*: the app-server rejects
-/// it outright when the thread carries no goal. Goal-lessness is a supported
-/// state, not a fault -- a standing project thread has its goal cleared on
-/// purpose, and an ephemeral call never gets one -- so a thread without a goal
-/// is simply nothing to steer. Reporting an error here would take the caller
-/// down with it: message delivery, durable-wait suspension, turn-end
-/// reconciliation, and watchdog recovery all gate on this result.
+// WHY: Codex rejects objective-less status updates when no goal exists.
 pub(crate) fn reconcile_app_server_goal(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
     claim: &mut GoalPauseClaim,
@@ -810,11 +735,6 @@ pub(crate) fn reconcile_app_server_goal(
     }
 }
 
-/// The provider state changed while Cairn establishes a durable suspension.
-///
-/// The prior status is intentionally opaque outside this backend. In particular,
-/// rollback must restore blocked, limited, or already-paused goals exactly
-/// rather than assuming every live call began with an active goal.
 pub(crate) struct DurableGoalPause {
     previous_status: Option<goal::GoalStatus>,
     previous_claim: Option<GoalPause>,
@@ -837,9 +757,6 @@ fn pause_goal(
     Ok(())
 }
 
-/// Pause a native goal because the turn ends at its next tool boundary. The
-/// pause lands while the turn still runs, so the provider's own turn end finds
-/// nothing to continue; the boundary's interrupt is what ends the turn.
 pub(crate) fn pause_app_server_goal_for_handoff(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
     claim: &mut GoalPauseClaim,
@@ -866,8 +783,6 @@ pub(crate) fn pause_app_server_goal_for_durable_wait(
         return Ok(None);
     };
     let previous_status = app_stdin.get_goal()?.map(|goal| goal.status);
-    // Snapshot absence honestly: rollback restores an unattributed pause, whose
-    // recovery requires job admission, rather than inventing a sticky hold.
     let previous_claim = claim.inspect();
     if let Some(status) = previous_status.filter(|status| {
         !matches!(
@@ -877,8 +792,6 @@ pub(crate) fn pause_app_server_goal_for_durable_wait(
     }) {
         if let Err(error) = set_goal_status(app_stdin, goal::GoalStatus::Paused) {
             if let Err(rollback_error) = restore_nonterminal_goal_status(app_stdin, status) {
-                // An uncertain provider write must not leave a wait claim that
-                // nothing will ever resolve; only the job's next admission lifts this.
                 claim.stake(PauseIntent::Stake(GoalPause::Interrupted));
                 return Err(format!(
                     "{error}; native goal rollback also failed: {rollback_error}"
@@ -905,7 +818,6 @@ pub(crate) fn restore_app_server_goal_after_failed_durable_wait(
     let Some(pause) = pause else {
         return Ok(());
     };
-    // A later Stop or park owns both state and rollback now.
     if claim.inspect() != pause.staked_claim {
         return Ok(());
     }
@@ -933,7 +845,6 @@ pub(crate) fn restore_app_server_goal_after_failed_durable_wait(
     Ok(())
 }
 
-/// Failed writes and bookkeeping must not overwrite completion observed meanwhile.
 fn restore_nonterminal_goal_status(
     app_stdin: &cairn_models::session::codex::CodexControl,
     status: goal::GoalStatus,
@@ -957,8 +868,6 @@ fn set_goal_status(
             "Codex goal status update was not acknowledged: requested {status:?}, received {:?}",
             updated.status
         )),
-        // Ask the thread itself rather than matching the rejection text: a
-        // goal that is genuinely absent is a no-op, anything else is real.
         Err(error) => match app_stdin.get_goal() {
             Ok(None) => Ok(()),
             _ => Err(error),
@@ -966,8 +875,6 @@ fn set_goal_status(
     }
 }
 
-/// Deliver a warm message the way message delivery does: through the
-/// session's control.
 #[cfg(test)]
 fn send_app_server_user_message(
     control: &mut dyn crate::agent_process::process::SessionControl,
@@ -1058,9 +965,6 @@ mod goal_status_tests {
         (Box::new(stdin), requests)
     }
 
-    /// A standing project thread has its goal cleared on purpose. Both queued
-    /// user messages and review/attention pushes resume through the same warm
-    /// message boundary, so neither may stop after the rejected status steer.
     #[test]
     fn goal_less_thread_delivers_queued_message_and_review_wakes() {
         for (wake, content) in [
@@ -1115,11 +1019,6 @@ mod goal_status_tests {
         );
     }
 
-    /// The order a delivery speaks to Codex. A pause it may lift is lifted
-    /// only after the message's own `turn/start`: activated first, the goal
-    /// would start a turn of its own on the idle thread and take the message
-    /// as a steer. A pause the delivery makes, with the goal turned off, comes
-    /// before the send, since a pause starts nothing.
     #[test]
     fn delivery_lifts_a_paused_goal_only_after_its_turn_starts() {
         use crate::agent_process::process::GoalPauseOwner;
@@ -1329,9 +1228,6 @@ mod goal_status_tests {
         }
     }
 
-    /// With the goal turned off, a delivery pauses a goal that is somehow still
-    /// active, and a resolved wait spends its claim instead of activating, so
-    /// turning the goal back on later does not wait on it forever.
     #[test]
     fn operator_off_pauses_an_active_goal_and_spends_a_resolved_wait() {
         let goal = |status: &str| {
@@ -1517,10 +1413,6 @@ mod goal_status_tests {
     }
 }
 
-/// Cairn's own `CODEX_HOME`, `<cairn home>/codex`, shared by every Codex
-/// process Cairn spawns so the user's `~/.codex` is never read (see
-/// `cairn_models::session::codex::home`). Under the resolved home, so a dev
-/// build keeps its Codex state out of the production home.
 pub(crate) fn cairn_codex_home() -> std::path::PathBuf {
     cairn_common::paths::cairn_home().join("codex")
 }

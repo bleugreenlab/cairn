@@ -1,4 +1,3 @@
-//! Credential refresh and loss policy for the session-owned pool.
 use crate::orchestrator::Orchestrator;
 use cairn_models::codex::app_server::AppServerClient;
 use cairn_models::codex::token_requests::{standing_refusal_notice, token_request_reply};
@@ -36,10 +35,6 @@ impl PoolHost for CorePoolHost {
             .run_bearers
             .revoke_pool(server_id, "closed (pooled Codex server exited)");
     }
-    /// The server stays charged until its process is confirmed gone: reaped
-    /// here, or found gone (or its pid reused) by its recorded start token.
-    /// A process that could not be confirmed gone keeps its row open for the
-    /// next boot's orphan reconciliation.
     fn server_exited(&self, server_id: &str, reaped: bool) {
         let db = self.orch.db.local.clone();
         let server_id = server_id.to_string();
@@ -75,9 +70,6 @@ impl PoolHost for CorePoolHost {
             cairn_core_base::storage::CODEX_POOL_SERVER_LANE,
         );
     }
-    /// A call on a lost server fails closed, as it always has, so a parked
-    /// workflow await resolves. A session is recovered on a successor, off
-    /// the dispatcher thread that reported the loss.
     fn server_lost(&self, loss: ServerLoss) {
         let (sessions, calls): (Vec<LostAttachment>, Vec<LostAttachment>) = loss
             .attachments
@@ -108,7 +100,6 @@ impl PoolHost for CorePoolHost {
     }
 }
 
-/// A live pooled server for a test to attribute threads to.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -123,8 +114,6 @@ pub mod testing {
         fn server_lost(&self, _loss: ServerLoss) {}
     }
 
-    /// A server on `pools`. Its notification stream stays open, and the server
-    /// with it, while the returned sender lives.
     pub fn live_server(
         pools: &Arc<CodexAppServerPool>,
     ) -> (Arc<PooledAppServer>, crossbeam_channel::Sender<Value>) {
@@ -132,8 +121,6 @@ pub mod testing {
         (server, stream)
     }
 
-    /// A one-shot call attached to `thread` on `server` for `run`, as the
-    /// pooled launch attaches one, tracking `turn`.
     pub fn attach_call(
         server: &Arc<PooledAppServer>,
         thread: &str,
@@ -152,9 +139,6 @@ pub mod testing {
         (Arc::new(attachment), notifications)
     }
 
-    /// [`live_server`], with every request sent to it recorded. It answers
-    /// `thread/unsubscribe` and `thread/goal/get` (no goal) as Codex does and
-    /// every other request with `{}`.
     pub fn recording_server(
         pools: &Arc<CodexAppServerPool>,
     ) -> (

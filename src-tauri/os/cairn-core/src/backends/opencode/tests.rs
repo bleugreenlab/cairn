@@ -7,9 +7,6 @@ use cairn_models::types::catalog::{DiscoveredModel, Modality, ServedVerb, Wire};
 use cairn_models::types::usage::{BillingUnit, Charge};
 use serde_json::json;
 
-/// Shapes taken from the live endpoints on 2026-08-15. The subscription catalog
-/// answers with bare ids; models.dev carries the metadata, including the
-/// per-model SDK package that names the endpoint family serving it.
 const SUBSCRIPTION_BODY: &str = r#"{
   "object": "list",
   "data": [
@@ -92,8 +89,6 @@ fn entry<'a>(catalog: &'a [DiscoveredModel], id: &str) -> &'a DiscoveredModel {
 fn the_subscription_decides_the_line_up_and_its_order() {
     let catalog = catalog();
     let ids: Vec<&str> = catalog.iter().map(|model| model.id.as_str()).collect();
-    // Every id the subscription serves is accounted for, in its order — including
-    // the one models.dev has no entry for.
     assert_eq!(
         ids,
         vec!["glm-5.2", "minimax-m3", "grok-4.5", "hy3-preview"]
@@ -109,14 +104,12 @@ fn a_chat_completions_model_is_offered_with_its_published_metadata() {
     assert_eq!(glm.display_name, "GLM-5.2");
     assert_eq!(glm.description.as_deref(), Some("Z.ai coding model"));
     assert_eq!(glm.context_window, Some(1_000_000));
-    // The effort vocabulary is the model's own, not a ladder Cairn imposes.
     let efforts: Vec<&str> = glm
         .supported_reasoning_efforts
         .iter()
         .map(|effort| effort.reasoning_effort.as_str())
         .collect();
     assert_eq!(efforts, vec!["high", "max"]);
-    // `tools` is load-bearing: an agent run is nothing but tool calls.
     assert!(glm.supported_parameters.contains(&"tools".to_string()));
     assert!(glm
         .supported_parameters
@@ -130,8 +123,6 @@ fn published_price_per_million_becomes_price_per_token() {
         .pricing
         .as_ref()
         .expect("a priced model carries pricing");
-    // $1.40 per million in, $4.40 out, $0.26 cached read — carried per token, and
-    // parseable as a number rather than in scientific notation.
     let price = |charge| -> f64 {
         pricing
             .usd_per(charge, None, BillingUnit::Tokens)
@@ -154,8 +145,6 @@ fn published_price_per_million_becomes_price_per_token() {
 
 #[test]
 fn every_recognized_endpoint_family_is_offered_and_records_how_to_reach_it() {
-    // Cairn speaks all three of Go's families, so each is selectable — and each
-    // carries the protocol that decides which endpoint its session will reach.
     let catalog = catalog();
 
     let glm = entry(&catalog, "glm-5.2");
@@ -164,7 +153,6 @@ fn every_recognized_endpoint_family_is_offered_and_records_how_to_reach_it() {
         glm.serves,
         Some(ServedVerb::conversation(Wire::OpenAiChatCompletions))
     );
-    // models.dev said nothing about this model's modalities.
     assert_eq!(glm.modalities, None);
 
     let minimax = entry(&catalog, "minimax-m3");
@@ -176,8 +164,6 @@ fn every_recognized_endpoint_family_is_offered_and_records_how_to_reach_it() {
     let modalities = minimax.modalities.as_ref().expect("published modalities");
     assert_eq!(modalities.input, vec![Modality::Text, Modality::Image]);
     assert_eq!(modalities.output, vec![Modality::Text]);
-    // Its own published description survives, with no leftover apology about an
-    // endpoint Cairn could not speak.
     assert_eq!(
         minimax.description.as_deref(),
         Some("MiniMax multimodal coding model")
@@ -193,8 +179,6 @@ fn every_recognized_endpoint_family_is_offered_and_records_how_to_reach_it() {
 
 #[test]
 fn the_protocol_survives_a_catalog_round_trip() {
-    // The catalog is persisted and reloaded, so routing tomorrow has to reach
-    // the same endpoint as routing today.
     let minimax = entry(&catalog(), "minimax-m3").clone();
     let json = serde_json::to_string(&minimax).expect("a catalog entry serializes");
     let restored: DiscoveredModel = serde_json::from_str(&json).expect("and deserializes");
@@ -208,26 +192,19 @@ fn the_protocol_survives_a_catalog_round_trip() {
 
 #[test]
 fn a_catalog_entry_written_before_protocols_existed_claims_none() {
-    // Absence must never read as "chat completions": that guess is what sends a
-    // Messages-only model to an endpoint which cannot answer it.
     let legacy = r#"{"id":"x","model":"x","displayName":"X","description":null,
                     "defaultReasoningEffort":null}"#;
     let restored: DiscoveredModel = serde_json::from_str(legacy).expect("legacy entries load");
-    // No per-model claim, and OpenCode Go declares no provider-wide wire.
     assert_eq!(restored.serves, None);
 }
 
 #[test]
 fn an_unrecognized_sdk_package_is_not_assumed_compatible() {
-    // A package Cairn has no mapping for could be any protocol. Guessing
-    // chat/completions would fail in the middle of a session instead of before
-    // one starts, so the model is carried unselectable and says so.
     let ids = vec!["some-future-model".to_string()];
     let published = decode_published_metadata(METADATA_BODY).expect("metadata decodes");
     let catalog = build_catalog(&ids, &published);
 
     assert!(catalog[0].hidden);
-    // Discovery says outright that it serves nothing Cairn has.
     assert_eq!(catalog[0].serves, Some(vec![]));
 }
 
@@ -237,14 +214,11 @@ fn a_subscription_id_with_no_published_metadata_is_accounted_for_not_dropped() {
     let preview = entry(&catalog, "hy3-preview");
     assert!(preview.hidden);
     assert_eq!(preview.context_window, None);
-    // No metadata means no published package, so there is no wire to claim.
     assert_eq!(preview.serves, None);
 }
 
 #[test]
 fn each_family_addresses_its_own_endpoint() {
-    // The three endpoints are the whole reason protocol routing exists; a
-    // transposition here sends a model somewhere that cannot answer it.
     assert_eq!(
         super::http::CHAT_URL,
         "https://opencode.ai/zen/go/v1/chat/completions"
@@ -261,10 +235,6 @@ fn each_family_addresses_its_own_endpoint() {
 
 #[test]
 fn the_messages_endpoint_authenticates_the_way_that_endpoint_actually_requires() {
-    // Verified against the live gateway on 2026-08-16: Go's Messages endpoint
-    // takes Anthropic's own `x-api-key` header and refuses a Bearer token with
-    // "Missing API key", while its other two endpoints take Bearer. Getting this
-    // backwards is a 401 on every Messages turn.
     let messages = super::http::messages_endpoint("secret");
     let header = |endpoint: &[(String, String)], name: &str| {
         endpoint
@@ -277,7 +247,6 @@ fn the_messages_endpoint_authenticates_the_way_that_endpoint_actually_requires()
         Some("secret")
     );
     assert!(header(&messages.headers, "authorization").is_none());
-    // Mandatory on this protocol: omitting it is an upstream 500, not a default.
     assert!(messages.max_output_tokens > 0);
 
     let responses = super::http::responses_endpoint("secret");
@@ -288,7 +257,6 @@ fn the_messages_endpoint_authenticates_the_way_that_endpoint_actually_requires()
     assert!(header(&responses.headers, "x-api-key").is_none());
 }
 
-/// A chat/completions model whose published metadata says it cannot call tools.
 fn toolless_model() -> DiscoveredModel {
     let published = decode_published_metadata(METADATA_BODY).expect("metadata decodes");
     build_catalog(&["toolless-model".to_string()], &published)
@@ -299,9 +267,6 @@ fn toolless_model() -> DiscoveredModel {
 #[test]
 fn a_model_that_cannot_call_tools_stays_available_for_tool_free_completions() {
     let model = toolless_model();
-    // Not hidden: `complete` sends no tools, so this model is genuinely usable
-    // for one-shot completions. Hiding it would take that away in order to
-    // prevent a different mistake.
     assert!(!model.hidden);
     assert_eq!(model.context_window, Some(128_000));
     assert!(!model.supported_parameters.contains(&"tools".to_string()));
@@ -310,9 +275,6 @@ fn a_model_that_cannot_call_tools_stays_available_for_tool_free_completions() {
 
 #[test]
 fn a_model_that_cannot_call_tools_cannot_run_an_agent_session() {
-    // An agent run is nothing but tool calls, so a session started here would
-    // either be refused upstream or complete a turn while unable to act. It
-    // fails before the run starts, saying what to do about it.
     super::session_blocker(&toolless_model(), "toolless-model")
         .expect("a model that cannot call tools cannot run a session");
 }
@@ -329,8 +291,6 @@ fn a_session_on_an_unservable_model_is_refused_with_the_catalogs_own_reason() {
 
 #[test]
 fn a_model_on_a_recognized_family_can_start_a_session() {
-    // Every family Cairn has an adapter for is now runnable, not just the one it
-    // started with.
     let catalog = catalog();
     for model in ["glm-5.2", "minimax-m3", "grok-4.5"] {
         assert!(
@@ -391,7 +351,6 @@ fn config_with(
     }
 }
 
-/// The body of one owned-loop chat generation.
 fn build_body(model: &str, messages: &[ChatMessage], config: &SessionConfig) -> serde_json::Value {
     use crate::backends::http_loop::{Connection, WireAdapter};
     use cairn_models::turn::ProtocolFamily;
@@ -411,8 +370,6 @@ fn a_streamed_turn_asks_for_the_usage_that_meters_the_subscription() {
         &config_with(None, None),
     );
     assert_eq!(body["stream"], json!(true));
-    // Without this an OpenAI-compatible stream reports no token counts at all,
-    // and a dollar-metered subscription has nothing to account against.
     assert_eq!(body["stream_options"]["include_usage"], json!(true));
     assert_eq!(body["tool_choice"], json!("auto"));
     assert!(body["tools"]
@@ -423,8 +380,6 @@ fn a_streamed_turn_asks_for_the_usage_that_meters_the_subscription() {
 
 #[test]
 fn the_configured_effort_reaches_the_provider_as_written() {
-    // Go's models publish different effort vocabularies, so Cairn passes the
-    // configured value through rather than mapping it onto a common ladder.
     let body = build_body(
         "kimi-k3",
         &[ChatMessage::user("hi".to_string())],
@@ -456,8 +411,6 @@ fn the_backend_factory_resolves_the_go_key() {
 
 #[test]
 fn the_shipped_go_cells_seed_every_pool() {
-    // A fresh workspace's ladder is converted from the shipped cells, so Go
-    // must define one for every pool to be selectable in each.
     let grid = cairn_config::legacy_presets::default_grid(None);
     let cells = grid
         .get(OPENCODE_BACKEND_KEY)
@@ -469,9 +422,6 @@ fn the_shipped_go_cells_seed_every_pool() {
 
 #[test]
 fn no_default_preset_points_at_a_region_gated_model() {
-    // DeepSeek's Go models are the cheapest on offer but are served only from
-    // China-hosted infrastructure behind a per-workspace opt-in, so a default
-    // naming one fails for anyone who has not opted in.
     let grid = cairn_config::legacy_presets::default_grid(None);
     for preset in grid[OPENCODE_BACKEND_KEY].values() {
         assert!(
@@ -482,15 +432,12 @@ fn no_default_preset_points_at_a_region_gated_model() {
     }
 }
 
-/// Byte-exact request bodies of OpenCode Go's owned turns, one per protocol
-/// family. See `http_loop::scripted` for how they are recorded.
 mod golden {
     use super::super::adapter::messages_adapter;
     use crate::backends::http_loop::scripted::{
         assert_golden, messages_text, messages_tool_uses, record_turn, session_config,
     };
 
-    /// The second request carries both tool results back.
     #[tokio::test]
     async fn messages_turn_with_two_tool_calls() {
         let bodies = record_turn(
@@ -499,9 +446,6 @@ mod golden {
             |_| messages_adapter(),
         )
         .await;
-        // Both results answer one assistant turn, so they share one user
-        // message: the shape replay rebuilds, and the only one the protocol
-        // accepts (it rejects adjacent user messages).
         assert_golden(
             &bodies,
             &[
@@ -512,12 +456,6 @@ mod golden {
     }
 }
 
-/// Golden: what the responses journal records (`response_invocations` input,
-/// output, and cost, which `list_response_history` returns as `inputTokens`,
-/// `outputTokens`, and `cost`) for a one-shot completion over each family, and
-/// for a CLI one-shot. These are the completion paths that read a provider's
-/// usage into the journal, so the numbers must survive any change to how usage
-/// is read.
 #[test]
 fn each_familys_one_shot_usage_journals_as_its_golden() {
     use super::{complete_chat, complete_messages, complete_responses};
@@ -554,7 +492,6 @@ fn each_familys_one_shot_usage_journals_as_its_golden() {
             requirements: Default::default(),
         }
     }
-    // Read the outcome the way the responses journal does.
     fn journal(case: &str, outcome: &CompletionOutcome) -> serde_json::Value {
         use cairn_models::types::usage::{BillingUnit, Charge};
         json!({
@@ -652,8 +589,6 @@ fn each_familys_one_shot_usage_journals_as_its_golden() {
         )
         .unwrap(),
     ));
-    // A CLI one-shot: the facet's neutral usage, the Claude CLI's cache reads
-    // and writes folded into the prompt.
     let cli = TurnUsage::from_anthropic(Some(12), Some(5), Some(900), Some(100), None);
     let usage = cairn_models::usage::metered(&cli).with_cost(None);
     golden.push(journal(
@@ -678,8 +613,6 @@ fn each_familys_one_shot_usage_journals_as_its_golden() {
     );
 }
 
-/// A one-shot carries the caller's effort in each family's own spelling, and
-/// never under the option's camelCase name.
 #[test]
 fn a_one_shot_maps_the_effort_onto_each_familys_own_knob() {
     use super::{complete_chat, complete_messages, complete_responses};
@@ -772,7 +705,6 @@ fn a_one_shot_maps_the_effort_onto_each_familys_own_knob() {
     complete_messages(&messages, "key", request("minimax-m3"), started).unwrap();
     let body = sent(messages);
     no_camel_case(&body);
-    // Messages takes a thinking budget, not an effort word, and none is invented.
     assert!(body.get("thinking").is_none(), "{body}");
     assert_eq!(body["system"][0]["text"], json!("Be brief."));
     assert_eq!(body["messages"][1]["role"], json!("assistant"));

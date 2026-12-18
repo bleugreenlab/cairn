@@ -53,17 +53,9 @@ fn admit_native_goal_turn(
     let session_id =
         session_id.ok_or_else(|| "native Codex goal turn has no Cairn session".to_string())?;
     let Some(job_id) = goal_job_id_for_run(db, run_id)? else {
-        // Project-level chats intentionally have no job and no provider goal.
-        // Their ordinary turn/started notification belongs to the existing
-        // nodeless lifecycle and must not be admitted as a goal successor.
         return Ok(None);
     };
-    // A goal continuation can start before its predecessor's turn-end tail has
-    // recomputed the job. When the admission below would decide on that
-    // status (an ordinary turn end, not a handoff or a Stop), wait for the
-    // job's lane first, outside launch authority: the tail's own steps take
-    // that lock. Only this reader settles its turns, so no tail can begin for
-    // this predecessor while it waits here.
+    // WHY: The turn-end tail itself takes launch authority, so wait outside that lock.
     if crate::execution::jobs::goal_admission_reads_job_status(
         db.clone(),
         &job_id,
@@ -79,11 +71,6 @@ fn admit_native_goal_turn(
                 if wait.settled { "settled" } else { "unsettled" },
                 wait.waited.as_micros(),
             );
-            // The wait lasts through the tail's retries, so a tail still
-            // unfinished here is out of them or panicked: the steps that write
-            // what this admission decides on (the recompute, and the
-            // follow-ups that fail or block the job) have not all run, and no
-            // one of them stands in for the rest. Refuse to decide.
             if !wait.settled {
                 return Err(format!(
                     "Codex goal turn on job {job_id}: its predecessor's turn-end tail stopped short, so the job's status may not be current"
@@ -99,9 +86,7 @@ fn admit_native_goal_turn(
         return Err("Codex reader lost its process registration before admission".to_string());
     }
     let current = orch.process_state.get_current_turn_id(run_id);
-    // A warm follow-up can be delivered while the reader still holds a goal
-    // start queued from before it. Binding that start to the follow-up's
-    // running turn would hand the turn to a provider turn that already ended.
+    // WHY: A queued provider goal start can arrive after a warm delivery already took ownership.
     let delivered = match crate::backends::stdin::delivery_receipt(&orch.process_state, run_id) {
         Some(cairn_models::interface::rewind::DeliveryReceipt::Codex { turn_id, .. }) => {
             Some(turn_id)
@@ -398,18 +383,6 @@ enum CapacityHoldOutcome {
     Armed,
 }
 
-/// Hold a turn whose model stayed at capacity through every in-session retry,
-/// rather than failing it: at capacity is a want of supply, which waiting
-/// cures. The turn yields as a provider limit with no reset time, because
-/// Codex declares none and none is inferred, so the hold re-checks on its
-/// bounded clock and any change to the accounts asks sooner. The process stays
-/// warm for the resume. Switching an open session to another offer is its own
-/// lifecycle operation (cairn/4693), so the hold waits for this model.
-///
-/// Only an unarmed hold permits exact-owner failure fallback. Once persisted,
-/// the hold owns recovery even if its process occupancy could not be released.
-/// The hold writes nothing to the transcript: while it lasts it is the job's
-/// state, which its chat reads live (`Orchestrator::job_provider_hold`).
 fn hold_at_capacity(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
@@ -457,8 +430,6 @@ fn hold_at_capacity(
     let warmed = orch.process_state.transition_to_warm_if_owned(owner);
     drop(launch_guard);
     if !warmed {
-        // The durable hold already yielded this turn. Do not fail it, or any
-        // replacement owner, just because its occupancy is no longer ours.
         log::warn!("Capacity hold for run {run_id} armed without releasing its accepted occupancy");
         return CapacityHoldOutcome::Armed;
     }
@@ -472,8 +443,6 @@ fn hold_at_capacity(
     CapacityHoldOutcome::Armed
 }
 
-/// The capacity retry for `turn_id` could not claim its successor: the failure
-/// is the operator's.
 fn give_up_capacity_retry(run_db: &Arc<LocalDb>, turn_id: &str) {
     let turn_id = turn_id.to_string();
     let given_up = cairn_core_base::storage::run_db_blocking({
@@ -494,13 +463,6 @@ fn give_up_capacity_retry(run_db: &Arc<LocalDb>, turn_id: &str) {
     }
 }
 
-/// End the turn the provider refused for capacity.
-///
-/// A capacity refusal says nothing about the process, so a top-level or recipe
-/// job keeps its live run and native conversation and only the turn ends, as
-/// `provider_failure`. An exhausted delegated child finalizes its exact owner,
-/// recording `reason` so its waiting parent receives the failure. A stale owner
-/// or failed settlement authorizes no fallback finalization.
 fn settle_capacity_failed_turn(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
@@ -521,8 +483,6 @@ fn settle_capacity_failed_turn(
             || {},
         );
     }
-    // With retries left, the retry claimed next owes this turn its successor,
-    // so the failure is not the operator's unless that claim gives up.
     let failure_owner = if exhausted {
         crate::orchestrator::lifecycle::FailureOwner::Operator
     } else {
@@ -544,8 +504,6 @@ fn settle_capacity_failed_turn(
         failure_owner,
     ) {
         crate::backends::codex::emit_codex_run_turn_completed(&orch.services.emitter, run_id);
-        // With retries left, the retry claimed next drains whatever is queued.
-        // Once they are spent nothing else will, so the turn end flushes it.
         if exhausted {
             if let Err(error) =
                 crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id)
@@ -570,16 +528,9 @@ const CAPACITY_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(30),
 ];
 
-/// How long after a capacity failure its retry is owed. The retry claims its
-/// successor right after the failure write, which settles the debt, so this
-/// bounds only a host that stops between the two: the longest retry delay,
-/// plus as much again for a slow claim.
 const CAPACITY_RETRY_OWED_SECS: i64 =
     2 * CAPACITY_RETRY_DELAYS[CAPACITY_RETRY_DELAYS.len() - 1].as_secs() as i64;
 impl CodexBackend {
-    /// What a Codex session answers its app-server through: its reader's
-    /// host and, on a session's own server, its router's
-    /// ([`CodexRuntime::own_server`]).
     pub(super) fn session_runtime(
         orch: &Orchestrator,
         run_id: &str,
@@ -603,8 +554,6 @@ impl CodexBackend {
         )
     }
 
-    /// A dedicated session's reader over `notifications`, run to the end on
-    /// this thread.
     #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::too_many_arguments)]
     pub fn reader_thread_app_server(
@@ -620,8 +569,6 @@ impl CodexBackend {
         run_db: Arc<LocalDb>,
         cleanup: Option<Arc<super::pool::PooledAttachment>>,
     ) {
-        // Only a one-shot attachment ends at its first terminal turn; a pooled
-        // session's reader, like a dedicated one's, outlives its turns.
         let ephemeral = cleanup
             .as_ref()
             .is_some_and(|attachment| attachment.kind() == super::pool::AttachmentKind::OneShot);
@@ -671,10 +618,6 @@ pub(super) fn codex_runtime(
 }
 const UNSUPPORTED_REQUEST: &str = "Unsupported request";
 
-/// How Cairn answers one Codex server request. Every method in
-/// `SUPPORTED_SERVER_REQUESTS` except the token refresh (which the session
-/// runtime answers before a request reaches here) routes to a handler; anything
-/// else is refused with `-32601`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerRequestRoute {
     Approval {
@@ -713,9 +656,6 @@ struct CodexReaderHost {
     cleanup: Mutex<Option<Arc<super::pool::PooledAttachment>>>,
 }
 impl CodexReaderHost {
-    /// Cairn's notice for a token request it refused this session, while the
-    /// refusal stands. A dedicated session answers its own token requests; a
-    /// pooled call's are answered by its pool.
     fn standing_token_refusal(&self) -> Option<String> {
         if self.oauth_state.is_some() {
             return standing_refusal_notice(self.oauth_state.as_ref());
@@ -824,18 +764,11 @@ impl CodexHost for CodexReaderHost {
     fn account_usage(&self, snapshot: cairn_models::types::usage::ProviderUsageSnapshot) {
         let oauth_state = &self.oauth_state;
         let orch = &self.session.orch;
-        // Attribute the update to the subscription that spent
-        // the tokens. The usage panel reads per (backend,
-        // account), and routing needs a measured window per
-        // account rather than one global number, so a session
-        // running is itself a usage probe for its own account.
         let account_id = oauth_state
             .as_ref()
             .and_then(|state| state.lock().ok())
             .and_then(|guard| guard.cairn_account_id());
         if let Some(account_id) = account_id.as_deref() {
-            // An exhausted window blocks the account only until
-            // it rolls over, which is what its reset time says.
             let blocked_until = snapshot
                 .windows
                 .iter()
@@ -868,8 +801,6 @@ impl CodexHost for CodexReaderHost {
             identity,
         )
     }
-    /// The terminal-artifact handoff: the agent wrote its output, so the goal
-    /// must not continue past it. It lifts when the job next runs.
     fn interrupt(
         &self,
         identity: &crate::agent_process::process::ProcessIdentity,
@@ -942,8 +873,6 @@ impl CodexHost for CodexReaderHost {
         )
     }
     fn watchdog_arm_failed(&self, evidence: &str) -> Result<(), String> {
-        // The exit reason stays the stable category; the evidence is the
-        // prose a waiting parent reads, kept before the kill finalizes.
         crate::orchestrator::lifecycle::record_run_cause_if_active(
             &self.session.orch,
             &self.session.run_id,
@@ -953,7 +882,6 @@ impl CodexHost for CodexReaderHost {
             &self.session.orch,
             &self.session.run_id,
             crate::orchestrator::lifecycle::WATCHDOG_ARM_FAILED_EXIT_REASON,
-            // A lease write that failed says nothing about the job's own work.
             crate::orchestrator::lifecycle::TerminalPolicy::Keep,
         )
     }
@@ -998,12 +926,8 @@ impl CodexHost for CodexReaderHost {
                 &self.session.run_id,
             )
         {
-            // Resolution already settled this turn. Its acknowledged response still
-            // owes the bound result and usage, but must publish no lifecycle effects.
             context.accounting_only = true;
         }
-        // Cairn's account-scoped refusal explains an opaque provider auth error.
-        // Retired bindings may account usage, but cannot give another turn a cause.
         let failed = !context.accounting_only
             && matches!(completion.outcome, SessionTurnOutcome::Failed { .. })
             && context.failure_disposition != TurnFailureDisposition::AlreadyHandled
@@ -1036,10 +960,6 @@ impl CodexHost for CodexReaderHost {
         );
     }
 
-    /// No reader serves the thread any more, so it is let go. For a session
-    /// whose route closed because it was released or its server was lost,
-    /// this does nothing: only the attachment that holds a thread releases
-    /// it, and a lost server's attachments belong to its loss.
     fn reader_closed(&self) {
         if let Some(cleanup) = self.cleanup.lock().unwrap().take() {
             cleanup.release();
@@ -1047,7 +967,6 @@ impl CodexHost for CodexReaderHost {
     }
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -1074,9 +993,6 @@ pub mod testing {
         .build()
     }
 
-    /// A Codex job mid-turn on a warm persistent session: job `j` (shaped by
-    /// `job_sql`), session `s` on native thread `native-thread`, live run `r`
-    /// serving Cairn turn `t`, which maps to provider turn `p1`.
     pub async fn persistent_codex_turn(name: &str, job_sql: &str) -> (Arc<LocalDb>, Orchestrator) {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         db.execute_script(format!(
@@ -1118,7 +1034,6 @@ pub mod testing {
         (db, orch)
     }
 
-    /// Run the dedicated-session reader over `notifications` to the end.
     pub fn read_notifications(orch: &Orchestrator, db: &Arc<LocalDb>, notifications: Vec<Value>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         for notification in notifications {
@@ -1163,7 +1078,7 @@ mod tests {
     use cairn_models::wire::codex_app_server::{
         Notification, AUTH_TOKENS_REFRESH_METHOD, SUPPORTED_SERVER_REQUESTS,
     };
-    // Keep: exercises the real router and reader, not an older-run SQL surrogate.
+    // WHY: The real router and reader must be exercised together to cover notification ownership.
     #[tokio::test(flavor = "multi_thread")]
     async fn same_thread_retired_output_cannot_become_corrected_output() {
         use cairn_models::codex::thread_router::{Scoped, ThreadRouter};
@@ -1189,7 +1104,6 @@ mod tests {
                     "item": {"id": text, "type": "agentMessage", "text": text}}
             })
         };
-        // All frames arrive after the new reader owns this same thread.
         router.deliver(json!({"method":"turn/started", "params":{
             "threadId":"native-thread", "turn":{"id":"p1"}
         }}));
@@ -1292,7 +1206,6 @@ mod tests {
                 json!({"method":"turn/completed","params":{"turn":{"id":"p1","status":"completed"}}}),
                 "complete",
             ),
-            // An abort Cairn did not ask for cuts the turn off.
             (
                 json!({"method":"turn/aborted","params":{"turnId":"p1","reason":"interrupted"}}),
                 "interrupted",
@@ -1331,8 +1244,6 @@ mod tests {
                 Arc::new(Mutex::new(Vec::new())),
             ));
             let (tx, rx) = crossbeam_channel::unbounded();
-            // No item/completed notification: the terminal boundary must flush
-            // even an unfinished accumulator before completing the Cairn turn.
             tx.send(json!({"method":"item/agentMessage/delta","params":{"turnId":"p1","delta":"buffered tail"}})).unwrap();
             tx.send(terminal).unwrap();
             drop(tx);
@@ -1372,16 +1283,12 @@ mod tests {
                     .as_deref(),
                 Some(settled)
             );
-            // This also catches a flush postponed until reader teardown, after
-            // the host has already persisted its success result.
             assert_eq!(db.query_opt(
                 "SELECT COUNT(*) FROM events assistant JOIN events result ON assistant.run_id=result.run_id WHERE assistant.event_type='assistant' AND result.event_type='result:success' AND assistant.sequence > result.sequence",
                 (), |row| row.i64(0),
             ).await.unwrap(), Some(0));
         }
     }
-    /// An orchestrator whose Codex refresh authority can no longer renew
-    /// anything, and a session on Cairn account `acct-cairn` holding `at-1`.
     fn refusing_orchestrator(db: Arc<LocalDb>) -> (Orchestrator, Arc<Mutex<CodexAuthState>>) {
         let root = tempfile::tempdir().unwrap().keep();
         let state = Arc::new(DbState::new(
@@ -1411,8 +1318,6 @@ mod tests {
         .unwrap();
         (orch, Arc::new(Mutex::new(auth)))
     }
-    /// Codex drops the message a refused token request carries and fails the
-    /// turn in its own words; the run must still hear Cairn's.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_failing_after_a_refused_token_request_reports_the_refusal() {
         let db = Arc::new(
@@ -1472,7 +1377,6 @@ mod tests {
             None,
         );
 
-        // What Codex was sent is the refusal, unchanged.
         let reply = sent.lock().unwrap()[0].clone();
         assert_eq!(reply["id"], 41);
         assert_eq!(
@@ -1511,8 +1415,6 @@ mod tests {
             "{errors:?}"
         );
 
-        // The task fails, and the cause its parent is told is Cairn's
-        // account-scoped refusal, not Codex's opaque "unauthorized".
         let cause = db
             .query_opt_text("SELECT error_message FROM runs WHERE id='r'", ())
             .await
@@ -1535,8 +1437,6 @@ mod tests {
             Some("turn_failed")
         );
     }
-    /// A pooled call's token requests are answered by its pool, which keeps
-    /// what it refused for the calls it serves.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pool_remembers_the_token_request_it_refused() {
         let db =
@@ -1555,11 +1455,6 @@ mod tests {
             .to_string();
         host.standing_token_refusal().expect("the refusal stands");
     }
-    /// The interleaving that crashed fresh launches while the transport published
-    /// a launch turn before persisting it: the provider's first turn reaches the
-    /// real reader while the published turn is not yet started. The identity
-    /// checks must still refuse it, and the rejection must survive the process
-    /// saying exactly why.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_provider_turn_against_an_unstarted_launch_turn_is_refused_and_says_why() {
         for (bound_run, expected, blameless) in [
@@ -1632,8 +1527,6 @@ mod tests {
                     .as_deref(),
                 Some(crate::orchestrator::lifecycle::WATCHDOG_ARM_FAILED_EXIT_REASON)
             );
-            // The refusal is the run's recorded cause, so the parent of a
-            // refused task is told it rather than a generic error.
             db.query_opt_text("SELECT error_message FROM runs WHERE id='r'", ())
                 .await
                 .unwrap()
@@ -1650,8 +1543,6 @@ mod tests {
             );
         }
     }
-    /// The transport must deliver a response while admission is parked behind
-    /// launch ownership; notification handling must not hold the sender's lock.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn notification_before_attachment_does_not_block_the_launch_response() {
@@ -1763,8 +1654,6 @@ mod tests {
             )
             .unwrap();
         });
-        // This response crosses the real stdout demultiplexer while the
-        // notification consumer is unable to acquire the job launch lock.
         let response = client
             .send_request_within(
                 "turn/start",
@@ -1839,8 +1728,6 @@ mod tests {
             .await
             .unwrap();
             if !arm_hold {
-                // Fail the hold write, not the turn settlement. Its transaction
-                // must roll back the yield before exact-owner failure fallback.
                 db.execute_script(
                     "CREATE TRIGGER refuse_capacity_hold BEFORE INSERT ON provider_limit_holds
                      BEGIN SELECT RAISE(ABORT, 'capacity hold unavailable'); END;",
@@ -1986,8 +1873,6 @@ mod tests {
             Some("successor")
         );
     }
-    /// [`read_notifications`] through `client`, so a test can record an
-    /// interrupt's cause on it first and see what the reader asked of it.
     fn read_through(
         orch: &Orchestrator,
         db: &Arc<LocalDb>,
@@ -2013,8 +1898,6 @@ mod tests {
             None,
         );
     }
-    /// A client that has already sent one `turn/interrupt` for `p1` with
-    /// `cause`, and records anything the reader sends after.
     fn client_that_interrupted(
         cause: cairn_models::interface::session::InterruptCause,
     ) -> (Arc<AppServerClient>, Arc<Mutex<Vec<Value>>>) {
@@ -2114,8 +1997,6 @@ mod tests {
         )
         .await
     }
-    /// cairn/4634 acceptance 1 and 3: a read completes, the model reasons and
-    /// answers. Nothing interrupts the turn and it completes as itself.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_completed_read_followed_by_reasoning_continues_to_completion() {
         let (db, orch) = persistent_codex_turn("codex-read-then-reason", "").await;
@@ -2168,8 +2049,6 @@ mod tests {
             &orch,
             &db,
             Arc::new(AppServerClient::for_test_scripted(vec![], Arc::default())),
-            // The resolving response belongs to the already accepted p1 binding.
-            // A fresh start after cancellation correctly fails watchdog admission.
             vec![
                 json!({"method":"thread/tokenUsage/updated","params":{"turnId":"p1","tokenUsage":{
                     "last":{"inputTokens":37,"outputTokens":3,"totalTokens":40},
@@ -2265,8 +2144,6 @@ mod tests {
             Some("live")
         );
     }
-    /// An abort Cairn never asked for is the provider's own: the turn is cut
-    /// off, never laundered into `complete`, and the ledger says so.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_abort_with_no_recorded_cause_is_a_provider_interrupt() {
         let (db, orch) = persistent_codex_turn("codex-unattributed-abort", "").await;
@@ -2287,7 +2164,6 @@ mod tests {
             "the session stays open for whatever continues the job"
         );
     }
-    /// The watchdog's post-tool interrupt, attributed through the client.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_watchdog_post_tool_interrupt_reads_as_the_watchdogs() {
         let (db, orch) = persistent_codex_turn("codex-post-tool-abort", "").await;
@@ -2354,8 +2230,6 @@ mod tests {
             self.emit(event, Value::Null)
         }
     }
-    /// Actual park/Stop release precedes the terminal report. Its accepted
-    /// binding still owns accounting, not the successor's stream or lifecycle.
     #[tokio::test(flavor = "multi_thread")]
     async fn park_and_stop_terminals_account_once_without_successor_effects() {
         for (
@@ -2687,8 +2561,6 @@ mod tests {
                     }}
                 })
             };
-            // Account-scoped barriers remain observable after turn ownership retires;
-            // anonymous tool output is correctly rejected by the content guard.
             let marker = |phase: &str| {
                 json!({"method":"account/rateLimits/updated",
                 "params":{"rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":300},
@@ -2890,8 +2762,6 @@ mod tests {
                     && request["params"]["status"] != "active"));
         }
     }
-    /// A teardown's abort leaves the turn to the teardown's finalization, so
-    /// the outcome cannot depend on whether the abort beat the process exit.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_teardown_abort_leaves_the_turn_to_the_teardown() {
         let (db, orch) = persistent_codex_turn("codex-teardown-abort", "").await;
@@ -2910,8 +2780,6 @@ mod tests {
     async fn handoff_terminal_accounts_predecessor_once() {
         let (db, orch) = persistent_codex_turn("codex-late-handoff-accounting", "").await;
         assert!(orch.process_state.arm_terminal_tool("r"));
-        // This older total arrives after a newer one; it must not rewind the
-        // predecessor's baseline, and frames after the turn end charge nothing.
         read_notifications(
             &orch,
             &db,
@@ -2977,9 +2845,6 @@ mod tests {
             "status":"completed","result":{"content":[]}
         }}})
     }
-    /// Replace run `r`'s control with a Codex control over a provider whose
-    /// goal starts `active` and takes every status it is set to. Returns the
-    /// requests the control sends.
     fn register_goal_provider(orch: &Orchestrator) -> Arc<Mutex<Vec<Value>>> {
         let (control, requests, _) = crate::backends::codex::fake_goal_control_for_test(
             Some("active"),
@@ -3017,11 +2882,6 @@ mod tests {
             })
             .collect()
     }
-    /// The order runs met in production: Codex ends the turn that wrote the
-    /// terminal artifact by itself and starts its goal continuation before
-    /// Cairn's reader reaches the boundary. The pause staked when the write
-    /// armed the handoff is already in place, and the continuation that
-    /// arrives anyway is fenced: it never becomes a Cairn turn.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_goal_continuation_racing_the_terminal_handoff_never_becomes_work() {
         for successor_end in [
@@ -3143,8 +3003,6 @@ mod tests {
     async fn count(db: &LocalDb, sql: &str) -> i64 {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
     }
-    /// Tool results Codex itself reported for `id`, as opposed to a
-    /// settlement's synthetic answer, on Cairn turn `turn`.
     async fn real_results(db: &LocalDb, id: &str, turn: &str) -> i64 {
         count(
             db,
@@ -3156,9 +3014,6 @@ mod tests {
         )
         .await
     }
-    /// A turn ending in Codex while one of its code-mode cell's calls is still
-    /// running, followed by an admitted goal continuation P2 as Cairn turn
-    /// `t2`. Returns `t2`.
     async fn goal_rollover_over_an_open_call(
         db: &Arc<LocalDb>,
         orch: &Orchestrator,
@@ -3178,9 +3033,6 @@ mod tests {
             .await
             .expect("the goal continuation is admitted as a second Cairn turn")
     }
-    /// A code-mode cell's call can finish after Codex completed its turn and
-    /// a goal continuation started. Its completion is recorded on the Cairn
-    /// turn the call started in, never on the continuation.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_late_tool_completion_lands_on_its_original_turn_after_a_goal_continuation_starts() {
         let (db, orch) = persistent_codex_turn("codex-late-tool-completion", "").await;
@@ -3234,8 +3086,6 @@ mod tests {
             .await,
             1
         );
-        // The end of `t` answered the open call before its completion could
-        // arrive; the real result now outranks that answer where it is read.
         assert_eq!(
             count(
                 &db,
@@ -3267,8 +3117,6 @@ mod tests {
             "a second settlement of `t` writes nothing"
         );
     }
-    /// Only a tool item's completion crosses the content gate late, and only
-    /// for a call this reader started, named with the turn it started in.
     #[tokio::test(flavor = "multi_thread")]
     async fn late_frames_the_gate_must_still_drop() {
         let (db, orch) = persistent_codex_turn("codex-late-frames-dropped", "").await;
@@ -3309,8 +3157,6 @@ mod tests {
         assert_eq!(real_results(&db, "exec-late", "t").await, 1);
         assert_eq!(real_results(&db, "exec-late", &t2).await, 0);
     }
-    /// The dedicated-session reader on its own thread, fed one frame at a
-    /// time, so a test can act between frames.
     fn spawn_reader(
         orch: &Orchestrator,
         db: &Arc<LocalDb>,
@@ -3350,8 +3196,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
-    /// A call an earlier turn left open does not hold the terminal-tool
-    /// boundary of the goal continuation that follows it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_left_open_by_an_earlier_turn_does_not_hold_the_terminal_boundary() {
         let (db, orch) = persistent_codex_turn("codex-late-call-terminal-boundary", "").await;
@@ -3398,9 +3242,6 @@ mod tests {
             "P2's own tool boundary hands off although exec-late is still open"
         );
     }
-    /// A replaced run's reader is retired with its registration, so a call it
-    /// saw start records nothing when its completion arrives afterwards. The
-    /// corrected delivery runs on another reader, which never tracked it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_retired_reader_records_no_late_completion() {
         let (db, orch) = persistent_codex_turn("codex-late-call-retired-reader", "").await;
@@ -3489,12 +3330,6 @@ mod tests {
             "each fenced start reasserts the pause and interrupts exactly that turn"
         );
     }
-    /// The reader waits for its predecessor's turn-end tail only when the goal
-    /// start's admission decides on the job's status, which that tail writes.
-    /// After a handoff the predecessor's own end fences the start, so the
-    /// reader answers at once while the tail is still held. After an ordinary
-    /// end it waits for the tail, then fences a job the tail ended and admits
-    /// one still running.
     #[tokio::test(flavor = "multi_thread")]
     async fn goal_admission_waits_on_the_turn_end_tail_only_after_an_ordinary_end() {
         use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
@@ -3508,8 +3343,6 @@ mod tests {
                 .process_state
                 .capture_turn_owner_for_identity(&identity)
                 .unwrap();
-            // The tail's recompute has run; hold it before its next step, with
-            // the status this case's recompute derives.
             let derived = match case {
                 "ended" => "complete",
                 _ => "running",
@@ -3593,10 +3426,6 @@ mod tests {
                 .unwrap();
         }
     }
-    /// The real reader settles its turn, hands the tail to the job's lane and
-    /// goes straight back to its stream: its warm transition returns within
-    /// 100 ms of the settle, and every later notification is consumed while the
-    /// tail is still held.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_reader_drains_its_stream_while_the_turn_end_tail_is_held() {
         use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
@@ -3671,12 +3500,6 @@ mod tests {
             .await
             .unwrap();
     }
-    /// A goal start after an ordinary end waits out its predecessor tail's
-    /// retries: a follow-up that fails once (as a missing-return settlement
-    /// that hit the database before writing its abandonment would) holds the
-    /// admission through the backoff, which then decides on what the retried
-    /// tail wrote. A tail that never finishes leaves the job's status unwritten,
-    /// and the admission refuses rather than decide on it.
     #[tokio::test(flavor = "multi_thread")]
     async fn goal_admission_waits_out_its_tails_retries_and_refuses_an_unfinished_one() {
         use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
@@ -3762,11 +3585,6 @@ mod tests {
             }
         }
     }
-    /// The handoff's process goes warm before its reader drains, so a follow-up
-    /// can be delivered while the goal start P2 from before it is still
-    /// queued. P2 must neither take the follow-up's running turn nor pause the
-    /// goal or interrupt anything the follow-up's P3 now owns; P3's own start
-    /// still binds the follow-up turn.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queued_goal_start_cannot_take_a_follow_up_delivered_after_the_handoff() {
         let (db, orch) = persistent_codex_turn("codex-handoff-follow-up-race", "").await;
@@ -3790,7 +3608,6 @@ mod tests {
         );
         assert!(runtime.host.artifact_handoff(&identity, Some(&owner)));
 
-        // The operator's follow-up: its own running Cairn turn, delivered as P3.
         db.execute_script(
             "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
                VALUES('t2','s','r','j',2,'running','message',2,2,2);
@@ -3852,7 +3669,6 @@ mod tests {
             Some(2)
         );
     }
-    /// A terminal tool's handoff still completes as a handoff.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_terminal_tool_turn_still_completes_as_a_handoff() {
         let (db, orch) = persistent_codex_turn("codex-handoff-abort", "").await;
@@ -3870,9 +3686,6 @@ mod tests {
             Some("complete/artifact_handoff")
         );
     }
-    /// cairn/4634 test 5: the watchdog's interrupt raced a natural completion.
-    /// The turn completes as itself, and the cause recorded for it is dropped
-    /// with it rather than left to misattribute a later turn.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_that_completes_while_its_interrupt_is_in_flight_stays_complete() {
         let (db, orch) = persistent_codex_turn("codex-interrupt-completion-race", "").await;
@@ -3891,7 +3704,7 @@ mod tests {
         assert_eq!(client.take_interrupt_cause("p1"), None);
         assert_eq!(interrupted_record(&db).await, None);
     }
-    // Keep: covers the real reader, persisted lease and transcript attribution together.
+    // WHY: Interrupt attribution spans the reader, persisted lease and transcript.
     #[tokio::test(flavor = "multi_thread")]
     async fn codex_retry_notice_reaches_exact_lease_and_transcript() {
         use crate::runs::watchdog_ledger::{claim_watchdog_recovery, get_watchdog_lease};
@@ -3988,11 +3801,6 @@ mod tests {
     }
 
     const CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
-    /// A run reused warm serves a newer provider turn (`p1`) when the terminal
-    /// callbacks of an earlier one (`p0`), which Cairn already settled, arrive
-    /// late. They name `p0`, so they neither end the delegated task's current
-    /// turn nor record `p0`'s cause against the run; the same fatal error
-    /// naming `p1` still fails it with its cause.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_late_terminal_callback_for_a_superseded_turn_leaves_the_run_and_its_cause_alone() {
         let stale = |turn: &str| {
@@ -4041,13 +3849,6 @@ mod tests {
             "the current turn's fatal error fails the task with its cause"
         );
     }
-    /// cairn/6189's specimen: a recipe planner's turn reads a tool result, then
-    /// the provider refuses the next sampling for capacity, without retrying. The
-    /// process is alive and was reused hours later, so the turn must not read as
-    /// a crash, the run must stay live on its warm process, and one automatic
-    /// retry must be reserved on the same session and native thread. Current main
-    /// excluded recipe nodes from the capacity retry, crashed the run and
-    /// interrupted the turn as `crash`, and nothing resumed it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recipe_planner_refused_for_capacity_keeps_its_process_and_retries_on_it() {
         let (db, orch) = persistent_codex_turn(
@@ -4107,8 +3908,6 @@ mod tests {
             "the retry is announced once"
         );
     }
-    /// A delegated agent gets the same retry on its own warm conversation,
-    /// rather than failing its parent's wait on a transient refusal.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_delegated_agent_refused_for_capacity_retries_instead_of_failing() {
         let (db, orch) = persistent_codex_turn(
@@ -4144,12 +3943,6 @@ mod tests {
             Some("retry")
         );
     }
-    /// Once its retries are spent, a delegated agent holds rather than failing
-    /// its parent (cairn/6069): at capacity is a want of supply that waiting
-    /// cures. Codex declares no reset and none is inferred, so the hold
-    /// re-checks on the bounded clock, and its parent stays parked on it,
-    /// counting it as pending rather than gone, until that re-check (or a
-    /// change to the accounts) releases it onto the same session.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_delegated_agent_whose_capacity_retries_are_spent_holds_and_its_parent_waits() {
         use crate::messages::delivery::{describe_hold, Hold};
@@ -4162,8 +3955,6 @@ mod tests {
             "UPDATE jobs SET parent_job_id='pj' WHERE id='j';",
         )
         .await;
-        // `t` is already the third retry in a row, and the parent is parked on
-        // the child's packet.
         db.execute_script(
             "INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES('t0','s','j',-2,'interrupted','initial',0,0);
              INSERT INTO turns(id,session_id,job_id,sequence,predecessor_id,state,start_reason,created_at,updated_at) VALUES('ta','s','j',-1,'t0','interrupted','retry',0,0);
@@ -4278,9 +4069,6 @@ mod tests {
             "it resumes on the same session"
         );
     }
-    /// Any other fatal provider error on a top-level job ends the turn, not the
-    /// process: the diagnostic is kept, and the job is left for the queued-content
-    /// flush and the unowned-running sweep to continue.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fatal_provider_error_ends_the_turn_not_the_process() {
         let (db, orch) = persistent_codex_turn("codex-fatal-top-level", "").await;
@@ -4324,9 +4112,6 @@ mod tests {
             "no exit is recorded for a process that did not exit"
         );
     }
-    /// The post-tool shape the issue first suspected: Codex ends a turn normally
-    /// with no assistant item after a tool result. That is a completed turn on a
-    /// live process, never a crash.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_completed_right_after_a_tool_result_is_not_a_crash() {
         let (db, orch) = persistent_codex_turn(

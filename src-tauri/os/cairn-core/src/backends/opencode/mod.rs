@@ -1,26 +1,3 @@
-//! Native OpenCode Go HTTP backend.
-//!
-//! OpenCode Go is a set-price subscription ($10/month) over a curated line-up of
-//! open coding models, metered against dollar-denominated rolling windows rather
-//! than per-token billing. It sits beside OpenRouter as the cheap-faucet tier:
-//! same shape (API key, discovered catalog, Cairn-owned turn/tool loop over
-//! OpenAI-compatible HTTP), different economics.
-//!
-//! Go fronts THREE protocol families behind one base URL — `chat/completions`,
-//! Anthropic-style `messages`, and OpenAI `responses` — and Cairn speaks all
-//! three. Which one a model answers on is published per model as its AI SDK
-//! package, recorded on the catalog entry by `models`, and routed on here before
-//! any network I/O. That routing is an invariant rather than a convenience:
-//! probed on 2026-08-16, a Responses model sent to `chat/completions` returns a
-//! bare `503 Endpoint is unavailable`, and a Messages model sent there is
-//! translated but leaks its raw `<think>` reasoning into the assistant's visible
-//! text. Guessing the family produces a broken run either way.
-//!
-//! The generic turn/tool driver lives in `backends/http_loop`; each protocol
-//! lives in its own module (`openai_compat`, `anthropic_messages`,
-//! `openai_responses`). This module is Go's endpoints, its credential, and the
-//! routing between them.
-
 mod adapter;
 mod http;
 pub(crate) mod models;
@@ -42,15 +19,9 @@ use cairn_models::types::catalog::{
     VerbKind, Wire,
 };
 
-/// The subscription is what Cairn serves, so the backend is named for it. The
-/// credential is an OpenCode Zen account key, which is why the provider it
-/// belongs to is [`ApiProvider::OpenCode`] rather than a Go-specific one.
 pub(crate) use cairn_models::types::catalog::OPENCODE_BACKEND_KEY;
 pub(crate) const OPENCODE_BACKEND_NAME: &str = "OpenCode Go";
 
-/// The model a Go session falls back to when configuration names none. Go has
-/// no auto-router to defer to, so this is a real choice: a mid-priced model with
-/// a 1M context and the subscription's larger monthly allowance.
 pub(crate) const DEFAULT_MODEL: &str = "glm-5.2";
 
 #[derive(Debug, Clone, Copy)]
@@ -69,7 +40,6 @@ pub(crate) fn opencode_api_key(orch: &Orchestrator) -> Option<String> {
     })
 }
 
-/// The discovered catalog's entry for a model, if discovery has one.
 fn catalog_entry(orch: &Orchestrator, model: &str) -> Option<DiscoveredModel> {
     orch.get_model_catalog()
         .into_iter()
@@ -82,11 +52,6 @@ fn catalog_entry(orch: &Orchestrator, model: &str) -> Option<DiscoveredModel> {
         })
 }
 
-/// Why the catalog says a model cannot be served at all, if it says so.
-///
-/// The catalog already decided this — it marks such a model unselectable and
-/// records the reason — so this reads that answer rather than deciding a second
-/// time and risking a different one.
 fn unservable_reason(entry: &DiscoveredModel, model: &str) -> Option<String> {
     if !entry.hidden {
         return None;
@@ -99,23 +64,6 @@ fn unservable_reason(entry: &DiscoveredModel, model: &str) -> Option<String> {
     )
 }
 
-/// Why a model cannot run an agent SESSION, if it cannot.
-///
-/// Strictly stricter than [`unservable_reason`], because a session asks more of
-/// a model than the catalog does. A Cairn agent drives its entire run through
-/// the `read`/`write`/`run` tool calls, so a model whose published metadata says
-/// it cannot call tools cannot run one — it would either be refused upstream or,
-/// worse, complete a turn while unable to act.
-///
-/// This deliberately is NOT a catalog-level `hidden`, and NOT part of
-/// `response_model_availability`: the same model remains genuinely useful for
-/// the tool-free one-shot completions `complete` serves, and hiding it would
-/// take that away to prevent a different mistake.
-///
-/// Metadata that does not positively claim tool calling counts as "cannot".
-/// Every Go model published today claims it, so this only bites on an entry
-/// whose metadata is absent or negative — and there the safe reading is the one
-/// that fails before a run starts rather than during it.
 fn session_blocker(entry: &DiscoveredModel, model: &str) -> Option<String> {
     if let Some(reason) = unservable_reason(entry, model) {
         return Some(reason);
@@ -133,18 +81,6 @@ fn session_blocker(entry: &DiscoveredModel, model: &str) -> Option<String> {
     ))
 }
 
-/// The wire that serves `verb` for a model, resolved from the discovered
-/// catalog BEFORE any network I/O.
-///
-/// Which endpoint a Go model answers on is not guessable from its id, and a
-/// wrong guess is not a graceful failure: a Responses model sent to
-/// `chat/completions` returns a bare 503, and a Messages model sent there
-/// silently degrades. So a model Cairn cannot place is refused here, where the
-/// message can say what to do about it, rather than at the first token.
-///
-/// Absent metadata is a refusal, never a default. OpenCode Go declares no
-/// provider-wide wire, so reading "no wire recorded" as "chat completions" is
-/// exactly the guess the per-model declaration exists to prevent.
 fn model_wire(orch: &Orchestrator, model: &str, verb: VerbKind) -> Result<Wire, String> {
     let Some(entry) = catalog_entry(orch, model) else {
         return Err(format!(
@@ -172,11 +108,6 @@ use cairn_models::interface::complete::{
     Complete, CompletionCall, CompletionReply, CompletionWire,
 };
 use cairn_models::wire::MessageContent;
-
-// Each family's one-shot body is built by that family's wire builder, as its
-// session turns are, so the caller's options are mapped by the same rule: an
-// effort becomes `reasoning_effort` on chat and `reasoning.effort` on
-// Responses, and is not translated into a thinking budget on Messages.
 
 fn complete_chat(
     llm: &dyn Complete,
@@ -216,13 +147,6 @@ fn complete_chat(
     })
 }
 
-/// One-shot completion over Anthropic Messages.
-///
-/// The system prompt is a top-level field rather than a message, and
-/// `max_tokens` is mandatory. This protocol has no native structured-output
-/// constraint, so a schema-carrying request relies on the prompt plus Cairn's
-/// own validation of the stored result — the same backstop the other families
-/// depend on when a provider honors the constraint loosely.
 fn complete_messages(
     llm: &dyn Complete,
     api_key: &str,
@@ -289,7 +213,6 @@ fn complete_messages(
     })
 }
 
-/// One-shot completion over OpenAI Responses.
 fn complete_responses(
     llm: &dyn Complete,
     api_key: &str,
@@ -305,8 +228,6 @@ fn complete_responses(
             text: system.clone(),
         }));
     }
-    // The input and output text spellings are distinct on this protocol and
-    // are not interchangeable, which is what the two constructors keep apart.
     turns.extend(request.messages.iter().map(|message| {
         ResponsesTurn::one(match message.role {
             CompletionRole::User => user_item(&MessageContent::text(message.content.clone())),
@@ -387,8 +308,6 @@ impl AgentBackend for OpenCodeBackend {
         model: &str,
     ) -> Result<(), String> {
         self.response_completion_availability(orch, project_id)?;
-        // A response is one tool-free completion, so this asks only whether the
-        // model can be served at all — not whether it can call tools.
         match catalog_entry(orch, model).as_ref() {
             Some(entry) => match unservable_reason(entry, model) {
                 Some(reason) => Err(reason),
@@ -411,8 +330,6 @@ impl AgentBackend for OpenCodeBackend {
             .into());
         }
         let api_key = opencode_api_key(orch).ok_or(CompletionError::BackendUnavailable)?;
-        // A one-shot completion reaches the same three endpoint families a
-        // session does, so it routes the same way and for the same reason.
         let protocol = model_wire(orch, &request.model, VerbKind::Complete)
             .map_err(CompletionError::InvalidRequest)?;
         let started = std::time::Instant::now();
@@ -434,16 +351,9 @@ impl AgentBackend for OpenCodeBackend {
     }
 
     fn is_available(&self) -> Result<(), String> {
-        // Availability depends on a configured account in the owning
-        // orchestrator; `start_session` performs the authoritative check. Being
-        // optimistic here lets Settings show the provider card and its catalog
-        // before a key is pasted.
         Ok(())
     }
 
-    /// Go fronts several wires and names none by default, so a model
-    /// discovery made no claim about serves nothing: absent metadata stays a
-    /// refusal, never a guess at a family.
     fn serves(
         &self,
         _orch: &Orchestrator,
@@ -453,16 +363,10 @@ impl AgentBackend for OpenCodeBackend {
     }
 
     fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
-        // Go answers its catalog unauthenticated, so the line-up is browsable
-        // before anyone subscribes.
         models::discover_models_blocking(None)
     }
 
     fn option_descriptors(&self) -> Vec<ProviderOptionDescriptor> {
-        // Go's models publish their own effort vocabularies, and the settings
-        // surface prefers a selected model's discovered efforts over this list
-        // (hiding the control entirely for models that expose none). This is the
-        // fallback for a model with no catalog entry: the union Go publishes.
         vec![ProviderOptionDescriptor {
             key: ProviderOptionKey::ReasoningEffort,
             label: "Effort".to_string(),
@@ -486,10 +390,6 @@ impl AgentBackend for OpenCodeBackend {
         orch: &Orchestrator,
         _admitted: crate::backends::Admitted,
     ) -> Result<(), String> {
-        // A model this session cannot actually run on fails here — naming the
-        // missing tool calling, or the endpoint family Cairn cannot place —
-        // rather than part-way through the first turn as an opaque upstream
-        // error.
         let model = config
             .model
             .as_ref()
@@ -500,8 +400,6 @@ impl AgentBackend for OpenCodeBackend {
                 return Err(reason);
             }
         }
-        // Each arm monomorphizes the generic turn loop with its own adapter, so
-        // the protocol is settled once here and never re-decided per turn.
         match model_wire(orch, &model, VerbKind::Session)? {
             Wire::OpenAiChatCompletions => {
                 crate::backends::http_loop::start_session(config, orch, adapter::OpenCodeAdapter)
@@ -538,8 +436,6 @@ impl AgentBackend for OpenCodeBackend {
     }
 
     fn call_batch_capability(&self) -> crate::backends::CallBatchCapability {
-        // Like OpenRouter, the whole agentic loop runs in-process over async
-        // HTTP; a call spawns no child process.
         crate::backends::CallBatchCapability {
             shape: crate::backends::CallBatchShape::InProcess,
             max_concurrency: None,

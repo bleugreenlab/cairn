@@ -1,5 +1,3 @@
-//! Core's effects for the facet's `FamilyTurn`: the live transcript stream,
-//! Cairn tool dispatch, and transcript persistence.
 use super::*;
 use cairn_models::turn::{GenerationMeta, ToolDispatch, TurnEffects};
 use cairn_models::wire::replay::SKIPPED_TOOL_RESULT;
@@ -31,8 +29,6 @@ impl<A: WireAdapter> TurnEffects for CairnEffects<'_, A> {
         ))
     }
 
-    /// Dispatch the call, then persist its result unless dispatch suspended:
-    /// a suspended call's real result is supplied when it resumes.
     fn execute_tool(
         &mut self,
         call: &TurnToolCall,
