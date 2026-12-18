@@ -655,7 +655,7 @@ pub fn build_bounded_packs(
         args.extend(haves.iter().map(String::as_str));
     }
     let git_command = |args: &[&str]| {
-        let mut command = Command::new("git");
+        let mut command = cairn_common::spawn::command("git");
         command.current_dir(repository).args(args);
         command
     };
@@ -833,7 +833,7 @@ fn build_candidate_pack(
         }
         input.push('\n');
     }
-    let mut command = Command::new("git");
+    let mut command = cairn_common::spawn::command("git");
     command
         .current_dir(repository)
         .args([
@@ -884,7 +884,7 @@ pub fn prove_commit_closure(
         return Err(format!("object {commit} is not a commit"));
     }
     let listed = plumbing_repo.path().join("closure");
-    let mut command = Command::new("git");
+    let mut command = cairn_common::spawn::command("git");
     command
         .args(["rev-list", "--objects", "--missing=print", commit])
         .envs(env.iter().cloned());
@@ -1142,7 +1142,7 @@ const TRANSPORT_DELTA_DEPTH: &str = "--depth=50";
 fn build_pack_from_oids(repository: &Path, object_ids: &str) -> Result<ExecutionPack, String> {
     let scratch = pack_scratch_dir(repository)?;
     let base = scratch.path().join("range");
-    let mut child = Command::new("git")
+    let mut child = cairn_common::spawn::command("git")
         .current_dir(repository)
         .args([
             "pack-objects",
@@ -1393,7 +1393,7 @@ fn plumbing_repository(scratch: &Path) -> Result<tempfile::TempDir, String> {
     let repo = scratch_tempdir(scratch, ".closure-")
         .map_err(|e| format!("creating plumbing repository under {e}"))?;
     // host-default-branch: no ref in this throwaway object database is read.
-    let output = Command::new("git")
+    let output = cairn_common::spawn::command("git")
         .args(["init", "--bare", "--quiet"])
         .arg(repo.path())
         .output()
@@ -1429,7 +1429,7 @@ fn git(
     stdin: Option<&[u8]>,
     env: &[(OsString, OsString)],
 ) -> Result<String, String> {
-    let mut command = Command::new("git");
+    let mut command = cairn_common::spawn::command("git");
     command
         .current_dir(cwd)
         .args(args)

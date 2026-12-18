@@ -93,7 +93,7 @@ fn outcome_of(finished: Finished) -> Outcome {
 
 #[cfg(windows)]
 async fn run_in_job(command: Command, deadline: Duration) -> Outcome {
-    use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
+    use process_wrap::tokio::{CommandWrap, KillOnDrop};
     use tokio::io::AsyncReadExt;
     let mut command = tokio::process::Command::from(command);
     command
@@ -101,7 +101,8 @@ async fn run_in_job(command: Command, deadline: Duration) -> Outcome {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut wrap = CommandWrap::from(command);
-    wrap.wrap(JobObject).wrap(KillOnDrop);
+    cairn_common::spawn::wrap_silent_job_object(&mut wrap);
+    wrap.wrap(KillOnDrop);
     let Ok(mut child) = wrap.spawn() else {
         return Outcome::Unavailable;
     };

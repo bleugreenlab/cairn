@@ -2879,12 +2879,12 @@ async fn prepare_and_run_batch(
         }
     } else if has_process {
         run_context.as_ref().and_then(|ctx| {
-            let root = std::process::Command::new("git")
+            let root = cairn_common::spawn::command("git")
                 .args(["rev-parse", "--show-toplevel"])
                 .current_dir(&cwd)
                 .output()
                 .ok()?;
-            let head = std::process::Command::new("git")
+            let head = cairn_common::spawn::command("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&cwd)
                 .output()

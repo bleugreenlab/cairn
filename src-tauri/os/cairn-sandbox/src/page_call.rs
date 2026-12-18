@@ -176,7 +176,7 @@ fn python_base_prefix(python: &Path) -> Result<PathBuf, String> {
     {
         return Ok(prefix.clone());
     }
-    let output = std::process::Command::new(python)
+    let output = cairn_common::spawn::command(python)
         .args(["-I", "-c", "import sys; print(sys.base_prefix)"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")

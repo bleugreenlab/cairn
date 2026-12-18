@@ -437,7 +437,12 @@ fn rust_toolchain_pin(dir: &Path) -> Option<String> {
 fn probe_host_identity() -> String {
     let path = host_probe_path();
     compose_identity(|program, args| {
-        probe(Command::new(program).args(args).env("PATH", &path), program)
+        probe(
+            cairn_common::spawn::command(program)
+                .args(args)
+                .env("PATH", &path),
+            program,
+        )
     })
 }
 
@@ -460,7 +465,7 @@ where
         .collect::<Vec<_>>();
     compose_identity(|program, args| {
         probe(
-            Command::new(program)
+            cairn_common::spawn::command(program)
                 .args(args)
                 .current_dir(dir)
                 .envs(env.iter().map(|(name, value)| (name, value)))

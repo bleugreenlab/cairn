@@ -131,7 +131,7 @@ impl ProcessTable for OsProcessTable {
     fn list(&self) -> Vec<ProcessEntry> {
         // WHY: one `ps` serves macOS and Linux with no added dependency, and
         // `pid=,command=` suppresses the header so each line is `<pid> <argv...>`.
-        let output = match std::process::Command::new("ps")
+        let output = match cairn_common::spawn::command("ps")
             .args(["-Ao", "pid=,command="])
             .output()
         {

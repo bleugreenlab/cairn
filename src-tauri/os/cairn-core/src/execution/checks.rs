@@ -1040,7 +1040,7 @@ fn git_check_run(
     context: &str,
 ) -> Result<String, String> {
     use std::io::Write as _;
-    let mut child = std::process::Command::new("git")
+    let mut child = cairn_common::spawn::command("git")
         .args(args)
         .current_dir(repository)
         .stdin(if input.is_some() {

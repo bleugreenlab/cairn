@@ -417,7 +417,7 @@ async fn spawn(
     let stderr = output.try_clone().map_err(|error| {
         CheckExecutionFailure::substrate(SubstrateFailureShape::Preparation, error.to_string())
     })?;
-    let mut command = tokio::process::Command::new("bash");
+    let mut command = cairn_common::spawn::tokio_command("bash");
     command
         .arg("-c")
         .arg(&item.command)

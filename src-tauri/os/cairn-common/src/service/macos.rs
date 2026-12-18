@@ -32,7 +32,7 @@ fn plist_path(label: &str) -> Result<PathBuf, String> {
 }
 
 fn kickstart_command(target: &str, replace_running: bool) -> Command {
-    let mut command = Command::new("launchctl");
+    let mut command = crate::spawn::command("launchctl");
     command.arg("kickstart");
     if replace_running {
         command.arg("-k");
@@ -232,7 +232,7 @@ impl DaemonHost for SystemDaemonHost {
         if !path.exists() {
             return Ok(None);
         }
-        let out = Command::new("plutil")
+        let out = crate::spawn::command("plutil")
             .args(["-convert", "json", "-o", "-"])
             .arg(path)
             .output()
@@ -250,7 +250,7 @@ impl DaemonHost for SystemDaemonHost {
     }
 
     fn print(&self, target: &str) -> Result<Option<String>, String> {
-        let out = Command::new("launchctl")
+        let out = crate::spawn::command("launchctl")
             .args(["print", target])
             .output()
             .map_err(|error| format!("launchctl print {target} could not run: {error}"))?;
@@ -315,12 +315,14 @@ impl super::Launchctl for SystemLaunchctl {
     fn bootout(&self, target: &str) -> Result<(), String> {
         launchctl_outcome(
             "bootout",
-            Command::new("launchctl").args(["bootout", target]).output(),
+            crate::spawn::command("launchctl")
+                .args(["bootout", target])
+                .output(),
         )
     }
 
     fn print(&self, target: &str) -> Option<String> {
-        Command::new("launchctl")
+        crate::spawn::command("launchctl")
             .args(["print", target])
             .output()
             .ok()
@@ -331,7 +333,7 @@ impl super::Launchctl for SystemLaunchctl {
     fn bootstrap(&self, domain: &str, plist: &str) -> Result<(), String> {
         launchctl_outcome(
             "bootstrap",
-            Command::new("launchctl")
+            crate::spawn::command("launchctl")
                 .args(["bootstrap", domain, plist])
                 .output(),
         )
@@ -500,7 +502,7 @@ pub fn registration_report(spec: &ServiceSpec) -> RegistrationReport {
 
 fn uninstall_agent(spec: &ServiceSpec) -> Result<(), String> {
     let target = format!("{}/{}", gui_domain(), spec.label);
-    let _ = Command::new("launchctl")
+    let _ = crate::spawn::command("launchctl")
         .args(["bootout", &target])
         .output();
     if let Ok(path) = plist_path(&spec.label) {
@@ -535,7 +537,7 @@ pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
         std::iter::once(spec.label.as_str()).chain(legacy),
         |label| {
             let target = format!("{domain}/{label}");
-            let output = Command::new("launchctl")
+            let output = crate::spawn::command("launchctl")
                 .args(["bootout", &target])
                 .output()
                 .map_err(|error| format!("launchctl bootout {target}: {error}"))?;
@@ -627,7 +629,7 @@ pub fn location(spec: &ServiceSpec) -> Option<PathBuf> {
 
 pub fn runtime(spec: &ServiceSpec) -> Option<super::ServiceRuntime> {
     let target = print_target(spec);
-    let out = Command::new("launchctl")
+    let out = crate::spawn::command("launchctl")
         .args(["print", &target])
         .output()
         .ok()
@@ -655,7 +657,7 @@ pub fn describe_unit(identity: &LegacyIdentity) -> Result<Option<RegisteredUnit>
     };
     let path = plist_path(label)?;
     let target = format!("{}/{label}", gui_domain());
-    let runtime = Command::new("launchctl")
+    let runtime = crate::spawn::command("launchctl")
         .args(["print", &target])
         .output()
         .ok()
@@ -666,7 +668,7 @@ pub fn describe_unit(identity: &LegacyIdentity) -> Result<Option<RegisteredUnit>
         return Ok(None);
     }
     let description = if present {
-        let out = Command::new("plutil")
+        let out = crate::spawn::command("plutil")
             .args(["-convert", "json", "-o", "-"])
             .arg(&path)
             .output()
@@ -698,12 +700,12 @@ pub fn evict_legacy(identity: &LegacyIdentity) -> Result<(), String> {
         return Ok(());
     };
     let target = format!("{}/{label}", gui_domain());
-    let booted_out = Command::new("launchctl")
+    let booted_out = crate::spawn::command("launchctl")
         .args(["bootout", &target])
         .output();
     // Nothing loaded is an error from launchctl and not one here; a job still
     // loaded afterwards is, whatever bootout said, because it keeps respawning.
-    let still_loaded = Command::new("launchctl")
+    let still_loaded = crate::spawn::command("launchctl")
         .args(["print", &target])
         .output()
         .is_ok_and(|out| out.status.success());

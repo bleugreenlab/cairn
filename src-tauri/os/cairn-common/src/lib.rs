@@ -76,6 +76,7 @@ pub mod service;
 pub mod shell_words;
 pub mod signed_in_tool;
 pub mod skip_ledger;
+pub mod spawn;
 pub mod stack_sample;
 pub mod standing_grant;
 pub mod task;

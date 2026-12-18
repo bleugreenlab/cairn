@@ -74,8 +74,7 @@ fn derive_key(machine_id: &str) -> [u8; 32] {
 pub fn get_machine_id() -> String {
     #[cfg(target_os = "macos")]
     {
-        use std::process::Command;
-        if let Ok(output) = Command::new("ioreg")
+        if let Ok(output) = cairn_common::spawn::command("ioreg")
             .args(["-rd1", "-c", "IOPlatformExpertDevice"])
             .output()
         {

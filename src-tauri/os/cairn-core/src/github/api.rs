@@ -15,7 +15,6 @@ use crate::security::broker::github::{AppAuthority, InstallationAuthority, API_B
 use cairn_core_base::services::{HttpClient, HttpResponse};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use std::process::Command;
 
 // Named as it always was at the call sites below; the constant itself now lives
 // beside the broker that authenticates against it.
@@ -462,7 +461,7 @@ pub struct Step {
 
 /// Get repo remote URL from git directory.
 pub(crate) fn get_repo_remote(repo_path: &str) -> Result<String, String> {
-    let output = Command::new("git")
+    let output = cairn_common::spawn::command("git")
         .args(["remote", "get-url", "origin"])
         .current_dir(repo_path)
         .output()

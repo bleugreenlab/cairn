@@ -217,13 +217,8 @@ pub(super) fn build_command(config: &SpawnConfig) -> Result<std::process::Comman
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let priority = crate::priority::creation_flags(config.priority);
-        if priority != 0 {
-            // WHY: this replaces the `CREATE_NO_WINDOW` flag `command_on_path`
-            // set, so it is restated.
-            cmd.creation_flags(crate::env::CREATE_NO_WINDOW | priority);
-        }
+        use cairn_common::spawn::SilentCreationFlags;
+        cmd.set_silent_creation_flags(crate::priority::creation_flags(config.priority));
     }
 
     Ok(cmd)

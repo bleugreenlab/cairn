@@ -6,8 +6,10 @@ use crate::execution::cache::{
 };
 use crate::execution::checks::check_input_hashes;
 use crate::orchestrator::TurnEndSlot;
+use cairn_common::identity::PrincipalRef;
 use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::SearchIndex;
 
@@ -423,6 +425,121 @@ pub async fn landed_wave() -> Option<LandedWaveFixture> {
         db: f.db,
         head,
         landed,
+        _root: f.root,
+    })
+}
+
+pub const SETUP_ONLY_CONFIG: &[u8] = b"setupCommands: [bun install]\n";
+pub const UNPARSEABLE_CONFIG: &[u8] = b"checks: [unterminated\n";
+pub const NOT_UTF8_CONFIG: &[u8] = b"\xff\xfe";
+
+#[derive(Clone, Copy)]
+pub enum HeadConfig {
+    InTree(Option<&'static [u8]>),
+    UntrustedInTree,
+    Workspace(Option<&'static [u8]>),
+    StorelessWorkspace,
+}
+
+pub(crate) async fn configured(config: HeadConfig) -> (Fixture, std::path::PathBuf) {
+    let f = Fixture::new("unused").await;
+    let repo = f.root.path().join("repo");
+    std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+    init_project(&repo);
+    if let HeadConfig::InTree(Some(bytes)) = config {
+        std::fs::write(repo.join(".cairn/config.yaml"), bytes).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "config"]);
+    }
+    f.db.execute(
+        "UPDATE projects SET repo_path=?1, default_branch='main' WHERE id='project-a'",
+        (repo.to_string_lossy().into_owned(),),
+    )
+    .await
+    .unwrap();
+    if matches!(
+        config,
+        HeadConfig::Workspace(_) | HeadConfig::StorelessWorkspace
+    ) {
+        f.db.execute(
+            "UPDATE projects SET config_source='workspace' WHERE id='project-a'",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+    if !matches!(config, HeadConfig::UntrustedInTree) {
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
+    }
+    if let HeadConfig::Workspace(bytes) = config {
+        let creator = PrincipalRef::Machine {
+            device_id: "test-device".into(),
+        };
+        let store =
+            ProjectConfigStore::initialize(&f.orch.config_dir, "project-a", &creator).unwrap();
+        if let Some(bytes) = bytes {
+            let head = store.snapshot().unwrap();
+            store
+                .transaction(
+                    head.sha(),
+                    &creator,
+                    "configuration",
+                    &[StoreEffect::Write {
+                        path: "config.yaml".into(),
+                        bytes: bytes.to_vec(),
+                    }],
+                )
+                .unwrap();
+        }
+    }
+    (f, repo)
+}
+
+pub struct SubmittedNode {
+    pub orch: Orchestrator,
+    pub db: Arc<LocalDb>,
+    pub head: String,
+    _root: tempfile::TempDir,
+}
+
+pub async fn submitted_node(config: HeadConfig) -> Option<SubmittedNode> {
+    let bin = jj_bin()?;
+    let (mut f, repo) = configured(config).await;
+    f.orch.jj_binary_path = bin.clone();
+    git(&repo, &["checkout", "-qb", "review-branch"]);
+    std::fs::write(repo.join("shared.rs"), "branch\n").unwrap();
+    git(&repo, &["commit", "-qam", "branch work"]);
+    let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    f.db.execute_script(
+        "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+           VALUES('issue-a','project-a',1,'I','active',1,1);
+         INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+           VALUES('exec-a','r','issue-a','project-a','running',1,1);
+         INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,submission_gate,created_at,updated_at)
+           VALUES('job-a','project-a','issue-a','exec-a','running','builder','builder','review-branch','main',1,1,1);",
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,body,source_branch,target_branch,status,opened_at,updated_at,head_sha)
+           VALUES('mr-a','job-a','project-a','issue-a','T','B','review-branch','main','open',1,1,?1)",
+        (head.clone(),),
+    )
+    .await
+    .unwrap();
+    f.db.execute(
+        "INSERT INTO pr_submissions(id,project_id,issue_id,execution_id,job_id,node_id,merge_request_id,branch,head_oid,generation,artifact_id,artifact_version,submitted_at_ms)
+           VALUES('submission-a','project-a','issue-a','exec-a','job-a','builder','mr-a','review-branch',?1,1,'artifact-a',1,1)",
+        (head.clone(),),
+    )
+    .await
+    .unwrap();
+    let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
+    cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+    Some(SubmittedNode {
+        orch: f.orch,
+        db: f.db,
+        head,
         _root: f.root,
     })
 }

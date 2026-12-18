@@ -171,7 +171,7 @@ pub async fn live_checkout_residency_request(
 ) -> Result<ResidencyAcquireRequest, String> {
     let checkout = repo_path.to_string();
     let base_commit = tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new("git")
+        let output = cairn_common::spawn::command("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&checkout)
             .output()

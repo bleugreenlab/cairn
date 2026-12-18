@@ -9,6 +9,7 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
+cairn-common = { path = "../cairn-common" }
 sha2 = "0.10"
 zstd = "0.13"
 # Session archival object access (CAIRN-1538). Focused gix crates only — not the

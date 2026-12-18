@@ -57,12 +57,14 @@ impl SupervisorProbe for RunnerSupervisorProbe {
 
 #[cfg(target_os = "macos")]
 fn platform_probe(deadline: Instant) -> SupervisionProof {
-    use std::process::Command;
     let label = super::RUNNER_LABEL;
     // SAFETY: getuid() is infallible and has no preconditions.
     let uid = unsafe { libc::getuid() };
     let target = format!("gui/{uid}/{label}");
-    let print = match run_bounded(Command::new("launchctl").args(["print", &target]), deadline) {
+    let print = match run_bounded(
+        crate::spawn::command("launchctl").args(["print", &target]),
+        deadline,
+    ) {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         Ok(_) => return SupervisionProof::NotSupervised(format!("launchd has no {label} job")),
         Err(error) => {
@@ -74,7 +76,7 @@ fn platform_probe(deadline: Instant) -> SupervisionProof {
         Err(error) => return SupervisionProof::NotSupervised(error),
     };
     let json = match run_bounded(
-        Command::new("plutil")
+        crate::spawn::command("plutil")
             .args(["-convert", "json", "-o", "-"])
             .arg(&plist),
         deadline,
@@ -96,7 +98,6 @@ fn platform_probe(deadline: Instant) -> SupervisionProof {
 
 #[cfg(target_os = "linux")]
 fn platform_probe(deadline: Instant) -> SupervisionProof {
-    use std::process::Command;
     let unit = super::RUNNER_UNIT;
     let cgroup = match std::fs::read_to_string("/proc/self/cgroup") {
         Ok(cgroup) => cgroup,
@@ -105,7 +106,7 @@ fn platform_probe(deadline: Instant) -> SupervisionProof {
         }
     };
     let show = match run_bounded(
-        Command::new("systemctl").args([
+        crate::spawn::command("systemctl").args([
             "--user",
             "show",
             unit,

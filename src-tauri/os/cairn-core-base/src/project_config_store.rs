@@ -575,7 +575,7 @@ pub mod spawn_census {
 fn command(repo: &Path) -> Command {
     #[cfg(any(test, feature = "test-utils"))]
     spawn_census::record(repo);
-    let mut cmd = Command::new("git");
+    let mut cmd = cairn_common::spawn::command("git");
     // Store operations never run hooks, sign commits, or prune historical objects.
     cmd.args([
         "-c",

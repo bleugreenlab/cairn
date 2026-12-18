@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 const RUN_USER: &str = "/run/user";
@@ -174,7 +174,7 @@ impl Mask {
     }
 
     fn probe(&self) -> Result<(), String> {
-        let mut command = Command::new("/bin/true");
+        let mut command = cairn_common::spawn::command("/bin/true");
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -4,7 +4,6 @@
 
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::{
     parse_systemd_unit, resolved_unit_dir, systemd_install_steps, systemd_unit_contents,
@@ -38,7 +37,7 @@ impl Linger for SystemLinger {
         if Path::new("/var/lib/systemd/linger").join(user).exists() {
             return Ok(true);
         }
-        let result = Command::new("loginctl")
+        let result = crate::spawn::command("loginctl")
             .args(["show-user", user, "-p", "Linger", "--value"])
             .output()
             .map_err(|error| {
@@ -53,7 +52,7 @@ impl Linger for SystemLinger {
     }
 
     fn enable_linger(&self, user: &str) -> Result<(), String> {
-        let result = Command::new("loginctl")
+        let result = crate::spawn::command("loginctl")
             .args(["--no-ask-password", "enable-linger", user])
             .output()
             .map_err(|error| format!("loginctl: {error}"))?;
@@ -103,7 +102,7 @@ pub fn refresh_if_stale(spec: &ServiceSpec) -> bool {
     };
     let own_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
     let needs_reload = || {
-        Command::new("systemctl")
+        crate::spawn::command("systemctl")
             .args([
                 "--user",
                 "show",
@@ -166,7 +165,7 @@ pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
         std::iter::once(spec.unit_name.as_str()).chain(legacy),
         |unit| {
             let stopped = run_systemctl(&["stop", unit]);
-            let still_active = Command::new("systemctl")
+            let still_active = crate::spawn::command("systemctl")
                 .args(["--user", "is-active", "--quiet", unit])
                 .status()
                 .is_ok_and(|status| status.success());
@@ -202,7 +201,7 @@ pub fn is_installed(spec: &ServiceSpec) -> bool {
 }
 
 pub fn is_loaded(spec: &ServiceSpec) -> bool {
-    Command::new("systemctl")
+    crate::spawn::command("systemctl")
         .args(["--user", "is-active", &spec.unit_name])
         .output()
         .map(|o| o.status.success())
@@ -214,7 +213,7 @@ pub fn location(spec: &ServiceSpec) -> Option<PathBuf> {
 }
 
 pub fn runtime(spec: &ServiceSpec) -> Option<super::ServiceRuntime> {
-    let out = Command::new("systemctl")
+    let out = crate::spawn::command("systemctl")
         .args([
             "--user",
             "show",
@@ -230,7 +229,7 @@ pub fn runtime(spec: &ServiceSpec) -> Option<super::ServiceRuntime> {
 }
 
 pub fn recent_log(spec: &ServiceSpec, lines: usize) -> Option<String> {
-    let out = Command::new("journalctl")
+    let out = crate::spawn::command("journalctl")
         .args([
             "--user",
             "--unit",
@@ -257,7 +256,7 @@ pub fn describe_unit(identity: &LegacyIdentity) -> Result<Option<RegisteredUnit>
         return Ok(None);
     };
     let path = unit_path(unit)?;
-    let shown = Command::new("systemctl")
+    let shown = crate::spawn::command("systemctl")
         .args([
             "--user",
             "show",
@@ -305,7 +304,7 @@ pub fn evict_legacy(identity: &LegacyIdentity) -> Result<(), String> {
     // A unit that is not loaded makes `disable` fail; that is nothing to stop.
     // A unit still active afterwards is a real failure, whatever disable said.
     let disabled = run_systemctl(&["disable", "--now", unit]);
-    let still_active = Command::new("systemctl")
+    let still_active = crate::spawn::command("systemctl")
         .args(["--user", "is-active", "--quiet", unit])
         .status()
         .is_ok_and(|status| status.success());
@@ -327,7 +326,7 @@ pub fn evict_legacy(identity: &LegacyIdentity) -> Result<(), String> {
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
     let mut full = vec!["--user"];
     full.extend_from_slice(args);
-    let out = Command::new("systemctl")
+    let out = crate::spawn::command("systemctl")
         .args(&full)
         .output()
         .map_err(|e| format!("systemctl {}: {e}", args.join(" ")))?;

@@ -12188,6 +12188,12 @@ pub struct LearnedResourceEstimate {
 /// without a FAIL verdict line now reads as unmeasured rather than failed,
 /// which placement refuses exactly as it refuses a failure. An older
 /// executor keeps advertising what it did, which a runner reads as before.
+///
+/// Silent child processes do not move the number. Every process either peer
+/// starts is built by [`crate::spawn`], which on Windows only adds
+/// `CREATE_NO_WINDOW` to the child's creation flags. No frame, field or
+/// verdict changes, and an older peer's children differ only in drawing a
+/// console window on a GUI-subsystem parent.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 #[cfg(test)]

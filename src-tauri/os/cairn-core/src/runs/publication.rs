@@ -601,7 +601,7 @@ pub(crate) fn verify_available_delta(
         ],
         "verify build-slot delta object availability",
     )?;
-    let relationship = std::process::Command::new("git")
+    let relationship = cairn_common::spawn::command("git")
         .args([
             "merge-base",
             "--is-ancestor",
@@ -622,7 +622,7 @@ pub(crate) fn git_output(
     args: &[&str],
     context: &str,
 ) -> Result<String, String> {
-    let output = std::process::Command::new("git")
+    let output = cairn_common::spawn::command("git")
         .args(args)
         .current_dir(repository)
         .output()
@@ -2068,7 +2068,7 @@ async fn merge_base_for_carried_parent(
 }
 
 pub(crate) fn git_is_ancestor(repository: &Path, ancestor: &str, descendant: &str) -> bool {
-    std::process::Command::new("git")
+    cairn_common::spawn::command("git")
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .current_dir(repository)
         .status()

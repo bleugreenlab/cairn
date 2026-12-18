@@ -11,7 +11,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
@@ -1143,7 +1142,7 @@ async fn set_executable(_: &Path) -> VoiceResult<()> {
 
 #[cfg(target_os = "macos")]
 async fn clear_quarantine(path: &Path) -> VoiceResult<()> {
-    let status = Command::new("/usr/bin/xattr")
+    let status = cairn_common::spawn::tokio_command("/usr/bin/xattr")
         .arg("-d")
         .arg("com.apple.quarantine")
         .arg(path)
@@ -1152,7 +1151,7 @@ async fn clear_quarantine(path: &Path) -> VoiceResult<()> {
         .map_err(|error| VoiceError::Install(format!("clearing quarantine failed: {error}")))?;
     // xattr returns nonzero when the attribute is absent; verify it is absent.
     if !status.success() {
-        let check = Command::new("/usr/bin/xattr")
+        let check = cairn_common::spawn::tokio_command("/usr/bin/xattr")
             .arg("-p")
             .arg("com.apple.quarantine")
             .arg(path)
@@ -1209,7 +1208,7 @@ pub(crate) async fn probe_engine(path: &Path, version: &str) -> VoiceResult<Engi
     let probe_failed = |error: std::io::Error| {
         VoiceError::Install(format!("engine identity probe failed: {error}"))
     };
-    let mut command = Command::new(path);
+    let mut command = cairn_common::spawn::tokio_command(path);
     command
         .arg("--distribution-info")
         .stdin(Stdio::null())

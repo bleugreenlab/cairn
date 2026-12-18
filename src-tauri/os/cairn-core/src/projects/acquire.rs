@@ -94,7 +94,7 @@ fn missing_git(
 
 // WHY: Probing the macOS Git shim directly can open a developer-tools installation prompt.
 fn macos_developer_tools_installed() -> bool {
-    std::process::Command::new("/usr/bin/xcode-select")
+    cairn_common::spawn::command("/usr/bin/xcode-select")
         .arg("-p")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

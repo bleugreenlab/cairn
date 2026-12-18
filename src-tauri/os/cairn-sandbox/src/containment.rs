@@ -104,7 +104,7 @@ fn mount_topology() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("/sbin/mount").output().ok()?;
+        let output = cairn_common::spawn::command("/sbin/mount").output().ok()?;
         output
             .status
             .success()
@@ -227,7 +227,7 @@ fn probe_batch_spawn_filesystem_at(
         Some(policy) => crate::wrap_argv("/bin/sh", &args, policy),
         None => ("/bin/sh".to_string(), args),
     };
-    let mut command = std::process::Command::new(&program);
+    let mut command = cairn_common::spawn::command(&program);
     command.args(&args);
     if let Some(policy) = &policy {
         crate::install_pre_exec(&mut command, policy)
@@ -409,7 +409,7 @@ pub fn probe_host_socket(
         Some(policy) => crate::wrap_argv("/bin/true", &[], policy),
         None => ("/bin/true".to_string(), Vec::new()),
     };
-    let mut command = std::process::Command::new(&program);
+    let mut command = cairn_common::spawn::command(&program);
     command.args(&args).current_dir(worktree.path());
     let _pty_master = match class {
         ProcessClass::PtyResident => {
@@ -790,7 +790,7 @@ pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
         );
         let confinement = crate::Confinement::CredentialFloor;
         let (program, args) = confinement.wrap_argv("/bin/sh", &["-c".to_string(), script]);
-        let mut command = std::process::Command::new(&program);
+        let mut command = cairn_common::spawn::command(&program);
         command.args(&args);
         confinement
             .install_pre_exec(&mut command)
@@ -959,7 +959,7 @@ fn attempt_logins(
     script.push_str("exit 0\n");
 
     let (program, args) = wrap("/bin/sh", &["-c".to_string(), script]);
-    let mut command = std::process::Command::new(&program);
+    let mut command = cairn_common::spawn::command(&program);
     command
         .args(&args)
         .current_dir(cell)
@@ -1107,7 +1107,7 @@ fn run_page_call_spawn(
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
     let (wrapped, wrapped_args) = crate::wrap_argv(program, args, policy);
-    let mut command = std::process::Command::new(&wrapped);
+    let mut command = cairn_common::spawn::command(&wrapped);
     command
         .args(&wrapped_args)
         .env_clear()
@@ -1497,7 +1497,7 @@ fn macos_fold_process_table(
         return crossing;
     };
     let marker = format!("pc-env-{}", uuid::Uuid::new_v4().simple());
-    let mut sibling = match std::process::Command::new("/bin/sleep")
+    let mut sibling = match cairn_common::spawn::command("/bin/sleep")
         .arg("30")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")

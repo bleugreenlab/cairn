@@ -125,7 +125,7 @@ fn gui_domain() -> String {
 
 #[cfg(target_os = "macos")]
 async fn launchctl(verb: &str, args: &[std::ffi::OsString]) -> Result<(), String> {
-    let mut command = tokio::process::Command::new("/bin/launchctl");
+    let mut command = cairn_common::spawn::tokio_command("/bin/launchctl");
     command.arg(verb).args(args).kill_on_drop(true);
     match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
         Ok(Ok(output)) if output.status.success() => Ok(()),

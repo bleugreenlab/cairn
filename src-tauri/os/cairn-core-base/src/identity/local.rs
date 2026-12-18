@@ -27,7 +27,7 @@ pub fn credential_store_from_git_config(config_dir: &Path) -> CredentialStore {
 }
 
 fn git_config_value(key: &str) -> Option<String> {
-    std::process::Command::new("git")
+    cairn_common::spawn::command("git")
         .args(["config", "--global", key])
         .output()
         .ok()

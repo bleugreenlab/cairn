@@ -524,7 +524,7 @@ async fn run_child(
     let watcher = isolated.clone();
     let _violation_watch = tokio::task::spawn_blocking(move || watcher.watch_violations()).await;
     let spawned_at = std::time::SystemTime::now();
-    let mut command = tokio::process::Command::new(program);
+    let mut command = cairn_common::spawn::tokio_command(program);
     command
         .args(args)
         .env_clear()

@@ -1518,4 +1518,33 @@ mod tests {
         assert!(error.contains("src/lib.rs"), "{error}");
         assert!(!error.contains("src-tauri/Cargo.lock"), "{error}");
     }
+
+    #[tokio::test]
+    async fn a_submitted_head_declaring_no_checks_lands_and_an_unreadable_contract_refuses() {
+        use cairn_core::internal::execution::checks_status::projection_testing::{
+            submitted_node, HeadConfig, UNPARSEABLE_CONFIG,
+        };
+        for (config, lands) in [
+            (HeadConfig::InTree(None), true),
+            (HeadConfig::Workspace(None), true),
+            (HeadConfig::InTree(Some(UNPARSEABLE_CONFIG)), false),
+        ] {
+            let Some(node) = submitted_node(config).await else {
+                return;
+            };
+            let expected = if lands {
+                Ok(node.head.clone())
+            } else {
+                Err(
+                    "the check ledger could not be read, so the submitted head's gate checks are \
+                     unproven"
+                        .to_string(),
+                )
+            };
+            assert_eq!(
+                submitted_landing_head(&node.orch, &node.db, "job-a", "mr-a").await,
+                Some(expected)
+            );
+        }
+    }
 }

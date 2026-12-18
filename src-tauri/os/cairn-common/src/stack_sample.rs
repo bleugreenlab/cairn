@@ -30,7 +30,7 @@ impl StackSampler for PlatformSampler {
     #[cfg(target_os = "macos")]
     fn sample(&self, pid: u32, seconds: u32, limit: Duration) -> Result<String, String> {
         use std::io::Read;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
         // `-file` keeps `sample` from leaving its own copy in /tmp.
@@ -43,7 +43,7 @@ impl StackSampler for PlatformSampler {
             std::process::id()
         ));
         let _cleanup = RemoveOnDrop(&report);
-        let mut child = Command::new("/usr/bin/sample")
+        let mut child = crate::spawn::command("/usr/bin/sample")
             .arg(pid.to_string())
             .arg(seconds.max(1).to_string())
             .arg("-file")

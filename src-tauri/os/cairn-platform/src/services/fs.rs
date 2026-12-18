@@ -308,7 +308,7 @@ impl FileSystem for RealFileSystem {
             if target.is_dir() {
                 std::os::windows::fs::symlink_dir(target, link)
                     .or_else(|_| {
-                        std::process::Command::new("cmd")
+                        cairn_common::spawn::command("cmd")
                             .args(["/c", "mklink", "/J"])
                             .arg(link.as_os_str())
                             .arg(target.as_os_str())

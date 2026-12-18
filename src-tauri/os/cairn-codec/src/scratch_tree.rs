@@ -180,7 +180,7 @@ impl ScratchRepo {
             .map_err(|error| format!("stage a store in {}: {error}", parent.display()))?;
         let staged = staging.path().join("store.git");
         // host-default-branch: HEAD only marks a finished create and is never resolved to a branch.
-        let output = Command::new("git")
+        let output = cairn_common::spawn::command("git")
             .args(["init", "--bare", "--quiet"])
             .arg(&staged)
             .stdin(Stdio::null())
@@ -215,7 +215,7 @@ impl ScratchRepo {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new("git");
+        let mut command = cairn_common::spawn::command("git");
         command
             .args(SCRATCH_GIT_CONFIG)
             .env("GIT_DIR", &self.git_dir)

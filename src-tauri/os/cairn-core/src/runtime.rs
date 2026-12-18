@@ -102,7 +102,7 @@ fn checkout_page_render_bundle(repo: &Path) -> Result<PathBuf, String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let out = repo.join("src-tauri/runtime/page-render");
     let bun = crate::env::resolve_sidecar("bun");
-    let output = std::process::Command::new(&bun)
+    let output = cairn_common::spawn::command(&bun)
         .arg(repo.join("scripts/build-page-render.ts"))
         .arg("--if-stale")
         .arg("--out")

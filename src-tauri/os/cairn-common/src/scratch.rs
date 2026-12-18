@@ -208,7 +208,7 @@ fn create_link(target: &Path, link: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn create_link(target: &Path, link: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt as _;
-    let status = std::process::Command::new("cmd")
+    let status = crate::spawn::command("cmd")
         .raw_arg(format!(
             "/c mklink /J \"{}\" \"{}\"",
             link.display(),

@@ -2,7 +2,6 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 /// Which Git-ignored paths of the source checkout are copied into a new cell.
 /// Paths no `copy` pattern matches are skipped and left to setup commands.
@@ -77,58 +76,7 @@ pub trait PopulateBackend {
 /// discarding a tree it will not use.
 pub const POPULATION_HALTED: &str = "population halted before it finished";
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RealPopulateBackend;
-impl PopulateBackend for RealPopulateBackend {
-    fn ignored_paths(&self, source_root: &Path) -> Result<Vec<String>, String> {
-        let output = Command::new("git")
-            .args([
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-            ])
-            .current_dir(source_root)
-            .output()
-            .map_err(|error| format!("run git ls-files: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "git ls-files failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect())
-    }
-    fn exists(&self, path: &Path) -> bool {
-        path.exists()
-    }
-    fn is_symlink(&self, path: &Path) -> bool {
-        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-    }
-    fn create_dir_all(&self, path: &Path) -> Result<(), String> {
-        fs::create_dir_all(path).map_err(|e| e.to_string())
-    }
-    fn copy_file(&self, source: &Path, destination: &Path) -> Result<(), String> {
-        fs::copy(source, destination)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    fn copy_dir_recursive(
-        &self,
-        source: &Path,
-        destination: &Path,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
-        copy_dir_recursive(source, destination, stop)
-    }
-}
-
-fn copy_dir_recursive(
+pub fn copy_dir_recursive(
     source: &Path,
     destination: &Path,
     stop: &dyn Fn() -> bool,
@@ -263,29 +211,6 @@ pub fn populate_until<B: PopulateBackend>(
     Ok(result)
 }
 
-pub fn populate_real(
-    source_root: &Path,
-    destination_root: &Path,
-    config: &PopulateConfig,
-) -> Result<PopulateResult, String> {
-    populate(&RealPopulateBackend, source_root, destination_root, config)
-}
-
-pub fn populate_real_until(
-    source_root: &Path,
-    destination_root: &Path,
-    config: &PopulateConfig,
-    stop: &dyn Fn() -> bool,
-) -> Result<PopulateResult, String> {
-    populate_until(
-        &RealPopulateBackend,
-        source_root,
-        destination_root,
-        config,
-        stop,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,42 +288,6 @@ mod tests {
             }
         );
     }
-    #[cfg(unix)]
-    #[test]
-    fn real_populate_creates_no_symlinks_for_copied_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let source_root = temp.path().join("source");
-        let destination_root = temp.path().join("dest");
-        fs::create_dir_all(source_root.join("cache")).unwrap();
-        fs::write(source_root.join("cache/data"), b"warm").unwrap();
-        fs::write(source_root.join(".gitignore"), "cache/\n").unwrap();
-        fs::create_dir_all(&destination_root).unwrap();
-        let git = |args: &[&str]| {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(&source_root)
-                .output()
-                .unwrap()
-                .status
-                .success());
-        };
-        git(&["init", "-b", "main", "-q"]);
-
-        let result = populate_real(
-            &source_root,
-            &destination_root,
-            &PopulateConfig {
-                copy: vec!["cache/".into()],
-            },
-        )
-        .unwrap();
-
-        assert_eq!(result.copied, 1);
-        let copied = destination_root.join("cache");
-        assert!(!fs::symlink_metadata(&copied).unwrap().is_symlink());
-        assert_eq!(fs::read(copied.join("data")).unwrap(), b"warm");
-    }
-
     #[test]
     fn preserves_existing_and_dangling_symlink_destinations() {
         let mut fake = Fake {

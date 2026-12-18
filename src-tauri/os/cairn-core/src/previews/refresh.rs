@@ -902,7 +902,7 @@ fn prepare_kit(root: &Path, build_id: &str) -> Result<PathBuf, KitError> {
     let helper = kit.join(HELPER_NAME);
     if !helper.is_file() {
         let staged = kit.join(format!(".{HELPER_NAME}.{}", std::process::id()));
-        let output = std::process::Command::new("cc")
+        let output = cairn_common::spawn::command("cc")
             .args([
                 "-O2",
                 "-Wall",
@@ -974,7 +974,7 @@ async fn run_census_window(host: RefreshHost, plan: WindowPlan) -> WindowRun {
         "cairn-orch.{}.jsonl",
         utc(now_ms()).format("%Y-%m-%d")
     ));
-    let mut command = tokio::process::Command::new(&host.bun);
+    let mut command = cairn_common::spawn::tokio_command(&host.bun);
     command
         .current_dir(&kit)
         .arg(kit.join(WINDOW_SCRIPT_NAME))

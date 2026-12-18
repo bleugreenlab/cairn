@@ -4283,17 +4283,22 @@ pub async fn render_turn_end_checks_section(
     let statuses = crate::execution::checks_status::node_check_statuses(orch, job_id).await;
     let live = orch.turn_end_check_runtime_status(job_id).is_some();
     let header = review_progress_header(orch, job_id).await;
-    let Some(statuses) = statuses else {
-        if !live
+    let quiet = move || async move {
+        !live
             && !crate::execution::checks_status::has_recorded_wave(orch, job_id).await
             && orch.review_deferrals.unreviewed_for(job_id).is_none()
-        {
+    };
+    let Some(statuses) = statuses else {
+        if quiet().await {
             return None;
         }
         return Some(format!(
             "\n### Systematic checks\n\n{header}\n\nCurrent lanes could not be read.\n"
         ));
     };
+    if statuses.is_empty() && quiet().await {
+        return None;
+    }
     // A summary needs somewhere the full account can be read; a node whose
     // `/checks` cannot be addressed keeps the account inline instead.
     let full_account = match detail {

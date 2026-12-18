@@ -13,6 +13,7 @@ use crate::execution::check_parsers::{
 use crate::execution::checks::{
     check_input_hashes_under_semantics, head_verdicts, head_verdicts_conn,
     load_checks_contract_at_revision, ChangeBasis, CheckFailureKind, CommitChecksContract,
+    CommitChecksContractError,
 };
 use crate::execution::checks_base::{attribute_lanes, failing_tests, BaseAttribution};
 use crate::execution::checks_turn_end::{
@@ -1235,8 +1236,8 @@ impl NodeCheckStatusCache {
     /// then read at exactly that revision, never re-resolved against a later
     /// HEAD. The memo is keyed by revision and code commit together, because a
     /// Workspace publication changes the contract at unchanged code. Both halves
-    /// are immutable, so the memo needs no invalidation. A read that finds no
-    /// contract is not remembered: absence can be a read that failed.
+    /// are immutable, so the memo needs no invalidation. A read that fails is
+    /// not remembered.
     async fn contract_at_commit(
         &self,
         db: &LocalDb,
@@ -1267,19 +1268,30 @@ impl NodeCheckStatusCache {
         {
             return Some(contract);
         }
-        let contract = Arc::new(
-            load_checks_contract_at_revision(
-                db,
-                home,
-                project_id,
-                object_repository,
-                commit,
-                &key.0,
-            )
-            .await
-            .map_err(|error| log::debug!("checks: {}", error.manual_diagnostic(commit)))
-            .ok()?,
-        );
+        let loaded = match load_checks_contract_at_revision(
+            db,
+            home,
+            project_id,
+            object_repository,
+            commit,
+            &key.0,
+        )
+        .await
+        {
+            Ok(contract) => contract,
+            Err(CommitChecksContractError::Missing | CommitChecksContractError::NoChecks) => {
+                CommitChecksContract {
+                    contract: crate::config::project_settings::ChecksContract::default(),
+                    governing_revision: key.0.clone(),
+                    workspace_policy: None,
+                }
+            }
+            Err(error) => {
+                log::debug!("checks: {}", error.manual_diagnostic(commit));
+                return None;
+            }
+        };
+        let contract = Arc::new(loaded);
         if let Ok(mut memo) = self.contracts.lock() {
             if memo.len() >= CONTRACT_MEMO_LIMIT {
                 log::info!("node check contract memo cleared entries={}", memo.len());
@@ -8996,5 +9008,123 @@ mod projected_range_tests {
         // A head no projection read, such as one a landing created, has none.
         assert_eq!(cache.projected_range("job", Some("landed")), None);
         assert_eq!(cache.projected_range("other", None), None);
+    }
+}
+
+#[cfg(test)]
+mod absent_contract_tests {
+    use super::projection_testing::{
+        configured, submitted_node, Fixture, HeadConfig, NOT_UTF8_CONFIG, SETUP_ONLY_CONFIG,
+        UNPARSEABLE_CONFIG,
+    };
+    use super::*;
+    use crate::orchestrator::merge_queue::ingress::{branch_gates_clear, Authority, Authorized};
+    use cairn_core_base::jj::tests::git_stdout;
+
+    const UNPROVEN: &str =
+        "the check ledger could not be read, so the submitted head's gate checks are unproven";
+
+    const MATRIX: [(HeadConfig, bool); 8] = [
+        (HeadConfig::InTree(None), true),
+        (HeadConfig::InTree(Some(SETUP_ONLY_CONFIG)), true),
+        (HeadConfig::Workspace(None), true),
+        (HeadConfig::Workspace(Some(SETUP_ONLY_CONFIG)), true),
+        (HeadConfig::InTree(Some(UNPARSEABLE_CONFIG)), false),
+        (HeadConfig::InTree(Some(NOT_UTF8_CONFIG)), false),
+        (HeadConfig::UntrustedInTree, false),
+        (HeadConfig::StorelessWorkspace, false),
+    ];
+
+    fn remembered(f: &Fixture) -> usize {
+        f.orch
+            .node_check_status_cache
+            .contracts
+            .lock()
+            .unwrap()
+            .len()
+    }
+
+    async fn read(f: &Fixture, repo: &Path, commit: &str) -> Option<Arc<CommitChecksContract>> {
+        f.orch
+            .node_check_status_cache
+            .contract_at_commit(&f.db, &f.orch.config_dir, "project-a", repo, commit)
+            .await
+    }
+
+    #[tokio::test]
+    async fn only_a_revision_declaring_no_checks_is_remembered_as_an_empty_contract() {
+        for (config, empty) in MATRIX {
+            let (f, repo) = configured(config).await;
+            let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+            let contract = read(&f, &repo, &head).await;
+            if !empty {
+                assert!(contract.is_none());
+                assert_eq!(remembered(&f), 0);
+                continue;
+            }
+            let contract = contract.expect("an empty contract");
+            assert!(contract.contract.checks.is_empty());
+            assert!(contract.contract.unsupported.is_empty());
+            if let HeadConfig::InTree(_) = config {
+                assert_eq!(
+                    contract.governing_revision,
+                    ConfigRevision::InTreeCommit(head.clone())
+                );
+            } else {
+                assert!(matches!(
+                    contract.governing_revision,
+                    ConfigRevision::WorkspaceCommit { .. }
+                ));
+            }
+            assert_eq!(remembered(&f), 1);
+            assert!(Arc::ptr_eq(
+                &contract,
+                &read(&f, &repo, &head).await.unwrap()
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn gates_clear_a_head_declaring_no_checks_and_refuse_an_unreadable_contract() {
+        for (config, clears) in MATRIX {
+            let Some(node) = submitted_node(config).await else {
+                return;
+            };
+            let expected: Option<Vec<NodeCheckStatus>> = clears.then(Vec::new);
+            assert_eq!(node_check_statuses(&node.orch, "job-a").await, expected);
+            assert_eq!(
+                node_check_statuses_at_head(&node.orch, "job-a", &node.head).await,
+                expected
+            );
+            let submission = cairn_db::storage::pr_submissions::current_for_job(&node.db, "job-a")
+                .await
+                .unwrap()
+                .unwrap();
+            let authorized = Authorized {
+                submission,
+                authority: Authority::Reviewless {
+                    execution_id: "exec-a".into(),
+                },
+            };
+            assert_eq!(
+                branch_gates_clear(&node.orch, &authorized, &BTreeSet::new()).await,
+                if clears {
+                    Ok(())
+                } else {
+                    Err(UNPROVEN.to_string())
+                }
+            );
+            if let HeadConfig::InTree(None) = config {
+                assert_eq!(
+                    crate::execution::checks_turn_end::render_turn_end_checks_section(
+                        &node.orch,
+                        "job-a",
+                        crate::execution::checks_turn_end::PlacementDetail::Full,
+                    )
+                    .await,
+                    None
+                );
+            }
+        }
     }
 }

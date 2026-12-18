@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use super::is_full_commit;
@@ -131,7 +131,7 @@ fn null_device() -> &'static str {
 }
 
 fn run_git(policy: GitPolicy, cwd: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
+    let mut command = cairn_common::spawn::command("git");
     if let Some(cwd) = cwd {
         command.arg("-C").arg(cwd);
     }

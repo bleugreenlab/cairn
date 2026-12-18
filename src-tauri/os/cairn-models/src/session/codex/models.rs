@@ -124,7 +124,7 @@ pub fn discover_codex_models(
     )
     .map_err(|error| format!("Failed to write Codex discovery config: {error}"))?;
     let mut child = DiscoveryChild(
-        without_launch_credentials(Command::new(codex_path))
+        without_launch_credentials(cairn_common::spawn::command(codex_path))
             .arg("app-server")
             .env("CODEX_HOME", &discovery_home.0)
             .envs(extra_env)

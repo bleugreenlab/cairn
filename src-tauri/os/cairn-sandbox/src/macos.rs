@@ -52,7 +52,7 @@ pub(crate) fn process_confinement() -> Option<bool> {
     static CONFINED: OnceLock<Option<bool>> = OnceLock::new();
     *CONFINED.get_or_init(|| {
         // WHY: sandbox_check reports the platform baseline as denied even for writes a shell can make, so it cannot tell whether a profile is inherited.
-        Command::new("/usr/bin/sandbox-exec")
+        cairn_common::spawn::command("/usr/bin/sandbox-exec")
             .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -76,7 +76,7 @@ pub(crate) fn probe_nested_sandbox_write_under(outer: &Confinement) -> NestedSan
             &["-c".to_string(), "echo ok > probe".to_string()],
         );
         let (program, args) = outer.wrap_argv(&inner_program, &inner_args);
-        let mut command = Command::new(&program);
+        let mut command = cairn_common::spawn::command(&program);
         command.args(&args).current_dir(&root).stdin(Stdio::null());
         match outer
             .install_pre_exec(&mut command)
@@ -453,7 +453,7 @@ k=$!
 trap 'kill "$l" "$k" 2>/dev/null' TERM
 wait "$l"
 kill "$k" 2>/dev/null"#;
-    let mut command = Command::new("/bin/sh");
+    let mut command = cairn_common::spawn::command("/bin/sh");
     command
         .args(["-c", WRAPPER, "sh"])
         .args(argv)
@@ -1150,7 +1150,7 @@ fn recover_a_canary_denial(stream: &ViolationStream) -> ViolationRecoveryOutcome
         &[target.to_string_lossy().into_owned()],
         &policy,
     );
-    let output = match Command::new(program)
+    let output = match cairn_common::spawn::command(program)
         .args(args)
         .stdin(Stdio::null())
         .output()

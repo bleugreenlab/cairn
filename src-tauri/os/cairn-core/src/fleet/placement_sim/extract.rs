@@ -301,7 +301,7 @@ fn revision_command(repo: &str, revision: &str, suite: &str) -> Option<ResolvedC
     if revision.is_empty() || revision.starts_with('-') {
         return None;
     }
-    let output = std::process::Command::new("git")
+    let output = cairn_common::spawn::command("git")
         .args([
             "-C",
             repo,

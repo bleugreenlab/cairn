@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub(crate) enum ExecutorCommand {
@@ -191,7 +191,7 @@ fn ssh_probe_verdict(output: &Output) -> Result<(), SshProbeFailure> {
 
 fn run_ssh_probe(request: &AddRequest) -> Result<(), (SshProbeFailure, String)> {
     let target = ssh_target(request);
-    let output = Command::new("ssh")
+    let output = cairn_common::spawn::command("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
         .args(&request.extra_ssh_args)
         .arg("--")
@@ -275,7 +275,7 @@ fn prepare_ssh_auth(request: &AddRequest) -> Result<(), String> {
                         ssh_copy_id_guidance(request)
                     ));
                 }
-                let status = Command::new("ssh-keygen")
+                let status = cairn_common::spawn::console_command("ssh-keygen")
                     .args(["-t", "ed25519", "-N", ""])
                     .stdin(Stdio::inherit())
                     .stdout(Stdio::inherit())
@@ -290,7 +290,7 @@ fn prepare_ssh_auth(request: &AddRequest) -> Result<(), String> {
             let copy_args = ssh_copy_id_args(&request.extra_ssh_args);
             let copy_command = ssh_copy_id_command(request);
             eprintln!("Running `{copy_command}`…");
-            let status = Command::new("ssh-copy-id")
+            let status = cairn_common::spawn::console_command("ssh-copy-id")
                 .args(&copy_args)
                 .arg("--")
                 .arg(&target)

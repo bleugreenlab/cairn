@@ -1,12 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-pub(crate) const CREATE_NO_WINDOW: u32 = 0x08000000;
-
 pub fn get_user_path() -> &'static str {
     cairn_common::toolchain_path::user_path()
 }
@@ -382,34 +376,9 @@ pub fn find_binary_on_agent_path(name: &str) -> Result<String, String> {
 }
 
 fn find_binary_in(name: &str, search_path: &str) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        let output = Command::new("cmd")
-            .args(["/c", &format!("where {}", name)])
-            .env("PATH", search_path)
-            .output()
-            .map_err(|e| format!("Failed to find {}: {}", name, e))?;
-
-        if !output.status.success() {
-            return Err(format!("{} not found in PATH", name));
-        }
-
-        let paths = String::from_utf8_lossy(&output.stdout);
-        let path = paths.lines().next().unwrap_or("").trim().to_string();
-
-        if path.is_empty() {
-            return Err(format!("{} not found", name));
-        }
-
-        Ok(path)
-    }
-
-    #[cfg(not(windows))]
-    {
-        cairn_common::toolchain_path::resolve_spawn_program(name, search_path)
-            .map(|path| path.to_string_lossy().into_owned())
-            .ok_or_else(|| format!("{} not found in PATH", name))
-    }
+    cairn_common::toolchain_path::resolve_spawn_program(name, search_path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("{} not found in PATH", name))
 }
 
 pub fn command(program: &str) -> Command {
@@ -417,13 +386,7 @@ pub fn command(program: &str) -> Command {
 }
 
 pub fn command_on_path(program: &str, search_path: &str) -> Command {
-    #[allow(unused_mut, reason = "creation_flags mutates it on Windows")]
-    let mut cmd = cairn_common::toolchain_path::command_on_path(program, search_path);
-
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    cmd
+    cairn_common::toolchain_path::command_on_path(program, search_path)
 }
 
 pub fn git() -> Command {
@@ -441,6 +404,15 @@ pub const GIT_UNAVAILABLE_FOR_TEST: &str = "CAIRN_TEST_GIT_UNAVAILABLE";
 
 pub fn gh() -> Command {
     command("gh")
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    #[test]
+    fn find_binary_resolves_through_pathext_without_spawning() {
+        let path = super::find_binary_in("cmd", &std::env::var("PATH").unwrap()).unwrap();
+        assert!(path.to_ascii_lowercase().ends_with("cmd.exe"), "{path}");
+    }
 }
 
 #[cfg(test)]

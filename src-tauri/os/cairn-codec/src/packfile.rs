@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 pub type ExecutionPack = (Vec<u8>, Vec<u8>);
 
@@ -83,7 +83,7 @@ fn build_pack_from_rev_list(
 }
 
 fn pack_objects(git_dir: &Path, base: &Path, oids: &str) -> Result<String, String> {
-    let mut child = Command::new("git")
+    let mut child = cairn_common::spawn::command("git")
         .current_dir(git_dir)
         .arg("pack-objects")
         .arg("--quiet")
@@ -115,7 +115,7 @@ fn pack_objects(git_dir: &Path, base: &Path, oids: &str) -> Result<String, Strin
 }
 
 fn run_git(git_dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let output = cairn_common::spawn::command("git")
         .current_dir(git_dir)
         .args(args)
         .output()

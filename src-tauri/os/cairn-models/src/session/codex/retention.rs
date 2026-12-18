@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -292,14 +292,15 @@ pub struct AppServerDeleter {
 
 impl AppServerDeleter {
     pub fn start(codex_path: &str, codex_home: &Path) -> Result<Self, String> {
-        let mut child = super::models::without_launch_credentials(Command::new(codex_path))
-            .arg("app-server")
-            .env("CODEX_HOME", codex_home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("could not start the Codex app-server: {error}"))?;
+        let mut child =
+            super::models::without_launch_credentials(cairn_common::spawn::command(codex_path))
+                .arg("app-server")
+                .env("CODEX_HOME", codex_home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|error| format!("could not start the Codex app-server: {error}"))?;
         let stdin = child
             .stdin
             .take()

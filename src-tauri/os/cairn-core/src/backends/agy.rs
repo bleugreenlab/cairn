@@ -959,7 +959,7 @@ pub async fn collect_agy_usage_snapshot(
         return ProviderUsageSnapshot::error(AGY_BACKEND_KEY, AGY_USAGE_SOURCE, error, None);
     }
 
-    let mut command = tokio::process::Command::new(&agy_path);
+    let mut command = cairn_common::spawn::tokio_command(&agy_path);
     command
         .args(AGY_USAGE_ARGS)
         .current_dir(&home)
@@ -1069,7 +1069,7 @@ fn open_terminal_running(script: &str) -> Result<(), String> {
     std::fs::write(&path, script)
         .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)))
         .map_err(|error| format!("Cairn could not write the sign-in script: {error}"))?;
-    let status = std::process::Command::new("/usr/bin/open")
+    let status = cairn_common::spawn::command("/usr/bin/open")
         .args(["-a", "Terminal"])
         .arg(&path)
         .status()

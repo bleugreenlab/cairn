@@ -219,6 +219,11 @@ pub fn resolve_spawn_program(program: &str, search_path: &str) -> Option<PathBuf
     }
 }
 
+#[cfg(windows)]
+pub fn resolve_spawn_program(program: &str, search_path: &str) -> Option<PathBuf> {
+    resolve_on_path(search_path, PATH_SEP, &executable_extensions(), program)
+}
+
 /// A command that runs `program` with `search_path` as its PATH.
 ///
 /// Windows first tries PATH/PATHEXT, then retains std's native search on a
@@ -245,15 +250,15 @@ pub fn command_on_path(program: &str, search_path: &str) -> std::process::Comman
     {
         Some(PathWalk::Found(resolved)) => {
             use std::os::unix::process::CommandExt;
-            let mut command = std::process::Command::new(resolved);
+            let mut command = crate::spawn::command(resolved);
             command.arg0(program);
             command
         }
-        _ => std::process::Command::new(program),
+        _ => crate::spawn::command(program),
     };
     #[cfg(windows)]
     let mut command = command_on_path_strict(program, search_path)
-        .unwrap_or_else(|_| std::process::Command::new(program));
+        .unwrap_or_else(|_| crate::spawn::command(program));
     command.env("PATH", search_path);
     command
 }
@@ -300,7 +305,7 @@ pub fn command_on_path_with_pathext(
             )
         })?
     };
-    let mut command = std::process::Command::new(resolved);
+    let mut command = crate::spawn::command(resolved);
     command.env("PATH", search_path).env("PATHEXT", path_ext);
     Ok(command)
 }
@@ -537,7 +542,7 @@ fn shell_env(
     flags: &str,
     timeout: Duration,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut command = Command::new(shell);
+    let mut command = crate::spawn::command(shell);
     command.args([flags, &login_env_probe_script()]);
     let output = command_output_with_timeout(&mut command, timeout)
         .map_err(|error| format!("{shell} could not start: {error}"))?;

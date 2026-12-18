@@ -178,7 +178,7 @@ impl VoiceProcess {
         events: impl Fn(ProtocolEvent) + Send + Sync + 'static,
     ) -> VoiceResult<Self> {
         let expected_version = expected_version.into();
-        let mut command = Command::new(executable);
+        let mut command = cairn_common::spawn::tokio_command(executable);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

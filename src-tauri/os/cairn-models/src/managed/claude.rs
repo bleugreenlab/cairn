@@ -117,7 +117,7 @@ pub(super) fn host_is_musl() -> bool {
     static MUSL: OnceLock<bool> = OnceLock::new();
     *MUSL.get_or_init(|| {
         libc_is_musl(&|path| path.exists(), &|| {
-            let output = std::process::Command::new("ldd")
+            let output = cairn_common::spawn::command("ldd")
                 .arg("/bin/ls")
                 .stdin(std::process::Stdio::null())
                 .output()

@@ -1122,7 +1122,7 @@ fn landed_head_on_branch(row: &HeldRow) -> Option<bool> {
         "read the branch head",
     )
     .ok()?;
-    let status = std::process::Command::new("git")
+    let status = cairn_common::spawn::command("git")
         .args(["merge-base", "--is-ancestor", landed, &head])
         .current_dir(&row.repository_path)
         .status()

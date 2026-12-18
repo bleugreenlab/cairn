@@ -1441,7 +1441,7 @@ pub fn parse_cli_version(output: &str) -> Option<&str> {
 }
 
 fn probe_version(entrypoint: &Path, env: &[(&str, &str)]) -> Option<String> {
-    let mut child = std::process::Command::new(entrypoint)
+    let mut child = cairn_common::spawn::command(entrypoint)
         .arg("--version")
         .envs(env.iter().copied())
         .stdin(std::process::Stdio::null())

@@ -111,7 +111,7 @@ pub(super) fn format_withheld_fixes(withheld: &[(String, Vec<String>)]) -> Optio
 }
 
 pub(super) fn delta_patch_excerpt(repo: &Path, delta: &crate::fleet::MutationDelta) -> String {
-    std::process::Command::new("git")
+    cairn_common::spawn::command("git")
         .args(["diff", "--binary", &delta.base_commit, &delta.delta_commit])
         .current_dir(repo)
         .output()

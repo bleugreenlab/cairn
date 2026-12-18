@@ -662,7 +662,7 @@ fn stdio_command(
         cmd.args(args);
         return cmd;
     }
-    let mut wrapped = std::process::Command::new(program);
+    let mut wrapped = cairn_common::spawn::command(program);
     wrapped.args(args);
     wrapped.env("PATH", search_path);
     wrapped

@@ -115,7 +115,7 @@ impl Orchestrator {
 
         // Git add + commit
         let commit_msg = format!("Update {} via Cairn", doc_path);
-        let output = std::process::Command::new("git")
+        let output = cairn_common::spawn::command("git")
             .current_dir(&repo_path)
             .args(["add", doc_path])
             .output()
@@ -127,7 +127,7 @@ impl Orchestrator {
             ));
         }
 
-        let output = std::process::Command::new("git")
+        let output = cairn_common::spawn::command("git")
             .current_dir(&repo_path)
             .args(["commit", "-m", &commit_msg])
             .output()

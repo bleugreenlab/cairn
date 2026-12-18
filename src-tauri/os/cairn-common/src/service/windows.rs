@@ -11,9 +11,8 @@
 //! The executor's scheduled task is sequenced in [`super::windows_task`]; what
 //! lives here is [`SystemTaskHost`], its real Task Scheduler and process table.
 
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -34,13 +33,7 @@ use super::{
 
 const RUN_KEY_SUBPATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
-/// `CREATE_NO_WINDOW`: the desktop and release daemons are GUI-subsystem
-/// processes, so spawning console helpers should not allocate a visible console
-/// window.
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-/// `DETACHED_PROCESS`: the daemon spawned by `install`/`restart` must outlive the
-/// short-lived service command process.
-const DETACHED_PROCESS: u32 = 0x00000008;
+use crate::spawn::{SilentCreationFlags, DETACHED_PROCESS};
 
 /// The spec's scheduled task, when it registers as one.
 fn executor_task(spec: &ServiceSpec) -> Option<ExecutorTask<'_>> {
@@ -243,7 +236,7 @@ fn argument_tail(value: &str) -> &str {
 }
 
 fn spawn_daemon(spec: &ServiceSpec) {
-    let mut command = Command::new(&spec.exe);
+    let mut command = crate::spawn::command(&spec.exe);
     command.args(&spec.args);
     // The Run value itself carries no environment (see `windows_run_command`), so
     // this only shapes the process THIS install starts; a logon-time launch
@@ -263,7 +256,7 @@ fn spawn_daemon(spec: &ServiceSpec) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        .set_silent_creation_flags(DETACHED_PROCESS);
     match command.spawn() {
         Ok(child) => {
             tracing::info!("spawned detached {} pid={}", spec.exe.display(), child.id());
@@ -461,7 +454,7 @@ fn terminate_trees(
 
 /// Run a PowerShell script and return its stdout, read as UTF-8.
 fn powershell(script: &str) -> Result<String, String> {
-    let output = Command::new("powershell")
+    let output = crate::spawn::command("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -469,7 +462,6 @@ fn powershell(script: &str) -> Result<String, String> {
             &format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {script}"),
         ])
         .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|error| format!("run powershell: {error}"))?;
     if !output.status.success() {

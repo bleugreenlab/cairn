@@ -856,7 +856,7 @@ fn parse_print(stdout: &str) -> ActorJob {
 pub(crate) async fn actor_state() -> ActorJob {
     // SAFETY: getuid has no preconditions.
     let target = format!("gui/{}/computer.cairn.rebuild", unsafe { libc::getuid() });
-    let mut command = tokio::process::Command::new("/bin/launchctl");
+    let mut command = cairn_common::spawn::tokio_command("/bin/launchctl");
     command.args(["print", &target]).kill_on_drop(true);
     match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
         Ok(Ok(output)) => job_state(

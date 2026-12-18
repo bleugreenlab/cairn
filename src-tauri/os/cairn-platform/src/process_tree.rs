@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct ProcessRow {
@@ -11,7 +10,7 @@ pub struct ProcessRow {
 }
 
 pub fn sample_ps_rows() -> Result<Vec<ProcessRow>, String> {
-    let output = Command::new("ps")
+    let output = cairn_common::spawn::command("ps")
         .args(["-axo", "pid=,ppid=,pcpu=,rss=,comm="])
         .output()
         .map_err(|error| format!("failed to run ps: {error}"))?;

@@ -243,7 +243,7 @@ fn dev_runner_identity_is_current(candidate: &DevRunnerProcess) -> Result<bool, 
 
 #[cfg(unix)]
 fn dev_runner_processes() -> Result<Vec<DevRunnerProcess>, String> {
-    let output = std::process::Command::new("ps")
+    let output = cairn_common::spawn::command("ps")
         .args(["-axo", "pid=,lstart=,command="])
         .output()
         .map_err(|error| format!("enumerate development runners: {error}"))?;
