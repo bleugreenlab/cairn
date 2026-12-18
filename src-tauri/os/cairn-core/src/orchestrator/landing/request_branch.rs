@@ -1,18 +1,10 @@
-//! Reserve, seal, and retire operator-request branches in the shared store.
-
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use std::path::{Path, PathBuf};
 
-/// How long a landing waits for its source and target to be free of another
-/// publication before it refuses.
 pub const LANDING_RESERVATION_WAIT: std::time::Duration = crate::orchestrator::STORE_LOCK_TIMEOUT;
 
-/// Retire a request branch once its commit landed: only while the branch is
-/// exactly `landed_commit` and that commit is on `target`, under the branch's
-/// reservation, the store lock and its write permit. A request branch is never
-/// pushed, so its local copies are all there is.
 pub async fn retire_request_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -47,10 +39,6 @@ pub async fn retire_request_branch(
     .await
 }
 
-/// Discard a request branch whose commit did not land (the base moved, or the
-/// attempt failed after its seal), while it is still exactly `expected_head`
-/// and that head carries this attempt's trailer
-/// (`cairn_core_base::jj::discard_unlanded_bookmark_expecting`).
 pub async fn discard_request_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -68,12 +56,6 @@ pub async fn discard_request_branch(
     .await
 }
 
-/// Discard an upstream sync's branch that did not land, while it is still
-/// exactly `expected_head`. A merge the sync sealed carries the attempt's
-/// trailer and is discarded as a request branch is ([`discard_request_branch`]).
-/// A behind-only sync's head is upstream's own commit, which carries no
-/// trailer: it is discarded only while the store's `<upstream_branch>@upstream`
-/// still contains it, so the bookmark's removal loses nothing.
 pub(crate) async fn discard_sync_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -127,7 +109,6 @@ pub(crate) async fn discard_sync_branch(
     .await
 }
 
-/// The project's database and its jj store.
 async fn project_store(
     orch: &Orchestrator,
     project_id: &str,
@@ -147,26 +128,15 @@ async fn project_store(
     Ok((db, store))
 }
 
-/// What [`seal_request_edits`] sealed.
 #[derive(Debug)]
 pub struct SealedEdits<T> {
     pub commit: String,
-    /// The target's tip the commit sits on.
     pub base: String,
-    /// What the plan said about the edits.
     pub(crate) planned: T,
 }
 
-/// A plan for [`seal_request_edits`]: the commit message, the edits, and what
-/// the caller keeps about them; `None` when the tip needs nothing.
 pub(crate) type PlannedEdits<T> = Option<(String, Vec<cairn_core_base::jj::LandingTreeEdit>, T)>;
 
-/// Seal one commit on the fresh request branch `branch` whose only parent is
-/// `target`'s tip, its edits planned by `plan` against that tip. The plan and
-/// the seal happen under one hold of the store lock, so no landing moves
-/// `target` between them, and the commit lands later through
-/// the landing transaction only if `target` is still that tip. `Ok(None)` when
-/// the plan needs nothing; then no branch is made.
 pub(crate) async fn seal_request_edits<T>(
     orch: &Orchestrator,
     project_id: &str,
@@ -198,11 +168,6 @@ pub(crate) async fn seal_request_edits<T>(
     .await
 }
 
-/// Seal an upstream sync's head on the fresh request branch `branch`: `plan`
-/// reads `target`'s tip and answers with the existing commit to point the
-/// branch at, or with why there is none (`Err(T)`, and then no branch is
-/// made). The plan and the seal happen under one hold of the store lock and
-/// the branch's write permit, so no landing moves `target` between them.
 pub async fn seal_request_head<T>(
     orch: &Orchestrator,
     project_id: &str,
@@ -234,9 +199,6 @@ pub async fn seal_request_head<T>(
     .await
 }
 
-/// Run `seal` on the project's store under the fresh request branch's
-/// reservation, the store lock, the store's object lease and the branch's
-/// write permit.
 async fn sealing<R>(
     orch: &Orchestrator,
     project_id: &str,
@@ -275,8 +237,6 @@ async fn sealing<R>(
     guard.blocking_phase(what, || seal(&jj, &store))
 }
 
-/// End a request branch's life with `end`, under the branch's reservation, the
-/// store lock, the store's object lease and the branch's write permit.
 async fn end_request_branch(
     orch: &Orchestrator,
     project_id: &str,

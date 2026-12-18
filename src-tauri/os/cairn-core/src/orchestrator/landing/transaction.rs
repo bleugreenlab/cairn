@@ -1,45 +1,3 @@
-//! Landing a pull request on its project's default branch.
-//!
-//! Every default-branch landing runs one loop, and the store lock is held only
-//! where something must not move:
-//!
-//! 1. **Prepare**: the canonical branch preparer carries the source onto the
-//!    target it actually lands on, as its owner's merge
-//!    (`store_merge::prepare_landing_source`). The result is one exact
-//!    coordinate: the source head, its tree, the target commit it descends
-//!    from, and the declared relationship. For a project with a remote, origin's
-//!    copy of the target is fetched into the store first, and the coordinate
-//!    holds only while the store's target and origin's are the same commit.
-//! 2. **Prospect**, under the lock, in an unpublished index: the result as it would
-//!    land on exactly that coordinate. A branch that changed a declared
-//!    identifier site (`landing.identifiers`) is bound there
-//!    (`orchestrator::landing::bind`); any other branch is folded prospectively.
-//!    Nothing here replays the source: a coordinate that no longer holds sends
-//!    the attempt back to preparation.
-//! 3. **Validate**, off the lock: every file the landing changes still parses,
-//!    and every bound identifier holds its invariant (no NEXT, the next numbers
-//!    and no others, at most one new protocol version).
-//! 4. **Land if unchanged**, under the lock: the prepared coordinate is
-//!    revalidated (source, target and relationship). Origin's target is protected
-//!    by the exact publication lease. Movement restarts preparation and validation;
-//!    otherwise the exact immutable candidate that was validated lands. Its
-//!    publication intent is durable before any live coordinate changes.
-//!
-//! Holding the lock from the recheck through the landing is what serializes
-//! binding: a second landing that bound against the same tip finds it moved
-//! and binds again against the first one's result.
-//!
-//! Publication enforces both expected coordinates. The validated commit is
-//! folded in the store onto exactly the prepared target, and for a project with
-//! a remote it reaches origin by one push of the target ref alone
-//! ([`publish_target`]): leased on the prepared target as its exact expected
-//! old value and refused unless the landing descends from it. The source ref is
-//! not pushed, so there is no second ref whose publication could diverge.
-//! GitHub's merge API is not used: it can require the pull request's head but
-//! not the base, so it could land a tree nothing validated. Each publication
-//! try journals its intent before the push (`landing_record`), so a landing
-//! origin accepted is never lost to a crash or reported as unpublished.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -62,73 +20,36 @@ use super::store_merge::{
 };
 use super::{self as landing, bind};
 
-/// How many times the loop builds and validates a merge result because a tip
-/// moved under it, before it gives the merge back to its caller.
 pub const MAX_LANDING_ATTEMPTS: usize = 4;
 
-/// What landed, and what it allocated.
 #[derive(Debug)]
 pub struct DefaultLanding {
-    /// The exact landing commit the store built on the target and origin
-    /// accepted. The GitHub merge API is no longer a transport, so no answer
-    /// from GitHub supplies it. It stays an `Option` only until the field's
-    /// owners can change its type.
     pub landed_commit: Option<String>,
-    /// The identifiers the landing bound.
     pub plan: bind::BindPlan,
-    /// What the running build says of the `.cairn/config.yaml` this landing
-    /// puts on the default branch, judged on the exact merge result.
     pub config_notice: Option<String>,
-    /// The journaled landing intent for the remote publication or local
-    /// installation. Its outcome is recorded by the caller.
     pub published: Option<PublishedLanding>,
-    /// The landing's reservation of its source and target, handed to the
-    /// caller so it is still held while the merge is recorded. Until the
-    /// source's pull request reads merged, a child could otherwise land into
-    /// the source after it landed. The caller releases it once the merge is
-    /// recorded.
     pub reservation: Option<Arc<BranchReservation>>,
-    /// The source head before preparation carried it onto the target: the
-    /// head its owner's lanes judged and its merger decided on. The landing
-    /// consumes the carried head (`source_before`), which no lane has run on
-    /// when the carry rewrote it.
     pub judged_source: Option<String>,
 }
 
-/// What one landing attempt put on its target.
 pub struct Landed {
     pub commit: Option<String>,
     pub published: Option<PublishedLanding>,
 }
 
-/// What one landing attempt came to, short of an error.
 pub enum Attempt {
     Landed(Box<Landed>),
-    /// The store's source, target or their relationship moved after the
-    /// attempt prepared: prepare again.
     StoreMoved,
-    /// Origin refused the target's lease: its copy is not the commit the
-    /// attempt leased on, so it moved outside this store's record. Nothing was
-    /// published; the next attempt reads origin before preparing.
     OriginMoved,
 }
 
-/// How a landing attempt learns origin's copy of its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OriginRead {
-    /// Lease on the store's recorded copy when the store's target is exactly
-    /// it ([`recorded_origin_target`]), and read origin only when it is not.
-    /// The publication's compare-and-swap asks origin anyway: a copy that moved
-    /// refuses the lease with nothing pushed, and the landing retries with
-    /// [`OriginRead::Fetch`].
     Recorded,
-    /// Fetch origin's copy and judge it before preparing.
     Fetch,
 }
 
 impl OriginRead {
-    /// The read the attempt after `attempt` makes. Once origin has refused a
-    /// lease, every later attempt of the landing reads origin first.
     pub fn after(self, attempt: &Attempt) -> Self {
         match attempt {
             Attempt::OriginMoved => Self::Fetch,
@@ -137,35 +58,25 @@ impl OriginRead {
     }
 }
 
-/// What pushing a folded landing to origin's target did.
 pub enum Publish {
-    /// Origin accepted it. `unconfirmed` carries why the read-back did not
-    /// complete; the publication happened regardless.
-    Accepted { unconfirmed: Option<String> },
-    /// Origin's target was not the expected old commit. Nothing was published.
+    Accepted {
+        unconfirmed: Option<String>,
+    },
     TargetMoved {
         observed: Option<String>,
         error: String,
     },
-    /// Refused definitively before or by the receiver. Nothing was published.
     Refused(String),
-    /// Origin may or may not hold it.
     Unknown(String),
 }
 
-/// How a publication origin did not accept settles.
 pub struct Unaccepted {
-    /// What the attempt's journal records.
     pub outcome: PublicationOutcome,
-    /// Only an unknown outcome keeps the landing pinned, for recovery.
     pub keeps_pin: bool,
-    /// What the merge reports.
     pub result: Result<Attempt, String>,
 }
 
 impl Publish {
-    /// What a leased push's error comes to. Only `Unknown` leaves origin in
-    /// doubt; every other error is definitive and nothing was published.
     pub fn of_push_error(
         publication: &Publication,
         error: cairn_core_base::jj::LeasedPushError,
@@ -187,9 +98,6 @@ impl Publish {
         }
     }
 
-    /// The settlement of a publication of `source` as `commit` onto `target`
-    /// that origin did not accept, or, for an accepted one, `Err` with why its
-    /// read-back did not complete.
     pub fn unaccepted(
         self,
         source: &str,
@@ -206,8 +114,6 @@ impl Publish {
                     result: Ok(Attempt::OriginMoved),
                 }
             }
-            // Definitive refusals settle now, rather than blocking subsequent
-            // merges behind an indeterminate attempt awaiting recovery.
             Self::Refused(error) => Unaccepted {
                 result: Err(format!(
                     "Refusing to merge `{source}` into `{target}`: {error}. Nothing was published."
@@ -215,9 +121,6 @@ impl Publish {
                 outcome: PublicationOutcome::Refused(error),
                 keeps_pin: false,
             },
-            // Origin may hold the landing, so the store keeps it: rolling
-            // back would report as unpublished a commit origin may have taken.
-            // A write that asked for it is unconfirmed, never failed.
             Self::Unknown(error) => Unaccepted {
                 result: Err({
                     crate::callback::delivery::note_effect_unconfirmed();
@@ -237,13 +140,6 @@ impl Publish {
     }
 }
 
-/// Defer the store's object reclamation for as long as a landing holds it.
-/// The landing builds commits that nothing references while they are set
-/// aside (a prospect's fold-and-undo; the landing commit between its undo and
-/// origin's acceptance). The named `refs/cairn/landing` pin is the durable
-/// root once created; this covers the jj metadata and the window before the
-/// pin exists. Taken before the store lock, never under it. Maintenance never
-/// refuses it: a reclamation waits for the leases older than itself instead.
 pub fn object_lease(
     store: &Store,
     merge_context: &LandingSubject,
@@ -257,9 +153,6 @@ pub fn object_lease(
     })
 }
 
-/// Whether `reservation` holds every one of the landing's bookmarks
-/// ([`LandingSubject::landing_bookmarks`]), which is what lets it publish with
-/// the store lock released.
 pub fn reservation_covers(
     reservation: &BranchReservation,
     store: &Store,
@@ -276,22 +169,12 @@ pub fn reservation_covers(
     Ok(())
 }
 
-/// Admit the landing's writers of its source and its target under `guard`:
-/// neither may be under a branch recovery fence (nor the store), and each must
-/// be reserved by the landing and owe no acceptance
-/// (`JjStoreGuard::branch_write_permit`). Only this issue's live batches are
-/// exempt: landing consumes committed store state, not their executor cells.
-/// Required before the landing moves
-/// either bookmark or publishes, and again under every re-taken guard, so a
-/// fence laid after the landing prepared or validated still refuses it.
 pub async fn admit_landing_writers(
     orch: &Orchestrator,
     guard: &JjStoreGuard,
     reservation: &BranchReservation,
     merge_context: &LandingSubject,
 ) -> Result<(), String> {
-    // Timed here, not at its callers, so every admission is attributed: the
-    // ones the build and the fold run are carved out of those phases.
     let _admission = crate::merge_requests::merge_metrics::time(
         crate::merge_requests::merge_metrics::Phase::Admission,
     );
@@ -349,41 +232,14 @@ pub async fn admit_landing_writers(
     Ok(())
 }
 
-/// Which refs a landing's publication moves on origin.
 pub enum PublishRefs {
-    /// The target alone: a default landing does not push its source ref, so
-    /// there is no second ref whose publication could diverge.
     Target,
-    /// Source and target together in one atomic push: a child landing's pull
-    /// request head moves with the integration branch it lands in.
-    /// `source_origin` is the source ref's exact lease, the store's recorded
-    /// copy of origin's source (`None`: origin must not have the branch).
-    /// `remote_rewrite` is `Some` only when origin's target is not an ancestor
-    /// of the landing and the target is a managed integration branch: the
-    /// accepted installs' drop claims the transport's supersession proof may
-    /// use before it rewrites origin's target (refusing when it cannot prove
-    /// it). `None` only ever fast-forwards origin.
     SourceAndTarget {
         source_origin: Option<String>,
         remote_rewrite: Option<Vec<cairn_core_base::jj::AcceptedAdvanceDrops>>,
     },
 }
 
-/// Publish a landing commit to origin with the store lock released, then
-/// re-take the lock and record the outcome.
-///
-/// The landing commit is immutable and the store's bookmarks still hold the
-/// prepared target and source: nothing local names a landing origin has not
-/// accepted, so no other branch can prepare onto it. The caller's reservation
-/// of the source and the target (checked by [`reservation_covers`]) keeps both
-/// still while the lock is free. The push moves the refs `refs` names, each
-/// leased on its exact expected old value; the target's is the prepared
-/// target, and the landing must descend from it. Only an accepted push moves
-/// the store: the landing's bookmarks forward to the landing, each only from
-/// its expected value ([`advance_landing_bookmarks`]), then origin's new value
-/// is recorded. A landing with no source bookmark (a merge-queue batch)
-/// advances its target alone. A refusal leaves the store as it was; so does an
-/// unknown outcome, for recovery.
 pub async fn publish_released(
     orch: &Orchestrator,
     store: &Store,
@@ -394,6 +250,7 @@ pub async fn publish_released(
     refs: PublishRefs,
 ) -> (JjStoreGuard, Publish) {
     let source = merge_context.source_branch.as_str();
+    // WHY: Neither the send nor its readback may hold the store lock.
     drop(guard);
     let (jj, path, pushed) = (store.jj.clone(), store.path.clone(), publication.clone());
     let publish = crate::merge_requests::merge_metrics::time(
@@ -443,7 +300,6 @@ pub async fn publish_released(
                 "injected: origin accepted the push, but its acknowledgement was lost".to_string(),
             ));
         }
-        // Reading origin back is network I/O too, so it stays off the lock.
         let readback = cairn_core_base::jj::readback_leased_push_exact(&jj, &path, &heads);
         Ok((heads, readback))
     })
@@ -463,17 +319,8 @@ pub async fn publish_released(
     let publish = match outcome {
         Err(join) => Publish::Unknown(format!("the push worker did not finish: {join}")),
         Ok(Ok((heads, readback))) => {
-            // Only a read-back of exactly the landing proves origin holds it;
-            // a descendant still confirms the landing, but proves nothing a
-            // checkpoint could name.
             let exact = matches!(readback, Ok(true));
             let readback = readback.err();
-            // Origin said yes: the store moves to the landing whether or not
-            // the read-back completed, and records origin's value locally.
-            // Only this landing's own bookmarks move, and only once both
-            // writers are admitted again under this guard: the lock was free
-            // for the push. A refusal leaves the store unmoved; origin took the
-            // landing regardless, and recovery records it.
             let admission = crate::merge_requests::merge_metrics::time(
                 crate::merge_requests::merge_metrics::Phase::Admission,
             );
@@ -503,8 +350,6 @@ pub async fn publish_released(
                     advance_landing_bookmarks(store, &moves)
                 })
             });
-            // A failure leaves the intent executing (`recording_pending`), so
-            // landing recovery projects the installed heads again.
             let projected = match &advanced {
                 Ok(()) => {
                     let _recording = crate::merge_requests::merge_metrics::time(
@@ -540,8 +385,6 @@ pub async fn publish_released(
                 }
                 Err(_) => None,
             };
-            // Children are cut from a source bookmark; a landing without one
-            // has none to re-point.
             let repointed = match &advanced {
                 Ok(()) if source_bookmark.is_some() => {
                     let _recording = crate::merge_requests::merge_metrics::time(
@@ -553,9 +396,6 @@ pub async fn publish_released(
                 }
                 Ok(()) | Err(_) => None,
             };
-            // Recording origin's value moves exactly the accepted refs' tracked
-            // copies (no import), which the landing's own permits cover, so
-            // another branch's reservation does not defer it.
             let recorded = advanced.and_then(|()| {
                 let _record = crate::merge_requests::merge_metrics::time(
                     crate::merge_requests::merge_metrics::Phase::RecordPublication,
@@ -566,9 +406,6 @@ pub async fn publish_released(
                     })
                 })
             });
-            // The store holds the landing, records origin at it, and origin
-            // holds exactly it: the confirmed publication is each managed
-            // branch's claims reset point. Never on anything less.
             let checkpointed = if exact && recorded.is_ok() {
                 let _recording = crate::merge_requests::merge_metrics::time(
                     crate::merge_requests::merge_metrics::Phase::Bookkeeping,
@@ -603,13 +440,6 @@ pub async fn publish_released(
     (guard, publish)
 }
 
-/// Record a confirmed publication at exactly `landing` as the claims reset
-/// point of each of the landing's managed branches (`preparation::
-/// record_publication_checkpoint`), under the re-taken `guard` and the
-/// landing's reservation. The project default and a branch with no live owner
-/// carry no claims and are skipped. Returns why a checkpoint that applies was
-/// not recorded; that never undoes the landing, it only leaves the claims for
-/// the next confirmed publication to reset.
 async fn checkpoint_publication(
     orch: &Orchestrator,
     guard: &JjStoreGuard,
@@ -667,9 +497,6 @@ async fn checkpoint_publication(
     })
 }
 
-/// A pause between releasing the store lock and pushing a landing, so tests can
-/// move origin, write other branches, or try the reserved ones while the push
-/// is pending. Runs on the push's blocking worker.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod publication_barrier {
     use std::collections::HashMap;
@@ -683,7 +510,6 @@ pub mod publication_barrier {
         HOOKS.get_or_init(Default::default)
     }
 
-    /// Run `hook` before each landing push from the store at `store`.
     pub fn set(store: &Path, hook: impl FnMut() + Send + 'static) {
         hooks()
             .lock()
@@ -704,14 +530,6 @@ pub mod publication_barrier {
     }
 }
 
-/// A pause inside a landing's origin take, on the worker that owns the store
-/// guard, so tests can cancel the landing mid-take. Same contract as
-/// [`publication_barrier`]; a separate point so publication tests never stop
-/// here.
-/// Test-only outcomes for a landing's push, injected per store and taken by
-/// the next publication from it: an unknown outcome with nothing sent, or one
-/// whose push origin accepted but whose acknowledgement never came back, the
-/// window landing recovery exists for. Either way the store is left unmoved.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod publication_outcome {
     use std::collections::HashMap;
@@ -763,13 +581,6 @@ pub(crate) mod origin_take_barrier {
     }
 }
 
-/// Point everything cut from the landed source (child jobs' declared base and
-/// their open pull requests' target) at the branch it landed on, as part of
-/// the landing itself: under the store lock, while the landing still holds
-/// the source reserved, so no child can prepare onto or land into the landed
-/// branch in between. A failure leaves the children naming the landed branch;
-/// the landing's final check then refuses them (`prepared_landing_holds`)
-/// until they are corrected, rather than landing them into it.
 pub async fn repoint_landed_children(
     orch: &Orchestrator,
     merge_context: &LandingSubject,
@@ -798,21 +609,10 @@ pub async fn repoint_landed_children(
     })
 }
 
-/// The ref that keeps a landing commit's objects alive from the moment it is
-/// built until its publication has a terminal outcome. Between the fold being
-/// set aside and origin accepting it, nothing else references the commit, so
-/// reclamation could prune it; and after an unknown outcome the commit must
-/// outlive this process for recovery to install it. `refs/cairn/` is the
-/// namespace compaction keeps. Named by the publication's journal attempt, so
-/// recovery finds it from the journal and releases it once the attempt is
-/// settled.
 pub fn landing_pin_ref(attempt_id: &str) -> String {
     format!("refs/cairn/landing/{attempt_id}")
 }
 
-/// Create the landing pin in the store's backing repository (`repo_path`,
-/// the project checkout the store exports to). Creation only: an existing pin
-/// for the same attempt is a reused attempt id and refused.
 pub fn pin_landing(repo_path: &str, attempt_id: &str, commit: &str) -> Result<(), String> {
     let pin = landing_pin_ref(attempt_id);
     let output = crate::env::git()
@@ -829,9 +629,6 @@ pub fn pin_landing(repo_path: &str, attempt_id: &str, commit: &str) -> Result<()
     Ok(())
 }
 
-/// Release a landing pin once its publication is settled: the store's
-/// bookmarks reference the commit, or origin refused it. Best effort: a pin
-/// left behind only retains objects.
 pub fn unpin_landing(repo_path: &str, attempt_id: &str) {
     let pin = landing_pin_ref(attempt_id);
     match crate::env::git()
@@ -848,23 +645,10 @@ pub fn unpin_landing(repo_path: &str, attempt_id: &str) {
     }
 }
 
-/// The ref that holds a merge-queue batch's sealed candidate in the store's
-/// backing repository from sealing until the batch is settled. Sealing writes
-/// the candidate's commits with `git commit-tree` and moves no ref, so this is
-/// what keeps them from reclamation and lets executor cells fetch the exact
-/// candidate. The batch's publication names it as its source.
 pub fn merge_queue_pin_ref(batch_id: &str) -> String {
     format!("refs/cairn/merge-queue/{batch_id}")
 }
 
-/// Pin batch `batch_id`'s sealed candidate as [`merge_queue_pin_ref`]. A
-/// batch seals once, so pinning its candidate again is a no-op and pinning a
-/// different commit is refused.
-///
-/// No import into the jj store is needed: the store's Git backend is the
-/// project's own repository, so execution's tree check
-/// (`cairn_core_base::jj::logical_tree_hash`) reads the candidate by id, and a landing's
-/// install indexes it (`install_default_landing` adds it as a head).
 pub fn pin_merge_queue_candidate(
     repo_path: &str,
     batch_id: &str,
@@ -898,9 +682,6 @@ pub fn pin_merge_queue_candidate(
     ))
 }
 
-/// Release batch `batch_id`'s candidate pin once the batch is settled: it
-/// landed (the default branch now holds the candidate), or it ended without
-/// publishing anything. Idempotent: an absent pin is already released.
 pub fn release_merge_queue_pin(repo_path: &str, batch_id: &str) -> Result<(), String> {
     let pin = merge_queue_pin_ref(batch_id);
     let output = crate::env::git()
@@ -925,10 +706,6 @@ pub fn release_merge_queue_pin(repo_path: &str, batch_id: &str) -> Result<(), St
     ))
 }
 
-/// Move a landing's bookmarks forward once origin accepted it, as `(bookmark,
-/// expected value, landing commit)`: only when every one of them still holds
-/// its expected value, so nothing that moved one since is overwritten. The
-/// caller holds the store lock and the bookmarks' reservation.
 pub fn advance_landing_bookmarks(
     store: &Store,
     moves: &[(&str, &str, &str)],
@@ -956,9 +733,6 @@ pub fn advance_landing_bookmarks(
             &exported,
         )
     })();
-    // Reported on the landing's own task: every caller runs this inline under
-    // `blocking_phase`. Past the precheck a failure may have moved some of
-    // them, so it is reported unobserved, never as unmoved.
     match &moved {
         Ok(()) => crate::merge_requests::merge_metrics::note_bookmark_writes(moves),
         Err(_) => {
@@ -969,10 +743,6 @@ pub fn advance_landing_bookmarks(
     moved
 }
 
-/// The `(bookmark, head)` the open pull requests of an installed landing
-/// name: the target its landing commit. The source bookmark moves to the
-/// landing too, but the source's pull request, still open until its
-/// resolution records it, consumed `source_before`, and keeps naming it.
 pub fn landed_heads<'a>(
     target: &'a str,
     landing: &'a str,
@@ -982,18 +752,6 @@ pub fn landed_heads<'a>(
     [(target, landing), (source, source_before)]
 }
 
-/// Point the open pull requests whose head is one of a landing's bookmarks at
-/// the head they name, as `(bookmark, head)`, while the caller still holds the
-/// store lock it installed or read the bookmarks under. A target's head is the
-/// commit its bookmark now holds; a landed source's is the head its pull
-/// request consumed ([`landed_heads`]), not the landing its bookmark was moved
-/// to. Target projection matters most for a stacked landing: the integration
-/// branch a child lands on is the head of its own open pull request. Only open
-/// requests move, so a resolved one keeps the merged source its resolution
-/// recorded. The bookmarks and these rows live in different stores and share
-/// no transaction: a failure leaves the landing installed, and the branch's
-/// next projection (recovery, a take, its next publication) records the head
-/// again.
 pub async fn project_landing_heads(
     db: &LocalDb,
     project_id: &str,
@@ -1011,35 +769,20 @@ pub async fn project_landing_heads(
     Ok(())
 }
 
-/// One merge result as it would land on one prepared coordinate, and what it
-/// took to build it.
 pub struct Prospect {
     pub prepared: PreparedBranch,
     pub merge: ProspectiveMerge,
-    /// Whether the landing replays and binds the branch.
     pub binds: bool,
-    /// The identifier rules whose invariants validation judges the result by:
-    /// every declared rule when the landing binds or touches an identifier.
     pub judged: Vec<(String, IdentifierRule)>,
     pub plan: bind::BindPlan,
-    /// An `upstream-merge` landing's second parent: the upstream commit it
-    /// merges, which the publication journals as `merge_parent`.
     pub upstream_parent: Option<String>,
 }
 
-/// The landing method of a merge-shaped landing on the default branch: one
-/// commit whose parents are the target's tip and upstream's commit. Only an
-/// upstream sync, or the pull request of the project's Sync with upstream
-/// issue, lands this way.
 pub const UPSTREAM_MERGE_METHOD: &str = "upstream-merge";
 
-/// A prospect, or why the prepared coordinate stopped holding before one
-/// could be built on it.
 pub enum Built {
     Ready(Box<Prospect>),
     Moved(String),
-    /// An exact source no longer sits on the target's tip
-    /// (`store_merge::SourceRefusal::BaseMoved`).
     BaseMoved(String),
 }
 
@@ -1058,19 +801,12 @@ pub fn store_of(orch: &Orchestrator, merge_context: &LandingSubject) -> Store {
     }
 }
 
-/// What a landing's source must be, checked on every attempt as soon as
-/// preparation produces it, while the branches are reserved.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HeadPins<'a> {
-    /// A pin bump's verified head: exactly what lands.
     pub verified: Option<&'a str>,
-    /// A submission's head (`merge_requests::submission`): the source before
-    /// preparation must be it. A carry the preparation computes onto a newer
-    /// target is the same submitted work; a commit on top of it is not.
     pub submitted: Option<&'a str>,
 }
 
-/// Whether a prepared source is the submitted head: the refusal when it is not.
 pub fn submitted_head_holds(
     source: &str,
     head_before: &str,
@@ -1087,17 +823,6 @@ pub fn submitted_head_holds(
     }
 }
 
-/// Land `merge_context`'s branch on the default branch. `method` is the
-/// landing method as the route resolves it. `pins` binds what may land: a pin
-/// bump's verified head, which must be exactly what lands, and a submission's
-/// head, which must be the source before preparation. `journal` is the merge
-/// call's attempt; each publication try to origin journals under its own
-/// attempt id derived from it.
-///
-/// `owner_id` is whose landing this is, as the journal's `job_id` column
-/// records it under migration 0019's owner convention: the pull request's
-/// owning job, or an operator request's attempt. It reaches nothing but log
-/// lines here.
 pub async fn land_on_default(
     orch: &Orchestrator,
     owner_id: &str,
@@ -1114,8 +839,6 @@ pub async fn land_on_default(
     let reserving = crate::merge_requests::merge_metrics::time(
         crate::merge_requests::merge_metrics::Phase::ReservationWait,
     );
-    // Held from preparation through publication: neither branch moves while
-    // the store lock is free for the network push.
     let reservation = orch
         .reserve_branches(
             &store.path,
@@ -1127,7 +850,6 @@ pub async fn land_on_default(
         .map_err(|error| {
             format!("Refusing to merge `{source}` into `{target}`: {error}. Nothing changed.")
         })?;
-    // Shared with the preparation, which installs under it.
     let reservation = Arc::new(reservation);
     let _lease = object_lease(&store, merge_context)?;
     drop(reserving);
@@ -1154,15 +876,11 @@ pub async fn land_on_default(
                 );
                 continue;
             }
-            // Not retried: nothing here can carry the source, so another
-            // attempt would find the same shape. The caller seals again.
             Built::BaseMoved(why) => return Err(LandingError::BaseMoved(why)),
         };
         submitted_head_holds(source, &prospect.prepared.head_before, pins.submitted)
             .map_err(LandingError::Failed)?;
         if let Some(verified) = verified_head {
-            // A pin bump lands exactly its verified head: one the preparation
-            // carried onto a newer target is a different input, never reused.
             if prospect.binds || prospect.prepared.head_after != verified {
                 return Err(LandingError::Failed(format!(
                     "Refusing to merge `{source}` as a pin bump: the head that would land is not \
@@ -1174,9 +892,6 @@ pub async fn land_on_default(
         }
 
         let preview_relevant = validate_prospect(orch, &store, merge_context, &prospect).await?;
-        // The running build judges the configuration this exact merge result
-        // puts on the default branch: unloadable is refused, set-aside checks
-        // land with a notice.
         let preflight = crate::merge_requests::merge_metrics::time(
             crate::merge_requests::merge_metrics::Phase::ConfigPreflight,
         );
@@ -1191,10 +906,7 @@ pub async fn land_on_default(
         drop(preflight);
 
         let landed = {
-            // An upstream sync publishes only while its consent, its
-            // generation and the policy still hold, re-read now and held until
-            // the publication's intent is journaled. Taken before the store
-            // lock, the order every holder of the upstream gate takes them in.
+            // WHY: The upstream consent gate must precede the store lock.
             let admission = match merge_context.upstream_sync() {
                 Some(sync) => Some(
                     crate::orchestrator::upstream_merge::admit_publication(
@@ -1268,13 +980,9 @@ pub async fn land_on_default(
     )))
 }
 
-/// Why [`land_on_default`] landed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandingError {
-    /// An exact source (a request branch) no longer sits on the target's tip.
-    /// Only its owner can answer that, by sealing again on the new tip.
     BaseMoved(String),
-    /// Every other refusal or failure, as the merge reports it.
     Failed(String),
 }
 
@@ -1292,58 +1000,24 @@ impl From<LandingError> for String {
     }
 }
 
-// ─── An operator request's landing ─────────────────────────────────────────────────────────────
-
-/// What an operator request's landing put on the default branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestLanding {
-    /// The commit now on the default branch: the sealed commit itself, which
-    /// the landing fast-forwards the target to.
     pub landed_commit: String,
 }
 
-/// What a request landing requires of the project checkout before it lands.
-///
-/// The checkout repair after a default-branch landing moves the checkout onto
-/// the new tip by hard-resetting it, and declines (leaving it as it was) when
-/// tracked files are dirty. A command's output may touch any file, so its
-/// landing requires the whole checkout clean. An operator's Settings save
-/// changes only the files it names: it checks those itself and switches the
-/// checkout afterwards in a way that carries every other edit across.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestCheckout {
-    /// Refuse unless every tracked file outside the regenerable set is clean.
     WholeCheckoutClean,
-    /// The caller verified that the files its commit changes are clean in
-    /// the checkout, and repairs the checkout itself after the landing.
     ChangedFilesChecked,
 }
 
-/// Why an operator request's commit did not land.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestLandingError {
-    /// The default branch moved after the seal. The consumer discards the
-    /// branch and runs the accepted command again on the new tip.
     BaseMoved(String),
-    /// The project's base-merge policy does not let an unapproved landing
-    /// onto the base: only `disabled` does.
     PolicyRefused(String),
-    /// Anything else. Nothing landed.
     Failed(String),
 }
 
-/// Land an operator request's sealed commit, the one commit on `source_branch`
-/// (`cairn_core_base::jj::request_branch(attempt_id)`), onto the project's default
-/// branch, through the one landing core and its exact admission
-/// (`store_merge::exact_landing_source`).
-///
-/// The provably-human base-merge policy is read and enforced first: only
-/// `disabled` proceeds, because a request never takes the approval ceremony.
-/// The landing is a fast-forward, so the commit that lands is the sealed
-/// commit with its trailers. It journals under the attempt id, with no merge
-/// request, and writes no merge-request or job row. Once it landed, the
-/// follow-ups every default-branch landing owes run: the project checkout's
-/// repair and [`crate::orchestrator::base_advance::follow_base_advance`].
 pub async fn land_request_commit(
     orch: &Orchestrator,
     project_id: &str,
@@ -1378,24 +1052,12 @@ pub async fn land_request_commit(
     .await
 }
 
-/// How an upstream sync's sealed head relates to the default branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncShape {
-    /// The head is upstream's tip itself, and the default branch's tip is a
-    /// proper ancestor of it: the default branch fast-forwards to it.
     FastForward,
-    /// The head is the merge of the default branch's tip and upstream's tip.
     Merge,
 }
 
-/// Land an upstream sync's sealed head, the one head of `source_branch`
-/// (`cairn_core_base::jj::request_branch(attempt_id)`, `attempt_id` an upstream sync's),
-/// onto the project's default branch, through the one landing core and its
-/// exact admission (`store_merge::exact_sync_source`), as an operator request
-/// lands. `shape` says what was sealed: upstream's tip itself, published as a
-/// fast-forward, or the merge with it, published as
-/// [`PublicationShape::Merge`]. Only the `disabled` base-merge policy lands; any
-/// other is [`RequestLandingError::PolicyRefused`].
 #[allow(clippy::too_many_arguments)]
 pub async fn land_upstream_sync(
     orch: &Orchestrator,
@@ -1434,7 +1096,6 @@ pub async fn land_upstream_sync(
                 SyncShape::FastForward => "merge",
                 SyncShape::Merge => UPSTREAM_MERGE_METHOD,
             },
-            // The same rule a pull request's default landing applies.
             checkout: RequestCheckout::WholeCheckoutClean,
             label: format!("upstream sync {attempt_id}"),
             policy_refusal: "the project requires provably-human approval to merge into its \
@@ -1445,52 +1106,20 @@ pub async fn land_upstream_sync(
     .await
 }
 
-// ─── A merge-queue batch's landing ──────────────────────────────────────────────────────────────
-
-/// What publishing a merge-queue batch's sealed candidate came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchPublication {
-    /// Origin's target is the candidate. `publication_id` is the journal
-    /// attempt that recorded it.
     Landed {
         landed_sha: String,
         publication_id: String,
     },
-    /// The store's or origin's target is no longer the base the candidate was
-    /// sealed on. Nothing was published: the queue seals again on the new
-    /// tip, never republishes this candidate.
     Stale(String),
-    /// Refused before or by origin. Nothing was published.
     Refused(String),
-    /// Origin may hold the candidate. The publication stays pinned and
-    /// pending, and landing recovery settles it from origin's target
-    /// ([`batch_landing_evidence`]).
     Unknown {
         publication_id: String,
         error: String,
     },
 }
 
-/// Publish merge-queue batch `batch`'s sealed candidate to `project_id`'s
-/// default branch, exactly as it was sealed and tested: origin's target is
-/// advanced from the batch's base to the candidate by one leased push, with no
-/// preparation, binding or validation (the seal already did each), and the
-/// store's target bookmark follows once origin accepts.
-///
-/// Everything is revalidated first, against the rows as they stand now: the
-/// batch row still carries this candidate and tree, its `sealed_json` parses
-/// to `sealed`, and the candidate was sealed on the batch's base; every sealed
-/// member is still `batched` by this batch at the head it was sealed from; the
-/// base-merge policy is open by the queue's gate and by the gate every
-/// ownerless landing passes; and the store's default bookmark is still the
-/// base. Once the target is reserved and the store lock held, the batch is
-/// admitted to publication ([`cairn_db::storage::merge_queue::admit_publication`]),
-/// which reads the members and the policy again in the transaction that marks
-/// it publishing: that admission is the point publication is ordered against
-/// withdrawal and policy changes. Then the candidate is pinned, the intent
-/// journaled, and the push sent with the store lock released
-/// (`publish_pinned_settled`). An outcome that published nothing releases
-/// the admission.
 pub async fn land_merge_queue_batch(
     orch: &Orchestrator,
     project_id: &str,
@@ -1527,8 +1156,6 @@ pub async fn land_merge_queue_batch(
         Ok(members) => members,
         Err(why) => return refused(why),
     };
-    // The queue's gate and the gate every ownerless landing passes: they are
-    // one decision, read twice so neither can drift from the other.
     let gate = read_gate(&db, project_id).await;
     let enforced = stored_policy.as_deref().map(|stored| {
         enforce_human_base_merge_policy(&HumanBaseMergePolicyReadState::from_stored(stored), true)
@@ -1602,14 +1229,6 @@ pub async fn land_merge_queue_batch(
         )));
     }
     admit_landing_writers(orch, &guard, &reservation, &subject).await?;
-    // Admission, now that every wait is behind it, is the point publication
-    // is ordered at: the members and the policy are read again in the
-    // transaction that marks the batch publishing, so a withdrawal or policy
-    // change that committed while this call waited refuses it, and one that
-    // commits later is ordered after this publication.
-    // Held from before admission until this call settles, so the
-    // reconciliation of publishing batches never releases an admission a live
-    // landing in this process still drives; a crash drops it with the process.
     let _admitted = crate::merge_requests::landing_journal::InFlight::enter(
         &merge_queue_admission_key(&publication_id),
     );
@@ -1682,8 +1301,6 @@ pub async fn land_merge_queue_batch(
         .await?;
         Ok(match settled {
             PinnedPublication::Accepted(landed) => {
-                // A landing whose store recording is still pending keeps its
-                // intent executing, so landing recovery records it.
                 if let Some(published) = landed
                     .published
                     .filter(|published| published.recording_pending.is_none())
@@ -1730,9 +1347,6 @@ pub async fn land_merge_queue_batch(
         })
     }
     .await;
-    // A landed batch is the driver's to finish, and an unknown one stays
-    // publishing until landing recovery settles it. Anything else published
-    // nothing, so the batch's members may be withdrawn and it may publish again.
     if !matches!(
         outcome,
         Ok(BatchPublication::Landed { .. } | BatchPublication::Unknown { .. })
@@ -1754,35 +1368,17 @@ pub async fn land_merge_queue_batch(
     outcome
 }
 
-/// The in-process mark a live landing holds over its batch's admission
-/// ([`land_merge_queue_batch`]), which [`reconcile_publishing_batches`]
-/// leaves alone.
 fn merge_queue_admission_key(publication_id: &str) -> String {
     format!("mq-admission:{publication_id}")
 }
 
-/// What [`reconcile_publishing_batches`] did with one publishing batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishingReconciled {
-    /// Its admission was released: its attempt journaled no intent (a crash
-    /// before the push could be sent) or settled without landing.
     Released,
-    /// Left as it is: its attempt is pending landing recovery, or it landed
-    /// and the driver finishes it.
     Kept(crate::merge_requests::landing_journal::AttemptSettlement),
-    /// A live landing in this process still drives it.
     Driven,
 }
 
-/// Reconcile every merge-queue batch admitted to publication in `db` against
-/// the journal of the attempt it was admitted as, so an admission a crash
-/// left behind never holds a batch `publishing`. A batch no live landing in
-/// this process drives is released when its attempt journaled no intent (the
-/// intent precedes every push, so nothing was sent) or settled without
-/// landing (a crash between that settlement and the release). A pending
-/// attempt is landing recovery's to settle first, and a landed one is the
-/// driver's to finish. Landing recovery runs this after settling pending
-/// publications, so one pass settles an attempt and releases its batch.
 pub async fn reconcile_publishing_batches(
     db: &LocalDb,
 ) -> Result<Vec<(String, PublishingReconciled)>, String> {
@@ -1828,10 +1424,6 @@ pub async fn reconcile_publishing_batches(
     Ok(reconciled)
 }
 
-/// Whether batch `batch` (re-read now) still carries `sealed`: same project,
-/// candidate and tree on the row, a `sealed_json` that parses to exactly
-/// `sealed`, sealed on the batch's base, and the batch not finished. `Err`
-/// only when the row cannot be read.
 async fn sealed_candidate_holds(
     db: &LocalDb,
     project_id: &str,
@@ -1883,12 +1475,6 @@ async fn sealed_candidate_holds(
     }
 }
 
-/// Each sealed member as `(entry_id, head_sha)` when every one is still a
-/// member `batched` by `batch_id` at the head it was sealed from, holding an
-/// authorization. An entry is only ever checked in with its authorization, and
-/// a new authorization is a new entry, so an entry still held by this batch
-/// holds the authorization it was batched under. `Err` only when a row cannot
-/// be read.
 async fn sealed_members_hold(
     db: &LocalDb,
     batch_id: &str,
@@ -1940,23 +1526,13 @@ async fn sealed_members_hold(
     Ok(Ok(held))
 }
 
-/// What origin's target says of a merge-queue batch's publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchLandingEvidence {
-    /// The candidate is origin's target tip or an ancestor of it.
     Landed,
-    /// Origin's target is a tip that does not contain the candidate: the
-    /// leased push was refused, or never reached origin.
     NotLanded(String),
-    /// Origin could not be read, or holds no target.
     Unknown(String),
 }
 
-/// Judge `publication`, a merge-queue batch's, from origin's target alone. The
-/// queue publishes the exact sealed commit, so its landing is decided by
-/// exact identity: landed exactly when the candidate is origin's tip or an
-/// ancestor of it. Origin is fetched into the store's observation ref, never
-/// its tracking ref, and the candidate is read from its pin.
 pub async fn batch_landing_evidence(
     orch: &Orchestrator,
     project_id: &str,
@@ -2013,7 +1589,6 @@ pub async fn batch_landing_evidence(
 #[cfg(any(test, feature = "test-utils"))]
 pub mod merge_queue_testing;
 
-/// A landing no merge request owns, as [`land_ownerless`] takes it.
 struct Ownerless<'a> {
     project_id: &'a str,
     attempt_id: &'a str,
@@ -2022,15 +1597,10 @@ struct Ownerless<'a> {
     journal: crate::merge_requests::context::LandingJournal,
     method: &'a str,
     checkout: RequestCheckout,
-    /// Names the landing in the base-advance follow-ups' log lines.
     label: String,
-    /// The refusal when the base-merge policy requires the approval ceremony.
     policy_refusal: &'static str,
 }
 
-/// The one body of every ownerless landing: the base-merge policy gate, the
-/// checkout rule, the landing core, the publication outcome, and the
-/// follow-ups every default-branch landing owes.
 async fn land_ownerless(
     orch: &Orchestrator,
     landing: Ownerless<'_>,
@@ -2078,7 +1648,6 @@ async fn land_ownerless(
     let subject = LandingSubject {
         project_id: project_id.to_string(),
         repo_path: repo_path.clone(),
-        // The rule a pull request's `is_local` is recorded by when it opens.
         is_local: !cairn_core_base::git::has_remote(Path::new(&repo_path)),
         source_branch: source_branch.to_string(),
         target_branch: default_branch.clone(),
@@ -2157,10 +1726,6 @@ async fn land_ownerless(
         .await;
         return Err(failed("the landing reported no landed commit".to_string()));
     };
-    // No merge request records this landing: the publication's own journal
-    // does. One whose local recording is still pending stays `executing`, so
-    // landing recovery finishes it (`landing_record::settle_publication`'s
-    // request arm).
     if let Some(published) = landing.published.take() {
         if published.recording_pending.is_none() {
             let publication_journal = MergeAttemptJournal {
@@ -2191,10 +1756,6 @@ async fn land_ownerless(
     Ok(RequestLanding { landed_commit })
 }
 
-/// The follow-ups a landing on the default branch owes, with nothing about an
-/// issue or a merge request: the project checkout is brought to it, then the
-/// base-advance follow-ups run (origin import and default-bookmark reconcile,
-/// main-cadence checks, publication, service and code-map notices).
 async fn after_default_landing(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2203,10 +1764,6 @@ async fn after_default_landing(
     label: &str,
     checkout: RequestCheckout,
 ) {
-    // A caller that checked only its own files moves the checkout itself after
-    // the landing (a Settings save's re-checked switch), so a repair declined
-    // over those files is not the operator's to be told about. The repair
-    // still runs: the landing's export already ran the same one.
     super::checkout::reconcile_project_checkout(
         orch,
         &subject.project_id,
@@ -2231,9 +1788,6 @@ async fn after_default_landing(
     }
 }
 
-/// Validate a prospect off the store lock: every changed file parses, and
-/// every bound identifier holds its invariant. `Ok` carries whether the
-/// landed diff is previewable, for the publication intent to record.
 pub async fn validate_prospect(
     orch: &Orchestrator,
     store: &Store,
@@ -2243,8 +1797,6 @@ pub async fn validate_prospect(
     let _validate = crate::merge_requests::merge_metrics::time(
         crate::merge_requests::merge_metrics::Phase::Validate,
     );
-    // Relevance reads the prepared source head's diff, the tree a preview can
-    // serve, never the bound merge commit, whose rewrites no preview shows.
     let preview_relevant = crate::previews::relevance::for_landing(
         orch,
         &merge_context.project_id,
@@ -2259,10 +1811,6 @@ pub async fn validate_prospect(
         prospect.merge.commit_id.clone(),
         prospect.merge.target_tip.clone(),
     );
-    // Off the store lock, so every read is pinned to an operation that indexes
-    // both commits: an unpinned jj read would merge a split operation log behind
-    // the writer. The unpublished prospect owns its immutable index, and the
-    // caller's object lease keeps its objects from reclamation.
     let jj = store.jj.at_operation(&prospect.merge.operation);
     let path = store.path.clone();
     let (target, source) = (
@@ -2290,9 +1838,6 @@ pub async fn validate_prospect(
     Ok(preview_relevant)
 }
 
-/// Prepare the source onto the landing target, then build the merge result on
-/// exactly the prepared coordinate. `origin_read` says whether a project with
-/// a remote reads origin's target first or may lease on the store's record.
 pub async fn prepare_prospect(
     orch: &Orchestrator,
     owner_id: &str,
@@ -2351,11 +1896,6 @@ pub async fn prepare_prospect(
     .await
 }
 
-/// Bring origin's copy of the default branch into the store, so the source is
-/// prepared onto the target the landing publishes onto. A store copy that is
-/// not exactly origin's afterwards (diverged, or ahead with commits origin
-/// never took) is refused: the default branch's landing is leased on, and
-/// built onto, one exact commit both hold.
 pub async fn take_origin_target(
     orch: &Orchestrator,
     store: &Store,
@@ -2373,8 +1913,6 @@ pub async fn take_origin_target(
         ));
     }
     if taken.local.as_deref() != Some(taken.origin.as_str()) {
-        // The store holds origin's copy and more: the unlanded-default
-        // incident, which this landing now waits on.
         if matches!(
             taken.judged,
             cairn_core_base::jj::OriginFastForward::Current { .. }
@@ -2397,17 +1935,6 @@ pub async fn take_origin_target(
     Ok(())
 }
 
-/// The store's `target` when it is exactly the store's tracked record of
-/// origin's copy, which a landing may lease on without asking origin: the
-/// publication's compare-and-swap asks origin anyway, and refuses with nothing
-/// pushed when origin holds anything else. `None` when there is no tracked
-/// record, the store's target is anything else (ahead of origin's, diverged,
-/// conflicted, absent), or the store cannot be read at one settled operation;
-/// the landing then reads origin first.
-///
-/// A literal read with no store lock taken: it only decides whether to ask
-/// origin. The landing's reservation keeps the target still, and the
-/// prepared target is checked again under the lock before anything lands.
 pub async fn recorded_origin_target(store: &Store, target: &str) -> Option<String> {
     let (path, branch) = (store.path.clone(), target.to_string());
     let read =
@@ -2430,21 +1957,12 @@ pub async fn recorded_origin_target(store: &Store, target: &str) -> Option<Strin
     })
 }
 
-/// Origin's copy of a landing target, and what the store made of it.
 pub struct OriginTarget {
-    /// The commit origin's copy names.
     pub origin: String,
-    /// The store's judgement of it. Each route decides which shapes it can
-    /// land on: the default branch only the store's own copy, a managed
-    /// integration branch also one the transport's supersession proof must
-    /// settle (`Superseded` and `Diverged` by the hidden-commit test, which
-    /// a dormant child's visible old commit alone can turn into `Diverged`).
     pub judged: cairn_core_base::jj::OriginFastForward,
-    /// The store's target afterwards, read under the same lock.
     pub local: Option<String>,
 }
 
-/// The refusal of a landing because of what origin's copy of its target is.
 pub fn origin_target_refusal(merge_context: &LandingSubject, why: String) -> String {
     let (source, target) = (
         merge_context.source_branch.as_str(),
@@ -2453,12 +1971,6 @@ pub fn origin_target_refusal(merge_context: &LandingSubject, why: String) -> Str
     format!("Refusing to merge `{source}` into `{target}`: {why}. `{target}` was not advanced.")
 }
 
-/// Read origin's copy of the landing target with no store lock held, then
-/// judge it under the lock, taking it into the store when it is a pure
-/// fast-forward of the store's copy, which the landing's reservation of the
-/// target entitles it to move. A copy that diverged from the store's is
-/// refused: neither could be leased on the other. Each route decides which of
-/// the remaining shapes it can land on.
 pub async fn judge_origin_target(
     orch: &Orchestrator,
     store: &Store,
@@ -2473,8 +1985,6 @@ pub async fn judge_origin_target(
     let fetch = crate::merge_requests::merge_metrics::time(
         crate::merge_requests::merge_metrics::Phase::Fetch,
     );
-    // Recorded as a look at origin, so the base-branch registry holds what
-    // the landing learned and when.
     let observed = crate::orchestrator::base_branch_sync::fetch_origin_observation_serialized(
         orch,
         Path::new(&merge_context.repo_path),
@@ -2502,10 +2012,6 @@ pub async fn judge_origin_target(
     let take = crate::merge_requests::merge_metrics::time(
         crate::merge_requests::merge_metrics::Phase::Take,
     );
-    // Under the lock, so a fence the previous holder recorded is seen. A fence
-    // on the target or source, in any open database, refuses the take; every
-    // other fenced bookmark is named so the import leaves it where its recorded
-    // repair expects it.
     let preserved = crate::orchestrator::branch_recovery::preserved_import_bookmarks(
         orch,
         &store.path,
@@ -2517,11 +2023,6 @@ pub async fn judge_origin_target(
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
         .await
         .map_err(|error| refuse(format!("the project's database is unavailable: {error}")))?;
-    // The take moves only the target (its local bookmark, tracked remote and
-    // export, each by compare-and-swap), so the target's permit admits it. It
-    // runs the supersession proof, so it runs on a blocking worker, and that
-    // worker owns the guard by value from the permit until the take returns,
-    // even if this caller stops awaiting meanwhile.
     let (jj, path, branch, seen) = (
         store.jj.preserving_import_bookmarks(preserved),
         store.path.clone(),
@@ -2556,8 +2057,6 @@ pub async fn judge_origin_target(
     })
     .await;
     drop(take);
-    // Reported here, on the landing's task: the worker cannot see the merge
-    // attempt's collector.
     if !matches!(&joined, Ok((_, Ok(_)))) {
         crate::merge_requests::merge_metrics::note_unobserved_writes(&[target]);
     }
@@ -2571,7 +2070,6 @@ pub async fn judge_origin_target(
             to.as_str(),
         )]);
     }
-    // A stacked target is the head of its own open pull request.
     if let Some(head) = judged.settled_head() {
         project_landing_heads(&db, &merge_context.project_id, &[(target, head)])
             .await
@@ -2585,11 +2083,6 @@ pub async fn judge_origin_target(
     })
 }
 
-/// Why the store no longer holds `prepared`, if it does not: the source
-/// bookmark at the prepared head and the target bookmark at the prepared target
-/// commit. Origin's target is not compared here: the publication's lease on
-/// the exact prepared target is the authority on that. The caller holds the
-/// store lock.
 pub fn coordinate_moved(
     store: &Store,
     merge_context: &LandingSubject,
@@ -2616,9 +2109,6 @@ pub fn coordinate_moved(
     None
 }
 
-/// Plan binding against the prepared target without installing a bind commit.
-/// Preparation already carried the source onto that target. The caller holds
-/// the store lock and has checked the source bookmark at the prepared head.
 fn bind_prepared(
     store: &Store,
     merge_context: &LandingSubject,
@@ -2651,8 +2141,6 @@ fn bind_prepared(
     )
 }
 
-/// The merge result as it would land on exactly `prepared`, computed without
-/// publishing a live operation or changing refs. The caller holds the store lock.
 pub async fn build_prospect(
     orch: &Orchestrator,
     merge_context: &LandingSubject,
@@ -2705,11 +2193,6 @@ pub async fn build_prospect(
         &store.path,
         &target_tip,
     ))?;
-    // An exact source (a request branch) lands as exactly its sealed commit,
-    // so nothing binds it; one that touches an identifier is still judged by
-    // the identifier invariants. That is how a repair of provisional
-    // identifiers a merge left on the default branch lands
-    // (`orchestrator::landing::repair`).
     let exact = matches!(
         prepared.provenance,
         crate::orchestrator::base_advance::preparation::Provenance::Exact { .. }
@@ -2733,8 +2216,6 @@ pub async fn build_prospect(
     } else {
         plan.commit_message()
     };
-    // An exact sync source already is the merge, sealed on the target's tip;
-    // a pull request's merge is built here from its prepared tree.
     let upstream_parent = match (
         method == UPSTREAM_MERGE_METHOD,
         merge_context.upstream_sync_tip(),
@@ -2774,11 +2255,6 @@ pub async fn build_prospect(
     })))
 }
 
-/// The upstream commit a Sync with upstream pull request merges: the one head
-/// of what its prepared head holds of the store's `<branch>@upstream` beyond
-/// the target's tip. A branch that took nothing of upstream, or several
-/// unrelated upstream heads, is refused with what to do. The caller holds the
-/// store lock.
 async fn upstream_merge_parent(
     orch: &Orchestrator,
     store: &Store,
@@ -2844,13 +2320,6 @@ async fn upstream_merge_parent(
     }
 }
 
-/// The shape a default landing publishes, as its fold produces it: `squash`
-/// mints one commit on the target; [`UPSTREAM_MERGE_METHOD`] publishes one
-/// commit whose second parent is upstream's; any other method (a workspace
-/// pull request's forced `merge`, an operator request's or a behind-only
-/// upstream sync's exact head) fast-forwards the target to the prepared head,
-/// keeping its commits. Recovery and refresh judge origin's history by the
-/// journaled shape, so it must name what was actually published.
 pub fn publication_shape(method: &str) -> PublicationShape {
     match method {
         "squash" => PublicationShape::Squash,
@@ -2859,9 +2328,7 @@ pub fn publication_shape(method: &str) -> PublicationShape {
     }
 }
 
-/// Revalidate the prepared coordinate, then journal and install or publish the
-/// exact judged candidate. The reservation outlives any network lock release.
-#[allow(clippy::too_many_arguments)] // the eight are one landing's coordinate set; bundling them would churn the import's hottest file
+#[allow(clippy::too_many_arguments)]
 async fn land_if_unchanged(
     orch: &Orchestrator,
     merge_context: &LandingSubject,
@@ -2874,7 +2341,6 @@ async fn land_if_unchanged(
     journal: &MergeAttemptJournal<'_>,
     sync_admission: Option<crate::orchestrator::upstream_merge::SyncAdmission>,
 ) -> Result<Attempt, String> {
-    // The admission below is timed as its own phase, nested in this one.
     let recheck = crate::merge_requests::merge_metrics::time(
         crate::merge_requests::merge_metrics::Phase::Recheck,
     );
@@ -2886,13 +2352,10 @@ async fn land_if_unchanged(
     if !prepared_landing_holds(orch, merge_context, &prospect.prepared, &guard).await? {
         return Ok(Attempt::StoreMoved);
     }
-    // Both branches are admitted before anything is folded or pushed; the
-    // reservation keeps the admission true while the guard is free.
     admit_landing_writers(orch, &guard, reservation, merge_context).await?;
     drop(recheck);
     let commit = prospect.merge.commit_id.clone();
     if merge_context.is_local {
-        // The immutable candidate has not moved either live coordinate.
         let db =
             cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
                 .await
@@ -2957,13 +2420,11 @@ async fn land_if_unchanged(
         })));
     }
 
-    // Pin the detached object for transport; live coordinates remain prepared.
     let repo_path = merge_context.repo_path.as_str();
     pin_landing(repo_path, journal.attempt_id, &commit)?;
     let publication = Publication {
         target_branch: merge_context.target_branch.clone(),
         expected_old: prospect.prepared.base_commit.clone(),
-        // The default branch's store target is origin's: they are one commit.
         target_before: prospect.prepared.base_commit.clone(),
         landing_commit: commit.clone(),
         landing_tree: prospect.merge.tree_hash.clone(),
@@ -2988,19 +2449,6 @@ async fn land_if_unchanged(
     .await
 }
 
-/// Publish a pinned landing to origin with the store lock released, and settle
-/// the store and the journal by origin's answer: the one publication path of
-/// every ungated landing. The caller holds `guard`, has revalidated the
-/// prepared coordinate under it, and has pinned `publication.landing_commit` as
-/// [`landing_pin_ref`]`(journal.attempt_id)`; the store's bookmarks still name
-/// the prepared target and source. The intent is journaled before anything is
-/// sent, and the pin is released unless the outcome is unknown.
-/// [`Attempt::OriginMoved`] when origin's target was no longer the leased one,
-/// which restarts the landing from preparation with origin read first. Only
-/// that refusal (`LeasedPushError::TargetMoved`) restarts it: every other
-/// refusal, and an unknown outcome, is the landing's error. An upstream sync's
-/// `sync_admission` is released once the intent is journaled: from there the
-/// push has begun, and a switch turned afterwards no longer stops it.
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_pinned(
     orch: &Orchestrator,
@@ -3033,17 +2481,11 @@ pub async fn publish_pinned(
     }
 }
 
-/// How a pinned publication that reached origin ended: accepted, or settled
-/// by an answer origin did not accept, with the outcome its journal records.
 pub enum PinnedPublication {
     Accepted(Box<Landed>),
     Unaccepted(Unaccepted),
 }
 
-/// [`publish_pinned`], answering with the settlement itself, so a caller can
-/// tell a refusal from a moved target or an unknown outcome. `Err` is a
-/// publication that was never sent: nothing was journaled and the pin is
-/// released.
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_pinned_settled(
     orch: &Orchestrator,
@@ -3069,13 +2511,11 @@ pub async fn publish_pinned_settled(
             unpin_landing(repo_path, journal.attempt_id);
             format!("the project's database is unavailable: {error}")
         })?;
-    // In flight before its intent is visible, so no recovery pass can find
-    // the intent without also finding it driven.
+    // WHY: Recovery must see the attempt as in flight before its intent becomes visible.
     let driving = PublicationInFlight::enter(journal.attempt_id).map_err(|error| {
         unpin_landing(repo_path, journal.attempt_id);
         format!("Refusing to merge `{source}`: {error}. Nothing was pushed.")
     })?;
-    // A publication no recovery could find is never pushed.
     journal_publication_intent(&db, journal, &publication, preview_relevant)
         .await
         .map_err(|error| {
@@ -3085,6 +2525,7 @@ pub async fn publish_pinned_settled(
                  recorded ({error}). Nothing was pushed."
             )
         })?;
+    // WHY: The durable intent orders the send before later revocations of upstream consent.
     drop(sync_admission);
     let outcome = |outcome: PublicationOutcome| {
         let (db, publication) = (db.clone(), publication.clone());
@@ -3110,12 +2551,9 @@ pub async fn publish_pinned_settled(
         refs,
     )
     .await;
-    // Releasing the pin and journaling a refused or unknown outcome.
     let _settling = crate::merge_requests::merge_metrics::time(
         crate::merge_requests::merge_metrics::Phase::Bookkeeping,
     );
-    // From here the store already holds the outcome: nothing below rolls the
-    // operation log back. Only an unknown outcome keeps the pin, for recovery.
     let landed = match publish.unaccepted(source, &merge_context.target_branch, &commit) {
         Ok(settled) => {
             if !settled.keeps_pin {
@@ -3135,8 +2573,6 @@ pub async fn publish_pinned_settled(
             }
             Ok(PinnedPublication::Accepted(Box::new(Landed {
                 commit: Some(commit),
-                // The caller journals the outcome once the landing is
-                // recorded; the attempt stays driven until then.
                 published: Some(PublishedLanding {
                     publication,
                     attempt_id: journal.attempt_id.to_string(),

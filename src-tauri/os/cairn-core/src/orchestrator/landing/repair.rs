@@ -1,35 +1,3 @@
-//! Repairing a default branch that a merge outside Cairn left carrying
-//! provisional identifiers.
-//!
-//! The landing binder ([`super::bind`]) numbers `NEXT_*.sql` migrations and a
-//! `/// Version NEXT` protocol heading when a branch lands through Cairn. A
-//! pull request merged on GitHub skips it, and the default branch then carries
-//! the provisional spelling: every branch carried onto it fails its
-//! `migrations` check, and every landing that touches an identifier is refused
-//! until someone binds them by hand.
-//!
-//! After each base-branch poll, [`check`] looks once at each new tip of a
-//! project's default branch (however it got there, so an outside merge is
-//! caught without being recognised as one). A tip carrying a provisional
-//! identifier is repaired: [`super::bind::plan_repair`] plans the binding by
-//! the binder's own rules against that tip, the plan is sealed under the store
-//! lock as one `Bind landing identifiers` commit on a `request/` branch whose
-//! only parent is the tip, and that commit lands through the operator-request
-//! landing (`land_request_commit`): the provably-human merge policy is
-//! enforced, the landing is an exact fast-forward under the store lock and
-//! reservation like any other, and its publication is journaled and
-//! recovered. A landing that moved the tip first (an in-flight landing taking
-//! a number) makes the sealed commit stale; it is discarded and the repair
-//! plans again on the new tip, so it binds the next free values after that
-//! landing's. The merged issue's filing thread and devops are told what was
-//! bound, or why nothing could be.
-//!
-//! It is safe at any time. A tip with nothing provisional needs nothing, so a
-//! second look finds the repaired tip clean. A store that already applied a
-//! migration under its `NEXT_` stem adopts the bound number by name on its
-//! next boot without running it again (`MigrationRunner::plan`'s adoption in
-//! `cairn-db`, pinned by `a_provisional_row_is_adopted_by_name_and_not_re_applied`).
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -41,25 +9,18 @@ use crate::orchestrator::landing::transaction::RequestLandingError;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// How many times a repair seals again after a landing moved the tip first.
 const MAX_REPAIR_ATTEMPTS: usize = 3;
 
-/// The thread told about every repair, beside the merged issue's own.
 const NOTICE_THREAD: &str = "devops";
 
-/// The request-attempt namespace a repair's branch lives under.
 const ATTEMPT_PREFIX: &str = "bind-repair-";
 
-/// Per-process: the last default-branch tip examined for each project's
-/// branch. A restart forgets it, and the first poll after looks at the tip
-/// once more, which a clean tip answers with nothing.
 #[derive(Default)]
 pub(crate) struct Examined {
     tips: Mutex<HashMap<(String, String), String>>,
 }
 
 impl Examined {
-    /// Whether `tip` is new for `branch`, recording it as examined.
     fn first_look(&self, project_id: &str, branch: &str, tip: &str) -> bool {
         let mut tips = self.tips.lock().unwrap_or_else(|e| e.into_inner());
         let key = (project_id.to_string(), branch.to_string());
@@ -71,20 +32,15 @@ impl Examined {
     }
 }
 
-/// What one repair did.
 #[derive(Debug)]
 pub enum Repair {
-    /// The tip carries nothing provisional.
     Clean,
-    /// The bind commit landed on the default branch.
     Landed {
         commit: String,
-        /// The tip the commit was sealed on.
         base: String,
         plan: BindPlan,
         provisional: Vec<String>,
     },
-    /// Nothing landed.
     Refused {
         provisional: Vec<String>,
         plan: Option<BindPlan>,
@@ -92,8 +48,6 @@ pub enum Repair {
     },
 }
 
-/// Look at `branch`'s tip once per tip, and repair it if it carries a
-/// provisional identifier. Called after each base-branch poll.
 pub async fn check(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -116,8 +70,6 @@ pub async fn check(
     report(orch, db, project_id, repo_path, branch, &tip, &outcome).await;
 }
 
-/// Bind every provisional identifier `branch` carries at `tip`, landing the
-/// binding as one commit (see the module doc).
 pub async fn repair(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -191,7 +143,6 @@ pub async fn repair(
         .await;
         let sealed = match sealed {
             Ok(Some(sealed)) => sealed,
-            // Something landed first and bound them already.
             Ok(None) => return Repair::Clean,
             Err(error) => return refused(provisional, None, error),
         };
@@ -259,21 +210,16 @@ pub async fn repair(
     )
 }
 
-/// Runs once, between a repair's seal and its landing.
 #[cfg(any(test, feature = "test-utils"))]
 pub static AFTER_SEAL: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
-/// The merged pull request a provisional identifier came in with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MergedIssue {
     issue_id: String,
-    /// `cairn://p/KEY/N`.
     uri: String,
     parent_thread_id: Option<String>,
 }
 
-/// Tell the merged issue (a comment), its filing thread and devops what a
-/// repair did. A clean tip says nothing.
 async fn report(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -405,11 +351,6 @@ async fn notice_thread(db: &LocalDb, project_id: &str) -> Result<Option<String>,
     .map_err(|error| error.to_string())
 }
 
-/// The merged pull request that brought the provisional identifiers onto
-/// `branch`: the earliest-merged one whose recorded merge commit contains the
-/// commit that first added a provisional file (for a heading alone, the
-/// protocol file's latest change). A squash merge's commit is that commit
-/// itself; a merge commit descends from it.
 async fn merged_issue(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -419,7 +360,6 @@ async fn merged_issue(
     tip: &str,
     provisional: &[String],
 ) -> Option<MergedIssue> {
-    // A heading entry reads `file (`/// Version NEXT`)`; a file entry is a path.
     let introduced = match provisional.iter().find(|entry| !entry.contains(" (")) {
         Some(path) => format!("roots(::{tip} & files({path:?}))"),
         None => {
@@ -479,7 +419,6 @@ async fn merged_issue(
         .map_err(|error| log::warn!("identifier repair: {error}"))
         .ok()?;
     let found: Vec<&str> = found.lines().map(str::trim).collect();
-    // Newest-merged first, so the last match is the earliest merge.
     merged
         .into_iter()
         .rev()

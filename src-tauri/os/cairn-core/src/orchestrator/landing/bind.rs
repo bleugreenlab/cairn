@@ -1,38 +1,3 @@
-//! The landing binder: sequential identifiers numbered when a branch lands on
-//! its project's default branch, and never before.
-//!
-//! A branch that adds a migration or changes the executor protocol takes a
-//! value from a global sequence, and it cannot know which value is free until
-//! it lands: any number it chooses earlier is a guess that another branch may
-//! land first. So it authors the provisional spelling (`NEXT_name.sql`, `///
-//! Version NEXT (cairn/N)`), and the landing, which is serialized by the store
-//! lock, allocates against the tip it lands on and plans edits to the detached
-//! landing tree. Preserve mode records a hidden bind child; squash mode includes
-//! the edits in its one landing commit. Two branches that both say NEXT land as consecutive values in landing
-//! order. A branch that numbered by hand is bound the same way, so a number
-//! another branch took first is rebound rather than refused.
-//!
-//! What gets bound is what the branch authored against the destination, not
-//! only the literal word NEXT: every numbered file it added to a declared
-//! directory, and the one version heading it wrote (see
-//! [`ledger::plan_binding`]). The rules are code (`numbered-file`,
-//! `version-heading`); `.cairn/config.yaml`'s `landing.identifiers`, read at
-//! the destination, instantiates them.
-//!
-//! One spelling is refused rather than bound: a provisional stem quoted alone
-//! in code (`"NEXT_x"`). While the file is provisional that literal is both
-//! its number and its stem, and binding splits them (`0284` and `0284_x`), so
-//! no rewrite of it is right for every use.
-//!
-//! Nothing here renumbers at replay. A base advance carries `NEXT` through
-//! unchanged, and a child merged into an integration branch carries it to the
-//! integration branch's own landing.
-//!
-//! A merge made outside Cairn skips the binder and can leave a provisional
-//! identifier on the default branch itself. [`plan_repair`] binds those by the
-//! same rules, as if the tip were landing onto itself with its provisional
-//! identifiers set aside; `orchestrator::landing::repair` lands the result.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -40,27 +5,19 @@ use cairn_common::executor_protocol_ledger as ledger;
 
 use crate::config::project_settings::IdentifierRule;
 
-/// The subject every bind commit opens with.
 pub const BIND_SUBJECT: &str = "Bind landing identifiers";
 
-/// The provisional prefix of a numbered file the landing has not numbered.
 const PROVISIONAL: &str = "NEXT";
 
-/// Files larger than this are not searched for a stem to rewrite: a stem
-/// reference lives in source and prose, not in a generated blob.
 const REWRITE_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
-/// One file mutation planned for a detached landing tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileEdit {
-    /// Move a file, carrying its content untouched.
     Rename { from: String, to: String },
-    /// Replace a file's whole content.
     Rewrite { path: String, content: String },
 }
 
 impl FileEdit {
-    /// The edit as the store applies it to a landing tree.
     pub(crate) fn landing_tree_edit(&self) -> cairn_core_base::jj::LandingTreeEdit {
         match self {
             FileEdit::Rename { from, to } => cairn_core_base::jj::LandingTreeEdit::Rename {
@@ -75,33 +32,22 @@ impl FileEdit {
     }
 }
 
-/// One value a landing allocated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Allocation {
-    /// The `landing.identifiers` name that allocated it.
     pub kind: String,
     pub value: u64,
-    /// What carries the value on the default branch: `0289_landing_allocations`,
-    /// `Version 158`.
     pub name: String,
-    /// What the branch authored: `NEXT_landing_allocations`, `NEXT`, or the
-    /// number it chose by hand.
     pub provisional: String,
 }
 
-/// Everything one landing binds, and the commit that records it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BindPlan {
     pub edits: Vec<FileEdit>,
     pub allocations: Vec<Allocation>,
-    /// Lines for the commit body: each move, and each site that still spells a
-    /// moved number as a bare literal.
     pub notes: Vec<String>,
 }
 
 impl BindPlan {
-    /// `migration 0284_x, executor-protocol 158`; empty when nothing was
-    /// allocated.
     pub fn summary(&self) -> String {
         self.allocations
             .iter()
@@ -124,7 +70,6 @@ impl BindPlan {
         message
     }
 
-    /// The planned content of `path`, if an earlier rule already rewrote it.
     fn planned_text(&self, path: &str) -> Option<&str> {
         self.edits.iter().rev().find_map(|edit| match edit {
             FileEdit::Rewrite {
@@ -135,7 +80,6 @@ impl BindPlan {
         })
     }
 
-    /// Plan `content` for `path`, replacing an earlier rewrite of it.
     fn rewrite(&mut self, path: &str, content: String) {
         self.edits.retain(
             |edit| !matches!(edit, FileEdit::Rewrite { path: planned, .. } if planned == path),
@@ -147,16 +91,12 @@ impl BindPlan {
     }
 }
 
-/// What a file name in a numbered directory says about its number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Numbered {
     Bound(u64),
     Provisional,
 }
 
-/// A numbered file name split into its number, its stem, and the rest:
-/// `0284_x.sql` is (Bound(284), `0284_x`, `x.sql`). `None` for a name that is
-/// not `<width digits>_rest` or `NEXT[k]_rest`.
 fn numbered(name: &str, width: usize) -> Option<(Numbered, &str, &str)> {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     if let Some(after) = name.strip_prefix(PROVISIONAL) {
@@ -179,9 +119,6 @@ fn numbered(name: &str, width: usize) -> Option<(Numbered, &str, &str)> {
     Some((Numbered::Bound(value), stem, rest))
 }
 
-/// Replace each whole-token occurrence of a key of `substitutions` in `text`.
-/// A token is bounded by anything but `[A-Za-z0-9_]`, so `NEXT_a` never
-/// matches inside `NEXT_a_b`.
 pub(crate) fn replace_tokens(text: &str, substitutions: &BTreeMap<String, String>) -> String {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     let mut sites: Vec<(usize, usize, &str)> = Vec::new();
@@ -209,26 +146,6 @@ pub(crate) fn replace_tokens(text: &str, substitutions: &BTreeMap<String, String
     out
 }
 
-/// Bind every file the branch added to one numbered directory.
-///
-/// `tip_names` and `target_names` are the directory's file names on the branch
-/// (already replayed onto the destination) and at the destination; the files
-/// in the first and not the second are the branch's. They take the
-/// destination's next free numbers in apply order: numbered files by number,
-/// then provisional ones in lexical stem order, the same order
-/// `cairn-db`'s derived tail applies them in. Each stem that changes is
-/// renamed and rewritten wherever `changed` (every text file the branch
-/// changed, at its tip) names it as a whole token. A moved number that a Rust
-/// or TypeScript file still spells as a bare quoted literal is reported in the
-/// commit body, never rewritten: only its author knows which migration it
-/// meant.
-///
-/// A provisional stem that such a file quotes alone is refused. A provisional
-/// migration's `version` is its whole stem, so on the branch `"NEXT_x"` may
-/// be the version (bound, `0284`) or the file stem (bound, `0284_x`), and
-/// either rewrite breaks the other use on the default branch. The name, `x`,
-/// is the same on both sides of the binding, and is what code should select
-/// by.
 pub(crate) fn plan_numbered_file(
     kind: &str,
     directory: &str,
@@ -353,9 +270,6 @@ pub(crate) fn plan_numbered_file(
     Ok(())
 }
 
-/// The `path:line` of every line of a Rust or TypeScript file in `changed` that
-/// quotes `literal` alone, in double or single quotes. Quoted alone, a literal
-/// is a value the code compares; a file reference carries a suffix or a path.
 fn quoted_sites(changed: &[(String, String)], literal: &str) -> Vec<String> {
     let quoted = [format!("\"{literal}\""), format!("'{literal}'")];
     changed
@@ -370,8 +284,6 @@ fn quoted_sites(changed: &[(String, String)], literal: &str) -> Vec<String> {
         .collect()
 }
 
-/// A landing refused for a reason the branch's author fixes, in the wording
-/// every landing refusal shares.
 fn landing_refusal(source_branch: &str, target_branch: &str, error: &str) -> String {
     format!(
         "Refusing to merge `{source_branch}` into `{target_branch}`: {error}. \
@@ -379,9 +291,6 @@ fn landing_refusal(source_branch: &str, target_branch: &str, error: &str) -> Str
     )
 }
 
-/// Bind the one version heading the branch authored above `anchor` in `file`.
-/// `tip_text` is the file on the branch, already replayed onto the
-/// destination; an earlier rule's rewrite of the file is planned on top of.
 pub(crate) fn plan_version_heading(
     kind: &str,
     file: &str,
@@ -419,9 +328,6 @@ pub(crate) fn plan_version_heading(
     Ok(())
 }
 
-/// The landed commit's invariant for one numbered directory, against the
-/// destination it landed on: no provisional name, every number used once, and
-/// the numbers new to the destination exactly its next ones, in a run.
 pub(crate) fn numbered_invariant(
     kind: &str,
     directory: &str,
@@ -474,9 +380,6 @@ pub(crate) fn numbered_invariant(
     Ok(())
 }
 
-// ── The store side ───────────────────────────────────────────────────────────────
-
-/// The names directly inside `directory` at `rev`.
 fn names_in(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -496,7 +399,6 @@ fn names_in(
     )
 }
 
-/// Every path whose content differs between two revisions, by its name at `to`.
 fn changed_paths(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -526,8 +428,6 @@ fn changed_paths(
     })
 }
 
-/// The `landing.identifiers` names whose rule covers one of `paths`: a path
-/// inside a numbered directory, or a version heading's file.
 pub(crate) fn rules_touched<'a>(
     paths: impl IntoIterator<Item = &'a str>,
     rules: &[(String, IdentifierRule)],
@@ -549,9 +449,6 @@ pub(crate) fn rules_touched<'a>(
     touched
 }
 
-/// Whether the branch changed anything a declared identifier binds, since it
-/// left `target`. A branch that did not lands exactly as it would without a
-/// binder: it is not replayed or rewritten.
 pub(crate) fn touches_identifiers(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -572,16 +469,12 @@ pub(crate) fn touches_identifiers(
     .is_empty())
 }
 
-/// What binding reads from two revisions of one repository: the names directly
-/// inside a directory, a file's text, and every text file `tip` changed
-/// against `target` with its content at `tip`.
 pub(crate) trait BindTrees {
     fn names_in(&self, rev: &str, directory: &str) -> Result<BTreeSet<String>, String>;
     fn text_at(&self, rev: &str, path: &str) -> Result<Option<String>, String>;
     fn changed_texts(&self, target: &str, tip: &str) -> Result<PathTexts, String>;
 }
 
-/// [`BindTrees`] over a jj store.
 pub(crate) struct JjBindTrees<'a> {
     pub jj: &'a cairn_core_base::jj::JjEnv,
     pub store: &'a Path,
@@ -601,9 +494,6 @@ impl BindTrees for JjBindTrees<'_> {
     }
 }
 
-/// [`BindTrees`] over a git object database. Reads commits jj may never have
-/// indexed, such as a merge queue candidate written with `git commit-tree`.
-// Merge-queue sealing is the caller; it is unwired until cairn/9525.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct GitBindTrees<'a> {
     pub git_dir: &'a Path,
@@ -628,7 +518,6 @@ impl GitBindTrees<'_> {
         Ok(output.stdout)
     }
 
-    /// NUL-separated records of `git ... -z` output.
     fn records(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
         bytes
             .split(|byte| *byte == 0)
@@ -636,7 +525,6 @@ impl GitBindTrees<'_> {
             .map(|record| String::from_utf8_lossy(record).into_owned())
     }
 
-    /// The blob id of `path` at `rev`, when a file is there.
     fn blob_at(&self, rev: &str, path: &str) -> Result<Option<String>, String> {
         let listed = self.output(&["ls-tree", "-z", rev, "--", path], "git ls-tree (bind)")?;
         let blob = Self::records(&listed).find_map(|record| {
@@ -704,19 +592,12 @@ impl BindTrees for GitBindTrees<'_> {
     }
 }
 
-/// Why binding between two trees produced no plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BindError {
-    /// A tree could not be read.
     Read(String),
-    /// The rules refuse what the tip authored; its author fixes it.
     Refused(String),
 }
 
-/// Plan binding every identifier `tip` authored against `target`, reading
-/// both through `trees`. The one allocation path: a landing calls it through
-/// [`plan_onto`], and the merge queue calls it per member along its candidate
-/// chain.
 pub(crate) fn plan_between(
     trees: &dyn BindTrees,
     target: &str,
@@ -762,8 +643,6 @@ pub(crate) fn plan_between(
     Ok(plan)
 }
 
-/// Plan identifier binding at the exact prepared coordinate without installing
-/// a commit or changing any bookmark. The caller holds the store lock.
 pub(crate) fn plan_onto(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -789,7 +668,6 @@ pub(crate) fn plan_onto(
     })
 }
 
-/// Every text file `head` changed against `target`, with its content at `head`.
 fn changed_texts(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -811,21 +689,14 @@ fn changed_texts(
     Ok(texts)
 }
 
-// ── Repairing a tip that already carries provisional identifiers ─────────────────
-
-/// Text files as `(path, content)` pairs.
 pub(crate) type PathTexts = Vec<(String, String)>;
 
-/// What a tree reads, for [`plan_repair_of`]: the names directly inside a
-/// directory, a file's text, and every text file naming one of some tokens as
-/// a whole token, with its content.
 pub(crate) struct TipReader<'a> {
     pub names: &'a dyn Fn(&str) -> Result<BTreeSet<String>, String>,
     pub text: &'a dyn Fn(&str) -> Result<Option<String>, String>,
     pub naming: &'a dyn Fn(&[String]) -> Result<PathTexts, String>,
 }
 
-/// The provisional names in one numbered directory's listing.
 fn provisional_names(names: &BTreeSet<String>, width: usize) -> BTreeSet<String> {
     names
         .iter()
@@ -834,9 +705,6 @@ fn provisional_names(names: &BTreeSet<String>, width: usize) -> BTreeSet<String>
         .collect()
 }
 
-/// `text` without its `/// Version NEXT` heading lines in `anchor`'s block:
-/// what the tip's protocol file is with its provisional heading set aside.
-/// The block stays contiguous, so the ledger still reads it.
 fn without_provisional_headings(text: &str, anchor: &str) -> Option<String> {
     let next: BTreeSet<usize> = ledger::block_headings(text, anchor)?
         .into_iter()
@@ -852,8 +720,6 @@ fn without_provisional_headings(text: &str, anchor: &str) -> Option<String> {
     })
 }
 
-/// Every provisional identifier `tip` carries under `rules`, as a path (and
-/// for a heading, the heading): empty when the tip needs no repair.
 pub(crate) fn provisional_of(
     rules: &[(String, IdentifierRule)],
     tip: &TipReader<'_>,
@@ -878,14 +744,6 @@ pub(crate) fn provisional_of(
     Ok(found)
 }
 
-/// Plan binding every provisional identifier a default branch's tip already
-/// carries, by the landing's own rules: the tip is planned as if it were
-/// landing onto itself with its provisional names and headings set aside, so
-/// each takes the next free value after everything bound on it. Files move
-/// byte-identical, and each moved stem is rewritten as a whole token in every
-/// text file at the tip that names it. An empty plan means the tip needs
-/// nothing. Refused exactly where a landing would be (a provisional stem
-/// quoted alone in code, more than one NEXT heading).
 pub(crate) fn plan_repair_of(
     rules: &[(String, IdentifierRule)],
     tip: &TipReader<'_>,
@@ -924,9 +782,6 @@ pub(crate) fn plan_repair_of(
     Ok(plan)
 }
 
-/// Every text file at `rev` naming one of `tokens` as a whole token, with its
-/// content, found by the backing repository's `git grep` (a word there is
-/// `[A-Za-z0-9_]`, the same boundary [`replace_tokens`] keeps).
 fn texts_naming(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -949,7 +804,6 @@ fn texts_naming(
         .args([rev, "--"])
         .output()
         .map_err(|error| format!("git grep at {rev}: {error}"))?;
-    // `git grep` exits 1 when nothing matches.
     if !output.status.success() && output.status.code() != Some(1) {
         return Err(format!(
             "git grep at {rev}: {}",
@@ -969,8 +823,6 @@ fn texts_naming(
     Ok(texts)
 }
 
-/// [`TipReader`] over the store at `rev`, for [`provisional_of`] and
-/// [`plan_repair_of`].
 pub(crate) fn with_tip_reader<T>(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -984,8 +836,6 @@ pub(crate) fn with_tip_reader<T>(
     })
 }
 
-/// [`plan_repair_of`] over the store at `tip`. The caller holds the store lock
-/// when it seals the plan, so nothing lands between the plan and the seal.
 pub(crate) fn plan_repair(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -995,10 +845,6 @@ pub(crate) fn plan_repair(
     with_tip_reader(jj, store, tip, |reader| plan_repair_of(rules, reader))
 }
 
-/// Judge a bound head before it lands, off the store lock: every file the
-/// landing changes still parses where it parsed on the destination, and every
-/// declared identifier holds its invariant. Read-only over immutable commits,
-/// so the lock is held only for the recheck that the tips have not moved.
 pub fn validate_landing(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1096,8 +942,6 @@ mod tests {
 
     #[test]
     fn back_to_back_landings_take_n_plus_one_then_n_plus_two() {
-        // The first branch lands 0284_a; the second, replayed onto that tip,
-        // binds its NEXT against it.
         let first = bind(&["0283_old.sql", "NEXT_a.sql"], &["0283_old.sql"], &[]).unwrap();
         assert_eq!(first.allocations[0].value, 284);
         let second = bind(
@@ -1194,9 +1038,6 @@ mod tests {
         }));
     }
 
-    /// cairn/4882's branch: a test found its provisional migration with
-    /// `version != "NEXT_channel_ambient"`, the stem rewrite turned that into
-    /// `"0328_channel_ambient"`, and the bound version is `"0328"`.
     #[test]
     fn a_provisional_stem_quoted_alone_is_refused_with_every_site() {
         let error = bind(
@@ -1247,8 +1088,6 @@ mod tests {
         }));
     }
 
-    /// A hand-numbered stem's version is only its number, so the stem quoted
-    /// alone is a stem and rebinds like any other reference to it.
     #[test]
     fn a_hand_numbered_stem_quoted_alone_is_rewritten() {
         let plan = bind(
@@ -1344,8 +1183,6 @@ mod tests {
         else {
             panic!("a rewrite");
         };
-        // The second branch, replayed onto the first's landing, carries both
-        // paragraphs (the version-paragraphs merge keeps the landed one first).
         let second = landed.replace(
             CONSTANT,
             &format!("///\n/// Version NEXT (cairn/2) b.\n{CONSTANT}"),
@@ -1366,8 +1203,6 @@ mod tests {
         assert_eq!(plan.allocations[0].provisional, "Version 157");
     }
 
-    /// Plan the repair of a tip held in memory as `(path, text)` pairs, under
-    /// the migration and executor-protocol rules `.cairn/config.yaml` declares.
     fn repair(files: &[(&str, &str)]) -> Result<BindPlan, String> {
         let files: BTreeMap<String, String> = files
             .iter()
@@ -1431,10 +1266,6 @@ mod tests {
         format!("{block}{CONSTANT}")
     }
 
-    /// cairn/8704 and cairn/8783: a merge outside Cairn left one NEXT
-    /// migration and one NEXT heading on the tip. Both take the next free
-    /// values in one plan, the migration moves byte-identical, its stem is
-    /// rewritten where the tip names it, and the repaired tip needs nothing.
     #[test]
     fn a_tip_carrying_a_next_migration_and_heading_binds_both_in_one_plan() {
         let tip_protocol = protocol(&["157 (cairn/1) a", "NEXT (cairn/8783) b"]);
@@ -1485,9 +1316,6 @@ mod tests {
         );
     }
 
-    /// A landing that was already in flight took 0284 and version 158 before
-    /// the repair planned: the repair plans against the tip that landing left,
-    /// so the stray identifiers take the next values after it.
     #[test]
     fn a_repair_after_an_in_flight_landing_binds_past_its_numbers() {
         let plan = repair(&[
@@ -1509,8 +1337,6 @@ mod tests {
         assert_eq!(plan.allocations[0].provisional, "NEXT_rowid");
     }
 
-    /// The merge queue binds through git and a landing through jj; one fixture
-    /// read both ways plans the same edits and allocations.
     #[test]
     fn the_git_reader_plans_what_the_jj_reader_plans() {
         use cairn_core_base::jj::testing::{git, git_stdout, init_project};

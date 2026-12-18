@@ -1,13 +1,3 @@
-//! What every landing route shares about its source: carrying it onto the
-//! target it lands on (`prepare_landing_source`) and the final check before it
-//! publishes (`prepared_landing_holds`). Default landing candidates are computed
-//! on an unpublished immutable index, never by moving and undoing live refs.
-//!
-//! A source is carried onto its target only by the canonical branch preparer,
-//! as its owner's merge. A request branch, whose head's only parent is the
-//! target's tip, needs no carrying: `exact_landing_source` admits it here, and
-//! preparation never advances it. Every landing route still starts here.
-
 use crate::orchestrator::base_advance::preparation::{
     prepare_branch, PreparationPurpose, PreparationRefusal, PreparationRequest, PreparedBranch,
 };
@@ -17,14 +7,9 @@ use std::path::Path;
 use crate::merge_requests::conflict::conflicted_history_detail;
 use crate::merge_requests::context::LandingSubject;
 
-/// Why a landing's source was not admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceRefusal {
-    /// A request branch whose commit no longer sits on the target's tip: the
-    /// target moved after the seal. Nothing carries it, so its owner seals
-    /// again on the new tip rather than retrying this landing.
     BaseMoved(String),
-    /// Anything else, as the refusal the landing reports.
     Refused(String),
 }
 
@@ -36,15 +21,6 @@ impl From<SourceRefusal> for String {
     }
 }
 
-/// Carry a landing's source onto the target it actually lands on, by the
-/// canonical branch preparer, as its owner's merge, or for a request branch
-/// admit it exactly as it stands ([`exact_landing_source`]). What the landing
-/// binds, validates and publishes is the returned coordinate.
-///
-/// `reservation` is the landing's own reservation of its source and target,
-/// inherited by the preparation: it installs the source's advance under it
-/// instead of reserving the source again, which from the landing's task
-/// would be re-entrant.
 pub async fn prepare_landing_source(
     orch: &Orchestrator,
     owner_id: &str,
@@ -79,10 +55,6 @@ pub async fn prepare_landing_source(
     })
 }
 
-/// Admit a request branch's source exactly as it stands, with nothing
-/// carried: only when its head's only parent is the target's tip. Any other
-/// shape is [`SourceRefusal::BaseMoved`]. The landing's final check holds the
-/// returned coordinate to that tip and head (`prepared_landing_holds`).
 async fn exact_landing_source(
     orch: &Orchestrator,
     merge_context: &LandingSubject,
@@ -118,17 +90,6 @@ async fn exact_landing_source(
     ))
 }
 
-/// Admit an upstream sync's sealed head exactly as it stands, in one of the
-/// two shapes a sync seals: upstream's tip itself, when the target's tip is a
-/// proper ancestor of it (a fork only behind upstream, landed as a
-/// fast-forward), or a merge commit whose parents are exactly the target's tip
-/// and upstream's tip, in that order. The branch must still name exactly the
-/// commit the driver sealed; a merge must also carry the attempt's trailer and
-/// have exactly the tree `git merge-tree` makes of its two parents, so nothing
-/// that repointed the branch, or wrote a look-alike merge, can be published. A
-/// head that no longer sits on the target's tip is
-/// [`SourceRefusal::BaseMoved`], so the driver seals again for the new pair;
-/// anything else is refused.
 async fn exact_sync_source(
     orch: &Orchestrator,
     merge_context: &LandingSubject,
@@ -225,8 +186,6 @@ async fn exact_sync_source(
     ))
 }
 
-/// The coordinate of an exact source: `head` on `target`'s `tip`, never
-/// carried or advanced.
 fn exact_coordinate(
     merge_context: &LandingSubject,
     store: std::path::PathBuf,
@@ -262,8 +221,6 @@ fn exact_coordinate(
     }
 }
 
-/// The owner's-merge preparation of a landing's source onto the target it
-/// lands on, under the automatic preparation bound.
 pub fn landing_preparation_request(
     job_id: &str,
     merge_context: &LandingSubject,
@@ -283,8 +240,6 @@ fn landing_preparation_refusal(
     refusal: &PreparationRefusal,
 ) -> String {
     let source = &merge_context.source_branch;
-    // A conflict is the one refusal the merger cannot retry past: say where it
-    // is resolved. The owner's merge opened (or kept) its conflict session.
     let recovery = match refusal {
         PreparationRefusal::Conflict(_) => format!(
             " Recovery: resolve the conflict in `{source}`'s conflict session (`cairn:~/rebase` \
@@ -300,10 +255,6 @@ fn landing_preparation_refusal(
     )
 }
 
-/// The final comparison before a landing publishes, under the caller's writer
-/// guard: the prepared source head, the prepared target commit and the declared
-/// relationship all still hold. `Ok(false)` when any of them moved, which
-/// restarts the landing from preparation; any other refusal refuses it.
 pub async fn prepared_landing_holds(
     orch: &Orchestrator,
     merge_context: &LandingSubject,
@@ -314,9 +265,6 @@ pub async fn prepared_landing_holds(
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let Some(mr_id) = merge_context.merge_request_id() else {
-        // An operator request has no pull request to retarget: its target is
-        // the subject's own, fixed from the act, and the exact coordinate was
-        // admitted against exactly it.
         if prepared.base_branch() != merge_context.target_branch {
             return Err(format!(
                 "Refusing to land `{}`: it was admitted against `{}`, not `{}`. Nothing was \
@@ -328,10 +276,6 @@ pub async fn prepared_landing_holds(
         }
         return holds_or_moved(&db, guard, merge_context, prepared).await;
     };
-    // The landing's target is part of its relationship: a pull request
-    // retargeted since this merge read it (its parent merged, say) must not
-    // land where it used to point. The loop cannot change target, so this
-    // refuses rather than preparing again onto the stale one.
     let target_now = db
         .query_opt_text(
             "SELECT target_branch FROM merge_requests WHERE id = ?1",
@@ -351,9 +295,6 @@ pub async fn prepared_landing_holds(
                 .unwrap_or_else(|| "nothing".to_string())
         ));
     }
-    // A target that has itself landed takes nothing more: its children belong
-    // on what it landed on. This holds even when re-pointing them failed or
-    // has not run yet.
     let target_landed = db
         .query_opt_text(
             "SELECT id FROM merge_requests
@@ -376,7 +317,6 @@ pub async fn prepared_landing_holds(
     holds_or_moved(&db, guard, merge_context, prepared).await
 }
 
-/// The prepared coordinate's own revalidation: `Ok(false)` when it moved.
 async fn holds_or_moved(
     db: &cairn_core_base::storage::LocalDb,
     guard: &JjStoreGuard,
@@ -407,8 +347,6 @@ pub struct ProspectiveMerge {
     pub changed_files: Vec<cairn_core_base::jj::GraphFileChange>,
 }
 
-/// Compute and index the exact landing without publishing a live operation.
-/// All subsequent reads use this unpublished operation, not the live view.
 #[allow(clippy::too_many_arguments)]
 pub async fn prospective_default_landing(
     orch: &Orchestrator,

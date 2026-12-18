@@ -1,11 +1,7 @@
-//! Durable bookkeeping that follows an accepted landing.
-
 use super::bind;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-/// Add a Cairn-written comment to `issue_id`. A failure is logged: the comment
-/// reports something already done.
 pub async fn comment_on_issue(orch: &Orchestrator, db: &LocalDb, issue_id: &str, content: &str) {
     let (issue, text) = (issue_id.to_string(), content.to_string());
     let commented = db
@@ -40,10 +36,6 @@ fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// One `landing_allocations` row per value `plan` allocated, for the landing
-/// of `branch` that put `landed_commit` on the default branch. A failure is
-/// logged and never undoes the landing, whose commit already says what it
-/// bound.
 pub async fn insert_allocations(
     orch: &Orchestrator,
     project_id: &str,

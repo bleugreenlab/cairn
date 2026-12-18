@@ -1,6 +1,3 @@
-//! Sealing a merge-queue candidate as the queue does, for tests of what
-//! publishes it.
-
 use std::path::Path;
 
 use crate::config::project_settings::LandingRegenerateRule;
@@ -25,11 +22,6 @@ impl CandidateRegenerator for NoRegeneration {
     }
 }
 
-/// Screen `members`, each `(entry_id, head_sha)` in candidate order, onto
-/// `base` in `git_dir`, then seal them under the scope the textual candidate
-/// classifies to and the base's `landing.identifiers`, with no regeneration
-/// rule. `base` must carry a `.cairn/config.yaml`. Panics unless every member
-/// seals.
 pub fn seal_members(git_dir: &Path, base: &str, members: &[(&str, &str)]) -> SealedCandidate {
     let identity = CandidateIdentity {
         name: "Cairn merge queue".into(),

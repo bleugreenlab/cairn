@@ -1,42 +1,8 @@
-//! The ordered-set merge: settling a line conflict inside a registry list by
-//! merging the list's elements rather than its lines.
-//!
-//! A registry is a list two branches append to independently. A line merge
-//! sees two edits touching the same closing bracket and calls it a conflict;
-//! taking both sides' conflicted regions whole closes the list twice
-//! (cairn/5192). Here each conflicted region is mapped to the smallest list
-//! that encloses it, that list's elements are merged as a set, and the line
-//! merge is re-run with every merged list stood in for by a placeholder. Only
-//! a merge in which every conflicted region was settled this way is returned;
-//! anything else stays a textual conflict for an agent.
-//!
-//! Set semantics, per list:
-//! - a base element survives when neither side removed it;
-//! - an element either side inserted is kept, anchored after the base element
-//!   that precedes it on that side, theirs (already landed) before ours;
-//! - an insertion identical on both sides appears once;
-//! - an element both sides removed, where the two sides put different things
-//!   in its place, is a genuine edit conflict and is refused;
-//! - an element one side changed (its comments, attributes, or anything else
-//!   but its identity) while the other removed or replaced it is an edit
-//!   against a delete or another edit, and is refused;
-//! - an element whose identity (its code, whitespace-normalized) is unchanged
-//!   but whose attached comments both sides changed differently is refused.
-//!
-//! Which lists qualify is decided by `cairn_symbols::symbols::lists`.
-
 use std::collections::BTreeSet;
 use std::ops::Range;
 
 use cairn_symbols::symbols::lists::{rust_lists, RustList};
 
-/// Merge `ours` into `theirs` from `base`, settling every line conflict inside
-/// an allowlisted Rust list element-wise. `None` when the line merge leaves a
-/// conflict this cannot settle, or when any version does not parse.
-///
-/// A line merge that reports no conflict but does not parse is treated as
-/// conflicted where the two sides' changes touch: that is the shape of two
-/// appends that each moved a list's closing line.
 pub(crate) fn ordered_set_merge(base: &str, ours: &str, theirs: &str) -> Option<String> {
     if let Ok(clean) = diffy::merge(base, ours, theirs) {
         if rust_lists(&clean).is_some() {
@@ -124,9 +90,6 @@ pub(crate) fn ordered_set_merge(base: &str, ours: &str, theirs: &str) -> Option<
     rust_lists(&merged).map(|_| merged)
 }
 
-/// One changed region of a side against base: `old` in base lines, `new` in the
-/// side's lines, both zero-based and half-open. An insertion has an empty `old`
-/// whose start is the base line it precedes.
 #[derive(Debug, Clone)]
 struct Hunk {
     old: Range<usize>,
@@ -142,8 +105,7 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
         .iter()
         .map(|hunk| {
             let old = hunk.old_range();
-            // diffy numbers a non-empty range from 1 and an empty one by the
-            // line it follows, as unified diffs do.
+            // WHY: Diffy's empty ranges name the preceding line; nonempty ranges are one-based.
             let start = if old.is_empty() {
                 old.start()
             } else {
@@ -157,8 +119,6 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
         .collect()
 }
 
-/// The base line ranges where the two sides' changes touch or overlap, which
-/// is where a line merge conflicts.
 fn conflicted_intervals(ours: &[Hunk], theirs: &[Hunk]) -> Vec<Range<usize>> {
     let mut intervals: Vec<Range<usize>> = Vec::new();
     for o in ours {
@@ -203,10 +163,6 @@ fn contains(outer: &Range<usize>, inner: &Range<usize>) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
 }
 
-/// The list whose interior holds the whole interval. A delimited list's
-/// opening line comes before the interval, which may run up to and include its
-/// closing line. A declaration run's lines hold the interval, which may also
-/// be an insertion directly after the run.
 fn smallest_enclosing(
     lines: &LineIndex,
     lists: &[RustList],
@@ -235,8 +191,6 @@ fn smallest_enclosing(
         .map(|(index, _)| index)
 }
 
-/// Where an unchanged base line sits on a side, or `None` when the side changed
-/// it.
 fn map_line(line: usize, hunks: &[Hunk]) -> Option<usize> {
     let mut shift: isize = 0;
     for hunk in hunks {
@@ -250,10 +204,6 @@ fn map_line(line: usize, hunks: &[Hunk]) -> Option<usize> {
     usize::try_from(line as isize + shift).ok()
 }
 
-/// The side's list that opens on the base list's opening line, unchanged, at
-/// the same column and of the same kind. A declaration run has no opening
-/// line; it is found by the line of its first element, which the side must
-/// have left alone.
 fn corresponding<'l>(
     base_lines: &LineIndex,
     list: &RustList,
@@ -282,8 +232,6 @@ fn corresponding<'l>(
     })
 }
 
-/// One element as it renders: the whitespace before it, its text with attached
-/// comments, and for a comma list whatever follows its comma on the same line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Element<'a> {
     key: String,
@@ -292,8 +240,6 @@ struct Element<'a> {
     after: &'a str,
 }
 
-/// A list's elements and the text from its last element to its closing
-/// delimiter.
 fn elements<'a>(src: &'a str, list: &RustList) -> Option<(Vec<Element<'a>>, &'a str)> {
     let comma = list.kind.comma_separated();
     let mut cursor = list.content.start;
@@ -330,8 +276,6 @@ fn elements<'a>(src: &'a str, list: &RustList) -> Option<(Vec<Element<'a>>, &'a 
     Some((out, src.get(cursor..list.content.end)?))
 }
 
-/// For each base element, the side element it survives as; and each side
-/// element that is new, with the base element it follows on that side.
 struct Alignment {
     kept: Vec<Option<usize>>,
     inserted: Vec<(Option<usize>, usize)>,
@@ -369,14 +313,10 @@ fn align(base: &[Element<'_>], side: &[Element<'_>]) -> Alignment {
     Alignment { kept, inserted }
 }
 
-/// The base element each base position falls after on a side: the last base
-/// element before it that the side kept.
 fn gap_anchor(kept: &[Option<usize>], position: usize) -> Option<usize> {
     (0..position).rev().find(|&i| kept[i].is_some())
 }
 
-/// Three-way choice of one piece of text: whichever side changed it, or the
-/// common change; `None` when both changed it differently.
 fn pick<T: PartialEq + Copy>(base: T, ours: T, theirs: T) -> Option<T> {
     if ours == base || ours == theirs {
         Some(theirs)
@@ -406,8 +346,6 @@ fn merge_list<'a>(
             .collect::<Vec<_>>()
     };
 
-    // An element one side changed and the other removed or re-keyed: keeping
-    // either loses the other side's edit.
     for (position, base_element) in base.iter().enumerate() {
         let edited = |kept: Option<usize>, side: &[Element<'a>]| {
             kept.is_some_and(|index| {
@@ -425,8 +363,6 @@ fn merge_list<'a>(
         }
     }
 
-    // An element both sides removed, with different things put in its place,
-    // is two edits of one element, not two independent entries.
     for position in 0..base.len() {
         if ours_alignment.kept[position].is_some() || theirs_alignment.kept[position].is_some() {
             continue;
@@ -516,18 +452,6 @@ fn merge_list<'a>(
     Some(out)
 }
 
-/// The version-paragraphs merge: the doc block above `anchor` merged as an
-/// ordered set of its blank-`///`-separated paragraphs, and the rest of the
-/// file line-merged around it.
-///
-/// Every branch that changes the executor protocol appends a paragraph to the
-/// one block above `EXECUTOR_PROTOCOL_VERSION`, so two of them always touch the
-/// same line and a line merge always conflicts. As paragraphs they are two
-/// insertions at one place, kept in landing order, the landed side's first.
-/// The set rules are the ordered-set merge's, with a paragraph's exact text as
-/// its identity: a paragraph one side rewrote and the other removed or
-/// rewrote differently is a conflict, and so is any conflict outside the
-/// block. `None` leaves the file to the line merge's conflict.
 pub(crate) fn version_paragraphs_merge(
     base: &str,
     ours: &str,
@@ -559,9 +483,6 @@ pub(crate) fn version_paragraphs_merge(
     Some(rest.replacen(PLACEHOLDER, &block, 1))
 }
 
-/// `text` with `anchor`'s doc block replaced by `placeholder`, the block's
-/// paragraphs, and the blank doc line that separates them (`///` when the
-/// block has none).
 fn split_doc_block(
     text: &str,
     anchor: &str,
@@ -586,11 +507,6 @@ fn split_doc_block(
     Some((rest, doc_paragraphs(text, anchor)?, separator))
 }
 
-/// Merge three versions of a sequence as an ordered set with each element's
-/// value as its identity: an element survives unless a side removed it, every
-/// insertion is kept after the base element it follows (theirs first, an
-/// identical insertion once), and an element both sides removed with different
-/// things put in its place is refused as two edits of one element.
 fn merge_sequence<T: Clone + Eq>(base: &[T], ours: &[T], theirs: &[T]) -> Option<Vec<T>> {
     let ours_alignment = align_values(base, ours);
     let theirs_alignment = align_values(base, theirs);
@@ -620,9 +536,6 @@ fn merge_sequence<T: Clone + Eq>(base: &[T], ours: &[T], theirs: &[T]) -> Option
             return None;
         }
     }
-    // A base element one side removed while the other kept it is a removal,
-    // unless the removing side put something in its place: that is an edit,
-    // and it is kept as the edited element by the insertion pass below.
     let mut result = Vec::new();
     let emit = |result: &mut Vec<T>, anchor: Option<usize>| {
         let theirs_here = in_place(&theirs_alignment, theirs, anchor);
@@ -685,9 +598,6 @@ mod tests {
         cairn_vcs::parse_gate::parse_failure("merged.rs", text).is_none()
     }
 
-    /// The private lineage pin at the moment cairn/5192 broke: the branch
-    /// appended one migration name, main had appended three and closed the
-    /// array with `],`, and the old union wrote both regions whole.
     const PIN_BASE: &str = "\
 #[test]
 fn private_migrations_apply_in_order() {
@@ -796,9 +706,6 @@ fn private_migrations_apply_in_order() {
         );
     }
 
-    /// A list is located by an opening line both sides left alone; a list
-    /// that lives entirely on the conflicted line has none, so the edit stays
-    /// the agent's.
     #[test]
     fn a_list_on_its_own_conflicted_line_stays_textual() {
         let base = "use a::{b, c};\n";
@@ -901,8 +808,6 @@ pub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;
 pub enum Frame {}
 ";
 
-    /// The specimen of cairn/5116 and cairn/5324 (10-26): two branches each
-    /// append a paragraph to the block, which a line merge always conflicts on.
     #[test]
     fn two_appended_version_paragraphs_are_both_kept_the_landed_one_first() {
         let ours = PROTOCOL_BASE.replace(

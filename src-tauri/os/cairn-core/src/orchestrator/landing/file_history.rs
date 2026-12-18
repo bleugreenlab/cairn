@@ -1,5 +1,3 @@
-//! Record the files a landing changed, from its immutable commit range.
-
 use crate::merge_requests::context::db_error;
 use crate::merge_requests::landing_journal::PublishedLanding;
 use crate::orchestrator::Orchestrator;
@@ -8,7 +6,6 @@ use cairn_db::turso::params;
 use std::path::Path;
 use uuid::Uuid;
 
-/// Resolve a PR owner id to the `jobs.id` used by `file_changes.job_id`.
 async fn resolve_file_change_job_id(
     db: &LocalDb,
     owner_id: &str,
@@ -34,15 +31,6 @@ async fn resolve_file_change_job_id(
     .map_err(|e| db_error("Failed to resolve file-change job owner", e))
 }
 
-/// What a landing put on its target, as two commit ids: the target commit the
-/// landing was prepared on (`Publication::target_before`) and the commit it
-/// landed (`Publication::landing_commit`). A squash's landing commit is a child
-/// of `target_before`, and a fast-forward's descends from it, so the tree diff
-/// between them is exactly the change the target received.
-///
-/// Every successful landing journals these in its publication, so the capture
-/// adds nothing to the merge path. They stay valid after the landing moves or
-/// retires the source bookmark, which is what empties a live range read then.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandedRange {
     base: String,
@@ -65,8 +53,6 @@ impl LandedRange {
     }
 }
 
-/// The rows of a landed range, read from the project's object store. The
-/// commits stay readable after the landing: it moves bookmarks, never objects.
 fn render_landed_rows(
     repo_path: &Path,
     base: &str,
@@ -77,10 +63,6 @@ fn render_landed_rows(
         .map(|(files, _)| files)
 }
 
-/// Render a landed range off the async runtime and store its rows as the
-/// merged job's file history. Runs inside the detached post-merge
-/// reconciliation, so neither a slow render nor a failed write reaches the
-/// merge's reply; each failure is logged and skips only the capture.
 pub async fn capture_landed_files(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -251,8 +233,6 @@ mod tests {
         git(repo, &["add", "-A"]);
         git(repo, &["commit", "-qm", "feature"]);
         let tip = git(repo, &["rev-parse", "HEAD"]);
-        // The landing: the target fast-forwards onto the source, whose bookmark
-        // is then retired, so nothing live still names the range.
         git(repo, &["checkout", "-q", "main"]);
         git(repo, &["merge", "-q", "--ff-only", "feature"]);
         git(repo, &["branch", "-qD", "feature"]);

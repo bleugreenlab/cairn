@@ -1,25 +1,3 @@
-//! What the running build would make of the `.cairn/config.yaml` a landing
-//! puts on the default branch.
-//!
-//! The app reads the default branch's copy of that file from the project
-//! checkout, and the app can be older than the file: a merge can land a word
-//! the build was compiled without. A check that uses such a word is set aside
-//! as unsupported, so the cost is bounded, but until the app is rebuilt that
-//! check silently does not run. A file the build cannot load at all costs much
-//! more: every execution in the project, or every check and the Settings page.
-//!
-//! So a default-branch landing that changes the file is judged by the build
-//! that will read it, before anything moves. A file that would stop loading is
-//! refused. A file that loads but sets checks aside lands, and the reply names
-//! each one and says the app needs a rebuild: refusing it would forbid landing
-//! a new cadence together with the code that reads it, which is the ordinary
-//! way a cadence is added. The judgement itself is cairn-config's
-//! [`judge_landing_config`]; this module reads the three sides and words it.
-//!
-//! Only an in-tree project's config travels with a landing. A workspace-held
-//! project's config lives in its config store, so a `.cairn/config.yaml` in
-//! the landed tree is inert content and is never read here.
-
 use std::path::{Path, PathBuf};
 
 use crate::config::project_settings::{
@@ -34,19 +12,6 @@ use crate::orchestrator::Orchestrator;
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
 use crate::config::tree_readers::ObjectRepoTree;
 
-/// Judge the config a landing on the default branch would put there. `Ok(None)`
-/// has nothing to say; `Ok(Some(notice))` lands, and the notice is for whoever
-/// merged; `Err` is the refusal, worded for the caller.
-///
-/// Advisory on its own failures, like the parse gate: a side that cannot be
-/// read decides nothing, and the landing proceeds as it would have.
-///
-/// It judges exactly what would land: `landing`, the merge result built on
-/// the prepared target commit `target_tip`. Never the moving branch names,
-/// which may have moved since. Preparation carried the source onto
-/// `target_tip`, so that commit is also the source's fork point from the
-/// target: nothing is resolved through jj (whose loader may settle
-/// operations), and only the two exact commits are read, through Git.
 pub async fn preflight_landing_config(
     orch: &Orchestrator,
     merge_context: &LandingSubject,
@@ -100,9 +65,6 @@ pub async fn preflight_landing_config(
     }
 }
 
-/// The file's content at the source's fork point from the target (the
-/// prepared target itself), on the target, and in the landing; `None` where
-/// the file is absent.
 struct ConfigSides {
     fork: Option<Vec<u8>>,
     target: Option<Vec<u8>>,
@@ -116,8 +78,6 @@ impl ConfigSides {
         target_tip: &str,
         head: &str,
     ) -> Option<Self> {
-        // The managed store shares the project repository's objects, so its
-        // commits are read there.
         let read = |commit: &str| {
             resolve(
                 config,
@@ -168,7 +128,6 @@ fn unreadable_config_refusal(
     )
 }
 
-/// The sentence a landing carries when the config it lands sets checks aside.
 fn needs_newer_build_notice(
     unsupported: &std::collections::BTreeMap<String, UnsupportedCheck>,
 ) -> String {
