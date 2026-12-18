@@ -1,13 +1,5 @@
-//! Trust resolution for user-accepted project terminal commands.
-//!
-//! Project config declares the exact shortcut command. User-owned settings record
-//! whether that command may run outside the worktree fence. Neither source is
-//! sufficient alone: an accepted string must still exactly match a command in the
-//! current project's config after whitespace normalization.
-
 use crate::models::TerminalCommand;
 
-/// Trust resolved for one command from project declarations and user acceptance.
 #[derive(Debug, Default, PartialEq)]
 pub struct ResolvedCarveouts {
     pub(crate) unconfined: bool,
@@ -19,11 +11,6 @@ impl ResolvedCarveouts {
     }
 }
 
-/// Resolve whether `command` is an accepted exact project terminal command.
-///
-/// Matching is layout-insensitive but otherwise exact. Substrings, added
-/// arguments, and commands absent from this project's declarations do not inherit
-/// trust from an accepted command.
 pub(crate) fn resolve_carveouts(
     command: &str,
     project_terminals: &[TerminalCommand],
@@ -44,7 +31,6 @@ pub(crate) fn resolve_carveouts(
     }
 }
 
-/// Collapse runs of whitespace so command matching is layout-insensitive.
 fn normalize(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }

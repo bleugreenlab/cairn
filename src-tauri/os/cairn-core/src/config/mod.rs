@@ -1,44 +1,3 @@
-//! Project and workspace configuration.
-//!
-//! The project's database row selects its configuration source. The canonical
-//! `project_source` reader resolves either live/immutable InTree content or a
-//! pinned commit in the Workspace project store. Library readers receive the
-//! selected definitions root separately from the checkout used to populate code.
-//!
-//! ## File Structure
-//!
-//! Workspace-level configs (shared across all projects):
-//! ```text
-//! ~/.cairn/
-//! ├── recipes/
-//! │   └── my-recipe.yaml
-//! ├── agents/
-//! │   └── my-agent.md
-//! └── skills/
-//!     └── my-skill.md
-//! ```
-//!
-//! InTree project-level configs (with the project's existing trust policy):
-//! ```text
-//! [project-dir]/.cairn/
-//! ├── recipes/
-//! │   └── project-recipe.yaml
-//! ├── agents/
-//! │   └── project-agent.md
-//! └── skills/
-//!     └── project-skill.md
-//! ```
-//!
-//! Workspace-held project configs use `<cairn-home>/project-config/<stable-id>/`.
-//! Its Git root contains `config.yaml` and the definition directories directly,
-//! not another `.cairn/`. Readers use retained, commit-specific materialized views;
-//! writes publish attributed child commits without touching the code checkout.
-//!
-//! ## ID = Filename
-//!
-//! - `explore.md` → ID is `explore`
-//! - Config in project's `.cairn/agents/custom.md` → ID is `custom` (project-scoped)
-
 pub mod agents;
 pub mod build_services;
 pub mod check_exemption;
@@ -80,16 +39,10 @@ use std::path::{Path, PathBuf};
 
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 
-/// Get the base config directory (~/.cairn/ for prod, ~/.cairn-dev/ for dev).
-///
-/// Delegates to the shared `cairn_common::paths` resolver so home resolution is
-/// canonical across all crates. The `Result` signature is retained for the ~12
-/// existing callers; resolution itself is now infallible (falls back to `/tmp`).
 pub fn get_config_dir() -> Result<PathBuf, String> {
     Ok(cairn_common::paths::cairn_home())
 }
 
-/// Get project repo path from project ID
 pub async fn get_project_path(db: &LocalDb, project_id: &str) -> Result<PathBuf, String> {
     let project_id = project_id.to_string();
     let repo_path = db
@@ -115,7 +68,6 @@ pub async fn get_project_path(db: &LocalDb, project_id: &str) -> Result<PathBuf,
     Ok(PathBuf::from(repo_path))
 }
 
-/// Ensure config directories exist
 pub fn ensure_config_dirs(config_dir: &Path) -> Result<(), String> {
     for dir in ["recipes", "agents", "responses", "routes", "skills"] {
         let path = config_dir.join(dir);
@@ -126,10 +78,6 @@ pub fn ensure_config_dirs(config_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Get a recipe by ID from files (for use by execution and snapshot builders).
-///
-/// This loads recipes from YAML files rather than the database, since files
-/// are the source of truth for recipe configuration.
 pub(crate) fn get_recipe_from_files(
     roots: &LibraryRoots,
     recipe_id: &str,
@@ -150,9 +98,8 @@ pub(crate) fn get_recipe_from_files(
         file_recipe.file_path
     );
 
-    // Determine workspace_id and project_id based on scope
     let (ws_id, proj_id) = if file_recipe.is_project_scoped() {
-        (None, None) // Project ID will be set by caller if needed
+        (None, None)
     } else {
         (Some("default".to_string()), None)
     };
@@ -167,7 +114,6 @@ pub(crate) fn get_recipe_from_files(
     Ok(recipe)
 }
 
-/// Convert a FileRecipe to a Recipe with scope metadata
 fn file_recipe_to_recipe(
     file_recipe: recipes::FileRecipe,
     workspace_id: Option<String>,
@@ -175,7 +121,6 @@ fn file_recipe_to_recipe(
 ) -> crate::models::Recipe {
     let project_scoped = file_recipe.is_project_scoped();
     let mut recipe = file_recipe.recipe;
-    // Set workspace_id to "default" for workspace-scoped recipes if not provided
     recipe.workspace_id = if !project_scoped {
         workspace_id.or_else(|| Some("default".to_string()))
     } else {
@@ -185,11 +130,6 @@ fn file_recipe_to_recipe(
     recipe
 }
 
-/// Get a recipe as a snapshot format, along with all agents referenced by the recipe.
-///
-/// This loads a recipe from files and converts it to RecipeSnapshot format.
-/// Used by the SnapshotRecipeEditorDialog for customizing recipes before execution,
-/// and by cairn-server for the same purpose.
 pub async fn get_recipe_as_snapshot(
     db: &LocalDb,
     config_dir: &Path,
@@ -205,11 +145,9 @@ pub async fn get_recipe_as_snapshot(
     use crate::models::{AgentSnapshot, RecipeNodeType, RecipeSnapshot};
     use std::collections::HashMap;
 
-    // Pin one source snapshot for the recipe and every referenced agent.
     let roots = library_roots::load(db, config_dir, Some(project_id)).await?;
     let recipe = get_recipe_from_files(&roots, recipe_id)?;
 
-    // Build recipe snapshot
     let recipe_snapshot = RecipeSnapshot {
         id: recipe.id.clone(),
         name: recipe.name,
@@ -219,7 +157,6 @@ pub async fn get_recipe_as_snapshot(
         edges: recipe.edges,
     };
 
-    // Find all agent IDs referenced by agent nodes
     let agent_ids: Vec<String> = recipe
         .nodes
         .iter()
@@ -231,7 +168,6 @@ pub async fn get_recipe_as_snapshot(
         })
         .collect();
 
-    // Load agents
     let mut agents: HashMap<String, AgentSnapshot> = HashMap::new();
     for agent_id in agent_ids {
         if agents.contains_key(&agent_id) {
@@ -248,9 +184,6 @@ pub async fn get_recipe_as_snapshot(
 
 pub(crate) use cairn_config::slugify_resource_segment;
 
-/// What every bare name of every library kind resolves to across `roots`:
-/// the origin in force, or the collision that refuses it. A project row that
-/// is skipped as untrusted is left out, since it is in force for nothing.
 pub fn library_index(
     roots: &library::LibraryRoots,
 ) -> std::collections::BTreeMap<
@@ -290,25 +223,16 @@ pub fn library_index(
     index
 }
 
-/// One definition in a project's `.cairn/`, as the operator sees it beside the
-/// project's trust.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDefinition {
     pub kind: library::LibraryKind,
     pub name: String,
-    /// What the definition grants as it stands (tools, hooks, scripts, model
-    /// selection), or `None` when the file does not parse.
     pub authority: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Why the file did not parse.
     pub error: Option<String>,
-    /// Whether the definition is in force, skipped as untrusted, or refused
-    /// for a pack collision.
     pub status: &'static str,
 }
 
-/// Every definition the project in `roots` holds, of every kind, whatever its
-/// trust: the list the operator reviews.
 pub fn project_definitions(roots: &library::LibraryRoots) -> Vec<ProjectDefinition> {
     use library::{LibraryItem, LibraryKind};
     fn rows<T: LibraryItem>(
@@ -350,7 +274,6 @@ pub fn project_definitions(roots: &library::LibraryRoots) -> Vec<ProjectDefiniti
     all
 }
 
-/// Roots for tests about layering rather than trust: the project trusted.
 #[cfg(test)]
 pub(crate) fn trusted_roots(config_dir: &Path, project: &Path) -> library::LibraryRoots {
     library::LibraryRoots::workspace(config_dir).with_project(library::test_support::project(
@@ -360,9 +283,6 @@ pub(crate) fn trusted_roots(config_dir: &Path, project: &Path) -> library::Libra
     ))
 }
 
-/// Record in the runner's trust registry that the project checked out at
-/// `project` is trusted, for tests that exercise layering through the
-/// orchestrator rather than trust itself.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn trust_for_test(project: &Path, key: &str) {
     library::trust::set(project, key, library::ProjectTrust::Trusted);
@@ -453,9 +373,6 @@ mod tests {
         init_git_repo(repo);
         std::fs::create_dir_all(repo.join("agents")).unwrap();
         std::fs::write(repo.join("agents").join("planner.md"), "agent").unwrap();
-        // Unrelated user work in both states an app-authored commit could
-        // disturb: already staged, and merely present. Neither may enter the
-        // commit, and neither may change state because of it.
         std::fs::write(repo.join("staged.txt"), "staged").unwrap();
         assert!(crate::env::git()
             .args(["add", "--", "staged.txt"])
@@ -554,7 +471,6 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// Build a work repo whose `origin` is a fresh bare repo. Returns both roots.
     fn repo_with_bare_origin(tmp: &Path) -> (PathBuf, PathBuf) {
         let origin = tmp.join("origin.git");
         std::fs::create_dir_all(&origin).unwrap();
@@ -588,8 +504,6 @@ mod tests {
             "origin at c2 before rewind"
         );
 
-        // Rewind the work repo behind origin so any push would move origin
-        // backwards — a non-fast-forward git rejects unless forced.
         assert!(crate::env::git()
             .args(["reset", "--hard"])
             .arg(&c1)

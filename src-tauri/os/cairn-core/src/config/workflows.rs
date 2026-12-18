@@ -1,27 +1,3 @@
-//! Workflow package loading (CAIRN-2487).
-//!
-//! A workflow is a reusable Bun script that orchestrates ephemeral agent calls
-//! and deterministic code. Each workflow is a directory with a `workflow.yaml`
-//! manifest and a script entry (default `main.ts`):
-//!
-//! ```text
-//! workflows/{id}/
-//!   workflow.yaml     <- required manifest (name, description, args, output, script)
-//!   main.ts           <- default script entry (overridable via `script:`)
-//! ```
-//!
-//! One package per layer (`workflows/<id>/` in a project's `.cairn/`, the
-//! workspace, or an installed pack), resolved nearest-first through
-//! [`cairn_config::library`].
-//!
-//! This is the minimal package surface for the execution-side build: manifest +
-//! script entry, with the args JSON Schema validated at load. The fuller package
-//! surface (listing affordances, `whenToUse` surfacing, recipe embedding) is a
-//! P5 follow-up.
-//!
-//! The loader is consumed by the workflow backend (which spawns the resolved
-//! `script_path`) and by workflow read dispatch; both land in later stages, so
-//! the module is marked dead-code-allowed until then.
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
@@ -36,32 +12,19 @@ use cairn_db::models::OutputSchema;
 
 use super::ConfigResult;
 
-/// The default script entry filename when a manifest omits `script:`.
 pub const DEFAULT_SCRIPT: &str = "main.ts";
 
-/// The manifest filename inside a workflow package directory.
 pub const MANIFEST_FILE: &str = "workflow.yaml";
 
-/// Whether a workflow inherits the caller's durable branch coordinate. Declared
-/// in `workflow.yaml` as `branch: none|inherit`; defaults to `none`.
-///
-/// The branch decision belongs to the workflow, not the caller. `none` runs the
-/// script as repository-independent orchestration. `inherit` gives the workflow
-/// and its delegated calls the authenticated caller's branch and logical head;
-/// neither mode creates or binds a dedicated checkout.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkflowBranchMode {
-    /// Scratch dir, no project-tree binding — the default; right for research /
-    /// orchestration workflows that never read the repo.
     #[default]
     None,
-    /// Inherit the caller's durable branch and logical head.
     Inherit,
 }
 
 impl WorkflowBranchMode {
-    /// The manifest string for this mode (`"none"` | `"inherit"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             WorkflowBranchMode::None => "none",
@@ -69,7 +32,6 @@ impl WorkflowBranchMode {
         }
     }
 
-    /// Parse a manifest branch string; unknown values yield `None`.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "none" => Some(WorkflowBranchMode::None),
@@ -79,10 +41,6 @@ impl WorkflowBranchMode {
     }
 }
 
-/// Serializable `workflow.yaml` manifest, for writing a package from the editor.
-/// The inverse of [`WorkflowManifest`]: only the fields the settings surface
-/// authors, always emitting `script` and `branch` so the effective shape is
-/// visible on disk.
 #[derive(Debug, Serialize)]
 struct WorkflowManifestOut<'a> {
     name: &'a str,
@@ -95,48 +53,32 @@ struct WorkflowManifestOut<'a> {
     output: Option<&'a OutputSchema>,
 }
 
-/// Raw `workflow.yaml` manifest, deserialized from YAML.
 #[derive(Debug, Clone, Deserialize)]
 struct WorkflowManifest {
     name: String,
     #[serde(default)]
     description: String,
-    /// Script entry filename, relative to the package dir. Defaults to `main.ts`.
     #[serde(default)]
     script: Option<String>,
-    /// JSON Schema (an object) validating the named `args_json` at invocation.
-    /// `None` means the workflow takes no declared args.
     #[serde(default)]
     args: Option<serde_json::Value>,
-    /// Output schema: a preset name (string) or an inline JSON Schema (mapping),
-    /// deserialized into the untagged [`OutputSchema`]. `None` falls back to the
-    /// default `return` contract at invocation.
     #[serde(default)]
     output: Option<OutputSchema>,
-    /// Whether the workflow inherits the caller's branch. Defaults to `none`.
     #[serde(default)]
     branch: WorkflowBranchMode,
 }
 
-/// A workflow package loaded from a directory.
 #[derive(Debug, Clone)]
 pub struct FileWorkflow {
     pub id: String,
     pub name: String,
     pub description: String,
-    /// The script entry filename (resolved: `main.ts` when the manifest omits it).
     pub script: String,
-    /// JSON Schema validating the invocation args, if the workflow declares any.
     pub args_schema: Option<serde_json::Value>,
-    /// The workflow's output schema, if declared.
     pub output: Option<OutputSchema>,
-    /// Whether the workflow inherits the caller's branch (default `none`).
     pub branch: WorkflowBranchMode,
-    /// The layer this workflow was read from, or the layer a new one is for.
     pub origin: Origin,
-    /// Path to the package directory.
     pub dir_path: PathBuf,
-    /// Absolute path to the resolved script entry (`dir_path/script`).
     pub script_path: PathBuf,
 }
 
@@ -146,31 +88,22 @@ impl FileWorkflow {
     }
 }
 
-/// A workflow's authority is the code it runs on this machine and whether
-/// that code gets the caller's branch. The manifest's name, description and
-/// schemas are prose and shape, so the package is hashed without it.
 impl LibraryItem for FileWorkflow {
     fn library_id(&self) -> &str {
         &self.id
     }
 
-    /// Every field is named below, so one added to `FileWorkflow` does not
-    /// compile until it is classified.
     fn authority(&self) -> Map<String, Value> {
         let FileWorkflow {
             id: _,
-            // Prose.
             name: _,
             description: _,
             script,
-            // The shape of what it is handed and what it returns.
             args_schema: _,
             output: _,
             branch,
             origin: _,
-            // The package whose code is hashed below.
             dir_path,
-            // Derived from `dir_path` and `script`.
             script_path: _,
         } = self;
         let mut fields = Map::new();
@@ -181,12 +114,10 @@ impl LibraryItem for FileWorkflow {
     }
 }
 
-/// The hash of every file in a workflow package but its manifest.
 fn package_code_hash(dir: &Path) -> String {
     let mut entries: Vec<(String, String)> = Vec::new();
     let files = match cairn_platform::services::guarded_tree_files(dir) {
         Ok(files) => files,
-        // An unreadable package is shown as such rather than as no code.
         Err(error) => return format!("unreadable: {error}"),
     };
     for file in files {
@@ -236,19 +167,14 @@ fn enumerate_workflows(
         .collect())
 }
 
-/// Every workflow package across the layers, with its origin and what it
-/// shadows. A directory qualifies if it contains a `workflow.yaml`.
 pub fn list_workflow_rows(roots: &LibraryRoots) -> Result<Vec<Listed<FileWorkflow>>, String> {
     roots.list(LibraryKind::Workflow, enumerate_workflows)
 }
 
-/// The workflows in force, one per name.
 pub fn list_workflows(roots: &LibraryRoots) -> Result<Vec<ConfigResult<FileWorkflow>>, String> {
     Ok(library::active(list_workflow_rows(roots)?))
 }
 
-/// Resolve a workflow reference (an id or
-/// `cairn://packs/<pack>/workflows/<id>`) nearest-first.
 pub fn resolve_workflow(
     roots: &LibraryRoots,
     reference: &str,
@@ -263,7 +189,6 @@ pub fn resolve_workflow(
     roots.resolve(LibraryKind::Workflow, &parsed, load_workflow_in)
 }
 
-/// Resolve workflow `id` in one layer only (see [`LibraryRoots::resolve_in`]).
 pub fn resolve_workflow_in(
     roots: &LibraryRoots,
     layer: &Origin,
@@ -272,7 +197,6 @@ pub fn resolve_workflow_in(
     roots.resolve_in(LibraryKind::Workflow, layer, id, load_workflow_in)
 }
 
-/// The workflow a reference resolves to, `None` when nothing defines it.
 pub fn get_workflow(roots: &LibraryRoots, id: &str) -> Result<Option<FileWorkflow>, String> {
     match resolve_workflow(roots, id) {
         Ok(resolved) => Ok(Some(resolved.item)),
@@ -281,12 +205,6 @@ pub fn get_workflow(roots: &LibraryRoots, id: &str) -> Result<Option<FileWorkflo
     }
 }
 
-/// Parse and validate a `workflow.yaml` manifest string. This is the single
-/// validation path shared by the loader ([`load_workflow_dir`]) and the settings
-/// save path ([`save_workflow`]): an invalid manifest (malformed YAML or an
-/// invalid args JSON Schema) is rejected identically whether the package is
-/// discovered on disk or submitted from the editor, so a bad save never writes a
-/// package the loader would later reject.
 fn parse_workflow_manifest(content: &str) -> Result<WorkflowManifest, String> {
     let manifest: WorkflowManifest =
         serde_yaml::from_str(content).map_err(|e| format!("Invalid {MANIFEST_FILE}: {e}"))?;
@@ -300,24 +218,18 @@ fn parse_workflow_manifest(content: &str) -> Result<WorkflowManifest, String> {
     Ok(manifest)
 }
 
-/// The fields needed to author a workflow package from the settings editor.
 pub struct SaveWorkflowSpec<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub description: &'a str,
-    /// Script entry filename (a plain filename, no path separators).
     pub script: &'a str,
     pub branch: WorkflowBranchMode,
     pub args_schema: Option<&'a serde_json::Value>,
     pub output: Option<&'a OutputSchema>,
     pub script_content: &'a str,
-    /// The layer to write the package into: the workspace or a project.
     pub layer: &'a Origin,
 }
 
-/// A plain single path component: no separators, not empty, not `.`/`..`. Both
-/// a workflow id (its package directory) and its script entry must be one, so a
-/// save can never address a path outside the package.
 pub(crate) fn is_plain_component(value: &str) -> bool {
     !value.is_empty()
         && value != "."
@@ -326,11 +238,6 @@ pub(crate) fn is_plain_component(value: &str) -> bool {
         && !value.contains("..")
 }
 
-/// Validate a save and render the package's files as `(package-relative file
-/// name, contents)` pairs: the manifest first, then the script entry. The
-/// manifest round-trips through [`parse_workflow_manifest`] here, so every
-/// persistence path (a filesystem layer or a project config store transaction)
-/// rejects exactly what the loader would, before anything is written.
 pub fn workflow_package_files(spec: &SaveWorkflowSpec) -> Result<Vec<(String, String)>, String> {
     if spec.id.trim().is_empty() {
         return Err("Workflow id must not be empty".to_string());
@@ -372,11 +279,6 @@ pub fn workflow_package_files(spec: &SaveWorkflowSpec) -> Result<Vec<(String, St
     ])
 }
 
-/// Write a workflow package (`workflow.yaml` + the script entry) to the resolved
-/// scope root. Everything is validated by [`workflow_package_files`] BEFORE
-/// anything is written, so an invalid args schema is a save error rather than a
-/// corrupt package on disk (a re-save of an existing package is never left
-/// half-written). Returns the package directory path.
 pub fn save_workflow(roots: &LibraryRoots, spec: &SaveWorkflowSpec) -> Result<PathBuf, String> {
     let files = workflow_package_files(spec)?;
     let workflows_dir = roots
@@ -393,7 +295,6 @@ pub fn save_workflow(roots: &LibraryRoots, spec: &SaveWorkflowSpec) -> Result<Pa
     Ok(dir)
 }
 
-/// Read the full text of a workflow's resolved script entry.
 pub fn read_workflow_script(workflow: &FileWorkflow) -> Result<String, String> {
     std::fs::read_to_string(&workflow.script_path).map_err(|e| {
         format!(
@@ -403,10 +304,6 @@ pub fn read_workflow_script(workflow: &FileWorkflow) -> Result<String, String> {
     })
 }
 
-/// Delete the workflow `id` resolves to, or the one in `layer` when named. A
-/// workspace or project package is deleted outright; a pack's own workflow is
-/// recorded as removed from its pack. Returns the path that changed (`None`
-/// when nothing defined it).
 pub fn delete_workflow(
     roots: &LibraryRoots,
     id: &str,
@@ -447,18 +344,11 @@ pub fn delete_workflow(
     library::remove_definition(roots, LibraryKind::Workflow, id, &origin, &dir).map(Some)
 }
 
-/// Recursively copy a workflow package directory (manifest, script, and any
-/// supporting files) to a new location. Used to shadow/promote a package across
-/// scopes.
 pub fn copy_workflow_package(source_dir: &Path, dest_dir: &Path) -> Result<(), String> {
     copy_dir_recursive(source_dir, dest_dir)
         .map_err(|e| format!("Failed to copy workflow package: {e}"))
 }
 
-/// Every regular file in a workflow package as `(package-relative '/'-joined
-/// path, bytes)`, sorted by path. A symlink anywhere in the package is refused
-/// rather than followed: these bytes are committed into another layer, and
-/// following a link would let a package smuggle in files from outside itself.
 pub fn read_package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
         let entries = std::fs::read_dir(dir)
@@ -551,10 +441,6 @@ fn load_workflow_dir(dir_path: &Path, origin: Origin) -> ConfigResult<FileWorkfl
         .script
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_SCRIPT.to_string());
-    // The entry must be a file of this package. Execution uploads the entry's
-    // directory, so an entry outside the package (an absolute path, a `..`
-    // escape, or a symlink out) would run bytes that are not the definition
-    // at all.
     if script.contains('/') || script.contains('\\') || script.contains("..") {
         return ConfigResult::Err {
             path: manifest_path,
@@ -575,10 +461,6 @@ fn load_workflow_dir(dir_path: &Path, origin: Origin) -> ConfigResult<FileWorkfl
         }
     }
 
-    // A manifest that names (or defaults to) a script entry that does not exist
-    // lists as valid but dies at runtime with module-not-found, after a workflow
-    // node was already created. Reject it on discovery under the same principle
-    // as the args-schema check — a broken package surfaces here, not at run time.
     if !script_path.exists() {
         return ConfigResult::Err {
             path: manifest_path,
@@ -607,8 +489,6 @@ mod tests {
     use cairn_config::library::{LibraryRoots, Origin};
     use tempfile::tempdir;
 
-    /// An entry outside the package would run bytes that are not the package's,
-    /// so the loader refuses it however it is spelled.
     #[test]
     fn a_script_entry_outside_the_package_is_refused() {
         let temp = tempdir().unwrap();
@@ -644,8 +524,6 @@ mod tests {
     fn write_workflow(dir: &Path, manifest: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join(MANIFEST_FILE), manifest).unwrap();
-        // The loader now requires the resolved script entry to exist, so seed the
-        // default one; tests using a custom `script:` write that file too.
         std::fs::write(dir.join(DEFAULT_SCRIPT), "// test script\n").unwrap();
     }
 
@@ -691,7 +569,6 @@ mod tests {
     fn malformed_args_schema_is_rejected() {
         let temp = tempdir().unwrap();
         let dir = temp.path().join("workflows").join("wf");
-        // A `pattern` with an unclosed regex group is an invalid JSON Schema.
         write_workflow(
             &dir,
             "name: WF\ndescription: d\nargs:\n  type: string\n  pattern: \"(\"\n",
@@ -745,12 +622,6 @@ mod tests {
             .unwrap()
             .is_none());
     }
-    /// The built-in `fan-out` workflow shipped in-repo under the `core` pack is
-    /// seeded into every workspace when that pack installs (which it does on
-    /// every fresh run). Guard that the SHIPPED package actually loads: its
-    /// manifest parses, its args JSON Schema validates, and it declares a
-    /// description. Verifying the shipped file directly beats dogfooding through
-    /// the running host, which serves a stale binary and a stale synced copy.
     #[test]
     fn bundled_fan_out_workflow_loads() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -759,10 +630,7 @@ mod tests {
             .expect("fan-out workflow ships in the core pack");
         match load_workflow_dir(&dir, Origin::Workspace) {
             ConfigResult::Ok(w) => {
-                // The args schema is present and validated as a JSON Schema at load.
                 let schema = w.args_schema.expect("fan-out declares an args schema");
-                // The `agent` arg carries the `format: agent` UI hint that steers
-                // the Run dialog to a picker; lock the convention here.
                 assert_eq!(schema["properties"]["agent"]["format"], "agent");
             }
             ConfigResult::Err { error, .. } => panic!("bundled fan-out failed to load: {error}"),
@@ -774,7 +642,6 @@ mod tests {
         let temp = tempdir().unwrap();
         let dir = temp.path().join("workflows").join("no-script");
         std::fs::create_dir_all(&dir).unwrap();
-        // Manifest only, no main.ts — the loader must reject this on discovery.
         std::fs::write(dir.join(MANIFEST_FILE), "name: No Script\ndescription: d\n").unwrap();
         match load_workflow_dir(&dir, Origin::Workspace) {
             ConfigResult::Err { .. } => {}
@@ -823,7 +690,6 @@ mod tests {
     fn save_workflow_rejects_invalid_args_schema_without_writing() {
         let temp = tempdir().unwrap();
         let cfg = temp.path();
-        // `pattern` with an unclosed group is an invalid JSON Schema.
         let bad = serde_json::json!({ "type": "string", "pattern": "(" });
         let spec = SaveWorkflowSpec {
             id: "bad",
@@ -837,7 +703,6 @@ mod tests {
             layer: &Origin::Workspace,
         };
         assert!(save_workflow(&LibraryRoots::workspace(cfg), &spec).is_err());
-        // Validation runs before any write, so nothing lands on disk.
         assert!(!cfg.join("workflows").join("bad").exists());
     }
 

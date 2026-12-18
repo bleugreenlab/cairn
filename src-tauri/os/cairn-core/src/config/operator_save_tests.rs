@@ -14,7 +14,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// A checkout on `main` with one commit carrying `.cairn/config.yaml`.
 fn checkout() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
@@ -75,9 +74,6 @@ fn a_checkout_mid_operation_or_detached_is_refused_in_a_persons_words() {
     ));
 }
 
-/// Outside a scope nothing is staged and the checkout's own refusal stands;
-/// inside one, a write lands in the staged copy and the checkout is untouched
-/// until the save finishes.
 #[tokio::test]
 async fn only_a_save_in_scope_stages_and_the_checkout_waits_for_finish() {
     let dir = checkout();
@@ -126,8 +122,6 @@ async fn one_save_changes_one_project() {
     assert!(refused.contains("one project"), "{refused}");
 }
 
-/// On a branch other than the default one, the save commits on that branch
-/// with the operator trailer, and says when it carried earlier edits along.
 #[test]
 fn a_save_on_another_branch_commits_there_and_names_earlier_edits() {
     let dir = checkout();
@@ -193,9 +187,6 @@ fn an_unversioned_folder_is_written_with_no_commit() {
     );
 }
 
-/// Staging reads only what git tracks or would track: an ignored folder (a
-/// workflow package's `node_modules`, with its symlink and its large files) is
-/// never copied, read or refused, and an untracked definition still is staged.
 #[tokio::test]
 async fn staging_reads_only_tracked_files_and_never_an_ignored_folder() {
     let dir = checkout();
@@ -237,8 +228,6 @@ async fn staging_reads_only_tracked_files_and_never_an_ignored_folder() {
     );
 }
 
-/// A save on a feature branch whose file was changed by someone else after
-/// it was staged is refused, and that other change survives.
 #[tokio::test]
 async fn a_branch_save_over_a_file_that_moved_after_staging_is_refused() {
     let dir = checkout();
@@ -277,9 +266,6 @@ async fn a_branch_save_over_a_file_that_moved_after_staging_is_refused() {
     );
 }
 
-/// What git says of each path decides how a save treats it: tracked wins over
-/// any ignore pattern, a negated pattern makes a file versioned, and a file in
-/// an ignored folder is ignored whether or not it exists yet.
 #[test]
 fn classify_follows_what_git_says() {
     let dir = checkout();

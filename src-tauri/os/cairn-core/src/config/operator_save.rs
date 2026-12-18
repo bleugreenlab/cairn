@@ -1,40 +1,3 @@
-//! The operator's own save of an in-tree project's configuration from Settings.
-//!
-//! An in-tree project's `.cairn/` is part of its code. An agent changes it on
-//! its own branch and the change arrives by review, so every direct write into
-//! a versioned checkout is refused ([`super::ensure_project_config_write_allowed`]).
-//! The operator is the reviewer, so a save he makes from Settings is carried
-//! out, but never as a commit on the default branch that no landing produced:
-//! the unlanded-default guard and base carry treat such a commit as foreign and
-//! stall every merge into the project (cairn/8430).
-//!
-//! The transport opens a save [`scope`] only for an invoke that carries
-//! operator authority. Inside it, a write into an
-//! in-tree project is staged in a private copy of the checkout's `.cairn/`
-//! (the writers run unchanged against it), and [`OperatorSave::finish`] then
-//! makes the staged change real, according to the checkout:
-//!
-//! - on the project's default branch: one commit on the store's default tip,
-//!   built through a side index, landed through the operator-request landing
-//!   (published to origin under the landing lease and journaled like any
-//!   other), after which the checkout is moved onto the landed commit with an
-//!   ordinary `git checkout`, carrying the operator's unrelated uncommitted
-//!   edits across;
-//! - on another branch: the files are written and committed on that branch;
-//! - not a git checkout: the files are written.
-//!
-//! The staged copy starts from the files git tracks or would track, never
-//! from everything under `.cairn/` (a project's `.cairn/` can hold an
-//! ignored `node_modules` of hundreds of megabytes). A definition that lives
-//! where git ignores it is read in only when a writer is about to edit or
-//! delete it ([`stage_ignored`]): that definition's own file or package
-//! folder and nothing else, bounded by [`IGNORED_READ_LIMIT_BYTES`] and
-//! [`IGNORED_READ_LIMIT_FILES`]. What the save then changes there is written
-//! in place, after the same check that the working file still holds what was
-//! read, and never committed.
-//!
-//! Outside a scope nothing here applies and the refusal stands.
-
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -49,12 +12,8 @@ use super::project_source_context::ProjectSourceContext;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
-/// The trailer naming who made an operator save, as the canonical text of
-/// the principal the invoke was attributed to.
 pub const OPERATOR_SAVE_TRAILER: &str = "Cairn-Operator-Save";
 
-/// How many times a default-branch save is rebuilt on a tip that moved under
-/// it before it gives up.
 const MAX_LANDING_ATTEMPTS: usize = 3;
 
 tokio::task_local! {
@@ -67,7 +26,6 @@ enum AgentFenceMode {
     Verified(AgentFenceWidening),
 }
 
-/// Inspect an agent definition save by stopping at the existing write guard.
 pub async fn inspect_agent_fence<F: Future>(
     future: F,
 ) -> (F::Output, Option<Option<AgentFenceWidening>>) {
@@ -84,7 +42,6 @@ pub fn is_inspecting_agent_fence() -> bool {
         .unwrap_or(false)
 }
 
-/// Scope the acknowledgement to one save and one resolved widening.
 pub async fn with_verified_agent_fence<F: Future>(
     verified: AgentFenceWidening,
     future: F,
@@ -108,26 +65,16 @@ pub fn with_agent_fence_gate<T>(apply: impl FnOnce(AgentFenceGate<'_>) -> T) -> 
     }
 }
 
-/// One operator save at a time on this runner, from the first write it stages
-/// to the end of [`OperatorSave::finish`]: two saves that staged the same file
-/// from the same bytes would otherwise each land their own copy over the other.
 static SAVE_SERIAL: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
-/// An effect a save's command could not take back (revoking a credential,
-/// cloning a repository, recording a column), run only once the save stands.
 struct Deferred {
     what: String,
-    /// `Ok(Some(note))` adds a sentence to the reply.
     effect: std::pin::Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send>>,
 }
 
-/// How long a deferred effect (a revocation at a provider, a clone) may run
-/// before the reply stops waiting for it and says so.
 const DEFERRED_EFFECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// One operator save in progress: who is saving, the project write it staged,
-/// if any, and the effects waiting on it.
 pub struct OperatorSave {
     principal: PrincipalRef,
     staged: Mutex<Option<Staged>>,
@@ -135,60 +82,36 @@ pub struct OperatorSave {
     _serial: tokio::sync::OwnedMutexGuard<()>,
 }
 
-/// Changed files under `.cairn/`, by `/`-separated path: new bytes, or `None`
-/// for a deletion.
 type Effects = Vec<(String, Option<Vec<u8>>)>;
 
 struct Staged {
     project: ProjectSourceContext,
-    /// Checkout-shaped: its `.cairn/` is the staged copy.
     dir: tempfile::TempDir,
-    /// The checkout's `.cairn/` files as staged, by `/`-separated path: the
-    /// bytes each change is judged against when the save is made real.
     before: BTreeMap<String, Vec<u8>>,
-    /// Package folders git ignores that [`stage_ignored`] read in, by path
-    /// under `.cairn/`.
     ignored_packages: Vec<String>,
 }
 
-/// What a save came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SaveOutcome {
-    /// Written and committed (or landed).
     Committed,
-    /// Written but not committed; the summary says why.
     Written,
-    /// Nothing in the project changed.
     Unchanged,
 }
 
-/// What an operator save did, for the reply the operator reads.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorSaveReceipt {
     pub outcome: SaveOutcome,
-    /// Effects after the save that did not complete, one sentence each.
     pub warnings: Vec<String>,
-    /// The files the save changed, relative to the repository root.
     pub files: Vec<String>,
-    /// The branch the save was committed on; `None` when nothing was committed.
     pub branch: Option<String>,
-    /// The commit the save made.
     pub commit: Option<String>,
-    /// Whether the commit was published to origin.
     pub published: bool,
-    /// Changed files whose earlier uncommitted edits the commit also carries.
     pub included_uncommitted: Vec<String>,
-    /// One plain sentence saying all of the above.
     pub summary: String,
 }
 
-/// Run `future` as one operator save by `principal`, and hand back the save so
-/// the caller can [`OperatorSave::finish`] it.
-///
-/// The caller is the authority check: it opens a scope only for an invoke
-/// with operator authority. Saves run one at a time; this waits its turn.
 pub async fn scope<F: Future>(
     principal: PrincipalRef,
     future: F,
@@ -208,13 +131,10 @@ fn current() -> Option<Arc<OperatorSave>> {
     OPERATOR_SAVE.try_with(Arc::clone).ok()
 }
 
-/// Whether the current task is an operator save.
 pub fn in_scope() -> bool {
     current().is_some()
 }
 
-/// Hold `effect` until the operator save in scope stands, so a save that is
-/// refused leaves it undone. Outside a save, hands `effect` back to be run now.
 pub fn defer<F>(what: &str, effect: F) -> Result<(), F>
 where
     F: Future<Output = Result<Option<String>, String>> + Send + 'static,
@@ -234,9 +154,6 @@ where
     }
 }
 
-/// The checkout-shaped staging directory that stands in for `project`'s
-/// checkout during an operator save, or `None` outside one or for a project
-/// whose configuration is held in the workspace config store.
 pub fn staged_checkout(project: &ProjectSourceContext) -> Result<Option<PathBuf>, String> {
     if project.is_workspace() {
         return Ok(None);
@@ -247,7 +164,6 @@ pub fn staged_checkout(project: &ProjectSourceContext) -> Result<Option<PathBuf>
     }
 }
 
-/// Whether `path` lies in the staged copy of the operator save in scope.
 pub fn is_staged(path: &Path) -> bool {
     current().is_some_and(|save| {
         save.lock()
@@ -256,8 +172,6 @@ pub fn is_staged(path: &Path) -> bool {
     })
 }
 
-/// [`staged_checkout`] as library roots: `roots` with its project layer read
-/// and written at the staged copy.
 pub fn staged_roots(
     project: &ProjectSourceContext,
     mut roots: LibraryRoots,
@@ -267,15 +181,11 @@ pub fn staged_roots(
     };
     if let Some(layer) = roots.project.as_mut() {
         layer.definitions_root = cairn_config::project_source::library_dir(&staged);
-        // A private staging copy, not a committed view.
         layer.pinned = false;
     }
     Ok(Some((roots, staged)))
 }
 
-/// Mutate an in-tree project's settings: in the operator save's staged copy
-/// when one is in scope, else under the checkout's own rules (which refuse a
-/// versioned checkout).
 pub fn mutate_in_tree_settings<T>(
     project: &ProjectSourceContext,
     mutate: impl FnOnce(&mut super::project_settings::ProjectSettingsFile) -> Result<T, String>,
@@ -299,16 +209,11 @@ pub fn mutate_in_tree_settings<T>(
     Ok(prepared.output)
 }
 
-/// The in-tree write guard, aware of an operator save: a path inside the
-/// checkout of the project this save stages is the operator's to change (the
-/// write itself goes to the staged copy). Anything else is judged as before.
 pub fn ensure_write_allowed(project_path: Option<&Path>) -> Result<(), String> {
     if let (Some(path), Some(save)) = (project_path, current()) {
         if save.covers(path) {
             return Ok(());
         }
-        // The operator reached a project config writer this save cannot
-        // stage: refuse in his words, not an agent's.
         return super::ensure_project_config_write_allowed(Some(path)).map_err(|_| {
             "Not saved: this setting can't be saved from Settings into a git checkout yet. Edit the file under the project's .cairn folder in your editor and commit it. Nothing was changed.".to_string()
         });
@@ -341,7 +246,6 @@ impl OperatorSave {
         let target = cairn_config::project_source::library_dir(dir.path());
         std::fs::create_dir_all(&target)
             .map_err(|error| format!("stage the project settings save: {error}"))?;
-        // Nothing below is read or swept through a linked `.cairn`.
         checkout_fs::ensure_link_free(&project.checkout, cairn_config::project_source::PROJECT_DIR)
             .map_err(|error| link_refusal(&project.project_key, error))?;
         sweep_save_temporaries(&project.checkout);
@@ -374,9 +278,6 @@ impl OperatorSave {
         })
     }
 
-    /// Make the staged change real (see the module doc), then run the effects
-    /// the save's command deferred; a refused save runs none of them. `None`
-    /// when the save wrote no in-tree project file and every effect completed.
     pub async fn finish(
         &self,
         orch: &Orchestrator,
@@ -446,8 +347,6 @@ impl OperatorSave {
         let effects = staged.effects()?;
         let finished = match &earlier {
             Earlier::Finished { note, files } => {
-                // The staged copy was taken before the checkout moved, so it
-                // holds the interrupted save's files as they were before it.
                 if effects.iter().any(|(path, _)| {
                     files.iter().any(|file| {
                         file.ends_with(&format!(
@@ -502,18 +401,11 @@ impl OperatorSave {
                 CheckoutState::Unversioned => write_unversioned(&project, &effects),
                 CheckoutState::OnBranch { root, branch } => {
                     let mut files = repo_paths(&project.checkout, &root, &effects, &staged.before)?;
-                    // A linked folder is refused before git is asked about the
-                    // path (git refuses a path behind a link without saying
-                    // which component) and before anything lands or is
-                    // written.
                     for file in &files {
                         checkout_fs::ensure_link_free(&root, &file.path)
                             .map_err(|error| link_refusal(&project.project_key, error))?;
                     }
                     classify(&root, &mut files).map_err(refused)?;
-                    // An existing file git ignores was never read (only an
-                    // ignored config.yaml is), so the change was made from
-                    // nothing: say that, not that it moved.
                     if let Some(file) = files.iter().find(|file| {
                         file.kind == FileKind::Ignored
                             && file.base.is_none()
@@ -521,8 +413,6 @@ impl OperatorSave {
                     }) {
                         return Err(ignored_refusal(&root, &project.project_key, &file.path));
                     }
-                    // Nothing the save did not read may be overwritten, on
-                    // either branch, whatever git thinks of the file.
                     let head = git_text(&root, &["rev-parse", "HEAD"]).unwrap_or_default();
                     moved_under_the_save(
                         &project,
@@ -530,9 +420,6 @@ impl OperatorSave {
                         |file| checkout_fs::read(&root, &file.path).ok().flatten(),
                         &head,
                     )?;
-                    // A file git does not track is the operator's own: it is
-                    // written (ignored) or removed (ignored or untracked) in
-                    // place, and never committed.
                     let (local, versioned): (Vec<RepoFile>, Vec<RepoFile>) =
                         files.into_iter().partition(|file| match file.kind {
                             FileKind::Ignored => true,
@@ -547,7 +434,6 @@ impl OperatorSave {
                             land_on_default(orch, &project, &root, &default, &versioned, &message)
                                 .await
                                 .map_err(|why| {
-                                    // A file that moved under the save says so itself.
                                     if why.starts_with("Not saved:") {
                                         why
                                     } else {
@@ -570,8 +456,6 @@ impl OperatorSave {
         .await;
         match (made, finished) {
             (Ok(receipt), None) => Ok(Some(receipt)),
-            // The earlier save was finished whatever happens to this one, so
-            // the reply always says the checkout moved, and asks for a look.
             (Ok(mut receipt), Some(note)) => {
                 receipt.summary = format!("{note} {}", receipt.summary);
                 receipt.warnings.insert(0, note);
@@ -583,34 +467,16 @@ impl OperatorSave {
     }
 }
 
-/// The branch name every operator save lands through.
 const SAVE_BRANCH_PREFIX: &str = "request/operator-save-";
 
-/// How long a landed save's branch may stay before any save sweeps it.
 const SAVE_BRANCH_GRACE_SECS: u64 = 24 * 60 * 60;
 
-/// What the start of a save found of earlier saves' branches.
 enum Earlier {
     Nothing,
-    /// An interrupted save was finished: the receipt's note, and the files
-    /// (from the repository root) it changed.
-    Finished {
-        note: String,
-        files: Vec<String>,
-    },
-    /// Why the checkout is detached, when an earlier save explains it.
+    Finished { note: String, files: Vec<String> },
     Explains(String),
 }
 
-/// Look at the branches earlier saves left. A save that landed but was cut
-/// off before the checkout moved leaves its branch, a checkout detached at
-/// the branch commit's parent, and that commit on the default branch: that
-/// state is finished here (the same per-file check and plain checkout a save
-/// makes after its own landing) and its branch retired. Branches older than a
-/// day are swept: a landed one is retired; an unlanded one belongs to a save
-/// that was refused or failed and was reported as such, so once landing
-/// recovery holds nothing unsettled for it, it is discarded. Anything else is
-/// left as it is and, when the checkout is detached, named in the refusal.
 async fn earlier_saves(
     orch: &Orchestrator,
     project: &ProjectSourceContext,
@@ -648,7 +514,6 @@ async fn earlier_saves(
         let landed = cairn_core_base::jj::bookmark_landed_in(&jj, &store, &name, &default);
         let parent = git_text(&root, &["rev-parse", &format!("{commit}^")]).unwrap_or_default();
         let retire = || retire_request_branch(orch, &project.project_id, &name, &default, &commit);
-        // Two failed `rev-parse`s are not a match.
         if detached
             && landed
             && !head.is_empty()
@@ -746,8 +611,6 @@ async fn earlier_saves(
 }
 
 impl Staged {
-    /// What the staged copy changes relative to the checkout it was copied
-    /// from, by path under `.cairn/`: new bytes, or `None` for a deletion.
     fn effects(&self) -> Result<Effects, String> {
         let root = cairn_config::project_source::library_dir(self.dir.path());
         let after = if root.is_dir() {
@@ -771,13 +634,10 @@ impl Staged {
         Ok(effects)
     }
 
-    /// See [`stage_ignored`].
     fn stage_ignored(&mut self, path: &Path) -> Result<(), String> {
         let checkout = self.project.checkout.clone();
         let real_library = cairn_config::project_source::library_dir(&checkout);
         let staged_library = cairn_config::project_source::library_dir(self.dir.path());
-        // Only a path naming something inside `.cairn/`, by plain names: a
-        // writer's id must never reach a file outside it.
         let Some(relative) = path
             .strip_prefix(&real_library)
             .or_else(|_| path.strip_prefix(&staged_library))
@@ -805,16 +665,12 @@ impl Staged {
         let Ok(meta) = std::fs::symlink_metadata(&real) else {
             return Ok(());
         };
-        // Outside a git work tree the staged copy already holds every file.
         if git_text(&checkout, &["rev-parse", "--show-toplevel"]).is_none() {
             return Ok(());
         }
         let shown = format!("{}/{key}", cairn_config::project_source::PROJECT_DIR);
         let project_key = self.project.project_key.clone();
         let refused = |why: String| format!("Not saved: {why} Nothing was changed.");
-        // Before asking git, which answers "not ignored" for a path behind a
-        // link: the definition, its kind folder and `.cairn` are each refused
-        // when linked.
         checkout_fs::ensure_link_free(&checkout, &shown)
             .map_err(|error| link_refusal(&project_key, error))?;
         if !git_ignores(&checkout, &shown).map_err(|why| refused(format!("{shown} {why}")))? {
@@ -853,9 +709,6 @@ impl Staged {
         Ok(())
     }
 
-    /// The ignored package folders this save deleted (some of whose files it
-    /// removed, `done`) that are still on disk because they hold files the
-    /// save never read, by repository-style path.
     fn packages_left_behind(&self, done: &[String]) -> Vec<String> {
         let real = cairn_config::project_source::library_dir(&self.project.checkout);
         let staged = cairn_config::project_source::library_dir(self.dir.path());
@@ -871,35 +724,12 @@ impl Staged {
     }
 }
 
-/// The most bytes one save reads from files git ignores: the one definition
-/// it edits or deletes. A definition bigger than this is edited directly.
 pub const IGNORED_READ_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The most files one save reads from a package folder git ignores.
 pub const IGNORED_READ_LIMIT_FILES: usize = 200;
 
-/// Folders inside a package that hold installed dependencies or another
-/// repository, never a definition's own files: not read, not written, and
-/// left as they are.
 const UNREAD_FOLDERS: &[&str] = &["node_modules", ".git", ".venv", "__pycache__"];
 
-/// Read into the operator save in scope the one project definition at `path`
-/// when git ignores it, so the writer edits or deletes it starting from what
-/// is on disk, and the save writes the result back in place, uncommitted.
-/// `path` is a definition file (an agent, recipe, route or response) or a
-/// package folder (a skill or workflow), in the checkout or in the staged
-/// copy.
-///
-/// Only that definition is read: a file is read alone; a package folder is
-/// read file by file, never following a link and never entering
-/// [`UNREAD_FOLDERS`]. Nothing beside it in the same ignored folder is read.
-/// More than [`IGNORED_READ_LIMIT_BYTES`] or [`IGNORED_READ_LIMIT_FILES`] is
-/// refused before anything is read, and a definition that is itself a link is
-/// refused rather than followed.
-///
-/// Does nothing outside a save, before the save has staged its project, for a
-/// path outside the project's `.cairn/`, for one already staged (versioned,
-/// or read in earlier), or for one that does not exist.
 pub fn stage_ignored(path: &Path) -> Result<(), String> {
     let Some(save) = current() else {
         return Ok(());
@@ -911,7 +741,6 @@ pub fn stage_ignored(path: &Path) -> Result<(), String> {
     }
 }
 
-/// The refusal for an ignored definition larger than one save reads.
 fn ignored_limit_refusal(shown: &str, project_key: &str) -> String {
     format!(
         "Not saved: git ignores {shown} in {project_key}, and changing it from Settings would mean reading more than {} MB or {IGNORED_READ_LIMIT_FILES} files from it, the most one save reads from files git does not version. Edit it directly. Nothing was changed.",
@@ -919,10 +748,6 @@ fn ignored_limit_refusal(shown: &str, project_key: &str) -> String {
     )
 }
 
-/// Every regular file in the package folder `dir`, as its `/`-separated path
-/// under `library` and its size. Links are skipped, never followed, and
-/// [`UNREAD_FOLDERS`] are not entered. Stops early once past either read
-/// limit, so a huge folder is never walked to the end.
 fn ignored_package_files(
     library: &Path,
     dir: &Path,
@@ -959,9 +784,6 @@ fn ignored_package_files(
     Ok(())
 }
 
-/// Remove the folders that deleting `files` in place left empty (a deleted
-/// package's own folder and its subfolders), stopping at the definition
-/// kind's folder (`.cairn/skills`), which stays.
 fn prune_emptied_folders(root: &Path, files: &[RepoFile], done: &[String]) {
     for file in files
         .iter()
@@ -975,11 +797,6 @@ fn prune_emptied_folders(root: &Path, files: &[RepoFile], done: &[String]) {
     }
 }
 
-/// The checkout's `.cairn/` files a save starts from, keyed by their path under
-/// `.cairn/`: in a git work tree, the files git tracks or would track, so an
-/// ignored folder (a workflow package's `node_modules`) is never read; outside
-/// one, every regular file. Symlinks are not followed or copied: no writer
-/// edits one, and a save leaves them as they are.
 fn checkout_files(checkout: &Path, project_key: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let library = cairn_config::project_source::library_dir(checkout);
     if !library.is_dir() {
@@ -1015,7 +832,6 @@ fn checkout_files(checkout: &Path, project_key: &str) -> Result<BTreeMap<String,
             continue;
         };
         let full = checkout.join(path.as_ref());
-        // A tracked file deleted in the working tree, or a symlink.
         if !std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file()) {
             continue;
         }
@@ -1026,8 +842,6 @@ fn checkout_files(checkout: &Path, project_key: &str) -> Result<BTreeMap<String,
         };
         files.insert(relative.to_string(), bytes);
     }
-    // A project may have git ignore its config file (a `.cairn/` ignore);
-    // the settings writers must still start from it, never from nothing.
     let config = cairn_config::project_source::live_config_path(checkout);
     if let Ok(relative) = config.strip_prefix(&library) {
         let relative = relative.to_string_lossy().replace('\\', "/");
@@ -1043,8 +857,6 @@ fn checkout_files(checkout: &Path, project_key: &str) -> Result<BTreeMap<String,
     Ok(files)
 }
 
-/// Every regular file under `root`, keyed by its `/`-separated path. Symlinks
-/// and special files are left out, not followed.
 fn files_under(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Result<(), String> {
         let entries =
@@ -1074,14 +886,10 @@ fn files_under(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
 }
 
 enum CheckoutState {
-    /// Not inside a git work tree.
     Unversioned,
-    /// Attached to `branch`, with nothing in progress.
     OnBranch { root: PathBuf, branch: String },
 }
 
-/// Every path handed to git here is a file name, never a pattern: a definition
-/// named `[x].md` must not match `x.md`.
 const LITERAL_PATHSPECS: (&str, &str) = ("GIT_LITERAL_PATHSPECS", "1");
 
 fn git_in(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -1101,13 +909,8 @@ fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// The checkout's git state, or the reason (completing "your checkout of P at
-/// D ...") a save into it is refused. Refused only where a commit would be
-/// lost or would tangle with work the operator has in progress.
 fn checkout_state(checkout: &Path) -> Result<CheckoutState, String> {
     let Some(root) = git_text(checkout, &["rev-parse", "--show-toplevel"]) else {
-        // A missing or broken git must not turn a checkout into an
-        // unversioned folder.
         if checkout
             .ancestors()
             .any(|parent| parent.join(".git").exists())
@@ -1152,11 +955,6 @@ fn checkout_state(checkout: &Path) -> Result<CheckoutState, String> {
     })
 }
 
-/// Why `project`'s checkout is detached behind its default branch, when a
-/// landing left it there because the default branch now adds files the
-/// operator holds that git does not: the hold in his notification center
-/// says the same (`crate::orchestrator::stranded_checkout`). Worked out from
-/// the checkout itself, so it holds across a restart.
 async fn left_behind(orch: &Orchestrator, project: &ProjectSourceContext) -> Option<String> {
     if git_text(&project.checkout, &["symbolic-ref", "--quiet", "HEAD"]).is_some() {
         return None;
@@ -1166,7 +964,6 @@ async fn left_behind(orch: &Orchestrator, project: &ProjectSourceContext) -> Opt
         &["rev-parse", "--show-toplevel"],
     )?);
     let default = default_branch(orch, project).await.ok()?;
-    // Detached, so HEAD is the commit the checkout holds.
     let files =
         cairn_vcs::checkout::untracked_collisions(&*orch.services.git, &root, "HEAD", &default)
             .ok()?;
@@ -1179,7 +976,6 @@ async fn left_behind(orch: &Orchestrator, project: &ProjectSourceContext) -> Opt
     )
 }
 
-/// The project's default branch as every landing resolves it.
 async fn default_branch(
     orch: &Orchestrator,
     project: &ProjectSourceContext,
@@ -1203,9 +999,6 @@ async fn default_branch(
     ))
 }
 
-/// One changed file: its path from the repository root, its new bytes (`None`
-/// deletes it), the bytes the save started from (`None`: it was absent), and
-/// what the project's git makes of it.
 struct RepoFile {
     path: String,
     bytes: Option<Vec<u8>>,
@@ -1213,25 +1006,17 @@ struct RepoFile {
     kind: FileKind,
 }
 
-/// What a changed file is to the project's git.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileKind {
     Tracked,
-    /// Not tracked, not ignored: its first commit carries it whole.
     Untracked,
-    /// The operator chose not to version it: written in place, never
-    /// committed, never touched by a checkout.
     Ignored,
 }
 
-/// What the project's git makes of each changed file. Refused (completing
-/// "your checkout of P at D") when git cannot say: guessing would put a file
-/// on the wrong side of the commit.
 fn classify(root: &Path, files: &mut [RepoFile]) -> Result<(), String> {
     for file in files {
         let listed = git_in(root, &["ls-files", "--error-unmatch", "--", &file.path])
             .map_err(|error| format!("could not be read with git ({error})."))?;
-        // 1 is "not tracked"; anything else is git failing to answer.
         let tracked = match listed.status.code() {
             Some(0) => true,
             Some(1) => false,
@@ -1253,9 +1038,7 @@ fn classify(root: &Path, files: &mut [RepoFile]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether git ignores `path` (from `dir`). `check-ignore` takes path names,
-/// not patterns, and refuses the literal-pathspec setting every other call
-/// here carries, so it runs without it.
+// WHY: Git check-ignore rejects literal pathspec mode; its operands are already literal paths.
 fn git_ignores(dir: &Path, path: &str) -> Result<bool, String> {
     let output = crate::env::git()
         .args(["check-ignore", "-q", "--", path])
@@ -1272,9 +1055,6 @@ fn git_ignores(dir: &Path, path: &str) -> Result<bool, String> {
     }
 }
 
-/// The refusal for a save that would reach a file through a link: the file
-/// behind it could be anywhere, chosen by whoever made the link (a cloned
-/// repository can carry one), so it is never followed.
 fn link_refusal(project_key: &str, error: PathError) -> String {
     match error {
         PathError::Link(component) => format!(
@@ -1286,7 +1066,6 @@ fn link_refusal(project_key: &str, error: PathError) -> String {
     }
 }
 
-/// [`PathError`] as the reason one file was not written.
 fn path_phrase(error: PathError) -> String {
     match error {
         PathError::Link(component) => {
@@ -1296,22 +1075,15 @@ fn path_phrase(error: PathError) -> String {
     }
 }
 
-/// What writing a save's files into the checkout came to, by repository path.
 #[derive(Default)]
 struct LocalWrites {
-    /// Written or removed as the save asked.
     done: Vec<String>,
-    /// Left as they are: they changed on disk after the save read them.
     moved: Vec<String>,
-    /// Not written, each with why.
     failed: Vec<(String, String)>,
-    /// Deleted package folders still on disk, holding files the save never
-    /// read.
     left: Vec<String>,
 }
 
 impl LocalWrites {
-    /// The refusal when none of the files could be written.
     fn nothing_written(&self, project_key: &str) -> String {
         match self.moved.first() {
             Some(path) => format!(
@@ -1324,7 +1096,6 @@ impl LocalWrites {
         }
     }
 
-    /// One sentence for each file that was not written.
     fn warnings(&self, project_key: &str) -> Vec<String> {
         let mut warnings: Vec<String> = self
             .moved
@@ -1355,10 +1126,6 @@ fn failures(failed: &[(String, String)]) -> String {
         .join(", ")
 }
 
-/// Write (or remove) `files` in the checkout, each only while it still holds
-/// the bytes the save read: it is re-read immediately before it is replaced,
-/// so nothing the save did not read is overwritten. One file that cannot be
-/// written does not stop the others.
 fn write_repo_files(root: &Path, files: &[RepoFile]) -> LocalWrites {
     let mut writes = LocalWrites::default();
     for file in files {
@@ -1371,17 +1138,11 @@ fn write_repo_files(root: &Path, files: &[RepoFile]) -> LocalWrites {
     writes
 }
 
-/// Write or remove one file, only while it holds the bytes the save read;
-/// `Ok(false)` when it changed. The folder holding it is reached without
-/// following a link, and the comparison and the change are both made
-/// relative to that folder's handle, so a folder swapped for a link in
-/// between cannot send the write elsewhere.
 fn write_repo_file(root: &Path, file: &RepoFile) -> Result<bool, String> {
     let create = file.bytes.is_some() && file.base.is_none();
     let Some((folder, name)) =
         checkout_fs::parent_of(root, &file.path, create).map_err(path_phrase)?
     else {
-        // A folder on its way is gone, so the file is too.
         return Ok(file.base.is_none());
     };
     if folder.read(&name).map_err(path_phrase)? != file.base {
@@ -1395,8 +1156,6 @@ fn write_repo_file(root: &Path, file: &RepoFile) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Remove the temporary files a save cut off between writing and renaming left
-/// under `library`. Package dependency folders are not walked.
 fn sweep_save_temporaries(checkout: &Path) {
     checkout_fs::sweep_temporaries(
         checkout,
@@ -1405,9 +1164,6 @@ fn sweep_save_temporaries(checkout: &Path) {
     );
 }
 
-/// The reply for a save: whatever was committed, then what was done in place
-/// to files git does not track, then each file that was not written. Refused
-/// when nothing was committed and nothing could be written.
 fn local_receipt(
     committed: Option<OperatorSaveReceipt>,
     local: &[RepoFile],
@@ -1452,7 +1208,6 @@ fn local_receipt(
     }
     let warnings = written.warnings(key);
     let mut receipt = match committed {
-        // A landing that changed nothing says nothing once files were written.
         Some(receipt) if receipt.outcome != SaveOutcome::Unchanged || written.done.is_empty() => {
             receipt
         }
@@ -1476,10 +1231,6 @@ fn local_receipt(
     Ok(receipt)
 }
 
-/// The refusal for a write that would replace an existing file git ignores
-/// that the save never read (`path` from `dir`, which git runs in): a create
-/// or copy over a definition already there. An edit or delete reads its
-/// definition first ([`stage_ignored`]) and never meets this.
 fn ignored_refusal(dir: &Path, project_key: &str, path: &str) -> String {
     let in_folder = Path::new(path)
         .parent()
@@ -1521,8 +1272,6 @@ fn repo_paths(
         .collect())
 }
 
-/// The refusal for a save whose file changed since it was staged: writing the
-/// staged bytes would silently undo that change.
 fn moved_under_the_save(
     project: &ProjectSourceContext,
     files: &[RepoFile],
@@ -1543,7 +1292,6 @@ fn moved_message(project: &ProjectSourceContext, path: &str, at: &str) -> String
     )
 }
 
-/// `path`'s bytes in `commit`, or `None` where the commit has no such file.
 fn blob_at(root: &Path, commit: &str, path: &str) -> Option<Vec<u8>> {
     let output = git_in(root, &["cat-file", "blob", &format!("{commit}:{path}")]).ok()?;
     output.status.success().then_some(output.stdout)
@@ -1561,7 +1309,6 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(10)]
 }
 
-/// Which of `files` have uncommitted changes (staged or not) in the checkout.
 fn dirty_paths(root: &Path, files: &[RepoFile]) -> Result<Vec<String>, String> {
     let mut args = vec!["status", "--porcelain=v1", "--untracked-files=all", "--"];
     args.extend(files.iter().map(|file| file.path.as_str()));
@@ -1609,8 +1356,6 @@ fn write_unversioned(
     })
 }
 
-/// Write the staged changes into a checkout that is not a git work tree,
-/// never through a link.
 fn apply_effects(
     project: &ProjectSourceContext,
     effects: &[(String, Option<Vec<u8>>)],
@@ -1632,9 +1377,6 @@ fn apply_effects(
     Ok(())
 }
 
-/// A checkout on a branch other than the default one: the files are written
-/// and committed on that branch, which arrives on the default branch only by
-/// review like any other.
 fn commit_on_branch(
     project: &ProjectSourceContext,
     root: &Path,
@@ -1709,8 +1451,6 @@ fn commit_on_branch(
     })
 }
 
-/// A checkout on the project's default branch: land the change there the way
-/// every other change reaches it. Errors complete "your checkout of P at D".
 async fn land_on_default(
     orch: &Orchestrator,
     project: &ProjectSourceContext,
@@ -1726,10 +1466,6 @@ async fn land_on_default(
     use crate::orchestrator::landing::transaction::{
         land_request_commit, RequestCheckout, RequestLandingError,
     };
-    // A tracked file with uncommitted edits is refused: landing it whole would
-    // carry those edits onto the default branch behind the operator's back,
-    // and the checkout repair afterwards cannot keep them beside the landing.
-    // An untracked file is committed whole instead, which is said below.
     let tracked: Vec<&str> = files
         .iter()
         .filter(|file| file.kind == FileKind::Tracked)
@@ -1768,9 +1504,6 @@ async fn land_on_default(
                 short(&tip)
             ));
         }
-        // Judged on every try: a retry onto a moved tip must not land bytes
-        // staged from the file as it was before the tip moved, and the
-        // working file must still be what the save read.
         moved_under_the_save(
             project,
             files,
@@ -1839,11 +1572,7 @@ async fn land_on_default(
                     crate::orchestrator::stranded_checkout::release(orch, &project.project_id);
                 }
                 let mut warnings = Vec::new();
-                // Published only once the landing's own journal says origin's
-                // acceptance is recorded; landing recovery settles one that
-                // is still pending.
                 let has_remote = cairn_core_base::git::has_remote(&project.checkout);
-                // `Some(true)` pending, `Some(false)` recorded, `None` unreadable.
                 let pending = if has_remote {
                     match cairn_core_base::routing::owning_db_for_project(
                         &orch.db,
@@ -1857,11 +1586,7 @@ async fn land_on_default(
                 } else {
                     Some(false)
                 };
-                // "Not pending" reads as "origin accepted it" only because a
-                // landing whose publication failed returns `Err` from
-                // `land_request_commit` and never reaches this line. If that
-                // error shape changes, this needs a positive check for the
-                // accepted state.
+                // WHY: A failed origin publication returns Err before this journal check; not pending alone is not proof.
                 let published = has_remote && pending == Some(false);
                 let listed = listing(files);
                 let mut summary = format!(
@@ -1936,8 +1661,6 @@ async fn land_on_default(
                     cairn_core_base::routing::owning_db_for_project(&orch.db, &project.project_id)
                         .await;
                 let pending = match db {
-                    // An unreadable journal counts as pending: discarding the
-                    // branch under a publication that landed would lose it.
                     Ok(db) => request_publication_pending(&db, &attempt)
                         .await
                         .unwrap_or(true),
@@ -1958,9 +1681,6 @@ async fn land_on_default(
     ))
 }
 
-/// One commit on `base` changing exactly `files`, built through a side index
-/// so the operator's index and working tree are untouched. `None` when the
-/// result is `base`'s own tree.
 fn build_commit(
     root: &Path,
     base: &str,
@@ -2036,8 +1756,6 @@ fn build_commit(
     plumb(&["commit-tree", &tree, "-p", base, "-m", message], None).map(Some)
 }
 
-/// Place `commit` on the request branch `branch`, under the branch's
-/// reservation, the store lock and its write permit.
 async fn create_request_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -2083,25 +1801,12 @@ async fn create_request_branch(
         .map_err(unplaced)
 }
 
-/// Where [`switch_checkout`] left the checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Switched {
-    /// On the default branch.
     OnBranch,
-    /// Detached at the landed commit, where the operator himself put it, and
-    /// left there.
     AtLandedCommit,
 }
 
-/// Move the checkout onto the landed commit when the landing left it detached
-/// at `base`, the commit it was on. A plain `git checkout`
-/// keeps every uncommitted edit outside the landed files, which the save
-/// checked clean. git refuses to check out over an `untracked` file the
-/// landing now tracks, even one with the same bytes, so each such file is
-/// first replaced by its landed bytes in one rename (old file or new, never
-/// neither), only while it still holds what the save read, and entered in the
-/// index, which the checkout then finds already matching. Nothing is changed
-/// until HEAD is known to be where the landing left it.
 fn switch_checkout(
     root: &Path,
     default: &str,
@@ -2113,11 +1818,6 @@ fn switch_checkout(
         return Ok(Switched::OnBranch);
     }
     let head = git_text(root, &["rev-parse", "HEAD"]).unwrap_or_default();
-    // No landing leaves HEAD detached at `landed`: the export detaches it at
-    // the commit it was on, and the repair either attaches it or leaves it
-    // there. Only the operator can have put it there, and his checkout
-    // already holds the save, so it stays where he put it. Only HEAD at the
-    // pre-landing base is Cairn's to move.
     if head == landed {
         return Ok(Switched::AtLandedCommit);
     }
@@ -2152,8 +1852,6 @@ fn switch_checkout(
     }
 }
 
-/// A test's hook between a save's commit and its landing, where a tip that
-/// moves sends the landing back as `BaseMoved`.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod before_landing {
     use std::sync::Mutex;

@@ -1,33 +1,18 @@
-//! A skill package read from a local `.skill` archive, previewed, then
-//! installed into a scope.
-//!
-//! Two-phase flow:
-//! 1. Read the package files → return a preview (`build_fetched_skill`)
-//! 2. Install the files to the target scope directory (`install_fetched_skill`)
-//!
-//! Installing a skill from an arbitrary URL is not offered: a remote skill is
-//! third-party content, which reaches a workspace only through the Library's
-//! sources (tenet 1370).
-
 use std::path::{Path, PathBuf};
 
 use crate::skills::parse_skill_markdown;
 
 use super::skills::SkillMeta;
 
-/// A single file of a skill package.
 #[derive(Debug, Clone)]
 pub struct FetchedFile {
-    /// Relative path within the skill directory (e.g. "SKILL.md", "scripts/run.py")
     pub relative_path: String,
     pub content: Vec<u8>,
     pub is_binary: bool,
 }
 
-/// A complete skill package ready for preview/install.
 #[derive(Debug, Clone)]
 pub struct FetchedSkill {
-    /// The local filename the package was read from, recorded as provenance.
     pub source_file: String,
     pub skill_id: String,
     pub name: String,
@@ -68,9 +53,6 @@ pub(crate) fn build_fetched_skill(
     })
 }
 
-/// Install a skill package's files to the target directory.
-///
-/// Returns the path to the installed skill directory.
 pub(crate) fn install_fetched_skill(
     skill: &FetchedSkill,
     config_dir: &Path,
@@ -82,7 +64,6 @@ pub(crate) fn install_fetched_skill(
         config_dir.join("skills")
     };
 
-    // Auto-increment suffix if skill ID already exists
     let mut final_id = skill.skill_id.clone();
     let mut counter = 1;
     while skills_dir.join(&final_id).join("SKILL.md").exists() {
@@ -90,7 +71,6 @@ pub(crate) fn install_fetched_skill(
         counter += 1;
     }
 
-    // Validate the complete package before creating or writing anything.
     for file in &skill.files {
         super::skill_archive::validate_portable_relative_path(&file.relative_path)?;
     }
@@ -99,7 +79,6 @@ pub(crate) fn install_fetched_skill(
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Failed to create skill directory: {}", e))?;
 
-    // Write all files preserving directory structure.
     for file in &skill.files {
         let dest = target_dir.join(&file.relative_path);
         if let Some(parent) = dest.parent() {

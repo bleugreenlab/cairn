@@ -1,8 +1,3 @@
-//! Route definition loading: `routes/<id>.yaml` in a project's `.cairn/`, the
-//! workspace, or an installed pack, resolved nearest-first through
-//! [`cairn_config::library`]. The routes Cairn ships are core-pack content,
-//! read where the pack is installed: there is no compiled-in tier.
-
 use super::{id_from_path, ConfigResult};
 use crate::routes::{parse_definition, FactRegistry, RouteDefinition, RouteNodeConfig};
 use cairn_config::library::{
@@ -16,7 +11,6 @@ use std::path::{Path, PathBuf};
 pub struct FileRoute {
     pub id: String,
     pub definition: RouteDefinition,
-    /// The layer this route was read from, or the layer a new one is for.
     pub origin: Origin,
     pub file_path: PathBuf,
 }
@@ -27,10 +21,6 @@ impl FileRoute {
     }
 }
 
-/// A route's authority: whether it runs at all, what fires it and how often,
-/// which responses it spends and with what, the edges and decisions that pick
-/// a path, and where its sinks deliver. Every field and node kind is named
-/// below, so one added to a route does not compile until it is classified.
 impl LibraryItem for FileRoute {
     fn library_id(&self) -> &str {
         &self.id
@@ -47,7 +37,6 @@ impl LibraryItem for FileRoute {
             file_path: _,
         } = self;
         let RouteDefinition {
-            // Prose.
             name: _,
             description: _,
             enabled,
@@ -66,7 +55,6 @@ impl LibraryItem for FileRoute {
         for node in nodes {
             let RouteNode {
                 id,
-                // The operator's label and the canvas layout.
                 name: _,
                 position: _,
                 config,
@@ -78,8 +66,6 @@ impl LibraryItem for FileRoute {
                 }
                 RouteNodeConfig::Decision { decision, input } => {
                     let DecisionNode {
-                        // Prose put to a model; the edges' `when` clauses
-                        // decide where its answers lead.
                         questions: _,
                         models,
                         thresholds,
@@ -99,8 +85,6 @@ impl LibraryItem for FileRoute {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread listed route directories, so a test can
-    /// prove route YAML is read when it changes rather than once per fact.
     pub(crate) static ROUTE_DIR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -137,21 +121,16 @@ fn enumerate_routes(
         .collect())
 }
 
-/// Every route definition across the layers, with its origin and what it
-/// shadows.
 pub fn list_route_rows(roots: &LibraryRoots) -> Result<Vec<Listed<FileRoute>>, String> {
     #[cfg(test)]
     ROUTE_DIR_READS.with(|reads| reads.set(reads.get() + 1));
     roots.list(LibraryKind::Route, enumerate_routes)
 }
 
-/// The routes in force, one per name.
 pub fn list_routes(roots: &LibraryRoots) -> Result<Vec<ConfigResult<FileRoute>>, String> {
     Ok(library::active(list_route_rows(roots)?))
 }
 
-/// The project's own route definitions, each with its trust status: those in
-/// force and those skipped while the project is untrusted.
 pub fn list_project_routes(roots: &LibraryRoots) -> Result<Vec<Listed<FileRoute>>, String> {
     Ok(list_route_rows(roots)?
         .into_iter()
@@ -159,8 +138,6 @@ pub fn list_project_routes(roots: &LibraryRoots) -> Result<Vec<Listed<FileRoute>
         .collect())
 }
 
-/// Resolve a route reference (an id or `cairn://packs/<pack>/routes/<id>`)
-/// nearest-first.
 pub fn resolve_route(
     roots: &LibraryRoots,
     reference: &str,
@@ -183,8 +160,6 @@ pub fn get_route(roots: &LibraryRoots, id: &str) -> Result<Option<FileRoute>, St
     }
 }
 
-/// The project's own definition of route `id`, behind the project's trust
-/// gate; `None` when the project does not define it.
 pub fn get_project_route(roots: &LibraryRoots, id: &str) -> Result<Option<FileRoute>, String> {
     let Some(layer) = roots.project_origin() else {
         return Ok(None);
@@ -196,10 +171,6 @@ pub fn get_project_route(roots: &LibraryRoots, id: &str) -> Result<Option<FileRo
     }
 }
 
-/// Delete the route `id` resolves to, or the one in `layer` when named. A
-/// workspace or project definition is deleted outright; a pack's own route is
-/// recorded as removed from its pack. Returns the path that changed, so the
-/// caller can commit it.
 pub fn delete_route(
     roots: &LibraryRoots,
     id: &str,
@@ -278,9 +249,6 @@ mod tests {
     const POST_RELEVANCE_ID: &str = "post-relevance";
     const SHIPPED: [&str; 3] = [GITHUB_MENTION_ID, AMBIENT_ID, POST_RELEVANCE_ID];
 
-    /// A workspace config dir synced from the packs this repository ships, so
-    /// the routes under test are the real shipped files as the pack sync
-    /// materializes them, not a copy that could drift.
     fn synced_workspace(root: &Path) -> PathBuf {
         crate::config::secrets::mock_keychain::install();
         let src_tauri = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -348,10 +316,6 @@ mod tests {
         assert!(!post_relevance.is_project_scoped());
     }
 
-    /// A project that kept its own copy of a route the core pack retired now
-    /// names a fact source that no longer exists. That copy is reported as an
-    /// invalid route, naming the unknown source, and the shipped routes beside
-    /// it still load.
     #[test]
     fn a_project_copy_of_a_retired_route_naming_a_retired_fact_loads_as_invalid() {
         let temp = tempdir().unwrap();
@@ -379,8 +343,6 @@ mod tests {
         }
     }
 
-    /// Deleting a shipped route records its removal from the pack, and the
-    /// removal holds across the next sync.
     #[test]
     fn deleting_a_shipped_route_survives_the_next_pack_sync() {
         let temp = tempdir().unwrap();
@@ -407,9 +369,6 @@ mod tests {
             .is_some());
     }
 
-    /// The one route that existed before routes were graphs is a file on disk
-    /// somewhere, so the loader has to read it — and hand back the graph it
-    /// means, not a second shape the rest of the system would have to know.
     #[test]
     fn a_route_file_in_the_older_linear_form_loads_as_a_graph() {
         let temp = tempdir().unwrap();

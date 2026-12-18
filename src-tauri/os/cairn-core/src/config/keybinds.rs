@@ -1,5 +1,3 @@
-//! Validated, versioned keybind customization persistence.
-
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -99,7 +97,6 @@ pub type KeySequence = Vec<KeyStroke>;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeybindCustomization {
     pub action: String,
-    /// An empty sequence disables the action.
     #[serde(default)]
     pub sequence: KeySequence,
     #[serde(skip_serializing_if = "Option::is_none")]

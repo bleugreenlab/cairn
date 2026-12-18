@@ -1,10 +1,3 @@
-//! Bounded, single-flight OS keychain reads, without a completed-value cache.
-//!
-//! Timed-out or invalidated reads retain their dedicated OS thread and admission
-//! slot until the backend returns. Neither OS prompts nor durable health writes
-//! occupy Tokio's blocking pool. The notification center reports degradation
-//! from a coalescing, file-backed workspace hold.
-
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
@@ -50,8 +43,6 @@ struct HealthRecord {
 #[derive(Default)]
 struct State {
     flights: HashMap<Key, Arc<Flight>>,
-    // Never persisted. An unrelated healthy credential cannot clear a backend
-    // error; that key must be successfully read again in this process.
     failed_keys: HashSet<Key>,
     persistence_failed: bool,
     health: Option<HealthRecord>,
@@ -108,7 +99,6 @@ impl ReadService {
         let (send, recv) = mpsc::sync_channel(1);
         let writer_state = self.state.clone();
         let path = path.clone();
-        // At most one coalescing health writer, independent of backend reads.
         match std::thread::Builder::new()
             .name("keychain-read-health".into())
             .spawn(move || health_writer(path, writer_state, recv))
@@ -138,8 +128,6 @@ impl ReadService {
         format!("Keychain unavailable: {reason}. {GUIDANCE}")
     }
 
-    // Admission and health change together, so a racing timeout cannot publish
-    // degradation after completion has already published recovery.
     fn health(&self, state: &mut State, failure: Option<&str>) {
         let before = state.health.clone();
         let persistence_before = state.persistence_failed;
@@ -174,7 +162,6 @@ impl ReadService {
                 }
             }
         }
-        // Retry startup even when the health record itself did not change.
         self.queue_health(state);
         if state.health == before && state.persistence_failed == persistence_before {
             return;
@@ -204,7 +191,6 @@ impl ReadService {
         let flight = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                // Join existing work before considering the global admission cap.
                 if let Some(flight) = state.flights.get(&key) {
                     break flight.clone();
                 }
@@ -226,7 +212,6 @@ impl ReadService {
                         .0;
                     continue;
                 }
-                // Admission waiting and the OS read share one caller deadline.
                 if Instant::now() >= deadline {
                     return Err(Self::unavailable(TIMEOUT_REASON));
                 }
@@ -308,7 +293,6 @@ impl ReadService {
         let mut invalidated = false;
         for ((candidate_service, account), flight) in &state.flights {
             if candidate_service == service && matches(account) {
-                // Synchronize the predicate and wake to prevent lost wakeups.
                 let _result = flight.result.lock().unwrap_or_else(|e| e.into_inner());
                 flight.invalidated.store(true, Ordering::Release);
                 flight.ready.notify_all();
@@ -362,8 +346,6 @@ fn health_writer(path: PathBuf, state: Arc<Mutex<State>>, updates: mpsc::Receive
             if !failed {
                 break;
             }
-            // Keep the latest state dirty until durable. New transitions wake
-            // retries immediately; closing the channel terminates the worker.
             match updates.recv_timeout(backoff) {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -405,8 +387,7 @@ fn backend_error(error: keyring::Error) -> String {
         keyring::Error::PlatformFailure(_) => "the platform keychain operation failed",
         _ => "the keychain backend read failed",
     };
-    // In particular, BadEncoding can contain secret bytes. Never format the
-    // backend error itself into a response, log, or durable health record.
+    // WHY: The keychain backend's BadEncoding error can contain secret bytes.
     ReadService::unavailable(reason)
 }
 
@@ -421,20 +402,14 @@ fn global() -> &'static Arc<ReadService> {
     })
 }
 
-/// Read with at most four active backend requests process-wide. Admission and
-/// backend waiting share a three-second deadline. Only an absent entry returns
-/// `Ok(None)`; timeout neither cancels the OS call nor frees its slot.
 pub fn read(service: &str, account: &str) -> ReadResult {
     global().read(service, account)
 }
 
-/// Prevent an active pre-mutation read from serving a stale value to new callers.
-/// The invalidated OS read still occupies its slot until it finishes.
 pub(crate) fn invalidate(service: &str, account: &str) {
     global().invalidate_matching(service, |candidate| candidate == account);
 }
 
-/// Invalidate active reads in an account namespace, without releasing their slots.
 pub(crate) fn invalidate_prefix(service: &str, prefix: &str) {
     global().invalidate_matching(service, |candidate| candidate.starts_with(prefix));
 }
@@ -469,7 +444,6 @@ impl HoldSource for HealthSource {
             expected_release: Some(ExpectedRelease::Text(
                 "After keychain access succeeds".into(),
             )),
-            // The remedy is the operator's, in the desktop: nothing to override.
             override_label: None,
             source_uri: None,
             opened_at: record.opened_at,
@@ -482,8 +456,6 @@ impl HoldSource for HealthSource {
     }
 }
 
-/// Register this source with the notification center. Health transitions emit
-/// its existing `operator_holds` invalidation frame, without credential names.
 pub fn health_source(emitter: Arc<dyn EventEmitter>) -> Arc<dyn HoldSource> {
     global()
         .state
@@ -676,7 +648,6 @@ mod tests {
         assert_eq!(mock_keychain::read_count(&service, "overflow"), 0);
         short_read(&reader, &service, "0").unwrap_err();
         assert_eq!(mock_keychain::read_count(&service, "0"), 1);
-        // Admission waiters wake when one OS request finally answers.
         let admitted_reader = reader.clone();
         let admitted_service = service.clone();
         let waiter =
@@ -789,7 +760,6 @@ mod tests {
         until(|| reader.state.lock().unwrap().persistence_failed);
         std::fs::remove_file(&parent).unwrap();
         std::fs::create_dir(&parent).unwrap();
-        // No caller wakes the writer: its retained dirty state retries itself.
         durable(&path, false);
         until(|| !reader.state.lock().unwrap().persistence_failed);
         drop(gate);
@@ -808,7 +778,6 @@ mod tests {
             released_at: None,
             reason: ReadService::unavailable(TIMEOUT_REASON),
         };
-        // Simulate a prior process with no live service or writer remaining.
         persist_health(&path, &seed).unwrap();
         let reader = ReadService::new(4, TEST_BOUND, Some(path.clone()));
         let source = HealthSource(reader.clone());

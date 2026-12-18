@@ -1,7 +1,3 @@
-//! Response definition file loading: `responses/<id>.md` in a project's
-//! `.cairn/`, the workspace, or an installed pack, resolved nearest-first
-//! through [`cairn_config::library`].
-
 use super::{id_from_path, ConfigResult};
 use crate::responses::{parse_definition, ResponseDefinition};
 use cairn_config::library::{
@@ -18,7 +14,6 @@ pub struct FileResponse {
     pub id: String,
     #[serde(flatten)]
     pub definition: ResponseDefinition,
-    /// The layer this response was read from, or the layer a new one is for.
     pub origin: Origin,
     pub file_path: PathBuf,
 }
@@ -29,10 +24,6 @@ impl FileResponse {
     }
 }
 
-/// A response's authority is what it spends: the models it completes within,
-/// the launch options over them, and how long it may run. Every field is named
-/// below, so a field added to a response does not compile until it is
-/// classified.
 impl LibraryItem for FileResponse {
     fn library_id(&self) -> &str {
         &self.id
@@ -46,18 +37,13 @@ impl LibraryItem for FileResponse {
             file_path: _,
         } = self;
         let crate::responses::ResponseDefinition {
-            // Prose.
             name: _,
             description: _,
             models,
             options,
-            // Retired keys: a definition naming one is refused when it loads,
-            // so they never select anything.
             tier: _,
             model: _,
             backend: _,
-            // The inputs it is filled from, the shape it answers in, worked
-            // examples, and the template: what is written, not what is spent.
             variables: _,
             output: _,
             timeout,
@@ -72,7 +58,6 @@ impl LibraryItem for FileResponse {
             let options: std::collections::BTreeMap<_, _> = options.iter().collect();
             fields.insert("options".into(), json!(options));
         }
-        // The default bound is no grant; only a longer or shorter one is.
         if *timeout != crate::responses::default_timeout() {
             fields.insert("timeoutSeconds".into(), json!(timeout.as_secs()));
         }
@@ -109,19 +94,14 @@ fn enumerate_responses(
         .collect())
 }
 
-/// Every response definition across the layers, with its origin and what it
-/// shadows.
 pub fn list_response_rows(roots: &LibraryRoots) -> Result<Vec<Listed<FileResponse>>, String> {
     roots.list(LibraryKind::Response, enumerate_responses)
 }
 
-/// The responses in force, one per name.
 pub fn list_responses(roots: &LibraryRoots) -> Result<Vec<ConfigResult<FileResponse>>, String> {
     Ok(library::active(list_response_rows(roots)?))
 }
 
-/// Resolve a response reference (an id or
-/// `cairn://packs/<pack>/responses/<id>`) nearest-first.
 pub fn resolve_response(
     roots: &LibraryRoots,
     reference: &str,
@@ -136,7 +116,6 @@ pub fn resolve_response(
     roots.resolve(LibraryKind::Response, &parsed, load_response_in)
 }
 
-/// Resolve response `id` in one layer only (see [`LibraryRoots::resolve_in`]).
 pub fn resolve_response_in(
     roots: &LibraryRoots,
     layer: &Origin,
@@ -153,10 +132,6 @@ pub fn get_response(roots: &LibraryRoots, id: &str) -> Result<Option<FileRespons
     }
 }
 
-/// Delete the response `id` resolves to, or the one in `layer` when named. A
-/// workspace or project definition is deleted outright; a pack's own response
-/// is recorded as removed from its pack. Returns the path that changed, so
-/// the caller can commit it.
 pub fn delete_response(
     roots: &LibraryRoots,
     id: &str,

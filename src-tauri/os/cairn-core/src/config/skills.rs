@@ -1,21 +1,3 @@
-//! Skill configuration file reading.
-//!
-//! Skills are directories with `SKILL.md` and optional supporting files.
-//! Follows the Agent Skills spec (agentskills.io).
-//!
-//! ```text
-//! skills/{name}/
-//!   SKILL.md          <- required (spec-compliant frontmatter)
-//!   scripts/          <- optional executable code
-//!   references/       <- optional documentation
-//!   assets/           <- optional static resources
-//!   .meta.json        <- Cairn-internal provenance
-//! ```
-//!
-//! One skill directory per layer (`skills/<id>/` in a project's `.cairn/`, the
-//! workspace, or an installed pack), resolved nearest-first through
-//! [`cairn_config::library`].
-
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -29,7 +11,6 @@ use crate::skills::{parse_skill_markdown, skill_to_markdown_spec, SkillExportDat
 
 use super::ConfigResult;
 
-/// Cairn-internal provenance metadata stored in `.meta.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SkillMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,7 +31,6 @@ pub struct SkillMeta {
     pub(crate) source_file: Option<String>,
 }
 
-/// Update parameters for `.meta.json` provenance.
 #[derive(Debug, Clone, Default)]
 pub struct SkillMetaUpdate {
     pub updated_by: Option<String>,
@@ -58,7 +38,6 @@ pub struct SkillMetaUpdate {
     pub source_run_id: Option<String>,
 }
 
-/// Skill loaded from a directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSkill {
@@ -69,11 +48,8 @@ pub struct FileSkill {
     pub allowed_tools: Option<Vec<String>>,
     #[serde(default)]
     pub bundles: Vec<String>,
-    /// The layer this skill was read from, or the layer a new one is for.
     pub origin: Origin,
-    /// Path to SKILL.md
     pub file_path: PathBuf,
-    /// Path to the skill directory
     pub dir_path: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<SkillMeta>,
@@ -91,9 +67,6 @@ impl FileSkill {
     }
 }
 
-/// A skill's authority: the tools it lets an agent use without asking, and
-/// the scripts it ships for an agent to run. Every field is named below, so a
-/// field added to `FileSkill` does not compile until it is classified.
 impl LibraryItem for FileSkill {
     fn library_id(&self) -> &str {
         &self.id
@@ -101,23 +74,16 @@ impl LibraryItem for FileSkill {
 
     fn authority(&self) -> Map<String, Value> {
         let FileSkill {
-            // The name resolution keys it by.
             id: _,
-            // Prose: `SKILL.md`'s frontmatter text and body.
             name: _,
             description: _,
             prompt: _,
             allowed_tools,
-            // Which bundled sets list it: catalog metadata.
             bundles: _,
             origin: _,
             file_path: _,
-            // Where the scripts below are read from.
             dir_path,
-            // Provenance: who wrote it and from which issue.
             meta: _,
-            // References and assets are documents the agent reads; the
-            // scripts directory is hashed below rather than flagged.
             has_references: _,
             has_scripts: _,
             has_assets: _,
@@ -131,7 +97,6 @@ impl LibraryItem for FileSkill {
             let hash = match cairn_packs::hash_tree(&scripts) {
                 Ok(cairn_packs::ContentHash::Present(hash)) => hash,
                 Ok(cairn_packs::ContentHash::Missing) => String::new(),
-                // An unreadable tree is shown as such rather than as no scripts.
                 Err(error) => format!("unreadable: {error}"),
             };
             fields.insert("scripts".into(), json!(hash));
@@ -140,8 +105,6 @@ impl LibraryItem for FileSkill {
     }
 }
 
-/// Local legacy files are recognized so project entries can explain the
-/// required migration. Pack contents are read only in their canonical layout.
 fn recognizes_legacy(origin: &Origin) -> bool {
     !matches!(origin, Origin::Pack { .. })
 }
@@ -188,7 +151,6 @@ fn enumerate_skills(
         }
     }
 
-    // Workspace legacy files migrate in place; project files load read-only.
     if recognizes_legacy(origin) {
         for entry in &entries {
             let path = entry.path();
@@ -229,15 +191,12 @@ fn enumerate_skills(
     Ok(results)
 }
 
-/// Every skill definition across the layers, with its origin and what it
-/// shadows.
 pub fn list_skill_rows(roots: &LibraryRoots) -> Result<Vec<Listed<FileSkill>>, String> {
     roots.list(LibraryKind::Skill, |dir, origin| {
         enumerate_skills(dir, origin)
     })
 }
 
-/// The skills in force, one per name.
 pub fn list_skills(roots: &LibraryRoots) -> Result<Vec<ConfigResult<FileSkill>>, String> {
     Ok(library::active(list_skill_rows(roots)?))
 }
@@ -251,9 +210,6 @@ fn resolve_with(
     resolve(&load)
 }
 
-/// Resolve a skill reference (a skill id or
-/// `cairn://packs/<pack>/skills/<id>`) nearest-first. Auto-migrates a legacy
-/// `.md` skill in the workspace on access. Project migrations require review.
 pub fn resolve_skill(
     roots: &LibraryRoots,
     reference: &str,
@@ -268,7 +224,6 @@ pub fn resolve_skill(
     resolve_with(|load| roots.resolve(LibraryKind::Skill, &parsed, load))
 }
 
-/// Resolve skill `id` in one layer only (see [`LibraryRoots::resolve_in`]).
 pub fn resolve_skill_in(
     roots: &LibraryRoots,
     layer: &Origin,
@@ -277,8 +232,6 @@ pub fn resolve_skill_in(
     resolve_with(|load| roots.resolve_in(LibraryKind::Skill, layer, id, load))
 }
 
-/// Skill `id` in one layer as it stands on disk, in force or not: what a
-/// write addressed to that layer edits (see [`LibraryRoots::find_in`]).
 pub fn find_skill_in(
     roots: &LibraryRoots,
     layer: &Origin,
@@ -287,7 +240,6 @@ pub fn find_skill_in(
     resolve_with(|load| roots.find_in(LibraryKind::Skill, layer, id, load))
 }
 
-/// The skill a reference resolves to, `None` when nothing defines it.
 pub fn get_skill(roots: &LibraryRoots, id: &str) -> Result<Option<FileSkill>, String> {
     match resolve_skill(roots, id) {
         Ok(resolved) => Ok(Some(resolved.item)),
@@ -296,10 +248,6 @@ pub fn get_skill(roots: &LibraryRoots, id: &str) -> Result<Option<FileSkill>, St
     }
 }
 
-/// Save a skill directory with spec-compliant SKILL.md into a definite layer:
-/// `layer`, or where the skill was read from when `None`. A pack's own skill
-/// is never written; saving one into the workspace or a project defines it
-/// there, in front of the pack's, carrying its package files with it.
 pub fn save_skill(
     roots: &LibraryRoots,
     skill: &FileSkill,
@@ -314,7 +262,6 @@ pub fn save_skill(
             pack,
         ));
     }
-    // Written back where it was read from unless a layer is named.
     let skill_dir = if layer.is_none() && !skill.dir_path.as_os_str().is_empty() {
         skill.dir_path.clone()
     } else {
@@ -356,8 +303,6 @@ fn write_meta(skill_dir: &Path, update: SkillMetaUpdate) -> Result<(), String> {
     std::fs::write(&meta_path, meta_json).map_err(|e| format!("Failed to write .meta.json: {}", e))
 }
 
-/// Render provenance from the addressed library tree without accessing disk.
-/// Invalid prior metadata is treated as absent, matching the metadata loader.
 pub fn render_skill_meta(source: Option<&str>, update: SkillMetaUpdate) -> Result<String, String> {
     let now = chrono::Utc::now().to_rfc3339();
     let mut meta = source
@@ -385,8 +330,6 @@ pub fn render_skill_meta(source: Option<&str>, update: SkillMetaUpdate) -> Resul
         .map_err(|e| format!("Failed to serialize .meta.json: {}", e))
 }
 
-/// Copy package subdirectories (scripts/, references/, assets/) from source to dest skill dir.
-/// Skips directories that don't exist in source. Overwrites files in dest.
 pub(crate) fn copy_skill_package(source_dir: &Path, dest_dir: &Path) -> Result<(), String> {
     for subdir in &["scripts", "references", "assets"] {
         let src = source_dir.join(subdir);
@@ -414,10 +357,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Delete the skill `id` resolves to, or the one in `layer` when named. A
-/// workspace or project skill's directory is deleted outright; a pack's own
-/// skill is recorded as removed from its pack. Returns the path that changed
-/// (`None` when nothing defined it).
 pub fn delete_skill(
     roots: &LibraryRoots,
     id: &str,
@@ -458,7 +397,6 @@ pub fn delete_skill(
     library::remove_definition(roots, LibraryKind::Skill, id, &origin, &dir).map(Some)
 }
 
-/// Migrate a single legacy skill file to directory format.
 fn migrate_legacy_skill(skills_dir: &Path, id: &str) -> Result<(), String> {
     let legacy_path = skills_dir.join(format!("{}.md", id));
     if !legacy_path.exists() {
@@ -572,13 +510,6 @@ mod tests {
         std::fs::write(dir.join("SKILL.md"), markdown).unwrap();
     }
 
-    /// Every skill shipped in-repo under `src-tauri/packs/<id>/skills/` is
-    /// copied into the workspace when its pack installs and then read as
-    /// `cairn://skills/<id>`. Guard that each shipped package parses. Verifying the shipped
-    /// file directly beats dogfooding through the running host, which serves a
-    /// stale binary and a stale synced copy. A pack SKILL.md is a workspace-level
-    /// file to rust-tests' related selection, so any change to one runs the full
-    /// suite, this test included.
     #[test]
     fn bundled_skills_load_and_include_workflows() {
         let src_tauri = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -790,17 +721,14 @@ mod tests {
         let sd = temp.path().join("skills");
         std::fs::create_dir_all(&sd).unwrap();
 
-        // A legacy .md file should be auto-migrated
         std::fs::write(
             sd.join("legacy.md"),
             "---\nname: Legacy\ndescription: Old\n---\n\nPrompt.",
         )
         .unwrap();
 
-        // A directory without SKILL.md should be skipped
         std::fs::create_dir_all(sd.join("empty-dir")).unwrap();
 
-        // A valid skill directory
         let valid = sd.join("valid-skill");
         write_skill_md(
             &valid,
@@ -808,7 +736,6 @@ mod tests {
         );
 
         let results = list_skills(&LibraryRoots::workspace(temp.path())).unwrap();
-        // Should have 2: the valid dir + the auto-migrated legacy
         assert_eq!(results.len(), 2);
         let mut ids: Vec<String> = results
             .iter()
@@ -820,7 +747,6 @@ mod tests {
         ids.sort();
         assert_eq!(ids, vec!["legacy", "valid-skill"]);
 
-        // legacy.md should be gone, replaced by legacy/SKILL.md
         assert!(!sd.join("legacy.md").exists());
         assert!(sd.join("legacy/SKILL.md").exists());
     }
@@ -830,14 +756,12 @@ mod tests {
         let temp = tempdir().unwrap();
         let cfg = temp.path();
 
-        // Create workspace skill
         let ws_dir = cfg.join("skills/my-skill");
         write_skill_md(
             &ws_dir,
             "---\nname: my-skill\ndescription: WS\n---\n\nWS prompt.",
         );
 
-        // Create project skill with same ID
         let proj = temp.path().join("project");
         let proj_dir = proj.join(".cairn/skills/my-skill");
         write_skill_md(
@@ -845,10 +769,8 @@ mod tests {
             "---\nname: my-skill\ndescription: Proj\n---\n\nProj prompt.",
         );
 
-        // Delete with project_path — should remove project version
         delete_skill(&crate::config::trusted_roots(cfg, &proj), "my-skill", None).unwrap();
 
-        // Project version gone, workspace version intact
         assert!(!proj_dir.exists());
         assert!(ws_dir.exists());
     }
@@ -858,14 +780,12 @@ mod tests {
         let temp = tempdir().unwrap();
         let cfg = temp.path();
 
-        // Create workspace skill
         let ws_dir = cfg.join("skills/my-skill");
         write_skill_md(
             &ws_dir,
             "---\nname: my-skill\ndescription: Workspace version\n---\n\nWS.",
         );
 
-        // Create project skill
         let proj = temp.path().join("project");
         let proj_dir = proj.join(".cairn/skills/my-skill");
         write_skill_md(
@@ -898,7 +818,6 @@ mod tests {
 
         let m: SkillMeta =
             serde_json::from_str(&std::fs::read_to_string(d.join(".meta.json")).unwrap()).unwrap();
-        // On new meta, created_by should be set from updated_by
         assert_eq!(m.created_by, Some("builder-1".into()));
         assert_eq!(m.updated_by, Some("builder-1".into()));
         assert!(m.created_at.is_some());
@@ -971,7 +890,6 @@ mod tests {
         .unwrap();
         commit_all(&project, "seed legacy skill");
 
-        // Both resolution and listing expose the migration without writing it.
         let roots = LibraryRoots::workspace(&config_dir).with_project(
             cairn_config::library::test_support::project(
                 &project,

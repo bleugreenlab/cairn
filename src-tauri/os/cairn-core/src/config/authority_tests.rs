@@ -1,12 +1,3 @@
-//! The authority projection of every library kind, field by field: a change to
-//! each field the projection takes changes what the operator is shown the
-//! definition grants, and a change to prose does not.
-//!
-//! Which fields are taken is decided in each kind's `LibraryItem::authority`,
-//! which names every field of the definition type so that a new field does not
-//! compile until it is classified there. This table is the behavioural half:
-//! it reads real definition files through the real loaders.
-
 use std::path::Path;
 
 use super::library::{self, LibraryKind, LibraryRoots, ProjectTrust};
@@ -14,8 +5,6 @@ use super::project_definitions;
 
 type Files = Vec<(&'static str, String)>;
 
-/// `name`'s authority projection when the project holds `files` under its
-/// `.cairn/`, or why it could not be read.
 fn authority(
     kind: LibraryKind,
     name: &str,
@@ -44,7 +33,6 @@ fn authority(
         .ok_or_else(|| definition.error.unwrap_or_else(|| "no authority".into()))
 }
 
-/// `base` with `path`'s text edited by replacing `from` with `to`.
 fn edit(base: &Files, path: &str, from: &str, to: &str) -> Files {
     base.iter()
         .map(|(rel, body)| {
@@ -58,7 +46,6 @@ fn edit(base: &Files, path: &str, from: &str, to: &str) -> Files {
         .collect()
 }
 
-/// `base` with one more file.
 fn plus(base: &Files, path: &'static str, body: &str) -> Files {
     let mut files = base.clone();
     files.push((path, body.to_string()));
@@ -121,8 +108,6 @@ fn agent_authority_fields_change_the_projection_and_prose_does_not() {
             ("prompt", edit(&base, P, "\nHelp.", "\nHelp kindly.")),
             ("name", edit(&base, P, "name: helper", "name: Helper")),
             ("icon", add("icon: star")),
-            // Retired keys an older or imported file still carries grant
-            // nothing: every agent holds exactly read, write and run.
             ("tools", edit(&base, P, "tools: Read", "tools: Read, Bash")),
             ("disallowedTools", add("disallowedTools: [Bash]")),
         ],

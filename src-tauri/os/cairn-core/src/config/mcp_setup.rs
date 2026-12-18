@@ -1,31 +1,7 @@
-//! The stdio MCP attachment: how a locally spawned agent reaches Cairn through
-//! `cairn-cmd mcp`.
-
 use std::collections::BTreeMap;
 
 use cairn_models::session::mcp::McpServer;
 
-/// The stdio attachment for one run: the agent's CLI launches `cairn-cmd mcp`,
-/// which calls back to `/api/mcp` on this machine's loopback.
-///
-/// Built per run and passed inline (Claude's `--mcp-config <json>`, Codex's
-/// `-c`), never shared on disk. A shared config file raced under concurrent
-/// session starts: the run-specific `CAIRN_HOME_URI` was overwritten by the last
-/// writer, so parallel agents (e.g. sibling delegated tasks) all resolved
-/// `cairn:~` to the same node.
-///
-/// The child's environment carries:
-/// - `CAIRN_CALLBACK_URL`: the host HTTP port serving `/api/mcp` (the runner
-///   transport port locally, or the server port in headless deployments).
-/// - `CAIRN_ENV` ("dev"/"prod"), always, so the child (built `--release`)
-///   resolves the same Cairn home as the host that spawned it rather than
-///   keying on its own build profile.
-/// - `CAIRN_LOG_LEVEL`, so the child's `logging::init` matches the app's
-///   file-log verbosity.
-/// - `CAIRN_HOME_URI`, when given, the run's home node.
-/// - `CAIRN_HOME`, when given, so the child resolves the instance's home
-///   directory (and its on-disk MCP secret) on the disk-fallback path rather
-///   than the base `~/.cairn[-dev]`.
 pub(crate) fn stdio_attachment(
     mcp_binary_path: &str,
     callback_port: u16,
@@ -51,10 +27,6 @@ pub(crate) fn stdio_attachment(
     McpServer::cairn_stdio(mcp_binary_path, env)
 }
 
-/// The stdio attachment for a process this runner spawns: [`stdio_attachment`]
-/// for this runner's port, home and log level, and on macOS and Linux its
-/// lineage callback socket in `CAIRN_CALLBACK_SOCKET`, which `cairn-cmd`
-/// calls instead of the port, presenting no credential.
 pub(crate) fn runner_stdio_attachment(
     orch: &crate::orchestrator::Orchestrator,
     home_uri: Option<&str>,
@@ -91,8 +63,6 @@ mod tests {
         serde_json::from_str(&cairn_servers(attachment).claude_mcp_config()).unwrap()
     }
 
-    /// The stdio entry Claude receives is exactly the one it has always
-    /// received, so moving to a typed attachment changed nothing on this path.
     #[test]
     fn the_stdio_claude_config_is_unchanged() {
         let attachment = stdio_attachment(

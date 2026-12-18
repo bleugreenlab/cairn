@@ -1,42 +1,3 @@
-//! OS keychain storage for external MCP server secrets.
-//!
-//! `${ENV_VAR}` interpolation in MCP server config (command/args/env/url/
-//! headers) resolves from the process environment, but a signed app launched
-//! from Finder/Dock inherits a minimal environment — so token references resolve
-//! to empty strings and token-bearing servers (remote APIs, Linear, …) fail.
-//!
-//! This module stores secret values in the OS keychain instead, keyed by
-//! `(scope, server, var)`, so they resolve at connect time regardless of how the
-//! app was launched. The connect-time expander (`McpServerConfig::expanded`)
-//! checks the keychain first, then falls back to the process environment.
-//!
-//! Values live in the keychain, never in `settings.yaml`. The settings file
-//! keeps the `${VAR}` reference; the secret behind it is stored here.
-//!
-//! ## Scoping
-//!
-//! The keychain service name embeds the dev/prod mode (`computer.cairn.mcp.dev`
-//! vs `.prod`) so a dev build and a prod build never read each other's secrets,
-//! mirroring the `~/.cairn-dev` vs `~/.cairn` home split. The account is
-//! `"{server}/{var}"` for workspace servers and
-//! `"project/{project_path}/{server}/{var}"` for project servers, so a same-named
-//! project server can authenticate to a different tenant/workspace.
-//!
-//! ## Credential witness
-//!
-//! Every mutation of a credential key's values (secrets and non-credential
-//! configuration values alike, since both feed `${VAR}` expansion) advances a
-//! witness kept in its own keychain service, so cached MCP catalogs can be bound
-//! to the exact credential state they were fetched under. A key's values live in
-//! many keychain entries and no single write can change them atomically, so the
-//! witness is a seqlock held under [`super::credential_witness`]'s mutation lock:
-//! `Stable(n)` becomes `Updating(n + 1)`, the values change, and `Stable(n + 2)`
-//! publishes them. A mutation that fails or dies part way leaves `Updating`,
-//! which no reader may cache under and no ordinary mutation may clear. Only an
-//! explicit user reconcile ([`reconcile_static_witness`]) does, by starting a
-//! newer generation. Deleting values never deletes the witness: its history is
-//! what keeps a deleted-then-recreated credential from reusing a generation.
-
 use cairn_packs::server_config::CredentialGeneration;
 use keyring::{Entry, Error};
 use serde::{Deserialize, Serialize};
@@ -44,26 +5,18 @@ use std::path::Path;
 
 use super::credential_witness::{self, CredentialMutationGuard};
 
-/// Build the keychain service name for the current dev/prod mode.
 fn service() -> String {
     format!("computer.cairn.mcp.{}", cairn_common::paths::env_str())
 }
 
-/// The keychain account for a `(server, var)` pair.
 fn account(server: &str, var: &str) -> String {
     format!("{server}/{var}")
 }
 
-/// The keychain account for a `(server, var)` pair whose value is **not** a
-/// credential. See [`set_config_value`].
 fn config_account(server: &str, var: &str) -> String {
     format!("config:{server}/{var}")
 }
 
-/// The server component used in keychain accounts for workspace or project MCP
-/// credentials. Workspace keys are intentionally unchanged for compatibility;
-/// project keys include the repo path so same-named servers in different
-/// projects can hold independent static secrets and OAuth tokens.
 pub fn credential_key(server: &str, project_path: Option<&Path>) -> String {
     match project_path {
         Some(path) => format!("project/{}/{server}", path.to_string_lossy()),
@@ -71,15 +24,6 @@ pub fn credential_key(server: &str, project_path: Option<&Path>) -> String {
     }
 }
 
-/// The credential key a pack-declared credential is stored under, making its
-/// account `pack:{pack}/{credential}/{var}`.
-///
-/// The `pack:` prefix keeps the pack namespace disjoint from MCP server
-/// accounts (`{server}/{var}`, `project/{path}/{server}/{var}`), the way
-/// `config:` keeps the configuration namespace apart: a pack named `project`
-/// could otherwise collide with a project-scoped server's key. Operator-owned
-/// credentials that belong to no pack take the reserved owner `workspace`,
-/// which no pack id may use.
 pub fn pack_credential_key(pack: &str, credential: &str) -> String {
     format!("pack:{pack}/{credential}")
 }
@@ -94,32 +38,6 @@ fn config_entry(server: &str, var: &str) -> Result<Entry, String> {
         .map_err(|e| format!("Failed to open keychain entry: {e}"))
 }
 
-/// Store (or replace) a **non-credential** value for `var` referenced by
-/// `server` — a path to something the user installed, supplied through the pack
-/// setup affordance.
-///
-/// # Why a second store rather than a second meaning for the first
-///
-/// The keychain is the only store a Finder- or Dock-launched app can read a
-/// user-supplied value from, so a pack server's executable path has to live
-/// here alongside real credentials. But the credential broker's declared-secret
-/// signal is "a value in the keychain is a secret, because a human typed it
-/// into a secret field" — and registering a resolved secret makes it a
-/// process-global scrub target for the life of the process, which *refuses*
-/// every model-authored write that mentions it. A user's MATLAB install path
-/// registered that way is an undiagnosable agent lockout.
-///
-/// The declaration therefore has to be durable and attached to the entry, not
-/// inferred from the value at read time. Two things go wrong with inference:
-/// it silently reclassifies values stored through the ordinary secret field
-/// that happen to look like whatever it is sniffing for, and — because
-/// registration is process-lifetime and cannot be undone — one resolution taken
-/// while the filesystem disagreed would poison the value for the rest of the
-/// process, even after the world caught up.
-///
-/// So the account namespace carries the declaration: written here, it is
-/// configuration, always, on every read, forever. See
-/// [`crate::security::broker`].
 pub fn set_config_value(server: &str, var: &str, value: &str) -> Result<(), String> {
     mutate_values(server, || {
         config_entry(server, var)?
@@ -128,12 +46,10 @@ pub fn set_config_value(server: &str, var: &str, value: &str) -> Result<(), Stri
     })
 }
 
-/// Read the non-credential value for `var` referenced by `server`, if stored.
 pub fn get_config_value(server: &str, var: &str) -> Result<Option<String>, String> {
     super::keychain_read::read(&service(), &config_account(server, var))
 }
 
-/// Remove the stored non-credential value for `var` referenced by `server`.
 pub fn delete_config_value(server: &str, var: &str) -> Result<(), String> {
     mutate_values(server, || {
         match config_entry(server, var)?.delete_credential() {
@@ -143,7 +59,6 @@ pub fn delete_config_value(server: &str, var: &str) -> Result<(), String> {
     })
 }
 
-/// Store (or replace) the secret value for `var` referenced by `server`.
 pub fn set_secret(server: &str, var: &str, value: &str) -> Result<(), String> {
     mutate_values(server, || {
         entry(server, var)?
@@ -152,20 +67,14 @@ pub fn set_secret(server: &str, var: &str, value: &str) -> Result<(), String> {
     })
 }
 
-/// Read the secret value for `var` referenced by `server`, if one is stored.
-///
-/// Absence permits fallback; an unavailable keychain refuses resolution.
 pub fn get_secret(server: &str, var: &str) -> Result<Option<String>, String> {
     super::keychain_read::read(&service(), &account(server, var))
 }
 
-/// Whether a secret is stored, retaining a keychain availability failure.
 pub fn has_secret(server: &str, var: &str) -> Result<bool, String> {
     Ok(get_secret(server, var)?.is_some())
 }
 
-/// Remove the stored secret for `var` referenced by `server`. Succeeds when no
-/// secret exists, so callers can purge unconditionally.
 pub fn delete_secret(server: &str, var: &str) -> Result<(), String> {
     mutate_values(server, || match entry(server, var)?.delete_credential() {
         Ok(()) | Err(Error::NoEntry) => Ok(()),
@@ -173,9 +82,6 @@ pub fn delete_secret(server: &str, var: &str) -> Result<(), String> {
     })
 }
 
-/// Whether `var` resolves from a witnessed Cairn store rather than from the
-/// process environment. Environment values are not covered by the witness, so a
-/// server depending on one is never cached.
 pub fn has_witnessed_value(server: &str, var: &str) -> Result<bool, String> {
     Ok(get_secret(server, var)?.is_some() || get_config_value(server, var)?.is_some())
 }
@@ -219,20 +125,12 @@ impl WitnessRecord {
     }
 }
 
-/// What a reader may conclude about the static values behind a credential key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaticWitness {
-    /// No witness has been written yet: a new key, or values stored before
-    /// witnesses existed. Establish one under the lock before relying on it.
     Absent,
-    /// No mutation is in progress; catalogs may bind to this generation.
     Stable(CredentialGeneration),
-    /// A mutation began and did not commit, or is committing now. Nothing may be
-    /// cached, and only an explicit reconcile clears it.
     Updating(CredentialGeneration),
-    /// The stored witness is corrupt. Fail closed until explicit reconciliation.
     Corrupt(String),
-    /// The keychain could not be read. Fail closed without changing the witness.
     Unavailable(String),
 }
 
@@ -272,8 +170,6 @@ fn write_witness(
     result
 }
 
-/// The current witness for `server`'s static values, without taking the lock.
-/// A single keychain read is atomic, which is all a reader needs.
 pub fn static_witness(server: &str) -> StaticWitness {
     match read_witness(server) {
         RawWitness::Absent => StaticWitness::Absent,
@@ -288,11 +184,6 @@ pub fn static_witness(server: &str) -> StaticWitness {
     }
 }
 
-/// The current witness, creating a stable one under the lock if none exists.
-///
-/// Creating one changes no value; it only begins witnessing them. The fresh
-/// incarnation means no catalog recorded under an earlier, since-deleted
-/// witness can ever match it.
 pub fn establish_static_witness(server: &str) -> StaticWitness {
     match static_witness(server) {
         StaticWitness::Absent => {}
@@ -348,8 +239,6 @@ impl Drop for SecretReadMutation<'_> {
     }
 }
 
-/// Change `server`'s values under the witness protocol. A failure after the
-/// witness reads `Updating` leaves it there: the values may have changed.
 fn mutate_values(server: &str, change: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let guard = credential_witness::acquire()?;
     let _cache_change = SecretReadMutation::new(server);
@@ -400,20 +289,11 @@ fn mutate_values(server: &str, change: impl FnOnce() -> Result<(), String>) -> R
     )
 }
 
-/// Leave `server`'s witness as a crashed mutation would: `Updating`.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn interrupt_mutation_for_test(server: &str) {
     assert!(mutate_values(server, || Err("interrupted".into())).is_err());
 }
 
-/// The explicit user reconcile: accept the values currently stored for
-/// `server` as its credentials, and publish a generation newer than any
-/// catalog could be bound to.
-///
-/// This is the only path out of `Updating`. Nothing calls it automatically: a
-/// refetch cannot tell whether an interrupted change left the values as the
-/// user intended, only the user can. An unreadable witness is replaced with a
-/// fresh incarnation, which is equally unmatched by any recorded catalog.
 pub fn reconcile_static_witness(server: &str) -> Result<CredentialGeneration, String> {
     let guard = credential_witness::acquire()?;
     let _cache_change = SecretReadMutation::new(server);
@@ -438,14 +318,7 @@ pub fn reconcile_static_witness(server: &str) -> Result<CredentialGeneration, St
     Ok(next.generation())
 }
 
-// A persistent in-memory keychain backend for tests, shared across the whole
-// crate's test build. keyring's bundled `mock` builds a fresh, non-persistent
-// credential per `Entry::new`, so a value set through one handle is invisible to
-// the next. The secrets API opens a new `Entry` per call (matching the real
-// keychain, which persists), so tests need a backend that actually stores values
-// keyed by (service, account). `set_default_credential_builder` is process-wide
-// and effectively one-shot, so every module that needs a mock keychain must go
-// through this single installer rather than registering its own builder.
+// WHY: keyring's default mock does not share values between Entry handles; its builder is process-wide.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod mock_keychain {
     use keyring::credential::{Credential, CredentialApi, CredentialBuilder, CredentialBuilderApi};
@@ -471,14 +344,12 @@ pub mod mock_keychain {
         CONTROLS.get_or_init(|| Mutex::new(ReadControls::default()))
     }
 
-    /// A per-key backend read gate. Dropping it releases every blocked reader.
     pub struct ReadGate {
         pub key: String,
         pub gate: Arc<Gate>,
     }
 
     impl ReadGate {
-        /// Wait until at least `count` backend reads have entered this gate.
         pub fn wait_for_reads(&self, count: usize, timeout: Duration) -> bool {
             let state = self.gate.state.lock().unwrap();
             let (state, _) = self
@@ -509,7 +380,6 @@ pub mod mock_keychain {
         }
     }
 
-    /// Block reads for only this service/account; unrelated keys keep working.
     pub fn block_reads(service: &str, account: &str) -> ReadGate {
         install();
         let key = format!("{service}\u{0}{account}");
@@ -523,7 +393,6 @@ pub mod mock_keychain {
         ReadGate { key, gate }
     }
 
-    /// Number of backend reads of this service/account since installation.
     pub fn read_count(service: &str, account: &str) -> usize {
         controls()
             .lock()
@@ -609,9 +478,6 @@ pub mod mock_keychain {
         }
     }
 
-    /// Install the persistent in-memory backend once for the whole test process.
-    /// keyring stores the override in an `RwLock`, so this safely redirects every
-    /// subsequent `Entry::new` regardless of which module calls it first.
     pub fn install() {
         static INSTALLED: OnceLock<()> = OnceLock::new();
         INSTALLED.get_or_init(|| {
@@ -663,8 +529,6 @@ mod tests {
         let recreated = stable(server);
         set_config_value(server, "BIN", "/opt/tool").unwrap();
         let configured = stable(server);
-        // Same values as `first`, yet never the same witness: delete/recreate
-        // cannot bring an old catalog's generation back.
         for generation in [&deleted, &recreated, &configured] {
             assert_eq!(generation.incarnation, first.incarnation);
         }
@@ -689,8 +553,6 @@ mod tests {
         for writer in writers {
             writer.join().unwrap();
         }
-        // Each of the 80 mutations advanced by exactly two from the value it
-        // read under the lock. A lost or duplicated increment would come up short.
         assert_eq!(stable(server).counter, 160);
     }
 
@@ -704,7 +566,6 @@ mod tests {
         let StaticWitness::Updating(stuck) = static_witness(server) else {
             panic!("an interrupted mutation must leave the witness updating");
         };
-        // Ordinary mutations and witness establishment cannot clear it.
         assert!(set_secret(server, "TOKEN", "after").is_err());
         assert!(delete_secret(server, "TOKEN").is_err());
         assert_eq!(
@@ -730,7 +591,6 @@ mod tests {
             panic!("establishing an absent witness must yield a stable one");
         };
         assert_ne!(established.incarnation, original.incarnation);
-        // Establishing an existing witness changes nothing.
         assert_eq!(
             establish_static_witness(server),
             StaticWitness::Stable(established)
@@ -773,7 +633,6 @@ mod tests {
         .unwrap();
         drop(guard);
         assert!(set_secret(server, "TOKEN", "value").is_err());
-        // Refused before anything was written: still stable, value untouched.
         assert_eq!(stable(server).counter, u64::MAX - 1);
         assert_eq!(get_secret(server, "TOKEN").unwrap(), None);
     }

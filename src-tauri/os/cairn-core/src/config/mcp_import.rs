@@ -1,23 +1,9 @@
-//! Import external MCP server definitions from other CLIs' config files.
-//!
-//! Both Claude Code (`~/.claude.json`, JSON) and Codex (`~/.codex/config.toml`,
-//! TOML) declare MCP servers in a shape close to Cairn's [`McpServerConfig`].
-//! These parsers map both into [`McpServerConfig`] so a user can import servers
-//! they have already configured elsewhere instead of re-entering them.
-//!
-//! Parsing is deliberately tolerant: a missing or malformed file yields an
-//! empty map, and a single malformed server entry is skipped rather than
-//! failing the whole import.
-
 use std::collections::HashMap;
 
 use serde::Deserialize;
 
 use super::mcp_servers::McpServerConfig;
 
-/// Raw server entry as written by Claude Code / Codex. Captures the union of
-/// stdio and remote fields; unknown fields (e.g. Codex's `env_vars`,
-/// `startup_timeout_ms`, or Claude's per-entry metadata) are ignored.
 #[derive(Debug, Deserialize)]
 struct RawImportedServer {
     #[serde(rename = "type")]
@@ -33,9 +19,6 @@ struct RawImportedServer {
 }
 
 impl RawImportedServer {
-    /// Map an external entry into Cairn's `McpServerConfig`. Honors an explicit
-    /// `type`; otherwise infers a remote transport from a `url` with no
-    /// `command`, and falls back to `stdio`. Imported servers are enabled.
     fn into_config(self) -> McpServerConfig {
         let transport = self.transport.unwrap_or_else(|| {
             if self.url.is_some() && self.command.is_none() {
@@ -52,14 +35,7 @@ impl RawImportedServer {
             url: self.url,
             headers: self.headers,
             enabled: true,
-            // Imported servers carry no OAuth config; authorize it later in
-            // Settings if the remote endpoint requires it.
             oauth: None,
-            // An imported config has no declared-secret list: the source format
-            // has no such concept, and inventing one from the variable names
-            // would be the byte-level guessing the broker exists to avoid.
-            // Values entered through Settings land in the keychain, which is a
-            // declaration on its own.
             secrets: Vec::new(),
             cwd: None,
             service: None,
@@ -69,10 +45,6 @@ impl RawImportedServer {
     }
 }
 
-/// Parse the `mcpServers` block from a Claude Code `~/.claude.json` document.
-///
-/// Returns an empty map when the JSON is malformed or has no `mcpServers`
-/// object. Individual malformed entries are skipped.
 pub fn parse_claude_mcp_servers(content: &str) -> HashMap<String, McpServerConfig> {
     let Ok(root) = serde_json::from_str::<serde_json::Value>(content) else {
         return HashMap::new();
@@ -90,10 +62,6 @@ pub fn parse_claude_mcp_servers(content: &str) -> HashMap<String, McpServerConfi
         .collect()
 }
 
-/// Parse the `[mcp_servers.*]` tables from a Codex `config.toml` document.
-///
-/// Returns an empty map when the TOML is malformed or has no `mcp_servers`
-/// table. Individual malformed entries are skipped.
 pub fn parse_codex_mcp_servers(content: &str) -> HashMap<String, McpServerConfig> {
     let Ok(root) = toml::from_str::<toml::Value>(content) else {
         return HashMap::new();
@@ -152,8 +120,6 @@ mod tests {
 
     #[test]
     fn claude_skips_malformed_entry_but_keeps_others() {
-        // `args` as a string (not an array) makes that one entry invalid; the
-        // valid sibling still imports.
         let json = r#"{
           "mcpServers": {
             "good": { "command": "npx" },
@@ -194,7 +160,6 @@ url = "https://mcp.example.com/mcp"
         assert_eq!(pw.args, vec!["-y", "@playwright/mcp@latest"]);
         assert_eq!(pw.env.get("FOO").map(String::as_str), Some("bar"));
 
-        // A bare `url` with no command infers a remote transport.
         assert_eq!(servers["remote"].transport, "http");
         assert_eq!(
             servers["remote"].url.as_deref(),

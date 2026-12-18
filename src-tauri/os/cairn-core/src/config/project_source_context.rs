@@ -1,11 +1,3 @@
-//! Which configuration source a project reads, resolved from its database row.
-//!
-//! The row's `config_source` selects the source before any revision is chosen.
-//! A missing row, an unknown value, an unregistered checkout or a failed store
-//! lookup is an error: nothing here falls back to the checkout's `.cairn/`, so a
-//! Workspace project's planted in-tree configuration is never selected by
-//! accident. The checkout stays the code population root for both sources.
-
 use std::path::{Path, PathBuf};
 
 use cairn_config::project_source::{ConfigSourceKind, ProjectConfigSource};
@@ -14,36 +6,27 @@ use cairn_workflow::advancement::{ProjectDefaultBranchRow, ProjectDefaultBranche
 use cairn_core_base::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// One project's selected configuration source: the checkout, and for a
-/// Workspace project the store snapshot pinned when the context was loaded.
-/// Every read through one context sees that one snapshot.
 #[derive(Debug, Clone)]
 pub struct ProjectSourceContext {
     pub project_id: String,
-    /// The renameable key, read in the same lookup, for library identity.
     pub project_key: String,
     pub checkout: PathBuf,
     pub workspace: Option<WorkspaceSnapshot>,
 }
 
 impl ProjectSourceContext {
-    /// Resolve against the canonical Cairn home.
     pub async fn load(db: &LocalDb, project_id: &str) -> Result<Self, String> {
         Self::load_in(db, &cairn_common::paths::cairn_home(), project_id).await
     }
 
-    /// [`Self::load`] for synchronous callers.
     pub fn load_blocking(db: &LocalDb, project_id: &str) -> Result<Self, String> {
         cairn_core_base::storage::run_db_blocking(|| Self::load(db, project_id))
     }
 
-    /// [`Self::load_in`] for synchronous callers.
     pub fn load_in_blocking(db: &LocalDb, home: &Path, project_id: &str) -> Result<Self, String> {
         cairn_core_base::storage::run_db_blocking(|| Self::load_in(db, home, project_id))
     }
 
-    /// Resolve against an explicit Cairn home, for callers (and tests) that
-    /// already hold the one they run under.
     pub async fn load_in(db: &LocalDb, home: &Path, project_id: &str) -> Result<Self, String> {
         let (project_key, repo_path, source) = db
             .query_opt(
@@ -59,7 +42,6 @@ impl ProjectSourceContext {
         Self::from_row(home, project_id, project_key, repo_path, &source).await
     }
 
-    /// Reconstruct immutable check configuration without consulting Workspace HEAD.
     pub async fn load_at_revision(
         db: &LocalDb,
         home: &Path,
@@ -108,8 +90,6 @@ impl ProjectSourceContext {
         })
     }
 
-    /// Select the source from a `projects` row the caller already read, for a
-    /// caller inside a write transaction that must not read the row again.
     pub async fn from_row(
         home: &Path,
         project_id: &str,
@@ -165,8 +145,6 @@ impl ProjectSourceContext {
         self.source_for_checkout(&self.checkout)
     }
 
-    /// Keep a caller's existing live-checkout semantics after selecting the row's
-    /// source. A Workspace project still uses its pinned store, never this path.
     pub fn source_for_checkout<'a>(&'a self, checkout: &'a Path) -> ProjectConfigSource<'a> {
         match &self.workspace {
             Some(snapshot) => ProjectConfigSource::Workspace { snapshot },
@@ -175,9 +153,6 @@ impl ProjectSourceContext {
     }
 }
 
-/// The workflow engine's project default-branch resolution: the row's selected
-/// source (the live checkout for InTree, the store's current HEAD for
-/// Workspace) over the stored column.
 pub struct SourceDefaultBranches {
     home: PathBuf,
 }
@@ -198,9 +173,6 @@ impl ProjectDefaultBranches for SourceDefaultBranches {
     ) -> Result<String, String> {
         let kind = ConfigSourceKind::parse(project.config_source)
             .map_err(|error| format!("project {}: {error}", project.project_id))?;
-        // An InTree project with no checkout here has no configuration to
-        // read, so its stored column is the default. A Workspace project's
-        // store is never bypassed this way: `from_row` refuses it.
         if kind == ConfigSourceKind::InTree && project.checkout.trim().is_empty() {
             return Ok(crate::config::project_settings::effective_default_branch(
                 None,
@@ -294,7 +266,6 @@ mod tests {
         )
         .await;
         ProjectConfigStore::initialize(home.path(), "stable-id", &creator()).unwrap();
-        // The key is renameable; the store is keyed by id and must not follow it.
         db.execute(
             "UPDATE projects SET key = 'renamed' WHERE id = 'stable-id'",
             (),
@@ -333,7 +304,6 @@ mod tests {
                 }],
             )
             .unwrap();
-        // Views are disposable, but their retained store commits are not.
         std::fs::remove_dir_all(snapshot.definitions_root()).unwrap();
         let recovered =
             ProjectSourceContext::load_at_revision(&db, home.path(), "stable-id", &revision)

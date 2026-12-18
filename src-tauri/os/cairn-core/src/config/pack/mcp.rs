@@ -1,24 +1,5 @@
-//! Pack credential storage belongs to the runner.
 pub use cairn_packs::mcp::*;
 use std::path::Path;
-/// Store the value a gated pack server's `${VAR}` is waiting for.
-///
-/// One entry point, because *where* the value is written is its security
-/// declaration and that decision must not be made twice. The providing pack's
-/// `setup` block names the kind, so the routing is the pack author's stated
-/// intent resolved here rather than a claim carried in from the caller.
-///
-/// Only a variable an installed pack's server actually references can be set
-/// this way. A user-authored server in `settings.yaml` is never gated and has
-/// its own editor; letting this reach one would be a second way to configure
-/// the same thing with different semantics.
-///
-/// A `path` value must be absolute. That is a boundary check on shape, not on
-/// filesystem state — the executable may legitimately not be installed yet, and
-/// the declaration has to mean the same thing before and after it appears. It
-/// is also what keeps a pack from routing a credential into the unprotected
-/// namespace by mislabelling its variable: whatever a manifest claims, only
-/// path-shaped values can land there.
 pub fn store_pack_mcp_value(
     config_dir: &Path,
     server: &str,
@@ -50,9 +31,6 @@ pub fn store_pack_mcp_value(
                 ));
             }
             crate::config::secrets::set_config_value(&key, var, value)?;
-            // The two namespaces must never both answer for one variable: the
-            // secret one is read first, so a leftover there would shadow this
-            // write and resolve as a credential.
             crate::config::secrets::delete_secret(&key, var)?;
         }
         McpVarKind::Secret => {
@@ -74,7 +52,6 @@ mod tests {
                               setup:\n  \
                                 STORE_MATLAB_BIN:\n    \
                                   kind: path\n";
-    /// Install a pack in `config_dir` holding `mcp` as its MCP file.
     fn install_pack(config_dir: &Path, id: &str, mcp: &str) {
         let dir = config_dir.join("packs").join(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -89,11 +66,6 @@ mod tests {
         std::fs::write(dir.join("mcp.yaml"), mcp).unwrap();
     }
 
-    /// The declaration decides the store, and the store is what decides whether
-    /// the value is ever treated as a credential.
-    // These tests share `store-matlab`'s entries in the process-wide test
-    // keychain, so one test's stored value would otherwise race another's
-    // "nothing stored" assertion.
     #[test]
     #[serial_test::serial(store_matlab_keychain)]
     fn a_supplied_value_lands_in_the_namespace_its_declaration_names() {
@@ -116,8 +88,6 @@ mod tests {
         );
         assert!(!crate::config::secrets::has_secret("store-matlab", "STORE_MATLAB_BIN").unwrap());
 
-        // An undeclared variable defaults to secret, which is the safe way to
-        // be wrong: a value treated as a credential that isn't costs a mask.
         store_pack_mcp_value(
             ws.path(),
             "store-matlab",
@@ -133,20 +103,12 @@ mod tests {
         );
     }
 
-    /// Whatever a manifest claims, only path-shaped values can reach the
-    /// unprotected namespace — so mislabelling a variable cannot be used to
-    /// strip scrubbing from a token.
-    ///
-    /// Shape, not existence: the executable may legitimately not be installed
-    /// yet, and the declaration has to mean the same thing before and after it
-    /// appears.
     #[test]
     #[serial_test::serial(store_matlab_keychain)]
     fn a_path_variable_refuses_anything_that_is_not_a_path() {
         crate::config::secrets::mock_keychain::install();
         let ws = tempfile::tempdir().unwrap();
         install_pack(ws.path(), "matlab", MATLAB_PACK);
-        // Start from nothing stored, whatever an earlier test left behind.
         crate::config::secrets::delete_config_value("store-matlab", "STORE_MATLAB_BIN").unwrap();
 
         store_pack_mcp_value(
@@ -162,8 +124,6 @@ mod tests {
                 .is_none()
         );
 
-        // A path to something not yet installed is accepted: waiting for the
-        // download is the normal order of events.
         store_pack_mcp_value(
             ws.path(),
             "store-matlab",
@@ -173,9 +133,6 @@ mod tests {
         .expect("a path need not exist yet");
     }
 
-    /// The affordance reaches pack-supplied servers and their own variables,
-    /// and nothing else. A user-authored server is never gated and has its own
-    /// editor; a second way in would be a second set of semantics.
     #[test]
     fn only_a_pack_servers_own_variables_can_be_supplied_this_way() {
         crate::config::secrets::mock_keychain::install();
@@ -189,8 +146,6 @@ mod tests {
             .expect_err("the server does not reference that variable");
     }
 
-    /// Re-supplying a variable must not leave the previous answer behind in the
-    /// other namespace, where the secret-first read order would resurrect it.
     #[test]
     #[serial_test::serial(store_matlab_keychain)]
     fn re_supplying_a_variable_clears_the_other_namespace() {
@@ -198,8 +153,6 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         install_pack(ws.path(), "matlab", MATLAB_PACK);
 
-        // A stale secret under the same name — from an earlier install, or an
-        // earlier version of the pack that called this variable a secret.
         crate::config::secrets::set_secret("store-matlab", "STORE_MATLAB_BIN", "old-Zx91Qw82")
             .unwrap();
         store_pack_mcp_value(

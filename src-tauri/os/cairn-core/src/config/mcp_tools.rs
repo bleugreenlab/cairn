@@ -1,16 +1,3 @@
-//! Persisted, untrusted MCP catalogs. Only `verify_catalog` exposes stored tools.
-//!
-//! A record is evidence of an authorized fetch, not authority to fetch or reuse.
-//! Callers read the credential witnesses before expanding any credential, fetch
-//! over a connection opened for that fetch alone, then re-read the witnesses and
-//! publish while holding the credential mutation lock ([`record_catalog`] takes
-//! the guard as proof). The lock never spans the network fetch, which may itself
-//! refresh credentials. A pooled connection can carry credentials expanded long
-//! before the witness was read, so no cacheable fetch reuses one.
-//! Local withdrawal is immediate. Server-side withdrawal is invisible until the
-//! next authorized refresh; a verified record is only an observation as of its
-//! fetched_at_ms timestamp, not a claim about the server's current catalog.
-
 use cairn_packs::server_config::{
     fingerprint_catalog_binding, CatalogBinding, CATALOG_BINDING_VERSION,
     MCP_CONFIG_FINGERPRINT_ALGORITHM, MCP_CONFIG_FINGERPRINT_ENCODING_VERSION,
@@ -29,11 +16,8 @@ pub const DEFAULT_TTL_MS: u64 = 5 * 60 * 1_000;
 pub const MIN_TTL_MS: u64 = 5 * 60 * 1_000;
 pub const MAX_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 pub const MAX_CATALOG_TOOLS: usize = 256;
-/// Maximum compact JSON encoding of one complete record, not just its tools.
 pub const MAX_CATALOG_BYTES: usize = 256 * 1_024;
 
-/// Fetch provenance supplied by the authorized caller, never inferred on read.
-/// Authentication, audience, protocol, and policy provenance live in the binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CatalogOrigin {
@@ -41,7 +25,6 @@ pub struct CatalogOrigin {
     pub ownership_scope: String,
     pub owner: String,
     pub transport: String,
-    /// Non-secret endpoint or executable identity supplied by the caller.
     pub endpoint: String,
     pub protocol_version: String,
 }
@@ -57,26 +40,21 @@ pub struct CatalogRecord {
     pub content_hash: String,
     pub ttl_ms: u64,
     pub server_ttl_ms: Option<u64>,
-    /// An inert server hint: never consulted for identity, sharing, or authority.
     pub cache_scope: Option<String>,
     pub fetched_at_ms: u64,
     pub expires_at_ms: u64,
     pub withdrawn: Option<String>,
 }
 
-/// No rejection variant carries tool metadata, including legacy and corrupt data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogRejection {
     Missing,
     Unreadable,
-    BindingMismatch {
-        field: &'static str,
-    },
+    BindingMismatch { field: &'static str },
     ContentHashMismatch,
     Expired,
     Withdrawn,
     BoundsExceeded,
-    /// Authorized handlers may return this before opening the sidecar at all.
     CredentialUpdating,
 }
 
@@ -86,8 +64,6 @@ pub enum CatalogVerdict {
     Rejected(CatalogRejection),
 }
 
-/// Everything a request binds a catalog to that it can know before connecting:
-/// the binding without the protocol, which only a connection negotiates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogContext {
     pub ownership_scope: String,
@@ -99,7 +75,6 @@ pub struct CatalogContext {
 }
 
 impl CatalogContext {
-    /// The full binding for a catalog fetched under `protocol_version`.
     pub fn binding(&self, protocol_version: &str) -> CatalogBinding {
         CatalogBinding {
             binding_version: CATALOG_BINDING_VERSION,
@@ -116,11 +91,9 @@ impl CatalogContext {
     }
 }
 
-/// The scope a captured tool list belongs to, mirroring server resolution.
 #[derive(Debug, Clone, Copy)]
 pub enum ToolScope<'a> {
     Workspace,
-    /// The caller supplies the same canonical path used in the binding.
     Project(&'a Path),
 }
 
@@ -133,17 +106,12 @@ impl ToolScope<'_> {
     }
 }
 
-/// Raw record values preserve legacy and malformed entries during unrelated
-/// writes. There is deliberately no public raw-record or unverified-tool reader.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct McpToolStore {
     #[serde(default)]
     workspace: HashMap<String, Value>,
     #[serde(default)]
     projects: HashMap<String, HashMap<String, Value>>,
-    /// How many times each scoped server has been withdrawn. A capture that
-    /// began before a withdrawal must not publish after it, even if an
-    /// identical definition was re-added in between.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     withdrawals: HashMap<String, u64>,
 }
@@ -152,7 +120,6 @@ fn withdrawal_key(scope: ToolScope<'_>, server: &str) -> String {
     format!("{}\u{0}{server}", scope.identity())
 }
 
-/// The withdrawal count a capture reads before it fetches.
 pub fn withdrawal_epoch(
     config_dir: &Path,
     scope: ToolScope<'_>,
@@ -227,20 +194,29 @@ fn valid_binding(binding: &CatalogBinding, scope: ToolScope<'_>) -> bool {
         && binding.project_id.as_ref().is_none_or(|id| !id.is_empty())
         && (!matches!(scope, ToolScope::Project(_)) || binding.project_id.is_some())
         && (binding.owner == "user"
-            || binding.owner.strip_prefix("pack:").is_some_and(|id| !id.is_empty()))
+            || binding
+                .owner
+                .strip_prefix("pack:")
+                .is_some_and(|id| !id.is_empty()))
         && binding.config_identity.algorithm == MCP_CONFIG_FINGERPRINT_ALGORITHM
         && binding.config_identity.encoding_version == MCP_CONFIG_FINGERPRINT_ENCODING_VERSION
         && is_digest(&binding.config_identity.digest)
         && !binding.credential_key.is_empty()
-        // The caller's trusted negotiated witness determines supported versions.
         && !binding.protocol_version.is_empty()
         && binding.authorization_revision == cairn_common::authorization::AUTHORITY_MODEL_VERSION
         && binding.method == "tools/list"
-        && binding.credential_context.oauth.signed_in().is_none_or(|oauth| {
-            oauth.issuer.as_ref().is_some_and(|issuer| !issuer.is_empty())
-                && !oauth.resource.is_empty()
-                && !oauth.client_id.is_empty()
-        })
+        && binding
+            .credential_context
+            .oauth
+            .signed_in()
+            .is_none_or(|oauth| {
+                oauth
+                    .issuer
+                    .as_ref()
+                    .is_some_and(|issuer| !issuer.is_empty())
+                    && !oauth.resource.is_empty()
+                    && !oauth.client_id.is_empty()
+            })
 }
 
 fn valid_origin(
@@ -269,8 +245,6 @@ fn valid_origin(
             )
 }
 
-/// JSON object key order is not content identity. Canonicalize recursively even
-/// if serde_json is built with preserve_order by another workspace dependency.
 fn canonical_json(value: Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -311,23 +285,14 @@ fn bounded_value(record: &CatalogRecord) -> Result<Value, CatalogRejection> {
     Ok(value)
 }
 
-/// The witnesses read before expanding credentials and again after fetching,
-/// both completed with the protocol the fetch negotiated. They must agree.
 pub struct CatalogCapture<'a> {
     pub before: &'a CatalogBinding,
     pub after: &'a CatalogBinding,
     pub origin: CatalogOrigin,
     pub fetched_at_ms: u64,
-    /// [`withdrawal_epoch`] as read before the fetch began.
     pub withdrawal_epoch: u64,
 }
 
-/// Record an authorized, complete tools/list response. Refuses to overwrite an
-/// unreadable store; no synthetic provenance or legacy upgrade is performed.
-///
-/// The guard is the proof that `capture.after` was read under the same lock
-/// every credential mutation takes, so no mutation lands between that check
-/// and this write.
 pub fn record_catalog(
     _guard: &CredentialMutationGuard,
     config_dir: &Path,
@@ -379,8 +344,6 @@ pub fn record_catalog(
     Ok(record)
 }
 
-// Reject unrepresentable millisecond durations before clamping. Otherwise a
-// corrupt u64::MAX hint becomes an apparently valid, day-long cache entry.
 fn effective_ttl(server_ttl_ms: Option<u64>) -> Option<u64> {
     let ttl = server_ttl_ms.unwrap_or(DEFAULT_TTL_MS);
     i64::try_from(ttl).ok()?;
@@ -409,8 +372,6 @@ fn mismatched_field(actual: &CatalogBinding, expected: &CatalogBinding) -> &'sta
     }
 }
 
-/// `expected_for` maps the record's own protocol to the binding the current
-/// request expects under it, or `None` when that protocol is not acceptable.
 fn verify_value_with(
     value: &Value,
     scope: ToolScope<'_>,
@@ -418,7 +379,6 @@ fn verify_value_with(
     expected_for: impl Fn(&str) -> Option<CatalogBinding>,
     now_ms: u64,
 ) -> Result<CatalogRecord, CatalogRejection> {
-    // Enforce bounds before deserializing or hashing attacker-controlled tools.
     if serde_json::to_vec(value)
         .map_err(|_| CatalogRejection::Unreadable)?
         .len()
@@ -472,11 +432,6 @@ fn verify_value_with(
     Ok(record)
 }
 
-/// The only cached-content read API. The context must come from the current
-/// authorized request, never from the sidecar, and an unknown or updating
-/// credential witness must be rejected before one can be built. The record's
-/// protocol is accepted only if it is one this host can still negotiate.
-/// There is no workspace fallback when a project record is missing or rejected.
 pub fn verify_catalog(
     config_dir: &Path,
     scope: ToolScope<'_>,
@@ -512,19 +467,12 @@ pub fn verify_catalog(
     }
 }
 
-/// What Settings may show about a stored record: its provenance, never its tools.
-// Built once per Settings request and serialized straight out; boxing the
-// recorded variant would buy nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "state")]
 pub enum CatalogInspection {
     Missing,
-    /// Legacy, corrupt, or from another binding version. Never yields tools;
-    /// the next authorized read replaces it.
     Unreadable,
-    /// Structurally sound. Whether it verifies depends on the requesting run,
-    /// so this says nothing about whether an agent would be served it.
     #[serde(rename_all = "camelCase")]
     Recorded {
         origin: CatalogOrigin,
@@ -561,21 +509,11 @@ pub fn inspect_catalog(config_dir: &Path, scope: ToolScope<'_>, server: &str) ->
     }
 }
 
-/// Withdraw a scoped catalog. Local withdrawal is immediate.
 pub fn remove_server(config_dir: &Path, scope: ToolScope<'_>, server: &str) -> Result<(), String> {
     let guard = super::credential_witness::acquire()?;
     withdraw(&guard, config_dir, scope, server)
 }
 
-/// Remove a server: withdraw its catalog, then run `unregister` (the registry
-/// change), as one critical section under the credential mutation lock.
-///
-/// Withdrawal comes first. If it fails, nothing has changed and the removal
-/// can simply be retried; were the registry changed first, a retry would find
-/// no server to remove and the withdrawal obligation would be lost. If the
-/// registry change fails afterwards, the catalog is merely gone and the next
-/// read refetches. Holding the lock across both means no capture can publish
-/// between them, since publication takes the same lock.
 pub fn withdraw_and_unregister(
     config_dir: &Path,
     scope: ToolScope<'_>,
@@ -593,8 +531,6 @@ fn withdraw(
     scope: ToolScope<'_>,
     server: &str,
 ) -> Result<(), String> {
-    // Advances the withdrawal count even when there is no row: a capture in
-    // flight has no row yet and must still be refused.
     let mut store = load(config_dir)?;
     match scope {
         ToolScope::Workspace => {
@@ -649,7 +585,6 @@ mod tests {
         }
     }
 
-    /// Verify against exactly `expected`, protocol included.
     fn verify_value(
         value: &Value,
         scope: ToolScope<'_>,
@@ -660,7 +595,6 @@ mod tests {
         verify_value_with(value, scope, server, |_| Some(expected.clone()), now_ms)
     }
 
-    /// The public path, with `expected`'s protocol as the only supported one.
     fn verify(
         config_dir: &Path,
         scope: ToolScope<'_>,
@@ -797,7 +731,6 @@ mod tests {
                 capture(&binding),
             );
             assert_eq!(result.is_ok(), expected.is_some(), "{hint:?}");
-            // Forge a row independently of the write path, including the old clamp bug.
             let ttl = hint.unwrap_or(DEFAULT_TTL_MS).min(MAX_TTL_MS);
             value["serverTtlMs"] = json!(hint);
             value["ttlMs"] = json!(ttl);
@@ -911,7 +844,6 @@ mod tests {
             );
             let mut forged = value.clone();
             forged["binding"] = serde_json::to_value(&changed).unwrap();
-            // A correct digest for the changed structure cannot match the current request.
             forged["bindingDigest"] = json!(fingerprint_catalog_binding(&changed));
             assert!(
                 verify_value(&forged, ToolScope::Workspace, SERVER, &binding, NOW).is_err(),
@@ -1268,7 +1200,6 @@ mod tests {
             verdict(&["2024-11-05", "2025-11-25"]),
             CatalogVerdict::Verified(_)
         ));
-        // Dropped support, or a host that cannot capture at all, never reuses it.
         for supported in [&["2024-11-05"][..], &[][..]] {
             assert!(matches!(
                 verdict(supported),
@@ -1308,8 +1239,6 @@ mod tests {
         let before = withdrawal_epoch(dir.path(), ToolScope::Workspace, SERVER).unwrap();
         assert_eq!(before, 0);
         remove_server(dir.path(), ToolScope::Workspace, SERVER).unwrap();
-        // Removing an absent row still counts: it is what refuses an in-flight
-        // capture that has no row yet.
         remove_server(dir.path(), ToolScope::Workspace, SERVER).unwrap();
         assert_eq!(
             withdrawal_epoch(dir.path(), ToolScope::Workspace, SERVER).unwrap(),
@@ -1330,7 +1259,6 @@ mod tests {
             inspect_catalog(dir.path(), ToolScope::Workspace, SERVER),
             CatalogInspection::Missing
         );
-        // Withdrawal counts are per scoped server.
         assert_eq!(
             withdrawal_epoch(dir.path(), ToolScope::Workspace, "other").unwrap(),
             0
@@ -1351,7 +1279,6 @@ mod tests {
     #[test]
     fn withdrawal_is_local_not_a_claim_of_remote_liveness() {
         let (dir, binding, mut value) = fixture(ToolScope::Workspace);
-        // No network observation occurs on verify: this remains an as-of record.
         assert!(matches!(
             verify(dir.path(), ToolScope::Workspace, SERVER, &binding, NOW),
             CatalogVerdict::Verified(_)

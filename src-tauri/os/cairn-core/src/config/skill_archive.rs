@@ -1,5 +1,3 @@
-//! Portable `.skill` ZIP transport for directory-based Agent Skills.
-
 use std::collections::HashSet;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path};
@@ -14,7 +12,6 @@ const MAX_UNCOMPRESSED_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_FILES: usize = 500;
 
-/// Validate a portable package-relative path shared by imports and installation.
 pub(crate) fn validate_portable_relative_path(path: &str) -> Result<(), String> {
     if path.is_empty() || path.contains('\0') {
         return Err("Package path is empty or contains a NUL byte".into());
@@ -52,7 +49,6 @@ fn ignored_metadata_path(path: &str) -> bool {
     super::pack::is_os_metadata_path(Path::new(path))
 }
 
-/// Parse a bounded `.skill` ZIP payload without extracting it to disk.
 pub(crate) fn parse_skill_archive(bytes: &[u8], filename: &str) -> Result<FetchedSkill, String> {
     if bytes.len() as u64 > MAX_COMPRESSED_BYTES {
         return Err(format!(
@@ -186,7 +182,6 @@ fn excluded_export_path(path: &str) -> bool {
         || path.ends_with(".swp")
 }
 
-/// Build a deterministic portable archive from an installed skill directory.
 pub(crate) fn build_skill_archive(skill_id: &str, skill_dir: &Path) -> Result<Vec<u8>, String> {
     validate_portable_relative_path(skill_id)?;
     if skill_id.contains('/') {
