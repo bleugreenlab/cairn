@@ -4319,13 +4319,15 @@ routeCallsViaOpenRouter: true
         assert!(band(&models, "lg").is_empty());
         assert_eq!(models.ladder.len(), 1);
 
-        let mut ladder = ModelsConfig::default();
-        ladder.pools = models.pools.clone();
-        ladder.ladder = vec![crate::allotment::Rung {
-            model: crate::allotment::parse_model_ref("codex/gpt-5.6-sol").unwrap(),
-            band: Some("sm".into()),
-            options: Default::default(),
-        }];
+        let mut ladder = ModelsConfig {
+            pools: models.pools.clone(),
+            ladder: vec![crate::allotment::Rung {
+                model: crate::allotment::parse_model_ref("codex/gpt-5.6-sol").unwrap(),
+                band: Some("sm".into()),
+                options: Default::default(),
+            }],
+            ..ModelsConfig::default()
+        };
         let grid = load_settings_file(temp.path()).unwrap().legacy_grid();
         assert!(ladder.place_provider(&grid.as_tiers(), "codex").is_empty());
         assert_eq!(band(&ladder, "sm"), ["codex/gpt-5.6-sol"]);

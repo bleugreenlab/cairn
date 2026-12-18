@@ -850,10 +850,12 @@ const COMMENTS_APPEND: &str =
 /// An append to an issue's `/comments` asks for a new comment, which is an
 /// append to the issue: the issue it means and the `Adjusted:` line saying so,
 /// or `None` for any other write.
+type BucketAttachment = (String, Option<cairn_common::bucket_place::BucketMode>);
+
 fn parse_bucket_attachments(
     payload: &serde_json::Value,
     detach: bool,
-) -> Result<Option<Vec<(String, Option<cairn_common::bucket_place::BucketMode>)>>, String> {
+) -> Result<Option<Vec<BucketAttachment>>, String> {
     let Some(value) = payload.get("buckets") else {
         return Ok(None);
     };
