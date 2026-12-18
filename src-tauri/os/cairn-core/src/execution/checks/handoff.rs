@@ -1,37 +1,3 @@
-//! The handoff cadence (`when: handoff`): the heaviest suites run when a
-//! builder hands its work off, not at every turn end.
-//!
-//! A handoff is a job whose node ships a pull request creating or refreshing
-//! its PR artifact. That write arms one wave: one check request per applicable
-//! handoff suite at the job's logical head at that moment, filed through the
-//! one request seam ([`requests::file_check_request`]) as a requested check,
-//! so it is queued, placed, answered from the ledger when its result key
-//! matches, re-armed after a restart and cancelled exactly as any request is.
-//! Nothing else arms it: no write wave, no turn-end wave, no base-advance
-//! replay. Main cadence runs a handoff suite only from its own `mainCadence`
-//! block.
-//!
-//! One handoff lane per (job, suite) is current. A handoff on a newer head
-//! cancels the open lane an earlier handoff filed for an older head. A lane
-//! that records anyway keeps its verdict on the head it ran on and is never
-//! delivered as the current one. Until a handoff, the node's `/checks` reads
-//! each handoff suite as `runs at handoff`; after a replay moves the head on,
-//! as `not checked since handoff at <sha>`. Neither holds a checks wait open
-//! or counts as a missing verdict.
-//!
-//! A base-advance replay owes the carried head its cheap lanes instead: every
-//! applicable write-cadence suite is filed at the carried head through the
-//! same seam, where a lane whose inputs the replay did not change is answered
-//! from the ledger without running.
-//!
-//! A handoff owes its head those lanes too, when nothing else will answer
-//! them: each applicable write lane the node's `/checks` reads as absent at
-//! the head is filed beside the handoff wave, with the carried cadence. The
-//! common cause is Cairn rebuilding itself after a main advance: the runner
-//! implementation identity is part of every input hash, so the verdicts a
-//! carry recorded under the previous build stop answering, and no commit
-//! follows to re-run a write lane.
-
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -44,20 +10,13 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::requests::{self, CheckRequestAnswer, CheckRequestRow, CheckRequestSpec, FiledRequest};
 
-/// The `cadence` a handoff lane's row is filed with.
 pub(crate) const HANDOFF: &str = "handoff";
-/// The `cadence` a write lane owed at a head no write wave answered is filed
-/// with: a carried head's, or a handed-off head's that reads it absent.
 pub(crate) const CARRIED: &str = "carried";
 
-/// The requester label a cadence's rows carry, `handoff:<node home>`: who the
-/// lane was filed for, for a reader. Nothing parses it; a row's cadence is its
-/// `cadence` column.
 fn requester_label(cadence: &str, home: &str) -> String {
     format!("{cadence}:{home}")
 }
 
-/// The node home a job's `/checks` hangs off.
 fn home_of(coords: &JobCoords) -> String {
     let checks = checks_uri_for_job(coords);
     checks
@@ -70,10 +29,6 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// The suites of cadence `when` a wave at a head files, in name order:
-/// those that apply to the head's change, or every one of them when
-/// applicability could not be read (a lane that selects nothing is cheap; a
-/// lane silently skipped is a missing verdict).
 fn suites_of(
     checks: &HashMap<String, CheckCommand>,
     when: CheckWhen,
@@ -90,7 +45,6 @@ fn suites_of(
     names
 }
 
-/// The handoff suites one handoff files.
 pub(crate) fn handoff_suites(
     checks: &HashMap<String, CheckCommand>,
     applicable: Option<&HashSet<String>>,
@@ -98,8 +52,6 @@ pub(crate) fn handoff_suites(
     suites_of(checks, CheckWhen::Handoff, applicable)
 }
 
-/// The lanes a base-advance replay owes its carried head: the applicable
-/// write-cadence suites, and never a handoff suite.
 pub(crate) fn carried_head_suites(
     checks: &HashMap<String, CheckCommand>,
     applicable: Option<&HashSet<String>>,
@@ -107,8 +59,6 @@ pub(crate) fn carried_head_suites(
     suites_of(checks, CheckWhen::Write, applicable)
 }
 
-/// Whether the job's recipe node feeds a `pr` node: the topology gate the
-/// review cadence uses (`node_ships_a_pr`).
 async fn job_ships_a_pr(db: &LocalDb, job_id: &str) -> Result<bool, String> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -133,18 +83,10 @@ async fn job_ships_a_pr(db: &LocalDb, job_id: &str) -> Result<bool, String> {
     .map_err(|error| error.to_string())
 }
 
-/// What arming a wave did.
 #[derive(Debug)]
 pub enum Armed {
-    /// The job's node ships no pull request, so nothing is armed.
     NotShipping,
-    /// The job's head could not be read; nothing was filed.
     NoHead(String),
-    /// The requests filed at `head`, the older-head lanes it cancelled, the
-    /// suites whose newest lane was already at `head`, and the suites whose
-    /// running older-head lane was kept because its inputs did not change.
-    /// `owed` is what a handoff filed beside its wave: the write lanes the
-    /// head read as absent ([`owed_write_lanes`]).
     Wave {
         head: String,
         filed: Vec<FiledRequest>,
@@ -156,7 +98,6 @@ pub enum Armed {
 }
 
 impl Armed {
-    /// One line for the log.
     pub fn summary(&self) -> String {
         match self {
             Self::NotShipping => "not armed: the node ships no pull request".into(),
@@ -191,14 +132,9 @@ impl Armed {
     }
 }
 
-/// A boxed `Send` future. Filing a request can prepare a managed branch,
-/// preparing one files its carried head's lanes, and those are requests
-/// again: naming the future's type here is what lets the compiler see that
-/// cycle as `Send` instead of failing to infer it.
+// WHY: The explicit Send bound breaks the inference cycle: filing can prepare a branch, which files its carried lanes.
 pub(crate) type SendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Arm the handoff wave for a job that just created or refreshed its PR
-/// artifact.
 pub fn arm_on_pr_artifact<'a>(
     orch: &'a Orchestrator,
     job_id: &'a str,
@@ -206,10 +142,6 @@ pub fn arm_on_pr_artifact<'a>(
     Box::pin(arm(orch, job_id, CheckWhen::Handoff, None))
 }
 
-/// Arm the handoff wave at a submitted head. A submission-gated job files its
-/// handoff lanes here, at the exact head Cairn observed published, never at
-/// whatever its branch reads when the artifact is written. Idempotent: a
-/// suite whose newest lane is already at the head files nothing.
 pub(crate) fn arm_at_submission<'a>(
     orch: &'a Orchestrator,
     job_id: &'a str,
@@ -218,8 +150,6 @@ pub(crate) fn arm_at_submission<'a>(
     Box::pin(arm(orch, job_id, CheckWhen::Handoff, Some(head)))
 }
 
-/// File the lanes a base-advance replay owes the head it carried the job's
-/// branch to. Handoff suites are not among them.
 pub(crate) fn file_carried_head_lanes<'a>(
     orch: &'a Orchestrator,
     job_id: &'a str,
@@ -290,8 +220,6 @@ async fn arm(
     if owed.is_empty() {
         return Ok(armed);
     }
-    // The projection found no answer at this head for each of these, so a
-    // lane recorded here earlier answers nothing current.
     if let Armed::Wave {
         filed, superseded, ..
     } = file_wave(
@@ -319,9 +247,6 @@ async fn arm(
     Ok(armed)
 }
 
-/// The write lanes a handoff owes its head: each applicable write lane that
-/// reads as absent, holding no answer from this build with no wave of its
-/// cadence in flight. Pure, so the selection is tested.
 pub(crate) fn owed_write_lanes(
     statuses: &[crate::execution::checks_status::NodeCheckStatus],
     cadence: crate::execution::checks_status::WaveCadence,
@@ -339,41 +264,24 @@ pub(crate) fn owed_write_lanes(
     names
 }
 
-/// Which of a suite's lanes already at the head stop a wave filing another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refile {
-    /// An open lane or a recorded one: the head has, or will have, its answer.
     Open,
-    /// Only an open lane. A caller that already knows the head holds no
-    /// current answer for the suite files again over a recorded lane, whose
-    /// verdict no longer answers (one an earlier Cairn build recorded).
     Recorded,
 }
 
-/// What a wave does for one suite.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SuitePlan<'a> {
-    /// The suite's newest lane is already at this head, open or recorded:
-    /// file nothing and cancel nothing (a PR-artifact patch that did not move
-    /// the head).
     AlreadyAtHead,
-    /// An open lane on an older head whose inputs for this suite did not
-    /// change since: it is kept, and its verdict answers this head by reuse.
-    /// Open lanes whose inputs did change are cancelled.
     Keep {
         running: &'a CheckRequestRow,
         supersede: Vec<&'a CheckRequestRow>,
     },
-    /// File a lane at this head, cancelling these open older-head lanes,
-    /// whose inputs changed.
-    File { supersede: Vec<&'a CheckRequestRow> },
+    File {
+        supersede: Vec<&'a CheckRequestRow>,
+    },
 }
 
-/// Decide one suite from the cadence's earlier rows for the job (newest
-/// first). `inputs_changed(commit)` answers whether the suite's inputs differ
-/// between `commit` and `head`; a lane on no resolved commit counts as changed.
-/// `refile` says whether a lane recorded at the head stops a new one.
-/// Pure, so each case is tested.
 pub(crate) fn plan_suite<'a>(
     rows: &'a [CheckRequestRow],
     suite: &str,
@@ -402,10 +310,6 @@ pub(crate) fn plan_suite<'a>(
     }
 }
 
-/// File the cadence's wave at `head`: per suite, nothing when its newest lane
-/// is already at `head`; otherwise one request at `head`, after cancelling the
-/// open lanes of older heads whose inputs for that suite changed. An open
-/// older lane whose inputs did not change is kept instead of restarted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn file_wave(
     orch: &Orchestrator,
@@ -418,8 +322,6 @@ pub(crate) async fn file_wave(
     refile: Refile,
 ) -> Result<Armed, String> {
     let earlier = requests::requests_of_cadence(db, job_id, cadence, 200).await?;
-    // Which suites' inputs changed between each open older head and this one,
-    // by the same impact and scope selection that decides applicability.
     let mut changed_since: HashMap<String, Option<HashSet<String>>> = HashMap::new();
     for row in earlier.iter().filter(|row| row.is_open()) {
         let Some(commit) = row.commit_sha.as_deref().filter(|commit| *commit != head) else {
@@ -477,8 +379,6 @@ pub(crate) async fn file_wave(
                             requester_job_id: Some(job_id.to_string()),
                             cadence: Some(cadence),
                             selection: requests::RequestedSelection::Related,
-                            // The handoff gate files its own checks for a
-                            // node that ships; paced work never reaches it.
                             paced_origin: false,
                         },
                     )
@@ -506,8 +406,6 @@ pub(crate) async fn file_wave(
     })
 }
 
-/// The handoff cadence's own lanes on a resolved PR end with it. Why any is
-/// still open, when one is: the census failed, or a cancellation did.
 pub(crate) async fn cancel_for_issue(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -539,15 +437,7 @@ pub(crate) async fn cancel_for_issue(
     }
 }
 
-// --- settlement --------------------------------------------------------------
-
-/// A settled handoff lane refreshes its node's `/checks`, and a verdict that
-/// is still the current one for its suite is delivered to the node under the
-/// changed-failing-set rule the turn-end notices use: it wakes only when what
-/// the node was last told about that suite changed.
-///
-/// Boxed, so every driver that settles a request does not carry the delivery's
-/// future inline.
+// WHY: Box delivery so request drivers do not carry its future state inline.
 pub(crate) fn on_settled<'a>(
     orch: &'a Orchestrator,
     row: &'a CheckRequestRow,
@@ -577,7 +467,6 @@ async fn deliver(
     let CheckRequestAnswer::Complete { result } = answer else {
         return Ok(());
     };
-    // Superseded, or not a verdict about the code: nothing for the node.
     if row.cancel_requested_by.is_some()
         || result.no_verdict.is_some()
         || result.placement_unmet.is_some()
@@ -614,8 +503,6 @@ async fn deliver(
     .map(|_| ())
 }
 
-/// The lane's verdict as a check outcome, with the per-test detail its ledger
-/// row holds, so the failing set is the one the notice compares.
 fn outcome_of(
     suite: &str,
     result: &crate::execution::checks::ManualConfiguredCheckResult,
@@ -643,27 +530,20 @@ fn outcome_of(
     }
 }
 
-// --- the node's `/checks` ------------------------------------------------------
-
-/// The newest handoff lane of one suite, as `/checks` reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandoffStanding {
     pub commit: Option<String>,
     pub open: bool,
     pub uri: String,
-    /// Its state while open, its answer once settled.
     pub words: String,
 }
 
-/// What `/checks` knows of a job's handoff lanes: the head it projects and
-/// the newest lane per suite.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HandoffLanes {
     pub head: String,
     pub latest: HashMap<String, HandoffStanding>,
 }
 
-/// The newest handoff lane per suite for the job.
 pub(crate) async fn handoff_lanes(
     db: &LocalDb,
     coords: &JobCoords,
@@ -694,8 +574,6 @@ pub(crate) async fn handoff_lanes(
     }
 }
 
-/// What a handoff suite with no verdict at the projected head says in place
-/// of one. Pure, so each state's words are tested.
 pub(crate) fn lane_notice(name: &str, standing: Option<&HandoffStanding>, head: &str) -> String {
     match standing {
         None => format!(

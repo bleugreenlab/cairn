@@ -1,6 +1,3 @@
-//! Write-check stack headroom. The colocated machine's passed-batch answer
-//! these tests grant is shared from `checks/requests.rs`' `testing` fixtures.
-
 pub(super) use super::requests::testing::passed_batch;
 use super::*;
 use crate::runs::branch::BranchResolution;
@@ -23,13 +20,6 @@ pub(super) fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> Stri
     git_stdout(repo, &["rev-parse", "HEAD"])
 }
 
-/// One `when: write` gate check on a sealed write, placed on an attached
-/// colocated executor that claims it and answers it passed. The wave is
-/// the product's own: [`await_write_check_wave`] spawning
-/// [`run_write_checks_after_seal_inner`], with ceilings far above anything
-/// the wave needs, so the call returns when the wave settles and never at
-/// a bound. The verdict is asserted by name, so a fixture that planned or
-/// placed nothing fails rather than passing for want of a deep path.
 #[test]
 #[serial_test::serial(jj)]
 fn a_write_check_submission_fits_in_half_a_default_stack() {
@@ -66,7 +56,7 @@ pub(crate) fn assert_state(name: &str, limit: usize, future: &impl std::future::
 
 #[test]
 fn fixture_future_stays_small() {
-    // Linux debug: 16,464 bytes with the entry and wave assertions in place.
+    // WHY: Linux debug measurement: 16,464 bytes with the entry and wave assertions.
     const FIXTURE_STATE: usize = 16_896;
     let home = tempfile::tempdir().unwrap();
     let path = home.path().to_path_buf();
@@ -79,7 +69,7 @@ fn fixture_future_stays_small() {
 
 #[inline(never)]
 fn check_driver_state(orch: &Orchestrator, run: &RunContext, cwd: &str, sealed: &BranchResolution) {
-    // Linux debug: 37,544 bytes for the raw driver; 88/96 for config entry.
+    // WHY: Linux debug measurements: 37,544 bytes for the driver and 88/96 for the config entries.
     const DRIVER_STATE: usize = 38 * 1024;
     const CONFIG_ENTRY_STATE: usize = 128;
     let (progress, _) = tokio::sync::watch::channel(WaveProgress::default());
@@ -241,7 +231,7 @@ async fn submission(
     let ticket = orch.late_write_checks.open("job", "tool-use");
     let ceiling = std::time::Duration::from_secs(600);
     check_driver_state(&orch, &run_context, &repo_path, &sealed_resolution);
-    // Linux debug: 3,080 bytes for the wave and 5,136 for the inline wait.
+    // WHY: Linux debug measurements: 3,080 bytes for the wave and 5,136 for the inline wait.
     const WAVE_STATE: usize = 3328;
     const INLINE_WAIT_STATE: usize = 5376;
     let wave = async move {

@@ -1,7 +1,3 @@
-/// Observation 96e4e69d-a1b9-44d3-86b6-cc6e08412e57's `output_tail`
-/// verbatim (tm/230, rust-test on bginf-sp1 at `b7ec03c0`): cargo fetching
-/// the private `tm-cards` dependency on a machine with no credential
-/// helper, which cargo words as a missing revision.
 pub(crate) const TM_230_TAIL: &str = "stderr:\n\
         fatal: could not read Username for 'https://github.com': No such device or address\n\
         fatal: could not read Username for 'https://github.com': No such device or address\n\
@@ -27,8 +23,6 @@ pub(crate) const TM_230_TAIL: &str = "stderr:\n\
         \n\
         Exit code: 101";
 
-/// Cargo's chain around a git failure, with `{auth}` where git's own lines
-/// go. Without an auth line it is a genuinely missing revision.
 const CARGO_CHAIN: &str = "{auth}\n\
         error: failed to get `tm-cards` as a dependency of package `tm-board v0.1.0`\n\
         \n\
@@ -48,14 +42,12 @@ pub(crate) fn wrapped(auth: &str) -> String {
     CARGO_CHAIN.replace("{auth}", auth)
 }
 
-/// git's auth lines, each to be wrapped in [`wrapped`].
 pub(crate) const AUTH_LINES: &[&str] = &[
     "remote: Invalid username or token.\nfatal: Authentication failed for 'https://github.com/bleugreen/tm-cards/'",
     "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
     "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.",
 ];
 
-/// Cargo's libgit2 fetcher, which reports the refusal itself.
 pub(crate) const LIBGIT2_TAIL: &str = "error: failed to get `tm-cards` as a dependency of package `tm-board v0.1.0`\n\
         \n\
         Caused by:\n\
@@ -69,7 +61,6 @@ pub(crate) const LIBGIT2_TAIL: &str = "error: failed to get `tm-cards` as a depe
         \n\
         \x20 * attempted to find username/password via git's `credential.helper` support, but failed";
 
-/// The same failure against a host that is not GitHub.
 pub(crate) const GITLAB_TAIL: &str =
     "fatal: could not read Username for 'https://gitlab.example.com': No such device or address\n\
         error: failed to get `widgets` as a dependency of package `tm-board v0.1.0`\n\

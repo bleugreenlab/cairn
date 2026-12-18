@@ -38,10 +38,6 @@ fn against(changed: &[GraphFileChange]) -> ChangeBasis<'_> {
     }
 }
 
-/// The cairn/5942 reuse: a red computed against a change that omitted the
-/// `NEXT_` file was replayed for the same tree measured against the change
-/// that does carry it. Same tree, different change: no shared key, so the
-/// second evaluation cannot reuse the first one's verdict.
 #[test]
 fn the_same_tree_against_a_different_change_does_not_share_a_key() {
     let migrations = check(
@@ -58,8 +54,6 @@ fn the_same_tree_against_a_different_change_does_not_share_a_key() {
         key("migrations", &migrations, against(&with_next)),
         "the same change reuses"
     );
-    // What the change touched outside the check's inputs is not something
-    // the check depends on, so it neither moves the key nor costs a re-run.
     let elsewhere = [change(MIGRATION), change("src/lib.rs")];
     assert_eq!(
         key("migrations", &migrations, against(&with_next)),
@@ -67,7 +61,6 @@ fn the_same_tree_against_a_different_change_does_not_share_a_key() {
     );
 }
 
-/// Both sides of a rename are part of the change a base-relative key names.
 #[test]
 fn a_renames_source_is_part_of_the_change() {
     let migrations = check(
@@ -87,8 +80,6 @@ fn a_renames_source_is_part_of_the_change() {
     );
 }
 
-/// A check that does not declare `baseRelative` keeps the key it had, byte
-/// for byte, whatever change it is handed.
 #[test]
 fn a_check_read_off_its_tree_ignores_the_change() {
     let fmt = check("command: cargo fmt --check\nimpact: [src-tauri/turso_migrations/**]\n");
@@ -103,8 +94,6 @@ fn a_check_read_off_its_tree_ignores_the_change() {
     );
 }
 
-/// A base-relative check with no change to name gets a key nothing else
-/// produces: it neither reuses a verdict nor leaves one behind.
 #[test]
 fn an_unknown_change_shares_no_key() {
     let migrations = check(
@@ -116,10 +105,6 @@ fn an_unknown_change_shares_no_key() {
     );
 }
 
-/// The executor-protocol guard is shipped its base's content, so its key
-/// names the base blob each bundled path came from: the same tree and
-/// change compared against a different base protocol source is a
-/// different question. Without the base's listing it has no key to share.
 #[test]
 fn a_base_content_check_names_its_base_blobs() {
     let protocol = check("command: bun run check:executor-protocol\nimpact: [src-tauri/**]\n");
@@ -143,15 +128,6 @@ fn a_base_content_check_names_its_base_blobs() {
     assert_ne!(key_against(None), key_against(None));
 }
 
-/// Lint is not base-relative, and its key names only whether it is judged
-/// against a distinct base, never that base's finding set (cairn/9077). The
-/// row records a measurement, the tree's set, which is the same whatever the
-/// base recorded, and its verdict is judged against the base's set when read
-/// (`lint_baseline::judge_recorded_row_conn`), so a set that lands after a run
-/// recorded its absence finds the run instead of orphaning it. A run shipped
-/// no set keys as the base's own whole-tree row does, which is the row the
-/// baseline lookup names, and a branch run is a different measurement from
-/// that one (rust-lint's whole-tree verdict includes rustfmt).
 #[test]
 fn a_base_subtracting_key_names_its_mode_and_never_the_set() {
     use crate::execution::lint_baseline::{LintBaselineTransport, LintBaselines};
@@ -203,8 +179,6 @@ fn a_base_subtracting_key_names_its_mode_and_never_the_set() {
         key("lint", &lint, ChangeBasis::Unknown),
         "shipping no set keys as the base's own row, which the lookup names"
     );
-    // Every branch's baseline lookup names the base's own row by this key, so
-    // the own-base document a run of main ships must move it by nothing.
     assert_eq!(
         key_shipping(&[], Some(&LintBaselines::OwnBase)),
         key("lint", &lint, ChangeBasis::Unknown),
@@ -216,7 +190,6 @@ fn a_base_subtracting_key_names_its_mode_and_never_the_set() {
         "lint does not read the change"
     );
 
-    // A check that subtracts nothing never reads the document.
     let fmt = check("command: cargo fmt --check\nimpact: [src/**]\n");
     assert_eq!(
         key(
@@ -232,10 +205,6 @@ fn a_base_subtracting_key_names_its_mode_and_never_the_set() {
     );
 }
 
-/// rust-lint is the second base-subtracting check (tenet 1515). One run ships
-/// both lanes' entries in one document, and each lane's key reads only whether
-/// the document gives it an entry: eslint's entry never makes rust-lint a
-/// branch measurement. Like lint, rust-lint is not base-relative.
 #[test]
 fn a_rust_lint_key_reads_only_its_own_entry() {
     use crate::execution::lint_baseline::{LintBaselineTransport, LintBaselines};
@@ -296,8 +265,6 @@ fn a_rust_lint_key_reads_only_its_own_entry() {
     );
 }
 
-/// The key under an explicit check-semantics identity, with `command` as the
-/// command that actually executed (placeholders expanded).
 fn key_under(
     name: &str,
     check: &CheckCommand,
@@ -321,13 +288,9 @@ fn key_under(
     )
 }
 
-/// With the check-semantics identity held fixed, every lane-specific input
-/// still separates keys: the identity replaced only the build slot, which was
-/// one constant per build and so never told two evaluations apart.
 #[test]
 fn lane_inputs_separate_keys_under_one_check_semantics_identity() {
     const FIXED: &str = "semantics-v1:fixed";
-    // Base-relative lanes name the changed paths their inputs select.
     for (name, yaml, inside, other, outside) in [
         (
             "rust-fmt",
@@ -364,8 +327,6 @@ fn lane_inputs_separate_keys_under_one_check_semantics_identity() {
         );
     }
 
-    // rust-tests runs its placeholder expansion, and a whole-suite fallback
-    // runs another command: what executed is in the key.
     let rust_tests = check(
         "command: bun run test:rust {changedFiles}\nfullCommand: bun run test:rust:full\nimpact: ['src-tauri/**']\n",
     );
@@ -379,8 +340,6 @@ fn lane_inputs_separate_keys_under_one_check_semantics_identity() {
         ran("bun run test:rust:full")
     );
 
-    // And the identity itself still separates: the same lane input under two
-    // check-semantics identities never shares a key.
     assert_ne!(
         key_under(
             "rust-tests",
@@ -393,10 +352,6 @@ fn lane_inputs_separate_keys_under_one_check_semantics_identity() {
     );
 }
 
-/// The lanes whose runner selects from the changed-file transport declare
-/// `baseRelative` in this repository's own configuration, so the change they
-/// were shipped is in their key and two different selections of one tree never
-/// share a verdict.
 #[test]
 fn the_repository_lanes_that_read_the_change_key_it() {
     use crate::execution::inputs::{fixtures::real_workspace, resolve_one, TreeSnapshot};
@@ -414,8 +369,6 @@ fn the_repository_lanes_that_read_the_change_key_it() {
         );
     }
 
-    // The lane's inputs as production resolves them: its `scope` closure over
-    // the repository's real workspace manifests, with the declared extraInputs.
     let frontend = lane("frontend-tests");
     let fixture = real_workspace();
     let entries = fixture.entries();

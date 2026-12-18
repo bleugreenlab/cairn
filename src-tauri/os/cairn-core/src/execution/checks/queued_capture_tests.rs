@@ -85,8 +85,6 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
         .jj_binary_path(bin.clone())
         .build();
 
-        // The colocated machine holds the offer (the check is queued) until
-        // the test lets it claim, then reports what it was granted.
         let (sender, mut executor) = mpsc::unbounded_channel();
         let generation = orch.fleet.attach_announced_executor(sender);
         let fleet = orch.fleet.clone();
@@ -162,8 +160,6 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
             .await
         });
 
-        // A check that ends before it is queued would otherwise leave this
-        // test waiting on the offer forever; surface its outcome instead.
         tokio::select! {
             reached = offered => reached.expect("the captured check reaches the queue"),
             ended = &mut check => match ended.unwrap() {
@@ -180,8 +176,6 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
         assert_ne!(captured, foreign_before, "the capture prepared the branch");
         let captured_tree = cairn_core_base::jj::logical_tree_hash(&jj, &repo, &captured).unwrap();
 
-        // While it is queued: the base advances with a new contract and a
-        // new file, and the branch name moves off the captured head.
         git(&repo, &["checkout", "-q", "main"]);
         let moved_base = commit(
             &repo,

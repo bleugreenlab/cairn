@@ -76,9 +76,6 @@ fn ids<'a>(rows: &[&'a CheckRequestRow]) -> Vec<&'a str> {
     rows.iter().map(|row| row.id.as_str()).collect()
 }
 
-/// A PR-artifact patch that did not move the head files nothing and cancels
-/// nothing, whether its lane is still open or already recorded. One that
-/// failed without a verdict at this head is filed again.
 #[test]
 fn a_handoff_on_a_head_whose_lane_is_open_or_recorded_files_nothing() {
     let changed = |_: &str| true;
@@ -100,10 +97,6 @@ fn a_handoff_on_a_head_whose_lane_is_open_or_recorded_files_nothing() {
     );
 }
 
-/// A caller that already knows the head holds no current answer for a suite
-/// (a write lane `/checks` reads as absent) files again over a lane recorded
-/// at the head, whose verdict an earlier Cairn build keyed, but never beside
-/// one still open there.
 #[test]
 fn a_lane_owed_at_the_head_refiles_over_a_recorded_lane_but_not_an_open_one() {
     let changed = |_: &str| true;
@@ -119,9 +112,6 @@ fn a_lane_owed_at_the_head_refiles_over_a_recorded_lane_but_not_an_open_one() {
     );
 }
 
-/// A handoff owes its head exactly the write lanes that read as absent: not a
-/// write lane with a verdict, one a write wave in flight will answer, one the
-/// change does not select, nor a lane of any other cadence.
 #[test]
 fn a_handoff_owes_only_the_write_lanes_its_head_reads_as_absent() {
     use crate::execution::checks_status::{test_status, NodeCheckState, WaveCadence};
@@ -146,10 +136,6 @@ fn a_handoff_owes_only_the_write_lanes_its_head_reads_as_absent() {
     );
 }
 
-/// Per (job, suite), a handoff on a newer head cancels an open older-head lane
-/// only when the suite's inputs changed between the two heads; a running lane
-/// whose inputs did not change is kept, so a refresh never kills a long run to
-/// restart the identical one. Settled lanes and other suites are untouched.
 #[test]
 fn a_newer_head_supersedes_an_older_lane_only_when_its_inputs_changed() {
     let rows = vec![
@@ -179,8 +165,6 @@ fn a_newer_head_supersedes_an_older_lane_only_when_its_inputs_changed() {
         other => panic!("an unchanged running lane is kept: {other:?}"),
     }
 }
-
-// --- the arming seam ---------------------------------------------------------
 
 const CONTRACT: &str = "checks:
   a-lane:
@@ -218,9 +202,6 @@ fn recipe_snapshot() -> String {
     .to_string()
 }
 
-/// A repository whose `main` declares [`CONTRACT`], an agent branch a commit
-/// ahead touching both lanes' inputs, a PR-shipping builder job `j` on it,
-/// and a job `x` whose node ships nothing.
 struct Fixture {
     _home: tempfile::TempDir,
     _project: tempfile::TempDir,
@@ -232,7 +213,6 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// The managed store re-imports the checkout, as a branch advance does.
     fn import(&self) {
         let jj = cairn_core_base::jj::environment(&self.orch.jj_binary_path, &self.orch.config_dir);
         let store = cairn_core_base::jj::project_store_dir(&self.orch.config_dir, &self.repo);
@@ -328,15 +308,6 @@ async fn fixture(bin: &str) -> Fixture {
     fixture
 }
 
-/// The arming seam, end to end through the request seam: a PR-artifact write
-/// by a PR-shipping job files one handoff lane per handoff suite at the job's
-/// logical head and supersedes the lane an earlier handoff left open on an
-/// older head whose inputs differ. No write wave answered this head, so its
-/// write lanes read as absent and the handoff files them beside its wave,
-/// with the carried cadence. A second write on the same head files and
-/// cancels nothing; a base-advance replay at that head finds its write lanes
-/// already filed and arms no handoff suite; and a job whose node ships no PR
-/// arms nothing.
 #[tokio::test]
 async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
@@ -396,9 +367,7 @@ async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
     let older = load_request(&f.local, "p", "older").await.unwrap().unwrap();
     assert_eq!(older.state, "cancelled", "{older:?}");
 
-    // A PR-artifact patch that did not move the head (a body edit). The first
-    // lane's driver is stopped so the row stays open, as a queued lane's does
-    // while it waits for a machine.
+    // WHY: Stop the driver to keep the first request open while the same-head patch is tested.
     requests::forget_driver_for_test(&lane.id);
     let open_before = f
         .rows_of("j")
@@ -515,9 +484,6 @@ async fn disposition(local: &LocalDb, filed: &FiledRequest) -> String {
     }
 }
 
-/// A carried head owes its cheap lanes a verdict, not a rerun of each: after
-/// a base advance that changed one write lane's inputs and not the other's,
-/// the changed lane runs and the unchanged one is answered from the ledger.
 #[test]
 #[serial_test::serial(jj)]
 fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
@@ -586,7 +552,6 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
             "both lanes ran on the first head"
         );
 
-        // Main moves under `a/` only, and the branch is replayed onto it.
         commit(&f.repo, &[("a/w", "main moved")], "main advance");
         git(&f.repo, &["checkout", "-q", AGENT_BRANCH]);
         git(&f.repo, &["rebase", "-q", "main"]);
@@ -609,8 +574,6 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
             3,
             "only the lane whose inputs changed ran again"
         );
-        // The unchanged lane was answered from the ledger at filing: it never
-        // reached the fleet, so the dispatcher saw one entry for this head.
         assert_eq!(
             offers.load(Ordering::SeqCst),
             3,

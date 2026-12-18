@@ -13,8 +13,6 @@ pub(super) fn describe_ms(value_ms: u64) -> String {
     }
 }
 
-/// A wait as an operator reads it in a status line, in whole minutes so a line
-/// that quotes it changes at most once a minute.
 pub(super) fn describe_waited(value_ms: u64) -> String {
     let minutes = value_ms / 60_000;
     match (minutes / 60, minutes % 60) {
@@ -25,7 +23,6 @@ pub(super) fn describe_waited(value_ms: u64) -> String {
     }
 }
 
-/// A wall-clock instant as a status line names it: `09:48:09Z`.
 pub(super) fn clock_utc(unix_ms: u64) -> String {
     i64::try_from(unix_ms)
         .ok()
@@ -51,7 +48,6 @@ pub(super) fn decline_reason_words(
     }
 }
 
-/// One machine's decline in its own words, and the room it was given under.
 pub fn describe_decline(decline: &crate::fleet::CheckDispatchDecline) -> String {
     let reason = decline_reason_words(decline.reason);
     let mut words = match decline
@@ -68,8 +64,6 @@ pub fn describe_decline(decline: &crate::fleet::CheckDispatchDecline) -> String 
     format!("{} ({words})", decline.executor_name)
 }
 
-/// Every machine that declined a parked request, latest first, so a wait that
-/// is really a disk or pressure hold says so instead of reading as a queue.
 pub(super) fn describe_declines(declines: &[crate::fleet::CheckDispatchDecline]) -> Option<String> {
     (!declines.is_empty()).then(|| {
         let named: Vec<String> = declines.iter().map(describe_decline).collect();
@@ -77,12 +71,6 @@ pub(super) fn describe_declines(declines: &[crate::fleet::CheckDispatchDecline])
     })
 }
 
-/// What holds a queued request, as one sentence: where it stands with each
-/// machine (or every machine's latest refusal, when it is not waiting in
-/// the dispatcher), then the turn it takes. The one account of a queued
-/// request (cairn/6499): the check board writes it on a check request's
-/// row, an executor's placement view renders it for any queued request, and
-/// a run's wait text quotes it.
 pub fn describe_queued_hold(
     declines: &[crate::fleet::CheckDispatchDecline],
     placement: Option<&crate::fleet::CheckPlacementAccount>,
@@ -96,16 +84,6 @@ pub fn describe_queued_hold(
     (!held.is_empty()).then(|| held.join("; "))
 }
 
-/// What one machine's room wait is, in the account's own words and without
-/// the machine's name: the status of a machine the request may run on whose
-/// room it waits for (it has room that does not fit, is holding room for it,
-/// has announced none, or an offer is out or about to be made). `None` for a
-/// status that is a reason of its own (a decline, a stale link, away, waiting
-/// for a better machine, not offered). The why-queued account prefixes the
-/// machine's name; a decision record carries it as
-/// [`PlacementRejectionReason::WaitingForRoom`], so the two say the same.
-///
-/// [`PlacementRejectionReason::WaitingForRoom`]: cairn_common::executor_protocol::PlacementRejectionReason::WaitingForRoom
 pub(crate) fn room_wait_clause(status: &crate::fleet::CheckCandidateStatus) -> Option<String> {
     use crate::fleet::CheckCandidateStatus;
     Some(match status {
@@ -151,10 +129,6 @@ pub(crate) fn room_wait_clause(status: &crate::fleet::CheckCandidateStatus) -> O
     })
 }
 
-/// What keeps the work off a machine that is neither waiting on its room nor
-/// refusing or not offered it, without the machine's name: a stale link, an
-/// absence, or a better machine the work waits for. `None` for every other
-/// status.
 fn held_off_clause(status: &crate::fleet::CheckCandidateStatus) -> Option<String> {
     use crate::fleet::CheckCandidateStatus;
     Some(match status {
@@ -180,8 +154,6 @@ fn held_off_clause(status: &crate::fleet::CheckCandidateStatus) -> Option<String
     })
 }
 
-/// The pin a queued request waits under, and the machines it keeps the work
-/// off, as one clause.
 fn pinned_clause(pin: &crate::fleet::PinnedPlacement) -> String {
     if pin.warmth {
         return format!(
@@ -199,10 +171,6 @@ fn pinned_clause(pin: &crate::fleet::PinnedPlacement) -> String {
     }
 }
 
-/// Where a queued request stands with one machine, for that machine's own
-/// placement page: its refusal, the runner's reason for not offering it, the
-/// pin that keeps the work off it, or what its room wait is. `None` when the
-/// account does not name the machine at all.
 pub fn describe_machine_standing(
     account: &crate::fleet::CheckPlacementAccount,
     executor_name: &str,
@@ -235,14 +203,6 @@ pub fn describe_machine_standing(
     })
 }
 
-/// Where a queued request stands with every machine, so a wait whose
-/// machines have no room, have said nothing yet, or are away says which,
-/// and silence never reads as a lack of room. Every machine the account
-/// names is told: a pinned request leads with its pin and the machines the
-/// pin keeps it off. A refusal under a room the machine has since replaced
-/// is told as superseded, never as the reason now. A decline from a machine
-/// the account does not name (one since detached) is still told, as
-/// earlier.
 pub(super) fn describe_placement_account(
     account: &crate::fleet::CheckPlacementAccount,
     declines: &[crate::fleet::CheckDispatchDecline],
@@ -252,7 +212,6 @@ pub(super) fn describe_placement_account(
     let mut declined = Vec::new();
     let mut each = Vec::new();
     let mut superseded = Vec::new();
-    // One clause per distinct reason, its machines in the account's order.
     let mut not_offered: Vec<(String, Vec<&str>)> = Vec::new();
     for machine in &account.machines {
         let name = machine.executor_name.as_str();
@@ -344,31 +303,16 @@ pub(super) fn describe_placement_account(
     }
 }
 
-/// How often an outstanding pure-verdict batch re-reads where its execution
-/// stands.
 pub(super) const DISPATCH_PROGRESS_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(2);
 
-/// How stale a parked batch's occupancy forecast may grow before it is read
-/// again.
 pub(super) const PARKED_FORECAST_REFRESH_MS: u64 = 30_000;
 
-/// The status a pure-verdict batch shows while the fleet holds it, rendered
-/// from where its execution stands ([`crate::fleet::CheckDispatch`]).
-///
-/// A forecast retires itself. The first finite relief forecast `F` for a wait
-/// is remembered with when it was made; once the wait has outlasted `2F`, or
-/// the machines' occupancy reads as unforecastable, the wait is reported as
-/// unpredictable and no finite forecast is shown for it again. A forecast that
-/// kept being quoted while it went unmet is the line that told a requester
-/// "predicted to finish in 4m52s" for three hours.
 pub(super) struct DispatchNarrator {
     pub(super) wait: GroupWait,
     pub(super) wait_read_at_unix_ms: u64,
     pub(super) first_forecast: Option<FirstForecast>,
     pub(super) unpredictable: bool,
-    /// A machine claimed the execution. Back in the queue after that (its
-    /// machine was lost), it is a new wait with its own forecast.
     pub(super) claimed: bool,
     pub(super) shown: Option<CheckPhaseStatus>,
 }
@@ -393,9 +337,6 @@ impl DispatchNarrator {
         narrator
     }
 
-    /// Track the claim, and start a fresh wait when a claimed execution is
-    /// queued again: the earlier wait's forecast and its verdict on that
-    /// forecast belong to that wait alone, and its occupancy reading is stale.
     pub(super) fn note_phase(&mut self, phase: &crate::fleet::CheckDispatchPhase) {
         match phase {
             crate::fleet::CheckDispatchPhase::Running { .. } => self.claimed = true,
@@ -425,8 +366,6 @@ impl DispatchNarrator {
         self.wait_read_at_unix_ms = now_unix_ms;
     }
 
-    /// The status to show for `dispatch`, or `None` when it is what was last
-    /// shown.
     pub(super) fn next(
         &mut self,
         dispatch: &crate::fleet::CheckDispatch,
@@ -514,9 +453,6 @@ impl DispatchNarrator {
                     ),
                     (false, _) => format!("{}; parked since {since}", self.wait.description),
                 };
-                // Main's cadence turn is what holds a lane passed over behind
-                // it as surely as a decline is, and it is what the cadence
-                // lane itself waits for, so it is named beside the declines.
                 let held_by = describe_queued_hold(declines, placement.as_ref(), turn.as_ref());
                 if let Some(declined) = &held_by {
                     diagnostic.push_str("; ");
@@ -536,8 +472,6 @@ impl DispatchNarrator {
     }
 }
 
-/// Where a verdict request's execution stands, read by its subscriber
-/// identity: its own run, or the one it coalesced onto.
 pub(super) fn check_dispatch(
     fleet: &crate::fleet::Fleet,
     subscriber: &(String, String),
@@ -545,13 +479,6 @@ pub(super) fn check_dispatch(
     fleet.check_dispatch_phase(subscriber)
 }
 
-/// Await `submission`, showing where its execution stands every
-/// [`DISPATCH_PROGRESS_INTERVAL`] and only when that changes.
-///
-/// The board said `queued` from submission until settlement before this
-/// existed: the fleet's pure-verdict path reports no item start to a board, so
-/// a check that a machine claimed in two seconds and ran for three hours read
-/// as parked behind the forecast it was submitted with for all three.
 pub(super) async fn narrate_dispatch<T>(
     submission: impl std::future::Future<Output = T>,
     wait: &GroupWait,
@@ -586,20 +513,8 @@ pub(super) async fn narrate_dispatch<T>(
     }
 }
 
-/// How much of one machine's stored diagnostic an aggregate suppression message
-/// spends on it. A single-domain message quotes its one row whole; an
-/// every-machine message quotes several, and an unbounded share each would let
-/// the list crowd out the repair instruction that is the point of the message.
 pub(super) const SUPPRESSION_MACHINE_DIAGNOSTIC_CHARS: usize = 800;
 
-/// The agent-facing text for a check Cairn declined to run.
-///
-/// The behavior is one sentence, and it must name the repair that would actually
-/// re-arm this check. "Re-runs automatically on the next commit" is true only of
-/// the head domain; saying it about a standing machine or fleet defect is what
-/// trains an agent to keep committing at a broken machine. The stored diagnostic
-/// follows inline so the reader sees the cause without chasing an operator-only
-/// log.
 pub fn suppressed_check_message(suppressed: &SuppressedCheck) -> String {
     let streak = suppressed.streak();
     match suppressed.domain {
@@ -662,9 +577,6 @@ pub fn suppressed_check_message(suppressed: &SuppressedCheck) -> String {
             message
         }
         InfraRepairDomain::Fleet => {
-            // Two populations, two sentences: a fleet suppression keyed on
-            // blind machines lifts when they can be measured again, and one
-            // keyed on the capability set alone lifts only when it changes.
             let lifts = if suppressed.fleet_blind.is_empty() {
                 "It runs again when the set of machines matching its requirements changes."
                     .to_string()
@@ -701,9 +613,6 @@ pub fn suppressed_check_message(suppressed: &SuppressedCheck) -> String {
     }
 }
 
-/// The one sentence a held review lane is named by, on every surface: how
-/// many identical failures tripped it, the persisted signature they share and
-/// the line it was computed from, and the facts that release it.
 pub fn lane_breaker_sentence(suppressed: &SuppressedCheck) -> String {
     let signature = suppressed.lane_signature().unwrap_or_default();
     format!(
@@ -714,17 +623,6 @@ pub fn lane_breaker_sentence(suppressed: &SuppressedCheck) -> String {
     )
 }
 
-/// Render the inline pass/fail summary appended to the originating tool result.
-/// The first line is the compact per-check status
-/// (`\u{2713} frontend \u{b7} \u{2717} typecheck (exit 1)`); each failing check
-/// then gets a detail block naming the failing tests and a bounded output
-/// excerpt, so the agent learns WHAT broke without re-running the suite. A red
-/// test lane in `attributions` splits its tally by what main at the branch's
-/// base already fails (`3 of 900 failed; 1 is this branch's`) and lists its
-/// failures by bucket, as the turn-checks wake does. A check whose recorded
-/// observation has an entry in `citations` (by observation id, see
-/// [`crate::execution::checks_status::observation_citations`]) ends its status
-/// with that citation. Pure, so it is unit-tested directly.
 pub fn format_check_summary(
     results: &[CheckOutcome],
     attributions: &HashMap<String, crate::execution::checks_base::BaseAttribution>,
@@ -734,7 +632,6 @@ pub fn format_check_summary(
         .iter()
         .map(|o| {
             let mark = if holds_no_verdict(o) {
-                // No verdict, so there is no red to mark.
                 '\u{26a0}'
             } else if !o.passed {
                 '\u{2717}'
@@ -743,8 +640,6 @@ pub fn format_check_summary(
                 .as_ref()
                 .is_some_and(|p| p.is_incomplete_lint() || p.unverified.is_some())
             {
-                // An exit zero that measured nothing, or that its own run
-                // disowned, is not a green.
                 '\u{26a0}'
             } else {
                 '\u{2713}'
@@ -773,31 +668,7 @@ pub fn format_check_summary(
     out
 }
 
-/// The parenthetical annotation for one check's status line, or `None` when there
-/// is nothing worth adding beyond the bare `\u{2713}`/`\u{2717} <name>`. This is
-/// the trust-carrying part of the summary: it turns four indistinguishable greens
-/// (a real N-test pass, a zero-selection vacuous pass, a reused cache hit, and a
-/// pass whose suite skipped part of itself) into four visibly different lines.
-///
-/// - Passing TEST-RUNNER check: `12 tests`, or `no tests matched the change`
-///   when the selector executed zero tests (a `related` run that matched nothing).
-/// - Any skipped test is named: `12 tests, 3 skipped`, and `no tests ran, 12
-///   skipped` for a suite that skipped ITSELF entirely — the shape that let a
-///   whole cross-surface suite read green while validating nothing (CAIRN-3164).
-///   A skip is not a pass, so it can never be silent in the verdict.
-/// - Passing non-test check (tsc/api/dead-code): `4.1s` on a fresh run (duration
-///   is the only meaningful signal; a test count would be a lie).
-/// - Failing TEST-RUNNER check: `2 of 40 failed, exit 101`, or `1 suite failed
-///   to load, exit 1` when a file threw during collection and so ran no test,
-///   or `3 undeclared skips, exit 1` when the skip ledger failed a run nothing
-///   else failed.
-/// - Failing non-test check: `exit 101`, or `failed to run` on a spawn error.
-/// - A cache hit appends `cached` so a reused verdict never masquerades as fresh.
-///
-/// Pure, so it is unit-tested directly.
 pub(super) fn summary_annotation(o: &CheckOutcome) -> Option<String> {
-    // A check Cairn declined to run has no verdict to annotate, and every other
-    // arm below would describe one. Say what actually happened instead.
     if let Some(streak) = o.suppressed_after {
         return Some(format!(
             "not run \u{2014} suppressed after {streak} infrastructure failures"
@@ -807,12 +678,9 @@ pub(super) fn summary_annotation(o: &CheckOutcome) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let declared = o.parsed.as_ref().and_then(|p| p.unverified.as_deref());
     if let (true, Some(reason)) = (o.passed, declared) {
-        // Same wording as `/checks`: the run's own reason, never a count that
-        // would read as the green it disowned.
         parts.push(format!("unverified \u{2014} {reason}"));
     } else if o.passed {
         match test_parse {
-            // A fast-tier green names its population instead of a bare count.
             Some(p) if p.is_fast_tier() && p.tests_run() > 0 => parts.extend(p.fast_tier_label()),
             Some(p) if p.tests_run() == 0 && p.skipped > 0 => {
                 parts.push(format!("no tests ran, {} skipped", p.skipped))
@@ -822,21 +690,15 @@ pub(super) fn summary_annotation(o: &CheckOutcome) -> Option<String> {
                 parts.push(format!("{} tests, {} skipped", p.tests_run(), p.skipped))
             }
             Some(p) => parts.push(format!("{} tests", p.tests_run())),
-            // Same wording as `/checks`, so the inline line, the live board, and
-            // the listing agree that this exit zero vouches for nothing.
             None if o.parsed.as_ref().is_some_and(|p| p.is_incomplete_lint()) => {
                 parts.push("unverified \u{2014} the lint did not run to completion".to_string())
             }
-            // Non-test check: duration is the only honest signal, and only on a
-            // fresh run (a cache hit's stored duration would be misleading).
             None if !o.cached && o.duration_ms > 0 => {
                 parts.push(format_check_duration(o.duration_ms))
             }
             None => {}
         }
     } else if let Some(kind) = o.failure_kind {
-        // A classified death renders as itself, never a zero-failure assertion
-        // count the agent would chase into tests that never failed.
         if kind == CheckFailureKind::UnknownExecutorName && !o.output_tail.is_empty() {
             parts.push(o.output_tail.clone());
         } else if kind == CheckFailureKind::Cancelled {
@@ -864,14 +726,7 @@ pub(super) fn summary_annotation(o: &CheckOutcome) -> Option<String> {
                     .exit_code
                     .map(|c| format!(", exit {c}"))
                     .unwrap_or_default();
-                // A file that failed to collect ran no test, and a run the skip
-                // ledger failed for an undeclared skip may have no failing test
-                // at all, so folding either into the assertion tally would read
-                // as "0 of 882 failed" — a red check pointing at nothing. Count
-                // each separately.
                 let mut segments = Vec::new();
-                // The audit leads a red it is the whole of, ahead of a test
-                // tally that passed.
                 let audit = p.plan_audit_gating();
                 if audit > 0 {
                     segments.push(format!("plan audit: {audit} gating"));
@@ -925,7 +780,6 @@ pub(super) fn summary_annotation(o: &CheckOutcome) -> Option<String> {
     }
 }
 
-/// Render a check duration compactly: `4.1s` at or above a second, `850ms` below.
 pub(super) fn format_check_duration(ms: i64) -> String {
     if ms >= 1000 {
         format!("{:.1}s", ms as f64 / 1000.0)
@@ -934,14 +788,6 @@ pub(super) fn format_check_duration(ms: i64) -> String {
     }
 }
 
-/// One failing check's detail block: a `\u{2717} <name> \u{2014} N failed: ...`
-/// line (when structured names are available) over a fenced, bounded excerpt.
-/// `None` when there is nothing to add beyond the header status (no structured
-/// names and no output to excerpt). Pure.
-/// For a timed-out check, the `N still running at kill: a, b, c +M more` line
-/// naming the nextest tests that were mid-flight when the budget expired. `None`
-/// when the check did not time out or no running tests could be parsed — the
-/// agent's first question is "what was it doing when it died?".
 pub(super) fn timeout_running_names(o: &CheckOutcome) -> Option<String> {
     if o.failure_kind != Some(CheckFailureKind::TimedOut) {
         return None;
@@ -968,8 +814,6 @@ pub(super) fn format_check_detail(
     o: &CheckOutcome,
     attribution: Option<&crate::execution::checks_base::BaseAttribution>,
 ) -> Option<String> {
-    // A timeout has no failing tests to name, but its still-running tests are
-    // exactly the detail the agent needs; fall back to parsed failures otherwise.
     let names = timeout_running_names(o)
         .or_else(|| attribution.and_then(|attribution| attributed_failures(o, attribution)))
         .or_else(|| o.parsed.as_ref().and_then(format_failure_names));
@@ -988,8 +832,6 @@ pub(super) fn format_check_detail(
     Some(block)
 }
 
-/// A red test lane's failures by what main at the base observed: the lane's
-/// tally and the attribution's headline, then one line per bucket.
 pub(super) fn attributed_failures(
     o: &CheckOutcome,
     attribution: &crate::execution::checks_base::BaseAttribution,
@@ -1012,7 +854,6 @@ pub(super) fn attributed_failures(
     Some(out)
 }
 
-/// Last `max_chars` characters of `s`, on a char boundary.
 pub(super) fn tail(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
@@ -1021,17 +862,8 @@ pub(super) fn tail(s: &str, max_chars: usize) -> String {
     s.chars().skip(count - max_chars).collect()
 }
 
-/// The fork point a node's write-check impact gate diffs from, resolved live.
-///
-/// `None` when the job has no branch or an endpoint does not resolve; the
-/// caller falls back to the project default tip, which is what this path did
-/// for a job with no recorded coordinate at all. What it must never do is start
-/// from `jobs.base_commit`: that row is the coordinate the branch was cut at
-/// and does not follow a base advance, so a stale one hands the impact gate
-/// every file the target merged in the meantime.
+// WHY: Use the live fork point: the stored job base does not follow a base advance.
 pub(super) async fn live_node_base(orch: &Orchestrator, job_id: &str) -> Option<String> {
-    // A team job lives wholly in its team replica; the private database has no
-    // row for it and would answer "no range" for every team node.
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| {
@@ -1053,9 +885,6 @@ pub(super) async fn live_node_base(orch: &Orchestrator, job_id: &str) -> Option<
     .map(|range| range.base)
 }
 
-/// The base attribution of each red test lane a write wave reports, against
-/// the node's live fork point. Empty, at the cost of one pass over the
-/// outcomes, when none is a test runner's complete red.
 pub(super) async fn write_check_attributions(
     orch: &Orchestrator,
     job_id: &str,

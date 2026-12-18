@@ -148,10 +148,6 @@ fn contradictory_selectors_within_a_group_refuse_before_dispatch() {
 use super::*;
 use cairn_config::project_source::ConfigRevision;
 
-/// Every check's selector, resolved with NO tree in hand. Glob and
-/// no-input checks resolve exactly as they do in production; a `scope:`
-/// check would degrade to the conservative whole-tree selector, which the
-/// tests below do not exercise (see `execution::inputs` for those).
 fn inputs(checks: &HashMap<String, CheckCommand>) -> ResolvedInputs {
     ResolvedInputs::resolve(checks, &HashMap::new(), &TreeSnapshot::empty())
 }
@@ -174,8 +170,6 @@ fn manual_contract_snapshot_refuses_command_changed_at_execution_seam() {
     )
     .key;
 
-    // This models Settings replacing the live contract after planning. The
-    // operation carries only owned snapshot values across the seam.
     let changed = plan("race", "command-b");
     let changed_identity = check_resource_identity(
         "race",
@@ -223,10 +217,6 @@ fn manual_producer_uses_the_same_observation_shape_with_manual_provenance() {
     assert_eq!(write.run_id.as_deref(), Some("request-123"));
 }
 
-/// Every producer records the protocol its executor was placed at:
-/// requested checks, a branch's write and review lanes, and the main
-/// cadence (testing's provenance condition, cairn/8149). A row the
-/// coordinator produced itself names none.
 #[test]
 fn every_producer_records_the_executor_protocol_its_work_was_placed_at() {
     let plan = plan("rust-tests", "bun run test:rust");
@@ -337,8 +327,6 @@ fn wait_bounds(start_ms: u64, total_ms: u64) -> InlineWaitBounds {
     }
 }
 
-/// A progress channel nothing ever publishes to. Hold the sender: a
-/// dropped one is the wave finishing.
 fn quiet_progress() -> (
     tokio::sync::watch::Sender<WaveProgress>,
     tokio::sync::watch::Receiver<WaveProgress>,
@@ -367,10 +355,6 @@ fn running_progress(executor: &str) -> WaveProgress {
 
 const HELD_BY_THE_BRAKE: &str = "declined by local (host pressure: cpu 97%)";
 
-/// The case the start bound exists for: a lane no machine claims (the
-/// local brake holding non-interactive work). The call answers at the
-/// start bound, not the total, says what holds the lane, and the verdict
-/// still reaches the agent late, exactly once.
 #[tokio::test]
 async fn a_wave_never_admitted_returns_pending_at_the_start_bound() {
     let temp = TempDir::new().unwrap();
@@ -426,9 +410,6 @@ async fn a_wave_never_admitted_returns_pending_at_the_start_bound() {
     assert!(delivered.recv().await.is_none(), "delivered exactly once");
 }
 
-/// Admission past the start bound's reach still extends the wait: a lane
-/// claimed early whose verdict lands after the start bound is returned
-/// inline, with nothing delivered late.
 #[tokio::test]
 async fn admission_extends_the_wait_and_the_verdict_returns_inline() {
     let temp = TempDir::new().unwrap();
@@ -461,9 +442,6 @@ async fn admission_extends_the_wait_and_the_verdict_returns_inline() {
     );
 }
 
-/// Admission is latched. A wave that ran and went back to preparing (the
-/// batch that re-verifies its fix) keeps the full wait, and expiring then
-/// reads as neither "not admitted" nor "running".
 #[tokio::test]
 async fn admission_is_latched() {
     let temp = TempDir::new().unwrap();
@@ -474,7 +452,6 @@ async fn admission_is_latched() {
     cairn_common::task::spawn(async move {
         progress.send_replace(running_progress("bgsrv-mac"));
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        // The board's next snapshot: preparing the fix re-verification.
         progress.send_modify(|current| {
             *current = wave_progress(
                 current,
@@ -507,9 +484,6 @@ async fn admission_is_latched() {
     );
 }
 
-/// The wave drops its progress sender as it finishes, a moment before its
-/// outcome is offered. That must not end the wait: the outcome still comes
-/// back inline.
 #[tokio::test]
 async fn progress_sender_dropping_does_not_end_the_wait_early() {
     let temp = TempDir::new().unwrap();
@@ -533,9 +507,6 @@ async fn progress_sender_dropping_does_not_end_the_wait_early() {
     assert_eq!(summary.as_deref(), Some("Checks: \u{2713} rust-fmt (0.1s)"));
 }
 
-/// The receipt handshake at the new, short bound: a verdict offered in the
-/// very instant the start bound expires is either returned inline or
-/// delivered late, never both and never neither.
 #[tokio::test]
 async fn a_verdict_offered_as_the_start_bound_expires_reaches_the_agent_once() {
     let temp = TempDir::new().unwrap();
@@ -544,9 +515,6 @@ async fn a_verdict_offered_as_the_start_bound_expires_reaches_the_agent_once() {
     let (_progress, seen) = tokio::sync::watch::channel(queued_progress(HELD_BY_THE_BRAKE));
     let (delivered_tx, mut delivered) = tokio::sync::mpsc::unbounded_channel::<String>();
     let verdict = "Checks: \u{2713} rust-fmt (0.1s)";
-    // Paused after the orchestrator is built, so its own I/O ran on real
-    // time; from here the wave's timer and the start bound share one
-    // instant.
     tokio::time::pause();
     let start = std::time::Duration::from_millis(50);
 
@@ -582,9 +550,6 @@ async fn a_verdict_offered_as_the_start_bound_expires_reaches_the_agent_once() {
     }
 }
 
-/// Each lane's clock runs from its own start to its own answer, and its queue
-/// from the wave's dispatch to that start, so one slow sibling is never read
-/// as the whole wave running.
 #[test]
 fn lane_clocks_measure_each_lanes_queue_and_run() {
     let entry = |index, name: &str, state: &str, since, cached| CheckStatusEntry {
@@ -637,9 +602,6 @@ fn lane_clocks_measure_each_lanes_queue_and_run() {
     assert_eq!(one_answered.phases.dispatch_started_unix_ms, Some(1_000));
 }
 
-/// The inline wait's profiler span says where its time went: planning, the
-/// wait to dispatch and to admission, the slowest lane's queue and run, and
-/// recording, beside the fields it always carried.
 #[tokio::test]
 async fn the_inline_wait_span_attributes_its_wait_to_the_waves_phases() {
     let temp = TempDir::new().unwrap();
@@ -794,7 +756,6 @@ fn running_at(executor: &str, since_unix_ms: u64) -> WaveProgress {
     }
 }
 
-/// Where the wave stands, without the phase marks it measured on the way.
 fn stage_of(progress: &WaveProgress) -> WaveProgress {
     WaveProgress {
         phases: WavePhases::default(),
@@ -802,12 +763,6 @@ fn stage_of(progress: &WaveProgress) -> WaveProgress {
     }
 }
 
-/// The real path from the fleet's dispatch facts to the inline wait: the
-/// narrator renders them, the write wave's board shows them (`set_phase`
-/// and `show_phase` both publish), and the board's sink, built as
-/// `run_write_checks_after_seal_inner` builds it, feeds the progress the
-/// wait reads. Were any link missing, a lane really running would be cut
-/// at the start bound as "not admitted".
 #[tokio::test(start_paused = true)]
 async fn the_write_wave_board_feeds_its_dispatch_to_the_inline_wait() {
     let (progress, mut seen) = tokio::sync::watch::channel(WaveProgress::default());
@@ -912,9 +867,6 @@ async fn the_write_wave_board_feeds_its_dispatch_to_the_inline_wait() {
     );
 }
 
-/// Each review lane is its own request, so its own claim and its own
-/// recording never touch a sibling's, and a lane still waiting is never read
-/// as queued behind a sibling that runs elsewhere.
 #[test]
 fn lane_status_board_keeps_each_requests_runner_and_recording_its_own() {
     use crate::execution::checks_status::{grouped_lane_progress, LaneProgress};
@@ -952,7 +904,6 @@ fn lane_status_board_keeps_each_requests_runner_and_recording_its_own() {
     assert_eq!(board.snapshot()[0].since_unix_ms, since);
     assert_eq!(board.lane_phase("linux-run").since_unix_ms, Some(100));
 
-    // Recording one lane ends its own request's phase and no sibling's.
     board.transition(0, "passed", None);
     assert_eq!(board.lane_phase("linux-run"), CheckPhaseStatus::default());
     assert_eq!(board.snapshot()[1].state, "running");
@@ -962,8 +913,6 @@ fn lane_status_board_keeps_each_requests_runner_and_recording_its_own() {
     );
 }
 
-/// A review lane whose request is still queued renders queued with its own
-/// hold cause, never `running` because a sibling's request is.
 #[test]
 fn a_queued_lane_renders_its_own_requests_hold_cause() {
     use crate::execution::checks_status::{grouped_lane_progress, LaneProgress};
@@ -1004,9 +953,6 @@ fn a_queued_lane_renders_its_own_requests_hold_cause() {
     assert_eq!(json["sinceUnixMs"], 7);
 }
 
-/// cairn/5893. A member its completion reports unrecorded is not answered:
-/// the next call carrying it offers it again, and once it is recorded it is
-/// not offered a third time.
 #[tokio::test]
 async fn a_member_reported_unrecorded_is_offered_again() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::<Vec<usize>>::new()));
@@ -1040,10 +986,6 @@ async fn a_member_reported_unrecorded_is_offered_again() {
     assert_eq!(*calls.lock().unwrap(), [vec![4], vec![4, 7]]);
 }
 
-/// cairn/5893. A call dropped while its member is still being recorded claims
-/// nothing on that account: the recording runs on, and when it reports the
-/// member unrecorded the next call offers it again. A later call waits for the
-/// abandoned recording rather than racing it.
 #[tokio::test]
 async fn a_dropped_call_claims_only_what_its_recording_persisted() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::<Vec<usize>>::new()));
@@ -1099,10 +1041,6 @@ async fn a_dropped_call_claims_only_what_its_recording_persisted() {
     assert_eq!(*calls.lock().unwrap(), [vec![4], vec![4]]);
 }
 
-/// A `tree: impact` lane runs on the runner and never meets the fleet's
-/// queue, so the narrator never reports it claimed. It reports its own
-/// start instead; without that its wave would read as never admitted and
-/// be cut at the start bound while the lane ran.
 #[tokio::test]
 async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
     let (progress, seen) = tokio::sync::watch::channel(WaveProgress::default());
@@ -1115,7 +1053,6 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
             "job",
         ),
         project_id: "project".into(),
-        // No repository: the lane fails to materialize, after its start.
         repository: temp.path().join("absent").to_string_lossy().into_owned(),
         store_dir: temp.path().join("store"),
         sealed_commit: "commit".into(),
@@ -1154,9 +1091,6 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
     assert_eq!(progress.stage, WaveStage::Running);
 }
 
-/// After the call answered pending, the wave's final word may exist nowhere
-/// else: a fold conflict, say, with the patch the agent needs to replay. It
-/// must reach the late-delivery path rather than be dropped with the handle.
 #[tokio::test]
 async fn a_wave_that_fails_after_answering_pending_delivers_its_outcome() {
     let temp = TempDir::new().unwrap();
@@ -1200,10 +1134,6 @@ async fn a_wave_that_fails_after_answering_pending_delivers_its_outcome() {
     assert!(message.contains("conflict in src/a.rs"), "{message}");
 }
 
-/// The handoff race: the outcome is buffered in the caller's receiver, and
-/// the caller is cancelled before it ever polls it. The buffered value dies
-/// with the receiver, so the supervisor must not count the successful send
-/// as delivery; without a receipt it delivers late, exactly once.
 #[tokio::test]
 async fn an_outcome_buffered_for_a_caller_cancelled_before_reading_it_is_delivered_late() {
     let (offer, inline) = tokio::sync::oneshot::channel::<OfferedOutcome>();
@@ -1216,8 +1146,6 @@ async fn an_outcome_buffered_for_a_caller_cancelled_before_reading_it_is_deliver
             let _ = delivered_tx.send(late);
         },
     ));
-    // Current-thread runtime: one yield runs the supervisor up to its wait
-    // for the receipt, so the outcome is now buffered and unread.
     tokio::task::yield_now().await;
     assert!(!supervisor.is_finished(), "the supervisor awaits a receipt");
     drop(inline);
@@ -1227,8 +1155,6 @@ async fn an_outcome_buffered_for_a_caller_cancelled_before_reading_it_is_deliver
     assert!(delivered.recv().await.is_none(), "delivered exactly once");
 }
 
-/// A wave that settles inside the bound returns its verdict line unchanged,
-/// and its in-flight state clears with it.
 #[tokio::test]
 async fn a_write_check_wave_that_settles_in_time_returns_its_verdicts() {
     let temp = TempDir::new().unwrap();
@@ -1248,10 +1174,6 @@ async fn a_write_check_wave_that_settles_in_time_returns_its_verdicts() {
     assert!(!orch.write_checks_in_flight("job-a"));
 }
 
-/// Dropping the caller before the bound (a transport timeout, an interrupt)
-/// must not cancel checks for a commit that already landed, and must not
-/// lose what the wave finally says: the outcome reaches late delivery
-/// exactly once, and only then does the job's in-flight state clear.
 #[tokio::test]
 async fn dropping_the_caller_leaves_the_write_check_wave_running() {
     let temp = TempDir::new().unwrap();
@@ -1555,9 +1477,6 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
     );
 }
 
-/// A selector check's runner, standing in for `test-rust-nextest.ts related`:
-/// handed the literal `{changedFiles}` it selects nothing (the token names no
-/// file), and handed its whole-suite flag it runs and passes a test.
 const SELECTOR_FIXTURE_SCRIPT: &str = r#"if [ "$1" = "--all" ]; then
   echo 'running the whole suite'
   echo 'CAIRN_CHECK_RESULT_JSON={"schemaVersion":1,"parser":"nextest","complete":true,"selection":"full","undeclaredSkips":0,"tests":[{"id":"fixture sel::passes","status":"passed","attempts":1,"retried":false,"flaky":false}]}'
@@ -1567,10 +1486,6 @@ else
 fi
 "#;
 
-/// A manual run of a selector check executes real tests. Planned against an
-/// empty change set, the configured command used to reach the shell with its
-/// placeholder unexpanded, so the runner selected nothing and every manual
-/// verdict was recorded as an empty, non-reusable selection.
 #[tokio::test]
 async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
     let temp = TempDir::new().unwrap();
@@ -1710,12 +1625,6 @@ fn rust_tests_shaped_checks() -> HashMap<String, CheckCommand> {
     HashMap::from([("rust-tests".to_string(), configured)])
 }
 
-/// A manual run with no change to select from (a request that named the full
-/// suite, or a revision its target already contains, whose diff is empty)
-/// evaluates a sealed tree the way main-health does: it runs the whole suite
-/// and keys the verdict by the command it executed, so a manual `--branch main`
-/// run and a main-health run of the same tree answer each other, while a
-/// turn-end partial verdict never answers for either.
 #[test]
 fn manual_rust_tests_plan_runs_the_whole_suite() {
     let checks = rust_tests_shaped_checks();
@@ -1763,12 +1672,6 @@ fn manual_rust_tests_plan_runs_the_whole_suite() {
     assert_eq!(key, main_health_key, "one sealed-tree evaluation, one key");
 }
 
-/// A request on a branch revision runs the change's related selection, the
-/// plan the branch's review lane makes from the same change set, under the
-/// review lane's key. That key names the selected changed files, so the
-/// verdict answers only that change set at that tree: a different base whose
-/// diff differs, or another change set, keys apart, and none of them is ever
-/// the whole suite's key.
 #[test]
 fn manual_rust_tests_plan_on_a_branch_runs_the_related_selection() {
     let checks = rust_tests_shaped_checks();
@@ -1830,7 +1733,6 @@ fn manual_rust_tests_plan_on_a_branch_runs_the_related_selection() {
         "a related verdict never answers for the suite"
     );
 
-    // The same head measured against an older base also changed lib.rs.
     let older_base = [
         change("src-tauri/os/cairn-core/src/execution/selection.rs"),
         change("src-tauri/os/cairn-core/src/lib.rs"),
@@ -1843,9 +1745,6 @@ fn manual_rust_tests_plan_on_a_branch_runs_the_related_selection() {
     assert_ne!(full_key, wider_key);
 }
 
-/// A branch change the check's inputs do not reach is not the check's
-/// question: the request runs nothing and answers with no verdict naming the
-/// full-suite opt-in, never the whole suite and never a green.
 #[test]
 fn manual_plan_whose_change_misses_the_inputs_runs_nothing() {
     let checks = rust_tests_shaped_checks();
@@ -1872,9 +1771,6 @@ fn manual_plan_whose_change_misses_the_inputs_runs_nothing() {
     assert_eq!(full.command, "bun run test:rust:full");
 }
 
-/// The selection a related run names: it says what it was selected from and
-/// never reads as the whole suite, even when its planner widened it to every
-/// test.
 #[test]
 fn related_selection_label_never_reads_as_the_whole_suite() {
     let related = super::manual::RelatedSelection {
@@ -1902,8 +1798,6 @@ fn related_selection_label_never_reads_as_the_whole_suite() {
     );
 }
 
-/// A command with two selectors has no whole-suite form, so a manual run
-/// refuses it as unrunnable instead of executing a leftover literal.
 #[test]
 fn manual_run_refuses_a_command_with_two_selectors() {
     let temp = TempDir::new().unwrap();
@@ -1926,9 +1820,6 @@ fn manual_run_refuses_a_command_with_two_selectors() {
     .expect_err("two selectors have no whole-suite form");
 }
 
-/// A selector check that cannot narrow executes its `fullCommand`, so that
-/// command keys the verdict: editing it alone must not let a verdict of the
-/// old command answer for the new one.
 #[test]
 fn full_command_is_part_of_a_checks_identity() {
     let key = |full: Option<&str>| {
@@ -1951,9 +1842,6 @@ fn full_command_is_part_of_a_checks_identity() {
     assert_ne!(key(Some("tool full-a")), key(Some("tool full-b")));
 }
 
-/// For a placeholder-free check the executed command IS the configured one,
-/// so the manual key stays byte-identical to the lane key and no stored
-/// verdict is orphaned.
 #[test]
 fn manual_key_is_unchanged_for_placeholder_free_checks() {
     let entries = [(
@@ -1991,13 +1879,6 @@ fn manual_key_is_unchanged_for_placeholder_free_checks() {
     }
 }
 
-/// cairn/9519: main's lane resolves its contract under
-/// `RequestedSelection::Full` (no related change) and is answered by a complete
-/// row under the input key that resolution returns. A change confined to
-/// `mainImpact` must move that key, so a docs-only merge gets a new whole-suite
-/// run, while a change outside the key keeps the covering row. On the branch
-/// the same docs-only change is not applicable, and a related run of a tree
-/// keys on its expanded command, so it never stands in for main's full run.
 #[test]
 fn main_impact_moves_mains_full_key_and_a_partial_verdict_never_stands_in() {
     let config = "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n    \
@@ -2099,8 +1980,6 @@ async fn post_publication_verification_failure_removes_temporary_check_ref() {
     .await;
 }
 
-/// Publishing a sealed check ref is invisible to jj and takes no
-/// `packed-refs.lock`, so it does not queue behind whoever holds the store.
 #[tokio::test]
 async fn publishing_a_check_ref_does_not_wait_for_the_store_lock() {
     let temp = tempfile::tempdir().unwrap();
@@ -2126,11 +2005,6 @@ async fn publishing_a_check_ref_does_not_wait_for_the_store_lock() {
     std::mem::forget(published);
 }
 
-/// `git update-ref -d` always rewrites `packed-refs`, so retiring a sealed
-/// check reference contends for the repository's one `packed-refs.lock` —
-/// and git does not wait for that lock at all, it fails immediately. Losing
-/// that race is what discarded the verdicts of two review lanes that had
-/// both already finished, so the deletion has to be the patient one.
 #[tokio::test]
 async fn sealed_check_ref_delete_waits_for_a_held_then_released_packed_refs_lock() {
     let temp = tempfile::tempdir().unwrap();
@@ -2164,17 +2038,12 @@ async fn sealed_check_ref_delete_waits_for_a_held_then_released_packed_refs_lock
         started.elapsed() >= std::time::Duration::from_secs(1),
         "the fixture must actually have made the deletion wait"
     );
-    // The sweep releases the ref once the deletion's result reaches it, which
-    // is after the ref has left the disk; held-past-deletion is the safe order.
     wait_until("the retired reference is released", || {
         !check_ref_is_held(&reference)
     })
     .await;
 }
 
-/// Releases that arrive together are retired by one ref transaction, and a
-/// released ref stays held — out of the ref-store sweep's reach — until it
-/// is actually gone.
 #[tokio::test]
 async fn released_check_refs_are_retired_together_and_stay_held_until_deleted() {
     let temp = tempfile::tempdir().unwrap();
@@ -2198,10 +2067,6 @@ async fn released_check_refs_are_retired_together_and_stay_held_until_deleted() 
             "a released ref is held until it is deleted"
         );
     }
-    // The refs leave the disk mid-round, before the sweep counts the
-    // transaction. The store's pending entry is removed only by the sweep's
-    // final, empty pass, which follows every round's count, so its absence
-    // means the count is final.
     wait_until("the retirement sweep finishes", || {
         !retiring_check_refs().contains_key(&store)
     })
@@ -2223,7 +2088,6 @@ async fn released_check_refs_are_retired_together_and_stay_held_until_deleted() 
     }
 }
 
-/// One stale entry fails a batched transaction; the rest are still retired.
 #[tokio::test]
 async fn a_stale_entry_does_not_keep_the_rest_of_its_batch() {
     let temp = tempfile::tempdir().unwrap();
@@ -2254,8 +2118,6 @@ async fn a_stale_entry_does_not_keep_the_rest_of_its_batch() {
     assert_eq!(failed[0].0.reference, "refs/cairn/checks/moved");
 }
 
-/// A batch that cannot retire its check ref releases it rather than
-/// holding it forever, so the ref-store sweep can retire it instead.
 #[tokio::test]
 async fn a_check_ref_whose_cleanup_gives_up_is_left_for_the_sweep() {
     let temp = TempDir::new().unwrap();
@@ -2264,7 +2126,6 @@ async fn a_check_ref_whose_cleanup_gives_up_is_left_for_the_sweep() {
     hold_check_ref(&reference);
     assert!(check_ref_is_held(&reference));
 
-    // Not a repository at all, so every cleanup attempt fails.
     drop(TemporaryCheckRef {
         orch: orch.clone(),
         repository: temp.path().join("not-a-repository"),
@@ -2303,7 +2164,6 @@ async fn dropped_temporary_check_ref_retries_cleanup_under_store_lock() {
         commit,
         armed: true,
     });
-    // Past the debounce: the sweeper is now queued on the store lock.
     tokio::time::sleep(CHECK_REF_RETIRE_DEBOUNCE * 3).await;
     assert!(
         check_ref_exists(&repo, &reference),
@@ -2333,10 +2193,6 @@ fn pending_check_ref_retirements(store: &Path) -> usize {
         .map_or(0, |pending| pending.refs.len())
 }
 
-/// A ref is often released by a destructor while the task holding it is
-/// dropped, and that task may be on a runtime that is itself going away,
-/// as a turn-end wave started off any runtime used to be. Its retirement
-/// must not go down with that runtime.
 #[tokio::test]
 async fn a_check_ref_released_on_a_runtime_that_then_ends_is_still_retired() {
     let temp = tempfile::tempdir().unwrap();
@@ -2358,7 +2214,6 @@ async fn a_check_ref_released_on_a_runtime_that_then_ends_is_still_retired() {
                         .expect("the sealed check reference publishes");
                 drop(published);
             });
-            // The runtime drops here, with anything that was spawned onto it.
         }
     });
     tokio::task::spawn_blocking(move || wave.join().unwrap())
@@ -2371,10 +2226,6 @@ async fn a_check_ref_released_on_a_runtime_that_then_ends_is_still_retired() {
     .await;
 }
 
-/// A sweep that ends with its batch taken but not deleted gives the batch
-/// back and lets the next release start a new sweep, rather than leaving
-/// the store marked as swept, and its refs held, for the rest of the
-/// process.
 #[tokio::test]
 async fn a_sweep_dropped_mid_batch_hands_its_batch_to_the_next_sweep() {
     let temp = tempfile::tempdir().unwrap();
@@ -2389,7 +2240,6 @@ async fn a_sweep_dropped_mid_batch_hands_its_batch_to_the_next_sweep() {
         git(&repo, &["update-ref", reference, &commit]);
         hold_check_ref(reference);
     }
-    // Holding the store makes the sweep take its batch and then wait.
     let held = orch
         .acquire_jj_store_lock(
             &store,
@@ -2426,8 +2276,6 @@ async fn a_sweep_dropped_mid_batch_hands_its_batch_to_the_next_sweep() {
     .await;
 }
 
-/// A sweep dropped before it ever ran, as a task spawned onto a runtime
-/// already shutting down is, leaves no store marked as swept.
 #[tokio::test]
 async fn a_sweep_dropped_before_it_ran_leaves_its_store_unswept() {
     let temp = tempfile::tempdir().unwrap();
@@ -2625,11 +2473,7 @@ fn result_key_is_impact_filtered_and_includes_definition_platform_and_toolchain(
     );
 }
 
-// --- keying by the derived closure --------------------------------------
-
-/// A pinned workspace graph plus the source files a case needs. These tests
-/// assert closure keying, so their graph must not change with the checkout
-/// while the parallel suite is running.
+// WHY: Pin the workspace graph so unrelated checkout changes cannot move the expected closure.
 fn workspace_tree(sources: &[(&str, &str)]) -> crate::execution::inputs::fixtures::TreeFixture {
     use crate::execution::inputs::fixtures::TreeFixture;
 
@@ -2688,8 +2532,6 @@ fn scoped(command: &str, tokens: &[&str]) -> CheckCommand {
     definition
 }
 
-/// This check's key over this tree, with its selector resolved from the same
-/// tree — exactly what the runners do.
 fn scoped_key(
     definition: &CheckCommand,
     extra_inputs: &HashMap<String, Vec<String>>,
@@ -2727,8 +2569,6 @@ fn a_change_outside_a_scoped_check_s_closure_reuses_its_verdict() {
         "a frontend-only commit changes no Rust input, so the verdict is reused"
     );
 
-    // And a change INSIDE the closure moves the key, including one in a
-    // transitive dependency the check never names.
     for path in [
         "src-tauri/os/cairn-core/src/lib.rs",
         "src-tauri/os/cairn-vcs/src/lib.rs",
@@ -2815,12 +2655,6 @@ fn a_config_error_runs_nothing_and_caches_nothing() {
         .expect("an impact slice cannot carry a scope closure");
 }
 
-/// cairn/9519: rust-tests as the REAL config declares it, under the real
-/// globset. A script no Rust lane reads (cairn/9362's diff) starts no review
-/// lane, while the runner's own closure, a crate's declared script or doc and a
-/// crate's source still do. A source scan's input (`mainImpact`) starts no
-/// review lane but moves the key, so main's full run answers to it. The merge
-/// queue's pool decision (`scope.rs`) plans through the same `plan_checks`.
 #[test]
 fn rust_tests_starts_for_what_it_reads_and_not_for_an_unrelated_script() {
     let config = include_str!("../../../../../../.cairn/config.yaml");
@@ -2887,11 +2721,6 @@ fn rust_tests_starts_for_what_it_reads_and_not_for_an_unrelated_script() {
     }
 }
 
-/// cairn/5268's pin: codex-pin as the REAL config declares it. Its key
-/// moves when anything the suite compiles moves (a file deep in the
-/// `rust:cairn-models` closure) or the script it runs, and stays put for
-/// cairn-orch, which only the `ensure-sidecar` prerequisite compiles and
-/// whose failure is a non-reusable `prerequisite` red instead.
 #[test]
 fn codex_pin_keys_on_what_its_suite_compiles_and_runs() {
     use crate::execution::inputs::fixtures::real_workspace;
@@ -3174,8 +3003,6 @@ fn provisioned_runtime_pins_and_their_runner_enter_repository_check_keys() {
             let check = &contract.checks[name];
             let selector =
                 crate::execution::inputs::resolve_one(check, &contract.extra_inputs, &snapshot);
-            // The whole-tree lane gets a new tree ID when any blob changes;
-            // filtered lanes must move even without consulting that ID.
             let tree = crate::execution::selection::check_input_hash(
                 &entries,
                 &InputSelector::from_globs(&["**".into()]),
@@ -3328,9 +3155,6 @@ fn cache_entry(check_name: &str, tree_hash: &str, passed: bool) -> CheckResultCa
     }
 }
 
-/// The repo's `checks` shape: two `when:write` checks (frontend, typecheck)
-/// scoped to the frontend trees, one `when:review` check (rust) scoped to
-/// src-tauri.
 fn repo_checks() -> HashMap<String, CheckCommand> {
     let mut checks = HashMap::new();
     checks.insert(
@@ -3360,8 +3184,6 @@ fn repo_checks() -> HashMap<String, CheckCommand> {
     checks
 }
 
-// --- the write-cadence gate -------------------------------------------
-
 #[test]
 fn gate_is_empty_for_a_doc_only_change() {
     let plans = applicable_write_checks(
@@ -3373,10 +3195,6 @@ fn gate_is_empty_for_a_doc_only_change() {
     assert!(plans.is_empty(), "a doc-only commit triggers no checks");
 }
 
-// --- contract source: the evaluated commit declares its own checks ------
-
-/// Write a minimal `.cairn/config.yaml` declaring one `when:write` check
-/// whose command greps a marker file of the same name.
 fn write_checks_config(dir: &Path, check_name: &str) {
     let path = crate::config::project_source::live_config_path(dir);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3389,7 +3207,6 @@ fn write_checks_config(dir: &Path, check_name: &str) {
     .unwrap();
 }
 
-/// An empty `checks:` mapping is a config that declares no checks at all.
 fn write_checkless_config(dir: &Path) {
     let path = crate::config::project_source::live_config_path(dir);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3414,9 +3231,6 @@ fn commit_at(repo: &Path, message: &str) -> String {
     git(repo, &["rev-parse", "HEAD"])
 }
 
-/// A repository whose default branch carries check A and whose sibling
-/// branch carries check B — the exact shape of the leak: two live commits,
-/// each declaring a check the other's tree knows nothing about.
 fn sibling_definitions(temp: &TempDir) -> (std::path::PathBuf, String, String) {
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -3433,14 +3247,10 @@ fn sibling_definitions(temp: &TempDir) -> (std::path::PathBuf, String, String) {
     write_checks_config(&repo, "check-b");
     std::fs::write(repo.join("check-b.txt"), "marker").unwrap();
     let commit_b = commit_at(&repo, "define check-b");
-    // Leave the checkout on the default branch, as a project checkout sits
-    // while an agent branch advances elsewhere.
     git(&repo, &["checkout", "-q", "main"]);
     (repo, commit_a, commit_b)
 }
 
-/// Each sealed commit declares its own checks, and only its own: the
-/// definition and the content it evaluates come from one tree.
 #[test]
 fn a_commit_declares_its_own_checks_and_only_its_own() {
     let temp = tempfile::tempdir().unwrap();
@@ -3469,9 +3279,6 @@ fn a_commit_declares_its_own_checks_and_only_its_own() {
             "the command is the one this commit's own tree declares"
         );
 
-        // Selection agrees: planning this contract can only ever select the
-        // commit's own check, so a sibling's definition is never run or
-        // recorded against it.
         let changed = vec![change("src/lib.rs")];
         let inputs = inputs(&loaded.contract.checks);
         let planned = applicable_write_checks(&loaded.contract.checks, &inputs, &changed, "");
@@ -3484,9 +3291,6 @@ fn a_commit_declares_its_own_checks_and_only_its_own() {
     }
 }
 
-/// The canonical checkout sits on the default branch while a sibling job
-/// seals its own commit. The sibling's cadence sees only its own check; the
-/// project-level projection still reads the canonical configuration.
 #[test]
 fn a_sibling_commit_neither_reads_nor_feeds_the_project_projection() {
     let temp = tempfile::tempdir().unwrap();
@@ -3514,8 +3318,6 @@ fn a_sibling_commit_neither_reads_nor_feeds_the_project_projection() {
     );
 }
 
-/// A check begins at the commit that adds it and stops at the commit that
-/// removes it — never earlier, never later.
 #[test]
 fn adding_and_removing_a_check_takes_effect_only_from_its_own_commit() {
     let temp = tempfile::tempdir().unwrap();
@@ -3619,8 +3421,6 @@ fn detailed_commit_config_outcomes_preserve_their_diagnostics() {
     .unwrap_err();
     assert!(matches!(&error, CommitChecksContractError::Parse(_)));
 
-    // A selector this build cannot read costs only its own check: the
-    // commit's contract loads, with that check set aside and named.
     let sealed = checks_contract_at_commit_detailed(
         &ProjectConfigSource::InTree { checkout: &repo },
         &repo,
@@ -3663,8 +3463,6 @@ fn detailed_commit_config_outcomes_preserve_their_diagnostics() {
     .is_some());
 }
 
-// --- passing-baseline delta selection ---------------------------------
-
 #[test]
 fn tree_entry_delta_reports_added_changed_removed_under_impact_globs() {
     let baseline = vec![
@@ -3700,10 +3498,6 @@ fn tree_entry_delta_reports_added_changed_removed_under_impact_globs() {
 const TEST_PLATFORM: &str = "test-platform";
 const TEST_TOOLCHAIN: &str = "test-toolchain";
 
-/// A cache row whose `input_hash` is the REAL key for `check` over
-/// `baseline_entries` — i.e. a green row genuinely written under that contract.
-/// Narrowing now requires this, so a row with a synthetic hash reads as
-/// contract-mismatched and correctly declines to narrow.
 fn cache_entry_under(
     check_name: &str,
     tree_hash: &str,
@@ -3816,17 +3610,8 @@ fn baseline_decision_falls_back_to_cumulative_on_empty_or_uncertain_delta() {
     assert_eq!(unreadable_current, cumulative);
 }
 
-/// The checks contract is re-read from the LIVE project config on every commit,
-/// so a green verdict can outlive the definition that produced it. Widening
-/// `impact` is the dangerous direction: the old run never examined the newly
-/// covered tree, yet diffing that same tree under the new globs reports the file
-/// as unchanged and drops it from the selector. Nothing else catches this — the
-/// input-hash cache correctly misses, and the row-ranking query cannot know which
-/// contract a row was written under.
 #[test]
 fn widened_impact_discards_a_baseline_that_never_covered_the_new_glob() {
-    // The green run examined only `src/**`, so the UI file in its tree went
-    // unchecked even though it sat right there.
     let baseline = vec![
         ("packages/ui/x.ts".to_string(), "x1".to_string()),
         ("src/a.ts".to_string(), "a1".to_string()),
@@ -3838,7 +3623,6 @@ fn widened_impact_discards_a_baseline_that_never_covered_the_new_glob() {
     );
     let green = cache_entry_under("frontend", "tree-a", true, &narrow, &baseline);
 
-    // The user then widens the live contract to cover packages/ui too.
     let widened = check(
         "bunx vitest related {changedFiles}",
         Some(&["src/**", "packages/ui/**"]),
@@ -3869,8 +3653,6 @@ fn widened_impact_discards_a_baseline_that_never_covered_the_new_glob() {
     );
 }
 
-/// Editing the command is the other contract change that invalidates a baseline:
-/// the green verdict was produced by a different runner invocation.
 #[test]
 fn changed_command_discards_the_baseline() {
     let baseline = vec![("src/a.ts".to_string(), "a1".to_string())];
@@ -3903,10 +3685,7 @@ fn changed_command_discards_the_baseline() {
 
 #[test]
 fn passing_baseline_delta_replans_changed_files_selector_to_new_file_only() {
-    // Commit A touched f1 and passed, so the cached baseline tree contains f1.
     let baseline = vec![("src/f1.ts".to_string(), "f1-a".to_string())];
-    // Commit B touches f2. The cumulative branch diff still contains f1 and f2,
-    // but a passing baseline makes the safe selector just the tree delta: f2.
     let current = vec![
         ("src/f1.ts".to_string(), "f1-a".to_string()),
         ("src/f2.ts".to_string(), "f2-b".to_string()),
@@ -3941,12 +3720,6 @@ fn passing_baseline_delta_replans_changed_files_selector_to_new_file_only() {
     assert_eq!(plan.scope, CheckScope::Partial);
 }
 
-// --- the turn-end-cadence gate ----------------------------------------
-
-/// A checks map with one check per cadence, all scoped to `src/**`. Every
-/// branch-wave selection test below therefore also proves that no write wave
-/// and no turn-end wave plans the handoff check `h`: only a PR-artifact write
-/// arms it.
 fn cadence_checks() -> HashMap<String, CheckCommand> {
     let mut checks = HashMap::new();
     checks.insert(
@@ -4048,16 +3821,10 @@ fn combined_tree_selection_keeps_only_applicable_review_gates() {
 
 #[test]
 fn turn_end_gate_runs_an_idle_aliased_check() {
-    // `when: idle` in a project config deserializes to CheckWhen::Review, so
-    // an un-migrated check still runs at turn-end (the alias path).
     let aliased: CheckWhen = serde_yaml::from_str("idle").unwrap();
     assert_eq!(aliased, CheckWhen::Review);
 }
 
-// --- summary formatting -----------------------------------------------
-
-/// A bare outcome with no structured detail and no output tail, so the
-/// summary renders only the header status line.
 fn outcome(name: &str, passed: bool, exit_code: Option<i32>) -> CheckOutcome {
     CheckOutcome {
         left_running: None,
@@ -4077,8 +3844,6 @@ fn outcome(name: &str, passed: bool, exit_code: Option<i32>) -> CheckOutcome {
     }
 }
 
-/// A lane the runner turned green by rerunning a failure in the same build is
-/// never served again: its flaky row is evidence about this run alone.
 #[test]
 fn a_lane_green_on_a_rerun_is_never_reused() {
     use crate::execution::check_evidence::rerun_fixture;
@@ -4100,12 +3865,9 @@ fn an_off_pin_green_reads_unverified_inline_and_is_never_reused() {
         crate::execution::check_parsers::parse_check_output("bun run test:api", output);
     assert!(!check_reuse_decision("bun run test:api", None, off_pin.parsed.as_ref()).reusable);
 
-    // On the pinned runtime the lane declares nothing: the exit code stands.
     assert!(check_reuse_decision("bun run test:api", None, None).reusable);
 }
 
-/// A test-runner parse with explicit pass/fail counts, so the summary's
-/// count-bearing annotations are exercised without a real runner.
 fn runner_parse(parser: &str, passed: usize, failed: usize) -> ParsedCheckResult {
     ParsedCheckResult {
         schema_version: 1,
@@ -4159,12 +3921,9 @@ fn summary_appends_failing_test_names_and_excerpt() {
         not_recorded: None,
     }];
     let s = format_check_summary(&results, &HashMap::new(), &HashMap::new());
-    // Then a detail block naming the failing test and quoting the error.
     assert!(s.contains("TS2322: Type 'string' is not assignable"));
 }
 
-/// Build a passing/failing outcome carrying a runner parse, for the
-/// count-bearing annotation tests.
 fn audit_block(
     state: &str,
     selection: &str,
@@ -4185,9 +3944,6 @@ fn audit_block(
     .unwrap()
 }
 
-/// A runner that exits 1 for its audit on a tree whose tests all passed has
-/// named its red, so it is no "runner failed outside any test". Any other
-/// exit stays the runner's own, however many findings sit beside it.
 #[test]
 fn a_gating_audit_on_a_green_run_is_an_ordinary_named_failure() {
     use crate::execution::check_parsers::PLAN_AUDIT_EXIT_CODE;
@@ -4206,8 +3962,6 @@ fn a_gating_audit_on_a_green_run_is_an_ordinary_named_failure() {
     assert!(!parse.exit_is_plan_audits(Some(101)));
 }
 
-/// A whole suite always explains statements, so its unjudged audit is worth
-/// a fresh run. A narrower selection can honestly reach none.
 #[test]
 fn only_a_whole_suites_unjudged_audit_refuses_reuse() {
     let result = |state: &str, selection: &str| {
@@ -4225,9 +3979,6 @@ fn only_a_whole_suites_unjudged_audit_refuses_reuse() {
     assert!(reusable(&result("evaluated", "full")));
 }
 
-// --- one wave per commit: fixers chain, then re-key, never re-run --------
-
-/// A declared fixer — the formatter shape this contract exists for.
 fn fixing_check(command: &str, impact: Option<&[&str]>) -> CheckCommand {
     CheckCommand {
         fixes: true,
@@ -4236,9 +3987,6 @@ fn fixing_check(command: &str, impact: Option<&[&str]>) -> CheckCommand {
     }
 }
 
-/// The repro's wave: this repository's write cadence, where the formatter
-/// sorts LAST by name and every other check reads the Rust sources it
-/// rewrites.
 fn write_wave() -> (HashMap<String, CheckCommand>, Vec<(CheckPlan, String)>) {
     let checks = HashMap::from([
         (
@@ -4266,8 +4014,6 @@ fn write_wave() -> (HashMap<String, CheckCommand>, Vec<(CheckPlan, String)>) {
             fixing_check("bun run fmt", Some(&["src-tauri/**/*.rs"])),
         ),
     ]);
-    // Plans are ordered by name, which is exactly where the formatter lands
-    // last and the cascade came from.
     let keyed: Vec<(CheckPlan, String)> = ["api", "lockfile", "migrations", "rust-fmt"]
         .into_iter()
         .map(|name| {
@@ -4280,10 +4026,6 @@ fn write_wave() -> (HashMap<String, CheckCommand>, Vec<(CheckPlan, String)>) {
     (checks, keyed)
 }
 
-/// #435 and cairn/7333: declared fixers chain in plan order and every other
-/// check is a verdict of its own, whatever platforms it names, because a
-/// verdict request is placed by its own platforms. Only a declared fixer the
-/// write cell cannot run is refused, because its fix folds only from there.
 #[test]
 fn a_write_wave_splits_fixers_from_verdicts_and_refuses_a_fixer_off_the_write_cell() {
     let (mut checks, keyed) = write_wave();
@@ -4319,7 +4061,6 @@ fn a_write_wave_splits_fixers_from_verdicts_and_refuses_a_fixer_off_the_write_ce
         )
     );
 
-    // Only cache misses are split; a hit never meets placement.
     let split = split_write_wave(&keyed, &checks, &[1], here, "bgsrv-mac");
     assert_eq!(
         split,
@@ -4329,8 +4070,6 @@ fn a_write_wave_splits_fixers_from_verdicts_and_refuses_a_fixer_off_the_write_ce
         }
     );
 
-    // An explicit empty trust set admits either write-cell OS, including
-    // alongside a restricted fixer; an omitted key still trusts only the runner.
     checks.get_mut("api").unwrap().fixes = true;
     checks.get_mut("api").unwrap().verdict_platforms = Some(vec![]);
     checks.get_mut("rust-fmt").unwrap().verdict_platforms = Some(vec!["macos".into()]);
@@ -4353,7 +4092,6 @@ fn a_write_wave_splits_fixers_from_verdicts_and_refuses_a_fixer_off_the_write_ce
     );
     assert_eq!(split.refused.len(), 1);
 
-    // Several declared fixers chain in plan order.
     checks.get_mut("rust-fmt").unwrap().verdict_platforms = None;
     checks.get_mut("api").unwrap().fixes = true;
     checks.get_mut("api").unwrap().verdict_platforms = None;
@@ -4362,10 +4100,6 @@ fn a_write_wave_splits_fixers_from_verdicts_and_refuses_a_fixer_off_the_write_ce
     assert_eq!(split.verifiers, vec![1]);
 }
 
-/// cairn/5005: write checks pinned to different machines can always run.
-/// Each lane is its own one-suite request carrying its own selector and its
-/// own affinity key, so there is no shared cell whose items must agree on one
-/// machine.
 #[test]
 fn write_checks_pinned_to_different_machines_are_separate_requests() {
     let pinned = |machine: &str| -> CheckCommand {
@@ -4455,23 +4189,14 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
 
 #[test]
 fn a_verdict_the_fix_invalidated_is_re_verified_rather_than_re_keyed() {
-    // Unless the fold left its inputs alone — the same argument the result
-    // cache itself rests on.
     assert!(verdict_survives_fix(
         true, false, true, "same", "same", false
     ));
-    // An unattributed fold invalidates even the fixer that produced it: it
-    // rewrote something it never declared, and nothing proves its verdict
-    // covers that.
     assert!(!verdict_survives_fix(
         true, true, false, "before", "after", false
     ));
 }
 
-/// Wave A answered pending, the agent committed B, and A's formatter fix
-/// then merged onto B. A's suite passed on A's tree; nothing ran B's code.
-/// That pass must not become B+fix's green: it carries only if B+fix left
-/// the suite's inputs exactly as A had them.
 #[test]
 fn a_fix_merged_onto_a_newer_head_carries_no_executed_verdict() {
     assert!(!verdict_survives_fix(
@@ -4487,18 +4212,14 @@ fn a_fix_merged_onto_a_newer_head_carries_no_executed_verdict() {
 #[test]
 fn a_fix_outside_every_declared_fixers_impact_is_not_attributed() {
     let fmt = fixing_check("bun run fmt", Some(&["src-tauri/**/*.rs"]));
-    // A lockfile the formatter cannot have written: it rewrote something it
-    // never declared, so the wave falls back to re-verification.
     assert!(!fix_is_attributed_to_declared_fixers(
         &["src-tauri/Cargo.lock".to_string()],
         &[&selector(&fmt)]
     ));
-    // No fixer can attribute nothing.
     assert!(!fix_is_attributed_to_declared_fixers(
         &["src-tauri/os/a.rs".to_string()],
         &[]
     ));
-    // A fixer with no impact globs owns the whole tree.
     let everything = fixing_check("format-everything", None);
     assert!(fix_is_attributed_to_declared_fixers(
         &["anywhere/at/all".to_string()],
@@ -4508,9 +4229,6 @@ fn a_fix_outside_every_declared_fixers_impact_is_not_attributed() {
 
 #[test]
 fn an_earlier_fixer_never_carries_a_later_fixers_rewrite() {
-    // Prettier, then `eslint --fix`, both declared fixers over the same
-    // files, so ESLint can rewrite a file Prettier already passed. They chain
-    // in plan order, and Prettier ran on the tree before ESLint's fold.
     let checks = HashMap::from([
         (
             "prettier".to_string(),
@@ -4539,8 +4257,6 @@ fn an_earlier_fixer_never_carries_a_later_fixers_rewrite() {
     assert_eq!(split.fixers, vec![0, 1], "both fixers chain, in plan order");
     assert_eq!(split.verifiers, vec![2], "the verdict waits for the chain");
 
-    // ESLint's fold is attributed to ESLint, and Prettier did execute.
-    // Neither carries Prettier's green onto a tree ESLint rewrote.
     let fixed = vec!["src/app.ts".to_string()];
     let eslint = selector(&checks["eslint"]);
     assert!(fix_is_attributed_to_declared_fixers(&fixed, &[&eslint]));
@@ -4553,8 +4269,6 @@ fn an_earlier_fixer_never_carries_a_later_fixers_rewrite() {
         "eslint produced the fold, so its own verdict carries"
     );
 }
-
-// --- timeout budgets + failure classification -------------------------
 
 #[test]
 fn sandbox_denial_evidence_is_legible_without_overwriting_command_output() {
@@ -4572,9 +4286,6 @@ fn sandbox_denial_evidence_is_legible_without_overwriting_command_output() {
     assert!(output.starts_with("1,412 tests passed"));
 }
 
-/// A lane's own output may print a lowercase errno denial, which the
-/// executor records as command-scoped evidence. The red it carries is the
-/// test's red: neither the text nor the appended evidence is infrastructure.
 #[test]
 fn lowercase_denial_in_lane_output_stays_an_ordinary_red() {
     let mut output = "--- FAIL: TestRuntimeLock\n    lock_test.go:12: open /run/user/1000/libpod/tmp/alive.lck: permission denied\nFAIL".to_string();
@@ -4598,7 +4309,6 @@ fn lowercase_denial_in_lane_output_stays_an_ordinary_red() {
 #[test]
 fn launch_broker_refusal_is_infrastructure_and_never_reusable() {
     let command = "bun run claude:pin:check";
-    // Observation 222453's recorded tail, with no workload stdout.
     let output = "stderr:\nlaunch broker EOF";
     for output in [
         output,
@@ -4651,10 +4361,6 @@ fn launch_broker_mentions_are_not_launch_refusals() {
     }
 }
 
-/// cairn/4650 specimen 4: an OOM killer's SIGTERM reached `rust-tests` as
-/// exit 143 and rendered as a red about the change. A termination signal
-/// is a killed run on every lane; a crash signal is still the process's own
-/// failure.
 #[test]
 fn a_termination_signal_exit_is_a_killed_run_and_a_crash_is_not() {
     for (exit, signal) in [(143, "SIGTERM"), (137, "SIGKILL")] {
@@ -4684,16 +4390,10 @@ fn a_termination_signal_exit_is_a_killed_run_and_a_crash_is_not() {
     );
 }
 
-/// cairn/5735: a compile the host ended (a terminating signal under rustc,
-/// or a storage error) exits 101 like a compile error, and is stored as
-/// `infrastructure` naming the ending, so it is charged to the machine as a
-/// death and never reused. A compile error about the code stays the
-/// tree's, and a crash signal stays the compiler's own outcome.
 #[test]
 fn a_compile_the_host_ended_is_stored_as_infrastructure_naming_the_ending() {
     use super::host_ended_compile_specimens::*;
     let command = "bun run test:rust:full";
-    // What the Rust test script reports for a build that never ran a test.
     let result = r#"{"schemaVersion":1,"parser":"nextest","complete":true,"selection":"full","undeclaredSkips":0,"tests":[]}"#;
     for (tail, ending, evidence) in [
         (
@@ -4771,11 +4471,6 @@ fn a_compile_the_host_ended_is_stored_as_infrastructure_naming_the_ending() {
     );
 }
 
-/// The store and the main cadence answer "did the host end this compile"
-/// with one predicate: the classifier stores `infrastructure` exactly when
-/// [`host_ended_compile`] holds over the output, and the excerpt it stores
-/// still yields the same ending to the cadence, which reads the stored
-/// tail with that predicate.
 #[test]
 fn the_store_and_the_cadence_share_one_host_ended_compile_predicate() {
     use super::host_ended_compile_specimens::*;
@@ -4822,13 +4517,6 @@ fn the_store_and_the_cadence_share_one_host_ended_compile_predicate() {
     }
 }
 
-/// cairn/6279: the external-host mirror builds under the executor's temp
-/// root, outside any build slot, and the macOS sandbox refused rustc's
-/// dep-info writes there. The retained output replays as a host-ended
-/// compile: infrastructure citing the first refused write, charged to the
-/// machine, never reused, never a red, rendered as no tally, and signed the
-/// same however cargo ordered the crates, so the lane breaker holds a
-/// standing refusal instead of rerunning it as if time would repair it.
 #[test]
 fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict() {
     use super::host_ended_compile_specimens::*;
@@ -4852,8 +4540,6 @@ fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict(
         "the evidence is the first refused write"
     );
 
-    // Rendered as the death it is: still failed, no test tally, and the
-    // stored excerpt keeps the refused write.
     let mut rendered = outcome("external-host", false, Some(101));
     rendered.failure_kind = Some(classification.kind);
     rendered.output_tail =
@@ -4864,8 +4550,6 @@ fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict(
         rendered.output_tail
     );
 
-    // One standing refusal signs one way, whichever crate cargo reached
-    // first and whichever checkout's temp key the mirror lives under.
     let signature = |output: &str| {
         let classification = classify(output).expect("classified");
         let (cause, evidence) = failure_cause_and_evidence(None, Some(&classification), output);
@@ -4882,8 +4566,6 @@ fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict(
         .replace("cbf981ee2f28", "0a1b2c3d4e5f");
     assert_eq!(signature(MIRROR_WRITE_DENIED_TAIL), signature(&reordered));
 
-    // Positive controls: the same refusal inside a build slot, and rustc's
-    // other output writes.
     let slot = MIRROR_WRITE_DENIED_TAIL.replace(
         "/Volumes/Builds/cairn-executor/tmp/cbf981ee2f28/cairn-external-host-5a853c8ef436/target",
         "/Users/dev/.cairn-exec/build-slots/cairn/slot-5/src-tauri/target",
@@ -4897,10 +4579,6 @@ fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict(
         assert_eq!(classification.kind, CheckFailureKind::Infrastructure);
     }
 
-    // Not evidence: a bare EPERM line on a target path outside a build
-    // slot, a refused write outside any compile, test names and result
-    // payloads that quote the diagnostic, an expected permission-denial
-    // test's output beside its failing row, and an exit that says nothing.
     let quoted = "error: error writing dependencies to `/t/target/debug/deps/a.d`: Operation not permitted (os error 1)";
     let without_denials = MIRROR_WRITE_DENIED_TAIL
         .lines()
@@ -4966,8 +4644,6 @@ fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict(
         assert_eq!(classify(&output), None, "{why}: {output}");
     }
 
-    // A build that recovered from a cache failure passed; no warning it
-    // printed on the way can turn the pass into anything else.
     let recovered = "warning: sccache failed fatally; compiling directly without cache\n\
                          sccache: encountered fatal error: failed to create output file\n\
                          \x20   Finished `dev` profile [unoptimized + debuginfo] target(s) in 41.20s";
@@ -4979,10 +4655,6 @@ fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict(
     }
 }
 
-/// cairn/5873: cargo fetching a private git dependency on a machine with no
-/// credential exits 101 and words it as a missing revision. It is stored as
-/// `infrastructure` naming the machine and the missing credential, never
-/// reused, charged to the machine, and kept off the wake path.
 #[test]
 fn a_dependency_fetch_without_a_credential_is_stored_as_infrastructure_naming_the_machine() {
     use super::git_credential_fetch_specimens::*;
@@ -5045,9 +4717,6 @@ fn a_dependency_fetch_without_a_credential_is_stored_as_infrastructure_naming_th
     );
 }
 
-/// Output that merely mentions git's words, a test that failed for its own
-/// reasons, a compile error, and a genuinely missing revision all keep the
-/// classification they had.
 #[test]
 fn credential_lookalikes_keep_their_classification() {
     use super::git_credential_fetch_specimens::*;
@@ -5073,8 +4742,6 @@ fn credential_lookalikes_keep_their_classification() {
         None,
         "a passing row that names git's line is blanked before the scan"
     );
-    // Compiler diagnostics echo source lines, and this suite's own
-    // fixtures are such lines: a build broken beside them is the tree's.
     let rustc = format!(
         "error[E0308]: mismatched types\n    --> os/cairn-core/src/execution/checks.rs:6287:9\n     |\n6287 | {}\n     |         ^^^^^ expected `&str`, found `()`\nerror: could not compile `cairn-core` (lib test) due to 1 previous error",
         TM_230_TAIL.lines().nth(1).unwrap()
@@ -5103,9 +4770,6 @@ fn credential_lookalikes_keep_their_classification() {
     );
 }
 
-/// The lane breaker groups infrastructure reds by their failure signature,
-/// so the same red on two machines must sign the same though its stored
-/// reason names each machine.
 #[test]
 fn one_infrastructure_red_on_two_machines_signs_the_same() {
     use super::git_credential_fetch_specimens::TM_230_TAIL;
@@ -5133,10 +4797,6 @@ fn one_infrastructure_red_on_two_machines_signs_the_same() {
     );
 }
 
-/// The classifier stores `infrastructure` for a credential failure exactly
-/// when the shared matcher the executor's GitHub probe reads `git ls-remote`
-/// with holds over the output, so the two cannot disagree about what a
-/// credential failure looks like.
 #[test]
 fn the_classifier_and_the_github_probe_share_one_credential_matcher() {
     use super::git_credential_fetch_specimens::*;
@@ -5164,10 +4824,6 @@ fn the_classifier_and_the_github_probe_share_one_credential_matcher() {
     }
 }
 
-/// The manual reply classifies a failed run the way the wake body and the
-/// merge gate do: a killed run and an empty selection are not reds, a
-/// substrate failure keeps its machinery wording, and an ordinary red stays
-/// a red.
 #[test]
 fn a_manual_run_without_a_verdict_never_reports_a_red() {
     let kind = |failure_kind: Option<CheckFailureKind>| {
@@ -5241,14 +4897,11 @@ fn an_index_restore_failure_is_named_beside_the_discard() {
 #[test]
 fn resolve_timeout_prefers_schema_then_default_then_cap() {
     let default_ms = DEFAULT_REVIEW_CHECK_TIMEOUT_MS;
-    // No check / no schema timeout ⇒ the cadence default.
     assert_eq!(resolve_check_timeout_ms(None, default_ms), default_ms);
     let mut c = check("run", None, CheckWhen::Review);
     assert_eq!(resolve_check_timeout_ms(Some(&c), default_ms), default_ms);
-    // A schema timeout (SECONDS) wins, converted to ms.
     c.timeout = Some(120);
     assert_eq!(resolve_check_timeout_ms(Some(&c), default_ms), 120_000);
-    // An absurd value is clamped to the hard 60-minute ceiling.
     c.timeout = Some(10_000);
     assert_eq!(
         resolve_check_timeout_ms(Some(&c), default_ms),
@@ -5284,9 +4937,6 @@ async fn merge_gate_classifies_all_substrate_failures_as_infrastructure() {
         attempt_id: "attempt".to_string(),
         diagnostic: "publication failed".to_string(),
     });
-    // A cancellation is not here: it is not a substrate failure, and the
-    // gate reports it as one (see
-    // `merge_gate_reports_a_cancelled_lane_as_a_cancellation`).
     failures.push(CellOutcome::StorageFailure {
         request_id: "request".to_string(),
         attempt_id: "attempt".to_string(),
@@ -5387,10 +5037,6 @@ async fn merge_gate_classifies_all_substrate_failures_as_infrastructure() {
     }
 }
 
-/// A check its executor stopped for stalling is a named non-verdict on both
-/// paths a result arrives by, whatever exit code the killed process left,
-/// and its diagnostic is the request's own evidence: how long it was quiet
-/// and when it last wrote, not what the machine is doing now.
 #[tokio::test]
 async fn a_stalled_command_is_a_named_non_verdict_on_both_paths() {
     let stop = cairn_common::executor_protocol::CommandStop::Silent {
@@ -5418,7 +5064,6 @@ async fn a_stalled_command_is_a_named_non_verdict_on_both_paths() {
         other => panic!("a stalled command became {other:?}"),
     };
 
-    // One check of a coalesced batch, narrowed to its own outcome.
     let mut item_metadata = metadata.clone();
     item_metadata.stop = Some(stop.clone());
     let failure = check_result_from_cell_outcome(
@@ -5440,7 +5085,6 @@ async fn a_stalled_command_is_a_named_non_verdict_on_both_paths() {
     .expect_err("a stopped command is not a verdict");
     stalled(&failure);
 
-    // The write cadence's typed batch outcome.
     let item = serde_json::json!({
         "header": "rust-tests", "body": "the tail", "succeeded": false,
         "suspended": false, "exitCode": 137, "startedAtUnixMs": 1,
@@ -5468,8 +5112,6 @@ async fn a_stalled_command_is_a_named_non_verdict_on_both_paths() {
             .expect_err("a stopped command is not a verdict"),
     );
 
-    // Never a red: the merge gate reads it as infrastructure, not as a
-    // result about the tree.
     let db = cache_db().await;
     let results = run_planned_checks(
         db,
@@ -5493,10 +5135,6 @@ async fn a_stalled_command_is_a_named_non_verdict_on_both_paths() {
     ));
 }
 
-/// A stall is charged to the platform it happened on, end to end: three
-/// macOS silent stops, decoded from real cell outcomes and recorded by the
-/// evaluator, leave a `[linux, macos]` request free to run on Linux, and
-/// the stalled result still names its machine.
 #[tokio::test]
 async fn three_macos_stalls_leave_a_linux_request_runnable() {
     use crate::execution::cache::{claim_check_execution, get_suppressed_check_result};
@@ -5556,7 +5194,6 @@ async fn three_macos_stalls_leave_a_linux_request_runnable() {
         ..InfraScopes::head_only("job-a", "commit-a")
     };
     for _ in 0..crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
-        // Submission reserves the attempt; the evaluator records its result.
         assert!(matches!(
             claim_check_execution(db.clone(), "project-a", &lane.name, "ih-rust", &scopes).unwrap(),
             crate::execution::cache::CheckExecutionClaim::Clear { .. }
@@ -5613,15 +5250,6 @@ async fn three_macos_stalls_leave_a_linux_request_runnable() {
     );
 }
 
-/// Every reason a cell can refuse to start, mapped to the condition class an
-/// agent is told — one at a time, from an exhaustive match, so a new reason
-/// upstream cannot reach an agent as a generic "could not start".
-///
-/// The classes that matter are the ones that call for different responses:
-/// wait (capacity), look at the fleet (no machine, draining, unreachable),
-/// look at the environment (preparation), and look at Cairn (dispatch,
-/// storage). Collapsing these into one label is what forced every reader to
-/// the operator log (CAIRN-3345).
 #[test]
 fn every_no_start_reason_keeps_its_own_condition_class() {
     use cairn_common::executor_protocol::{ExecutorSubstrateState, HostPressureCondition};
@@ -5686,15 +5314,6 @@ fn deadline(
     }
 }
 
-/// An elapsed deadline is a moment, not a condition: what the wait was ON is
-/// in the executor's evidence, and the fleet already decides from that same
-/// evidence whether the wait was worth having. So retry eligibility here must
-/// equal the fleet's own capacity verdict, specimen for specimen.
-///
-/// Without this, a machine that stopped answering or was draining would be
-/// waited through two more horizons and then reported as "could not obtain
-/// capacity" — the condition-class collapse this mapping exists to remove,
-/// reintroduced at the one reason where evidence decides.
 #[test]
 fn a_deadlines_retry_eligibility_matches_the_fleets_own_capacity_verdict() {
     use crate::fleet::placement::{classify_unavailable, LinkRestoration};
@@ -5745,12 +5364,6 @@ fn a_deadlines_retry_eligibility_matches_the_fleets_own_capacity_verdict() {
     }
 }
 
-/// Capacity and retirement of the selected environment are the two
-/// conditions a fresh placement can relieve. Everything else is
-/// re-presented unchanged and would only spend the machine twice.
-/// A check preempted for an inference load is the named non-verdict: not
-/// red, re-armable like capacity, charged to no machine or fleet, presented
-/// again at once, and its record names the model and the measured memory.
 #[test]
 fn a_preempted_check_is_a_named_non_verdict_presented_again() {
     use crate::fleet::{inference::Preemption, CancelCause, CellAccount};
@@ -5806,10 +5419,6 @@ fn a_preempted_check_is_a_named_non_verdict_presented_again() {
     ));
 }
 
-/// No observation carried `command_oom_killed` while bgsrv-ub's kernel
-/// killed three rustc processes, because the stop never arrived. When it
-/// does, the observation stores the shape, never prose, and the result
-/// names the victim, its size and the machine.
 #[test]
 fn an_out_of_memory_stop_is_stored_as_its_shape_and_names_the_victim() {
     let stopped = stopped_command_failure(
@@ -5906,7 +5515,6 @@ fn predicted(relief_ms: u64, occupant_count: usize) -> crate::fleet::occupancy::
     )
 }
 
-/// 2026-10-19T09:48:00Z.
 const PARKED_AT: u64 = 1_792_403_280_000;
 
 fn placing(since_unix_ms: u64) -> crate::fleet::CheckDispatch {
@@ -5936,8 +5544,6 @@ fn running_on(
     }
 }
 
-/// The board follows the execution while the submission is outstanding,
-/// and says each phase once.
 #[tokio::test(start_paused = true)]
 async fn an_outstanding_batch_moves_from_parked_to_running_on_its_board() {
     let reads = std::sync::atomic::AtomicUsize::new(0);
@@ -6015,9 +5621,6 @@ fn a_manual_requester_keeps_the_running_diagnostic_and_its_machine() {
     assert_eq!(parked.state, "parked");
 }
 
-/// The named wait reaches the agent. A capacity row that says only "there
-/// was no room" is the row CAIRN-3429 was filed about; every other shape is
-/// left alone because none of them was about waiting.
 #[test]
 fn only_a_capacity_refusal_is_told_what_it_waited_on() {
     let mut outcome = capacity_outcome([0, 1]);
@@ -6055,13 +5658,6 @@ fn only_a_capacity_refusal_is_told_what_it_waited_on() {
     );
 }
 
-/// Two selector groups are two different waits.
-///
-/// A batch whose items name different executors is presented as separate
-/// requests against separate machines, so each group is blocked by its own
-/// occupant and is attributed before the results merge. One basis stamped
-/// across the whole batch would tell half its rows the name of work they
-/// were never queued behind.
 #[test]
 fn each_selector_group_is_attributed_to_its_own_blocker() {
     let mut linux_group = capacity_outcome([0, 1]);
@@ -6109,9 +5705,6 @@ fn each_selector_group_is_attributed_to_its_own_blocker() {
     );
 }
 
-/// What must NOT retry. A structural refusal has the same answer next time,
-/// a cancellation was deliberate, and a partially-run batch already spent
-/// the machine on the part that ran.
 #[test]
 fn a_refusal_that_time_cannot_relieve_surfaces_at_once() {
     assert_eq!(
@@ -6126,8 +5719,6 @@ fn a_refusal_that_time_cannot_relieve_surfaces_at_once() {
     );
 }
 
-/// The inline diagnostic of a substrate failure, with the authored
-/// explanation in front of it removed.
 fn inline_diagnostic(failure: &SubstrateFailure) -> String {
     let message = failure.agent_message();
     let (explanation, inline) = message
@@ -6141,10 +5732,6 @@ fn inline_diagnostic(failure: &SubstrateFailure) -> String {
     inline.to_string()
 }
 
-/// Every shape, so the bound is checked against all of them rather than
-/// against whichever one a specimen happens to use. The match below makes
-/// the list exhaustive by construction: a new shape stops compiling here
-/// until it is added.
 const ALL_SUBSTRATE_SHAPES: [SubstrateFailureShape; 18] = [
     SubstrateFailureShape::Dispatch,
     SubstrateFailureShape::Capacity,
@@ -6166,10 +5753,6 @@ const ALL_SUBSTRATE_SHAPES: [SubstrateFailureShape; 18] = [
     SubstrateFailureShape::MeasurementBlind,
 ];
 
-/// A failing observation stores its shape as a token, and rows already on
-/// disk must keep their meaning: every shape round-trips, no two share a
-/// token, and the token the dormant re-arm reads is pinned literally, so a
-/// rename of the variant cannot move it.
 #[test]
 fn every_shape_round_trips_through_its_stored_token() {
     let mut seen = std::collections::HashSet::new();
@@ -6191,11 +5774,6 @@ fn every_shape_round_trips_through_its_stored_token() {
     );
 }
 
-/// The bound is on the COMPOSED message, so it has to hold for every lead
-/// and for an attribution of any length — not for the one shape a specimen
-/// happens to exercise. The ten leads differ by tens of characters, and a
-/// capacity refusal splices in placement text with no structural limit, so
-/// a per-diagnostic bound leaves the stored record free to overrun.
 #[test]
 fn every_shape_composes_inside_the_message_bound() {
     let log = "x".repeat(20_000);
@@ -6230,9 +5808,6 @@ fn every_shape_composes_inside_the_message_bound() {
         );
     }
 
-    // Attribution is composed from placement records and has no length of
-    // its own, so it is the path that can push the total past the bound —
-    // and the path that could silently spend the evidence's share.
     let wait = "CAIRN-3414's rust-tests ".repeat(200);
     let mut attributed = SubstrateFailure::new(SubstrateFailureShape::Capacity, &log);
     attributed.name_the_wait(&wait);
@@ -6287,12 +5862,6 @@ fn agent_diagnostic_is_unicode_safe_and_bounded_without_mutating_operator_detail
     assert_eq!(failure.diagnostic(), diagnostic);
 }
 
-/// Two misdiagnoses four days apart read a SIGKILLed remote process as an
-/// inexplicable clean transport exit, because the stored diagnostic kept
-/// the beginning of the captured executor log and cut the end — which is
-/// where processes die. The lines that decide the question, including the
-/// machine-parseable `CAIRN_REMOTE_PROCESS_EXIT`, are the last ones, so the
-/// budget's remainder is spent there (cairn/4380).
 #[test]
 fn an_overflowing_executor_log_keeps_the_lines_that_say_how_the_process_died() {
     let mut log = String::from(
@@ -6322,10 +5891,6 @@ fn an_overflowing_executor_log_keeps_the_lines_that_say_how_the_process_died() {
     );
 }
 
-/// Composition happens at the executor seam, so it must survive the whole
-/// path to the text an agent actually reads: the check outcome appended to
-/// its tool result, and the cache row the `/checks` surface and the wake
-/// detail read back later.
 #[tokio::test]
 async fn the_agent_facing_verdict_and_cache_row_carry_the_failing_step() {
     let scratch_path = "remove cell scratch /Users/mitch/.cairn/build-slots/cairn/.authority/slot-366/scratch: Directory not empty";
@@ -6379,10 +5944,6 @@ async fn the_agent_facing_verdict_and_cache_row_carry_the_failing_step() {
     }
 }
 
-/// cairn/6341. A macOS row records the nested-Seatbelt state its executor
-/// attested for the run, so a row from a lane under the credential floor
-/// says it ran without the capability. A Linux row, and evidence that
-/// names no measured context, record nothing.
 #[test]
 fn a_macos_row_records_the_lanes_attested_nested_seatbelt_state() {
     use cairn_common::executor_protocol::{
@@ -6574,8 +6135,6 @@ fn cancelled_outcome(name: &str) -> CheckOutcome {
     record_cancelled_check("job", name, crate::fleet::CancelCause::JobStopped)
 }
 
-/// A cancelled gating lane judged nothing: the merge is told to retry,
-/// never that the tree is red or that the infrastructure failed.
 #[test]
 fn merge_gate_reports_a_cancelled_lane_as_a_cancellation() {
     let result = review_tree_gate_result(vec![cancelled_outcome("rust-tests")]);
@@ -6585,7 +6144,6 @@ fn merge_gate_reports_a_cancelled_lane_as_a_cancellation() {
     assert_eq!(detail, "check 'rust-tests' cancelled: job stopped");
 }
 
-/// A cancellation must not hide a real red that came after it.
 #[test]
 fn merge_gate_still_reports_a_red_behind_a_cancelled_lane() {
     let mut red = outcome("lint", false, Some(1));
@@ -6675,8 +6233,6 @@ async fn a_remote_lane_left_running_records_no_failure_or_cancellation() {
     );
 }
 
-/// Every way the executor or the fleet reports a cancellation becomes the
-/// one typed cancellation, carrying the cause the runner recorded.
 #[test]
 fn every_cancellation_shape_maps_to_a_cancellation_with_its_cause() {
     use crate::fleet::{CancelCause, CellAccount, CoalescedWaitError};
@@ -6738,9 +6294,6 @@ fn executor_unavailable_outcome() -> CellOutcome {
     }
 }
 
-/// A lost link is laid at the machine that held the work, by name, and
-/// only when one did. Before any claim the honest sentence is that the
-/// fleet had nowhere to send it.
 #[test]
 fn lost_contact_is_said_only_of_a_machine_that_held_the_check() {
     let placed = crate::fleet::CellAccount {
@@ -6772,15 +6325,10 @@ fn lost_contact_is_said_only_of_a_machine_that_held_the_check() {
     assert!(unplaced.placement().is_none());
 }
 
-/// The rows a lost link writes name the machine that claimed the check,
-/// which is what makes the failure attributable after the fact. They carry
-/// that machine's advertised platform, never the coordinator's: a Linux
-/// lane requested from a Mac and lost is a Linux row (cairn/5175).
 #[tokio::test]
 async fn a_lost_link_records_the_machine_that_held_the_check() {
     let db = cache_db().await;
     let plans = vec![(plan("cargo-test", "cargo test"), "ih-link".to_string())];
-    // A platform no coordinator runs, so the coordinator's cannot pass for it.
     let placed = crate::fleet::CellAccount {
         placement: Some(crate::fleet::CellPlacement {
             executor_id: "e-1".into(),
@@ -6850,8 +6398,6 @@ async fn a_lost_link_records_the_machine_that_held_the_check() {
     assert_eq!(legacy.as_deref(), Some("plan9/mips64"));
 }
 
-/// A lane that failed before any machine claimed it ran nowhere, so its
-/// row names no platform rather than the requester's.
 #[tokio::test]
 async fn an_unclaimed_substrate_failure_records_no_platform() {
     let db = cache_db().await;
@@ -6889,8 +6435,6 @@ async fn an_unclaimed_substrate_failure_records_no_platform() {
     assert_eq!(recorded.as_deref(), Some("- -/-"));
 }
 
-/// A result the runner lost is a bug in Cairn, and says so; it never
-/// claims a machine was lost.
 #[test]
 fn a_lost_coalesced_result_is_a_runner_fault_not_a_lost_machine() {
     use crate::fleet::CoalescedWaitError;
@@ -6938,8 +6482,6 @@ fn only_capacity_shaped_substrate_failures_gain_the_rearmable_kind() {
     );
 }
 
-// --- cache hit / miss at the runner seam ------------------------------
-
 async fn cache_db() -> Arc<LocalDb> {
     let db = cairn_core_base::storage::migrated_test_db("when-write-runner-test.db").await;
     db.execute_script(
@@ -6978,15 +6520,10 @@ fn plan(name: &str, command: &str) -> CheckPlan {
     }
 }
 
-/// The toolchain a test plan expects: the one a check this test process
-/// runs itself records, so a test's own fresh verdict answers its own
-/// later lookup the way it would in production.
 fn test_expected_toolchain() -> &'static str {
     check_toolchain_identity()
 }
 
-/// The input hash every plan, `/checks` read, and gate coordinate keys by
-/// does not move with the runner's host Node.
 #[test]
 fn a_check_result_key_ignores_the_hosts_node() {
     let check: CheckCommand = serde_yaml::from_str(
@@ -7017,7 +6554,6 @@ fn a_check_result_key_ignores_the_hosts_node() {
     );
 }
 
-/// A declared-variable hash extended by both toolchains, as in [`plan`].
 fn test_verdict_environment(declared: &str) -> String {
     cairn_checkenv::verdict_environment_with_runtime(
         declared,
@@ -7049,9 +6585,6 @@ fn batch_item(command: &str, resource_class: CheckResourceClass) -> PlannedCheck
     }
 }
 
-/// The cell's class must come from the commands it will run. Classifying the
-/// batch's display string — a join of check NAMES — matched no command
-/// pattern, so every batch reported `other`.
 #[test]
 fn a_batch_class_reads_its_commands_not_its_display_name() {
     let items = [
@@ -7061,9 +6594,6 @@ fn a_batch_class_reads_its_commands_not_its_display_name() {
     assert_eq!(batch_command_class(&items), CellCommandClass::CargoTest);
 }
 
-/// A fake successful (or non-zero-exit) check run for the `run_planned_checks`
-/// harness: a completed process that did not time out. Timeout / spawn / signal
-/// cases build [`CheckExecResult`] / `Err` explicitly.
 fn exec_ok(exit_code: Option<i32>, output: impl Into<String>) -> Result<CheckExecResult, String> {
     Ok(CheckExecResult {
         exit_code,
@@ -7152,11 +6682,6 @@ fn reusable_observation(environment_fingerprint: String) -> FreshCheckObservatio
     reusable_observation_for("frontend", "ih-frontend", environment_fingerprint)
 }
 
-/// A check run reported by a REMOTE executor — what an enrolled machine
-/// returns when a spill-eligible suite lands on it. An executor that
-/// reports its environment reports its platform with it, as `cairn-exec`
-/// computes both in one place; an empty fingerprint models a legacy
-/// executor that reports neither.
 fn exec_on_executor(
     exit_code: Option<i32>,
     output: impl Into<String>,
@@ -7211,15 +6736,6 @@ fn exec_on_executor(
     })
 }
 
-/// The specimen behind CAIRN-3413: a manual check that spilled to another
-/// machine.
-///
-/// Its observation is recorded under an EMPTY environment fingerprint,
-/// because Cairn cannot identify a remote machine's verdict environment and
-/// must not publish its row under a coordinator-derived key. Both halves are
-/// pinned here: the coordinator's key still resolves nothing (reuse stays
-/// exactly as closed as CAIRN-3328 left it), and the caller still gets its
-/// verdict and the id of the row that was written.
 #[tokio::test]
 async fn a_remotely_executed_check_returns_the_observation_it_recorded() {
     let db = cache_db().await;
@@ -7398,25 +6914,18 @@ async fn matching_remote_environment_is_reused_without_running_again() {
     );
 }
 
-// --- rust-lint: the stored record carries the findings (cairn/4888) -----
-
 fn compact_json(json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(json)
         .unwrap()
         .to_string()
 }
 
-/// A clean whole-tree rust-lint result: it records its tree's (empty) finding
-/// set, which is what lets a clean lint verdict be reused.
 fn rust_lint_json(complete: bool) -> String {
     format!(
         r#"{{"schemaVersion":1,"parser":"rust-lint","complete":{complete},"selection":"unknown","tests":[],"undeclaredSkips":0,"failures":[],"report":"✓ clippy: no clippy findings in the tree\n✓ rustfmt: no formatting drift","lintFindings":{{"tree":[]}}}}"#
     )
 }
 
-/// The executor's body for the cairn/4820 red: the script's report on
-/// stdout, minutes of compile chatter on stderr after it, the exit code, and
-/// (when the script wrote one) the result-file line the executor appends.
 fn rust_lint_specimen_body(result_json: Option<&str>) -> String {
     let stdout = "\
 ℹ️  scoped lint: 3 crate(s) — cairn-core, cairn-exec, cairn-app
@@ -7508,9 +7017,6 @@ fn observation_of(
     .expect("the observation is addressable")
 }
 
-/// Required #2 of cairn/4888. Twenty thousand characters of stderr chatter
-/// sit after the script's stdout report, so no tail window holds the
-/// findings; the stored record must carry them anyway.
 #[tokio::test]
 async fn a_rust_lint_red_stores_its_findings_ahead_of_the_compile_chatter() {
     let db = cache_db().await;
@@ -7569,9 +7075,6 @@ async fn a_rust_lint_red_stores_its_findings_ahead_of_the_compile_chatter() {
     );
 }
 
-// --- the stored record keeps a failure on either stream (cairn/6321) -----
-
-/// libtest's report for cairn/6064's red, which libtest writes to stdout.
 const LIBTEST_FAILURE_BLOCK: &str = "\
 failures:
 
@@ -7585,7 +7088,6 @@ failures:
 
 test result: FAILED. 9 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out";
 
-/// More than the window of cargo's progress lines.
 fn cargo_chatter() -> String {
     let mut chatter = String::new();
     let mut index = 0;
@@ -7649,9 +7151,6 @@ fn stored_tail(db: Arc<LocalDb>, outcome: &CheckOutcome) -> String {
     .output_tail
 }
 
-/// The external-host shape: libtest's failure block on stdout early, then
-/// more than the window of cargo chatter on stderr, then a nonzero exit.
-/// Every stored red ended at `error: test failed` and named no test.
 #[tokio::test]
 async fn a_stdout_failure_block_survives_the_stderr_chatter_after_it() {
     let db = cache_db().await;
@@ -7677,8 +7176,6 @@ async fn a_stdout_failure_block_survives_the_stderr_chatter_after_it() {
     }
 }
 
-/// The reverse: a diagnostic on stderr after more than the window of
-/// progress on stdout.
 #[tokio::test]
 async fn a_stderr_failure_survives_the_stdout_chatter_before_it() {
     let db = cache_db().await;
@@ -7773,8 +7270,6 @@ async fn a_vite_build_without_test_counts_is_a_verified_manual_pass() {
     assert!(stored.complete && stored.reusable);
 }
 
-/// The observation a printed citation names: the number its last segment
-/// carries, within `project_id`.
 async fn observation_cited_by(
     db: &Arc<LocalDb>,
     project_id: &str,
@@ -7790,7 +7285,6 @@ async fn observation_cited_by(
         .unwrap()
 }
 
-/// One exit-zero manual run of `command` whose output no parser reads.
 async fn run_parse_less_green(
     db: Arc<LocalDb>,
     name: &str,
@@ -7820,9 +7314,6 @@ async fn run_parse_less_green(
     .unwrap()
 }
 
-/// A test runner that exits zero without a summary any parser reads has not
-/// shown that a test ran. Its green stays unverified and unreusable, while
-/// the observation it recorded stays readable at its public citation.
 #[tokio::test]
 async fn a_parse_less_test_runner_exit_zero_stays_an_unverified_manual_pass() {
     let db = cache_db().await;
@@ -7843,8 +7334,6 @@ async fn a_parse_less_test_runner_exit_zero_stays_an_unverified_manual_pass() {
             Some(command),
             outcome.clone(),
         );
-        // A request recorded before its command was kept recovers with
-        // none, and must not be promoted to verified by the omission.
         let legacy = manual_configured_check_result(
             name,
             "project-a",
@@ -7874,9 +7363,6 @@ async fn a_parse_less_test_runner_exit_zero_stays_an_unverified_manual_pass() {
         assert_eq!(stored.exit_code, 0, "{command}");
         assert!(!stored.reusable, "{command}");
     }
-    // The same parse-less green from a command that is not a test runner
-    // is a complete answer, as the merge gates read it: a script whose
-    // first word is `test` is a shell test, not a test runner.
     for (name, command) in [
         ("frontend-build", "bunx --bun vite build"),
         ("workspace-compile", "cargo check --workspace --locked"),
@@ -7956,9 +7442,6 @@ async fn an_incomplete_rust_lint_exit_zero_is_neither_verified_nor_reusable() {
     assert!(reply.passed && !reply.verified);
 }
 
-/// A lint result names sites, but it must not pre-empt classification: a
-/// compile failure caused by sccache corruption still has to reach the
-/// uncached retry.
 #[test]
 fn a_rust_lint_red_with_named_sites_still_classifies_cache_corruption() {
     let result = r#"{"schemaVersion":1,"parser":"rust-lint","complete":true,"failures":[{"name":"src-tauri/src/lib.rs:3 E0786","message":"found invalid metadata files"}]}"#;
@@ -7981,9 +7464,6 @@ fn a_rust_lint_red_with_named_sites_still_classifies_cache_corruption() {
     assert!(classification.cache_corruption);
 }
 
-/// Cairn's own machinery failing is not a result about the tree. It renders
-/// as the named substrate cause, never as a red and never as a complaint
-/// about recording.
 #[tokio::test]
 async fn an_infrastructure_failure_reports_its_substrate_cause() {
     let db = cache_db().await;
@@ -8037,11 +7517,6 @@ async fn an_infrastructure_failure_reports_its_substrate_cause() {
     );
 }
 
-/// The cairn/4966 specimen: a write check queued behind a busy machine when
-/// the runner restarted. It is Cairn ending the check because the runner
-/// stopped — not a lost machine, not a missing one, and not a substrate
-/// failure — so it is reported as a cancellation with its cause and
-/// nothing is recorded: no observation, no cache row, no streak.
 #[tokio::test]
 async fn a_runner_stop_is_a_cancellation_that_records_nothing() {
     let db = cache_db().await;
@@ -8089,8 +7564,6 @@ async fn a_runner_stop_is_a_cancellation_that_records_nothing() {
     assert_eq!(outcome.failure_kind, Some(CheckFailureKind::Cancelled));
     assert!(!outcome.is_genuine_failure());
     assert_eq!(cancelled_rows(&observed_db).await, (0, 0));
-    // The typed cause is the stop's, read without parsing the sentence: it
-    // was the stop even to a reader that no longer sees the runner stopping.
     assert_eq!(StopEnding::of(&outcome), StopEnding::CancelledByStop);
     assert!(StopEnding::of(&outcome).ended_by_stop(false));
     let mut superseded = outcome.clone();
@@ -8101,11 +7574,6 @@ async fn a_runner_stop_is_a_cancellation_that_records_nothing() {
     );
 }
 
-/// The stop rule reads a write lane's raw result, before anything is recorded
-/// from it, the way it reads the outcome recorded from that result. A
-/// substrate failure is not settled by the raw result: the recorder writes an
-/// infrastructure observation for it, and a result with a row is the tree's
-/// answer even while the runner stops.
 #[tokio::test]
 async fn the_stop_rule_reads_a_raw_result_as_it_reads_its_recorded_outcome() {
     let db = cache_db().await;
@@ -8148,7 +7616,6 @@ async fn the_stop_rule_reads_a_raw_result_as_it_reads_its_recorded_outcome() {
     assert!(!StopEnding::of(&unrecorded).ended_by_stop(false));
 }
 
-/// Rows a cancellation must never write: observations, and cache rows.
 async fn cancelled_rows(db: &Arc<LocalDb>) -> (i64, i64) {
     let observations = db
         .query_opt_text(
@@ -8170,8 +7637,6 @@ async fn cancelled_rows(db: &Arc<LocalDb>) -> (i64, i64) {
     (observations, cache_rows)
 }
 
-/// A check Cairn declined to run says so, and an ordinary red stays an
-/// ordinary red rather than being laundered into a no-verdict.
 #[test]
 fn a_suppressed_check_reports_that_cairn_declined_to_run_it() {
     let suppressed = CheckOutcome {
@@ -8304,8 +7769,6 @@ fn repeated_observations_at_one_coordinate_get_distinct_public_permalinks() {
     assert!(serialized.contains("check-observations"));
 }
 
-/// Two machines' toolchains, a Bun release apart and on one pinned rustc:
-/// bginf-sp1 and bginf-sp2 as cairn://posts/505 measured them.
 const BUN_1_3_14: &str =
     "rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)\nhost: x86_64-unknown-linux-gnu;bun=1.3.14";
 const BUN_1_4_4: &str =
@@ -8314,15 +7777,12 @@ const BUN_DECLARED: &str = "command: bun run test:api\nexecutor:\n  requiredTool
 const RUSTC_DECLARED: &str =
     "command: cargo check --locked\nexecutor:\n  requiredToolchains: [rust]\n";
 
-/// `yaml`'s check planned in a checkout whose toolchain is `expected`.
 fn runtime_plan(yaml: &str, expected: &str) -> CheckPlan {
     let checks = HashMap::from([("lane".into(), serde_yaml::from_str(yaml).unwrap())]);
     let inputs = ResolvedInputs::resolve(&checks, &HashMap::new(), &TreeSnapshot::empty());
     plan_checks(&checks, &inputs, &[], expected).pop().unwrap()
 }
 
-/// A green verdict for `planned`, recorded the way the production writer
-/// records one whose run measured `toolchain`, on its own machine.
 fn green_measured_under(
     planned: &CheckPlan,
     id: &str,
@@ -8346,9 +7806,6 @@ fn green_measured_under(
     observation
 }
 
-/// One `yaml` check, green under Bun 1.3.14 and, later, green under Bun
-/// 1.4.4, both on rustc 1.97.1. Each machine plans the check as its own
-/// checkout resolves it, and its run measures that same toolchain.
 async fn greens_a_bun_release_apart(yaml: &str) -> Arc<LocalDb> {
     let db = cache_db().await;
     let older = green_measured_under(&runtime_plan(yaml, BUN_1_3_14), "obs-1314", BUN_1_3_14, 100);
@@ -8370,10 +7827,6 @@ fn answered_by(db: &Arc<LocalDb>, yaml: &str, expected: &str) -> Option<String> 
     .map(|reused| reused.source_observation_id)
 }
 
-/// The specimen behind cairn/5790: a Bun check's verdict is a fact about
-/// the Bun it ran under. A lookup expecting Bun 1.3.14 is answered by the
-/// 1.3.14 row even though the 1.4.4 row is newer, one expecting 1.4.4 by the
-/// 1.4.4 row, and one expecting a Bun neither ran under by nothing.
 #[tokio::test]
 async fn a_bun_declared_check_is_answered_only_under_its_own_bun() {
     let db = greens_a_bun_release_apart(BUN_DECLARED).await;
@@ -8416,10 +7869,6 @@ async fn an_impact_slice_verdict_misses_when_its_measured_bun_differs() {
     );
 }
 
-/// The other half of the ruling: only declared instruments separate
-/// verdicts. A rustc check's two rows, identical but for the Bun beside
-/// them, are interchangeable, so either expectation is answered by the
-/// newest.
 #[tokio::test]
 async fn a_rustc_declared_check_is_not_separated_by_bun() {
     let db = greens_a_bun_release_apart(RUSTC_DECLARED).await;
@@ -8466,7 +7915,6 @@ async fn missing_or_unkeyable_toolchains_refuse_to_write_and_read_reusable_evide
         assert!(!write.reusable);
         assert_eq!(write.non_reusable_reason.as_deref(), Some(reason));
 
-        // A matching legacy green would be eligible if not for the declaration.
         if suffix.is_empty() {
             let old = green_measured_under(&planned, "legacy-green", BUN_1_4_4, 100);
             record_fresh_check_observation(db.clone(), old).unwrap();
@@ -8489,10 +7937,6 @@ async fn missing_or_unkeyable_toolchains_refuse_to_write_and_read_reusable_evide
     }
 }
 
-/// The `/checks` projection borrows from another tree by the same key: a
-/// head expecting Bun 1.3.14 shows the 1.3.14 green, never the newer 1.4.4
-/// one, and a reuse hit records its commit alias against the row it
-/// reused.
 #[tokio::test]
 async fn the_head_listing_and_commit_alias_borrow_only_same_runtime_verdicts() {
     let db = greens_a_bun_release_apart(BUN_DECLARED).await;
@@ -8621,9 +8065,6 @@ async fn configured_verdict_environment_requires_an_exact_cache_hit() {
     }
 }
 
-/// The executor protocol is provenance, not identity: a verdict carrying one
-/// is reused exactly as a row from before the column (NULL, which the test
-/// above reuses) is, and both readers return the version it was written with.
 #[tokio::test]
 async fn a_verdict_carrying_its_executor_protocol_is_reused_like_any_other() {
     let db = cache_db().await;
@@ -8631,7 +8072,6 @@ async fn a_verdict_carrying_its_executor_protocol_is_reused_like_any_other() {
     let mut recorded = reusable_observation(environment.clone());
     recorded.executor_protocol_version = Some(185);
     record_fresh_check_observation(db.clone(), recorded.clone()).unwrap();
-    // The immutable equality includes it, so re-recording stays idempotent.
     record_fresh_check_observation(db.clone(), recorded).unwrap();
 
     let plans = vec![(
@@ -8823,11 +8263,6 @@ async fn turn_end_reuses_a_genuine_red_without_dispatching() {
     assert_eq!(results[0].recorded.as_ref().unwrap().id, "obs-frontend");
 }
 
-/// End to end through the engine's real reuse arm: a lane answered from a
-/// verdict produced at another tree records only a commit alias, and the
-/// head that reused it must still find that verdict by its input hash. This
-/// is the path that left cairn/4843 and cairn/4860 reading `no verdict` over
-/// a store that held one for every lane.
 #[tokio::test]
 async fn an_alias_only_reuse_is_visible_to_the_head_that_reused_it() {
     let db = cache_db().await;
@@ -8868,8 +8303,6 @@ async fn an_alias_only_reuse_is_visible_to_the_head_that_reused_it() {
     );
 }
 
-/// The `/checks` lanes for one head configured with the single `frontend`
-/// check of `reusable_observation`, at input hash `ih-frontend`.
 fn frontend_head_verdicts(
     db: Arc<LocalDb>,
     tree_hash: &str,
@@ -8906,8 +8339,6 @@ fn frontend_head_verdicts(
     .collect()
 }
 
-/// Two heads on different trees that share a check's inputs both see the
-/// reusable verdict, whichever of them wrote it.
 #[tokio::test]
 async fn heads_sharing_inputs_both_see_a_reusable_verdict() {
     let db = cache_db().await;
@@ -8926,11 +8357,6 @@ async fn heads_sharing_inputs_both_see_a_reusable_verdict() {
     }
 }
 
-/// A green the engine would NOT reuse — a pass that needed a retry is
-/// recorded `reusable = false` — is no answer for another head: the next
-/// wave would run that lane. Its lane must stay verdictless there so a
-/// settle-wait keeps waiting and the lazy arm still asks for the wave. The
-/// head that produced it keeps it as its own evidence.
 #[tokio::test]
 async fn a_non_reusable_green_answers_only_the_head_that_produced_it() {
     let db = cache_db().await;
@@ -8951,8 +8377,6 @@ async fn a_non_reusable_green_answers_only_the_head_that_produced_it() {
     );
 }
 
-/// A verdict from a platform outside the check's declared trust set is not
-/// one the engine would serve, so it does not answer another head either.
 #[tokio::test]
 async fn a_verdict_outside_the_platform_trust_set_answers_no_other_head() {
     let db = cache_db().await;
@@ -8966,8 +8390,6 @@ async fn a_verdict_outside_the_platform_trust_set_answers_no_other_head() {
     );
 }
 
-/// A verdict recorded under a different verdict environment is likewise
-/// one reuse rejects.
 #[tokio::test]
 async fn a_verdict_from_another_verdict_environment_answers_no_other_head() {
     let db = cache_db().await;
@@ -8978,10 +8400,6 @@ async fn a_verdict_from_another_verdict_environment_answers_no_other_head() {
     assert!(frontend_head_verdicts(db, "tree-other", "job-b", "commit-other").is_empty());
 }
 
-/// The cadences and the `/checks` projection key a lane through one
-/// function, so the hash a wave reuses under is the hash a lane is read by.
-/// A check whose inputs a commit did not touch keeps its key across the two
-/// trees, which is what lets the reader find its verdict after a rebase.
 #[test]
 fn every_configured_check_is_keyed_by_the_shared_input_hash() {
     let checks = HashMap::from([
@@ -9140,20 +8558,10 @@ async fn count_rows(db: &LocalDb, sql: &'static str) -> i64 {
     .unwrap()
 }
 
-/// cairn/4982. A review lane whose platform no machine the fleet knows of
-/// runs (the specimen: `executor-windows-check` with no Windows machine
-/// enrolled) was offered to placement every wave, refused, and recorded as
-/// a fresh infrastructure failure: 36 observations on two commits in three
-/// hours. Through the real submission gate and the real engine, many waves
-/// on one commit now attempt nothing and leave one row for that commit, no
-/// observation, and no streak; a new commit gets its own one row; and once a
-/// machine on the platform enrolls, the next wave runs the lane.
 #[tokio::test]
 async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_enrolls() {
     let db = cache_db().await;
     let fleet = crate::fleet::Fleet::default();
-    // A platform the runner's own executor cannot provide, so the only way
-    // to satisfy it is a machine enrolling.
     let platform = if std::env::consts::OS == "windows" {
         "linux"
     } else {
@@ -9238,7 +8646,6 @@ async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_
         0,
         "nothing was attempted"
     );
-    // The live board and the inline summary agree it is no red.
     let seen = snapshots.lock().unwrap().clone();
     assert!(
         seen.iter().flatten().all(|entry| entry.state != "failed"),
@@ -9423,12 +8830,6 @@ async fn unknown_executor_pin_refuses_before_reservation_and_recovers_after_corr
     assert_eq!(executions.load(Ordering::SeqCst), 1);
 }
 
-/// cairn/4982, the case that starts from history. A lane that reached the
-/// fleet-domain bound while some machine could still take it (enrolled but
-/// detached), and that no known machine can take now, must not keep being
-/// re-stamped as a suppression by the turn-end gate: that would report a
-/// repair that can no longer happen. It goes on to submission, which refuses
-/// it as not placeable, and the bounded row is left exactly as it was.
 #[tokio::test]
 async fn a_bounded_fleet_suppression_yields_to_not_placeable_without_losing_its_evidence() {
     use crate::execution::cache::{
@@ -9483,9 +8884,6 @@ async fn a_bounded_fleet_suppression_yields_to_not_placeable_without_losing_its_
         }
     };
 
-    // An enrolled-but-detached history: placement found no live match,
-    // which the fleet domain bounds, and three heads dying against it
-    // spend it. A reservation alone never charges a fleet counter.
     for tree in ["tree-earlier", "tree-earliest", "tree-target"] {
         claim_check_execution(db.clone(), "project-a", &lane.name, "ih-windows", &scopes).unwrap();
         run(
@@ -9748,16 +9146,6 @@ async fn provenance_fingerprint_mismatch_does_not_narrow_declared_trust() {
     assert!(results[0].cached);
 }
 
-/// One evaluation performed the way a cadence actually performs it: RESERVE
-/// at submission, launch only what the reservation admits, and only then
-/// settle the outcomes through the engine.
-///
-/// The ordering is the whole point. Both real cadences build a batch, run it
-/// on a build cell, and hand the finished results to `run_planned_checks`
-/// afterwards — so a test that drives the engine with a closure that
-/// executes inline models an ordering that does not exist, and cannot
-/// observe an over-execution at all. `launches` counts commands actually
-/// started, which is the number the bound is about.
 async fn evaluate_infra_suite(
     db: &Arc<LocalDb>,
     plans: &[(CheckPlan, String)],
@@ -9796,8 +9184,6 @@ async fn evaluate_infra_suite(
             item.index,
             Ok(CheckExecResult {
                 exit_code: Some(254),
-                // The sccache adoption shape: a real exit code with positive
-                // infrastructure evidence in the output.
                 output: "error: could not compile `serde`: process didn't exit successfully: \
                              `rustc` (exit status: 254)"
                     .to_string(),
@@ -9839,14 +9225,6 @@ async fn evaluate_infra_suite(
     .await
 }
 
-/// The whole point of the kill switch, driven through the real submission
-/// ordering. Three consecutive infrastructure failures at one input hash, and
-/// the fourth evaluation LAUNCHES NOTHING.
-///
-/// Note the shape: the first three evaluations must each still launch. A
-/// guard that stopped executing on the first infrastructure failure would
-/// also pass a test that only asserted the fourth, and would strip every
-/// genuinely transient failure of its retries.
 #[tokio::test]
 async fn repeated_infrastructure_failure_stops_being_executed_at_the_bound() {
     let db = cache_db().await;
@@ -9870,7 +9248,6 @@ async fn repeated_infrastructure_failure_stops_being_executed_at_the_bound() {
         );
     }
 
-    // The suppressed evaluation reports itself as what it is: not run.
     assert_eq!(last.len(), 1);
     assert!(!last[0].passed, "a suppression is not a pass");
     assert_eq!(
@@ -9879,8 +9256,6 @@ async fn repeated_infrastructure_failure_stops_being_executed_at_the_bound() {
     );
     assert!(!last[0].is_genuine_failure(), "and it is not a red either");
 
-    // The row follows the current tree, so the checklist still shows the
-    // check rather than dropping it silently.
     let listed =
         crate::execution::cache::list_check_results(db.clone(), "project-a", "commit-test")
             .unwrap();
@@ -9892,19 +9267,12 @@ async fn repeated_infrastructure_failure_stops_being_executed_at_the_bound() {
     );
 }
 
-/// Two cadences submitting the same triple at the same moment. The
-/// reservation lives at submission, so only one batch ever carries the item
-/// and only one command is ever launched.
-///
-/// This is the ordering a post-execution check cannot fix: by the time the
-/// engine sees either result, both cells would already have run.
 #[tokio::test]
 async fn concurrent_submissions_admit_the_item_to_only_one_batch() {
     let db = cache_db().await;
     let plans = vec![(plan("rust", "cargo test"), "ih-rust".to_string())];
     let launches = Arc::new(AtomicUsize::new(0));
 
-    // Spend every retry but the last.
     for _ in 1..crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
         evaluate_infra_suite(&db, &plans, "commit-test", &launches).await;
     }
@@ -9954,14 +9322,10 @@ async fn concurrent_submissions_admit_the_item_to_only_one_batch() {
     );
 }
 
-/// A genuine verdict at the same input hash restores execution immediately —
-/// suppression can never be the reason a real result goes unmeasured.
 #[tokio::test]
 async fn a_genuine_verdict_restores_execution() {
     let db = cache_db().await;
-    // Drive the triple to the bound the way execution does — reserve, then
-    // record. Storing alone would only ever OPEN the streak at 1, because a
-    // retry is counted when it is admitted, not when it completes.
+    // WHY: A retry is counted on admission; recording failures alone leaves the streak at one.
     for _ in 0..crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND {
         let _ = crate::execution::cache::claim_check_execution(
             db.clone(),
@@ -10005,8 +9369,6 @@ async fn a_genuine_verdict_restores_execution() {
         .unwrap();
     }
 
-    // An ordinary red lands at the same hash (e.g. a sibling cadence got a
-    // real answer out of the same command).
     store_check_result(
         db.clone(),
         CheckResultCacheWrite {
@@ -10069,10 +9431,6 @@ async fn a_genuine_verdict_restores_execution() {
     assert_eq!(results[0].suppressed_after, None);
 }
 
-/// A suite abandoned mid-flight — the shape a superseded review wave takes
-/// when its cancellation lever fires — must leave no verdict behind. A
-/// half-finished check is not a result, and persisting one would let a tree
-/// nobody validated read as checked.
 #[tokio::test]
 async fn abandoning_a_running_miss_stores_nothing() {
     let db = cache_db().await;
@@ -10095,8 +9453,6 @@ async fn abandoning_a_running_miss_stores_nothing() {
                     let started = started.clone();
                     async move {
                         started.fetch_add(1, Ordering::SeqCst);
-                        // Outlives the abort below, so the check is still
-                        // running when its suite is dropped.
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                         exec_ok(Some(0), "never completes")
                     }
@@ -10124,9 +9480,6 @@ async fn abandoning_a_running_miss_stores_nothing() {
 #[tokio::test]
 async fn cache_miss_runs_then_stores() {
     let db = cache_db().await;
-    // A command with no recognized runner, so this stays a test about cache
-    // write-through rather than about failure classification (which
-    // `miss_classifies_and_persists_timeout_spawn_and_signal` covers).
     let plans = vec![(plan("frontend", "bun run check:web"), "ih-b".to_string())];
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
@@ -10209,7 +9562,6 @@ async fn cache_miss_persists_structured_results() {
     )
     .await;
 
-    // The outcome carries the parsed per-test detail.
     let parsed = results[0].parsed.as_ref().expect("nextest output parses");
     assert_eq!(parsed.failed, 2);
 
@@ -10224,13 +9576,6 @@ async fn cache_miss_persists_structured_results() {
     assert!(json.contains("mycrate mod::test_a"));
 }
 
-/// A fold onto a moved head re-keys a lane to the head's tree while the
-/// head's own wave is verifying that same key (cairn/5932, where six lanes
-/// ran twice at 8da684fc). The fold waits for that wave, runs nothing, and
-/// records the head wave's verdict at the fix commit by reuse, so the fix
-/// commit's row names the head's observation. A fix that changed no paths
-/// publishes the head itself as the fix commit; one with paths publishes a
-/// child of it. Both read the same way.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_running_it() {
@@ -10243,10 +9588,8 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
         )];
         let environment = plan_environment_fingerprint(&keyed[0].0);
 
-        // H2's own wave planned first and is verifying migrations at IH2.
         let mut head_wave = registry.open_wave("job-a");
         head_wave.claim([lane_key("project-a", &keyed[0])], "commit-h2");
-        // H1's wave, folding, still holds the key it planned under at H1.
         let mut fold = registry.open_wave("job-a");
         fold.claim(
             [LaneKey {
@@ -10303,7 +9646,6 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
             }]
         );
 
-        // Recording the fold runs nothing: the head's verdict answers it.
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
         let outcomes = run_planned_checks_at_commit(
@@ -10357,9 +9699,6 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
     }
 }
 
-/// The claim is a hint, never a verdict: a claimant that ends without
-/// recording one (its lane died, or its own fold re-keyed it away) leaves
-/// the lane a miss, and the fold runs it.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_fold_runs_the_lane_another_wave_left_without_a_verdict() {
@@ -10395,8 +9734,6 @@ async fn a_fold_runs_the_lane_another_wave_left_without_a_verdict() {
     assert!(answered.is_empty());
 }
 
-/// The three abnormal deaths a check can suffer are each classified,
-/// persisted durably, and rendered as themselves — the core of this change.
 #[tokio::test]
 async fn miss_classifies_and_persists_timeout_spawn_and_signal() {
     let db = cache_db().await;
@@ -10416,8 +9753,6 @@ async fn miss_classifies_and_persists_timeout_spawn_and_signal() {
         None,
         move |index, _command, _stream_id| async move {
             match index {
-                // Killed at its budget, with a nextest SLOW line naming the
-                // test in flight at the kill.
                 0 => Ok(CheckExecResult {
                     exit_code: None,
                     output: "     SLOW [>  60.000s] mycrate mod::hangs\nstill going".to_string(),
@@ -10426,9 +9761,7 @@ async fn miss_classifies_and_persists_timeout_spawn_and_signal() {
                     provenance: None,
                     publication: None,
                 }),
-                // The process could not be spawned.
                 1 => Err("Failed to spawn command: No such file or directory".to_string()),
-                // Died by signal mid-run (no exit code, not a timeout).
                 _ => Ok(CheckExecResult {
                     exit_code: None,
                     output: "segfault".to_string(),
@@ -10448,8 +9781,6 @@ async fn miss_classifies_and_persists_timeout_spawn_and_signal() {
     assert_eq!(results[2].failure_kind, Some(CheckFailureKind::Killed));
     assert!(results.iter().all(|o| !o.passed));
 
-    // The classification is persisted, so every downstream surface can render
-    // the real death rather than re-deriving it from exit -1.
     let stored =
         crate::execution::cache::list_check_results(db.clone(), "project-a", "tree-cls").unwrap();
     let kind_of = |name: &str| {
@@ -10469,22 +9800,15 @@ async fn miss_classifies_and_persists_timeout_spawn_and_signal() {
     assert!(summary.contains("mycrate mod::hangs"), "got: {summary}");
 }
 
-// --- live status snapshots + sequential ordering ----------------------
-
 fn find<'a>(snap: &'a [CheckStatusEntry], name: &str) -> &'a CheckStatusEntry {
     snap.iter()
         .find(|e| e.name == name)
         .unwrap_or_else(|| panic!("no `{name}` entry in snapshot"))
 }
 
-/// The notify callback receives a full checklist snapshot on every
-/// transition: the planned set is all-pending, a cache hit jumps straight to
-/// its final state (annotated `cached`, never `running`), and a miss passes
-/// through `running` before its annotated final state.
 #[tokio::test]
 async fn notify_emits_planned_running_and_final_snapshots() {
     let db = cache_db().await;
-    // frontend is already cached (passing); typecheck is a fresh miss.
     record_fresh_check_observation(
         db.clone(),
         reusable_observation(current_check_environment_fingerprint()),
@@ -10510,7 +9834,6 @@ async fn notify_emits_planned_running_and_final_snapshots() {
         "tool",
         CheckExecMode::Shared,
         None,
-        // typecheck misses and fails with a bare exit code.
         move |_index, _command, _stream_id| async move { exec_ok(Some(1), "boom") },
         move |checks| captured.lock().unwrap().push(checks),
     )
@@ -10518,14 +9841,11 @@ async fn notify_emits_planned_running_and_final_snapshots() {
 
     let snaps = snapshots.lock().unwrap();
 
-    // First snapshot is the planned set: everything pending, unannotated.
     let planned = &snaps[0];
     assert!(planned
         .iter()
         .all(|e| e.state == "pending" && e.annotation.is_none()));
 
-    // frontend was a cache hit: it reaches `passed` annotated `cached` and is
-    // NEVER seen in a `running` state (no run phase for a hit).
     assert!(
         snaps.iter().all(|s| find(s, "frontend").state != "running"),
         "a cache hit must never pass through `running`"
@@ -10533,8 +9853,6 @@ async fn notify_emits_planned_running_and_final_snapshots() {
     let frontend_final = find(snaps.last().unwrap(), "frontend");
     assert_eq!(frontend_final.state, "passed");
 
-    // typecheck (a miss) passes through `running` (unannotated) then `failed`
-    // with the same annotation the final summary uses.
     assert!(
         snaps.iter().any(|s| {
             let e = find(s, "typecheck");
@@ -10546,11 +9864,6 @@ async fn notify_emits_planned_running_and_final_snapshots() {
     assert_eq!(typecheck_final.state, "failed");
 }
 
-/// `Shared` is the canonical write-check mode and must never overlap two check
-/// commands in the one checkout: a mutating check (a formatter / `--fix` lint)
-/// has to settle before the next check observes the shared sealed worktree.
-/// Even when each executor yields at an await, the concurrent-invocation
-/// high-water mark stays 1.
 #[tokio::test]
 async fn shared_mode_checks_stay_sequential() {
     let db = cache_db().await;
@@ -10658,8 +9971,6 @@ async fn shared_mode_exposes_earlier_mutations_across_cache_hit_and_failure() {
     assert!(results[2].passed);
 }
 
-/// Concurrent misses may complete out of plan order (here the later-in-plan
-/// checks finish FIRST), but the runner reassembles outcomes into plan order.
 #[tokio::test]
 async fn isolated_results_reassemble_into_plan_order() {
     let db = cache_db().await;
@@ -10677,7 +9988,6 @@ async fn isolated_results_reassemble_into_plan_order() {
         "tool",
         CheckExecMode::Isolated,
         None,
-        // index 0 sleeps longest, so completion order reverses plan order.
         move |index, _command, _stream_id| async move {
             let delay = (3 - index as u64) * 20;
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -10695,8 +10005,6 @@ async fn isolated_results_reassemble_into_plan_order() {
     );
 }
 
-/// Concurrent transitions still emit FULL snapshots, and the last snapshot has
-/// every entry in a final (passed/failed) state.
 #[tokio::test]
 async fn isolated_concurrent_transitions_end_all_final() {
     let db = cache_db().await;
@@ -10717,7 +10025,6 @@ async fn isolated_concurrent_transitions_end_all_final() {
         "tool",
         CheckExecMode::Isolated,
         None,
-        // z fails, the others pass — mixed final states under concurrency.
         move |index, _command, _stream_id| async move {
             let code = if index == 2 { 1 } else { 0 };
             exec_ok(Some(code), String::new())
@@ -10740,10 +10047,6 @@ async fn isolated_concurrent_transitions_end_all_final() {
     assert_eq!(find(last, "z").state, "failed");
 }
 
-/// `Isolated` mode runs its misses concurrently. Capping that concurrency is
-/// the executor's job, reached through the reservation each submission
-/// declares — there is deliberately no second cap here, so all three misses
-/// overlap.
 #[tokio::test]
 async fn isolated_misses_run_concurrently() {
     let db = cache_db().await;
@@ -10813,11 +10116,6 @@ fn parsed(parser: &str, passed: usize, failed: usize) -> ParsedCheckResult {
     }
 }
 
-/// A daemon whose grant does not cover this runner still answers, and is
-/// unfit only for the roots it was not granted: builds there compile
-/// directly. Refusing check dispatch over it would turn a cache miss into
-/// a machine-wide outage on every runner upgrade, since no daemon running
-/// before grant records existed has one.
 #[tokio::test]
 #[serial_test::serial(build_service_port)]
 async fn a_stale_grant_never_refuses_check_dispatch() {
@@ -10880,8 +10178,6 @@ fn active_build_service_failure_preflights_without_relabeling_spawn_outcomes() {
 
 #[test]
 fn failure_classifier_requires_positive_evidence_and_preserves_precedence() {
-    // A command with no recognized runner, so the Vitest arms stay clear of
-    // the infrastructure-evidence precedence under test.
     let opaque = "bun run check:web";
     let warning = "sccache: warning: The server looks like it shut down unexpectedly";
     assert_eq!(
@@ -11044,9 +10340,6 @@ fn failure_classifier_requires_positive_evidence_and_preserves_precedence() {
 
 const VITEST_COMMAND: &str = "bunx vitest related --reporter=default --reporter=json src/a.ts";
 
-/// Passing rows of `scripts/lib/rust-process-outcome.test.ts` as a sharded
-/// frontend run prints them: each test is named after a transport signature
-/// the classifier matches.
 const ROWS_NAMED_AFTER_SIGNATURES: &str = concat!(
     " \x1b[32m✓\x1b[39m \x1b[30m\x1b[46m scripts \x1b[49m\x1b[39m scripts/lib/rust-process-outcome.test.ts\x1b[2m > \x1b[22mRust process outcomes\x1b[2m > \x1b[22mdoes not let Cargo's compile summary hide cache infrastructure failure: Failed to send data to or receive data from server: Connection reset by peer (os error 54)\x1b[32m 0\x1b[2mms\x1b[22m\x1b[39m\n",
     " ✓ scripts/lib/rust-process-outcome.test.ts > Rust process outcomes > does not let Cargo's compile summary hide cache infrastructure failure: failed client/server communication 0ms\n",
@@ -11057,8 +10350,6 @@ const FRONTEND_COMMAND: &str = "bun run test:frontend:scoped";
 
 #[test]
 fn a_passing_test_named_after_an_infrastructure_signature_is_not_evidence() {
-    // Vitest failed the run over an error that escaped a test file; no
-    // assertion failed. That is a runner error, never the build host's.
     let output = format!(
         "{ROWS_NAMED_AFTER_SIGNATURES}\n Unhandled Errors \n\
              Vitest caught 1 unhandled error during the test run.\n\
@@ -11075,7 +10366,6 @@ fn a_passing_test_named_after_an_infrastructure_signature_is_not_evidence() {
     )
     .expect("an abnormal Vitest exit");
     assert_eq!(classification.kind, CheckFailureKind::RunnerError);
-    // A command no runner arm claims stays an ordinary failure.
     assert_eq!(
         classify_check_failure(
             "bun run check:web",
@@ -11089,11 +10379,6 @@ fn a_passing_test_named_after_an_infrastructure_signature_is_not_evidence() {
     );
 }
 
-/// cairn/5888 (tenet 707): a marker the run quotes is not the marker a
-/// script wrote. `rust-process-outcome.test.ts` names its cases after the
-/// markers and its fixtures print them, so a run quoting one is classified
-/// as whatever it actually was; only the step's exit with the line it
-/// wrote is a prerequisite failure.
 #[test]
 fn a_quoted_producer_marker_never_classifies_the_run() {
     let fixture = "CAIRN_PREREQUISITE_EXIT: sidecar build exited 101 on fedora\n\
@@ -11103,8 +10388,6 @@ fn a_quoted_producer_marker_never_classifies_the_run() {
              CAIRN_PREREQUISITE_EXIT: sidecar build exited 1 on fedora 0ms\n\
              Cause (verbatim):";
 
-    // A Vitest run that failed over an escaped error, quoting the marker in
-    // a passing row and in a fixture it echoed: a runner error.
     let output = format!(
         "{passing_row}\n{fixture}\n Unhandled Errors \n\
              ReferenceError: window is not defined\n\
@@ -11121,8 +10404,6 @@ fn a_quoted_producer_marker_never_classifies_the_run() {
     .expect("an abnormal Vitest exit");
     assert_eq!(classification.kind, CheckFailureKind::RunnerError);
 
-    // An ordinary red that echoed the fixture: the run did not exit with
-    // the code the quoted line states, so it is the suite's own red.
     let command = "bun run codex:pin:check";
     let output =
         format!("{passing_row}\n{fixture}\nerror: script \"codex:pin:check\" exited with code 1");
@@ -11132,8 +10413,6 @@ fn a_quoted_producer_marker_never_classifies_the_run() {
     );
     assert!(check_reuse_decision(command, None, None).reusable);
 
-    // The marker inside a log line is a quotation even under the exit it
-    // states.
     let quoted = "docs/checks.md: the step prints CAIRN_PREREQUISITE_EXIT: sidecar build exited 101 on fedora\n\
              Cause (verbatim):\n\
              error: script \"codex:pin:check\" exited with code 101";
@@ -11142,8 +10421,6 @@ fn a_quoted_producer_marker_never_classifies_the_run() {
         None
     );
 
-    // The step's own exit with the line it wrote is the prerequisite
-    // failure, and never the suite's reusable verdict.
     let real =
         format!("{passing_row}\n{fixture}\nerror: script \"codex:pin:check\" exited with code 101");
     let classification =
@@ -11156,8 +10433,6 @@ fn a_quoted_producer_marker_never_classifies_the_run() {
     );
     assert!(!check_reuse_decision(command, Some(classification.kind), None).reusable);
 
-    // The infrastructure and handoff markers are read the same way: the
-    // exit they own and the line opening with them.
     for (marker, exit) in [
         ("CAIRN_INFRASTRUCTURE_EXIT", 75),
         ("CAIRN_HANDOFF_FAILED_EXIT", 74),
@@ -11180,9 +10455,6 @@ fn a_quoted_producer_marker_never_classifies_the_run() {
 
 #[test]
 fn a_named_failing_test_is_an_ordinary_failure_without_a_structured_result() {
-    // The cairn/4209 specimen's shape: genuine assertion failures, named in
-    // the run's closing report, beside passing rows that read as transport
-    // failure, and no parsed result to say so.
     let output = format!(
         "{ROWS_NAMED_AFTER_SIGNATURES}\n\
              \x20  FAIL  scripts/field-guide.test.ts > field guide > keeps generated outputs current and deterministic\n\
@@ -11194,8 +10466,6 @@ fn a_named_failing_test_is_an_ordinary_failure_without_a_structured_result() {
         None
     );
 
-    // Every runner's failing row outranks infrastructure text, as a parsed
-    // failure does.
     for row in [
         "(fail) api > rejects a stale token [0.20ms]",
         "        FAIL [   0.088s] (3/4) cairn-core execution::tests::breaks",
@@ -11209,8 +10479,6 @@ fn a_named_failing_test_is_an_ordinary_failure_without_a_structured_result() {
         );
     }
 
-    // A script's own verdict glyph names no test, so the infrastructure
-    // evidence beside it still stands.
     let output =
         "✗ clippy: 2 findings\nsccache: encountered fatal error: failed to create output file\n";
     let classification =
@@ -11220,9 +10488,6 @@ fn a_named_failing_test_is_an_ordinary_failure_without_a_structured_result() {
     assert_eq!(classification.evidence_line, Some(1));
 }
 
-/// A parse shaped like Vitest's when a test FILE failed to collect: no
-/// assertion failed, so `failed` stays zero while the file itself is a named
-/// failure site.
 fn suite_failed(passed: usize, suites: usize) -> ParsedCheckResult {
     let mut result = parsed("vitest", passed, 0);
     result.suite_failures = suites;
@@ -11263,9 +10528,6 @@ fn runner_error_is_vitest_only_and_reports_progress() {
 
 #[test]
 fn a_suite_that_failed_to_collect_is_an_ordinary_named_failure() {
-    // The file failed; no assertion did. Calling this a runner error would
-    // bury the only thing that explains the red check (the file name and the
-    // resolver error under it) behind "no assertion failures".
     assert_eq!(
         classify_check_failure(
             VITEST_COMMAND,
@@ -11281,14 +10543,6 @@ fn a_suite_that_failed_to_collect_is_an_ordinary_named_failure() {
 
 #[test]
 fn an_error_escaping_a_test_file_is_named_as_such() {
-    // Vitest's own JSON calls this run a success (every count clean,
-    // `success` true) while the process exits 1. The only evidence is in the
-    // output, so the classification has to point the excerpt at it.
-    //
-    // Captured from vitest 4 with the verbose reporter (cairn/8136): a test
-    // logs to stderr, then a timer it left behind rejects after it finished.
-    // The logged line lands directly above the banner, and an excerpt around
-    // the banner showed that line as if it were the error.
     let output = concat!(
         "881 passed\n",
         "\x1b[90mstderr\x1b[2m | src/zz_leak.test.ts\x1b[2m > \x1b[22m\x1b[2mleaks a rejection past its end\n",
@@ -11335,10 +10589,6 @@ fn an_error_escaping_a_test_file_is_named_as_such() {
 
 #[test]
 fn a_shard_whose_report_never_arrived_is_a_runner_error_not_a_zero_failure_red() {
-    // What scripts/test-frontend.ts hands back when a shard's vitest process
-    // died before writing its JSON report (and so before printing its FAIL
-    // block): an incomplete result naming no failure, and a tail that says
-    // which shard reported nothing. Captured from a constructed run.
     let result = r#"{"schemaVersion":1,"parser":"vitest","complete":false,"selection":"full","tests":[{"id":"scripts/b.test.ts > leaks a rejection","status":"passed","attempts":1,"retried":false,"flaky":false}],"undeclaredSkips":0}"#;
     let output = format!(
         "{RESULT_ARTIFACT_JSON_MARKER}{result}\nstderr:\n\n\u{274c} frontend tests failed\n\n\
@@ -11364,20 +10614,15 @@ fn a_shard_whose_report_never_arrived_is_a_runner_error_not_a_zero_failure_red()
     assert!(classification.kind.is_infrastructure());
 }
 
-/// Identities of `scripts/lib/rust-process-outcome.test.ts` as a structured
-/// result carries them: each names a transport signature the classifier
-/// matches in free text.
 const SIGNATURE_IDS: [&str; 3] = [
     "scripts/lib/rust-process-outcome.test.ts > Rust process outcomes > does not let Cargo's compile summary hide cache infrastructure failure: Failed to send data to or receive data from server: Connection reset by peer (os error 54)",
     "scripts/lib/rust-process-outcome.test.ts > Rust process outcomes > does not let Cargo's compile summary hide cache infrastructure failure: failed client/server communication",
     "scripts/lib/rust-process-outcome.test.ts > Rust process outcomes > does not let Cargo's compile summary hide cache infrastructure failure: failed to fill whole buffer",
 ];
 
-/// The duplicate identity cairn/6196 found in `src/lib/diffViewer.test.ts`.
 const COLLIDING_ID: &str =
     "src/lib/diffViewer.test.ts > diffViewer > preserves modified and zero-count hunk coordinates";
 
-/// The executor's structured-result line for `rows` of `parser`.
 fn result_envelope(parser: &str, rows: &[(&str, &str)], complete: bool) -> String {
     let tests: Vec<serde_json::Value> = rows
         .iter()
@@ -11400,9 +10645,6 @@ fn passing_signature_rows() -> Vec<(&'static str, &'static str)> {
 
 #[test]
 fn a_structured_result_is_never_free_text_infrastructure_evidence() {
-    // Observation 820cbc1a's shape: every row passed, two rows share an
-    // identity so the result is incomplete, the run exited 1, and the
-    // passing identities quote all three transport signatures.
     let mut rows = passing_signature_rows();
     rows.extend([(COLLIDING_ID, "passed"), (COLLIDING_ID, "passed")]);
     let envelope = result_envelope("vitest", &rows, true);
@@ -11429,8 +10671,6 @@ fn a_structured_result_is_never_free_text_infrastructure_evidence() {
     assert_eq!(classification.kind, CheckFailureKind::RunnerError);
     assert_ne!(classification.evidence_line, Some(1));
 
-    // An envelope the canonical parser cannot read is still the envelope,
-    // not a diagnostic the process printed.
     let truncated = {
         let end = envelope.find("failed to fill whole buffer").unwrap()
             + "failed to fill whole buffer".len();
@@ -11453,8 +10693,6 @@ fn a_structured_result_is_never_free_text_infrastructure_evidence() {
         );
     }
 
-    // Nor does a quoted signature sign a host-ended compile beside a
-    // cargo crate failure.
     let command = "cargo test --workspace";
     let envelope = result_envelope(
         "nextest",
@@ -11476,7 +10714,6 @@ fn a_structured_result_is_never_free_text_infrastructure_evidence() {
 fn evidence_beside_a_structured_result_still_classifies() {
     let tail = "error: script \"test:frontend:scoped\" exited with code 1";
 
-    // An infrastructure diagnostic the process printed on its own line.
     let envelope = result_envelope("vitest", &passing_signature_rows(), false);
     let output = format!(
         "{envelope}\nsccache: caused by: Failed to send data to or receive data from server\n{tail}"
@@ -11494,7 +10731,6 @@ fn evidence_beside_a_structured_result_still_classifies() {
     assert_eq!(classification.kind, CheckFailureKind::Infrastructure);
     assert_eq!(classification.evidence_line, Some(1));
 
-    // A script's explicit marker keeps its exit-plus-start-of-line contract.
     let output = format!("{envelope}\nCAIRN_INFRASTRUCTURE_EXIT: runner lost its cell\n{tail}");
     let classification = classify_check_failure(
         FRONTEND_COMMAND,
@@ -11508,8 +10744,6 @@ fn evidence_beside_a_structured_result_still_classifies() {
     assert_eq!(classification.kind, CheckFailureKind::Infrastructure);
     assert_eq!(classification.evidence_line, Some(1));
 
-    // A named assertion failure stays an ordinary, visible failure even
-    // when its identity quotes a signature.
     let mut rows = passing_signature_rows();
     rows[2].1 = "failed";
     let envelope = result_envelope("vitest", &rows, true);
@@ -11532,9 +10766,6 @@ fn evidence_beside_a_structured_result_still_classifies() {
 
 #[test]
 fn vitest_exiting_without_a_report_is_named_a_runner_error() {
-    // No JSON object at all: Vitest died loading its config or its deps, so
-    // nothing was ever collected. Left unclassified this renders as a bare
-    // `exit 1` beside a tail of module-resolution noise.
     let output = concat!(
         "failed to load config from /slot-176/vitest.config.ts\n",
         "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'vitest'\n",
@@ -11610,8 +10841,6 @@ fn review_batch_selectors_union_toolchains_and_reject_scalar_conflicts() {
     ])
     .unwrap_err();
 
-    // A named machine and a bare platform are different questions, and one
-    // batch cannot honor both.
     merge_batch_executor(&[
         item(
             0,
@@ -11631,9 +10860,6 @@ fn review_batch_selectors_union_toolchains_and_reject_scalar_conflicts() {
     .unwrap_err();
 }
 
-/// A batch that cannot split and has no machine clear for all of it refuses
-/// rather than placing an item on a bounded environment. Suppression that a
-/// later placement can override is advisory, and this one may not be.
 #[test]
 fn a_batch_with_no_common_machine_refuses_rather_than_placing() {
     let item = |index: usize, avoid: &str| PlannedCheckBatchItem {
@@ -11670,7 +10896,6 @@ fn a_batch_with_no_common_machine_refuses_rather_than_placing() {
     merge_batch_avoid(&[item(0, "machine-a"), item(1, "machine-b")])
         .expect_err("no machine is clear for both checks");
 
-    // A machine clear for both is a placement, not a conflict.
     let mut wide = item(0, "machine-a");
     wide.infra_scopes
         .environments
@@ -11700,12 +10925,6 @@ fn classified_excerpt_keeps_early_evidence_and_final_tail_bounded() {
     assert!(excerpt.chars().count() <= OUTPUT_TAIL_CHARS);
 }
 
-/// A claimed attempt's silence never becomes a claim about whether the
-/// check ran, whatever the machine said last. Each case is a route the
-/// runner's between-poll account cannot see through: an attempt that ran
-/// and was then held between items before vanishing, one whose execution
-/// fell entirely between two reads, a completion record for a refusal that
-/// spawned nothing, and a machine that went away mid-run.
 #[test]
 fn a_claimed_attempts_silence_keeps_whether_the_check_ran_unknown() {
     use cairn_common::executor_protocol::{
@@ -11816,10 +11035,6 @@ fn complete_genuine_verdicts_reuse_but_infrastructure_never_does() {
     );
 }
 
-/// A Workspace contract comes from one store snapshot, never from checks planted
-/// in the code tree: sealing names that snapshot's revision and policy, recovery
-/// reads the recorded revision even after a later publication, and a malformed
-/// HEAD fails the next load without affecting recovery.
 #[tokio::test]
 async fn workspace_contract_seals_one_snapshot_and_recovery_never_uses_head_or_checkout() {
     use cairn_config::project_source::ConfigRevision;
@@ -11957,9 +11172,6 @@ fn retained_recording_requires_known_immutable_governing_revision() {
     assert!(serde_json::from_value::<CheckAdoptionRecordingPlan>(stored).is_err());
 }
 
-/// A run Cairn cancelled keeps its typed cause on the reply, so the main
-/// cadence decides from the cause, never the sentence, whether it was Cairn's
-/// own act.
 #[test]
 fn a_cancelled_run_carries_its_cause_to_the_reply() {
     use crate::fleet::CancelCause;

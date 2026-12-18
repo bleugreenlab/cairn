@@ -1,7 +1,3 @@
-//! Late write-check delivery through the real system-direct path: what one
-//! burst of commits, or one wave handed off twice, leaves in the recipient's
-//! messages.
-
 use super::write_wave::deliver_late_write_check_summary;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
@@ -14,7 +10,6 @@ use tempfile::TempDir;
 const JOB: &str = "job-late";
 const RUN: &str = "run-late";
 
-/// What a runner stop wrote into every lane of every pending wave at once.
 const RUNNER_STOP: &str = "Checks: \u{26A0} cargo-test (cancelled: Cairn's runner is stopping) \u{00B7} \u{26A0} cargo-fmt (cancelled: Cairn's runner is stopping)";
 
 async fn orchestrator_with_recipient(temp: &TempDir) -> Orchestrator {
@@ -64,9 +59,6 @@ async fn late_messages(orch: &Orchestrator) -> Vec<String> {
         .unwrap()
 }
 
-/// The specimen: eight commits in a burst, each answered pending, and all
-/// eight waves settling in the same second with the same text. The agent gets
-/// one summary, the newest commit's, naming the seven it stands in for.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_burst_of_eight_pending_commits_leaves_one_summary_for_the_newest() {
     let temp = TempDir::new().unwrap();
@@ -95,7 +87,6 @@ async fn a_burst_of_eight_pending_commits_leaves_one_summary_for_the_newest() {
     );
 }
 
-/// One wave handed to late delivery twice writes one message.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wave_delivered_twice_writes_one_message() {
     let temp = TempDir::new().unwrap();
@@ -114,8 +105,6 @@ async fn a_wave_delivered_twice_writes_one_message() {
     assert_eq!(late_messages(&orch).await.len(), 1);
 }
 
-/// Two waves that each settle as their job's newest, with the same verdict
-/// text, read as two different commits.
 #[tokio::test(flavor = "multi_thread")]
 async fn summaries_for_two_commits_can_be_told_apart() {
     let temp = TempDir::new().unwrap();
@@ -132,9 +121,6 @@ async fn summaries_for_two_commits_can_be_told_apart() {
     assert_ne!(messages[0], messages[1]);
 }
 
-/// Commit A fails rust-fmt; commit B's wave is then cancelled by a runner stop
-/// before any verdict. The one message is B's, and it names A's failure, which
-/// B's tree most likely still carries.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_superseded_failure_survives_a_newer_wave_cancelled_without_a_verdict() {
     use crate::execution::late_write_checks::LaneVerdict;
@@ -178,15 +164,12 @@ async fn urgency_of(orch: &Orchestrator) -> Vec<String> {
         .unwrap()
 }
 
-/// A failure in a wave nothing superseded still queues; the message is
-/// written either way, so this pins that the wave is not dropped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wave_with_no_newer_planned_wave_reports_its_own_failure() {
     let temp = TempDir::new().unwrap();
     let orch = orchestrator_with_recipient(&temp).await;
     let failing = Arc::new(orch.late_write_checks.open(JOB, "toolu_src"));
     failing.planned(&commit(1));
-    // A docs-only commit after it: its wave opens and plans nothing.
     let _docs = orch.late_write_checks.open(JOB, "toolu_docs");
     deliver_late_write_check_summary(
         orch.clone(),

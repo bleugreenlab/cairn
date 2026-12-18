@@ -42,30 +42,18 @@ fn base_bundle_covers_the_source_of_a_rename_out_of_a_wire_path() {
     assert!(!paths.contains("src/elsewhere.rs"));
 }
 
-/// The process env one manual run hands the fleet: the producer's item,
-/// through the same wire builder every placement uses. The fleet turns each
-/// `*_CONTENT` entry into a cell file (pinned by the fleet's own
-/// `check_process_batch` test), and on a remote cell, with no base ref, those
-/// files are the only base the script will ever see.
 fn manual_process_env(check_name: &str, transport: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut items = manual_check_wire(check_name, transport).items;
     assert_eq!(items.len(), 1);
     items.remove(0).process.env
 }
 
-/// A parked check has no admission deadline. However long its wait, it
-/// can never become a `Capacity` failure that counts toward the
-/// infrastructure breaker; only the requester's own cancellation removes
-/// it from the queue, and a manual check's requester is a runner task, not
-/// the CLI that asked for it.
 #[test]
 fn a_parked_check_never_ages_out_of_its_queue() {
     let wire = manual_check_wire("rust-tests", Vec::new());
     assert_eq!(wire.request.wait_horizon_unix_ms, u64::MAX);
 }
 
-/// One manual run's batch, through the same wire builder every placement
-/// uses.
 fn manual_check_wire(
     check_name: &str,
     transport: Vec<(String, String)>,
@@ -153,8 +141,6 @@ fn manual_check_batch_ships_changed_files_and_base_content_to_its_cell() {
     assert_eq!(value("CAIRN_CHECK_BASE_CONTENT_CONTENT"), Some(bundle));
 }
 
-/// A run whose head is its base (a `--branch main` baseline) still tells the
-/// cell so, rather than leaving the script to ask a checkout that cannot say.
 #[test]
 fn manual_check_with_an_empty_diff_still_ships_the_changed_file_list() {
     let env = manual_process_env("rust-lint", check_transport_env(&[], None));
@@ -168,10 +154,6 @@ fn manual_check_with_an_empty_diff_still_ships_the_changed_file_list() {
     );
 }
 
-/// cairn/5268: codex-pin's `ensure-sidecar` step failed compiling cairn-orch,
-/// a crate the suite never compiles, and that red was served as codex-pin's
-/// verdict on trees without the break. The step's marker makes the run a red
-/// that is never reusable, whatever the lane's key covers.
 #[test]
 fn a_failed_prerequisite_step_is_a_red_that_is_never_reused() {
     let command = "bun run codex:pin:check";
@@ -189,8 +171,6 @@ fn a_failed_prerequisite_step_is_a_red_that_is_never_reused() {
     assert_eq!(classification.kind, CheckFailureKind::Prerequisite);
     let reuse = check_reuse_decision(command, Some(classification.kind), None);
     assert!(!reuse.reusable);
-    // Without the marker the same compile error is an ordinary red, which
-    // the reuse decision admits: the marker is what keeps it out.
     let unmarked = output
         .lines()
         .take_while(|line| !line.starts_with("CAIRN_PREREQUISITE_EXIT"))
@@ -207,9 +187,6 @@ fn a_failed_prerequisite_step_is_a_red_that_is_never_reused() {
     );
 }
 
-/// A lint verdict over a tree with findings depends on its base, so it is
-/// never served to another request by input key; a clean tree's is. Both lint
-/// lanes subtract a base, so the rule is both parsers'.
 #[test]
 fn only_a_clean_trees_lint_verdict_is_reusable() {
     for (parser, command) in [
