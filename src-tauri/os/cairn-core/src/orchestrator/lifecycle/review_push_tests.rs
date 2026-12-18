@@ -1,5 +1,3 @@
-//! Review push tests share seeded watcher and coordinator turns with callback tests.
-
 use super::create_review_push_for_pr_open;
 use super::record_bounded_rearm_lookup_failure;
 use super::review_push::{
@@ -111,9 +109,6 @@ fn waited_on_lanes(
     }
 }
 
-/// The cairn/4872 shape, closed lazily. A base advance rebased a dormant PR
-/// owner's branch and armed nothing, leaving review lanes with no verdict for
-/// the new head. The moment someone waits on those lanes, a wave is armed.
 #[tokio::test]
 async fn waiting_on_a_dormant_pr_owners_verdictless_review_lanes_arms_its_wave() {
     use crate::execution::checks_status::NodeCheckState;
@@ -135,8 +130,6 @@ async fn waiting_on_a_dormant_pr_owners_verdictless_review_lanes_arms_its_wave()
     );
 }
 
-/// A verdictless write lane is not something a review wave can answer, so
-/// waiting on it arms nothing (cairn/4876 owns why it is verdictless).
 #[tokio::test]
 async fn waiting_on_a_verdictless_write_lane_arms_nothing() {
     use crate::execution::checks_status::NodeCheckState;
@@ -193,20 +186,11 @@ async fn bounded_rearm_lookup_failure_becomes_visible_infrastructure_evidence() 
     assert_eq!(row.2, 2);
 }
 
-/// `check_result_cache` holds two row families, and the wave-preparation repaint
-/// must only ever touch one of them. The other is the hot projection of an
-/// immutable observation: painting `infrastructure` over a green would leave the
-/// row contradicting the very observation it names, and would strip that green of
-/// reuse, because the reusable lookup requires a null `failure_kind`.
 #[tokio::test]
 async fn bounded_rearm_lookup_failure_leaves_a_recorded_verdict_alone() {
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_failed_check(&db, "capacity", 1).await;
-    // A genuine green for a DIFFERENT check on the same job: a real immutable
-    // observation, plus the hot row that projects it. This is the exact shape the
-    // repaint must not touch — the row names the observation, so contradicting it
-    // would make the cache disagree with the evidence it points at.
     db.execute_script(
         "INSERT INTO check_result_observations
            (id, project_id, commit_sha, tree_hash, check_name, input_hash,
@@ -284,7 +268,6 @@ async fn bounded_rearm_selects_retryable_review_work() {
     orch.db
         .local
         .execute(
-            // `ran_at` is Unix MILLISECONDS; ten minutes back is past the cooldown.
             "UPDATE check_result_cache SET infra_failure_streak=?1, ran_at=(unixepoch()-600)*1000",
             (crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND,),
         )
@@ -350,17 +333,6 @@ async fn bounded_rearm_selects_retryable_review_work() {
     );
 }
 
-/// The bounded re-arm sweep re-reads its candidate set every 30 seconds, so what
-/// that read costs has to follow the number of CANDIDATES. It used to follow the
-/// check HISTORY: the statement drove off `check_result_cache`, and on a
-/// production runner with ~34k cached results it spent 17 seconds of every
-/// 30-second tick -- one full core, permanently -- to return single digits
-/// (CAIRN-4196).
-///
-/// The plan is what pins this, because the regression is invisible to every
-/// cheaper seam: the old shape was also one statement, in one read transaction,
-/// returning exactly these rows. Only its plan said that finding a handful of
-/// dormant reviews meant walking every check ever recorded.
 #[tokio::test]
 async fn bounded_rearm_candidates_never_walk_the_check_history() {
     let db = test_db().await;
@@ -398,16 +370,6 @@ async fn bounded_rearm_candidates_never_walk_the_check_history() {
     );
 }
 
-/// Narrowing to live work does NOT exclude a long-lived unresolved issue's own
-/// history, and `check_result_cache` keeps a row per input hash per check
-/// forever, so one busy job accumulates without bound. That is the case where an
-/// anti-join would have stayed quadratic after the live-work drive: 400 rows
-/// here would have meant re-reading them once per row.
-///
-/// What this test holds is the RESULT at that scale -- only the current row of
-/// each check survives, none of the 396 behind them. The cost shape is held by
-/// the single-read assertion in the plan test above; a runtime bound would only
-/// have been a flake.
 #[tokio::test]
 async fn superseded_history_on_a_live_job_yields_only_its_newest_rows() {
     let db = test_db().await;
@@ -441,10 +403,6 @@ async fn superseded_history_on_a_live_job_yields_only_its_newest_rows() {
     );
 }
 
-/// Each pair removes exactly one reason the seeded job is a candidate, then puts
-/// it back. The issue-status arm is the one CAIRN-4196 MOVED -- it became the
-/// driving CTE rather than an outer predicate -- so what it excludes is the part
-/// of that change a plan assertion cannot speak to.
 const REARM_ARM_MUTATIONS: [(&str, &str, &str); 3] = [
     (
         "UPDATE issues SET status='merged' WHERE id='i-rev'",
@@ -512,15 +470,6 @@ async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<Value>) -> String {
     .unwrap()
 }
 
-/// Every reviewable-output statement must cost the JOB's artifacts, never the
-/// workspace's.
-///
-/// The plan is the only seam where that difference is visible: the regression
-/// returned the right job from one statement, while the planner, keeping no
-/// statistics, drove each job's probe from `idx_artifacts_type` and fetched
-/// every create-pr and plan row ever written, overflow pages included. That was
-/// 90 s p50 for one evaluation of a 119-job issue on the 11-02 production clone
-/// (cairn/5643), the same trap cairn/4207 pinned in the attention-push resolver.
 #[tokio::test]
 async fn review_readiness_statements_seek_by_job() {
     let db = test_db().await;
@@ -537,8 +486,6 @@ async fn review_readiness_statements_seek_by_job() {
             Vec::new(),
             "SEARCH a USING COVERING INDEX idx_artifacts_job_review",
         ),
-        // `updated_at` is selected and not covered, so the chain heads that
-        // pass the predicate fetch their row; the walk itself stays on the index.
         (
             "review_artifact_ref",
             review_artifact_ref_sql(),
@@ -573,8 +520,6 @@ async fn review_readiness_statements_seek_by_job() {
         );
     }
 
-    // The review identity walks a branch's replays one accepted install at a
-    // time; the journal is never pruned, so each step must seek, not scan.
     let step = query_plan(
         &db,
         REPLAY_PREDECESSOR_SQL,
@@ -622,7 +567,6 @@ async fn stale_bounded_input_is_not_a_rearm_candidate_after_a_newer_result() {
     );
 }
 
-/// A capacity-refused dormant lane waits for room, never for a timer.
 #[test]
 fn a_capacity_refused_lane_is_due_only_once_room_appears() {
     use super::review_push::capacity_relief_is_due;
@@ -640,11 +584,6 @@ fn a_capacity_refused_lane_is_due_only_once_room_appears() {
     assert!(capacity_relief_is_due(&MachineOccupancy::Idle));
 }
 
-/// cairn/5357 comment 1. A restart re-spawns a wave only where one is owed: a
-/// wave the restart interrupted, whether the next boot's reconciliation failed
-/// it or it settled itself during the stop with lanes the stop cancelled. A
-/// wave still moving in this process (hung or slow, cairn/4690's case) is not
-/// re-spawned, and no counter is reset.
 #[tokio::test]
 async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothing() {
     async fn streak(orch: &Orchestrator) -> i64 {
@@ -699,8 +638,6 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
         .await;
         let orch = test_orchestrator(db);
         if prepared {
-            // Stop between the two halves: there is neither a live slot nor
-            // any review artifact that would make this job a candidate.
             super::common::settle_turn_outcome(
                 &orch,
                 "t-prod",
@@ -775,16 +712,10 @@ pub(super) enum NodeRole {
     Review,
 }
 
-/// Give execution `e-rev` the bundled Build snapshot and bind `job_id` to
-/// one of its nodes. Only the turn-end-cadence tests need it: a live DAG makes
-/// the issue non-quiescent (its other nodes have no jobs in this fixture), which
-/// is the correct answer for a real execution but not what the review-push
-/// tests around it are modelling.
 pub(super) async fn attach_build_topology(db: &LocalDb, job_id: &str, role: NodeRole) {
     let recipe = crate::models::RecipeFile::from_yaml(BUILD_YAML)
         .expect("bundled build recipe parses")
         .into_recipe(Some("default".to_string()), None);
-    // `into_recipe` reassigns node ids, so nodes are keyed by agent config.
     let node_id = |agent: &str| {
         recipe
             .nodes
@@ -867,9 +798,6 @@ async fn insert_artifact(db: &LocalDb, artifact_type: &str, confirmed: i64) {
         .unwrap();
 }
 
-/// A `plan` chain on `j-prod` with versions `1..=latest`, every version
-/// unconfirmed except those in `confirmed`. Version `v` carries
-/// `updated_at = v * 10` so a fingerprint names the version it came from.
 async fn insert_plan_chain(db: &LocalDb, latest: i64, confirmed: &[i64]) {
     let mut script = String::new();
     for version in 1..=latest {
@@ -885,8 +813,6 @@ async fn insert_plan_chain(db: &LocalDb, latest: i64, confirmed: &[i64]) {
 }
 
 async fn run_pr_open(orch: &Orchestrator) {
-    // The PR-open edge now defers to the same readiness evaluator; the source
-    // branch is retained only for the caller's signature/logging.
     create_review_push_for_pr_open(orch, "i-rev", "b").await;
 }
 
@@ -966,8 +892,6 @@ async fn resolved_issue_artifact_rewrite_cannot_mint_a_review() {
 
 #[tokio::test]
 async fn work_idle_with_unconfirmed_create_pr_artifact_pushes_review() {
-    // The create-pr idle: the PR is not open yet, but the unconfirmed
-    // artifact is observable -> the second predicate arm fires.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_artifact(&db, "create-pr", 0).await;
@@ -979,14 +903,11 @@ async fn work_idle_with_unconfirmed_create_pr_artifact_pushes_review() {
     assert_eq!(watcher.len(), 1);
     assert_eq!(watcher[0].key, REVIEW_KEY);
     assert!(watcher[0].content_ref.contains("/builder/"));
-    // The producing node is never a recipient of its own review.
     assert!(pending(&orch, "j-prod").await.is_empty());
 }
 
 #[tokio::test]
 async fn work_idle_without_reviewable_output_no_push() {
-    // A work turn with neither an open PR nor a create-pr/unconfirmed-plan
-    // artifact -> nothing reviewable.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_artifact(&db, "plan", 1).await;
@@ -997,10 +918,6 @@ async fn work_idle_without_reviewable_output_no_push() {
     assert!(pending(&orch, "j-watch").await.is_empty());
 }
 
-/// A plan that went through several versions and then had its latest confirmed
-/// is resolved output: the superseded versions keep `confirmed = 0` by
-/// construction, but they are history, not something awaiting review. Every
-/// later trigger edge must leave the watcher alone.
 #[tokio::test]
 async fn a_confirmed_plans_superseded_versions_are_not_reviewable() {
     let db = test_db().await;
@@ -1029,9 +946,6 @@ async fn a_confirmed_plans_superseded_versions_are_not_reviewable() {
     );
 }
 
-/// The same chain with its latest version still awaiting confirmation is
-/// reviewable, and it is that latest version — not any older one — that the
-/// watcher is pointed at and fingerprinted by.
 #[tokio::test]
 async fn an_unconfirmed_latest_plan_version_is_the_reviewable_ref() {
     let db = test_db().await;
@@ -1062,8 +976,6 @@ async fn an_unconfirmed_latest_plan_version_is_the_reviewable_ref() {
     );
 }
 
-/// The first handoff always wakes its reviewer, even when the builder also
-/// messaged it in the same turn: the parent holds a waking review.
 #[tokio::test]
 async fn the_first_handoff_wakes_the_parent_even_beside_a_message() {
     let orch = seed_plan_under_parent().await;
@@ -1076,9 +988,6 @@ async fn the_first_handoff_wakes_the_parent_even_beside_a_message() {
     assert_eq!(waking, vec![direct, REVIEW_KEY.to_string()]);
 }
 
-/// The cairn/4841 sequence end to end: the watcher is woken for the pending
-/// plan, takes delivery, confirms it, and a later edge (the builder's idle) must
-/// not re-wake it with "ready for review" for the plan it already confirmed.
 #[tokio::test]
 async fn confirming_a_reviewed_plan_does_not_rewake_on_the_next_edge() {
     let db = test_db().await;
@@ -1109,10 +1018,6 @@ async fn confirming_a_reviewed_plan_does_not_rewake_on_the_next_edge() {
 
 #[tokio::test]
 async fn successive_work_idles_collapse_to_one_undelivered() {
-    // Two work-turn idles with the SAME reviewable state and no delivery in
-    // between yield one undelivered review row: the first creates it, the
-    // second is skipped by the change-trigger (CAIRN-1889) because the
-    // undelivered push already carries the same fingerprint.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1126,8 +1031,6 @@ async fn successive_work_idles_collapse_to_one_undelivered() {
 
 #[tokio::test]
 async fn unchanged_fingerprint_skips_review_even_after_delivery() {
-    // One review fires (fp=A); after it is delivered, a second work-turn idle
-    // with the SAME reviewable state must NOT re-create a review push.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1137,14 +1040,11 @@ async fn unchanged_fingerprint_skips_review_even_after_delivery() {
     let first = pending(&orch, "j-watch").await;
     assert_eq!(first.len(), 1);
 
-    // Deliver the first push: it leaves the supersede partial index but stays
-    // in the table for the fingerprint lookup.
     stamp_delivered(&orch.db.local, &[first[0].id.clone()], "ev-1")
         .await
         .unwrap();
     assert!(pending(&orch, "j-watch").await.is_empty());
 
-    // Same diffstat -> skipped, no re-wake.
     run_review_push(&orch).await;
     assert!(
         pending(&orch, "j-watch").await.is_empty(),
@@ -1154,8 +1054,6 @@ async fn unchanged_fingerprint_skips_review_even_after_delivery() {
 
 #[tokio::test]
 async fn changed_diffstat_creates_new_review_after_delivery() {
-    // New commits change the diffstat -> a fresh review push, even after the
-    // first was delivered.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1181,8 +1079,6 @@ async fn changed_diffstat_creates_new_review_after_delivery() {
 
 #[tokio::test]
 async fn mergeability_only_change_does_not_refire_review() {
-    // A mergeability settle touches non-diffstat columns only -> same
-    // fingerprint -> no new review push.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1209,13 +1105,8 @@ async fn mergeability_only_change_does_not_refire_review() {
     );
 }
 
-// --- CAIRN-1891: the PR-open edge of the review push ---------------------
-
 #[tokio::test]
 async fn pr_open_with_quiescent_producer_pushes_one_review() {
-    // The producing builder's head turn is complete (quiescent) and the PR is
-    // now open -> exactly one review to the watcher, never to the producing
-    // node itself. This is the wake the create-pr idle edge cannot fire.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1234,8 +1125,6 @@ async fn pr_open_with_quiescent_producer_pushes_one_review() {
 
 #[tokio::test]
 async fn pr_open_with_running_producer_does_not_push() {
-    // The quiescence gate: a producing node still mid-turn (a `synchronize`
-    // landing during active work) does NOT fire a review.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1251,8 +1140,6 @@ async fn pr_open_with_running_producer_does_not_push() {
 
 #[tokio::test]
 async fn pr_open_self_suspended_producer_does_not_push() {
-    // A producing node self-suspended on its own work (yielded waiting on a
-    // dependency/sub-agent) is not quiescent either -> no review.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1270,17 +1157,8 @@ async fn pr_open_self_suspended_producer_does_not_push() {
 
 #[tokio::test]
 async fn pr_open_resolves_builder_by_branch_not_mr_job() {
-    // The live CAIRN-1891 job-identity bug: the merge_request is owned by a
-    // separate pr-action node (blocked while the PR is open -> a running turn,
-    // never quiescent), while the builder that did the work is a DIFFERENT job
-    // on the same branch. Gating on `mr.job_id` would always bail; the gate
-    // must resolve and check the builder via `source_branch`.
     let db = test_db().await;
-    seed(&db, "initial").await; // builder j-prod: branch 'b', turn complete (quiescent)
-                                // The pr-action node owns the merge_request and — reproducing the live
-                                // shape — has NO joinable execution (execution_id NULL), so an arm-1 query
-                                // that joined through mr.job_id would drop the row and read the open PR as
-                                // unreviewable. The builder (j-prod) is the joinable node.
+    seed(&db, "initial").await;
     db.execute_script(
             "INSERT INTO jobs(id, project_id, issue_id, status, uri_segment, node_name, created_at, updated_at)
                VALUES('j-prnode','p-rev','i-rev','blocked','pr','pr',1,1);
@@ -1304,8 +1182,6 @@ async fn pr_open_resolves_builder_by_branch_not_mr_job() {
 
 #[tokio::test]
 async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
-    // Head SHA is the precise change key: two different commits can share a
-    // diffstat, so a real new commit must re-review even when +/- is unchanged.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1321,7 +1197,6 @@ async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
         .await
         .unwrap();
 
-    // New commit, SAME diffstat, different head SHA -> must re-fire.
     orch.db
         .local
         .execute_script("UPDATE merge_requests SET head_sha='sha-bbb' WHERE id='mr-rev';")
@@ -1339,9 +1214,6 @@ async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
         .await
         .unwrap();
 
-    // Base-advance replays move head_sha too. One that kept the branch's own
-    // patch is the same reviewed state: not yet compared, compared unchanged or
-    // unreadable, or a merge-mode catch-up that records no comparison.
     let acceptance = |project: &str, branch: &str, before: &str, after: &str| {
         format!(
             "INSERT INTO branch_advance_acceptances
@@ -1381,7 +1253,6 @@ async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
         ("sha-r2", "sha-r3", Some("unreadable")),
     ] {
         let mut script = replay(before, after, outcome);
-        // Another branch's comparison of the same commits is not this replay's.
         script.push_str(&comparison("other", before, after, "changed"));
         orch.db.local.execute_script(script).await.unwrap();
         run_pr_open(&orch).await;
@@ -1391,7 +1262,6 @@ async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
         );
     }
 
-    // A replay that changed the branch's own patch is a new reviewed state.
     orch.db
         .local
         .execute_script(replay("sha-r3", "sha-r4", Some("changed")))
@@ -1404,9 +1274,6 @@ async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
         .await
         .unwrap();
 
-    // An owner commit has no acceptance row on this project's branch: an
-    // accepted install of the same commits on another branch or project does
-    // not make it a replay, so it fires.
     let mut owner_commit = String::from(
         "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
            VALUES('p-other','w','Other','oth','/tmp/other',1,1);",
@@ -1428,9 +1295,6 @@ async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
 
 #[tokio::test]
 async fn pr_open_and_node_idle_share_one_creator() {
-    // Both edges run the same row creator: the PR-open edge creates the
-    // review, and a subsequent node-idle edge against the unchanged diffstat
-    // is deduped by the same fingerprint logic to the one undelivered row.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1452,22 +1316,11 @@ async fn pr_open_and_node_idle_share_one_creator() {
 
 #[tokio::test]
 async fn pr_open_after_idle_artifact_push_supersedes_to_pr_fingerprint() {
-    // The CAIRN-2410 incident, reconstructed. A builder's `create-pr` artifact
-    // auto-confirms on write (CAIRN-1219); the coordinator's node-idle edge
-    // pushes a review with an `artifact:` fingerprint while no merge_requests
-    // row exists yet. The PR opens ~42ms later. Before the fix the PR-open edge
-    // never ran on the first-class PR-node path, so this second edge never
-    // re-fired and the wake was lost. Now the idle-edge artifact push, then the
-    // PR opening, then the PR-open edge supersedes the SAME review:{issue} row to
-    // a `pr:` fingerprint on a rousing push that wakes the idle watcher.
     let db = test_db().await;
     seed(&db, "initial").await;
-    // The reviewable artifact is a CONFIRMED create-pr (the auto-confirm the
-    // incident hinges on), and there is no merge_requests row yet.
     insert_artifact(&db, "create-pr", 1).await;
     let orch = test_orchestrator(db);
 
-    // Idle edge fires first: one review push fingerprinted on the artifact.
     run_review_push(&orch).await;
     let after_idle = pending(&orch, "j-watch").await;
     assert_eq!(after_idle.len(), 1);
@@ -1482,12 +1335,8 @@ async fn pr_open_after_idle_artifact_push_supersedes_to_pr_fingerprint() {
         "idle edge fingerprints on the artifact, got {idle_fp}"
     );
 
-    // The PR opens: the merge_requests row lands (the 42ms-late seed).
     insert_open_pr(&orch.db.local).await;
 
-    // The PR-open edge re-evaluates the same review key. The reviewable ref is
-    // now the open PR, so the fingerprint changes to `pr:` and the row is
-    // superseded in place — still exactly one undelivered review.
     run_pr_open(&orch).await;
     let after_open = pending(&orch, "j-watch").await;
     assert_eq!(
@@ -1515,12 +1364,8 @@ async fn pr_open_after_idle_artifact_push_supersedes_to_pr_fingerprint() {
     );
 }
 
-// --- CAIRN-2483: the issue-quiescence gate -------------------------------
-
 #[tokio::test]
 async fn in_flight_turn_end_checks_do_not_defer_the_review() {
-    // Detached advisory checks may outlive the child work. They must not suppress
-    // the coordinator's only durable wake once the issue itself is quiescent.
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1550,8 +1395,6 @@ async fn in_flight_turn_end_checks_do_not_defer_the_review() {
 
 #[tokio::test]
 async fn transient_action_run_defers_then_blocked_fires() {
-    // The pr action opening the PR (a pending/running action_run) keeps the issue
-    // unsettled until it terminalizes or blocks (the open-PR human gate).
     let db = test_db().await;
     seed(&db, "initial").await;
     insert_open_pr(&db).await;
@@ -1571,7 +1414,6 @@ async fn transient_action_run_defers_then_blocked_fires() {
         "a transient pr action_run must hold the review"
     );
 
-    // The action blocks (PR open, human gate) -> settled -> the review fires.
     orch.db
         .local
         .execute_script("UPDATE action_runs SET status='blocked' WHERE id='ar-pr';")
@@ -1599,8 +1441,6 @@ fn pr_node() -> crate::models::RecipeNode {
     }
 }
 
-/// A build-recipe child whose builder has handed off: create-pr written, the
-/// PR open, and the `pr` action run still `running` (pushing, opening).
 async fn seed_pr_action_running() -> Orchestrator {
     let db = test_db().await;
     seed(&db, "initial").await;
@@ -1617,13 +1457,9 @@ async fn seed_pr_action_running() -> Orchestrator {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pr_action_reaching_its_gate_after_the_turn_end_wave_wakes_the_reviewer() {
-    // rs/2263: the builder obtained its verdicts on the head before handing
-    // off, so the turn-end wave settled from recorded verdicts while the pr
-    // action was still opening the PR. Every edge so far saw an unsettled
-    // issue; the run reaching its open-PR gate is the last fact to settle.
     let orch = seed_pr_action_running().await;
-    run_review_push(&orch).await; // the turn-end wave completing
-    run_pr_open(&orch).await; // the PR-open edge, inside the still-running action
+    run_review_push(&orch).await;
+    run_pr_open(&orch).await;
     assert!(pending(&orch, "j-watch").await.is_empty());
 
     crate::execution::actions::complete_action_run(
@@ -1641,15 +1477,12 @@ async fn a_pr_action_reaching_its_gate_after_the_turn_end_wave_wakes_the_reviewe
     assert_eq!(watcher[0].wake, Wake::Wake);
     assert!(pending(&orch, "j-prod").await.is_empty());
 
-    // A later edge over the same reviewed state adds nothing.
     run_review_push(&orch).await;
     assert_eq!(pending(&orch, "j-watch").await.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_action_run_with_reviewable_output_wakes_the_reviewer() {
-    // A run that fails after the PR opened leaves the PR for the reviewer to
-    // judge; failing is as much an end of running as reaching the gate.
     let orch = seed_pr_action_running().await;
     run_review_push(&orch).await;
     assert!(pending(&orch, "j-watch").await.is_empty());
@@ -1698,7 +1531,6 @@ async fn turn_end_cancel_wakes_a_parked_waiter() {
         let cancel = cancel.clone();
         cairn_common::task::spawn(async move { cancel.cancelled().await })
     };
-    // Let the waiter park on `notified()` before signalling.
     tokio::task::yield_now().await;
     cancel.cancel(crate::orchestrator::TurnEndCancelReason::BranchAdvanced);
     let reason = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
@@ -1750,7 +1582,6 @@ async fn cancel_turn_end_checks_signals_the_in_flight_token() {
     );
 
     drop(slot);
-    // After release the slot is free again and a stale cancel is a no-op.
     orch.cancel_turn_end_checks(
         "j-prod",
         crate::orchestrator::TurnEndCancelReason::BranchAdvanced,
@@ -1760,9 +1591,6 @@ async fn cancel_turn_end_checks_signals_the_in_flight_token() {
 
 #[tokio::test]
 async fn branch_advance_cancels_the_in_flight_review_suite() {
-    // A commit sealing mid-turn advances the branch; the branch-advance hook
-    // cancels the job's in-flight when:review suite so its heavy compiles stop
-    // starving the builder's own when:write checks. Idempotent afterward.
     let db = test_db().await;
     let orch = test_orchestrator(db);
 
@@ -1782,11 +1610,7 @@ async fn branch_advance_cancels_the_in_flight_review_suite() {
         "a sealed commit cancels the in-flight review suite for the job"
     );
 
-    // No job row backs `j-prod` here, so the successor the release arms
-    // withdraws itself without claiming the slot.
     drop(slot);
-    // No suite in flight ⇒ the branch-advance cancel is a harmless no-op, and the
-    // single-flight slot remains claimable.
     crate::execution::checks::cancel_stale_review_on_branch_advance(
         &orch,
         "j-prod",
@@ -1796,12 +1620,6 @@ async fn branch_advance_cancels_the_in_flight_review_suite() {
     assert!(orch.try_begin_turn_end_checks("j-prod", "a-after").is_ok());
 }
 
-/// A base advance that replays the branch without changing its own patch leaves
-/// the running wave alone, however many land while it runs: its verdict is still
-/// the verdict about the change the branch claims, and withdrawing it on every
-/// merge is how cairn/4210 lost four waves in fifteen minutes and recorded
-/// nothing. Nothing is re-armed when it ends, because nothing was superseded. A
-/// commit, or a replay that altered the patch, still withdraws it.
 #[tokio::test]
 async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraws_it() {
     let db = test_db().await;
@@ -1840,8 +1658,6 @@ async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraw
             comparison: crate::orchestrator::base_advance::ReplayComparison::Changed,
         },
     ] {
-        // A fresh node per advance: the successor each withdrawal arms holds
-        // the slot for the rest of its test.
         let db = test_db().await;
         seed(&db, "initial").await;
         attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
@@ -1867,8 +1683,6 @@ async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraw
     }
 }
 
-/// An unreadable comparison does not supersede even a busy node's wave, and
-/// a later comparison is free to prove that the patch really changed.
 #[tokio::test]
 async fn unreadable_replay_keeps_the_wave_until_a_later_changed_comparison() {
     use crate::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
@@ -1913,9 +1727,6 @@ async fn unreadable_replay_keeps_the_wave_until_a_later_changed_comparison() {
     assert!(wave.is_cancelled());
 }
 
-/// Two jobs on one branch and one job on another, so a branch-advance can be
-/// asked to distinguish them — plus a second project carrying a job on a branch
-/// of the SAME name, which only project scoping can tell apart.
 async fn seed_branch_sharers(db: &LocalDb) {
     db.execute_script(
         "
@@ -1943,11 +1754,6 @@ async fn seed_branch_sharers(db: &LocalDb) {
     .unwrap();
 }
 
-/// A task commits into the branch it inherited from the node that owns it. The
-/// node's in-flight review wave is now keyed to a tree that no longer exists, so
-/// it must be cancelled even though the commit arrived under a different job id
-/// — the gap that let a full exclusive lane keep burning against a superseded
-/// tree and then throw its verdicts away.
 #[tokio::test]
 async fn a_commit_supersedes_every_review_suite_on_the_same_branch() {
     let db = test_db().await;
@@ -1976,10 +1782,6 @@ async fn a_commit_supersedes_every_review_suite_on_the_same_branch() {
     );
 }
 
-/// A branch name identifies a tree only inside one repository. Names like `main`
-/// recur across projects and generated names are unique only per project, so
-/// matching a branch by name alone would let a commit in one project destroy
-/// live review waves in an unrelated one whose tree it never touched.
 #[tokio::test]
 async fn a_commit_spares_a_same_named_branch_in_another_project() {
     let db = test_db().await;
@@ -2006,9 +1808,6 @@ async fn a_commit_spares_a_same_named_branch_in_another_project() {
     );
 }
 
-/// The committing job's own suite is cancelled even when its branch is unknown,
-/// so an unreadable or branchless job row degrades to the previous behavior
-/// rather than to no cancellation at all.
 #[tokio::test]
 async fn a_branchless_job_still_cancels_its_own_suite() {
     let db = test_db().await;
@@ -2026,10 +1825,6 @@ async fn a_branchless_job_still_cancels_its_own_suite() {
     assert!(own.is_cancelled());
 }
 
-// --- CAIRN-3154: only a turn that really ended earns a review wave -------
-
-/// Replace `j-prod`'s single turn with one in `state`, yielded for `reason`
-/// when given, so the turn-end hook reads one deterministic head turn.
 async fn set_prod_head_turn(db: &LocalDb, state: &str, reason: Option<&str>) {
     let reason = reason
         .map(|r| format!("'{r}'"))
@@ -2043,22 +1838,11 @@ async fn set_prod_head_turn(db: &LocalDb, state: &str, reason: Option<&str>) {
     .unwrap();
 }
 
-/// Did the turn-end hook schedule a review wave for `job_id`? The hook claims
-/// the job's single-flight slot before detaching the suite, so the slot is the
-/// observable.
-///
-/// Deterministic: the suite is spawned onto the orchestrator's runtime, which in
-/// a test is the test's own current-thread runtime, so the detached suite — the
-/// only party that releases the slot — cannot poll until the test next awaits.
+// WHY: The detached wave cannot release its slot until this current-thread test yields.
 fn wave_scheduled(orch: &Orchestrator, job_id: &str) -> bool {
     orch.turn_end_checks_in_flight(job_id)
 }
 
-/// The reported defect: the heavy `when:review` suites fired at the turn end of
-/// EVERY job, so a builder that delegated work multiplied minutes of exclusive
-/// machine time by its sub-agent turn count, all against intermediate trees
-/// nobody reviews. A delegated task is materialized into the DAG with no node
-/// of its own to ship from, so its turn end now schedules nothing (CAIRN-3334).
 #[tokio::test]
 async fn a_delegated_sub_agents_turn_end_schedules_no_review_wave() {
     let db = test_db().await;
@@ -2081,7 +1865,6 @@ async fn a_delegated_sub_agents_turn_end_schedules_no_review_wave() {
         "a sub-agent task ships no PR, so its turn end runs no review cadence"
     );
 
-    // The builder it belongs to is unaffected: its branch is the one that ships.
     spawn_turn_end_checks(&orch, "j-prod", None);
     assert!(
         wave_scheduled(&orch, "j-prod"),
@@ -2089,9 +1872,6 @@ async fn a_delegated_sub_agents_turn_end_schedules_no_review_wave() {
     );
 }
 
-/// Scoping is by recipe topology, not by agent name: within the SAME recipe the
-/// planner (whose output terminates in a plan artifact) and the review node
-/// (which has no context-out at all) run nothing, while the builder does.
 #[tokio::test]
 async fn only_the_node_whose_branch_ships_runs_the_review_cadence() {
     for (role, expected) in [
@@ -2113,10 +1893,6 @@ async fn only_the_node_whose_branch_ships_runs_the_review_cadence() {
     }
 }
 
-/// Startup must re-derive the review wake for a job the check cadence skips
-/// (CAIRN-3347). A planner parked at its plan gate is settled, owns reviewable
-/// output, and ships no PR — so a re-arm that only re-spawns the cadence restores
-/// nothing for it, and its coordinator stays asleep across the restart.
 #[tokio::test]
 async fn startup_rearm_recovers_the_wake_for_a_gated_job_that_ships_no_pr() {
     let db = test_db().await;
@@ -2153,11 +1929,6 @@ async fn startup_rearm_recovers_the_wake_for_a_gated_job_that_ships_no_pr() {
     );
 }
 
-/// Every settled stored status is a re-arm candidate, including `cancelled`
-/// (CAIRN-3347). The recompute hook filters derived *transitions* and so can
-/// never see an archived job — cancellation is an explicit sticky override the
-/// sweep skips — which makes this query the only place archived-but-reviewable
-/// work can reach its watcher.
 #[tokio::test]
 async fn every_settled_status_is_a_rearm_candidate() {
     for status in ["idle", "complete", "failed", "blocked", "cancelled"] {
@@ -2185,12 +1956,6 @@ async fn every_settled_status_is_a_rearm_candidate() {
     }
 }
 
-/// The re-arm now runs as a detached task after the transport is already serving
-/// (CAIRN-3382), which is safe for exactly one reason: it is idempotent across
-/// boots. This pins both halves of that claim — a task-spawned re-arm reaches the
-/// same outcome the blocking one did, and running it a second time (the next boot
-/// after one that was interrupted or never finished) neither duplicates the
-/// watcher's wake nor changes what it points at.
 #[tokio::test]
 async fn a_detached_rearm_converges_and_stays_convergent_across_boots() {
     let db = test_db().await;
@@ -2216,7 +1981,6 @@ async fn a_detached_rearm_converges_and_stays_convergent_across_boots() {
             .collect()
     }
 
-    // Boot one, spawned rather than awaited inline — what the runtime now does.
     let first_waves = {
         let orch = orch.clone();
         cairn_common::task::spawn(async move { super::rearm_review_checks_on_startup(&orch).await })
@@ -2234,7 +1998,6 @@ async fn a_detached_rearm_converges_and_stays_convergent_across_boots() {
         "a detached re-arm must reach the watcher exactly as a blocking one did"
     );
 
-    // Boot two, over state boot one already re-armed.
     let second_waves = super::rearm_review_checks_on_startup(&orch).await;
     assert_eq!(
         second_waves, first_waves,
@@ -2247,10 +2010,6 @@ async fn a_detached_rearm_converges_and_stays_convergent_across_boots() {
     );
 }
 
-/// The launchability guard, at the moment it is cheapest to honour: a wave for
-/// a resolved issue or a cancelled job is never armed at all, so it claims no
-/// single-flight slot and spends no minutes planning against a tree nobody will
-/// review (CAIRN-3345).
 #[tokio::test]
 async fn a_wave_is_never_armed_for_a_resolved_issue_or_a_cancelled_job() {
     for (script, why) in [
@@ -2280,8 +2039,6 @@ async fn a_wave_is_never_armed_for_a_resolved_issue_or_a_cancelled_job() {
 
 #[tokio::test]
 async fn resolving_an_issue_cancels_its_jobs_turn_end_checks() {
-    // The issue-scoped lever the merge/close path pulls: every job of the issue
-    // with an in-flight suite is signalled to quit (CAIRN-2648).
     let db = test_db().await;
     seed(&db, "initial").await;
     let orch = test_orchestrator(db);
@@ -2396,9 +2153,6 @@ async fn startup_reconciliation_terminalizes_every_moving_attempt_with_named_rea
         .all(|(state, reason)| state == "failed" && reason.contains("host restarted")));
 }
 
-// --- cairn/4690: the turn-end slot cannot leak, and a refused turn end is owed ---
-
-/// Every attempt row for `job_id` as `(id, state, reason)`, oldest first.
 async fn attempts(db: &LocalDb, job_id: &str) -> Vec<(String, String, Option<String>)> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
@@ -2422,9 +2176,6 @@ async fn attempts(db: &LocalDb, job_id: &str) -> Vec<(String, String, Option<Str
     .unwrap()
 }
 
-/// A second builder on `e-rev` whose last turn completed, so a turn end arms
-/// its review wave. Fault-injection tests use one of these: the fault seam is
-/// keyed by job id, and no other test uses these ids.
 async fn insert_shipping_builder(db: &LocalDb, job_id: &str) {
     db.execute_script(format!(
         "INSERT INTO jobs(id, execution_id, project_id, issue_id, status, uri_segment, node_name, branch, created_at, updated_at)
@@ -2437,7 +2188,6 @@ async fn insert_shipping_builder(db: &LocalDb, job_id: &str) {
     attach_build_topology(db, job_id, NodeRole::Builder).await;
 }
 
-/// A claimed attempt and the slot it holds, as the turn-end hook leaves them.
 fn claimed_slot(orch: &Orchestrator, job_id: &str) -> (String, crate::orchestrator::TurnEndSlot) {
     let id = crate::execution::checks_turn_end::request_turn_end_attempt(orch, job_id).unwrap();
     crate::execution::checks_turn_end::transition_turn_end_attempt(
@@ -2450,7 +2200,6 @@ fn claimed_slot(orch: &Orchestrator, job_id: &str) -> (String, crate::orchestrat
     (id, slot)
 }
 
-/// The immutable facts a wave that sealed `head` publishes.
 fn plan_at(head: &str) -> Arc<crate::execution::checks_turn_end::WavePlan> {
     Arc::new(crate::execution::checks_turn_end::WavePlan {
         changed_paths: None,
@@ -2468,8 +2217,6 @@ fn plan_at(head: &str) -> Arc<crate::execution::checks_turn_end::WavePlan> {
     })
 }
 
-/// A failed `claimed` write used to return while holding the slot, so every
-/// later turn end for the job was `superseded` until the host restarted.
 #[tokio::test]
 async fn a_claim_write_failure_leaves_the_slot_free_and_the_attempt_failed() {
     let db = test_db().await;
@@ -2495,8 +2242,6 @@ async fn a_claim_write_failure_leaves_the_slot_free_and_the_attempt_failed() {
     );
 }
 
-/// A panic in the detached wave never reached the release, which left the slot
-/// held by nothing.
 #[tokio::test]
 async fn a_panicking_wave_leaves_the_slot_free_and_the_attempt_failed() {
     let db = test_db().await;
@@ -2517,9 +2262,6 @@ async fn a_panicking_wave_leaves_the_slot_free_and_the_attempt_failed() {
     assert_eq!(row.1, "failed");
 }
 
-/// A guard dropped after someone else terminalized its attempt keeps their
-/// reason: the spawn-failure path records why the wave never ran, and the
-/// guard inside the dropped future must not overwrite it.
 #[tokio::test]
 async fn an_abandoned_guard_never_overwrites_a_terminal_state() {
     let db = test_db().await;
@@ -2545,9 +2287,6 @@ async fn an_abandoned_guard_never_overwrites_a_terminal_state() {
     assert!(!orch.turn_end_checks_in_flight("j-prod"));
 }
 
-/// A terminal write that keeps failing used to retain the slot. Releasing it
-/// behind a non-terminal row is safe; holding it made the job permanently
-/// superseded.
 #[tokio::test]
 async fn a_terminal_write_failure_still_releases_the_slot() {
     let db = test_db().await;
@@ -2571,8 +2310,6 @@ async fn a_terminal_write_failure_still_releases_the_slot() {
     );
 }
 
-/// A release is the holder's own: a late one from an older wave never frees the
-/// slot a newer wave holds.
 #[tokio::test]
 async fn a_late_release_never_frees_a_newer_waves_slot() {
     let db = test_db().await;
@@ -2592,8 +2329,6 @@ async fn a_late_release_never_frees_a_newer_waves_slot() {
     assert!(!orch.turn_end_checks_in_flight("j-prod"));
 }
 
-/// A live turn must not discard the released wave's successor. A resolved
-/// issue, unlike a resumed turn, really does end the review obligation.
 #[tokio::test]
 async fn an_owed_successor_survives_a_resume_but_not_a_resolved_issue() {
     for gate in ["live turn", "resolved issue"] {
@@ -2628,8 +2363,6 @@ async fn an_owed_successor_survives_a_resume_but_not_a_resolved_issue() {
     }
 }
 
-/// The edges that are not turn ends never mark a running wave owed: its own
-/// release arms whatever its job is owed.
 #[tokio::test]
 async fn a_recovery_edge_leaves_a_running_wave_alone() {
     let db = test_db().await;
@@ -2673,10 +2406,6 @@ impl cairn_core_base::services::EventEmitter for ChangeSink {
     }
 }
 
-/// A live checks view refetches on a `check_result_cache` change and does not
-/// poll while no lane reads as running, so every move of a review wave's board
-/// must announce one. Without it, a panel open at submission kept every member
-/// `queued` for the whole wave.
 #[tokio::test]
 async fn every_move_of_a_review_waves_board_announces_a_check_change() {
     let db = test_db().await;
@@ -2734,8 +2463,6 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
     board.transition(0, "running", None);
     assert_eq!(check_changes().len(), 1, "a member starting is announced");
     board.transition(0, "finished", Some("finished in 2s (exit 0)".into()));
-    // Each announcement names the wave's job, so a reader of another job's
-    // landing readiness is not refreshed by this wave's lane moves.
     assert_eq!(
         check_changes(),
         vec![serde_json::json!("j-prod"); 2],
@@ -2743,8 +2470,6 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
     );
 }
 
-/// A node has handed off once its reviewable output is a `create-pr`; a plan
-/// awaiting review is reviewable but is not a handoff of a branch.
 #[tokio::test]
 async fn only_a_create_pr_artifact_hands_a_job_off() {
     let db = test_db().await;
@@ -2803,11 +2528,6 @@ async fn submit_head(
         .unwrap()
 }
 
-/// The submission lifecycle as the filer hears it: nothing before the first
-/// submission; one notice once the PR step publishes H1; nothing for an
-/// unsubmitted commit that moves the PR's cached head; a new notice for a
-/// submitted H2; none for a base carry of H2; nothing for a prose-only
-/// rewrite of the same head.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gated_builder_is_announced_once_per_submission() {
     let orch = seed_pr_action_running().await;
@@ -2846,7 +2566,6 @@ async fn a_gated_builder_is_announced_once_per_submission() {
     assert_eq!(pending(&orch, "j-watch").await.len(), 1);
     assert_eq!(watcher_fingerprint(&orch).await, Some(first.fingerprint()));
 
-    // An unsubmitted commit moves the PR's cached head; nothing is announced.
     orch.db
         .local
         .execute(
@@ -2858,7 +2577,6 @@ async fn a_gated_builder_is_announced_once_per_submission() {
     run_review_push(&orch).await;
     assert_eq!(watcher_fingerprint(&orch).await, Some(first.fingerprint()));
 
-    // A write at H2 submits it: the next notice names the new submission.
     orch.db
         .local
         .execute(
@@ -2875,7 +2593,6 @@ async fn a_gated_builder_is_announced_once_per_submission() {
     run_review_push(&orch).await;
     assert_eq!(watcher_fingerprint(&orch).await, Some(second.fingerprint()));
 
-    // Cairn carries H2 onto a new base: a new generation, the same notice.
     let carried = submit_head(&orch, "h2-carried", Some(second.head.submission_id.clone())).await;
     assert_eq!(carried.recorded().map(|s| s.head.generation), Some(3));
     run_review_push(&orch).await;
@@ -2885,7 +2602,6 @@ async fn a_gated_builder_is_announced_once_per_submission() {
         "a carry announces under the submission it carried"
     );
 
-    // A prose-only rewrite at the same head submits nothing new.
     let again = submit_head(&orch, "h2-carried", None).await;
     assert!(again.recorded().is_none(), "{again:?}");
 }
@@ -2898,10 +2614,6 @@ async fn rearm_candidates(orch: &Orchestrator) -> Vec<String> {
         .unwrap()
 }
 
-/// A delivery builder resting Idle with its PR open and its head submitted is
-/// a re-arm candidate on every boot. The first boot re-derives its watcher's
-/// review wake; the second, over the same state with that wake delivered,
-/// selects the builder again and pushes nothing new.
 #[tokio::test]
 async fn a_resting_delivery_builder_is_rearmed_every_boot_without_a_duplicate_review() {
     let db = test_db().await;
@@ -2938,7 +2650,6 @@ async fn a_resting_delivery_builder_is_rearmed_every_boot_without_a_duplicate_re
             .unwrap()
     };
 
-    // Boot one.
     assert!(rearm_candidates(&orch)
         .await
         .contains(&"j-prod".to_string()));
@@ -2962,7 +2673,6 @@ async fn a_resting_delivery_builder_is_rearmed_every_boot_without_a_duplicate_re
         .await
         .unwrap();
 
-    // Boot two, over the state boot one left.
     assert!(
         rearm_candidates(&orch)
             .await
