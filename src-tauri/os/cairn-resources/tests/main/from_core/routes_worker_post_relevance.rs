@@ -639,3 +639,236 @@ async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
         .unwrap_or(0);
     assert!(journaled >= 3, "refusals are journaled: {journaled}");
 }
+
+async fn label_as_devops(orch: &Orchestrator, payload: Value) -> Result<String, String> {
+    let request = McpCallbackRequest {
+        run_id: Some("r-devops".to_string()),
+        tool: "change".to_string(),
+        payload: json!({}),
+        cwd: "/tmp".to_string(),
+        ..Default::default()
+    };
+    let item = ChangeItem {
+        target: cairn_uri::build_project_event_feedback_uri(PROJECT),
+        mode: ChangeMode::Append,
+        payload: Some(payload),
+    };
+    cairn_resources::testing::mutations::dispatch_resource_change(orch, &request, 0, &item, false)
+        .await
+        .map(|applied| applied.summary)
+        .map_err(|failure| failure.error)
+}
+
+async fn route_messages_to(orch: &Orchestrator, thread: &str) -> usize {
+    thread_messages(orch)
+        .await
+        .iter()
+        .filter(|(name, sender, _)| name == thread && sender == SENDER)
+        .count()
+}
+
+async fn devops_feedback(
+    orch: &Orchestrator,
+    event_id: i64,
+) -> cairn_core_base::storage::route_feedback::RouteFeedbackRow {
+    let rows = cairn_core_base::storage::route_feedback::list(
+        &orch.db.local,
+        &cairn_core_base::storage::route_feedback::RouteFeedbackFilter {
+            event_id: Some(event_id),
+            ..Default::default()
+        },
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let devops = build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("devops"));
+    rows.into_iter()
+        .find(|row| row.recipient_thread.as_deref() == Some(devops.as_str()))
+        .unwrap_or_else(|| panic!("devops has its own feedback row for event {event_id}"))
+}
+
+async fn fact(orch: &Orchestrator, id: i64) -> cairn_core_base::storage::FactRow {
+    cairn_core_base::storage::get_fact(&orch.db.local, id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn hanging_post() -> String {
+    format!("{UNADDRESSED} {}", cairn_core::routes::HANG_AFTER_DELIVERY)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_a_restart_interrupts_stays_labelable_and_is_never_resent() {
+    let (orch, _server) = workspace(vec![choice_reply("devops", &[("devops", 0.82)])]).await;
+    let (_post, row_id) = publish_undrained(&orch, Some("p"), &hanging_post(), human()).await;
+    let dispatching = tokio::spawn({
+        let orch = orch.clone();
+        async move { cairn_core::routes::worker::drain_fact_log(&orch).await }
+    });
+    let landed = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while route_messages_to(&orch, "devops").await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(landed.is_ok(), "the route's message reached devops");
+
+    let journaled = firings(&orch).await;
+    let [firing] = journaled.as_slice() else {
+        panic!("the delivery's intent is journaled before it lands: {journaled:#?}");
+    };
+    assert_eq!(firing.status, "delivering");
+    assert_eq!(
+        decision_record(firing)["answers"]["route"]["outcome"],
+        "admitted"
+    );
+    assert_eq!(
+        fact(&orch, row_id).await.route_state,
+        cairn_core_base::storage::route_state::RUNNING
+    );
+    let event = cairn_core::routes::worker::fact_row_uri(Some(PROJECT), row_id);
+    let labelled = label_as_devops(&orch, json!({"event": event, "verdict": "not_mine"}))
+        .await
+        .unwrap_or_else(|error| panic!("the recipient labels while dispatch runs: {error}"));
+    assert!(labelled.contains("not_mine"), "{labelled}");
+    assert!(
+        label_as_devops(
+            &orch,
+            json!({"event": event, "verdict": "reroute", "to": "cairn://p/cairn/ui"})
+        )
+        .await
+        .is_ok(),
+        "a recipient may also reroute mid-dispatch"
+    );
+    let mut outsider = McpCallbackRequest {
+        run_id: Some("r-docs".to_string()),
+        tool: "change".to_string(),
+        cwd: "/tmp".to_string(),
+        ..Default::default()
+    };
+    outsider.payload = json!({});
+    let refused = cairn_resources::testing::mutations::dispatch_resource_change(
+        &orch,
+        &outsider,
+        0,
+        &ChangeItem {
+            target: cairn_uri::build_project_event_feedback_uri(PROJECT),
+            mode: ChangeMode::Append,
+            payload: Some(json!({"event": event, "verdict": "not_mine"})),
+        },
+        false,
+    )
+    .await;
+    assert!(
+        refused.is_err_and(|failure| failure.error.starts_with("Nothing to disown")),
+        "only the addressed thread disowns a live delivery"
+    );
+
+    dispatching.abort();
+    let _ = dispatching.await;
+    assert_eq!(
+        fact(&orch, row_id).await.route_state,
+        cairn_core_base::storage::route_state::RUNNING
+    );
+
+    let recovery = cairn_core_base::storage::recover_fact_log(&orch.db.local, 1, 0)
+        .await
+        .unwrap();
+    assert_eq!((recovery.interrupted, recovery.interrupted_firings), (1, 1));
+    assert_eq!(
+        fact(&orch, row_id).await.route_state,
+        cairn_core_base::storage::route_state::INTERRUPTED
+    );
+    assert_eq!(firings(&orch).await[0].status, "interrupted");
+
+    let labelled = label_as_devops(&orch, json!({"event": event, "verdict": "not_mine"}))
+        .await
+        .unwrap_or_else(|error| panic!("the interrupted delivery is labelable: {error}"));
+    assert!(labelled.contains("not_mine"), "{labelled}");
+    let row = devops_feedback(&orch, row_id).await;
+    assert_eq!(
+        (
+            row.verdict.as_deref(),
+            row.outcome.as_str(),
+            row.pick.as_deref(),
+            row.probability
+        ),
+        (Some("not_mine"), "admitted", Some("devops"), Some(0.82))
+    );
+
+    cairn_core::routes::worker::drain_fact_log(&orch).await;
+    cairn_core::routes::feedback::sweep_once(&orch, chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
+    assert_eq!(
+        route_messages_to(&orch, "devops").await,
+        1,
+        "an interrupted delivery is never re-sent"
+    );
+    assert_eq!(
+        devops_feedback(&orch, row_id).await.verdict.as_deref(),
+        Some("not_mine"),
+        "the sweep keeps the label"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_its_dispatch_times_out_during_is_interrupted_and_reroutes_once() {
+    let (orch, _server) = workspace(vec![choice_reply("devops", &[("devops", 0.82)])]).await;
+    let (_post, row_id) = publish_undrained(&orch, Some("p"), &hanging_post(), human()).await;
+    cairn_core::routes::worker::drain_fact_log_within(&orch, std::time::Duration::from_secs(3))
+        .await;
+
+    let fact = fact(&orch, row_id).await;
+    assert_eq!(
+        (fact.route_state.as_str(), fact.route_note.as_deref()),
+        (
+            cairn_core_base::storage::route_state::FAILED,
+            Some("timeout")
+        )
+    );
+    let journaled = firings(&orch).await;
+    let [firing] = journaled.as_slice() else {
+        panic!("one journaled delivery: {journaled:#?}");
+    };
+    assert_eq!(
+        (firing.status.as_str(), firing.error.as_deref()),
+        (
+            "interrupted",
+            Some("the dispatch timed out during this delivery")
+        )
+    );
+    assert_eq!(route_messages_to(&orch, "devops").await, 1);
+
+    let event = cairn_core::routes::worker::fact_row_uri(Some(PROJECT), row_id);
+    let docs = build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("docs"));
+    let reroute = json!({"event": event, "verdict": "reroute", "to": docs});
+    let applied = label_as_devops(&orch, reroute.clone())
+        .await
+        .unwrap_or_else(|error| panic!("the interrupted delivery reroutes: {error}"));
+    assert!(
+        applied.contains(&format!("Delivered the original message to {docs}")),
+        "{applied}"
+    );
+    label_as_devops(&orch, reroute).await.unwrap();
+    let docs_messages = thread_messages(&orch)
+        .await
+        .into_iter()
+        .filter(|(name, _, _)| name == "docs")
+        .collect::<Vec<_>>();
+    let [(_, _, body)] = docs_messages.as_slice() else {
+        panic!("docs receives the original payload exactly once: {docs_messages:#?}");
+    };
+    assert!(body.contains(UNADDRESSED), "{body}");
+    let journaled = firings(&orch).await[0].payload_text.clone().unwrap();
+    assert!(
+        journaled.contains("named no thread; this route judged it yours"),
+        "the route's rendered message differs from the post: {journaled}"
+    );
+    assert!(
+        body.ends_with(&journaled),
+        "a reroute carries the message the route sent, not the source post: {body}"
+    );
+}

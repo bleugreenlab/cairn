@@ -211,6 +211,7 @@ pub struct Recovery {
     pub stale: u64,
     pub reindexed: u64,
     pub requeued_wakes: u64,
+    pub interrupted_firings: u64,
 }
 
 pub async fn recover_on_start(
@@ -224,6 +225,12 @@ pub async fn recover_on_start(
             (),
         )
         .await?;
+    let interrupted_firings = super::route_firings::interrupt_delivering_firings(
+        db,
+        None,
+        "the runner stopped during this delivery",
+    )
+    .await?;
     let stale = db
         .execute(
             "UPDATE fact_log SET route_state='stale', indexed_at=?1, route_note='older than max_dispatch_age when the runner started' WHERE indexed_at IS NULL AND minted_at<?2",
@@ -247,6 +254,7 @@ pub async fn recover_on_start(
         stale,
         reindexed,
         requeued_wakes,
+        interrupted_firings,
     })
 }
 
@@ -927,6 +935,28 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let firing = crate::storage::insert_route_firing(
+            &db,
+            crate::storage::NewRouteFiring {
+                route_id: "r".into(),
+                scope_key: "workspace".into(),
+                project_id: None,
+                trigger_source: "s".into(),
+                fact_identity: "run".into(),
+                fact_summary: None,
+                status: "delivering".into(),
+                drop_reason: None,
+                transforms_json: Some("[]".into()),
+                sink_kind: "message".into(),
+                sink_ref: Some("cairn://p/x/devops".into()),
+                payload_text: None,
+                error: None,
+                created_at: 100,
+                fact_log_id: Some(running),
+            },
+        )
+        .await
+        .unwrap();
         let recovery = recover_on_start(&db, 600, 50).await.unwrap();
         assert_eq!(
             recovery,
@@ -934,8 +964,18 @@ mod tests {
                 interrupted: 1,
                 stale: 1,
                 reindexed: 1,
-                requeued_wakes: 0
+                requeued_wakes: 0,
+                interrupted_firings: 1,
             }
+        );
+        assert_eq!(
+            crate::storage::get_route_firing(&db, "workspace", "r", firing.seq)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "interrupted",
+            "a firing caught mid-delivery is settled, never re-fired"
         );
         let db = &db;
         let state = |id| async move { get_fact(db, id).await.unwrap().unwrap().route_state };

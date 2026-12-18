@@ -78,6 +78,110 @@ fn a_delivered_decision_cites_only_the_picks_whose_message_fired() {
     assert!(delivered_decisions(&[firing("dropped", Some("actor"), DEVOPS)]).is_empty());
 }
 
+fn post_fact(route_state: &str) -> FactRow {
+    FactRow {
+        id: 1,
+        project_id: Some("p".into()),
+        source: "post_created".into(),
+        identity: "cairn://posts/1".into(),
+        record_ref: "cairn://posts/1".into(),
+        record_id: None,
+        fields_json: "{}".into(),
+        summary: None,
+        presence: "away".into(),
+        actor_job_id: None,
+        origin_principal_json: None,
+        origin_appearance_json: None,
+        route_provenance: None,
+        minted_at: 1_000,
+        indexed_at: Some(1_000),
+        route_state: route_state.into(),
+        route_note: None,
+        wakes_json: None,
+    }
+}
+
+#[test]
+fn an_interrupted_delivery_is_labelable_but_not_claimed_as_routed() {
+    let history = json!([{
+        "decision": "relevance",
+        "asked": {"questions": [{"name": "route", "source": "chartered_threads"}]},
+        "answers": {"route": {
+            "outcome": "admitted",
+            "pick": "devops",
+            "picks": ["devops"],
+            "addresses": [DEVOPS],
+            "citations": ["devops (0.8, native, rev a)"],
+            "probability": 0.8,
+        }},
+    }])
+    .to_string();
+    for status in ["interrupted", "delivering"] {
+        let firings = [post_firing(&history, status, None, DEVOPS)];
+        let rows = outcome_rows("cairn", &post_fact(route_state::INTERRUPTED), &firings, 5);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.recipient_thread.as_deref(), row.pick.as_deref()))
+                .collect::<Vec<_>>(),
+            [(Some(DEVOPS), Some("devops"))],
+            "{status}"
+        );
+        assert!(delivered_decisions(&firings).is_empty(), "{status}");
+    }
+    let failed = [post_firing(&history, "failed", None, DEVOPS)];
+    assert_eq!(
+        outcome_rows("cairn", &post_fact(route_state::DONE), &failed, 5)[0].recipient_thread,
+        None
+    );
+}
+
+#[test]
+fn a_reroute_carries_the_recipients_whole_journaled_message_or_nothing() {
+    let mut sent = post_firing("[]", "interrupted", None, DEVOPS);
+    sent.payload_text = Some("Decision: devops.\n\nthe rendered message".into());
+    let mut other = post_firing("[]", "fired", None, DOCS);
+    other.payload_text = Some("docs' copy".into());
+    let firings = [other.clone(), sent.clone()];
+    assert_eq!(
+        journaled_payload(&firings, "post-relevance", DEVOPS).as_deref(),
+        Some("Decision: devops.\n\nthe rendered message")
+    );
+    assert_eq!(journaled_payload(&firings, "another-route", DEVOPS), None);
+
+    sent.payload_text = None;
+    assert_eq!(
+        journaled_payload(&[sent.clone()], "post-relevance", DEVOPS),
+        None,
+        "a legacy firing has no snapshot"
+    );
+    sent.payload_text = cairn_core_base::storage::firing_snapshot(
+        &"x".repeat(cairn_core_base::storage::SNAPSHOT_CHARS + 5),
+    );
+    assert_eq!(
+        journaled_payload(&[sent.clone()], "post-relevance", DEVOPS),
+        None,
+        "a cut snapshot is not the message"
+    );
+    sent.status = "failed".into();
+    sent.payload_text = Some("never arrived".into());
+    assert_eq!(journaled_payload(&[sent], "post-relevance", DEVOPS), None);
+}
+
+#[test]
+fn an_interrupted_dispatch_with_nothing_journaled_names_the_restart() {
+    let event = "cairn://p/cairn/events/1";
+    assert_eq!(
+        no_routing_to_label(event, &post_fact(route_state::INTERRUPTED)),
+        format!("Cairn restarted while dispatching {event}, and no delivery from that dispatch was journaled, so there is nothing to label.")
+    );
+    assert!(no_routing_to_label(event, &post_fact(route_state::RUNNING))
+        .starts_with(&format!("{event} is still dispatching")));
+    assert_eq!(
+        no_routing_to_label(event, &post_fact(route_state::DONE)),
+        format!("{event} has no dispatched routing to label.")
+    );
+}
+
 /// `addresses` keeps only the picks that have one, so a literal-option pick
 /// naming no thread must not shift the thread pick onto its citation.
 #[test]

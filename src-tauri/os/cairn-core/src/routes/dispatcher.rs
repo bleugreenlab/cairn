@@ -31,6 +31,9 @@ pub const MAX_TARGETS_PER_SINK: usize = 8;
 #[cfg(any(test, feature = "test-utils"))]
 pub const HANGING_RESPONSE: &str = "test-hang";
 
+#[cfg(any(test, feature = "test-utils"))]
+pub const HANG_AFTER_DELIVERY: &str = "test-hang-after-delivery";
+
 #[derive(Debug, Clone)]
 pub struct RouteContext<'a> {
     pub project_id: Option<&'a str>,
@@ -42,7 +45,7 @@ pub struct RouteContext<'a> {
 /// A fact log row as a dispatch names it: `id` joins every firing the row
 /// produced, and `uri` is what sink bodies and bindings read as
 /// [`EVENT_FIELD`](super::EVENT_FIELD). The row, not the firing, is the
-/// correlation key: a firing is journaled after delivery, one per address, in
+/// correlation key: a firing is journaled at its effect, one per address, in
 /// a ring buffer, so it neither exists when a body renders nor lasts.
 #[derive(Debug, Clone, Copy)]
 pub struct LoggedEvent<'a> {
@@ -208,6 +211,16 @@ struct Outcome {
 }
 
 impl Outcome {
+    fn delivering(sink_ref: Option<String>, payload: Option<String>) -> Self {
+        Self {
+            status: "delivering",
+            drop_reason: None,
+            sink_ref,
+            payload,
+            error: None,
+        }
+    }
+
     fn dropped(reason: &'static str) -> Self {
         Self {
             status: "dropped",
@@ -1505,8 +1518,18 @@ async fn dispatch_into(
                     // several targets while every other sink still fires once.
                     let uri = route_uri(route, fact);
                     for plan in message_targets_for_fact(orch, &bindings, target, fact).await {
-                        let outcome = match plan {
+                        match plan {
                             TargetPlan::Deliver { target, canonical } => {
+                                let begun = begin(
+                                    orch,
+                                    firing,
+                                    transforms_json.clone(),
+                                    Outcome::delivering(
+                                        Some(canonical.clone()),
+                                        prepared.payload.clone(),
+                                    ),
+                                )
+                                .await?;
                                 let delivered = super::with_provenance(
                                     route.id.clone(),
                                     deliver_message(
@@ -1520,27 +1543,32 @@ async fn dispatch_into(
                                 )
                                 .await
                                 .map(|()| canonical);
-                                Outcome::delivery(delivered, prepared.payload.clone())
+                                #[cfg(any(test, feature = "test-utils"))]
+                                if delivered.is_ok() && prepared.text.contains(HANG_AFTER_DELIVERY)
+                                {
+                                    std::future::pending::<()>().await;
+                                }
+                                settle(orch, &begun, Outcome::delivery(delivered, None)).await?;
                             }
                             TargetPlan::SinkDrop(drop) => {
-                                Outcome::sink_drop(drop, prepared.payload.clone())
+                                record(
+                                    orch,
+                                    firing,
+                                    transforms_json.clone(),
+                                    Outcome::sink_drop(drop, prepared.payload.clone()),
+                                )
+                                .await?;
                             }
-                        };
-                        record(orch, firing, transforms_json.clone(), outcome).await?;
+                        }
                     }
                 }
                 RouteSink::Label { issue, labels } => {
-                    let result = super::with_provenance(
-                        route.id.clone(),
-                        fire_label_sink(orch, bindings, issue, labels),
-                    )
-                    .await;
-                    record(
+                    let begun = begin(
                         orch,
                         firing,
                         transforms_json,
-                        Outcome::delivery(
-                            result,
+                        Outcome::delivering(
+                            None,
                             cairn_core_base::storage::firing_snapshot(&format!(
                                 "Added labels: {}",
                                 labels.join(", ")
@@ -1548,8 +1576,21 @@ async fn dispatch_into(
                         ),
                     )
                     .await?;
+                    let result = super::with_provenance(
+                        route.id.clone(),
+                        fire_label_sink(orch, bindings, issue, labels),
+                    )
+                    .await;
+                    settle(orch, &begun, Outcome::delivery(result, None)).await?;
                 }
                 RouteSink::Issue { labels, recipe } => {
+                    let begun = begin(
+                        orch,
+                        firing,
+                        transforms_json,
+                        Outcome::delivering(None, issue_payload(fields)),
+                    )
+                    .await?;
                     let result = super::with_provenance(
                         route.id.clone(),
                         fire_issue_sink(
@@ -1561,13 +1602,7 @@ async fn dispatch_into(
                         ),
                     )
                     .await;
-                    record(
-                        orch,
-                        firing,
-                        transforms_json,
-                        Outcome::delivery(result, issue_payload(fields)),
-                    )
-                    .await?;
+                    settle(orch, &begun, Outcome::delivery(result, None)).await?;
                 }
             }
         }
@@ -1613,6 +1648,33 @@ fn submission_sink(submission: &ChannelSubmission) -> RouteSink {
         initiated_by: submission.initiated_by.clone(),
         body: None,
     }
+}
+
+async fn begin(
+    orch: &Orchestrator,
+    firing: Firing<'_>,
+    transforms_json: Option<String>,
+    delivering: Outcome,
+) -> Result<cairn_core_base::storage::RouteFiringRecord, String> {
+    record(orch, firing, transforms_json, delivering).await
+}
+
+async fn settle(
+    orch: &Orchestrator,
+    begun: &cairn_core_base::storage::RouteFiringRecord,
+    outcome: Outcome,
+) -> Result<(), String> {
+    cairn_core_base::storage::settle_route_firing(
+        &orch.db.local,
+        &begun.id,
+        outcome.status,
+        outcome.drop_reason,
+        outcome.sink_ref.as_deref(),
+        outcome.error.as_deref(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 async fn record(

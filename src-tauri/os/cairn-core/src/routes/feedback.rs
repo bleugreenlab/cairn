@@ -284,9 +284,28 @@ fn decisions(firings: &[RouteFiringRecord]) -> Vec<ThreadDecision> {
 
 /// The threads the route delivered `firings` to, in journal order.
 pub(crate) fn delivered_threads(firings: &[RouteFiringRecord]) -> Vec<String> {
+    message_threads(firings, |firing| firing.status == "fired")
+}
+
+fn reached_thread(firing: &RouteFiringRecord) -> bool {
+    firing.sink_kind == "message"
+        && matches!(
+            firing.status.as_str(),
+            "fired" | "delivering" | "interrupted"
+        )
+}
+
+fn addressed_threads(firings: &[RouteFiringRecord]) -> Vec<String> {
+    message_threads(firings, reached_thread)
+}
+
+fn message_threads(
+    firings: &[RouteFiringRecord],
+    counts: impl Fn(&RouteFiringRecord) -> bool,
+) -> Vec<String> {
     let mut threads: Vec<String> = Vec::new();
     for firing in firings {
-        if firing.sink_kind != "message" || firing.status != "fired" {
+        if firing.sink_kind != "message" || !counts(firing) {
             continue;
         }
         if let Some(sink) = firing.sink_ref.as_deref() {
@@ -425,6 +444,36 @@ pub(crate) async fn routings_for_subjects(
     Ok(routed)
 }
 
+fn journaled_payload(
+    firings: &[RouteFiringRecord],
+    route_id: &str,
+    recipient: &str,
+) -> Option<String> {
+    let recipient = cairn_uri::canonicalize_uri_identity(recipient);
+    firings
+        .iter()
+        .filter(|firing| firing.route_id == route_id && reached_thread(firing))
+        .find(|firing| {
+            firing
+                .sink_ref
+                .as_deref()
+                .is_some_and(|sink| cairn_uri::canonicalize_uri_identity(sink) == recipient)
+        })
+        .and_then(|firing| firing.payload_text.clone())
+        .filter(|payload| {
+            !(payload.ends_with('…')
+                && payload.chars().count() > cairn_core_base::storage::SNAPSHOT_CHARS)
+        })
+}
+
+fn no_routing_to_label(event: &str, fact: &FactRow) -> String {
+    match fact.route_state.as_str() {
+        route_state::INTERRUPTED => format!("Cairn restarted while dispatching {event}, and no delivery from that dispatch was journaled, so there is nothing to label."),
+        route_state::RUNNING => format!("{event} is still dispatching and has journaled no delivery yet. Label it once its message reaches you."),
+        _ => format!("{event} has no dispatched routing to label."),
+    }
+}
+
 /// A fact's mint time in epoch seconds (the log stores milliseconds).
 pub(crate) fn event_at(fact: &FactRow) -> i64 {
     fact.minted_at / 1000
@@ -461,7 +510,7 @@ pub(crate) fn outcome_rows(
     let recorded = decisions(firings);
     let mut rows = Vec::new();
     for decision in &recorded {
-        let recipients = delivered_threads(firings)
+        let recipients = addressed_threads(firings)
             .into_iter()
             .filter(|recipient| {
                 decision
@@ -474,8 +523,7 @@ pub(crate) fn outcome_rows(
                                 d.decision_node == decision.decision_node
                                     && d.question == decision.question
                             })
-                            && f.status == "fired"
-                            && f.sink_kind == "message"
+                            && reached_thread(f)
                             && f.sink_ref.as_deref().is_some_and(|sink| {
                                 cairn_uri::canonicalize_uri_identity(sink) == *recipient
                             })
@@ -499,7 +547,7 @@ pub(crate) fn outcome_rows(
         if !decisions(std::slice::from_ref(firing)).is_empty() {
             continue;
         }
-        for recipient in delivered_threads(std::slice::from_ref(firing)) {
+        for recipient in addressed_threads(std::slice::from_ref(firing)) {
             if rows.iter().any(|row| {
                 row.route_id == firing.route_id
                     && row.decision_node.is_empty()
@@ -610,7 +658,7 @@ fn feedback_firings(
     let eligible: Vec<_> = firings
         .iter()
         .filter(|firing| {
-            if !delivered_threads(std::slice::from_ref(firing)).is_empty() {
+            if !addressed_threads(std::slice::from_ref(firing)).is_empty() {
                 return true;
             }
             match routes
@@ -1226,7 +1274,7 @@ async fn labelled_fact(
     }
     if !matches!(
         fact.route_state.as_str(),
-        route_state::DONE | route_state::FAILED | route_state::INTERRUPTED
+        route_state::RUNNING | route_state::DONE | route_state::FAILED | route_state::INTERRUPTED
     ) {
         return Err(format!(
             "{uri_named} was not dispatched by a decision route (state {}).",
@@ -1345,7 +1393,7 @@ pub async fn apply_label(
     .map_err(|e| e.to_string())?;
     let produced = rows_for(&project_key, &fact, &firings, &routes, now);
     if produced.is_empty() && existing.is_empty() {
-        return Err(format!("{event} has no dispatched routing to label."));
+        return Err(no_routing_to_label(&event, &fact));
     }
     let own_delivery = labeller.thread_uri().is_some_and(|uri| {
         existing
@@ -1441,11 +1489,22 @@ pub async fn apply_label(
         if let (Some((target_id, target_uri)), Some(from), Some(row)) =
             (&target, labeller.thread_uri(), selected.first())
         {
-            match super::log::hydrate(orch, &fact).await {
-                Ok(hydrated) => {
-                    let text = hydrated.fact.fields.get("text").or_else(|| hydrated.fact.fields.get("body"))
-                        .and_then(Value::as_str).map(str::to_owned)
-                        .or(hydrated.fact.summary).unwrap_or_else(|| fact.record_ref.clone());
+            let original = match journaled_payload(&firings, &row.route_id, from) {
+                Some(payload) => Ok(payload),
+                None => super::log::hydrate(orch, &fact).await.map(|hydrated| {
+                    hydrated
+                        .fact
+                        .fields
+                        .get("text")
+                        .or_else(|| hydrated.fact.fields.get("body"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or(hydrated.fact.summary)
+                        .unwrap_or_else(|| fact.record_ref.clone())
+                }),
+            };
+            match original {
+                Ok(text) => {
                     let attribution = if row.decision_node.is_empty() && row.question.is_empty() {
                         format!("Route delivery: {}", row.route_id)
                     } else {

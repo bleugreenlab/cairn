@@ -183,12 +183,14 @@ pub fn spawn_fact_log_worker(orch: Orchestrator) {
                     + recovery.stale
                     + recovery.reindexed
                     + recovery.requeued_wakes
+                    + recovery.interrupted_firings
                     > 0 =>
             {
                 log::info!(
-                    "fact log recovered {} interrupted and {} stale rows, re-indexes {} rows and re-delivers {} wakes",
+                    "fact log recovered {} interrupted and {} stale rows and {} interrupted firings, re-indexes {} rows and re-delivers {} wakes",
                     recovery.interrupted,
                     recovery.stale,
+                    recovery.interrupted_firings,
                     recovery.reindexed,
                     recovery.requeued_wakes
                 )
@@ -1784,6 +1786,22 @@ async fn run_route_row(
     )
     .await
     .unwrap_or_else(|_| Err("timeout".to_string()));
+    if result.is_err() {
+        let note = if result.as_ref().is_err_and(|error| error == "timeout") {
+            "the dispatch timed out during this delivery"
+        } else {
+            "the dispatch failed during this delivery"
+        };
+        if let Err(error) = cairn_core_base::storage::interrupt_delivering_firings(
+            &orch.db.local,
+            Some(row.id),
+            note,
+        )
+        .await
+        {
+            log::warn!("route firings of fact {} stay delivering: {error}", row.id);
+        }
+    }
     let handover = hand_over(orch, submissions).await;
     match (result, handover) {
         (Ok(()), Ok(())) => (route_state::DONE, None),
@@ -2461,6 +2479,21 @@ pub mod post_relevance_testing {
         content: &str,
         author: (PrincipalRef, AppearanceSnapshot),
     ) -> Published {
+        let (post, id) = publish_undrained(orch, project, content, author).await;
+        drain_fact_log(orch).await;
+        let row = cairn_core_base::storage::get_fact(&orch.db.local, id)
+            .await
+            .unwrap()
+            .unwrap();
+        Published { post, row }
+    }
+
+    pub async fn publish_undrained(
+        orch: &Orchestrator,
+        project: Option<&str>,
+        content: &str,
+        author: (PrincipalRef, AppearanceSnapshot),
+    ) -> (Post, i64) {
         let post = post(orch, project, "Release notes", content, author, None).await;
         let subject = format!("cairn://posts/{}", post.id);
         let stored = cairn_core_base::storage::latest_fact_for_subject(
@@ -2478,12 +2511,7 @@ pub mod post_relevance_testing {
             "the row stores pointers and labels, not the post: {}",
             stored.fields_json
         );
-        drain_fact_log(orch).await;
-        let row = cairn_core_base::storage::get_fact(&orch.db.local, stored.id)
-            .await
-            .unwrap()
-            .unwrap();
-        Published { post, row }
+        (post, stored.id)
     }
 
     /// `(thread name, sender, content)` of every thread message, by name.

@@ -183,6 +183,53 @@ pub async fn count_route_firings(db: &LocalDb, scope: &str, route: &str) -> DbRe
         .await?
         .unwrap_or(0))
 }
+pub async fn settle_route_firing(
+    db: &LocalDb,
+    id: &str,
+    status: &str,
+    drop_reason: Option<&str>,
+    sink_ref: Option<&str>,
+    error: Option<&str>,
+) -> DbResult<bool> {
+    let sink_ref = sink_ref.map(cairn_uri::canonicalize_uri_identity);
+    Ok(db
+        .execute(
+            "UPDATE route_firings SET status=?2, drop_reason=?3, sink_ref=COALESCE(?4, sink_ref), error=?5 WHERE id=?1 AND status='delivering'",
+            params![
+                id.to_string(),
+                status.to_string(),
+                drop_reason.map(str::to_owned),
+                sink_ref,
+                error.map(str::to_owned)
+            ],
+        )
+        .await?
+        > 0)
+}
+
+pub async fn interrupt_delivering_firings(
+    db: &LocalDb,
+    fact_log_id: Option<i64>,
+    error: &str,
+) -> DbResult<u64> {
+    match fact_log_id {
+        Some(id) => {
+            db.execute(
+                "UPDATE route_firings SET status='interrupted', error=?2 WHERE fact_log_id=?1 AND status='delivering'",
+                params![id, error.to_string()],
+            )
+            .await
+        }
+        None => {
+            db.execute(
+                "UPDATE route_firings SET status='interrupted', error=?1 WHERE status='delivering'",
+                params![error.to_string()],
+            )
+            .await
+        }
+    }
+}
+
 pub async fn has_recent_fact(
     db: &LocalDb,
     scope: &str,
@@ -191,7 +238,7 @@ pub async fn has_recent_fact(
     since: i64,
 ) -> DbResult<bool> {
     let identity = cairn_uri::canonicalize_uri_identity(identity);
-    Ok(db.query_opt_i64("SELECT 1 FROM route_firings WHERE scope_key=?1 AND route_id=?2 AND fact_identity=?3 AND status IN ('fired','dropped') AND created_at>=?4 LIMIT 1",(scope.to_string(),route.to_string(),identity,since)).await?.is_some())
+    Ok(db.query_opt_i64("SELECT 1 FROM route_firings WHERE scope_key=?1 AND route_id=?2 AND fact_identity=?3 AND status IN ('delivering','fired','dropped','interrupted') AND created_at>=?4 LIMIT 1",(scope.to_string(),route.to_string(),identity,since)).await?.is_some())
 }
 #[cfg(test)]
 mod tests {
@@ -226,6 +273,62 @@ mod tests {
         assert!(!has_recent_fact(&db, "workspace", "r", "retryable", 0)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_settle_never_overwrites_an_interrupted_firing() {
+        let db = crate::storage::migrated_test_db("route-settle-interrupted.db").await;
+        let mut begun = firing(1);
+        begun.status = "delivering".into();
+        begun.fact_log_id = Some(7);
+        let begun = insert_route_firing(&db, begun).await.unwrap();
+        let mut other = firing(2);
+        other.status = "delivering".into();
+        other.fact_log_id = Some(8);
+        let other = insert_route_firing(&db, other).await.unwrap();
+
+        assert!(has_recent_fact(&db, "workspace", "r", "f1", 0)
+            .await
+            .unwrap());
+        assert_eq!(
+            interrupt_delivering_firings(&db, Some(7), "timed out")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            !settle_route_firing(&db, &begun.id, "fired", None, Some("cairn://p/X/t"), None)
+                .await
+                .unwrap()
+        );
+        let settled = get_route_firing(&db, "workspace", "r", begun.seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.status, "interrupted");
+        assert_eq!(settled.error.as_deref(), Some("timed out"));
+        assert!(has_recent_fact(&db, "workspace", "r", "f1", 0)
+            .await
+            .unwrap());
+
+        let still = get_route_firing(&db, "workspace", "r", other.seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still.status, "delivering", "only row 7's firings settle");
+        assert!(
+            settle_route_firing(&db, &other.id, "fired", None, Some("cairn://p/X/t"), None)
+                .await
+                .unwrap()
+        );
+        let fired = get_route_firing(&db, "workspace", "r", other.seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (fired.status.as_str(), fired.sink_ref.as_deref()),
+            ("fired", Some("cairn://p/x/t"))
+        );
     }
 
     #[test]

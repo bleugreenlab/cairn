@@ -18,12 +18,12 @@ pub use definition::{
     parse_definition, ArgumentBinding, Bindable, ChannelDestination, DedupeWindow, NodePosition,
     RouteDefinition, RouteEdge, RouteNode, RouteNodeConfig, RouteSink,
 };
-#[cfg(any(test, feature = "test-utils"))]
-pub use dispatcher::HANGING_RESPONSE;
 pub use dispatcher::{
     record_channel_outcome, test_definition, ChannelSubmission, LoggedEvent, RouteContext,
     RouteTestResult, EVENT_PLACEHOLDER,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use dispatcher::{HANGING_RESPONSE, HANG_AFTER_DELIVERY};
 pub use graph::{GraphEdge, RouteGraph};
 pub use index::{invalidate_trigger_index, FactLogHandle};
 pub use lifecycle::{mint_attention, spawn_attention_minter};
