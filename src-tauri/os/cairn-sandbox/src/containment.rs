@@ -979,7 +979,7 @@ fn attempt_private_reads(
     // outside it, such as a running server, still exposes the host's tree through /proc.
     let mut holder = if cfg!(target_os = "linux") {
         Some(
-            std::process::Command::new("/bin/sleep")
+            cairn_common::spawn::command("/bin/sleep")
                 .arg("60")
                 .stdin(std::process::Stdio::null())
                 .spawn()
@@ -1025,7 +1025,7 @@ fn attempt_private_reads(
     for (mode, confinement) in modes {
         let (program, args) =
             confinement.wrap_argv_on(floor, "/bin/sh", &["-c".to_string(), script.clone()]);
-        let mut command = std::process::Command::new(&program);
+        let mut command = cairn_common::spawn::command(&program);
         command.args(&args).current_dir(work);
         match confinement
             .install_pre_exec_on(roots, &mut command)
