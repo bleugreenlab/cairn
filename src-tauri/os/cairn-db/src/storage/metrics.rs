@@ -1,40 +1,15 @@
-//! Project metrics storage (cairn/8648, tenet 1509): the `metrics` and
-//! `metric_readings` rows, the statements every caller reaches them through,
-//! and the alert state machine. cairn-core `orchestrator::wakes::metrics`
-//! reads, admits, alerts and delivers on top of this; `docs/metrics.md` is the
-//! design.
-//!
-//! A scheduled SQL read is a reading row inserted `running` before the query
-//! runs and finalized once, so the same table is the durable start budget and
-//! what a restart recovers. Every statement that names a running row spells
-//! `status = 'running'` literally, and every statement over starts spells
-//! `started_at_ms IS NOT NULL`, so the partial indexes are chosen; the plan
-//! tests below pin that.
-
 use super::{DbError, DbResult, RowExt, TrackedConnection};
 use crate::turso::{params, Row, Value};
 
-/// Non-retired definitions of one source kind a project may hold.
 pub const MAX_METRICS_PER_SOURCE: i64 = 300;
-/// SQL evaluations running at once, across every project.
 pub const MAX_IN_FLIGHT: i64 = 4;
-/// SQL evaluations running at once for one owner thread.
 pub const MAX_IN_FLIGHT_PER_OWNER: i64 = 2;
-/// SQL starts in any rolling [`BUDGET_WINDOW_MS`], across every project,
-/// counted from persisted attempts so a restart does not replenish it.
 pub const MAX_STARTS_PER_WINDOW: i64 = 24;
-/// Accepted pushes in any rolling window, per project and per metric. These
-/// are storage ceilings, not sampling advice.
 pub const MAX_PROJECT_PUSHES_PER_WINDOW: i64 = 12;
 pub const MAX_METRIC_PUSHES_PER_WINDOW: i64 = 2;
 pub const BUDGET_WINDOW_MS: i64 = 60_000;
-/// Due definitions one admission considers.
 pub const DUE_CANDIDATES: i64 = 32;
-/// How long a started attempt holds its metric before recovery may expire
-/// it: past the read's own 60 s cut, with room to finalize.
 pub const ATTEMPT_LEASE_MS: i64 = 90_000;
-/// How long a due metric whose active owner has never run waits before it is
-/// considered again.
 pub const OWNER_WAIT_MS: i64 = 60_000;
 pub const MIN_CADENCE_SECONDS: i64 = 300;
 pub const MAX_CADENCE_SECONDS: i64 = 30 * 86_400;
@@ -44,13 +19,8 @@ pub const MAX_UNIT_BYTES: usize = 128;
 pub const MAX_ERROR_BYTES: usize = 512;
 pub const MAX_RECIPIENTS: usize = 20;
 pub const MAX_CONSECUTIVE: i64 = 1000;
-/// A push may not be observed more than this long ago: older evidence than
-/// the retention horizon would be evicted on arrival.
 pub const MAX_PUSH_AGE_MS: i64 = 365 * 86_400_000;
 
-/// Why `name` is not a metric name, if it is not one: lowercase ASCII
-/// letters and digits in runs joined by single dots or hyphens, at most
-/// [`MAX_NAME_BYTES`].
 pub fn metric_name_refusal(name: &str) -> Option<String> {
     let shape = "lowercase letters and digits in runs joined by single `.` or `-`, e.g. execution.queue-wait-p95";
     if name.is_empty() {
@@ -71,7 +41,6 @@ pub fn metric_name_refusal(name: &str) -> Option<String> {
     (!runs_ok).then(|| format!("`{name}` is not a metric name: {shape}"))
 }
 
-/// `text` cut to at most [`MAX_ERROR_BYTES`] on a character boundary.
 pub fn bounded_error(text: &str) -> String {
     let text = text.trim();
     if text.len() <= MAX_ERROR_BYTES {
@@ -121,7 +90,6 @@ impl AlertOp {
         }
     }
 
-    /// The relation in words: "above" for `>`.
     pub fn phrase(self) -> &'static str {
         match self {
             Self::Lt => "below",
@@ -133,9 +101,6 @@ impl AlertOp {
     }
 }
 
-/// When a metric tells someone: `op threshold` holding for `consecutive`
-/// readings in a row. `recipients` are thread ids; `None` tells whoever owns
-/// the metric when the alert changes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlertRule {
     pub op: AlertOp,
@@ -144,13 +109,10 @@ pub struct AlertRule {
     pub recipients: Option<Vec<String>>,
 }
 
-/// An alert's stored state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AlertState {
-    /// Consecutive qualifying readings while clear.
     pub streak: i64,
     pub alerting: bool,
-    /// Observed time of the last reading that counted.
     pub evidence_at_ms: Option<i64>,
 }
 
@@ -168,16 +130,6 @@ pub struct AlertEvent {
     pub rule: AlertRule,
 }
 
-/// What one successful reading does to an alert, and the transition it
-/// makes, if any.
-///
-/// A reading resting on no events (`n = 0`) is no evidence: it neither moves
-/// a streak nor fires or clears the alert. Nor is a reading observed before
-/// the last one that counted (a backfilled push): it is kept as history, but
-/// the alert follows live evidence in the order it was accepted. While clear,
-/// a qualifying reading extends the streak and the `consecutive`th enters
-/// the alert; any other resets it. While alerting, a qualifying reading does
-/// nothing and the first that does not clears it once.
 pub fn step(
     rule: &AlertRule,
     state: AlertState,
@@ -220,9 +172,7 @@ pub struct Metric {
     pub id: i64,
     pub project_id: String,
     pub name: String,
-    /// `None` once the owner thread was deleted.
     pub owner_thread_id: Option<String>,
-    /// The owner's name as last recorded, shown when it no longer exists.
     pub owner_name: String,
     pub source: SourceKind,
     pub sql: Option<String>,
@@ -250,8 +200,6 @@ pub struct Metric {
 }
 
 impl Metric {
-    /// Earliest transition record time covered by the retained ledger.
-    /// A metric may already be firing at this boundary.
     pub fn alert_coverage_start_ms(&self, now_ms: i64) -> i64 {
         self.alert_coverage_started_at_ms
             .unwrap_or(self.created_at_ms)
@@ -260,7 +208,6 @@ impl Metric {
             ))
     }
 
-    /// How far behind its due time an SQL metric is at `now_ms`, if it is.
     pub fn overdue_ms(&self, now_ms: i64) -> Option<i64> {
         if self.status != MetricStatus::Active || self.current_attempt_id.is_some() {
             return None;
@@ -270,8 +217,6 @@ impl Metric {
             .filter(|late| *late > 0)
     }
 
-    /// Late is more than two cadences behind: shown, never a failure, and it
-    /// never touches the alert.
     pub fn is_late(&self, now_ms: i64) -> bool {
         match (self.overdue_ms(now_ms), self.cadence_seconds) {
             (Some(late), Some(cadence)) => late > 2 * cadence * 1_000,
@@ -423,9 +368,6 @@ pub async fn metric_by_name_conn(
     .await
 }
 
-/// Non-retired definitions of `source` in a project, unavailable owners
-/// included. Turso otherwise prefers the unique `(project_id, name)` index and
-/// reads every metric in the project.
 pub const COUNT_DEFINITIONS: &str = "SELECT COUNT(*) FROM metrics \
      INDEXED BY idx_metrics_project_source WHERE project_id = ?1 AND source_kind = ?2 AND status <> 'retired'";
 
@@ -442,7 +384,6 @@ pub async fn count_definitions_conn(
     .await
 }
 
-/// A definition to insert, validated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewMetric {
     pub project_id: String,
@@ -473,12 +414,6 @@ fn recipients_json(alert: Option<&AlertRule>) -> Option<String> {
         .map(|ids| serde_json::Value::from(ids.clone()).to_string())
 }
 
-/// Insert a definition, refusing a taken name (retired names stay taken) and
-/// a project already at [`MAX_METRICS_PER_SOURCE`]. Run it in the exclusive
-/// writer so two concurrent definitions cannot both pass the count. A
-/// validated SQL metric is due at once; one whose validation is pending has
-/// no due time, so it is never admitted, until [`settle_validation_conn`]
-/// validates it.
 pub async fn insert_metric_conn(
     conn: &TrackedConnection,
     new: &NewMetric,
@@ -543,8 +478,6 @@ pub async fn insert_metric_conn(
     Ok(Ok(id))
 }
 
-/// The definition fields a patch replaces, each `Some` when it changes.
-/// `Some(None)` clears a nullable field.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetricChange {
     pub sql: Option<String>,
@@ -554,7 +487,6 @@ pub struct MetricChange {
     pub validation_issue_uri: Option<Option<String>>,
     pub validation: Option<Validation>,
     pub alert: Option<Option<AlertRule>>,
-    /// `(thread id, thread name)`.
     pub owner: Option<(String, String)>,
 }
 
@@ -564,9 +496,6 @@ impl MetricChange {
     }
 }
 
-/// Fail the metric's running attempt, if it has one, with `why`, and clear
-/// it. A worker still evaluating it finds the row no longer running and
-/// commits nothing.
 pub async fn fence_attempt_conn(
     conn: &TrackedConnection,
     metric: &Metric,
@@ -584,10 +513,6 @@ pub async fn fence_attempt_conn(
     Ok(())
 }
 
-/// Whether `change` changes what a reading of `metric` means: its query or
-/// its cadence (the source kind never changes). Only that starts a new
-/// definition generation; an alert, owner, unit or description edit reads
-/// the same number, so readings on either side of it still compare.
 pub fn changes_reading(metric: &Metric, change: &MetricChange) -> bool {
     change
         .sql
@@ -598,13 +523,6 @@ pub fn changes_reading(metric: &Metric, change: &MetricChange) -> bool {
             .is_some_and(|cadence| metric.cadence_seconds != Some(cadence))
 }
 
-/// Apply a patch in one transaction: fence the running attempt, write the
-/// changed fields, and start a new generation when the change alters what a
-/// reading means ([`changes_reading`]). A replaced or removed alert rule
-/// resets the alert silently: an edit is not a recovery. A transfer keeps
-/// the alert's state. A changed query or cadence, or one newly validated, is
-/// due at once; otherwise the schedule stands, less the fenced attempt's
-/// lease. A metric left unvalidated (pending or failed) is unscheduled.
 pub async fn apply_change_conn(
     conn: &TrackedConnection,
     metric: &Metric,
@@ -701,8 +619,6 @@ pub async fn apply_change_conn(
     Ok(next)
 }
 
-/// Retire a metric: terminal, idempotent, history kept, no recovery sent.
-/// `false` when it was already retired.
 pub async fn retire_conn(conn: &TrackedConnection, metric: &Metric, now_ms: i64) -> DbResult<bool> {
     if metric.status == MetricStatus::Retired {
         return Ok(false);
@@ -718,9 +634,6 @@ pub async fn retire_conn(conn: &TrackedConnection, metric: &Metric, now_ms: i64)
     Ok(true)
 }
 
-/// Record that a metric's owner can no longer read as or be told: reading
-/// and pushes stop and the alert freezes where it stands, until the operator
-/// transfers it.
 pub async fn mark_owner_unavailable_conn(
     conn: &TrackedConnection,
     metric: &Metric,
@@ -737,8 +650,7 @@ pub async fn mark_owner_unavailable_conn(
     Ok(())
 }
 
-/// Due SQL metrics, oldest due first. Both partial predicates are spelled
-/// exactly as `idx_metrics_due` declares them.
+// WHY: Turso needs the literal partial-index predicates to select the due index.
 pub const DUE_METRICS: &str = "WHERE status = 'active' AND source_kind = 'sql' \
      AND next_due_at_ms <= ?1 ORDER BY next_due_at_ms, id LIMIT ?2";
 
@@ -752,29 +664,23 @@ pub async fn due_metrics_conn(conn: &TrackedConnection, now_ms: i64) -> DbResult
     .await
 }
 
-/// The earliest time any SQL metric may next start.
 pub const NEXT_DUE: &str = "SELECT next_due_at_ms FROM metrics \
      WHERE status = 'active' AND source_kind = 'sql' AND next_due_at_ms IS NOT NULL \
      ORDER BY next_due_at_ms, id LIMIT 1";
 
-/// Attempts running anywhere.
+// WHY: Turso needs literal predicates for the running and started partial indexes.
 pub const RUNNING_COUNT: &str = "SELECT COUNT(*) FROM metric_readings WHERE status = 'running'";
-/// Attempts started at or after `?1`, every outcome counted.
 pub const STARTS_SINCE: &str = "SELECT COUNT(*) FROM metric_readings \
      WHERE started_at_ms IS NOT NULL AND started_at_ms >= ?1";
-/// The oldest start in the window, which is when the budget next frees.
 pub const OLDEST_START_SINCE: &str = "SELECT started_at_ms FROM metric_readings \
      WHERE started_at_ms IS NOT NULL AND started_at_ms >= ?1 ORDER BY started_at_ms, id LIMIT 1";
-/// One owner's metrics holding an attempt.
 pub const OWNER_RUNNING: &str = "SELECT COUNT(*) FROM metrics \
      WHERE project_id = ?1 AND owner_thread_id = ?2 AND current_attempt_id IS NOT NULL";
 
-/// What the global start budget allows now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartBudget {
     pub running: i64,
     pub started_in_window: i64,
-    /// When the window's oldest start leaves it, if the window is full.
     pub frees_at_ms: Option<i64>,
 }
 
@@ -818,8 +724,6 @@ pub async fn owner_running_conn(
     .await
 }
 
-/// When one owner next has a free evaluation slot: its earliest running
-/// attempt's lease end.
 pub const OWNER_FREE_AT: &str = "SELECT MIN(lease_until_ms) FROM metrics \
      WHERE project_id = ?1 AND owner_thread_id = ?2 AND current_attempt_id IS NOT NULL";
 
@@ -838,9 +742,6 @@ pub async fn owner_free_at_conn(
     .flatten())
 }
 
-/// Make an owner's overdue metrics eligible again once one of its slots
-/// frees, undoing the capacity deferral admission gave them; their due time
-/// was never moved.
 pub async fn release_owner_deferrals_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -858,8 +759,6 @@ pub async fn release_owner_deferrals_conn(
     Ok(())
 }
 
-/// Defer a due metric's next eligibility without touching its due time, so
-/// its lateness still shows.
 pub async fn defer_conn(conn: &TrackedConnection, metric_id: i64, until_ms: i64) -> DbResult<()> {
     conn.execute(
         "UPDATE metrics SET next_due_at_ms = ?2 WHERE id = ?1",
@@ -869,9 +768,6 @@ pub async fn defer_conn(conn: &TrackedConnection, metric_id: i64, until_ms: i64)
     Ok(())
 }
 
-/// Spend one start: insert the attempt `running` and give the metric its
-/// lease, which is also its next eligibility should the attempt never
-/// finish. `metric` must have been read in this transaction.
 pub async fn begin_attempt_conn(
     conn: &TrackedConnection,
     metric: &Metric,
@@ -908,17 +804,13 @@ pub async fn begin_attempt_conn(
     Ok(attempt)
 }
 
-/// What a finished attempt or an accepted push did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recorded {
-    /// The metric after the reading.
     pub metric: Metric,
     pub reading: Reading,
     pub transition: Option<Transition>,
 }
 
-/// A successful reading's effect on the alert, stored. Only an active
-/// metric's alert moves: one whose owner is unavailable keeps it frozen.
 async fn apply_evidence_conn(
     conn: &TrackedConnection,
     metric: &mut Metric,
@@ -979,11 +871,6 @@ async fn reading_by_id_conn(conn: &TrackedConnection, id: i64) -> DbResult<Readi
     .ok_or_else(|| DbError::Internal(format!("metric reading {id} vanished")))
 }
 
-/// Finish an attempt once: record its value or its error, release the
-/// metric, schedule its next occurrence a cadence from now (missed periods
-/// are not replayed), and move the alert. `None` when the attempt is no
-/// longer the metric's running one (expired, fenced by a definition change,
-/// or already finished): a late result commits nothing.
 pub async fn finish_attempt_conn(
     conn: &TrackedConnection,
     attempt_id: i64,
@@ -1050,14 +937,9 @@ pub async fn finish_attempt_conn(
     }))
 }
 
-/// Running attempts whose lease has passed, oldest first.
 pub const STALE_ATTEMPTS: &str = "SELECT id FROM metric_readings \
      WHERE status = 'running' AND started_at_ms <= ?1 ORDER BY started_at_ms, id LIMIT ?2";
 
-/// Expire every attempt at or past its lease as `interrupted`, freeing its
-/// metric to run a cadence from now. An unexpired attempt, which another
-/// scheduler may still be evaluating, is left alone, and a result that
-/// arrives after expiry is refused by [`finish_attempt_conn`].
 pub async fn expire_stale_attempts_conn(conn: &TrackedConnection, now_ms: i64) -> DbResult<usize> {
     let stale = all(
         conn,
@@ -1072,8 +954,6 @@ pub async fn expire_stale_attempts_conn(conn: &TrackedConnection, now_ms: i64) -
             .await?
             .is_none()
         {
-            // Not its metric's current attempt (already fenced); close it so
-            // it stops counting as running.
             conn.execute(
                 "UPDATE metric_readings SET status = 'failed', error = 'interrupted', \
                  completed_at_ms = ?2 WHERE id = ?1 AND status = 'running'",
@@ -1085,9 +965,6 @@ pub async fn expire_stale_attempts_conn(conn: &TrackedConnection, now_ms: i64) -
     Ok(stale.len())
 }
 
-/// Accepted pushes to a project's push metrics, retired ones included, since
-/// `?2` by receipt time. Pinned to the source index for the same reason as
-/// [`COUNT_DEFINITIONS`].
 pub const PROJECT_PUSHES_SINCE: &str = "SELECT COUNT(*) FROM metrics m \
      INDEXED BY idx_metrics_project_source JOIN metric_readings r ON r.metric_id = m.id \
      WHERE m.project_id = ?1 AND m.source_kind = 'push' AND r.recorded_at_ms >= ?2 \
@@ -1097,7 +974,6 @@ pub const METRIC_PUSHES_SINCE: &str = "SELECT COUNT(*) FROM metric_readings \
 pub const OLDEST_PUSH_SINCE: &str = "SELECT recorded_at_ms FROM metric_readings \
      WHERE metric_id = ?1 AND recorded_at_ms >= ?2 ORDER BY recorded_at_ms, id LIMIT 1";
 
-/// One pushed reading, validated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Push {
     pub value: f64,
@@ -1106,8 +982,6 @@ pub struct Push {
     pub revision: Option<String>,
 }
 
-/// Accept a push to an active push metric within its budgets, or say why
-/// not (and, for a budget, when to retry). Run it in the exclusive writer.
 pub async fn accept_push_conn(
     conn: &TrackedConnection,
     metric: &Metric,
@@ -1187,8 +1061,6 @@ pub async fn accept_push_conn(
     }))
 }
 
-/// The newest reading of any status (the latest attempt), and the newest
-/// successful one, each a reverse seek on `(metric_id, at_ms, id)`.
 pub const LATEST_READING: &str = "WHERE metric_id = ?1 ORDER BY at_ms DESC, id DESC LIMIT 1";
 pub const LATEST_OK: &str =
     "WHERE metric_id = ?1 AND status = 'ok' ORDER BY at_ms DESC, id DESC LIMIT 1";
@@ -1208,8 +1080,6 @@ pub async fn latest_conn(
     .await
 }
 
-/// Recent attempts for one collection page. Each branch seeks into the
-/// metric/observed-time index and stops at its own limit.
 pub async fn recent_for_metrics_conn(
     conn: &TrackedConnection,
     ids: &[i64],
@@ -1237,10 +1107,6 @@ pub async fn recent_for_metrics_conn(
 
 const LATEST_READING_TREND: &str = "WHERE metric_id = ? ORDER BY at_ms DESC, id DESC LIMIT 24";
 
-/// One page of a metric's history, newest first. `until` is exclusive and
-/// `since` inclusive (observed time); `before` is the keyset cursor, the
-/// `(at_ms, id)` of the last row the previous page showed. The cursor is a
-/// seek, not a filter: `at_ms <= ? AND NOT (at_ms = ? AND id >= ?)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryPage {
     pub since_ms: Option<i64>,
@@ -1286,9 +1152,6 @@ pub async fn history_conn(
     .await
 }
 
-/// Retained transitions for a previously authorized metric, newest first.
-/// The range and keyset cursor are over transition record time, not the
-/// triggering reading's observed time.
 pub async fn alert_history_conn(
     conn: &TrackedConnection,
     metric_id: i64,
@@ -1333,32 +1196,21 @@ pub async fn alert_history_conn(
     .await
 }
 
-/// What a span of a metric's finished readings holds, as a success criterion
-/// judges it (cairn/8651). Evidence is an `ok` reading resting on enough
-/// events: `n` unknown, or at least `max(1, min_n)`, so `n = 0` is never
-/// evidence. The generations span every finished reading, failed ones too,
-/// so a definition changed mid-window is seen.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WindowAggregate {
     pub evidence: i64,
-    /// The mean of the evidence readings' values; `None` with no evidence.
     pub mean: Option<f64>,
     pub failed: i64,
     pub min_generation: Option<i64>,
     pub max_generation: Option<i64>,
 }
 
-/// The aggregate over the finished readings observed in `[?2, ?3)`, evidence
-/// resting on at least `?4` events: one range seek on `(metric_id, at_ms, id)`.
 pub const WINDOW_AGGREGATE: &str = "SELECT \
      COALESCE(SUM(CASE WHEN status = 'ok' AND (n IS NULL OR n >= ?4) THEN 1 ELSE 0 END), 0), \
      AVG(CASE WHEN status = 'ok' AND (n IS NULL OR n >= ?4) THEN value END), \
      COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0), \
      MIN(generation), MAX(generation) FROM metric_readings \
      WHERE metric_id = ?1 AND at_ms >= ?2 AND at_ms < ?3 AND status <> 'running'";
-/// The same aggregate over the finished readings recorded at revision `?2`,
-/// evidence resting on at least `?3` events: one seek on
-/// `(metric_id, revision, at_ms, id)`.
 pub const REVISION_AGGREGATE: &str = "SELECT \
      COALESCE(SUM(CASE WHEN status = 'ok' AND (n IS NULL OR n >= ?3) THEN 1 ELSE 0 END), 0), \
      AVG(CASE WHEN status = 'ok' AND (n IS NULL OR n >= ?3) THEN value END), \
@@ -1376,7 +1228,6 @@ fn aggregate_from_row(row: &Row) -> DbResult<WindowAggregate> {
     })
 }
 
-/// The evidence floor a criterion's `min_n` sets.
 fn evidence_floor(min_n: Option<i64>) -> i64 {
     min_n.unwrap_or(1).max(1)
 }
@@ -1415,7 +1266,6 @@ pub async fn at_revision_conn(
         .unwrap_or_default())
 }
 
-/// A project's metrics by name, optionally one owner's, after a name cursor.
 pub async fn list_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -1452,7 +1302,6 @@ pub async fn list_conn(
     }
 }
 
-/// Every metric whose validation waits on its issue's deployment.
 pub async fn validation_pending_conn(conn: &TrackedConnection) -> DbResult<Vec<Metric>> {
     all(
         conn,
@@ -1466,11 +1315,6 @@ pub async fn validation_pending_conn(conn: &TrackedConnection) -> DbResult<Vec<M
     .await
 }
 
-/// Settle a pending validation at the boot whose build contains its issue:
-/// with no `error` the metric is `validated` and due at once; otherwise it is
-/// `failed` with the error and stays unscheduled until a patch corrects it.
-/// The metric as it was, or `None` when the row moved on meanwhile (a new
-/// generation, or no longer pending), which settles nothing.
 pub async fn settle_validation_conn(
     conn: &TrackedConnection,
     id: i64,

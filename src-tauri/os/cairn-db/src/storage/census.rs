@@ -1,42 +1,3 @@
-//! The daily storage census: what each table holds and how fast it grows,
-//! measured on the live database in a few seconds of short reads.
-//!
-//! The clone census (`examples/db_census.rs`) sums every row of every table and
-//! takes minutes, so it runs once, on a copy. This module runs every day on the
-//! live file, so it never reads a table whole and never counts rows:
-//!
-//! - **Bounds.** `min(rowid)` and `max(rowid)` are seeks to the ends of the
-//!   table's b-tree. The high-water's advance between two censuses is the rows
-//!   inserted in between, whatever has since been deleted.
-//! - **Used pages.** `(page_count - freelist_count) * page_size` is the file's
-//!   exact used bytes, and the freelist its free bytes. The database's total
-//!   budget is a number of used pages, never of the payload estimates below.
-//! - **Rows and bytes.** A few short windows of consecutive rows, read at
-//!   spread-out rowids, each measure two things in their stretch of the rowid
-//!   space: how densely live rows occupy it, and their mean payload. Scaling
-//!   each stratum by its width and summing gives the table's live rows and
-//!   payload (a stratified estimate). A table that fits in its first window is
-//!   read whole and reported exactly. A sampled table's figures are the
-//!   median of the last [`MEDIAN_DAYS`] days' samples, and each carries its
-//!   [`Confidence`].
-//! - **History.** The bytes the history tier moves per event row, recalibrated
-//!   on a sample of issues resolved 30-60 days ago: the ones the hot budget
-//!   evicts next ([`HistoryCalibration`]).
-//! - **Archive.** The size of the history tier's archive directory.
-//!
-//! Payload is defined once, by [`payload_expr`], so the clone census and this
-//! one measure the same thing: the byte length of every text and blob value
-//! plus a small per-row constant, without indexes or b-tree slack.
-//!
-//! Every read is a single statement or one short read transaction, and every
-//! one is timed; the report names the slowest. A census stops measuring at its
-//! time budget and names the tables it did not reach rather than overrunning.
-//!
-//! Each census is stored as one row of `storage_census` ([`record`]), and the
-//! newest [`KEPT_CENSUSES`] are kept. Successive rows give the 90-day
-//! projection ([`Projection`]), and the newest row answers "how many rows" for
-//! readers that must not count ([`latest_table_rows`]).
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -51,100 +12,56 @@ use crate::turso::Value;
 
 const DAY_S: i64 = 86_400;
 
-/// How often the census runs.
 pub const INTERVAL: Duration = Duration::from_secs(DAY_S as u64);
 
-/// Censuses kept in `storage_census`: more than a year of daily rows, about
-/// 50 KB each.
 pub const KEPT_CENSUSES: i64 = 400;
 
-/// The longest a single census read should take. Reads past it are counted in
-/// [`CensusReport::reads_over_target`]; none is cut.
 pub const READ_TARGET: Duration = Duration::from_millis(250);
 
-/// A census's whole time budget. Every table is surveyed first, then the
-/// largest are sampled, so a census that reaches it leaves the smallest
-/// tables measured by their survey alone.
-///
-/// Eight seconds against an acceptance of ten: the budget is checked between
-/// reads, so a census overruns it by its last read and the archive walk.
 pub const TIME_BUDGET: Duration = Duration::from_secs(8);
 
-/// The part of [`TIME_BUDGET`] held back for the history calibration.
 const HISTORY_BUDGET: Duration = Duration::from_millis(2_000);
 
-// A read's cost is the bytes of the rows it touches: the engine assembles
-// every row it reads whole, overflow pages included, and on a cold cache that
-// is random I/O (about 1 ms per 4 KiB page on the 11-02 clone). So windows and
-// tables are budgeted in bytes, not rows.
-
-/// Windows per table at most, the first at the table's lowest rowid.
 const STRATA: i64 = 12;
-/// Windows per sampled table at least.
 const MIN_STRATA: i64 = 3;
 const MIN_WINDOW_ROWS: usize = 1;
 const MAX_WINDOW_ROWS: usize = 64;
-/// The payload one window aims to read; wide rows get short windows.
 const WINDOW_BYTES: f64 = 128.0 * 1024.0;
-/// The payload one table's windows aim to read.
 const TABLE_SAMPLE_BYTES: f64 = 512.0 * 1024.0;
 
-/// Resolution ages (days) the history calibration samples.
 pub const HISTORY_BAND_DAYS: (i64, i64) = (30, 60);
-/// How far back an issue's creation may lie for the calibration to find it.
 const BAND_LOOKBACK_DAYS: i64 = 75;
-/// Issue rows the calibration probes for band members, at most.
 const HISTORY_PROBES: usize = 192;
 const HISTORY_MAX_ISSUES: usize = 24;
-/// The calibration stops once it has read this much history.
 const HISTORY_BYTES: i64 = 4 * 1024 * 1024;
-/// Events per calibration read: an uncompressed event can run to tens of
-/// kilobytes, and a cold page of 512 of them took 454 ms on the 11-02 clone.
 const EVENT_PAGE_ROWS: i64 = 128;
-/// Ids bound per `IN` list.
 const ID_CHUNK: usize = 64;
 
-/// Issue statuses after which the archival sweep treats an issue's
-/// executions as resolved history.
 const RESOLVED_STATUSES: &[&str] = &["merged", "closed", "done"];
 
 const PROJECTION_HORIZON_DAYS: f64 = 90.0;
-/// Censuses (the current one included) a projection needs.
 pub const PROJECTION_MIN_CENSUSES: usize = 3;
-/// Censuses older than this do not enter the projection's fit.
 const PROJECTION_LOOKBACK_S: i64 = 30 * DAY_S;
 const PROJECTION_MAX_CENSUSES: i64 = 31;
-/// Tables the projection names by growth.
 const PROJECTION_FASTEST: usize = 10;
 
 const BYTES_PER_MB: f64 = 1_000_000.0;
 
-/// Days of samples a sampled table's figures are the median of, today's
-/// among them.
 pub const MEDIAN_DAYS: usize = 7;
-/// Days of samples below which a sampled figure is
-/// [`Confidence::Provisional`].
 pub const SETTLED_DAYS: usize = 3;
 
-/// The history tier's archive root: `<cairn home>/archive`.
 pub fn default_archive_dir() -> PathBuf {
     cairn_common::paths::cairn_home().join("archive")
 }
 
-/// Data directories a live Cairn keeps its database in, relative to `$HOME`.
 const LIVE_DIRS: &[&str] = &[
     ".cairn",
     ".cairn-dev",
     "Library/Application Support/com.cairn.desktop",
 ];
 
-/// Names a sealed test process's seal root (`cairn_common::test_seal`).
 const SEALED_ENV: &str = "CAIRN_TEST_SEALED";
 
-/// Every directory a live Cairn could keep its database in, as this process
-/// can name them. A test binary has sealed its `HOME` away by the time it
-/// asks, so its seal's git ceilings, which list the homes it moved away from,
-/// are read too. No `HOME` means nothing can be judged, so it is an error.
 fn live_directories(
     home: Option<PathBuf>,
     cairn_home: Option<PathBuf>,
@@ -161,9 +78,6 @@ fn live_directories(
     Ok(live)
 }
 
-/// Why `path` may not be opened given these live directories: its parent is one
-/// of them, it sits in one's archive, or its parent cannot be resolved. A
-/// directory that does not exist cannot hold what `path` might be.
 fn live_directory_refusal(path: &Path, live: &[PathBuf]) -> Result<(), String> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -192,9 +106,6 @@ fn live_directory_refusal(path: &Path, live: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuse a database a clone-only tool must not open: one in a live Cairn data
-/// directory or its archive. Fails closed when that cannot be judged. Deeper
-/// paths such as `~/.cairn/scratch/...` hold no live database and pass.
 pub fn refuse_live_directory(path: &Path) -> Result<(), String> {
     let live = live_directories(
         std::env::var_os("HOME")
@@ -206,11 +117,9 @@ pub fn refuse_live_directory(path: &Path) -> Result<(), String> {
     live_directory_refusal(path, &live)
 }
 
-/// A column, as the payload estimate needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub name: String,
-    /// Declared integer, real or numeric: counted as four bytes when set.
     pub numeric: bool,
 }
 
@@ -226,15 +135,10 @@ impl Column {
     }
 }
 
-/// Quote an SQL identifier, doubling embedded quotes.
 pub fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
-/// One row's stored payload: the byte length of every text and blob value
-/// (cast to blob, since `length()` of text counts characters), four bytes per
-/// non-null number, and a fixed record header. Indexes and b-tree slack are
-/// not in it.
 pub fn payload_expr(columns: &[Column]) -> String {
     let mut terms = vec![(columns.len() + 4).to_string()];
     for column in columns {
@@ -248,81 +152,43 @@ pub fn payload_expr(columns: &[Column]) -> String {
     terms.join(" + ")
 }
 
-/// One table in one census.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TableCensus {
     pub table: String,
-    /// The table's retention rule, as [`crate::storage::retention::Retention::summary`] states it.
     pub rule: String,
     pub budget_mb: u32,
     pub low_water: Option<i64>,
-    /// `max(rowid)`.
     pub high_water: Option<i64>,
-    /// Live rows, estimated unless `exact`.
     pub rows: i64,
-    /// Payload bytes, estimated unless `exact`.
     pub bytes: i64,
     pub exact: bool,
     pub sampled_rows: u32,
-    /// Mean payload of the newest stratum's rows: what a new row costs.
     pub new_row_bytes: Option<f64>,
     pub over_budget: bool,
-    /// The rowid high-water's advance per day since the previous census:
-    /// rows inserted, plus rowids the allocator skipped.
     pub rowids_per_day: Option<f64>,
-    /// The change in live rows per day since the previous census.
     pub rows_per_day: Option<f64>,
-    /// Rowids vacated per day since the previous census: the high-water's
-    /// advance less the change in live rows. For a table an evictor deletes
-    /// from, that is its deletions, and beside a growing backlog a flat line
-    /// here is a starved rule. It also counts rowids the allocator skipped:
-    /// this engine advances the allocator on every ignored conflicting
-    /// `INSERT OR IGNORE`, so a table with a hot "ensure" climbs its
-    /// high-water while its rows stay put.
     pub vacated_per_day: Option<f64>,
-    /// Why the table went unmeasured: a declared `rowid` column, the time
-    /// budget, or a read error.
     pub error: Option<String>,
-    /// Windows read: 1 for a table measured by its survey alone.
     pub strata: u32,
-    /// Today's sample alone, before it is settled against earlier censuses;
-    /// `rows` and `bytes` are the settled figures. Absent for an exact table.
     pub day_rows: Option<i64>,
     pub day_bytes: Option<i64>,
-    /// The days of samples, today's among them, that `rows` and `bytes` are
-    /// the median of. 0 for an exact or unmeasured table.
     #[serde(default)]
     pub settled_days: u32,
-    /// How far `rows` and `bytes` can be trusted.
     #[serde(default)]
     pub confidence: Confidence,
-    /// The rows today's estimate stands on: those the strata's windows read,
-    /// not the survey's window that only sized them.
     #[serde(default)]
     pub estimate_rows: u32,
-    /// Time spent measuring the table.
     pub measure_ms: u64,
 }
 
-/// How far a table's `rows` and `bytes` can be trusted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
-    /// Read whole: the figures are counts.
     Exact,
-    /// The median of [`SETTLED_DAYS`] or more days of samples, with today's
-    /// sample in line with the days before it.
     Settled,
-    /// The median of fewer than [`SETTLED_DAYS`] days of samples.
     #[default]
     Provisional,
-    /// Today's sample is more than [`REGIME_RATIO`] from the median of the
-    /// days before it, in density or row width. Either the windows landed on
-    /// unrepresentative rows or the table changed. The median follows a real
-    /// change within half its window; until it has, the file's used pages are
-    /// the figure to trust.
     Shifting,
-    /// Not measured this census.
     Unmeasured,
 }
 
@@ -331,7 +197,6 @@ impl TableCensus {
         self.error.is_none()
     }
 
-    /// What one more row of this table costs, for growth in bytes.
     fn row_bytes(&self) -> f64 {
         self.new_row_bytes.unwrap_or(if self.rows > 0 {
             self.bytes as f64 / self.rows as f64
@@ -341,34 +206,20 @@ impl TableCensus {
     }
 }
 
-/// Bytes the history tier moves per event row, measured on issues resolved in
-/// [`HISTORY_BAND_DAYS`]. History is an issue's events plus its tool
-/// invocations, turn embeddings and skyline rows. The hot budget multiplies an
-/// execution's event rows by this to rank evictions without reading the bytes
-/// it moves. Unlike the clone census's definition it leaves out stream
-/// chunks: the evictor deletes a finalized stream a day after it ends, so
-/// chunks still present at 30 days measure the evictor's lag, not history.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HistoryCalibration {
     pub band_days: (i64, i64),
-    /// Estimated issues created within the lookback and resolved in the band.
     pub band_issues: usize,
     pub sampled_issues: usize,
     pub event_rows: i64,
     pub history_bytes: i64,
-    /// Pooled with the previous censuses' constants like a sampled table's
-    /// estimates, weighted by event rows: one day's sample is a few issues.
     pub bytes_per_event_row: f64,
-    /// Today's sample alone.
     pub day_bytes_per_event_row: f64,
-    /// The decayed event-row weight behind the pooled constant.
     pub pool_weight: f64,
-    /// Standard error of today's ratio over its sampled issues, relative to it.
     pub relative_standard_error: Option<f64>,
 }
 
 impl HistoryCalibration {
-    /// Pool today's constant with the previous census's.
     fn pool(&mut self, before: Option<&HistoryCalibration>) {
         self.day_bytes_per_event_row = self.bytes_per_event_row;
         let weight = self.event_rows as f64;
@@ -384,7 +235,6 @@ impl HistoryCalibration {
     }
 }
 
-/// The archive directory's size.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArchiveCensus {
     pub path: String,
@@ -394,7 +244,6 @@ pub struct ArchiveCensus {
     pub error: Option<String>,
 }
 
-/// One retention class's share of a projection.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuleProjection {
     pub bytes: i64,
@@ -402,7 +251,6 @@ pub struct RuleProjection {
     pub bytes_per_day: f64,
 }
 
-/// One table's projected growth.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TableGrowth {
     pub table: String,
@@ -411,11 +259,6 @@ pub struct TableGrowth {
     pub projected_bytes: i64,
 }
 
-/// Payload in [`PROJECTION_HORIZON_DAYS`], from the trend in each table's live
-/// rows across the stored censuses. A table's growth is the slope of its live
-/// rows (what its rule keeps, not what it inserts) times what a new row
-/// costs. A table bounded by its rule shows a flat trend however fast it
-/// inserts; `by_rule` says which classes of rule the remaining growth sits in.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Projection {
     pub censuses: usize,
@@ -425,52 +268,33 @@ pub struct Projection {
     pub projected_bytes: i64,
     pub bytes_per_day: f64,
     pub mb_per_billion_tokens: Option<f64>,
-    /// Keyed by [`crate::storage::retention::Retention::kind`].
     pub by_rule: BTreeMap<String, RuleProjection>,
     pub fastest: Vec<TableGrowth>,
 }
 
-/// One census.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CensusReport {
-    /// Unix seconds.
     pub taken_at: i64,
     pub duration_ms: u64,
     pub reads: u64,
     pub reads_over_target: u64,
     pub slowest_read_ms: u64,
     pub slowest_read: String,
-    /// The slowest reads, slowest first.
     pub slow_reads: Vec<SlowRead>,
     pub file_bytes: u64,
     pub log_bytes: u64,
     pub page_size: Option<i64>,
     pub page_count: Option<i64>,
     pub freelist_count: Option<i64>,
-    /// `(page_count - freelist_count) * page_size`: the file's exact used
-    /// bytes, which the total budget holds.
     #[serde(default)]
     pub used_bytes: Option<i64>,
-    /// `freelist_count * page_size`: pages a deletion freed, reused by later
-    /// writes and returned to the disk only by a compaction.
     #[serde(default)]
     pub free_bytes: Option<i64>,
-    /// The total budget of used bytes (`archive.dbBudgetGb`), when the runner
-    /// gave one ([`CensusReport::attach_budget`]).
     #[serde(default)]
     pub budget_bytes: Option<i64>,
-    /// Estimated payload across every measured table.
     pub payload_bytes: i64,
-    /// The bytes of the file's used pages that the measured payload does not
-    /// account for: `(page_count - freelist_count) * page_size -
-    /// payload_bytes`. Indexes and b-tree slack always sit here; the rest is
-    /// payload the census missed, in an unmeasured table or an estimate that
-    /// is too low. Freed pages a deletion leaves are on the freelist, so this
-    /// shrinks as they are reused.
     #[serde(default)]
     pub unaccounted_bytes: Option<i64>,
-    /// The payload accounts for less than half of the used pages: the census
-    /// is missing most of what fills the file, whatever its sampler says.
     #[serde(default)]
     pub mostly_unaccounted: bool,
     pub tables: Vec<TableCensus>,
@@ -478,30 +302,21 @@ pub struct CensusReport {
     pub unmeasured: Vec<String>,
     pub history: Option<HistoryCalibration>,
     pub archive: ArchiveCensus,
-    /// Tokens per day since the previous census, or over the last day.
     pub tokens_per_day: Option<f64>,
     pub projection: Option<Projection>,
-    /// Every rule that deletes rows (an evictor rule or a bespoke owner's), with
-    /// its tables' backlog over budget and the rowids they vacated since the
-    /// previous census.
     pub deleting_rules: Vec<RuleCensus>,
 }
 
-/// One deleting rule across its tables.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuleCensus {
-    /// As [`crate::storage::retention::Retention::summary`] states it.
     pub rule: String,
     pub tables: Vec<String>,
     pub rows: i64,
     pub bytes: i64,
-    /// Bytes past the tables' budgets, summed over the tables over theirs.
     pub over_budget_bytes: i64,
-    /// Summed over the tables; see [`TableCensus::vacated_per_day`].
     pub vacated_per_day: Option<f64>,
 }
 
-/// Group the tables whose rules delete rows by rule.
 fn deleting_rules(tables: &[TableCensus]) -> Vec<RuleCensus> {
     let mut rules: BTreeMap<String, RuleCensus> = BTreeMap::new();
     for table in tables.iter().filter(|t| t.measured()) {
@@ -527,9 +342,6 @@ fn deleting_rules(tables: &[TableCensus]) -> Vec<RuleCensus> {
 }
 
 impl CensusReport {
-    /// A compact form for a log line or profiler record: the headline, the
-    /// tables over budget, the `top` largest tables, the history constant, the
-    /// archive and the projection. The stored row holds every table.
     pub fn summary(&self, top: usize) -> Json {
         let mut largest: Vec<&TableCensus> = self.tables.iter().filter(|t| t.measured()).collect();
         largest.sort_by_key(|t| std::cmp::Reverse(t.bytes));
@@ -575,23 +387,19 @@ impl CensusReport {
         })
     }
 
-    /// Record the total budget the used bytes are held to.
     pub fn attach_budget(&mut self, budget_bytes: i64) {
         self.budget_bytes = Some(budget_bytes);
     }
 }
 
-/// Reads a census reports by name.
 const SLOW_READS_KEPT: usize = 10;
 
-/// Times every census read and keeps the slowest few.
 struct Clock {
     started: Instant,
     reads: u64,
     over_target: u64,
     slowest: Duration,
     slowest_what: String,
-    /// The slowest reads, slowest first.
     slow: Vec<SlowRead>,
 }
 
@@ -637,14 +445,12 @@ impl Clock {
     }
 }
 
-/// One of a census's slowest reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlowRead {
     pub what: String,
     pub ms: u64,
 }
 
-/// A deterministic stream of window offsets, seeded per census and table.
 struct Offsets(u64);
 
 impl Offsets {
@@ -656,7 +462,6 @@ impl Offsets {
         Self(state)
     }
 
-    /// splitmix64.
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -692,8 +497,6 @@ async fn table_exists(db: &LocalDb, table: &str) -> DbResult<bool> {
         .is_some())
 }
 
-/// Every table the census measures: the user tables of `sqlite_schema`, less
-/// the engine's own.
 async fn table_names(db: &LocalDb) -> DbResult<Vec<String>> {
     db.query_all(
         "SELECT name FROM sqlite_schema WHERE type = 'table' \
@@ -719,7 +522,6 @@ async fn columns(db: &LocalDb, table: &str) -> DbResult<Vec<Column>> {
     .await
 }
 
-/// A table's lowest and highest rowid.
 async fn rowid_bounds(db: &LocalDb, table: &str) -> DbResult<(Option<i64>, Option<i64>)> {
     let quoted = quote_identifier(table);
     db.read(move |conn| {
@@ -749,12 +551,10 @@ fn max_rowid_sql(quoted: &str) -> String {
     format!("SELECT max(rowid) FROM {quoted}")
 }
 
-/// Up to `?2` consecutive rows from rowid `?1`, each as `(rowid, payload)`.
 fn window_sql(quoted: &str, payload: &str) -> String {
     format!("SELECT rowid, {payload} FROM {quoted} WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2")
 }
 
-/// Up to `?3` rows with rowids in `[?1, ?2)`, each as `(rowid, payload)`.
 fn interval_sql(quoted: &str, payload: &str) -> String {
     format!(
         "SELECT rowid, {payload} FROM {quoted} WHERE rowid >= ?1 AND rowid < ?2 \
@@ -784,22 +584,13 @@ fn mean(rows: &[(i64, i64)]) -> f64 {
     }
 }
 
-/// One stretch `[start, end)` of a table's rowid space, the rows its window
-/// read, and the density of live rows (per rowid) that window measured.
 struct Stratum {
     start: i64,
     end: i64,
     rows: Vec<(i64, i64)>,
-    /// `None` when the window could not measure it (a single row read from
-    /// the table's first rowid); such a stratum takes the others' mean.
     density: Option<f64>,
 }
 
-/// The density a window over `[from, to)` measured. Counting the rows in a
-/// fixed interval is unbiased, so that is the measure whenever the interval
-/// was read whole. A window cut short by its row limit ends on a row and
-/// covers `[from, last]`; it only hits the limit where rows are dense, which
-/// is where that end matters least.
 fn interval_density(from: i64, to: i64, limit: usize, rows: &[(i64, i64)]) -> f64 {
     match rows.last() {
         Some(&(last, _)) if rows.len() >= limit => rows.len() as f64 / (last - from + 1) as f64,
@@ -807,18 +598,11 @@ fn interval_density(from: i64, to: i64, limit: usize, rows: &[(i64, i64)]) -> f6
     }
 }
 
-/// The density of a window that starts on a row (the table's first): the
-/// gaps between its rows. Counting rows over `[first, last]` instead would
-/// count the starting row without the gap before it, overstating a sparse
-/// table.
 fn gap_density(rows: &[(i64, i64)]) -> Option<f64> {
     let (&(first, _), &(last, _)) = (rows.first()?, rows.last()?);
     (rows.len() >= 2 && last > first).then(|| (rows.len() - 1) as f64 / (last - first) as f64)
 }
 
-/// Rows and payload a set of strata imply: each stratum's density times its
-/// width, at the mean payload of the rows its window read. Also the newest
-/// stratum's mean payload.
 fn estimate(strata: &[Stratum]) -> (f64, f64, Option<f64>) {
     let known: Vec<f64> = strata.iter().filter_map(|s| s.density).collect();
     let fallback = if known.is_empty() {
@@ -840,8 +624,6 @@ fn estimate(strata: &[Stratum]) -> (f64, f64, Option<f64>) {
     (rows, bytes, newest)
 }
 
-/// Rows per window at a row width, so a window reads about [`WINDOW_BYTES`]
-/// (and a row wider than that is read alone).
 fn window_rows(mean_bytes: f64) -> usize {
     if mean_bytes <= 0.0 {
         return MAX_WINDOW_ROWS;
@@ -849,20 +631,13 @@ fn window_rows(mean_bytes: f64) -> usize {
     ((WINDOW_BYTES / mean_bytes) as usize).clamp(MIN_WINDOW_ROWS, MAX_WINDOW_ROWS)
 }
 
-/// What one short read learns of a table: its rowid bounds and a first window
-/// from the lowest rowid, sized by what a row costs (the previous census's
-/// figure, or a one-row probe). A table that ends inside it is measured
-/// exactly.
 struct Survey {
-    /// A declared column named `rowid` hides the rowid; such a table is not
-    /// sized, because its bounds would be a scan.
     rowid_hidden: bool,
     window_sql: String,
     interval_sql: String,
     low: Option<i64>,
     high: Option<i64>,
     first: Vec<(i64, i64)>,
-    /// The row at the high-water, read when the first window did not reach it.
     newest: Vec<(i64, i64)>,
     rows_per_window: usize,
     complete: bool,
@@ -881,23 +656,15 @@ impl Survey {
         })
     }
 
-    /// The widest row the survey saw at either end of the table.
     fn widest(&self) -> f64 {
         mean(&self.first).max(mean(&self.newest)).max(1.0)
     }
 
-    /// The mean width of the rows the survey read, weighted by rows. The
-    /// newest row is one row, not a window: on 11-13 one 780 KB newest row of
-    /// `execution_queue` sized every window at one row and the strata at the
-    /// minimum, and a day was estimated from 69 rows instead of about 640.
     fn row_mean(&self) -> f64 {
         let rows: Vec<(i64, i64)> = self.first.iter().chain(&self.newest).copied().collect();
         mean(&rows).max(1.0)
     }
 
-    /// What the survey implies at its widest rows, to order sampling by: the
-    /// oldest rows can be a tenth the width of the newest (`executions`), and a
-    /// table ranked by them alone can miss the deadline it most needs to meet.
     fn rough_bytes(&self) -> f64 {
         self.first_stratum().map_or(0.0, |stratum| {
             let (rows, _, _) = estimate(&[stratum]);
@@ -905,8 +672,6 @@ impl Survey {
         })
     }
 
-    /// The table as the survey alone measures it: exact when it read the
-    /// whole table, otherwise one stratum.
     fn measured(&self) -> Measured {
         if self.rowid_hidden {
             return Measured {
@@ -1014,9 +779,6 @@ async fn survey(db: &LocalDb, table: &str, prior_row_bytes: Option<f64>) -> DbRe
     .await
 }
 
-/// The windows after the survey's: strata across the rowid space, as many as
-/// [`TABLE_SAMPLE_BYTES`] buys at the table's row width, each read at a random
-/// rowid inside its stratum.
 async fn sample(
     db: &LocalDb,
     table: &str,
@@ -1030,11 +792,6 @@ async fn sample(
     if survey.complete || survey.rowid_hidden {
         return Ok(survey.measured());
     }
-    // Windows are sized by the mean width of every row read so far, weighted
-    // by rows: the survey's oldest window and newest row first, then each
-    // window as it is read, so a run of wider rows shrinks the windows after
-    // it. Sizing by the widest window instead let one huge row stand for the
-    // whole table and cut the sample to a row per stratum.
     let (mut read_rows, mut read_bytes) = survey
         .first
         .iter()
@@ -1054,16 +811,6 @@ async fn sample(
     let mut offsets = Offsets::new(seed, table);
     let mut sampled = survey.first.len() + survey.newest.len();
     let mut estimate_rows = 0usize;
-    // Every stratum, the first included, is measured by counting the rows in
-    // an interval at a random place inside it. The survey's window from the
-    // lowest rowid sizes the windows but stands for no stratum: the oldest rows
-    // of an upserted table (`channel_state_card`: 2,410 rows over 59 million
-    // rowids on the 11-02 clone) are a dense cluster the rest is not.
-    //
-    // An interval is long enough to hold about `rows_per_window` rows at the
-    // density the earlier intervals found, so a sparse table is read in long
-    // intervals and a dense one in short ones. A length fixed before its own
-    // read keeps each interval's count unbiased.
     let mut expected = gap_density(&survey.first).unwrap_or(1.0);
     let (mut found, mut covered) = (0.0, 0.0);
     let mut strata = Vec::with_capacity(count as usize);
@@ -1091,8 +838,6 @@ async fn sample(
             Some(&(last, _)) if rows.len() >= rows_per_window => (last - from + 1) as f64,
             _ => length as f64,
         };
-        // Half a row keeps an empty interval from reading as zero density,
-        // which would make the next interval the whole stratum.
         expected = (found + 0.5) / covered;
         read_rows += rows.len();
         read_bytes += rows.iter().map(|(_, b)| *b as f64).sum::<f64>();
@@ -1119,7 +864,6 @@ async fn sample(
     })
 }
 
-/// A table's measurement before its rule, budget and growth are attached.
 #[derive(Debug, Default)]
 struct Measured {
     low: Option<i64>,
@@ -1134,7 +878,6 @@ struct Measured {
     rowid_hidden: bool,
 }
 
-/// Survey and sample one table, with no deadline between the two.
 #[cfg(test)]
 async fn measure_table(
     db: &LocalDb,
@@ -1176,7 +919,6 @@ fn rule_kind(table: &str) -> &'static str {
     retention_for(table).map_or("unruled", |entry| entry.rule.kind())
 }
 
-/// The payload expressions of the tables history is made of.
 struct HistoryPayloads {
     events: String,
     tool_invocations: String,
@@ -1212,11 +954,6 @@ impl HistoryPayloads {
     }
 }
 
-/// The first rowid in `[low, end)` of `issues` created at or after `cutoff`,
-/// by binary search over rowids (issues are inserted in creation order). Each
-/// probe reads the first row at or after the midpoint. Deleted issues leave
-/// gaps, so a probe may land past the midpoint; every branch still shrinks the
-/// interval, which is what ends the search. `None` when no issue qualifies.
 async fn first_issue_created_after(
     db: &LocalDb,
     mut low: i64,
@@ -1239,12 +976,9 @@ async fn first_issue_created_after(
             )
             .await?;
         match probe {
-            // No row in [mid, end): the answer, if any, lies below mid.
             None => end = mid,
             Some((rowid, _)) if rowid >= end => end = mid,
             Some((rowid, created)) if created < cutoff => low = rowid + 1,
-            // `rowid` qualifies and nothing exists in [mid, rowid), so the
-            // answer is `rowid` or lies below mid.
             Some((rowid, _)) => {
                 found = Some(rowid);
                 end = mid;
@@ -1254,19 +988,12 @@ async fn first_issue_created_after(
     Ok(found)
 }
 
-/// A random sample of the issues resolved in the band, and an estimate of how
-/// many there are.
 #[derive(Debug, Default)]
 struct Band {
     issues: Vec<String>,
     estimated: usize,
 }
 
-/// Probe random rowids among the issues created between the lookback and the
-/// band's newest edge (nothing created later resolved inside the band), each
-/// probe one row, and keep those resolved in the band. Walking the range
-/// instead would read every issue's description: 6 s cold for the whole table
-/// on the 11-02 clone.
 async fn sample_band(
     db: &LocalDb,
     now: i64,
@@ -1334,8 +1061,6 @@ async fn sample_band(
     Ok(Band { issues, estimated })
 }
 
-/// One issue's history: event rows, and the bytes of its events and derived
-/// rows.
 #[derive(Debug, Default, Clone, Copy)]
 struct Tally {
     event_rows: i64,
@@ -1379,8 +1104,6 @@ async fn ids(
         .await
 }
 
-/// `None` when the deadline passes part-way through the issue's events: a
-/// half-read issue would bias the ratio, so it leaves the sample.
 async fn issue_history(
     db: &LocalDb,
     issue: &str,
@@ -1474,7 +1197,6 @@ async fn issue_history(
         payload.skyline
     );
     tally.bytes += sum_in(db, clock, "skyline rows", &skyline, &sessions).await?;
-    // The bars themselves live in the chunks; the header holds only watermarks.
     let skyline_chunks = format!(
         "SELECT coalesce(sum({}), 0) FROM session_skyline_cache_chunks WHERE session_id IN",
         payload.skyline_chunks
@@ -1488,8 +1210,6 @@ async fn issue_history(
     Ok(Some(tally))
 }
 
-/// One page of a run's events in sequence order, through the unique
-/// `(run_id, sequence)` index, so each page seeks to where the last ended.
 fn history_events_sql(payload: &str) -> String {
     format!(
         "SELECT sequence, {payload} FROM events \
@@ -1540,8 +1260,6 @@ async fn calibrate_history(
     }))
 }
 
-/// The usual standard error of a ratio estimator over cluster samples,
-/// relative to the ratio.
 fn ratio_standard_error(tallies: &[Tally], ratio: f64) -> Option<f64> {
     let n = tallies.len() as f64;
     if tallies.len() < 2 || ratio <= 0.0 {
@@ -1559,7 +1277,6 @@ fn ratio_standard_error(tallies: &[Tally], ratio: f64) -> Option<f64> {
     Some(standard_error / ratio)
 }
 
-/// The archive directory's size, walked without following links.
 pub fn measure_archive(path: &Path) -> ArchiveCensus {
     let mut census = ArchiveCensus {
         path: path.display().to_string(),
@@ -1602,7 +1319,6 @@ async fn pragma(db: &LocalDb, clock: &mut Clock, name: &'static str) -> Option<i
         .flatten()
 }
 
-/// Tokens per day over `[from, to)`, from the hourly `token_rollup`.
 async fn tokens_per_day(
     db: &LocalDb,
     clock: &mut Clock,
@@ -1627,7 +1343,6 @@ async fn tokens_per_day(
     Ok(Some(total as f64 * DAY_S as f64 / (to - from) as f64))
 }
 
-/// Least-squares slope of `points` (x, y).
 fn slope(points: &[(f64, f64)]) -> Option<f64> {
     let n = points.len() as f64;
     if points.len() < 2 {
@@ -1646,9 +1361,6 @@ fn slope(points: &[(f64, f64)]) -> Option<f64> {
     Some(sxy / sxx)
 }
 
-/// Project `current` from it and `previous` (newest first). `None` with fewer
-/// than [`PROJECTION_MIN_CENSUSES`] censuses or less than a day between the
-/// oldest and the current one.
 pub fn project(current: &CensusReport, previous: &[CensusReport]) -> Option<Projection> {
     let series: Vec<&CensusReport> = previous
         .iter()
@@ -1728,17 +1440,10 @@ pub fn project(current: &CensusReport, previous: &[CensusReport]) -> Option<Proj
     Some(projection)
 }
 
-/// How much of the history calibration's pooled sample survives each day.
 const POOL_DECAY: f64 = 0.75;
 
-/// How far today's sample may sit from the median of the days before it, in
-/// density or bytes per row, before the figure is marked
-/// [`Confidence::Shifting`]. A change this large is the table changing or a
-/// sample that missed it: `execution_queue` grew 40-fold in rows in a day
-/// (cairn/7252).
 pub(crate) const REGIME_RATIO: f64 = 3.0;
 
-/// Whether two positive measures are more than [`REGIME_RATIO`] apart.
 fn regime_change(today: f64, then: f64) -> bool {
     today > 0.0 && then > 0.0 && today.max(then) / today.min(then) > REGIME_RATIO
 }
@@ -1753,8 +1458,6 @@ fn median(values: &mut [f64]) -> Option<f64> {
     }
 }
 
-/// One census's own sample of a table, before settling: live rows per rowid
-/// and payload per row. `None` for an exact, unmeasured or empty table.
 fn day_sample(census: &TableCensus) -> Option<(f64, f64)> {
     if !census.measured() || census.exact {
         return None;
@@ -1775,20 +1478,6 @@ fn day_sample(census: &TableCensus) -> Option<(f64, f64)> {
     })
 }
 
-/// Settle a sampled table's estimate against the censuses before it
-/// (`earlier`, newest first). One day's windows land on a dozen or so rows,
-/// which misjudges tables whose rows vary widely (a few huge
-/// `execution_history` packs among small ones) or whose rowids cluster, and
-/// each census lands its windows elsewhere. So the table's live rows per
-/// rowid and bytes per row are each the median of the last [`MEDIAN_DAYS`]
-/// days' samples, applied to today's exact rowid span. An eviction from the
-/// oldest end still shows the same day, because it moves the span.
-///
-/// The median replaces a decayed mean that restarted from one day's sample
-/// whenever that sample sat [`REGIME_RATIO`] from the mean. One bad window set
-/// then became the figure, and per-table estimates swung threefold from day
-/// to day. A median ignores a stray day; a real change outvotes it within
-/// half the window, and [`Confidence::Shifting`] marks the days in between.
 fn settle(census: &mut TableCensus, earlier: &[&TableCensus]) {
     census.day_rows = None;
     census.day_bytes = None;
@@ -1841,12 +1530,10 @@ fn settle(census: &mut TableCensus, earlier: &[&TableCensus]) {
     };
 }
 
-/// Take a census of `db` at `now` (unix seconds) within [`TIME_BUDGET`].
 pub async fn take(db: &LocalDb, now: i64, archive_dir: &Path) -> DbResult<CensusReport> {
     take_within(db, now, archive_dir, TIME_BUDGET).await
 }
 
-/// [`take`] with an explicit time budget.
 pub async fn take_within(
     db: &LocalDb,
     now: i64,
@@ -1863,8 +1550,6 @@ pub async fn take_within(
     take_after(db, now, archive_dir, budget, &previous).await
 }
 
-/// [`take_within`] after the given censuses (newest first) rather than the
-/// stored ones: what replaying a run of censuses against one clone needs.
 pub async fn take_after(
     db: &LocalDb,
     now: i64,
@@ -1882,8 +1567,6 @@ pub async fn take_after(
         .filter(|census| census.taken_at < now)
         .collect();
     let last = earlier.first().copied();
-    // The censuses whose samples a table's figures are the median of, newest
-    // first, each by table.
     let earlier_tables: Vec<HashMap<&str, &TableCensus>> = earlier
         .iter()
         .take(MEDIAN_DAYS - 1)
@@ -1902,8 +1585,6 @@ pub async fn take_after(
         .time(|| "sqlite_schema: tables".to_string(), table_names(db))
         .await?;
 
-    // Survey every table in one short read each: small tables are measured
-    // exactly here, and the rest learn their bounds and row width.
     let mut tables = Vec::with_capacity(names.len());
     let mut pending = Vec::new();
     for name in names {
@@ -1943,9 +1624,6 @@ pub async fn take_after(
         tables.push(census);
     }
 
-    // Sample the largest first, so a census that runs out of time leaves only
-    // small tables unsampled. Those are reported unmeasured: a survey's one
-    // window from the oldest rows says nothing about the rest of the table.
     pending.sort_by(|(_, a), (_, b)| b.rough_bytes().total_cmp(&a.rough_bytes()));
     for (index, survey) in pending {
         let census = &mut tables[index];
@@ -1982,9 +1660,6 @@ pub async fn take_after(
             else {
                 continue;
             };
-            // An empty table has no high-water; it inserted nothing, or as
-            // many rows as its first high-water. A table emptied since
-            // reads as no inflow rather than negative.
             let advance = census.high_water.unwrap_or(0) - before.high_water.unwrap_or(0);
             census.rowids_per_day = Some(advance.max(0) as f64 / days);
             census.rows_per_day = Some((census.rows - before.rows) as f64 / days);
@@ -2074,7 +1749,6 @@ pub async fn take_after(
         deleting_rules: Vec::new(),
     };
     report.unaccounted_bytes = unaccounted_bytes(&report);
-    // Payload under half the used pages is unaccounted bytes over the payload.
     report.mostly_unaccounted = report
         .unaccounted_bytes
         .is_some_and(|unaccounted| unaccounted > report.payload_bytes);
@@ -2084,13 +1758,10 @@ pub async fn take_after(
     Ok(report)
 }
 
-/// [`CensusReport::unaccounted_bytes`], when the engine reported its pages.
 fn unaccounted_bytes(report: &CensusReport) -> Option<i64> {
     Some(report.used_bytes? - report.payload_bytes)
 }
 
-/// Store `report` as the newest census and drop all but the newest
-/// [`KEPT_CENSUSES`], in one short write. Returns the new row's id.
 pub async fn record(db: &LocalDb, report: &CensusReport) -> DbResult<i64> {
     let json = serde_json::to_string(report)
         .map_err(|error| DbError::internal(format!("encoding the census: {error}")))?;
@@ -2133,8 +1804,6 @@ pub async fn record(db: &LocalDb, report: &CensusReport) -> DbResult<i64> {
     .await
 }
 
-/// The newest `limit` censuses, newest first. A row that no longer decodes is
-/// skipped.
 pub async fn recent(db: &LocalDb, limit: i64) -> DbResult<Vec<CensusReport>> {
     let rows = db
         .query_all(
@@ -2155,7 +1824,6 @@ pub async fn recent(db: &LocalDb, limit: i64) -> DbResult<Vec<CensusReport>> {
         .collect())
 }
 
-/// When the newest census was taken, if any.
 pub async fn latest_taken_at(db: &LocalDb) -> DbResult<Option<i64>> {
     if !table_exists(db, "storage_census").await? {
         return Ok(None);
@@ -2168,16 +1836,12 @@ pub async fn latest_taken_at(db: &LocalDb) -> DbResult<Option<i64>> {
     .await
 }
 
-/// The newest census's live-row estimate per table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRowCounts {
     pub taken_at: i64,
     pub rows: HashMap<String, i64>,
 }
 
-/// Per-table live rows from the newest census, read from one stored row, for
-/// readers that must report a table's size without counting it. `None` when
-/// no census has been taken (or the database has no census table).
 pub async fn latest_table_rows(db: &LocalDb) -> DbResult<Option<TableRowCounts>> {
     if !table_exists(db, "storage_census").await? {
         return Ok(None);
@@ -2197,8 +1861,6 @@ pub async fn latest_table_rows(db: &LocalDb) -> DbResult<Option<TableRowCounts>>
         }))
 }
 
-/// The newest calibrated bytes per history event row and when it was
-/// measured: the constant the hot budget estimates an execution's history by.
 pub async fn latest_bytes_per_event_row(db: &LocalDb) -> DbResult<Option<(f64, i64)>> {
     if !table_exists(db, "storage_census").await? {
         return Ok(None);
