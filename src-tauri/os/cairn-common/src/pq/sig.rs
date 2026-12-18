@@ -1,16 +1,6 @@
-//! ML-DSA-65 and Ed25519 signatures, through aws-lc-rs.
-//!
-//! aws-lc-rs signs and verifies pure ML-DSA with an **empty context string**
-//! only; its API takes none. Every Cairn format that needs separation between
-//! purposes carries it in the signed message's domain tag instead (see
-//! [`super::keyset::Purpose::domain`]), which is the same separation FIPS 204's
-//! context provides, since the context is itself prefix bytes of the message
-//! ML-DSA signs.
-
 use aws_lc_rs::signature::{self, KeyPair, UnparsedPublicKey, VerificationAlgorithm};
 use zeroize::Zeroizing;
 
-/// A signature algorithm a Cairn keyset can bind a key to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SigAlg {
     Ed25519,
@@ -20,7 +10,6 @@ pub enum SigAlg {
 impl SigAlg {
     pub const ALL: [SigAlg; 2] = [SigAlg::Ed25519, SigAlg::MlDsa65];
 
-    /// The name carried in a signature entry's `alg` field.
     pub const fn name(self) -> &'static str {
         match self {
             SigAlg::Ed25519 => "Ed25519",
@@ -86,7 +75,6 @@ pub enum SigError {
     Random,
 }
 
-/// Verify `signature` over `message` under a raw `public_key`.
 pub fn verify(
     alg: SigAlg,
     public_key: &[u8],
@@ -112,19 +100,15 @@ pub fn verify(
         .map_err(|_| SigError::Invalid { alg })
 }
 
-/// Both algorithms derive their key pair from a 32-byte seed (FIPS 204's ξ for
-/// ML-DSA, RFC 8032's secret key for Ed25519), so a secret key is stored as
-/// its seed and nothing else.
+// WHY: Both algorithms expand 32-byte seeds, so the stored secret needs no expanded private key.
 pub const SEED_LEN: usize = 32;
 
-/// A fresh signing seed from the system random source.
 pub fn generate_seed() -> Result<Zeroizing<[u8; SEED_LEN]>, SigError> {
     let mut seed = Zeroizing::new([0_u8; SEED_LEN]);
     aws_lc_rs::rand::fill(seed.as_mut()).map_err(|_| SigError::Random)?;
     Ok(seed)
 }
 
-/// A private key able to sign, constructed from its seed.
 pub struct SigningKey {
     inner: Inner,
 }
@@ -166,8 +150,7 @@ impl SigningKey {
         }
     }
 
-    /// Sign `message`. ML-DSA signing is hedged (randomized), so two
-    /// signatures over one message differ and both verify.
+    // WHY: Hedged ML-DSA signatures are randomized; repeated signing need not reproduce bytes.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SigError> {
         match &self.inner {
             Inner::Ed25519(pair) => Ok(pair.sign(message).as_ref().to_vec()),
@@ -188,9 +171,6 @@ impl SigningKey {
 mod tests {
     use super::*;
 
-    /// `fixtures/pq/ml-dsa-65-acvp.json`: the FIPS 204 ACVP cases aws-lc-rs
-    /// can express (key generation from a seed, and the pure external
-    /// interface with an empty context).
     fn acvp() -> serde_json::Value {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -268,7 +248,6 @@ mod tests {
                 verify(alg, &public_key, b"cairm", &signature),
                 Err(SigError::Invalid { alg })
             );
-            // The same seed is the same key.
             let again = SigningKey::from_seed(alg, seed.as_ref()).unwrap();
             assert_eq!(again.public_key(), public_key);
         }

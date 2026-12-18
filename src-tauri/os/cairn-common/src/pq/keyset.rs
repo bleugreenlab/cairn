@@ -1,28 +1,12 @@
-//! Release signatures: the signed message, the compiled keyset's shape, and the
-//! one verification policy every consumer applies.
-//!
-//! A signature covers
-//! `domain ‖ target ‖ 0x00 ‖ version ‖ 0x00 ‖ SHA-512(artifact)`, where the
-//! domain tag names the purpose. Binding the target and version refuses a
-//! signature replayed onto another platform or an older release; the domain
-//! refuses one replayed across purposes. The keyset adds the second
-//! separation: every key id (`kid`) is bound to one algorithm and one purpose,
-//! and the algorithm is the keyset's, never the signature entry's.
-
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 
 use super::sig::{self, SigAlg, SigError};
 
-/// What a key may sign. A key never verifies for another purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Purpose {
-    /// A desktop update announced in `latest.json`. Signed by the desktop
-    /// release's combine leg alone, on the Linux release publisher account.
     Release,
-    /// An executor, CLI and sidecar distribution manifest, published
-    /// unattended on qualifying pushes, so it holds a separate key.
     ExecutorManifest,
 }
 
@@ -40,8 +24,7 @@ impl Purpose {
         Self::ALL.into_iter().find(|purpose| purpose.name() == name)
     }
 
-    /// The signed message's leading bytes. They carry the purpose separation
-    /// an ML-DSA context string would, which aws-lc-rs does not expose.
+    // WHY: aws-lc-rs only supports an empty ML-DSA context, so the message prefix separates purposes.
     pub const fn domain(self) -> &'static [u8] {
         match self {
             Purpose::Release => b"cairn.release.v1\0",
@@ -49,11 +32,7 @@ impl Purpose {
         }
     }
 
-    /// The algorithms this keyset must vouch for. A desktop update's Ed25519
-    /// half is its minisign signature, which tauri-plugin-updater verifies
-    /// against `tauri.conf.json`'s key, so the keyset holds only its ML-DSA
-    /// half. An executor manifest has no other verifier, so both halves are
-    /// the keyset's.
+    // WHY: Tauri verifies the desktop's classical minisign half separately; executor manifests have no other verifier.
     pub const fn required(self) -> &'static [SigAlg] {
         match self {
             Purpose::Release => &[SigAlg::MlDsa65],
@@ -68,13 +47,11 @@ impl std::fmt::Display for Purpose {
     }
 }
 
-/// One compiled-in trusted key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustedKey {
     pub kid: &'static str,
     pub alg: SigAlg,
     pub purpose: Purpose,
-    /// Standard base64 of the raw public key.
     pub public_key: &'static str,
 }
 
@@ -86,18 +63,13 @@ impl TrustedKey {
     }
 }
 
-/// One signature as a document carries it: `{"alg","kid","sig"}`, the shape of
-/// a `latest.json` platform entry's `cairnSignatures` and of a manifest's
-/// detached `.sig.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignatureEntry {
     pub alg: String,
     pub kid: String,
-    /// Standard base64 of the signature.
     pub sig: String,
 }
 
-/// What a signature binds: one artifact, for one target, at one version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject {
     pub target: String,
@@ -114,8 +86,6 @@ impl Subject {
         }
     }
 
-    /// The bytes a key signs for `purpose`. A target or version that is empty
-    /// or holds a NUL is refused, because NUL is the field separator.
     pub fn message(&self, purpose: Purpose) -> Result<Vec<u8>, Refusal> {
         for (field, value) in [("target", &self.target), ("version", &self.version)] {
             if value.is_empty() || value.contains('\0') {
@@ -135,8 +105,6 @@ impl Subject {
     }
 }
 
-/// Why a signed document was refused. Each variant is a reason a person can
-/// act on; none is retried into acceptance.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("the {field} a release signature binds must be non-empty and hold no NUL byte")]
@@ -183,22 +151,12 @@ fn unknown_suffix(unknown: &[String]) -> String {
     }
 }
 
-/// The keys that vouched for a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     pub kids: Vec<&'static str>,
 }
 
-/// The policy, the same for every consumer:
-///
-/// - an entry whose kid the keyset does not hold is skipped, so a document
-///   signed by both the current key and its successor still verifies on a
-///   build that knows only one of them;
-/// - an entry from a trusted kid must be for this purpose, claim the kid's own
-///   algorithm, and verify, or the whole document is refused: a bad signature
-///   from a trusted key is evidence of tampering, not noise;
-/// - every algorithm [`Purpose::required`] names needs at least one valid
-///   signature (AND, never OR).
+// WHY: Skip unknown kids for overlapping key rotation, but refuse an invalid signature from a trusted kid even if another signature verifies.
 pub fn verify(
     keys: &[TrustedKey],
     purpose: Purpose,
@@ -257,12 +215,8 @@ pub fn verify(
     Ok(Verified { kids })
 }
 
-/// The field of a `latest.json` platform entry that carries its Cairn
-/// signatures, beside the plugin's own minisign `signature`.
 pub const LATEST_JSON_FIELD: &str = "cairnSignatures";
 
-/// The Cairn signatures a `latest.json` platform entry carries. An entry
-/// without the field carries none, which [`verify`] refuses as missing.
 pub fn latest_json_signatures(entry: &serde_json::Value) -> Result<Vec<SignatureEntry>, Refusal> {
     match entry.get(LATEST_JSON_FIELD) {
         None => Ok(Vec::new()),
@@ -274,13 +228,9 @@ pub fn latest_json_signatures(entry: &serde_json::Value) -> Result<Vec<Signature
     }
 }
 
-/// The `format` of a detached signature document.
 pub const DETACHED_FORMAT: &str = "cairn-detached-signature-v1";
 
-/// A detached signature document (`<artifact>.sig.json`), the shape an
-/// executor manifest's signatures travel in. Its target and version say what
-/// the signer meant; the verifier still binds the target and version it
-/// expected, so a document copied beside another artifact is refused.
+// WHY: Bind to the caller's expected target and version, not merely the sidecar's claims.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DetachedSignatures {
@@ -291,8 +241,6 @@ pub struct DetachedSignatures {
     pub signatures: Vec<SignatureEntry>,
 }
 
-/// Verify `artifact` against its detached signature document, as `purpose`,
-/// for the target and version the caller expected.
 pub fn verify_detached(
     keys: &[TrustedKey],
     purpose: Purpose,
@@ -333,7 +281,6 @@ pub fn verify_detached(
     )
 }
 
-/// Sign `subject` for `purpose` with `key`, as the entry a document carries.
 pub fn sign(
     key: &sig::SigningKey,
     kid: &str,
@@ -362,8 +309,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::pq::sig::SigningKey;
 
-    /// A throwaway key, leaked so a test keyset can be `'static` like the
-    /// compiled one.
     pub(crate) fn test_key(
         kid: &'static str,
         alg: SigAlg,
@@ -476,7 +421,6 @@ pub(crate) mod tests {
         let (executor, executor_key) = test_key("x-pq", SigAlg::MlDsa65, Purpose::ExecutorManifest);
         let (release, release_key) = test_key("r-pq", SigAlg::MlDsa65, Purpose::Release);
         let keys = [release_key, executor_key];
-        // Signed as an executor manifest, presented as a release.
         let entry = sign(&executor, "x-pq", Purpose::ExecutorManifest, &subject()).unwrap();
         assert!(matches!(
             verify(&keys, Purpose::Release, &subject(), &[entry]),
@@ -486,14 +430,11 @@ pub(crate) mod tests {
                 ..
             })
         ));
-        // The executor key signing the release's own message is refused by
-        // the keyset binding, even though the bytes would verify.
         let forged = sign(&executor, "x-pq", Purpose::Release, &subject()).unwrap();
         assert!(matches!(
             verify(&keys, Purpose::Release, &subject(), &[forged]),
             Err(Refusal::WrongPurpose { .. })
         ));
-        // And the release key cannot vouch for a manifest.
         let entry = sign(&release, "r-pq", Purpose::ExecutorManifest, &subject()).unwrap();
         assert!(matches!(
             verify(&keys, Purpose::ExecutorManifest, &subject(), &[entry]),

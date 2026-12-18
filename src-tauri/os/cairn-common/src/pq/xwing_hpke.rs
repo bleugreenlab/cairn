@@ -1,19 +1,3 @@
-//! HPKE (RFC 9180) base mode, single-shot, over the X-Wing KEM: hybrid key
-//! agreement for sealing a message to a recipient's long-lived public key.
-//!
-//! - KEM: X-Wing (ML-KEM-768 + X25519, SHA3-256 combiner, draft-06), HPKE
-//!   KEM id `0x647a`. X-Wing is HPKE's KEM directly: its 32-byte output is
-//!   the HPKE `shared_secret`, its 1,120-byte ciphertext is `enc`.
-//! - KDF: HKDF-SHA256. AEAD: ChaCha20-Poly1305.
-//!
-//! A recipient's private key is the 32-byte X-Wing seed. Decapsulation refuses
-//! a ciphertext whose X25519 share is non-contributory (an all-zero shared
-//! secret), which is what the TypeScript twin (`api/src/lib/pq/xwing-hpke.ts`,
-//! on noble) does, so neither side opens what the other refuses.
-//!
-//! The relay's `sealed-v3` bodies (`cairn-core` `ingress::seal`) are the first
-//! user; the companion protocol's `Sealed` frame reuses this module when built.
-
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Nonce,
@@ -33,10 +17,8 @@ pub const CHACHA20POLY1305_AEAD_ID: u16 = 0x0003;
 pub const SEED_BYTES: usize = 32;
 pub const PUBLIC_KEY_BYTES: usize = x_wing::ENCAPSULATION_KEY_SIZE;
 pub const ENC_BYTES: usize = x_wing::CIPHERTEXT_SIZE;
-/// Encapsulation randomness: 32 bytes for ML-KEM, then 32 for X25519.
 pub const ENCAPSULATION_RANDOMNESS_BYTES: usize = x_wing::ENCAPSULATION_RANDOMNESS_SIZE;
 pub const KEY_ID_BYTES: usize = 8;
-/// The ChaCha20-Poly1305 tag every ciphertext ends with.
 pub const TAG_BYTES: usize = 16;
 
 const MODE_BASE: u8 = 0x00;
@@ -55,8 +37,6 @@ pub enum HpkeError {
     Open,
 }
 
-/// `"HPKE" || kem_id || kdf_id || aead_id`, for HKDF-SHA256 and
-/// ChaCha20-Poly1305.
 fn suite_id(kem_id: u16) -> [u8; 10] {
     let mut id = *b"HPKE\0\0\0\0\0\0";
     id[4..6].copy_from_slice(&kem_id.to_be_bytes());
@@ -90,10 +70,7 @@ fn labeled_expand<const L: usize>(
     out
 }
 
-/// The base-mode key schedule (RFC 9180 section 5.1, no PSK): the AEAD key and
-/// base nonce. `kem_id` is a parameter only so RFC 9180 A.2 (DHKEM X25519, id
-/// `0x0020`) can be checked with its shared secret injected; sealing always
-/// uses [`XWING_KEM_ID`].
+// WHY: The KEM id is injectable for the RFC 9180 A.2 DHKEM vector; production sealing uses X-Wing.
 pub fn key_schedule_base(
     kem_id: u16,
     shared_secret: &[u8],
@@ -113,9 +90,7 @@ pub fn key_schedule_base(
     )
 }
 
-/// Move the KEM's shared secret into memory that is wiped on drop, wiping the
-/// original. Copying through a slice keeps this independent of whether the
-/// crate's array type implements `Zeroize` itself.
+// WHY: Copy through a slice so wiping does not depend on the KEM array type implementing Zeroize.
 fn wiped_on_drop(mut shared_secret: x_wing::SharedKey) -> Zeroizing<[u8; 32]> {
     let mut kept = Zeroizing::new([0u8; 32]);
     kept.copy_from_slice(&shared_secret);
@@ -123,7 +98,6 @@ fn wiped_on_drop(mut shared_secret: x_wing::SharedKey) -> Zeroizing<[u8; 32]> {
     kept
 }
 
-/// The X-Wing public key a 32-byte seed expands to.
 pub fn public_key(seed: &[u8; SEED_BYTES]) -> [u8; PUBLIC_KEY_BYTES] {
     DecapsulationKey::from(*seed)
         .encapsulation_key()
@@ -131,7 +105,6 @@ pub fn public_key(seed: &[u8; SEED_BYTES]) -> [u8; PUBLIC_KEY_BYTES] {
         .into()
 }
 
-/// A key id: the first eight bytes of SHA-256 of the public key.
 pub fn key_id(public_key: &[u8]) -> [u8; KEY_ID_BYTES] {
     let digest = Sha256::digest(public_key);
     let mut id = [0u8; KEY_ID_BYTES];
@@ -139,9 +112,7 @@ pub fn key_id(public_key: &[u8]) -> [u8; KEY_ID_BYTES] {
     id
 }
 
-/// Seal `plaintext` to an X-Wing public key, returning `(enc, ciphertext)`.
-/// `randomness` must be fresh uniform bytes for every seal; it is a parameter
-/// so the shared fixtures can be reproduced.
+// WHY: Inject fresh uniform randomness in production; explicit input lets both languages reproduce the shared fixtures.
 pub fn seal_base(
     public_key: &[u8],
     info: &[u8],
@@ -166,7 +137,6 @@ pub fn seal_base(
     Ok((enc.to_vec(), ciphertext))
 }
 
-/// Open a [`seal_base`] result with the recipient's seed.
 pub fn open_base(
     seed: &[u8; SEED_BYTES],
     enc: &[u8],
@@ -277,9 +247,6 @@ mod tests {
         );
     }
 
-    /// The shared must-refuse vectors: a ciphertext whose X25519 share is a
-    /// low-order point yields an all-zero X25519 secret and is refused at
-    /// decapsulation. The TypeScript side runs the same file.
     #[test]
     fn every_low_order_x25519_share_is_refused() {
         let base = &fixture("xwing-draft-06.json")["vectors"][0];

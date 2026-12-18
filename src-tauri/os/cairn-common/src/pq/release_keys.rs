@@ -1,19 +1,6 @@
-//! The keys Cairn trusts to sign its own releases, compiled into every build
-//! that verifies one (`docs/security/post-quantum.md`, rule 4). The desktop
-//! updater, the orchestrator's executor-manifest check and `cairn-release-sign
-//! verify` all read this one list.
-//!
-//! Each purpose rotates on its own: a successor key is appended here and ships
-//! in a release signed by the current key, and only a later release is signed
-//! by the successor. The ceremony, and where each secret is held, is "Release
-//! signing keys" in `docs/releases.md`.
-
 use super::keyset::{Purpose, TrustedKey};
 use super::sig::SigAlg;
 
-// Retired ids, never to be reused. Neither key ever signed anything:
-// cairn-release-pq-1 was generated where agent batches could read its secret,
-// and cairn-release-pq-2's secret was never backed up.
 pub const KEYS: &[TrustedKey] = &[
     TrustedKey {
         kid: "cairn-release-pq-3",
@@ -23,7 +10,6 @@ pub const KEYS: &[TrustedKey] = &[
     },
 ];
 
-/// The compiled keyset, narrowed to one purpose.
 pub fn for_purpose(purpose: Purpose) -> impl Iterator<Item = &'static TrustedKey> {
     KEYS.iter().filter(move |key| key.purpose == purpose)
 }
@@ -46,9 +32,6 @@ mod tests {
         }
     }
 
-    /// A desktop build without a release ML-DSA key would refuse every update,
-    /// and the release gate (`cairn-release-sign verify-release`) would refuse
-    /// to publish one signed by a key missing here.
     #[test]
     fn the_release_purpose_has_an_ml_dsa_key() {
         assert!(

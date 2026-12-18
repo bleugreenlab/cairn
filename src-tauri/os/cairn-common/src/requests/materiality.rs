@@ -1,25 +1,3 @@
-//! Which differences between the facts a card showed and the facts standing at
-//! the press matter, and how. One ruling serves every consumer: whether a
-//! recomputation republishes, whether an acceptance binds to current facts or
-//! answers `changed`, the line that says what changed, and the signed material
-//! projection ([`project`]). One walk reaches every fact, and both [`compare`]
-//! and [`project`] are sinks of that walk, so the two can never disagree about
-//! which fact a field is. Every typed facts record is destructured with no
-//! `..`, so a new field fails to compile until it has a ruling; a JSON
-//! document key nobody ruled on is [`FactField::UnknownField`], which is
-//! material and which no projection will sign.
-//!
-//! The same table rules an acceptance a runner restart interrupted before any
-//! machine was sent its act (tenet 1512): the facts it bound are compared
-//! with the facts measured in the new boot exactly as a card's are at the
-//! press, and [`carries_after_acceptance`] and [`method_permits_carry`] add
-//! the two rulings the press does not need.
-//!
-//! A label a phone screen presents as the approved act (the machine's display
-//! name, for one) must be inside whatever material projection the phone
-//! signs, or be shown there as visibly unsigned context: a signed kind must
-//! not inherit a printed label as if the signature covered it.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -36,31 +14,17 @@ use crate::approvals::put_text;
 use crate::identity::{IdentityValidationError, SignedCoverage, SignedDigest};
 use crate::secret_slot::SecretSlotFacts;
 
-/// What a difference does to an acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Class {
-    /// Part of the request's frozen target: a difference is an integrity
-    /// failure, refused.
     Frozen,
-    /// No later press can make the request acceptable.
     Unacceptable,
-    /// The operator must read it again before accepting.
     Material,
-    /// A label the card prints; accepted, bound to current facts.
     Printed,
-    /// Neither printed nor authorised; accepted, bound to current facts, and
-    /// never a reason to publish a facts version.
     Immaterial,
 }
 
 impl Class {
-    /// Whether the signed material projection covers facts of this class: what
-    /// the operator authorises, and what makes the act unacceptable. A label
-    /// (`Printed`) or an unprinted witness (`Immaterial`) is left out, so a
-    /// difference in those alone leaves the signed bytes identical. The printed
-    /// confinement (credential floor, interpreter, sandbox mode) is `Material`,
-    /// so it is signed by this rule, not by an exception.
     pub const fn signed(self) -> bool {
         match self {
             Class::Frozen | Class::Unacceptable | Class::Material => true,
@@ -69,17 +33,12 @@ impl Class {
     }
 }
 
-/// One fact a card's facts carry, named by what it means to the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FactField {
-    /// Whether the request can be accepted at all, and why not.
     Availability,
-    /// A document key no ruling names.
     UnknownField,
-    /// Who is asking: the cohort's revision moved.
     Requesters,
-    // fenced_command
     FrozenAct,
     ExecutorDevice,
     CredentialFloor,
@@ -95,7 +54,6 @@ pub enum FactField {
     Consequence,
     ScratchHead,
     ReadAlternative,
-    // lift_drain
     DrainTarget,
     DrainGeneration,
     DrainOwners,
@@ -103,7 +61,6 @@ pub enum FactField {
     DrainOwnerGenerations,
     DrainOwnerDetail,
     ExecutorUri,
-    // rebuild
     CandidateCommit,
     RequiredCommits,
     RunningBuild,
@@ -117,13 +74,11 @@ pub enum FactField {
     ExpectedDuration,
     ObservedAt,
     Readiness,
-    // secret_slot
     SlotSpec,
     SlotPresence,
     SlotMcp,
     SlotNextGeneration,
     SlotSuggestedImport,
-    // upstream_contribution
     ContributionTarget,
     ContributionTip,
     ContributionHead,
@@ -132,11 +87,8 @@ pub enum FactField {
     ContributionUpstream,
     ContributionNotice,
     ContributionReview,
-    // create_thread
     ThreadAct,
-    // grant
     GrantAct,
-    // create_bucket
     BucketAct,
     SettingsTarget,
     SettingsValue,
@@ -150,7 +102,6 @@ pub enum FactField {
 }
 
 impl FactField {
-    /// Every field, in declaration order.
     pub const ALL: [FactField; 63] = [
         FactField::Availability,
         FactField::UnknownField,
@@ -217,60 +168,35 @@ impl FactField {
         FactField::SettingsRevision,
     ];
 
-    /// The ruling. Exhaustive, so a new field has none until one is written.
     pub const fn class(self) -> Class {
         use FactField::*;
         match self {
-            // A secret slot's suggested import is part of the requester's
-            // frozen target (`secret_slot::TARGET_KEYS`): the card prints its
-            // path, and it comes from an untrusted requester, so a difference
-            // can only be an integrity failure, never a rebind.
-            // A requested thread is its frozen act: name, parent, charter and
-            // options, all from the requester.
-            // A grant is its frozen act: label, holder, lifetime, machine,
-            // every resolved reach and its widening, all resolved at filing.
-            // A requested bucket is its frozen act: thread, name, quota,
-            // retention, sensitivity and the requester's attribution.
+            // WHY: The suggested import path comes from the requester and is part of the frozen target, not a value the operator can rebind.
             FrozenAct | DrainTarget | SlotSuggestedImport | ThreadAct | GrantAct | BucketAct => {
                 Class::Frozen
             }
-            // Which act on which PR and which ref on origin: fixed by the
-            // filing job, never by facts.
             ContributionTarget | SettingsTarget | SettingsProposer => Class::Frozen,
             SettingsValue | SettingsFromDigest | SettingsSummary | SettingsOperatorEdit
             | SettingsFloor | SettingsRevision => Class::Material,
             SettingsRationale => Class::Immaterial,
-            // Origin's tip moving (a hand push), the head to be pushed moving,
-            // or the PR's state, base or head repository changing: the
-            // operator must read the card again.
             ContributionTip | ContributionHead | ContributionPr => Class::Material,
-            // Derived from the material heads, or shown and not bound.
             ContributionCommits | ContributionUpstream | ContributionNotice => Class::Printed,
-            // The review approving the head is shown, not bound: the head it
-            // approves is `ContributionHead`, and the approval gate itself
-            // runs again at acceptance and at claim, so a withdrawn approval
-            // refuses there rather than re-asking here.
+            // WHY: The approval gate checks the review again at acceptance and claim; the signed head does not bind the review row.
             ContributionReview => Class::Printed,
-            // The act is frozen to the device, so a second press cannot help.
+            // WHY: The act is frozen to the device, so another press cannot make it acceptable.
             ExecutorDevice => Class::Unacceptable,
             Availability | UnknownField | CredentialFloor | Interpreter | SandboxMode => {
                 Class::Material
             }
-            // The owner being lifted, and whether lifting it returns the
-            // machine to work.
             DrainGeneration | DrainOwners => Class::Material,
             CandidateCommit | RequiredCommits | RunningBuild | SourceProject | CompileStatus
             | SigningIdentity | CheckWorse => Class::Material,
             SlotSpec | SlotPresence | SlotMcp => Class::Material,
             ExecutorName | ExecutorOs | Consequence | ExecutorUri | DrainOwnerDetail
             | CheckBetter | CommitsSinceRunning | Readiness => Class::Printed,
-            // Not printed: they identify a re-measurement, a reconnect or the
-            // scratch the card cannot show. The claim still requires the
-            // accepted values to stand.
+            // WHY: Even unprinted witnesses must still stand at claim under the accepted binding.
             ConnectionGeneration | ExecutorBuild | BootGeneration | FloorFingerprint
             | FloorMeasuredAt | ScratchHead => Class::Immaterial,
-            // A pointer to a read, derived from the frozen command; the card
-            // never prints it and the operator never accepts it.
             ReadAlternative => Class::Immaterial,
             Requesters
             | DrainMachineRevision
@@ -282,7 +208,6 @@ impl FactField {
         }
     }
 
-    /// How the operator reads the field's name.
     pub const fn label(self) -> &'static str {
         use FactField::*;
         match self {
@@ -353,7 +278,6 @@ impl FactField {
     }
 }
 
-/// One difference between what a card showed and what stands now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactChange {
     pub field: FactField,
@@ -362,31 +286,21 @@ pub struct FactChange {
     pub to: String,
 }
 
-/// The facts a card showed: a stored facts version.
 #[derive(Debug, Clone, Copy)]
 pub struct Shown<'a> {
     pub facts: &'a ActorFacts,
-    /// Why the card was unacceptable when it was shown, if it was.
     pub unavailable: Option<&'a str>,
     pub revision: i64,
 }
 
-/// The facts standing now. When they cannot be read, `facts` is the last
-/// available document and `unavailable` says why.
 #[derive(Debug, Clone, Copy)]
 pub struct Current<'a> {
     pub facts: &'a ActorFacts,
     pub unavailable: Option<&'a str>,
     pub revision: i64,
-    /// Commits the active requesters require that the current candidate does
-    /// not contain (rebuild only; empty otherwise).
     pub uncovered_commits: &'a [String],
 }
 
-/// What the one walk over a card's facts reports to. Every fact it reaches
-/// arrives once, named by its ruling and by its place in the facts (`key`), as
-/// shown and as standing now. [`compare`] keeps the differences; [`project`]
-/// walks one set of facts against itself and encodes what the ruling signs.
 trait Walk {
     fn typed<T: PartialEq + Serialize>(
         &mut self,
@@ -396,7 +310,6 @@ trait Walk {
         current: &T,
     );
     fn json(&mut self, field: FactField, key: &str, shown: Option<&Value>, current: Option<&Value>);
-    /// A fact the walk renders itself, in the words the change line uses.
     fn text(&mut self, field: FactField, key: &str, shown: String, current: String);
 }
 
@@ -438,8 +351,6 @@ impl Walk for Diff {
     }
 }
 
-/// A value as the card prints it: its JSON form, with strings bare and an
-/// absent value named, never Rust's debug rendering.
 fn show<T: Serialize>(value: &T) -> String {
     text(serde_json::to_value(value).ok().as_ref())
 }
@@ -452,7 +363,6 @@ fn text(value: Option<&Value>) -> String {
     }
 }
 
-/// Every difference between `shown` and `current`, classed.
 pub fn compare(kind: RequestKind, shown: &Shown<'_>, current: &Current<'_>) -> Vec<FactChange> {
     let mut diff = Diff(Vec::new());
     walk(&mut diff, kind, shown, current);
@@ -543,9 +453,7 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         (Some(from), Some(to)) => fenced_acceptance(w, from, to),
         (from, to) => w.typed(FactField::FrozenAct, "fenced_command", from, to),
     }
-    // Absent on both sides, the field adds nothing to the walk, so every other
-    // kind projects to the bytes it did before this field existed and the
-    // signatures already given over those projections still verify.
+    // WHY: Omit the field when absent on both sides to keep other kinds' existing signed projections valid.
     match (upstream_contribution, &current.upstream_contribution) {
         (None, None) => {}
         (Some(from), Some(to)) => contribution_acceptance(w, from, to),
@@ -639,8 +547,6 @@ fn settings_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     );
 }
 
-/// A requested bucket's card is its frozen act, so any difference at all is
-/// an integrity failure.
 fn bucket_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (Ok(from), Ok(to)) = (
         super::CreateBucketFacts::deserialize(shown),
@@ -657,7 +563,6 @@ fn bucket_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     w.typed(FactField::BucketAct, "document.act", &from.act, &to.act);
 }
 
-/// A grant's card is its frozen act; the lines it prints derive from it.
 fn grant_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (Ok(from), Ok(to)) = (
         super::GrantFacts::deserialize(shown),
@@ -675,7 +580,6 @@ fn grant_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     w.typed(FactField::GrantAct, "document.act", act, &to.act);
 }
 
-/// The target generation is the act: a different one is a different upgrade.
 fn search_upgrade_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (Ok(from), Ok(to)) = (
         super::SearchUpgradeFacts::deserialize(shown),
@@ -777,9 +681,6 @@ fn contribution_acceptance<W: Walk>(
     );
 }
 
-/// An `upstream_contribution` card's document. What the act binds is typed on
-/// [`ActorFacts::upstream_contribution`]; the document carries what the card
-/// shows about it.
 fn contribution_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (from, to) = (object(shown), object(current));
     for key in keys(&from, &to) {
@@ -803,9 +704,6 @@ fn contribution_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     }
 }
 
-/// A requested thread's card is its frozen act, so any difference at all is
-/// an integrity failure; whether the act can still be performed is the
-/// availability the walk compares first.
 fn thread_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (Ok(from), Ok(to)) = (
         super::CreateThreadFacts::deserialize(shown),
@@ -919,8 +817,6 @@ fn frozen_act<W: Walk>(w: &mut W, shown: &FencedCommandAct, current: &FencedComm
     w.typed(field, &key("sandbox"), sandbox, &current.sandbox);
 }
 
-/// The document keys [`FencedCommandFacts`] reads, by level. Serde drops any
-/// other key silently, so [`unruled_keys`] names it instead.
 const FENCED_DOCUMENT_KEYS: [&str; 12] = [
     "alone",
     "readAlternative",
@@ -1073,8 +969,6 @@ fn fenced_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
         consequence,
         &now.consequence,
     );
-    // Derived from the frozen command, the machine's name and the timeout,
-    // so it can only move with them: printed, like the consequence.
     w.typed(FactField::Consequence, "document.alone", alone, &now.alone);
     w.typed(
         FactField::ReadAlternative,
@@ -1125,7 +1019,6 @@ fn drain_acceptance<W: Walk>(w: &mut W, shown: &DrainAcceptance, current: &Drain
     );
 }
 
-/// The keys of a JSON object, or none for anything else.
 fn object(value: &Value) -> BTreeMap<&str, &Value> {
     value
         .as_object()
@@ -1140,10 +1033,7 @@ fn keys<'a>(
     shown.keys().chain(current.keys()).copied().collect()
 }
 
-/// Reports, as [`FactField::UnknownField`], every key of either object that
-/// the typed record read beside it does not name. Serde drops such a key
-/// silently, so without this a fact nobody ruled on would neither re-ask nor
-/// stop a projection.
+// WHY: Serde drops unnamed document keys, so the raw walk must report them before either comparison or signing.
 fn unruled_keys<W: Walk>(w: &mut W, at: &str, shown: &Value, current: &Value, ruled: &[&str]) {
     let (from, to) = (object(shown), object(current));
     for key in keys(&from, &to) {
@@ -1228,8 +1118,7 @@ fn drain_owners<W: Walk>(w: &mut W, shown: Option<&Value>, current: Option<&Valu
         for key in keys(&ra, &rb) {
             let field = match key {
                 "owner" => continue,
-                // The operator's own generation is ruled through the drain
-                // acceptance beside the document.
+                // WHY: The drain acceptance beside the document rules on the operator's own generation.
                 "generation" if owner == "operator" => FactField::DrainGeneration,
                 "generation" => FactField::DrainOwnerGenerations,
                 "reason" | "provenance" => FactField::DrainOwnerDetail,
@@ -1308,10 +1197,7 @@ fn checks<W: Walk>(w: &mut W, shown: Option<&Value>, current: Option<&Value>) {
         let verdict =
             |row: Option<&Value>| row.map_or("absent".to_string(), |r| text(r.get("verdict")));
         let (va, vb) = (verdict(a), verdict(b));
-        // Only a verdict that is now `passed` is better and printed; every
-        // other verdict (failed, pending, or a check appearing failing or
-        // vanishing) is worse and re-asks. So a projection signs exactly the
-        // checks that are not passing.
+        // WHY: A passing verdict is an improvement and unsigned; a disappearing or newly failing check requires another press.
         let field = if vb == "passed" {
             FactField::CheckBetter
         } else {
@@ -1367,13 +1253,11 @@ fn compile<W: Walk>(w: &mut W, shown: Option<&Value>, current: Option<&Value>) {
         Some(&va),
         Some(&vb),
     );
-    // With the verdicts unchanged, anything else that moved is a re-run.
     if va == vb {
         w.json(FactField::CheckRun, "document.compile", shown, current);
     }
 }
 
-/// The document keys [`SecretSlotFacts`] reads.
 const SLOT_DOCUMENT_KEYS: [&str; 7] = [
     "spec",
     "suggestedImport",
@@ -1434,7 +1318,6 @@ fn slot_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
         state(*replace),
         state(to.replace),
     );
-    // A value appearing or vanishing is said once, above.
     if replace == &to.replace {
         w.typed(
             FactField::SlotPresence,
@@ -1460,32 +1343,18 @@ fn slot_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     }
 }
 
-/// Whether these changes are worth a facts version: anything the card prints
-/// or the operator authorises.
 pub fn needs_republish(changes: &[FactChange]) -> bool {
     changes
         .iter()
         .any(|change| change.class != Class::Immaterial)
 }
 
-/// Whether an acceptance must be asked again before it binds.
 pub fn needs_reask(changes: &[FactChange]) -> bool {
     changes
         .iter()
         .any(|change| matches!(change.class, Class::Material | Class::Unacceptable))
 }
 
-/// What an acceptance interrupted by a runner restart needs beyond the
-/// press's own rulings before the runner may carry it to the facts measured
-/// in the new boot. The caller has already refused a `Frozen` change and
-/// re-asked on [`needs_reask`]; what is left is the `$TMPDIR` the act runs
-/// with. At the press a scratch write is immaterial because the claim then
-/// requires the bound head to stand; a carry would bind past a write the
-/// operator never saw, so a moved head re-asks.
-///
-/// The credential floor is not exempted for an act filed with no sandbox:
-/// the press requires the floor of every `fenced_command`, so a carry does
-/// too, and is never looser than the press.
 pub fn carries_after_acceptance(kind: RequestKind, changes: &[FactChange]) -> Result<(), String> {
     if kind == RequestKind::FencedCommand
         && changes
@@ -1499,19 +1368,6 @@ pub fn carries_after_acceptance(kind: RequestKind, changes: &[FactChange]) -> Re
     Ok(())
 }
 
-/// Whether the ceremony behind an interrupted acceptance lets the runner bind
-/// it to other facts than the ones it covered. The one gate every carry
-/// passes through, read from what the signature covers
-/// ([`VerificationRecord::signed_act`](crate::identity::VerificationRecord::signed_act))
-/// so a phone approval and a security-key tap answer alike.
-///
-/// A signature covered exactly the facts shown, and a restart always moves
-/// some of them (the executor's boot, at least), so a signed acceptance whose
-/// facts moved at all is asked again, whatever its coverage: a carry is the
-/// runner asserting on the operator's behalf, so it never rebinds a signature
-/// the way the press may when the material projection still matches. A
-/// signing method that recorded no coverage shows nothing about what it
-/// signed and is asked again the same way.
 pub fn method_permits_carry(
     appearance: &crate::identity::AppearanceSnapshot,
     changes: &[FactChange],
@@ -1526,7 +1382,6 @@ pub fn method_permits_carry(
     }
 }
 
-/// The one line that says what changed, for the card and the logs.
 pub fn summary(changes: &[FactChange]) -> String {
     let mut lines = Vec::new();
     for change in changes.iter().filter(|c| c.class != Class::Immaterial) {
@@ -1562,24 +1417,15 @@ pub fn summary(changes: &[FactChange]) -> String {
     lines.join("; ")
 }
 
-/// The material projection version this runner computes. A verification record
-/// stores the version its signature covered beside its proof algorithm, and a
-/// version other than this one is refused, never carried. It changes together
-/// with [`MATERIAL_PROJECTION_DOMAIN_V1`] and only when the bytes change.
+// WHY: Change the projection version and domain together when the signed bytes change.
 pub const MATERIAL_PROJECTION_VERSION: u32 = 1;
 
-/// Opens every projection, in the NUL-terminated form of the phone approval
-/// domains (`approvals`), so these bytes can never be read as another signed
-/// act.
 const MATERIAL_PROJECTION_DOMAIN_V1: &[u8] = b"cairn.request.material_projection.v1\0";
 
 const MAX_CHALLENGE_ID_LEN: usize = 256;
 
-/// Why a projection could not be computed or carried. Each one refuses.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProjectionError {
-    /// A fact no ruling names: it cannot be signed, and leaving it out would
-    /// sign less than the card shows.
     #[error("the card carries a fact no ruling names ({key}), so it cannot be signed")]
     UnruledFact { key: String },
     #[error("the projection's challenge id must be nonblank printable text of at most {MAX_CHALLENGE_ID_LEN} bytes")]
@@ -1590,16 +1436,10 @@ pub enum ProjectionError {
     Unencodable(String),
     #[error("the signature covers material projection version {version}, which this runner does not compute")]
     UnsupportedVersion { version: u32 },
-    /// The signature covers another act encoding (a secret act), which never
-    /// carries an operator request, whatever its version.
     #[error("the signature covers a secret act, not an operator request's material projection")]
     NotAMaterialProjection,
 }
 
-/// The canonical bytes a signed acceptance covers: the act's material facts
-/// under one kind and version domain, and the single-use challenge that makes
-/// them one ceremony's. The phone and the security key sign these bytes (or
-/// their [`Self::digest`]); nothing else encodes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialProjection {
     kind: RequestKind,
@@ -1620,12 +1460,9 @@ impl MaterialProjection {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
-    /// SHA-256 of [`Self::bytes`]: what a security key's client-data hash or
-    /// the phone's digest-form signature covers.
     pub fn digest(&self) -> [u8; 32] {
         Sha256::digest(&self.bytes).into()
     }
-    /// What a signature over these bytes covers, for its verification record.
     pub fn signed(&self) -> Result<SignedDigest, IdentityValidationError> {
         SignedDigest::new(
             SignedCoverage::MaterialProjection {
@@ -1636,24 +1473,6 @@ impl MaterialProjection {
     }
 }
 
-/// The signed material projection of `current` for one challenge.
-///
-/// It is the same walk [`compare`] diffs, so it covers exactly the facts whose
-/// class [`Class::signed`]: the frozen act (device and sandbox included), the
-/// device behind the executor, the floor verdict and the rest of the printed
-/// confinement, the availability sentence, and the commits the candidate lacks.
-/// Labels (`Printed`) and witnesses (`Immaterial`) are left out, so facts that
-/// differ only there project to identical bytes. Any fact no ruling names
-/// refuses the whole projection.
-///
-/// Layout, every length a big-endian `u32` as in `approvals::put_text`: the
-/// domain `cairn.request.material_projection.v1\0`, the kind, the challenge id,
-/// the entry count, then each entry in walk order as its field's wire name, its
-/// key in the facts, and its value. A value is a tag byte and its body: `0`
-/// null, `1` false, `2` true, `3` a number's decimal text, `4` a string, `5` an
-/// array (count, then items), `6` an object (count, then key and value pairs in
-/// byte order of key). No JSON is parsed or emitted, so no serializer's
-/// whitespace or key order reaches the signed bytes.
 pub fn project(
     kind: RequestKind,
     current: &Current<'_>,
@@ -1688,14 +1507,6 @@ pub fn project(
     })
 }
 
-/// Whether a signature over `signed` still covers the facts standing `now`:
-/// it covers a material projection of this runner's version, and `now`
-/// projects under the same challenge to the digest it signed. A signature over
-/// a secret act never carries, by its coverage and not by its version. A label-only difference carries; a
-/// floor, confinement or act difference does not. This is only the
-/// signature's half of a carry: the server's own checks (the scratch head, the
-/// claim-time executor witness) still have to pass, and the acceptance still
-/// binds the facts it settles on itself, never under the key's name.
 pub fn projection_carries(
     signed: &SignedDigest,
     kind: RequestKind,
@@ -1760,8 +1571,6 @@ fn put_value(out: &mut Vec<u8>, value: &Value) -> Result<(), ProjectionError> {
     Ok(())
 }
 
-/// The projection's sink: encodes the current side of every signed fact, and
-/// refuses on the first fact no ruling names.
 #[derive(Default)]
 struct Projector {
     entries: Vec<u8>,
@@ -1841,8 +1650,6 @@ mod tests {
             .expect("every field is listed in ALL")
     }
 
-    /// Exhaustive: a variant added without a place in ALL fails to compile
-    /// here (no ruling yet) or fails the position lookup.
     fn listed(field: FactField) -> bool {
         use FactField::*;
         match field {
@@ -1912,8 +1719,6 @@ mod tests {
         }
     }
 
-    /// The covered read is shown to the filer, never to the operator, so its
-    /// appearing or changing neither republishes the card nor asks again.
     #[test]
     fn a_read_alternative_never_republishes_or_reasks() {
         let shown = fenced(1, "refused", "studio", None);
@@ -2025,8 +1830,6 @@ mod tests {
         }
     }
 
-    /// A newer approval of the same head republishes the card's review row
-    /// without re-asking: the head is what the operator authorises.
     #[test]
     fn a_newer_review_of_the_same_head_is_printed_not_material() {
         let update = |version: i64| ActorFacts {
@@ -2208,7 +2011,6 @@ mod tests {
             needs_republish(&better) && !needs_reask(&better),
             "{better:?}"
         );
-        // A check the card did not show at all is worse unless it passed.
         for appeared in ["failed", "pending"] {
             let changes = run(
                 RequestKind::Rebuild,
@@ -2277,7 +2079,6 @@ mod tests {
         let mut current = shown.clone();
         current.document["somethingNew"] = json!(true);
         assert!(needs_reask(&run(RequestKind::Rebuild, &shown, &current)));
-        // A typed document's reader would drop the key silently; it is named.
         let shown = fenced(1, "refused", "mbp", None);
         let mut current = shown.clone();
         current.document["executor"]["somethingNew"] = json!(true);
@@ -2306,8 +2107,6 @@ mod tests {
     #[test]
     fn labels_witnesses_and_requesters_leave_the_projection_identical() {
         let shown = projected(&fenced(1, "refused", "mbp", Some("h1")));
-        // A rename, a re-measurement with the same verdict, a reconnect and a
-        // scratch write: printed or unprinted, never signed.
         let moved = fenced(2, "refused", "studio", Some("h2"));
         assert_eq!(projected(&moved), shown);
         let joined = Current {
@@ -2383,8 +2182,6 @@ mod tests {
             projected(&shown).digest(),
         )
         .unwrap();
-        // A secret act never carries a request, even at the same version and
-        // over the very digest the request projects to.
         for purpose in [
             SecretActPurpose::Slot,
             SecretActPurpose::Issue,
@@ -2471,8 +2268,7 @@ mod tests {
         assert_eq!(kinds.iter().collect::<BTreeSet<_>>().len(), kinds.len());
     }
 
-    /// The wire contract: the phone and the key sign these exact bytes, so an
-    /// encoding change must change this digest and the version together.
+    // WHY: This digest pins the phone and security-key wire contract; an encoding change also requires a version change.
     #[test]
     fn the_projection_encoding_is_pinned() {
         let projection = projected(&fenced(1, "refused", "mbp", Some("h1")));
@@ -2484,10 +2280,6 @@ mod tests {
         );
     }
 
-    /// The carry gate reads what the signature covers, so a security-key tap
-    /// answers exactly as a phone approval does: any signed acceptance, or a
-    /// signing method that recorded no coverage, is asked again once a restart
-    /// moved a fact, whatever the coverage; only an unsigned one carries.
     #[test]
     fn a_restart_carries_only_an_unsigned_acceptance_past_a_moved_fact() {
         use crate::identity::{
@@ -2553,7 +2345,6 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        // The executor came back in a new connection: the restart moved facts.
         let moved = run(
             RequestKind::FencedCommand,
             &fenced(1, "floor", "mac", None),
