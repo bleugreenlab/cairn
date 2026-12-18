@@ -1,9 +1,3 @@
-//! Desktop voice domain contract.
-//!
-//! This module owns voice intent and the immutable component catalog. Runtime
-//! state is derived from verified managed files; it is never persisted as fact
-//! in `settings.yaml`.
-
 pub use cairn_config::voice::{DictationMode, VoiceModel, VoicePreferences};
 
 mod catalog;
@@ -26,11 +20,6 @@ pub const CHANNELS: u32 = 1;
 pub const CHUNK_ENCODING: &str = "f32le-base64";
 pub const MAX_AUDIO_CHUNK_BYTES: usize = 1024 * 1024;
 
-/// Which kind of work a model preference is about.
-///
-/// Live dictation and file transcription want different things from a model —
-/// one is racing the speaker, the other is not — so they are separate choices
-/// rather than one setting the user has to compromise on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelPurpose {
@@ -74,14 +63,9 @@ pub struct VoiceStatus {
     pub preferred_dictation_model: VoiceModel,
     pub dictation_mode: DictationMode,
     pub input_device_id: Option<String>,
-    /// Why the engine this app needs could not be installed, while it is not.
-    /// Without it a stale engine can only report that it is incompatible, which
-    /// says nothing about whether downloading again can help.
     pub engine_failure: Option<VoiceFailure>,
 }
 
-/// A failed engine install, as the settings surface renders it: `code` is the
-/// stable [`VoiceError::code`] its copy keys on, `message` the error itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceFailure {
@@ -116,13 +100,7 @@ pub struct StreamPartial {
     pub text: String,
 }
 
-/// Every event the webview receives on the `voice-event` channel.
-///
-/// `rename_all` renames the variants; the fields inside them need
-/// `rename_all_fields`, and without it a variant's payload arrives as
-/// `operation_id` while the webview reads `operationId` — an event that is
-/// delivered, parsed, and silently ignored. `Partial` escapes that because its
-/// payload is a struct carrying its own attribute.
+// WHY: Serde's rename_all does not rename enum variant fields; the webview silently ignores snake_case correlation fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     rename_all = "camelCase",
@@ -198,19 +176,13 @@ pub enum VoiceError {
     Transport(String),
     #[error("voice installation failed: {0}")]
     Install(String),
-    /// The release has no engine for this exact app version and target. The
-    /// handshake is exact-version, so no other release's engine can stand in.
     #[error("exact-version voice engine release asset is unavailable: {0}")]
     ReleaseAssetMissing(String),
-    /// The engine identifies as this version's but was built without the
-    /// Parakeet backend, so it cannot load the Realtime model.
     #[error("this voice engine predates the Realtime model, so Cairn will not load Realtime on it; update Cairn to get an engine that includes it. Fast and Accurate still work.")]
     RealtimeUnsupported,
 }
 
 impl VoiceError {
-    /// The stable name a surface keys its copy on; the display text is for
-    /// people and may change.
     pub fn code(&self) -> &'static str {
         match self {
             VoiceError::UnsupportedTarget => "unsupported_target",
@@ -235,9 +207,6 @@ pub type VoiceResult<T> = Result<T, VoiceError>;
 mod tests {
     use super::*;
 
-    /// The webview reduces download events by name and by camelCase field, and
-    /// correlates one download through `operationId`. Renaming any of them stops
-    /// the progress bar silently rather than failing a build.
     #[test]
     fn download_events_serialize_with_the_names_the_webview_reduces() {
         let started = serde_json::to_value(VoiceEvent::DownloadStarted {
@@ -270,8 +239,6 @@ mod tests {
         assert_eq!(finished["operationId"], "op-1");
     }
 
-    /// Dictation matches a live session by `streamId`; a snake_case field here
-    /// means a terminated stream is never noticed and the UI keeps listening.
     #[test]
     fn stream_events_serialize_with_the_names_dictation_matches_on() {
         let terminated = serde_json::to_value(VoiceEvent::StreamTerminated {

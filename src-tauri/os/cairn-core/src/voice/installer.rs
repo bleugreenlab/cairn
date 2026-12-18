@@ -16,18 +16,9 @@ use uuid::Uuid;
 
 const MAX_ENGINE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: u64 = 1024;
-/// Shortest gap between two progress events for one download.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-/// How long a download may go without a byte before it fails. A download has no
-/// overall deadline, since a model is up to a gigabyte on whatever link the
-/// operator has, so this is what ends one whose connection silently stopped.
 const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// One download's observable life. `operation_id` is minted per download and
-/// repeated on every event of that download: the UI latches the id it sees start
-/// while its own request is in flight, so an id that outlived one download (the
-/// component name, say) would let a later background install steer a bar that
-/// belongs to something else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallEvent {
     Started {
@@ -47,13 +38,6 @@ pub enum InstallEvent {
     },
 }
 
-/// Whether a download that has reached `downloaded` bytes should report again.
-///
-/// Chunk granularity is a firehose — a 547 MiB model arrives in tens of
-/// thousands of chunks, and every event crosses a WebSocket to the webview to
-/// move a progress bar a fraction of a pixel. A slow download still reports on
-/// the time step so the bar never looks stalled; a fast one reports on whole
-/// percent steps of a known total.
 fn should_report(
     downloaded: u64,
     last_reported: u64,
@@ -66,7 +50,6 @@ fn should_report(
         })
 }
 
-/// Emits one download's throttled event stream to the installer's sink.
 struct DownloadReporter<'a> {
     events: &'a EventSink,
     operation_id: String,
@@ -106,8 +89,6 @@ impl<'a> DownloadReporter<'a> {
         self.report(downloaded);
     }
 
-    /// Reports the final byte count before finishing, so a bar that was last
-    /// drawn mid-step lands on complete rather than jumping from 99%.
     fn finished(&mut self, downloaded: u64) {
         if self.reported_bytes != downloaded {
             self.report(downloaded);
@@ -138,30 +119,17 @@ pub struct ManagedManifest {
 
 type EventSink = Arc<dyn Fn(InstallEvent) + Send + Sync>;
 
-/// Installs only catalogued components beneath a single managed root.
-///
-/// A per-instance mutex serializes publication so concurrent opt-in requests
-/// cannot race the manifest or replace one another's partial files.
 pub struct ComponentInstaller {
     root: PathBuf,
     release_base: String,
     app_version: String,
-    /// The running runner's content identity, the `buildId` `/api/health`
-    /// answers with. Every self-rebuild of one version publishes an engine under
-    /// the same asset name, so this, not the name, is what ties a handed-off
-    /// engine to the app it was built with.
     build_identity: String,
     client: reqwest::Client,
     stall_timeout: Duration,
     events: EventSink,
-    /// Shared so an engine commit can carry the lock into a task of its own and
-    /// keep it until the commit settles, whoever stops waiting for it.
     install_lock: Arc<Mutex<()>>,
-    /// What each engine build can run, by its sha256. See
-    /// [`ComponentInstaller::engine_capabilities`].
     capabilities: std::sync::Mutex<HashMap<String, EngineCapabilities>>,
-    // Serialize verification with publication/removal, including detached engine
-    // commits, so an in-flight hash cannot restore an invalidated success.
+    // WHY: Serialize verification with publication and removal so an in-flight hash cannot restore invalidated memo state.
     verified: Arc<Mutex<HashMap<PathBuf, VerifiedFile>>>,
     #[cfg(test)]
     verification_hashes: Arc<std::sync::atomic::AtomicUsize>,
@@ -178,8 +146,6 @@ struct VerifiedFile {
     sha256: String,
 }
 
-/// Holds an engine commit at its most delicate point, new bytes in place and the
-/// manifest not yet written, so a test can cancel the caller exactly there.
 #[cfg(test)]
 #[derive(Default)]
 struct CommitGate {
@@ -187,10 +153,6 @@ struct CommitGate {
     release: tokio::sync::Notify,
 }
 
-/// What a self-rebuild leaves beside the engine it built and gated, once the app
-/// built from the same revision has been verified installed. Written by
-/// `handOffVoiceEngine` in `scripts/self-rebuild-lib.ts`; the two sides share no
-/// code, so an unknown field is refused rather than silently dropped.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct LocalEngineHandoff {
@@ -244,9 +206,7 @@ impl ComponentInstaller {
             )
             .await?;
         }
-        // Ahead of the already-current check: a handed-off engine carries the
-        // same asset name as the engine it replaces, so that check would call
-        // the stale engine current and never look further.
+        // WHY: A handoff reuses the old asset name, so the current-asset check must follow adoption.
         if let Some(handoff) = self.local_engine_handoff().await {
             return self.install_local_engine(guard, target, handoff).await;
         }
@@ -264,8 +224,6 @@ impl ComponentInstaller {
             .components
             .into_iter()
             .find(|component| component.kind == "engine");
-        // A dev build's engine is published beside it on the rolling dev
-        // prerelease, which no `v<version>` tag names.
         let url = format!(
             "{}/{}/{}",
             self.release_base,
@@ -283,15 +241,10 @@ impl ComponentInstaller {
             .await
     }
 
-    /// Whether a self-rebuild has handed off an engine built with this runner
-    /// that has not been installed yet.
     pub async fn local_engine_pending(&self) -> bool {
         self.local_engine_handoff().await.is_some()
     }
 
-    /// The handoff waiting for this runner, if any. One bound to another build
-    /// is left where it is: it belongs to an app that is not running, and the
-    /// next self-rebuild replaces it.
     async fn local_engine_handoff(&self) -> Option<LocalEngineHandoff> {
         let path = self.local_engine_dir().join(HANDOFF_FILE);
         let bytes = match tokio::fs::read(&path).await {
@@ -318,7 +271,6 @@ impl ComponentInstaller {
         (handoff.build_id == self.build_identity).then_some(handoff)
     }
 
-    /// Install a handed-off engine under the caller's `install_lock` guard.
     async fn install_local_engine(
         &self,
         guard: OwnedMutexGuard<()>,
@@ -326,9 +278,7 @@ impl ComponentInstaller {
         handoff: LocalEngineHandoff,
     ) -> VoiceResult<ManagedComponent> {
         let result = self.adopt_local_engine(guard, target, &handoff).await;
-        // Consumed whatever the outcome. Adopted, it is redundant; refused, it
-        // must not be retried by every voice request that follows, which the
-        // previous engine (untouched by a refusal) serves instead.
+        // WHY: Consume a refused handoff too, so later requests can use the previous engine without retrying it.
         match tokio::fs::remove_dir_all(self.local_engine_dir()).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -388,16 +338,6 @@ impl ComponentInstaller {
         .await
     }
 
-    /// The one way an engine becomes current, whichever source produced the
-    /// checksum-verified candidate: made executable, released from quarantine,
-    /// probed for this app's exact distribution identity, then committed by an
-    /// [`EngineCommit`]. `handoff` is the handoff directory the commit consumes,
-    /// when the candidate came from one.
-    ///
-    /// The commit runs as a task of its own, holding `guard` until it settles. A
-    /// caller that stops waiting (a cancelled file transcription drops this
-    /// future) therefore cannot stop it between replacing the engine and
-    /// recording it, and nobody else installs until it has.
     async fn publish_engine(
         &self,
         guard: OwnedMutexGuard<()>,
@@ -450,11 +390,6 @@ impl ComponentInstaller {
         Ok(component)
     }
 
-    /// What the engine `component` records can run, probed once per engine
-    /// build. Keyed by digest, so an engine installed before anything asked
-    /// (by a release, a handoff, or by hand) is probed on first use, and a
-    /// replaced engine never answers for its successor. The caller has
-    /// verified the bytes against that digest.
     pub(crate) async fn engine_capabilities(
         &self,
         component: &ManagedComponent,
@@ -484,9 +419,6 @@ impl ComponentInstaller {
         component.kind == "engine" && component.id == engine_asset_name(&self.app_version, target)
     }
 
-    /// Install a catalogued model, reusing the installed one when it still
-    /// verifies against the catalogue's digest: those are already the bytes a
-    /// download would fetch, and a model is hundreds of megabytes.
     pub async fn install_model(&self, artifact: &ModelArtifact) -> VoiceResult<ManagedComponent> {
         let _guard = self.install_lock.lock().await;
         let kind = format!("model:{:?}", artifact.model).to_lowercase();
@@ -528,8 +460,7 @@ impl ComponentInstaller {
         let hashes = self.verification_hashes.clone();
         #[cfg(test)]
         let gate = self.verification_gate.clone();
-        // A cancelled caller must not release admission while its blocking hash
-        // still runs. This task owns the guard through hashing and memoization.
+        // WHY: The blocking hash can outlive its caller; the worker must own the admission guard.
         cairn_common::task::spawn(async move {
             let previous = verified.remove(&component.path);
             let metadata = tokio::fs::metadata(&component.path)
@@ -548,8 +479,6 @@ impl ComponentInstaller {
                     .map_err(|error| VoiceError::Corrupt(error.to_string()))?,
                 sha256: component.sha256.clone(),
             };
-            // Deliberately process-local: changes preserving both size and mtime
-            // are not detected until the next process hashes the file again.
             if previous.as_ref() == Some(&identity) {
                 verified.insert(component.path.clone(), identity);
                 return Ok(());
@@ -603,9 +532,6 @@ impl ComponentInstaller {
             .send()
             .await
             .map_err(|error| VoiceError::Install(format!("download failed: {error}")))?;
-        // A release whose assets are not uploaded yet (a draft) answers 404.
-        // That is the one failure no retry can fix, so it is named apart from
-        // the transient ones.
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(VoiceError::ReleaseAssetMissing(format!(
                 "{url} returned 404 Not Found"
@@ -730,8 +656,6 @@ impl ComponentInstaller {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            // An engine's target is stamped by `publish_engine`, the one way an
-            // engine becomes current; a model has none.
             target: None,
             size_bytes: downloaded,
             sha256: digest.into(),
@@ -755,14 +679,10 @@ impl ComponentInstaller {
         self.engine_dir().join(format!(".{asset}.candidate"))
     }
 
-    /// A second name for the published engine's bytes while a commit replaces
-    /// them. See [`EngineCommit`].
     fn engine_backup_path(&self, asset: &str) -> PathBuf {
         self.engine_dir().join(format!(".{asset}.previous"))
     }
 
-    /// Where a self-rebuild hands off the engine it built: the binary under its
-    /// release asset name, the sibling `.sha256`, and `handoff.json`.
     fn local_engine_dir(&self) -> PathBuf {
         self.root.join("voice").join("local-engine")
     }
@@ -784,7 +704,6 @@ async fn read_manifest(root: &Path) -> VoiceResult<ManagedManifest> {
         .map_err(|error| VoiceError::Install(format!("managed manifest is invalid: {error}")))
 }
 
-/// Record `component` as the one installed component of its kind.
 async fn publish_component(root: &Path, component: ManagedComponent) -> VoiceResult<()> {
     let mut manifest = read_manifest(root).await?;
     manifest
@@ -826,15 +745,6 @@ async fn remove_superseded_engine(
     }
 }
 
-/// Replacing a managed engine and recording the replacement, as one operation
-/// that either completes or leaves the previous engine and manifest as they
-/// were.
-///
-/// The destination never disappears. Before the new bytes arrive, the published
-/// ones gain a second name (`backup`, a hard link, so nothing is copied or moved
-/// away); the new bytes then take the destination in one rename. The manifest
-/// write is the commit point. If anything fails before it, the backup is renamed
-/// back over the destination, again in one step.
 struct EngineCommit {
     verified: Arc<Mutex<HashMap<PathBuf, VerifiedFile>>>,
     root: PathBuf,
@@ -842,10 +752,7 @@ struct EngineCommit {
     destination: PathBuf,
     backup: PathBuf,
     component: ManagedComponent,
-    /// The engine this one replaces, removed once the commit lands if it lived
-    /// at another path.
     superseded: Option<ManagedComponent>,
-    /// The handoff directory this engine came from, consumed whatever the outcome.
     handoff: Option<PathBuf>,
     #[cfg(test)]
     gate: Option<Arc<CommitGate>>,
@@ -902,9 +809,7 @@ impl EngineCommit {
             Ok(()) => {}
             Err(_) if backed_up => {
                 match replace_file(&self.backup, &self.destination).await {
-                    // Renaming one name of a file over another is a successful
-                    // no-op, which is what happens when the new bytes never
-                    // arrived; the backup is then still there, and redundant.
+                    // WHY: A rename between two hard links to the same file can succeed without removing the backup name.
                     Ok(()) => {
                         let _ = tokio::fs::remove_file(&self.backup).await;
                     }
@@ -933,12 +838,6 @@ impl EngineCommit {
     async fn pause_before_recording(&self) {}
 }
 
-/// Settle a backup an earlier [`EngineCommit`] left because the process died
-/// mid-commit. It may be the only copy of the bytes the manifest still
-/// describes, so it is never simply deleted: it is restored when the manifest
-/// names it, dropped only when the destination already matches the manifest
-/// (the backup is then a redundant second name), and otherwise set aside under a
-/// name of its own.
 async fn recover_engine_backup(root: &Path, destination: &Path, backup: &Path) -> VoiceResult<()> {
     if !tokio::fs::try_exists(backup).await.unwrap_or(false) {
         return Ok(());
@@ -977,8 +876,6 @@ async fn file_matches(path: &Path, component: &ManagedComponent) -> bool {
     }
 }
 
-/// Put `from` at `to` in one rename. Windows cannot rename over an existing
-/// file, so there the old one goes first.
 async fn replace_file(from: &Path, to: &Path) -> VoiceResult<()> {
     if cfg!(windows) {
         let _ = tokio::fs::remove_file(to).await;
@@ -1003,8 +900,6 @@ async fn read_small(path: &Path, limit: u64) -> VoiceResult<Vec<u8>> {
         .map_err(|error| VoiceError::Install(format!("{}: {error}", path.display())))
 }
 
-/// Copy `source` to `destination`, hashing as it streams, and keep the copy only
-/// if it is within `maximum` bytes and matches `digest`. Returns the size.
 async fn copy_verified(
     source: &Path,
     destination: &Path,
@@ -1149,7 +1044,6 @@ async fn clear_quarantine(path: &Path) -> VoiceResult<()> {
         .status()
         .await
         .map_err(|error| VoiceError::Install(format!("clearing quarantine failed: {error}")))?;
-    // xattr returns nonzero when the attribute is absent; verify it is absent.
     if !status.success() {
         let check = cairn_common::spawn::tokio_command("/usr/bin/xattr")
             .arg("-p")
@@ -1174,28 +1068,16 @@ struct DistributionInfo {
     name: String,
     version: String,
     protocol_version: u32,
-    /// Read for its presence alone; see [`EngineCapabilities`].
     #[serde(default)]
     parakeet: Option<serde::de::IgnoredAny>,
 }
 
-/// What an engine can run beyond what its distribution identity promises.
-///
-/// The version string names a release, not a build. A self-rebuild of main and
-/// the published engine of the same version share it, yet only one of them may
-/// carry the Parakeet backend (see the versioning section of PROTOCOL.md). An
-/// engine built with that backend reports its provenance under `parakeet` in
-/// `--distribution-info`, so the key's presence is the capability. Reading it
-/// leaves the exact-version identity check exactly as strict as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EngineCapabilities {
     pub realtime: bool,
 }
 
 impl EngineCapabilities {
-    /// Refuse a model this engine cannot load, before it is handed one. An
-    /// engine without Parakeet would try the GGUF as a whisper model and fail
-    /// with an error that names neither the cause nor the remedy.
     pub fn admit(self, model: VoiceModel) -> VoiceResult<()> {
         if model == VoiceModel::Realtime && !self.realtime {
             return Err(VoiceError::RealtimeUnsupported);
@@ -1462,8 +1344,6 @@ mod tests {
         }
     }
 
-    /// Streams `chunks` equal parts of `total` through one reporter, the way the
-    /// download loop feeds it running byte counts.
     fn stream_download(events: &EventSink, total: u64, chunks: u64) {
         let mut reporter = DownloadReporter::started(events, "model:fast", Some(total));
         let mut downloaded = 0;
@@ -1480,14 +1360,10 @@ mod tests {
         assert!(!should_report(999, 0, total, Duration::ZERO));
         assert!(should_report(1_000, 0, total, Duration::ZERO));
         assert!(should_report(1, 0, total, PROGRESS_INTERVAL));
-        // A total the server never declared leaves only the time step.
         assert!(!should_report(9_000_000, 0, None, Duration::ZERO));
         assert!(should_report(1, 0, None, PROGRESS_INTERVAL));
     }
 
-    /// The webview latches whichever operation starts while its own request is
-    /// in flight, so one download's events must share one id and a later
-    /// download must not reuse it.
     #[test]
     fn one_download_carries_one_fresh_operation_id_from_start_to_finish() {
         let (events, recorded) = recording_sink();
@@ -1511,9 +1387,6 @@ mod tests {
         );
     }
 
-    /// A 547 MiB model arrives in tens of thousands of chunks; reporting each one
-    /// would put that many WebSocket frames behind the bar it draws. The final
-    /// count still has to be exact, or the bar stalls short of complete.
     #[test]
     fn a_large_download_reports_percent_steps_rather_than_chunks() {
         let total = 547 * 1024 * 1024;
@@ -1538,10 +1411,6 @@ mod tests {
         assert_eq!(progress.last(), Some(&total));
     }
 
-    /// The engine reports more about itself than the app checks (the embedded
-    /// Parakeet library's provenance, for the release staging step). The identity
-    /// probe must keep reading only what it needs, or an engine that grows its
-    /// self-description would stop installing.
     #[test]
     fn the_identity_probe_tolerates_fields_it_does_not_read() {
         let info: DistributionInfo = serde_json::from_str(
@@ -1651,8 +1520,6 @@ mod tests {
             .any(|component| component.id == model.id));
     }
 
-    /// A second install of a model that still verifies is a no-op. The
-    /// artifact's URL is unreachable, so any request would fail the install.
     #[tokio::test]
     async fn installing_a_verified_model_again_makes_no_request() {
         let directory = tempfile::tempdir().unwrap();
@@ -1710,9 +1577,6 @@ mod tests {
         );
     }
 
-    /// A connection that sends part of a model and then goes quiet fails the
-    /// download, rather than holding the install open for as long as the
-    /// socket lives.
     #[tokio::test]
     async fn a_download_that_stops_receiving_data_fails_as_stalled() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1763,8 +1627,6 @@ mod tests {
             .exists());
     }
 
-    /// The cross-language contract: exactly what `handOffVoiceEngine` in
-    /// `scripts/self-rebuild-lib.ts` writes, and nothing else.
     #[test]
     fn the_handoff_file_is_the_shape_the_self_rebuild_writes() {
         let handoff: LocalEngineHandoff = serde_json::from_str(
@@ -1778,8 +1640,6 @@ mod tests {
         assert_eq!(handoff.asset, "cairn-voice-v1.2.3-aarch64-apple-darwin");
     }
 
-    /// Adoption of an engine a self-rebuild handed off, against scripted
-    /// engines that answer the identity probe the way a real one does.
     #[cfg(unix)]
     mod handoff {
         use super::*;
@@ -1788,8 +1648,6 @@ mod tests {
         const VERSION: &str = "1.2.3";
         const THIS_RUNNER: &str = "content-v2:this-runner";
 
-        /// A script that identifies itself as `name` at `version` and exits
-        /// with `status`. `marker` only makes two engines' bytes differ.
         fn engine_script(name: &str, version: &str, status: i32, marker: &str) -> Vec<u8> {
             format!(
                 "#!/bin/sh\n# {marker}\nif [ \"$1\" = '--distribution-info' ]; then\n  printf '{{\"name\":\"{name}\",\"version\":\"{version}\",\"protocolVersion\":{PROTOCOL_VERSION}}}\\n'\n  exit {status}\nfi\nexit 0\n"
@@ -1797,8 +1655,6 @@ mod tests {
             .into_bytes()
         }
 
-        /// An engine that appends a line to `log` for every identity probe,
-        /// reporting Parakeet provenance when `parakeet` is set.
         fn counting_engine(log: &Path, parakeet: bool) -> Vec<u8> {
             let provenance = if parakeet {
                 r#","parakeet":{"commit":"c","ggmlCommit":"g","patches":[],"device":"cpu"}"#
@@ -1843,8 +1699,6 @@ mod tests {
         }
 
         impl Fixture {
-            /// An installer for this runner with a published engine and model,
-            /// both real files the installer will verify.
             async fn new() -> Fixture {
                 let directory = tempfile::tempdir().unwrap();
                 let root = directory.path();
@@ -1882,8 +1736,6 @@ mod tests {
                 self.directory.path().join("voice/local-engine")
             }
 
-            /// Lay out a handoff the way the self-rebuild does. `checksum_of`
-            /// is the bytes the `.sha256` describes, normally `engine` itself.
             fn hand_off(&self, build_id: &str, engine: &[u8], checksum_of: &[u8]) {
                 let dir = self.handoff_dir();
                 std::fs::create_dir_all(&dir).unwrap();
@@ -1901,9 +1753,6 @@ mod tests {
             }
         }
 
-        /// The engine the operator's machine runs was installed before
-        /// capabilities were read at all. It is asked once, and the answer
-        /// stands for those bytes from then on.
         #[tokio::test]
         async fn an_engine_installed_before_capabilities_were_read_is_probed_once() {
             let fixture = Fixture::new().await;
@@ -1929,8 +1778,6 @@ mod tests {
             assert_eq!(probes(&log), 1, "one probe per engine build");
         }
 
-        /// Publication already probes the engine it installs; what that probe
-        /// learned is what the engine is asked for afterwards.
         #[tokio::test]
         async fn a_published_engine_answers_from_its_install_probe() {
             let fixture = Fixture::new().await;

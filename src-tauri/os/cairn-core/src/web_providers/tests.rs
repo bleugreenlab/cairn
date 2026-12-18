@@ -1,6 +1,3 @@
-//! Provider configuration and routing tests. The callback host's web tests
-//! cover fetch and PDF reads through the installed surface.
-
 use super::choices::Settled;
 pub use super::testing::*;
 use super::*;
@@ -11,8 +8,6 @@ use cairn_packs::provider::http::{self, Inputs, PreparedRequest};
 use std::path::Path;
 use tempfile::TempDir;
 
-/// A resource dir holding one PDF provider pack named `id`: an MCP server of
-/// the same name, and a binding that hands the URL to its `extract` tool.
 fn fixture_pdf_pack(resources: &Path, id: &str) {
     let root = resources.join("packs").join(id);
     write(
@@ -100,8 +95,6 @@ fn resolution_follows_the_scalar_and_what_is_installed() {
         Resolved::Unconfigured
     ));
 }
-/// The fetch slot's built-in is selectable by name and clears the scalar, and
-/// the slot view offers it beside the installed providers.
 #[test]
 fn regular_is_the_fetch_slot_builtin() {
     let temp = TempDir::new().unwrap();
@@ -149,10 +142,6 @@ fn a_credential_reaches_only_its_declared_hosts() {
     assert!(!at("https://api.example.test.evil.test/"));
     assert!(!at("https://evil.test/?h=api.example.test"));
 }
-/// The upgrade acceptance, against the packs the app really ships: a workspace
-/// that searched through Tavily and fetched through Jina keeps both, with no
-/// click, its keys move to the pack namespace, a stored key for an unselected
-/// provider is kept, and a second boot changes nothing.
 #[test]
 fn a_configured_workspace_keeps_working_after_upgrade() {
     mock_keychain::install();
@@ -214,11 +203,6 @@ fn a_configured_workspace_keeps_working_after_upgrade() {
     let again = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
     assert!(!again.changed(), "{again:?}");
 }
-/// A connected Cloudflare Browser Run keeps fetching after upgrade with no
-/// click: the pack installs, the OAuth record moves from `web-fetch/cloudflare`
-/// to the credential's account with its pending entry gone, a stored
-/// `waitUntil: load` falls back to the declared default, and a second boot is
-/// a no-op.
 #[test]
 fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
     mock_keychain::install();
@@ -270,8 +254,6 @@ fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
     let again = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
     assert!(!again.changed(), "{again:?}");
 
-    // The Library shows the retired `load` as the default it now means, so a
-    // form that resubmits every option with an unrelated edit still saves.
     let view = slot_view(&config, Slot::WebFetch);
     let cloudflare = view
         .providers
@@ -302,14 +284,10 @@ fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
     )
     .unwrap();
 
-    // The views carry presence only: no token in anything the Library or an
-    // agent reads.
     let views = serde_json::to_string(&slot_views(&config)).unwrap();
     assert!(!views.contains("cf-Lz40Hd"), "{views}");
     assert!(views.contains("\"kind\":\"oauth\""), "{views}");
 
-    // An account is never stored blank; one left unset is "needs setup",
-    // naming it.
     assert!(upsert_options(
         &config,
         Slot::WebFetch,
@@ -332,7 +310,6 @@ fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
         })
     );
 
-    // Signing out removes the token; the credential then needs auth.
     delete_credential(&config, "cloudflare", "browser-run").unwrap();
     assert!(
         oauth_store::load(&oauth::account("cloudflare", "browser-run"))
@@ -345,17 +322,14 @@ fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
     );
     assert!(store_credential(&config, "cloudflare", "browser-run", "pasted").is_err());
 
-    // The relay finds its credential; one nobody claims is refused by name.
     assert_eq!(
         oauth::resolve_relay(&config, "cloudflare").unwrap(),
         ("cloudflare".to_string(), "browser-run".to_string())
     );
     oauth::resolve_relay(&config, "nobody").unwrap_err();
 }
-/// Authorizing an `oauth` credential sends exactly what its declaration says:
-/// a public PKCE S256 client, the relay redirect, and every declared scope.
-/// Cloudflare refuses an authorize with no scope and any scope its client does
-/// not list, so the scopes are pinned in their dotted form.
+
+// WHY: Cloudflare rejects missing or undeclared scopes; pin the client's dotted spellings.
 #[tokio::test]
 async fn authorizing_an_oauth_credential_follows_its_declaration() {
     mock_keychain::install();
@@ -376,8 +350,6 @@ async fn authorizing_an_oauth_credential_follows_its_declaration() {
     assert!(!query.contains_key("resource"));
     assert!(!query.contains_key("client_secret"));
 
-    // The pending `state` decides completion: a mismatch is refused before
-    // any exchange, and the pending record is consumed either way.
     oauth::complete(
         &config,
         "cloudflare",
@@ -399,13 +371,9 @@ async fn authorizing_an_oauth_credential_follows_its_declaration() {
     .await
     .unwrap_err();
 
-    // A secret credential is not authorized this way.
     install(&app_resources(), &config, "jina");
     assert!(oauth::begin(&config, "jina", "api-key", None).is_err());
 }
-/// A workspace that already had the `cloudflare` connector pack installed at
-/// its old version gains Browser Run from the ordinary boot sync of bundled
-/// packs, with no click, so the migration needs no step of its own for it.
 #[test]
 fn an_installed_old_cloudflare_gains_browser_run_at_the_boot_sync() {
     let temp = TempDir::new().unwrap();
@@ -438,9 +406,6 @@ fn an_installed_old_cloudflare_gains_browser_run_at_the_boot_sync() {
     assert_eq!(provider.provider.label, "Cloudflare Browser Run");
 }
 
-/// `activeWebFetch: bmd` installs the bmd pack. Its server needs auth until
-/// connected, a settings server of the same name shadows it (and so keeps an
-/// existing connection), and the binding calls `fetch` with `{source}`.
 #[tokio::test]
 async fn a_bmd_workspace_binds_the_bmd_server_fetch_tool() {
     mock_keychain::install();
@@ -480,9 +445,6 @@ fn an_uninstalled_pack_is_not_reinstalled() {
     assert!(report.installed.is_empty());
     assert!(cairn_packs::lock::read_lock(&config, "wp-gone").is_none());
 }
-/// A slot scalar is writable with the session token, so it must never become
-/// a way to install a pack that runs a machine service, whichever slot names
-/// it.
 #[test]
 fn a_pack_carrying_a_machine_service_is_never_installed_by_the_migration() {
     mock_keychain::install();
@@ -497,8 +459,6 @@ fn a_pack_carrying_a_machine_service_is_never_installed_by_the_migration() {
         } else {
             fixture_pack(&resources, id, "WP_SERVICE_KEY");
         }
-        // The migration skips silently past a pack whose provider does not
-        // load, so the fixture must be one it would otherwise install.
         assert!(
             matches!(
                 cairn_packs::provider::load_pack_provider(
@@ -529,8 +489,6 @@ fn a_pack_carrying_a_machine_service_is_never_installed_by_the_migration() {
         );
     }
 }
-/// `{pack}/{VAR}` is also the account a workspace MCP server named `{pack}`
-/// reads `${VAR}` from, so it is left where it is when such a server uses it.
 #[test]
 fn a_key_an_mcp_server_of_the_same_name_uses_stays_put() {
     mock_keychain::install();
@@ -548,7 +506,6 @@ fn a_key_an_mcp_server_of_the_same_name_uses_stays_put() {
     assert!(secrets::has_secret("wp-mcp", "WP_MCP_KEY").unwrap());
     assert!(!secret_present("wp-mcp", "api-key", "WP_MCP_KEY"));
 }
-/// A run-less search is refused before the provider can even initialize its options.
 #[tokio::test]
 async fn a_search_from_no_run_does_not_initialize_the_provider() {
     mock_keychain::install();
@@ -582,9 +539,6 @@ async fn a_search_from_no_run_does_not_initialize_the_provider() {
     };
     assert!(error.contains("authenticated agent run"), "{error}");
 }
-/// A resource dir holding one fetch provider pack named `id` whose required
-/// `account` is a select fetched with its secret credential (var `var`) from
-/// `api.<id>.test`, which cannot resolve.
 fn choices_pack(resources: &Path, id: &str, var: &str) {
     let root = resources.join("packs").join(id);
     write(
@@ -626,9 +580,6 @@ adapter:
 fn accounts(items: &str) -> String {
     format!(r#"{{"success":true,"result":[{items}]}}"#)
 }
-/// The settle rule, against a real installed declaration: several choices are
-/// left for the operator, sorted; none and a failure are reported; one is
-/// stored beside the other options; and a stored value is never replaced.
 #[test]
 fn a_fetched_choice_settles_by_one_rule() {
     mock_keychain::install();
@@ -709,8 +660,6 @@ fn a_fetched_choice_settles_by_one_rule() {
     );
 }
 
-/// A copy of the shipped Cloudflare pack under its own id, so the keychain
-/// account its token is stored under belongs to this test alone.
 fn cloudflare_copy(resources: &Path, id: &str) {
     let shipped = app_resources().join("packs/cloudflare");
     for rel in [
@@ -728,8 +677,6 @@ fn cloudflare_copy(resources: &Path, id: &str) {
 fn answered(status: u16, body: &'static str) -> choices::test_listing::Answer {
     Box::pin(async move { Ok((status, body.to_string())) })
 }
-/// Connect's tail as `complete` runs it once the token is stored: the bounded
-/// settle, then what the connect reports it still needs.
 async fn connect_settles(
     config: &Path,
     pack: &str,
@@ -743,11 +690,6 @@ async fn connect_settles(
         .await;
     choices::still_needs(config, pack, "browser-run")
 }
-/// Against the shipped Cloudflare declaration with a stored login: a refused
-/// listing, a malformed one, and one that never answers each leave the login
-/// connected and still needing its account, within the connect's bound; one
-/// account is stored, and the Browser Run request then names it; and a login
-/// connected before the option existed is filled at its first fetch.
 #[tokio::test(start_paused = true)]
 async fn a_connected_cloudflare_login_settles_its_account_or_says_what_it_still_needs() {
     mock_keychain::install();
@@ -828,7 +770,6 @@ async fn a_connected_cloudflare_login_settles_its_account_or_says_what_it_still_
     let prepared = prepare(&fetch, Some("https://example.com/"), "cf-Qm71Tz");
     assert!(prepared.url.starts_with(account_url), "{}", prepared.url);
 
-    // A login connected before the option existed: the first fetch fills it.
     let earlier = temp.path().join("earlier");
     install(&resources, &earlier, "wp-cf");
     settings(&earlier, "activeWebFetch: wp-cf\n");

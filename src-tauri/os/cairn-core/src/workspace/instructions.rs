@@ -1,7 +1,4 @@
 pub use cairn_packs::instructions::seed_default_workspace_instructions;
-/// Best-effort read of the workspace-level instruction file (`~/.cairn/AGENTS.md`).
-///
-/// Returns `None` when the file is absent, empty, or unreadable — never errors.
 pub(crate) fn read_workspace_instructions() -> Option<String> {
     let path = cairn_common::paths::cairn_home().join("AGENTS.md");
     let content = std::fs::read_to_string(&path).ok()?;
@@ -13,8 +10,6 @@ pub(crate) fn read_workspace_instructions() -> Option<String> {
     }
 }
 
-/// Read instruction-file bytes for the Settings editor. Missing files and
-/// whitespace-only files are represented by an empty document.
 pub fn read_instructions_for_editor(root: &std::path::Path) -> Result<String, String> {
     let path = root.join("AGENTS.md");
     match std::fs::read_to_string(&path) {
@@ -25,8 +20,6 @@ pub fn read_instructions_for_editor(root: &std::path::Path) -> Result<String, St
     }
 }
 
-/// Persist an instruction document and commit only `AGENTS.md` in its owning
-/// repository. Exact-content saves are semantic no-ops.
 pub fn save_instructions(
     root: &std::path::Path,
     content: &str,
@@ -55,27 +48,13 @@ pub fn save_instructions(
     Ok(true)
 }
 
-/// A project's instruction document as one commit holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectInstructions {
     pub(crate) text: String,
-    /// The coordinate the run reads from: its own branch, else its base, else
-    /// the project default.
     pub(crate) rev: String,
     pub(crate) commit_id: String,
 }
 
-/// The repository-root `AGENTS.md` at the run's own coordinate, read from the
-/// project's object store. No host directory takes part: a session's working
-/// directory is a scratch residence, never a checkout.
-///
-/// The coordinate is the one every `file:` read of the run resolves
-/// ([`crate::runs::branch::resolve_current_for_run`]): the job's
-/// branch, else its base branch, else the project default branch. A thread
-/// session has no branch, so it reads its base or the project default head.
-///
-/// `Ok(None)` when the commit has no `AGENTS.md` or it is whitespace only.
-/// `Err` when the coordinate or the store cannot be read.
 pub(crate) async fn read_project_instructions(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
@@ -89,9 +68,7 @@ pub(crate) async fn read_project_instructions(
     }))
 }
 
-/// Git stores a symlink as a blob holding its target path. A checkout follows
-/// it, and a project may keep `AGENTS.md` as a link to another file (to
-/// `CLAUDE.md`, say), so the store read follows it too, within the commit.
+// WHY: Git stores symlinks as target-path blobs; object-store reads follow them within the commit to match checkout behavior.
 const SYMLINK_MODE: u16 = 0o120000;
 const MAX_LINK_HOPS: usize = 8;
 
@@ -102,7 +79,6 @@ fn agents_md_at_commit(
     use cairn_codec::objects::{ObjectReadError, ObjectReadLimits, ObjectStore, TreeEntryKind};
     let store = ObjectStore::new(repository, None)
         .map_err(|error| format!("open repository object store: {error}"))?;
-    // The whole file, however long: only the wall clock bounds this read.
     let limits = ObjectReadLimits::new(None, None, None, std::time::Duration::from_secs(30));
     let mut path = "AGENTS.md".to_string();
     for hop in 0..=MAX_LINK_HOPS {
@@ -141,9 +117,6 @@ fn agents_md_at_commit(
     ))
 }
 
-/// The repository path a symlink at `link` names, or why it names none: an
-/// absolute target or one that climbs out of the repository is a host path, and
-/// the store holds no host paths.
 fn link_target(link: &str, target: &str) -> Result<String, String> {
     let target = target.trim_end_matches('\n');
     if target.starts_with('/') {
@@ -165,10 +138,6 @@ fn link_target(link: &str, target: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// The project segment's body for a launch of `run_id`, or `None`. A read that
-/// fails never fails the launch: the session starts without the segment and
-/// the log says why. Each launch reads afresh, so a resumed session carries the
-/// file as its coordinate holds it now, not as it stood at the first launch.
 pub(crate) fn project_instructions_for_launch(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
@@ -275,11 +244,6 @@ mod tests {
         clear_env();
     }
 
-    /// A project whose store holds `main` with one `AGENTS.md`, a builder
-    /// branch that rewrites it, and a branch that deletes it; a run of a
-    /// builder on each branch, of a thread (no branch, no base), and of a
-    /// builder whose branch the store does not hold. The orchestrator's
-    /// residence for every run is a scratch directory, never this checkout.
     struct StoreFixture {
         _root: tempfile::TempDir,
         orch: crate::orchestrator::Orchestrator,
@@ -306,8 +270,6 @@ mod tests {
         git(&repo, &["rm", "-q", "AGENTS.md"]);
         git(&repo, &["commit", "-q", "-m", "drop the map"]);
         git(&repo, &["checkout", "-q", "main"]);
-        // AGENTS.md as a symlink to docs/MAP.md, written as git stores one (a
-        // blob holding the target, mode 120000) so no platform symlink is needed.
         git(&repo, &["checkout", "-q", "-b", "agent/linked"]);
         std::fs::create_dir_all(repo.join("docs")).unwrap();
         std::fs::write(repo.join("docs/MAP.md"), LINKED_DOCTRINE).unwrap();
@@ -325,8 +287,6 @@ mod tests {
         );
         git(&repo, &["commit", "-q", "-m", "link the map"]);
         git(&repo, &["checkout", "-q", "-f", "main"]);
-        // What is checked out on the host plays no part: a launch reads the
-        // store, so the working tree disagreeing with every branch is harmless.
         std::fs::write(repo.join("AGENTS.md"), "host working tree, never read").unwrap();
 
         let db = cairn_core_base::storage::migrated_test_db("project-instructions.db").await;
@@ -396,25 +356,19 @@ mod tests {
             }
         };
 
-        // A builder reads its own branch, not the base it was cut from.
         assert_eq!(read("run-rewrite").await.as_deref(), Some(BRANCH_DOCTRINE));
-        // A thread has no branch: it reads the project default's head.
         assert_eq!(read("run-thread").await.as_deref(), Some(BASE_DOCTRINE));
         let thread = read_project_instructions(&fx.orch, "run-thread")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(thread.rev, "main");
-        // A commit with no AGENTS.md is no segment and no error.
         assert_eq!(
             read_project_instructions(&fx.orch, "run-unmapped").await,
             Ok(None)
         );
         assert_eq!(read("run-unmapped").await, None);
-        // A symlinked AGENTS.md is read through to its target in the commit.
         assert_eq!(read("run-linked").await.as_deref(), Some(LINKED_DOCTRINE));
-        // A coordinate the store cannot resolve is an error to log, and the
-        // launch goes ahead without the segment.
         assert!(read_project_instructions(&fx.orch, "run-lost")
             .await
             .is_err());

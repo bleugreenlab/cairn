@@ -1,7 +1,5 @@
 use super::VoiceModel;
 
-/// Immutable upstream model identity. The digest is Hugging Face's LFS SHA-256,
-/// not mutable repository metadata fetched during installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelArtifact {
     pub model: VoiceModel,
@@ -27,9 +25,6 @@ pub const ACCURATE_MODEL: ModelArtifact = ModelArtifact {
     sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
 };
 
-/// NVIDIA Nemotron 3.5 ASR Streaming 0.6B, converted for parakeet.cpp. Pinned to
-/// a repository revision rather than `main`, so the URL cannot start serving
-/// other bytes; the digest would refuse them anyway.
 pub const REALTIME_MODEL: ModelArtifact = ModelArtifact {
     model: VoiceModel::Realtime,
     file_name: "nemotron-3.5-asr-streaming-0.6b-q8_0.gguf",
@@ -54,9 +49,6 @@ pub fn current_target() -> Option<&'static str> {
     }
 }
 
-/// The target voice tests name their engines by. It is only a name in an asset
-/// filename, so tests fix it rather than ask the host, which may be a target
-/// voice does not ship on. Not Windows, whose `.exe` suffix is beside the point.
 #[cfg(test)]
 pub(super) const TEST_TARGET: &str = "x86_64-unknown-linux-gnu";
 

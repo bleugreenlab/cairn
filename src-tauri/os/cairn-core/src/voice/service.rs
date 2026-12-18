@@ -18,15 +18,6 @@ const RELEASE_BASE: &str = "https://github.com/bleugreenlab/cairn/releases/downl
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const VOICE_EVENT_NAME: &str = "voice-event";
 
-/// The engine's single live session, as far as this service knows.
-///
-/// The distinction that earns the third variant is between a session that is
-/// merely open and one that is being closed. An open session may be closed and
-/// replaced by a new dictation — a caller that lost its handle must not be able
-/// to wedge dictation for the life of the process. A closing one may not be
-/// treated as absent: the engine has not yet said it is done with it, so anyone
-/// admitted on the strength of a cleared handle would meet an engine that is
-/// still busy. Only `Idle` means the engine is free.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum StreamState {
     #[default]
@@ -63,7 +54,6 @@ impl StreamState {
         matches!(self, StreamState::Idle)
     }
 
-    /// Whether this state is about `stream_id`, in either phase.
     fn names(&self, stream_id: &str) -> bool {
         match self {
             StreamState::Open(id) | StreamState::Closing(id) => id == stream_id,
@@ -76,10 +66,6 @@ struct VoiceServiceInner {
     installer: ComponentInstaller,
     config_dir: PathBuf,
     app_version: String,
-    /// The release target whose engine this service installs and runs, or
-    /// `None` where no engine is published. Held rather than read from the
-    /// host, so the target-independent logic that names an engine by it can be
-    /// exercised on any host.
     target: Option<&'static str>,
     engine_override: Option<PathBuf>,
     enabled: AtomicBool,
@@ -88,23 +74,17 @@ struct VoiceServiceInner {
     dictation_mode: Mutex<DictationMode>,
     input_device_id: Mutex<Option<String>>,
     loaded_model: Mutex<Option<VoiceModel>>,
-    /// What the engine's single live session is doing, as far as this service
-    /// knows. See [`StreamState`].
     stream_state: Mutex<StreamState>,
     shutting_down: AtomicBool,
     process: Mutex<Option<VoiceProcess>>,
     file_transcription_cancellations: Mutex<HashMap<String, Arc<Notify>>>,
     stream_feed_admission: Arc<Semaphore>,
     engine_state: Mutex<EngineState>,
-    /// The most recent engine install's failure, cleared by the next install
-    /// that succeeds. See [`VoiceServiceHandle::install_engine`].
     engine_failure: Mutex<Option<VoiceFailure>>,
     restart_attempts: AtomicU32,
     emitter: Arc<dyn EventEmitter>,
 }
 
-/// Cloneable command surface. The runner retains [`VoiceService`] solely to
-/// make ownership and shutdown ordering explicit; transports receive this handle.
 #[derive(Clone)]
 pub struct VoiceServiceHandle(Arc<VoiceServiceInner>);
 
@@ -113,16 +93,12 @@ pub struct VoiceService {
 }
 
 impl VoiceService {
-    /// `build_identity` is the runner's own `/api/health` build id; it decides
-    /// whether an engine handed off by a self-rebuild belongs to this app.
     pub fn new(
         data_dir: PathBuf,
         app_version: impl Into<String>,
         build_identity: impl Into<String>,
         emitter: Arc<dyn EventEmitter>,
     ) -> Self {
-        // This escape hatch exists only in development/test builds. Production
-        // always executes a checksum-pinned managed release artifact.
         let engine_override = cfg!(debug_assertions)
             .then(|| std::env::var_os("CAIRN_VOICE_ENGINE_PATH").map(PathBuf::from))
             .flatten();
@@ -137,12 +113,6 @@ impl VoiceService {
         )
     }
 
-    /// The same service with its release server, target, and engine binary
-    /// named directly.
-    ///
-    /// A test drives a scripted engine through this rather than through the
-    /// environment variable, which is shared by every test in the binary and so
-    /// cannot describe one service's engine without describing them all.
     fn with_engine(
         data_dir: PathBuf,
         app_version: impl Into<String>,
@@ -223,13 +193,6 @@ impl VoiceService {
         self.handle.clone()
     }
 
-    /// Refresh a version-pinned managed engine, or adopt one a self-rebuild
-    /// handed off to this runner, then warm the dictation model, without
-    /// delaying host startup. Failure is deliberately non-fatal: the
-    /// request path retries the same operations when voice is next used.
-    ///
-    /// The warm-up follows the refresh rather than running beside it, so it
-    /// never loads a model into an engine that is about to be replaced.
     pub fn start_background_refresh(&self) {
         if !self.handle.0.enabled.load(Ordering::Acquire) {
             return;
@@ -277,13 +240,6 @@ impl VoiceServiceHandle {
         }
     }
 
-    /// Install the engine this app needs, remembering why when it cannot be.
-    ///
-    /// Every engine install goes through here — the startup refresh, Enable,
-    /// and the lazy install before a request — so status reports the cause of
-    /// the last failure whichever of them hit it. A change is announced as an
-    /// `engineChanged` event, so a settings page already open learns of a
-    /// failure from a refresh that finished after it loaded.
     async fn install_engine(&self, target: &str) -> VoiceResult<ManagedComponent> {
         let result = self.0.installer.install_engine(target).await;
         let failure = result.as_ref().err().map(|error| VoiceFailure {
@@ -308,8 +264,6 @@ impl VoiceServiceHandle {
         result
     }
 
-    /// Warm the dictation model in the background. See
-    /// [`Self::warm_dictation_model`].
     pub fn prewarm_dictation(&self) {
         let voice = self.clone();
         cairn_common::task::spawn(async move {
@@ -317,29 +271,10 @@ impl VoiceServiceHandle {
         });
     }
 
-    /// Load the preferred dictation model now, so the first dictation opens on
-    /// a warm engine instead of paying for the load out of the front of the
-    /// user's sentence. A cold load is seconds — the model file is hashed,
-    /// read, and on Metal its shaders compiled — while a warm stream opens in a
-    /// fraction of one.
-    ///
-    /// The process lock is the single flight: a dictation pressed mid-warm-up
-    /// waits on this very load rather than starting another, and finds the
-    /// model it needs already in place. A warm-up is opportunistic, so it
-    /// never waits for the engine. It claims the process lock without
-    /// queueing and declines if anyone holds it, then checks for a live
-    /// session or a file job *under* that claim, so work admitted a moment
-    /// before is seen and declined for, and work admitted a moment after
-    /// waits on the load like any other caller. It never downloads either: an
-    /// engine that needs replacing is the refresh's job.
-    ///
-    /// Returns whether the model is now loaded.
     async fn warm_dictation_model(&self) -> bool {
         if self.0.shutting_down.load(Ordering::Acquire) || !self.0.enabled.load(Ordering::Acquire) {
             return false;
         }
-        // Read before claiming: it is file I/O, and nothing should hold the
-        // engine while it runs.
         if !self
             .can_load_without_installing(self.preferred_dictation_model().await)
             .await
@@ -350,15 +285,11 @@ impl VoiceServiceHandle {
             return false;
         };
         {
-            // Process, then admission locks: safe because no path holds an
-            // admission lock while it waits for the process.
             let cancellations = self.0.file_transcription_cancellations.lock().await;
             if !cancellations.is_empty() || !self.0.stream_state.lock().await.is_idle() {
                 return false;
             }
         }
-        // Re-read under the claim, so a preference changed while this warm-up
-        // was being scheduled loads the model chosen last.
         let model = self.preferred_dictation_model().await;
         let result = self.load_into(guard, model).await.map(drop);
         self.invalidate_on_transport(&result).await;
@@ -368,7 +299,6 @@ impl VoiceServiceHandle {
         result.is_ok()
     }
 
-    /// Whether `model` and a current engine are both already on disk.
     async fn can_load_without_installing(&self, model: VoiceModel) -> bool {
         let Ok(manifest) = self.0.installer.manifest().await else {
             return false;
@@ -396,9 +326,6 @@ impl VoiceServiceHandle {
         self.status().await
     }
 
-    /// Remember which microphone dictation should open. `None` is the system
-    /// default; capture itself falls back to the default when the remembered
-    /// device is gone, so nothing here has to verify that it still exists.
     pub async fn set_input_device(&self, device_id: Option<String>) -> VoiceResult<VoiceStatus> {
         let mut preferences = self
             .preferences(self.0.enabled.load(Ordering::Acquire))
@@ -446,8 +373,6 @@ impl VoiceServiceHandle {
             };
             (state, capabilities, None)
         };
-        // Only while the engine is not usable: a refused handoff leaves the
-        // current engine in place, and nothing would ever clear its failure.
         let engine_failure = if engine == ComponentState::Installed {
             None
         } else if probe_failure.is_some() {
@@ -459,9 +384,6 @@ impl VoiceServiceHandle {
             component_state(&self.0.installer, &manifest.components, "model:fast").await;
         let accurate_model =
             component_state(&self.0.installer, &manifest.components, "model:accurate").await;
-        // A current engine without Parakeet makes Realtime unusable whether or
-        // not the model is on disk. A stale engine says nothing about the one
-        // that will replace it, so it leaves the model's own state standing.
         let realtime_model = if capabilities.is_some_and(|capabilities| !capabilities.realtime) {
             ComponentState::Incompatible
         } else {
@@ -491,8 +413,6 @@ impl VoiceServiceHandle {
         } else {
             self.install_engine(target).await?;
         }
-        // Fast is the opt-in default, owed only when a model the preferences
-        // name is absent. A re-enable that has them needs only the engine.
         if !self.preferred_models_installed().await {
             self.0.installer.install_model(&model_catalog()[0]).await?;
         }
@@ -502,7 +422,6 @@ impl VoiceServiceHandle {
         self.status().await
     }
 
-    /// Whether every model the saved preferences name is installed and verifies.
     async fn preferred_models_installed(&self) -> bool {
         let Ok(manifest) = self.0.installer.manifest().await else {
             return false;
@@ -524,8 +443,6 @@ impl VoiceServiceHandle {
         true
     }
 
-    /// Choose the model one kind of work uses, refusing a model that is not
-    /// installed and verified rather than remembering an unusable choice.
     pub async fn set_preferred_model(
         &self,
         purpose: ModelPurpose,
@@ -558,9 +475,6 @@ impl VoiceServiceHandle {
         self.status().await
     }
 
-    /// What the engine that would serve the next request can run, or `None`
-    /// where there is no current engine to ask: a missing or stale one says
-    /// nothing about the engine that will replace it.
     async fn current_engine_capabilities(&self) -> VoiceResult<Option<EngineCapabilities>> {
         if let Some(path) = &self.0.engine_override {
             return super::installer::probe_engine(path, &self.0.app_version)
@@ -580,8 +494,6 @@ impl VoiceServiceHandle {
         self.0.installer.engine_capabilities(engine).await.map(Some)
     }
 
-    /// Refuse `model` when the current engine is known not to run it. Only
-    /// Realtime depends on how the engine was built, so the others never ask.
     async fn admit_on_current_engine(&self, model: VoiceModel) -> VoiceResult<()> {
         if model != VoiceModel::Realtime {
             return Ok(());
@@ -612,7 +524,6 @@ impl VoiceServiceHandle {
     pub async fn remove(&self) -> VoiceResult<VoiceStatus> {
         self.disable().await?;
         self.0.installer.remove_managed().await?;
-        // It described an engine that is gone; the next Enable reports afresh.
         *self.0.engine_failure.lock().await = None;
         self.status().await
     }
@@ -626,14 +537,7 @@ impl VoiceServiceHandle {
         let request_id = request_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let cancellation = Arc::new(Notify::new());
         {
-            // Declined rather than queued. The engine services one thing at a
-            // time, so parking here would hold the process away from a live
-            // session's audio for the length of a file — and a dictation UI
-            // buffers only seconds of capture before it starts discarding the
-            // front of the user's sentence to stay bounded. Both claims are
-            // taken under this same pair of locks, in this order, so a file job
-            // and a dictation start racing each other cannot both see the
-            // engine free.
+            // WHY: A queued file request can keep dictation off the engine long enough for its bounded audio buffer to discard speech.
             let mut cancellations = self.0.file_transcription_cancellations.lock().await;
             if !self.0.stream_state.lock().await.is_idle() {
                 return Err(VoiceError::Busy);
@@ -723,10 +627,6 @@ impl VoiceServiceHandle {
             }
             let mut state = self.0.stream_state.lock().await;
             match &*state {
-                // A close is in flight. The engine has not said it is done with
-                // the previous session, so this one cannot be opened on the
-                // assumption that it is — and unlike a stale handle, this
-                // resolves on its own in a moment.
                 StreamState::Closing(_) => return Err(VoiceError::Busy),
                 StreamState::Open(open) => {
                     let stale = open.clone();
@@ -739,10 +639,6 @@ impl VoiceServiceHandle {
                 }
             }
         };
-        // A session whose owner lost its handle would refuse every dictation
-        // that follows with `stream_already_active`, for the life of the
-        // process. This service minted that id, so it can always close what the
-        // caller can no longer name.
         if let Some(stale) = stale {
             let _ = self.end_stream(stale).await;
         }
@@ -756,15 +652,6 @@ impl VoiceServiceHandle {
                     &ProtocolCommand::BeginStream {
                         request_id: request_id.clone(),
                         stream_id: stream_id.clone(),
-                        // The engine's defaults, for every model. A slower
-                        // model needs no slower cadence: a caller keeps one
-                        // chunk in flight at a time and an `audioChunk` is only
-                        // acknowledged once the partial it made due has been
-                        // decoded, so the feed already paces itself against
-                        // whatever the model can do. Measured on an M4 Max over
-                        // 30 s of speech, raising the interval to 8 s for the
-                        // Accurate model cut partials from eight to three and
-                        // left the lag where it was — fewer updates, no fresher.
                         options: Value::Object(Default::default()),
                     },
                     &request_id,
@@ -779,10 +666,6 @@ impl VoiceServiceHandle {
             self.forget_stream(&stream_id).await;
             if matches!(&error, VoiceError::Request { code, .. } if code == "stream_already_active")
             {
-                // The engine is holding a session this service does not know
-                // about, so the two have diverged and only a fresh process
-                // reconciles them. A recoverable `Request` error must never be
-                // able to strand dictation permanently.
                 self.recycle_process().await;
             }
             return Err(error);
@@ -815,11 +698,7 @@ impl VoiceServiceHandle {
     }
 
     async fn end_stream(&self, stream_id: String) -> VoiceResult<Transcript> {
-        // Marked closing rather than cleared. Between here and the engine's
-        // answer the session is neither open nor gone, and admitting a file
-        // transcription on the strength of a cleared handle would park it on
-        // the process mutex this close is about to hold — the exact behaviour
-        // the decline exists to prevent.
+        // WHY: Keep the stream in closing state until the engine answers so file work declines rather than queues behind the close.
         {
             let mut state = self.0.stream_state.lock().await;
             if matches!(&*state, StreamState::Open(open) if open == &stream_id) {
@@ -846,17 +725,12 @@ impl VoiceServiceHandle {
         drop(guard);
         self.invalidate_on_transport(&result).await;
         if result.is_err() {
-            // The engine may still be holding this session, so merely forgetting
-            // it would advertise an engine that is not actually free. Recycling
-            // the process is what makes it free in fact; only then is the handle
-            // safe to drop, so the two become idle together.
             self.recycle_process().await;
         }
         self.forget_stream(&stream_id).await;
         result
     }
 
-    /// Give up a stream handle, leaving a newer session's handle alone.
     async fn forget_stream(&self, stream_id: &str) {
         let mut state = self.0.stream_state.lock().await;
         if state.names(stream_id) {
@@ -864,8 +738,6 @@ impl VoiceServiceHandle {
         }
     }
 
-    /// Drop the engine process so the next request builds a fresh one, and
-    /// forget the state that only described the process that is going away.
     async fn recycle_process(&self) {
         self.0.process.lock().await.take();
         *self.0.loaded_model.lock().await = None;
@@ -905,12 +777,6 @@ impl VoiceServiceHandle {
         self.load_into(guard, model).await
     }
 
-    /// Make the process `guard` holds a live engine with `model` loaded.
-    ///
-    /// The lifecycle is checked here, under the guard, rather than by each
-    /// caller before it: `disable` and shutdown clear the flag and then stop
-    /// the process under this same lock, so a check made before acquiring it
-    /// can be overtaken and would spawn an engine nothing will ever stop.
     async fn load_into<'a>(
         &'a self,
         mut guard: tokio::sync::MutexGuard<'a, Option<VoiceProcess>>,
@@ -936,11 +802,6 @@ impl VoiceServiceHandle {
                 .min(4);
             tokio::time::sleep(std::time::Duration::from_millis(100 * (1_u64 << attempt))).await;
         }
-        // A self-rebuild handed off the engine built alongside this runner. A
-        // live process is the engine it supersedes, so it goes now and the
-        // spawn below installs and runs the new one. Callers reach here only
-        // before starting their work, and the guard keeps anyone else out, so
-        // no session or request is in flight on the process being dropped.
         let adopt_handoff =
             self.0.engine_override.is_none() && self.0.installer.local_engine_pending().await;
         if adopt_handoff && guard.is_some() {
@@ -964,8 +825,6 @@ impl VoiceServiceHandle {
                     self.install_engine(target).await?
                 };
                 self.0.installer.verify(&engine).await?;
-                // Asked of the engine resolved here, after any handoff it
-                // adopted, since that is the engine about to be handed the model.
                 if model == VoiceModel::Realtime {
                     self.0
                         .installer
@@ -1063,7 +922,6 @@ impl VoiceServiceHandle {
     }
 }
 
-/// The manifest kind a model is installed under.
 fn model_kind(model: VoiceModel) -> &'static str {
     match model {
         VoiceModel::Fast => "model:fast",
@@ -1156,11 +1014,6 @@ fn forward_protocol_event(emitter: &dyn EventEmitter, event: ProtocolEvent) {
     }
 }
 
-/// Service-level tests against a scripted engine.
-///
-/// These are about who is allowed to use the engine and when — the questions
-/// that only exist above the protocol, where a lost stream handle or a file job
-/// arriving mid-dictation decides whether the next dictation works at all.
 #[cfg(all(test, unix))]
 mod tests {
     use super::super::catalog::TEST_TARGET;
@@ -1171,12 +1024,8 @@ mod tests {
 
     const APP_VERSION: &str = "0.0.0-test";
     const BUILD_IDENTITY: &str = "content-v2:test-build";
-    /// Nothing listens here: a test that never downloads must not reach the
-    /// real release server either.
     const OFFLINE_RELEASES: &str = "http://127.0.0.1:1";
 
-    /// A managed install whose engine belongs to an earlier app version, beside
-    /// models that are still valid — what an app update leaves behind.
     fn write_stale_install(root: &Path) -> Vec<super::super::ManagedComponent> {
         let target = TEST_TARGET;
         let make_component = |kind: &str, id: &str, bytes: &[u8]| {
@@ -1211,9 +1060,6 @@ mod tests {
         components
     }
 
-    /// A release server with nothing published on it: every request is a 404,
-    /// the way GitHub answers for an asset of a draft release. Returns its base
-    /// URL and the paths it was asked for.
     async fn unpublished_release_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1312,9 +1158,6 @@ mod tests {
         assert_eq!(failure.message, error.to_string());
     }
 
-    /// A host with no published engine (linux/aarch64, where only the executor
-    /// ships) says so and refuses Enable, rather than reaching for a release
-    /// asset that cannot exist. The startup refresh does nothing at all.
     #[tokio::test]
     async fn a_target_without_an_engine_is_unsupported_and_refuses_enable() {
         let directory = tempfile::tempdir().unwrap();
@@ -1350,14 +1193,6 @@ mod tests {
         assert!(!voice.status().await.unwrap().enabled);
     }
 
-    /// The engine every script starts from: it identifies itself, greets, logs
-    /// each command to `$LOG`, and answers `loadModel` — a second late when a
-    /// `$LOG.slow-load` marker exists, to stand in for a cold model.
-    ///
-    /// `$id` is the request's own correlation id, lifted out of the command.
-    /// Answers carry it back because the supervisor discards any event that is
-    /// not about the request it is waiting on — a fixed id would simply never
-    /// arrive.
     const PREAMBLE: &str = r#"#!/bin/sh
 LOG='@LOG@'
 if [ "$1" = '--distribution-info' ]; then
@@ -1377,7 +1212,6 @@ while IFS= read -r command; do
 done
 "#;
 
-    /// Opens and closes sessions, and transcribes files, all without complaint.
     const COOPERATIVE: &str = r#"    *'"type":"beginStream"'*)
       printf '{"type":"accepted","requestId":"%s"}\n' "$id" ;;
     *'"type":"endStream"'*)
@@ -1385,18 +1219,13 @@ done
     *'"type":"transcribeFile"'*)
       printf '{"type":"done","requestId":"%s","text":"a file","segments":[],"audioDurationMs":1}\n' "$id" ;;"#;
 
-    /// What `--distribution-info` adds for an engine built with the Parakeet
-    /// backend. Without it the preamble prints the whisper-only shape every
-    /// engine printed before Realtime, as the published 0.12.34 engine does.
     const PARAKEET_PROVENANCE: &str =
         r#","parakeet":{"commit":"test","ggmlCommit":"test","patches":[],"device":"cpu"}"#;
 
-    /// An engine script that logs every command it receives to `log`.
     fn engine_script(log: &Path, script: &str) -> String {
         engine_script_reporting(log, script, "")
     }
 
-    /// [`engine_script`], with `provenance` appended to its distribution info.
     fn engine_script_reporting(log: &Path, script: &str, provenance: &str) -> String {
         PREAMBLE
             .replace("@LOG@", &log.display().to_string())
@@ -1417,8 +1246,6 @@ done
         executable
     }
 
-    /// Managed model components the installer will actually verify: real files
-    /// under the managed root, with real sizes and digests.
     fn manifest(root: &Path) -> Value {
         std::fs::create_dir_all(root.join("models")).unwrap();
         let components: Vec<Value> = ["model:fast", "model:accurate"]
@@ -1446,7 +1273,6 @@ done
     }
 
     impl Harness {
-        /// A service running `script` through the development override.
         fn new(script: &str) -> Harness {
             Harness::with_preferences(
                 script,
@@ -1461,7 +1287,6 @@ done
             Harness::reporting(script, preferences, "")
         }
 
-        /// [`Harness::new`] with an engine built with the Parakeet backend.
         fn parakeet(script: &str) -> Harness {
             Harness::reporting(
                 script,
@@ -1489,9 +1314,6 @@ done
             Self::start(directory, preferences, Some(engine))
         }
 
-        /// A service running `script` as its managed engine, the way a
-        /// production app does: published under its release asset name and
-        /// recorded in the manifest, with no override.
         fn managed(script: &str) -> Harness {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().to_path_buf();
@@ -1535,8 +1357,6 @@ done
             engine_override: Option<PathBuf>,
         ) -> Harness {
             let root = directory.path().to_path_buf();
-            // Seed persisted intent without Enable's downloads or the settings
-            // writer's unrelated git and login-shell subprocesses.
             std::fs::write(
                 crate::config::settings::get_settings_path(&root),
                 serde_yaml::to_string(&serde_json::json!({ "voice": preferences })).unwrap(),
@@ -1560,7 +1380,6 @@ done
             self.service.handle()
         }
 
-        /// Add a verified Realtime model to the managed install.
         fn install_realtime(&self) {
             let root = self.directory.path();
             let manifest_path = root.join("voice-components.json");
@@ -1583,7 +1402,6 @@ done
             std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         }
 
-        /// Every command line the engine has received, in order.
         fn commands(&self) -> Vec<String> {
             std::fs::read_to_string(self.directory.path().join("commands.log"))
                 .unwrap_or_default()
@@ -1592,8 +1410,6 @@ done
                 .collect()
         }
 
-        /// How many commands of one kind the engine has received, across every
-        /// process that has served this harness.
         fn count_command(&self, kind: &str) -> usize {
             self.commands()
                 .iter()
@@ -1601,7 +1417,6 @@ done
                 .count()
         }
 
-        /// Every `loadModel` the engine has received, as the model files named.
         fn loads(&self) -> Vec<String> {
             self.commands()
                 .into_iter()
@@ -1616,14 +1431,10 @@ done
                 .collect()
         }
 
-        /// Make every `loadModel` take a second, as a cold model does.
         fn slow_loads(&self) {
             std::fs::write(self.directory.path().join("commands.log.slow-load"), b"").unwrap();
         }
 
-        /// Wait for background work to reach the engine's command log, which
-        /// exposes no notification. The generous deadline is only a hang guard,
-        /// not a startup latency requirement on a loaded test host.
         async fn wait_for_loads(&self, count: usize) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             while self.loads().len() < count {
@@ -1636,7 +1447,6 @@ done
             }
         }
 
-        /// The most recent command of one kind the engine received.
         fn last_command(&self, kind: &str) -> String {
             self.commands()
                 .into_iter()
@@ -1646,7 +1456,6 @@ done
         }
     }
 
-    /// The pin the issue asks for: the selector must actually decide.
     #[tokio::test]
     async fn a_live_session_opens_with_the_model_dictation_is_set_to() {
         let harness = Harness::new(COOPERATIVE);
@@ -1679,9 +1488,6 @@ done
         );
     }
 
-    /// The 2026-10-10 defect: an engine that identifies as this version but was
-    /// built before Parakeet. Realtime is reported unusable and refused by
-    /// name, and Fast is untouched.
     #[tokio::test]
     async fn an_engine_without_parakeet_reports_realtime_incompatible_and_refuses_it() {
         let harness = Harness::new(COOPERATIVE);
@@ -1705,9 +1511,6 @@ done
         );
     }
 
-    /// A Realtime preference saved before the engine changed under it fails
-    /// with the cause, and the engine is never handed the GGUF to try as a
-    /// whisper model.
     #[tokio::test]
     async fn a_saved_realtime_preference_on_an_engine_without_parakeet_never_loads() {
         let harness = Harness::with_preferences(
@@ -1729,8 +1532,6 @@ done
         assert_eq!(harness.count_command("loadModel"), 0);
     }
 
-    /// The same refusal for a managed engine, probed through the installer,
-    /// and for a running engine asked to swap to Realtime.
     #[tokio::test]
     async fn a_managed_engine_without_parakeet_refuses_a_swap_to_realtime() {
         let harness = Harness::managed(COOPERATIVE);
@@ -1751,7 +1552,6 @@ done
         assert_eq!(harness.loads(), ["model-fast"]);
     }
 
-    /// An engine built with Parakeet runs Realtime like any other model.
     #[tokio::test]
     async fn an_engine_with_parakeet_offers_and_loads_realtime() {
         let harness = Harness::parakeet(COOPERATIVE);
@@ -1774,20 +1574,12 @@ done
         );
     }
 
-    /// The wedge: dictation must survive a session nobody closed.
-    ///
-    /// A webview that reloads mid-stream, or a flush that throws, destroys the
-    /// only handle the caller had. The engine still holds that session and
-    /// refuses every `beginStream` after it — with a `Request` error, which
-    /// never recycles the process — so dictation stayed dead until the app
-    /// restarted. This service minted the id, so it can always close it.
     #[tokio::test]
     async fn a_stream_nobody_closed_does_not_wedge_the_next_dictation() {
         let harness = Harness::new(COOPERATIVE);
         let voice = harness.voice();
 
         let abandoned = voice.stream_start().await.expect("first session opens");
-        // No finish, no cancel: exactly what a reloaded webview leaves behind.
         let replacement = voice.stream_start().await.expect("dictation still works");
         assert_ne!(abandoned, replacement);
 
@@ -1806,12 +1598,8 @@ done
         );
     }
 
-    /// Defence in depth for a divergence this service cannot otherwise explain.
     #[tokio::test]
     async fn a_stream_already_active_refusal_rebuilds_the_engine() {
-        // Refuses the first `beginStream` and accepts every one after. The
-        // marker outlives the process, so the retry can only succeed if a fresh
-        // engine was spawned to serve it.
         let harness = Harness::new(
             r#"    *'"type":"beginStream"'*)
       if [ -e "$LOG.refused" ]; then
@@ -1831,16 +1619,12 @@ done
             matches!(&error, VoiceError::Request { code, .. } if code == "stream_already_active"),
             "{error:?}"
         );
-        // A `Request` error never recycles the process on its own. Unless the
-        // service rebuilds the engine here, dictation is over for the life of
-        // the runner.
         voice
             .stream_start()
             .await
             .expect("the next attempt gets a clean engine");
     }
 
-    /// The engine services one thing at a time, so say so.
     #[tokio::test]
     async fn a_file_transcription_is_declined_while_dictation_is_live() {
         let harness = Harness::new(COOPERATIVE);
@@ -1853,7 +1637,6 @@ done
             .expect_err("a file job must not run under a live session");
         assert!(matches!(error, VoiceError::Busy), "{error:?}");
 
-        // Declining is not the same as breaking: closing the session frees it.
         voice.stream_finish(stream).await.expect("session finishes");
         voice
             .transcribe_file(Path::new("/tmp/whatever.wav"), VoiceModel::Fast, None)
@@ -1861,13 +1644,6 @@ done
             .expect("the engine is free once the session is closed");
     }
 
-    /// The other direction, which used to park instead of declining.
-    ///
-    /// A file job started mid-dictation held the process for its whole
-    /// duration. The live session's audio queued behind it while the UI's
-    /// bounded capture buffer discarded the front of the sentence to stay
-    /// bounded, and the session could not even be closed inside the desktop
-    /// proxy's timeout.
     #[tokio::test]
     async fn dictation_is_declined_while_a_file_transcription_is_in_flight() {
         let harness = Harness::new(
@@ -1889,8 +1665,6 @@ done
                     .await
             })
         };
-        // Long enough for the file job to claim the engine, well short of the
-        // second it holds it for.
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         let error = voice
@@ -1906,12 +1680,6 @@ done
             .expect("dictation works again once the engine is free");
     }
 
-    /// A session being closed is not a session that is gone.
-    ///
-    /// The engine has not said it is done with it yet, and the close is holding
-    /// the process while it asks. Admitting anyone on the strength of a cleared
-    /// handle would park them behind exactly the work the decline exists to
-    /// keep them away from.
     #[tokio::test]
     async fn nothing_is_admitted_while_a_close_is_still_in_flight() {
         let harness = Harness::new(
@@ -1930,7 +1698,6 @@ done
             let voice = voice.clone();
             cairn_common::task::spawn(async move { voice.stream_finish(stream).await })
         };
-        // Inside the second the engine takes to answer the close.
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         let file = voice
@@ -1946,7 +1713,6 @@ done
 
         closing.await.unwrap().expect("the close completes");
 
-        // And the decline was about this moment, not a permanent state.
         voice
             .transcribe_file(Path::new("/tmp/whatever.wav"), VoiceModel::Fast, None)
             .await
@@ -1961,7 +1727,6 @@ done
         }
     }
 
-    /// The first press after app start must not pay for the model load.
     #[tokio::test]
     async fn startup_warms_the_dictation_model_before_anyone_dictates() {
         let harness = Harness::with_preferences(COOPERATIVE, dictating_with(VoiceModel::Accurate));
@@ -1984,7 +1749,6 @@ done
         );
     }
 
-    /// A press during the warm-up joins it rather than racing it.
     #[tokio::test]
     async fn a_dictation_pressed_mid_warm_up_waits_on_the_same_load() {
         let harness = Harness::with_preferences(COOPERATIVE, dictating_with(VoiceModel::Accurate));
@@ -1992,7 +1756,6 @@ done
         let voice = harness.voice();
 
         voice.prewarm_dictation();
-        // Inside the second the load takes.
         harness.wait_for_loads(1).await;
         let stream = voice
             .stream_start()
@@ -2017,8 +1780,6 @@ done
         assert!(loaded < began, "{commands:?}");
     }
 
-    /// A warm-up is opportunistic: it never parks behind real work, and never
-    /// swaps the model out from under it.
     #[tokio::test]
     async fn a_warm_up_declines_while_a_file_transcription_owns_the_engine() {
         let harness = Harness::with_preferences(
@@ -2052,10 +1813,6 @@ done
         assert_eq!(harness.loads(), ["model-fast"]);
     }
 
-    /// The race the admission check alone left open: work that registers after
-    /// the idle check and reaches the engine first. Holding the process lock
-    /// stands in for it deterministically. Waiting here would park the
-    /// warm-up behind the whole of that work.
     #[tokio::test]
     async fn a_warm_up_never_waits_for_an_engine_someone_else_holds() {
         let harness = Harness::new(COOPERATIVE);
@@ -2070,8 +1827,6 @@ done
         assert!(harness.loads().is_empty(), "{:?}", harness.loads());
     }
 
-    /// The other side of the claim: work that arrives once a warm-up holds the
-    /// engine is served after the load, not refused or raced.
     #[tokio::test]
     async fn a_file_job_arriving_mid_warm_up_runs_after_the_load() {
         let harness = Harness::with_preferences(COOPERATIVE, dictating_with(VoiceModel::Accurate));
@@ -2087,9 +1842,6 @@ done
         assert_eq!(harness.loads(), ["model-accurate", "model-fast"]);
     }
 
-    /// A disable or shutdown that lands while a load is waiting for the process
-    /// must win: the loader rechecks under the lock, so nothing spawns an
-    /// engine that the already-finished stop will never reclaim.
     #[tokio::test]
     async fn a_load_overtaken_by_disable_or_shutdown_spawns_nothing() {
         let harness = Harness::new(COOPERATIVE);
@@ -2127,8 +1879,6 @@ done
         assert_eq!(harness.loads(), ["model-fast"]);
     }
 
-    /// Choosing a different dictation model warms that one, so the next press
-    /// does not pay for the switch.
     #[tokio::test]
     async fn choosing_a_dictation_model_warms_it() {
         let harness = Harness::new(COOPERATIVE);
@@ -2151,7 +1901,6 @@ done
             "the session opens on the model the change already warmed"
         );
 
-        // Re-choosing the same model, and choosing a file model, warm nothing.
         voice
             .set_preferred_model(ModelPurpose::Dictation, VoiceModel::Accurate)
             .await
@@ -2180,9 +1929,6 @@ done
         assert!(harness.commands().is_empty(), "{:?}", harness.commands());
     }
 
-    /// A close that fails leaves the engine possibly still holding the session,
-    /// so the handle cannot simply be dropped: the process is recycled first,
-    /// and only a genuinely fresh engine is advertised as free.
     #[tokio::test]
     async fn a_close_that_fails_recycles_the_engine_before_admitting_anyone() {
         let harness = Harness::new(
@@ -2202,9 +1948,6 @@ done
             .await
             .expect_err("the engine refuses the close");
 
-        // Admitted, because the engine that might still hold the old session
-        // has been replaced rather than merely forgotten — a second `loadModel`
-        // is a second process.
         voice
             .transcribe_file(Path::new("/tmp/whatever.wav"), VoiceModel::Fast, None)
             .await

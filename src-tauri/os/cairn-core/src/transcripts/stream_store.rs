@@ -1,4 +1,3 @@
-//! Host delivery and attention policy around session-owned transcript transactions.
 use crate::agent_process::stream::{TokenCounts, TranscriptEvent};
 use crate::effects::outbox::{self, OutboxEntry};
 use crate::orchestrator::Orchestrator;
@@ -7,14 +6,7 @@ use cairn_core_base::storage::LocalDb;
 pub use cairn_session::transcripts::stream_store::*;
 use std::sync::Arc;
 
-/// Canonical durable-event insert: write the event and, as one atomic unit,
-/// emit a fully-scoped `events` db-change so the live chat transcript's delta
-/// cache always receives its invalidation. Every live/finalize insert path
-/// should funnel through this rather than hand-rolling an emit after
-/// [`insert_event`] — a skipped or mis-scoped emit is exactly what
-/// intermittently freezes the chat transcript (CAIRN-1916). Returns whether a
-/// new row landed (`false` = duplicate id); the emit fires only when a row
-/// actually lands, matching the resolver's append-only delta expectations.
+// WHY: Live transcript delta caches depend on a scoped notification after a durable append.
 pub fn insert_event_emit(
     db: Arc<LocalDb>,
     emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
@@ -39,13 +31,7 @@ pub fn insert_event_emit(
     Ok(inserted)
 }
 
-/// Finalize a streaming message and emit its scoped `events` db-change as one
-/// unit — the finalize-path counterpart to [`insert_event_emit`]. The streamed
-/// final event is inserted inside [`finalize_stream`]'s own transaction, so the
-/// emit can't ride that insert directly; routing every live finalize through
-/// here keeps the chat transcript's delta cache invalidated regardless of which
-/// backend finalized (CAIRN-1916). Returns the [`FinalizedStream`] so the caller
-/// still drains its outbox entries.
+// WHY: The storage finalizer commits the append itself; this wrapper notifies live transcript caches after it succeeds.
 pub fn finalize_stream_emit(
     db: Arc<LocalDb>,
     private_db: Arc<LocalDb>,
@@ -81,15 +67,6 @@ pub fn finalize_stream_emit(
     Ok(finalized)
 }
 
-/// Insert an event and, in the **same transaction**, stamp each push delivered
-/// by that event id (CAIRN-1881 atomic delivery seam). Event and stamps commit
-/// or roll back together, so a crashed turn whose carrying event never landed
-/// redelivers its pushes. Used by the resume-path push drain in
-/// `continue_job_impl`; mirrors [`insert_event`] but threads the stamp.
-///
-/// The resume prompt is already built, so the event lands either way. A push
-/// superseded since it was rendered is simply not stamped: the agent read its
-/// older text, and the newer generation stays pending for the next drain.
 pub fn insert_event_stamping_pushes(
     db: Arc<LocalDb>,
     event: EventInsert,
@@ -121,9 +98,6 @@ pub fn insert_event_stamping_pushes(
                             pushes.len()
                         );
                     }
-                    // CAIRN-1894: advance each delivered catch-up push's read
-                    // cursor in the same transaction, so the cursor and the
-                    // delivery stamp commit or roll back together.
                     crate::orchestrator::attention_push::advance_read_cursors_conn(conn, &push_ids)
                         .await?;
                 }
@@ -135,11 +109,6 @@ pub fn insert_event_stamping_pushes(
     })
 }
 
-/// Insert the `user` event a launch carried a thread message on and, in the
-/// **same transaction**, record that message in the operator-input ledger:
-/// the carrying-event seam [`insert_event_stamping_pushes`] is for a push, for
-/// a thread's opening delivered without one. Mirrors [`insert_event`]; a
-/// duplicate event id records nothing.
 pub fn insert_event_recording_thread_input(
     db: Arc<LocalDb>,
     event: EventInsert,
@@ -233,9 +202,6 @@ mod tests {
         assert_eq!(captured[0]["issueId"], "issue-1");
         assert_eq!(captured[0]["issue_id"], "issue-1");
 
-        // Re-inserting the same id conflicts on the UNIQUE id constraint and
-        // surfaces as an Err; crucially the helper emits nothing on the failure,
-        // so the append-only delta cache is never poked for a non-append.
         let again = insert_event_emit(db.clone(), &emitter, event);
         assert!(again.is_err());
         assert_eq!(capturing.events_named("db-change").len(), 1);
@@ -268,8 +234,6 @@ mod tests {
         )
         .unwrap();
 
-        // The finalized stream carries the run/session scope used for the emit,
-        // even though the event insert happened inside finalize's transaction.
         assert_eq!(finalized.run_id, "run-1");
         assert_eq!(finalized.session_id.as_deref(), Some("session-1"));
 

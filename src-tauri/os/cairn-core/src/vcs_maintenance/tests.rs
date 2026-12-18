@@ -103,7 +103,6 @@ fn the_operators_git_busies_the_object_store_but_a_leftover_packed_refs_lock_doe
     let git_dir = temp.path();
 
     std::fs::write(git_dir.join("packed-refs.lock"), "").unwrap();
-    // Read the clock after the write, so the lock's age is at least the offset.
     let now = SystemTime::now();
     object_store_busy(git_dir, now + Duration::from_secs(60)).unwrap();
     assert_eq!(
@@ -138,17 +137,13 @@ mod rows {
     use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
     use tempfile::TempDir;
 
-    /// The rebuild that widens `kind` keeps every row a running installation
-    /// already recorded, and then accepts a `compact` row.
     #[tokio::test]
     async fn the_object_store_migration_keeps_existing_rows_and_accepts_compactions() {
         let temp = TempDir::new().unwrap();
         let db = LocalDb::open_unsynced_for_test(temp.path().join("migration.db"))
             .await
             .unwrap();
-        // Select by name, since a sibling migration can renumber this one, and
-        // filter by version rather than slicing: composition order is not
-        // file-number order.
+        // WHY: Migration composition order is not file-number order; select by name and filter by version.
         let version = TURSO_MIGRATIONS
             .iter()
             .find(|migration| migration.name() == "object_store_maintenance")
@@ -240,9 +235,6 @@ fn rescued_refs_carry_their_capture_time() {
     );
 }
 
-/// The record shapes the live database carries: a pull request whose two
-/// status sources disagree is terminal if either says so, a draft never
-/// published to GitHub follows its issue, and anything not done holds.
 #[test]
 fn a_branch_is_finished_only_by_records_with_nothing_still_holding_it() {
     let merged = Some(("merged", 100));
@@ -305,8 +297,6 @@ mod pass {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    /// These run the real reclaim without holding its set-aside objects for
-    /// production's five minutes; no writer races a fixture's store.
     const TEST_SETTLE: Duration = Duration::ZERO;
 
     struct Fixture {
@@ -442,12 +432,10 @@ mod pass {
         let old_ms = now_ms - 40 * DAY as i64 * 1000;
         let resolved_long_ago = unix_now() - 40 * DAY as i64;
 
-        // Packed refs carry no age of their own, so these are old.
         fx.create_ref("refs/cairn/checks/finished");
         fx.create_ref("refs/cairn/checks/held-by-a-batch");
         git(&fx.repo, &["pack-refs", "--all"]);
         crate::execution::checks::hold_check_ref("refs/cairn/checks/held-by-a-batch");
-        // A loose ref written moments ago may belong to another process's batch.
         fx.create_ref("refs/cairn/checks/just-written");
 
         fx.issue_with_job(1, "job-open", "backlog", None).await;
@@ -479,8 +467,6 @@ mod pass {
         assert!(fx.has_ref("refs/heads/main"));
     }
 
-    /// The prune hides a commit nothing references once it is older than the
-    /// grace window, and leaves the base and the operator's branches alone.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn the_prune_hides_an_old_commit_nothing_references() {
@@ -590,8 +576,6 @@ mod pass {
         assert_eq!(fx.last_prune().await.0, "skipped:operator-git-busy");
     }
 
-    /// A rescued ref past the retention window: retired by a prune and by
-    /// nothing else.
     fn expired_rescued_ref() -> String {
         let old_ms = (unix_now() - 40 * DAY as i64) * 1000;
         format!("refs/cairn/rescued/old/{old_ms}")
@@ -610,11 +594,6 @@ mod pass {
             .unwrap()
     }
 
-    /// A runner that leaked check refs before it stopped needs no operator:
-    /// the first pass of the next one retires every check ref no batch holds
-    /// once it is past the cross-process grace. That is the check runner's own
-    /// deletion completed, not a prune, so a store opted out of pruning gets
-    /// it too.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn the_first_pass_retires_check_refs_an_earlier_runner_left_behind() {
@@ -622,12 +601,10 @@ mod pass {
             eprintln!("skipping check-ref recovery test: jj not resolvable");
             return;
         };
-        // Packed refs carry no age of their own, so these are old.
         fx.create_ref("refs/cairn/checks/left-behind");
         fx.create_ref("refs/cairn/checks/recovery-held-by-a-batch");
         git(&fx.repo, &["pack-refs", "--all"]);
         crate::execution::checks::hold_check_ref("refs/cairn/checks/recovery-held-by-a-batch");
-        // A loose ref written moments ago may belong to another process's batch.
         fx.create_ref("refs/cairn/checks/recovery-just-written");
         set_prune_confirmed(&fx.orch.db.local, "p-refs", &fx.project.store, false)
             .await
@@ -655,10 +632,6 @@ mod pass {
         heads
     }
 
-    /// The head swap publishes every retained operation's new id, so it runs
-    /// only under the lock of the store it rewrites; a guard for any other
-    /// store is refused with nothing changed. Under its own store's lock each
-    /// step is a named phase of the hold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial(jj)]
     async fn the_truncation_refuses_without_the_store_lock() {
@@ -729,11 +702,6 @@ mod pass {
         assert_ne!(op_heads(&fx.project.store), heads);
     }
 
-    /// The backlog sweep retires a finished branch through teardown's own
-    /// judgement: a merged branch whose bookmark holds exactly the commit its
-    /// landing recorded goes, one holding work after the landing is kept and
-    /// counted by reason, and a branch whose issue is still open is never a
-    /// candidate.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial(jj)]
     async fn the_bookmark_sweep_retires_only_what_its_landing_recorded() {
@@ -829,8 +797,6 @@ mod pass {
         );
     }
 
-    /// Nobody has to remember a switch: a small store is pruned by default,
-    /// and an explicit opt-out keeps it measured and untouched.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn the_hourly_pass_prunes_by_default_and_honours_an_opt_out() {
@@ -838,7 +804,6 @@ mod pass {
             eprintln!("skipping ref-store pass test: jj not resolvable");
             return;
         };
-        // Only a prune retires this; check refs are retired on every pass.
         let expired = expired_rescued_ref();
         fx.create_ref(&expired);
 

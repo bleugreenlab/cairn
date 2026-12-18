@@ -1,16 +1,8 @@
-//! Todo management — CRUD operations for the `todos` table.
-//!
-//! Todos are addressed by their owning job's `todos` URI and mutated through the
-//! `write` tool: `replace` rewrites the full list (DELETE + INSERT), `append`
-//! adds items after the current tail, and `patch` updates matched items by id.
-
 use crate::models::TodoItem;
 use cairn_common::ids;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// Render the stable assigned work together with the unfinished canonical todos.
-/// Stored order is preserved within each status group, while active work leads.
 pub(crate) fn render_goal_objective(base: &str, todos: &[TodoItem]) -> String {
     let unfinished = ["in_progress", "pending"]
         .into_iter()
@@ -92,9 +84,6 @@ pub(crate) async fn is_standing_thread_job_conn(
     }
 }
 
-/// Compact one-line-per-todo rendering (`[id] content - status`) returned in
-/// `write` results so the post-mutation state — including freshly assigned
-/// ids — is visible without a follow-up read. Empty list renders `(no todos)`.
 pub fn format_todos_compact(todos: &[TodoItem]) -> String {
     if todos.is_empty() {
         return "(no todos)".to_string();
@@ -106,7 +95,6 @@ pub fn format_todos_compact(todos: &[TodoItem]) -> String {
         .join("\n")
 }
 
-/// Replace all todos for a job.
 pub async fn replace_todos(
     db: &LocalDb,
     job_id: &str,
@@ -126,10 +114,6 @@ pub async fn replace_todos(
             let mut result = Vec::with_capacity(items.len());
             for (position, item) in items.iter().enumerate() {
                 let id = ids::mint_child(&job_id);
-                // Default to the 1-based position so the id matches how the
-                // list reads and is trivially guessable (item 1, 2, 3…). The
-                // `todos` table is already scoped by `job_id`, so there's
-                // nothing to namespace against — a bare number is enough.
                 let default_id = (position + 1).to_string();
                 let todo_id = item.id.as_deref().unwrap_or(&default_id);
 
@@ -172,7 +156,6 @@ pub async fn replace_todos(
     .map_err(|e| format!("Failed to replace todos: {e}"))
 }
 
-/// Append todos to the end of a job's list, continuing the `position` sequence.
 pub async fn append_todos(
     db: &LocalDb,
     job_id: &str,
@@ -186,7 +169,6 @@ pub async fn append_todos(
         Box::pin(async move {
             let now = chrono::Utc::now().timestamp();
 
-            // Find the current tail position (NULL when the job has no todos yet).
             let mut rows = conn
                 .query(
                     "SELECT COALESCE(MAX(position), -1) FROM todos WHERE job_id = ?1",
@@ -200,7 +182,6 @@ pub async fn append_todos(
 
             for item in items.iter() {
                 let id = ids::mint_child(&job_id);
-                // 1-based position id; see `replace_todos` for rationale.
                 let default_id = (next_position + 1).to_string();
                 let todo_id = item.id.as_deref().unwrap_or(&default_id);
 
@@ -237,10 +218,6 @@ pub async fn append_todos(
     .map_err(|e| format!("Failed to append todos: {e}"))
 }
 
-/// Apply partial updates to existing todos, matched by `todo_id`.
-///
-/// Only the fields present on each update are written; the rest are left intact.
-/// Returns an error naming any `todo_id` that does not exist for the job.
 pub async fn update_todos(
     db: &LocalDb,
     job_id: &str,
@@ -305,7 +282,6 @@ pub async fn update_todos(
     .map_err(|e| format!("Failed to update todos: {e}"))
 }
 
-/// Get all todos for a job, ordered by position.
 pub async fn get_todos_for_job(db: &LocalDb, job_id: &str) -> Result<Vec<TodoItem>, String> {
     let job_id = job_id.to_string();
     db.read(|conn| Box::pin(async move { get_todos_for_job_conn(conn, &job_id).await }))
@@ -342,7 +318,6 @@ pub(crate) async fn get_todos_for_job_conn(
     Ok(todos)
 }
 
-/// Get current todos for every job in an issue.
 pub async fn get_todos_for_issue(
     db: &LocalDb,
     issue_id: &str,
@@ -372,7 +347,6 @@ pub async fn get_todos_for_issue(
     .map_err(|e| format!("Failed to load issue todos: {e}"))
 }
 
-/// Get todo progress string like "3/5 todos" for a job.
 pub async fn get_todo_progress(db: &LocalDb, job_id: &str) -> Option<String> {
     let todos = get_todos_for_job(db, job_id).await.ok()?;
     if todos.is_empty() {
@@ -383,22 +357,14 @@ pub async fn get_todo_progress(db: &LocalDb, job_id: &str) -> Option<String> {
     Some(format!("{}/{} todos", completed, todos.len()))
 }
 
-/// Accepted keys for one `TodoWriteItem`, surfaced verbatim in a rejection when
-/// an append/replace item is mis-keyed (e.g. `title` instead of `content`) so
-/// the agent learns the real shape without a discovery round-trip. Keep in sync
-/// with the struct fields below.
 pub const TODO_WRITE_ITEM_KEYS: &str =
     "content (required), status (required), id, priority, activeForm";
 
-/// Accepted keys for one `TodoUpdateItem` (a partial update matched by `id`).
-/// Keep in sync with the struct fields below.
 pub const TODO_UPDATE_ITEM_KEYS: &str = "id (required), content, status, priority, activeForm";
 
-/// Input item for replace/append (before DB insertion).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TodoWriteItem {
-    /// Agent-assigned ID
     pub id: Option<String>,
     pub content: String,
     pub status: String,
@@ -472,8 +438,6 @@ mod tests {
     }
 }
 
-/// Partial update for an existing todo, matched by `id` (the agent-assigned
-/// `todo_id`). Absent fields are left unchanged.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TodoUpdateItem {

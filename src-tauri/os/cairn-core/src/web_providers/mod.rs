@@ -1,31 +1,3 @@
-//! The web-service slots, backed by providers that packs declare.
-//!
-//! The app compiles in the slot set and each slot's result contract
-//! ([`cairn_packs::provider::Slot`]), the generic adapter engines (the
-//! declarative HTTP engine in [`cairn_packs::provider::http`] and the MCP-tool
-//! binding in [`cairn_packs::provider::binding`]), the generic OAuth flow for a
-//! declared client ([`oauth`]), and the zero-config defaults (`regular` fetch,
-//! `local` PDF). Everything about a particular provider — endpoint, headers,
-//! body, result paths, options, the hosts its credential may reach, the MCP
-//! tool it calls, the OAuth client it authorizes — is data in an installed
-//! pack. Adding a provider is a change to a pack, never here.
-//!
-//! Which provider fills a slot is workspace state: the slot's scalar in
-//! `settings.yaml` (`activeWebSearch`, `activeWebFetch`) names a pack id, and a
-//! pack provides at most one provider per slot (its `providers/<slot>.yaml`).
-//! Options live under the slot's map keyed by pack id (`webSearch.<pack>`).
-//! Installing a provider pack never activates it.
-//!
-//! A provider failure (a non-2xx response, a refused tool call) is an `Err` in
-//! every slot, so an agent reads it as a failed read. A configuration gap
-//! (nothing selected, not installed, no key, not authorized, needs setup) is
-//! `Ok` guidance naming where to fix it.
-//!
-//! An option whose choices come from the provider's credential is filled from
-//! that credential where it can be, at connect and at use ([`choices`]).
-//! [`readiness`] never makes that request: it stays a synchronous read of what
-//! is stored.
-
 pub mod choices;
 mod migrate;
 pub mod oauth;
@@ -43,17 +15,12 @@ use crate::security::BrokeredSecret;
 
 pub use migrate::{migrate_workspace, MigrationReport};
 
-/// Where the operator installs, selects and keys a web-service provider. Every
-/// agent-facing message that says where to configure one uses this, so the
-/// install surface's final name is one edit.
 pub const LIBRARY_LOCATION: &str = "the Library";
 
-/// How long a slot waits on an MCP-bound provider's tool call.
 const MCP_SLOT_TIMEOUT_MS: u32 = 120_000;
 
 type Options = HashMap<String, serde_yaml::Value>;
 
-/// The `settings.yaml` scalar naming the slot's active provider.
 pub fn scalar_key(slot: Slot) -> &'static str {
     match slot {
         Slot::WebSearch => "activeWebSearch",
@@ -62,7 +29,6 @@ pub fn scalar_key(slot: Slot) -> &'static str {
     }
 }
 
-/// The `settings.yaml` map holding each provider's options, keyed by pack id.
 pub fn options_key(slot: Slot) -> &'static str {
     match slot {
         Slot::WebSearch => "webSearch",
@@ -71,8 +37,6 @@ pub fn options_key(slot: Slot) -> &'static str {
     }
 }
 
-/// The compiled zero-config provider a slot falls back to, which a scalar may
-/// name explicitly. Web search has none.
 pub fn builtin_default(slot: Slot) -> Option<&'static str> {
     match slot {
         Slot::WebSearch => None,
@@ -81,7 +45,6 @@ pub fn builtin_default(slot: Slot) -> Option<&'static str> {
     }
 }
 
-/// The built-in default's display label.
 fn builtin_label(slot: Slot) -> Option<&'static str> {
     match slot {
         Slot::WebSearch => None,
@@ -90,7 +53,6 @@ fn builtin_label(slot: Slot) -> Option<&'static str> {
     }
 }
 
-/// The slot's selected provider name, trimmed, if one is set.
 pub fn active_name(config_dir: &Path, slot: Slot) -> Option<String> {
     let file = crate::config::settings::load_settings_file(config_dir).ok()?;
     let name = match slot {
@@ -102,7 +64,6 @@ pub fn active_name(config_dir: &Path, slot: Slot) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// The options stored for one pack's provider in a slot (empty when none).
 pub fn load_options(config_dir: &Path, slot: Slot, pack: &str) -> Options {
     let Ok(file) = crate::config::settings::load_settings_file(config_dir) else {
         return Options::new();
@@ -116,8 +77,6 @@ pub fn load_options(config_dir: &Path, slot: Slot, pack: &str) -> Options {
     .unwrap_or_default()
 }
 
-/// The provider an installed pack declares for `slot`, read from the pack's
-/// installed layer (what the operator approved), not its source.
 pub fn installed_provider(
     config_dir: &Path,
     pack: &str,
@@ -129,8 +88,6 @@ pub fn installed_provider(
     provider::load_pack_provider(&cairn_packs::lock::pack_dir(config_dir, pack), pack, slot)
 }
 
-/// Every installed pack's provider for `slot`, in pack-id order. A pack whose
-/// declaration does not load is reported beside the ones that do.
 pub fn installed_providers(
     config_dir: &Path,
     slot: Slot,
@@ -152,28 +109,20 @@ pub fn installed_providers(
         .collect()
 }
 
-/// What backs a slot right now.
 #[derive(Debug)]
 pub enum Resolved {
-    /// Nothing is selected, or the slot's built-in default is.
     Unconfigured,
-    /// The scalar names a pack that is not installed or provides no provider
-    /// for this slot.
     NotInstalled { name: String },
-    /// The named pack's installed declaration does not load.
     Invalid { name: String, error: String },
-    /// A pack provider with its stored options.
     Provider(Box<Active>),
 }
 
-/// The selected provider and the options it was configured with.
 #[derive(Debug)]
 pub struct Active {
     pub provider: PackProvider,
     pub options: Options,
 }
 
-/// Resolve which pack provider backs `slot`.
 pub fn resolve(config_dir: &Path, slot: Slot) -> Resolved {
     let Some(name) = active_name(config_dir, slot) else {
         return Resolved::Unconfigured;
@@ -191,9 +140,6 @@ pub fn resolve(config_dir: &Path, slot: Slot) -> Resolved {
     }
 }
 
-/// Whether a pack credential holds a usable value: a stored secret, or an
-/// OAuth token that is not known to be dead. A store read failure is kept,
-/// because absence has not been established.
 pub fn credential_present(pack: &str, credential: &CredentialDecl) -> Result<bool, String> {
     match &credential.kind {
         CredentialKind::Secret { var } => crate::config::secrets::has_secret(
@@ -213,8 +159,6 @@ pub fn credential_present(pack: &str, credential: &CredentialDecl) -> Result<boo
     }
 }
 
-/// Why a credential cannot be used yet: an unfilled secret is `MissingVars`
-/// ("needs key"), an unauthorized OAuth credential is `NeedsAuth`.
 pub fn credential_readiness(pack: &str, credential: &CredentialDecl) -> Option<NotReady> {
     match credential_present(pack, credential) {
         Ok(true) => None,
@@ -228,9 +172,6 @@ pub fn credential_readiness(pack: &str, credential: &CredentialDecl) -> Option<N
     }
 }
 
-/// Why the MCP server a binding names cannot be called yet, in the readiness
-/// vocabulary the MCP layer gates connections with. A server the user
-/// authored is not gated, as for any agent; it fails loudly at call time.
 fn binding_readiness(config_dir: &Path, binding: &McpBinding) -> Option<NotReady> {
     let entries = crate::config::mcp_servers::workspace_mcp_entries(
         config_dir,
@@ -244,8 +185,6 @@ fn binding_readiness(config_dir: &Path, binding: &McpBinding) -> Option<NotReady
     }
 }
 
-/// Why a provider cannot run yet: its credential, or the MCP server it binds,
-/// then any required option left blank.
 pub fn readiness(config_dir: &Path, provider: &PackProvider) -> Option<NotReady> {
     let reach = match (&provider.provider.adapter, &provider.credential) {
         (Adapter::Mcp(binding), _) => binding_readiness(config_dir, binding),
@@ -262,8 +201,6 @@ pub fn readiness(config_dir: &Path, provider: &PackProvider) -> Option<NotReady>
     })
 }
 
-/// The credential `pack` declares under `credential`, read from its installed
-/// layer.
 fn installed_credential(
     config_dir: &Path,
     pack: &str,
@@ -278,7 +215,6 @@ fn installed_credential(
         .ok_or_else(|| format!("Pack `{pack}` declares no credential `{credential}`"))
 }
 
-/// Store the operator's value for a pack `secret` credential in the keychain.
 pub fn store_credential(
     config_dir: &Path,
     pack: &str,
@@ -304,8 +240,6 @@ pub fn store_credential(
     )
 }
 
-/// Remove a pack credential's stored value: a secret, or an OAuth token and
-/// any pending authorization. Succeeds when none is stored.
 pub fn delete_credential(config_dir: &Path, pack: &str, credential: &str) -> Result<(), String> {
     let declared = installed_credential(config_dir, pack, credential)?;
     match &declared.kind {
@@ -317,9 +251,6 @@ pub fn delete_credential(config_dir: &Path, pack: &str, credential: &str) -> Res
     }
 }
 
-/// The value a provider's credential holds right now, brokered so it is a
-/// scrub target before it reaches a header: page content and error bodies flow
-/// straight to the agent. `None` when nothing usable is stored.
 pub async fn credential_value(
     pack: &str,
     credential: &CredentialDecl,
@@ -335,8 +266,6 @@ pub async fn credential_value(
     }
 }
 
-/// Select (or clear) the provider for a slot. A name must be the built-in
-/// default or an installed pack that provides the slot.
 pub fn set_active(config_dir: &Path, slot: Slot, name: Option<&str>) -> Result<(), String> {
     let name = name.map(str::trim).filter(|name| !name.is_empty());
     if let Some(name) = name {
@@ -367,7 +296,6 @@ pub fn set_active(config_dir: &Path, slot: Slot, name: Option<&str>) -> Result<(
     )
 }
 
-/// Validate and store one pack provider's options under `<mapkey>.<pack>`.
 pub fn upsert_options(
     config_dir: &Path,
     slot: Slot,
@@ -401,18 +329,14 @@ pub fn upsert_options(
     )
 }
 
-/// A slot as the Library shows it: which provider is selected and every
-/// installed provider for it. Carries credential presence, never a value.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlotView {
     pub slot: Slot,
     pub active: Option<String>,
-    /// The compiled zero-config provider, selected when `active` is null.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub builtin: Option<BuiltinView>,
     pub providers: Vec<ProviderView>,
-    /// Installed packs whose declaration for this slot does not load.
     pub invalid: Vec<InvalidProviderView>,
 }
 
@@ -433,11 +357,8 @@ pub struct ProviderView {
     pub not_ready: Option<NotReady>,
     pub options: Vec<cairn_packs::provider_options::ProviderOption>,
     pub saved_options: Options,
-    /// The credential an `http` provider sends; absent for an MCP binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<CredentialView>,
-    /// The MCP server an `mcp` provider calls, which its own connection
-    /// authorizes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_server: Option<String>,
 }
@@ -447,11 +368,9 @@ pub struct ProviderView {
 pub struct CredentialView {
     pub name: String,
     pub label: String,
-    /// `secret` or `oauth`.
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub var: Option<String>,
-    /// A secret is stored, or an OAuth token is authorized. Never the value.
     pub present: bool,
     pub hosts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -506,7 +425,6 @@ impl ProviderView {
     }
 }
 
-/// The view of one slot.
 pub fn slot_view(config_dir: &Path, slot: Slot) -> SlotView {
     let active = active_name(config_dir, slot).filter(|name| builtin_default(slot) != Some(name));
     let mut providers = Vec::new();
@@ -531,7 +449,6 @@ pub fn slot_view(config_dir: &Path, slot: Slot) -> SlotView {
     }
 }
 
-/// The view of every slot a pack provider can fill today.
 pub fn slot_views(config_dir: &Path) -> Vec<SlotView> {
     Slot::ALL
         .into_iter()
@@ -539,8 +456,6 @@ pub fn slot_views(config_dir: &Path) -> Vec<SlotView> {
         .collect()
 }
 
-/// The labels of the providers the app's library offers for `slot`, for
-/// guidance that tells an agent what it could ask the operator to install.
 pub fn offered_labels(config_dir: &Path, slot: Slot) -> Vec<String> {
     let Some(resource_dir) = cairn_packs::source_dir(config_dir) else {
         return Vec::new();
@@ -559,9 +474,6 @@ pub fn offered_labels(config_dir: &Path, slot: Slot) -> Vec<String> {
     labels
 }
 
-/// Whether a credentialed request may go to `url`: HTTPS, to a host the
-/// credential lists. Checked before the first byte is sent and again on every
-/// redirect hop.
 fn may_reach(hosts: &[String], url: &url::Url) -> bool {
     url.scheme() == "https"
         && url
@@ -600,13 +512,7 @@ impl std::fmt::Display for RefusedRedirect {
     }
 }
 
-/// Send a prepared provider request, refusing before anything leaves the
-/// machine unless the URL's host is one the credential lists, and refusing any
-/// redirect that would carry the request to a host it does not list.
-///
-/// reqwest drops `Authorization` on a cross-host redirect but keeps custom
-/// headers such as `x-api-key`, so following redirects freely would hand a
-/// key to whatever host a provider pointed at.
+// WHY: reqwest strips Authorization on cross-host redirects but can retain custom credential headers.
 pub async fn send(
     pack: &str,
     credential: &CredentialDecl,
@@ -662,17 +568,11 @@ pub async fn send(
     })
 }
 
-/// What an MCP-bound provider's call produced.
 pub enum McpOutcome {
-    /// The tool's text result.
     Text(String),
-    /// The bound server cannot be connected: it is not ready, or is gone.
     NotConnected,
 }
 
-/// Call an MCP-bound provider's tool. The server is resolved through the
-/// readiness-gated MCP layer, so a pack server that is not ready is never
-/// connected and a settings server of the same name shadows the pack's.
 pub async fn mcp_call(
     orch: &crate::orchestrator::Orchestrator,
     provider: &PackProvider,
@@ -703,8 +603,6 @@ pub async fn mcp_call(
         .map(McpOutcome::Text)
 }
 
-/// The gateway call for a binding, split out so it is testable against a mock
-/// gateway.
 async fn call_binding(
     gateway: &dyn crate::gateway::McpGateway,
     config: &crate::security::BrokeredMcpConfig,
@@ -724,15 +622,12 @@ async fn call_binding(
             Some(MCP_SLOT_TIMEOUT_MS),
         )
         .await
-        // `result: text`, the only form: a markdown slot has no place for an
-        // image block, so the composed text is the result.
         .map(|result| result.text)
 }
 
 #[cfg(test)]
 mod tests;
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -748,9 +643,6 @@ pub mod testing {
         std::fs::write(path, text).unwrap();
     }
 
-    /// A resource dir holding one search provider pack named `id`, whose
-    /// credential var is `var`. Each test uses its own id, because the mock
-    /// keychain is shared by every test in the process.
     pub fn fixture_pack(resources: &Path, id: &str, var: &str) {
         let root = resources.join("packs").join(id);
         write(
@@ -777,7 +669,6 @@ pub mod testing {
         cairn_packs::sync_one_pack(&RealGitClient, &RealFileSystem, resources, config, id).unwrap();
     }
 
-    /// An orchestrator over a scratch database whose config dir is `config`.
     pub async fn orchestrator(config: &Path) -> crate::orchestrator::Orchestrator {
         use std::sync::Arc;
         let local = cairn_core_base::storage::LocalDb::open_migrated_for_test(
@@ -814,7 +705,6 @@ pub mod testing {
         }
     }
 
-    /// The app's real resource directory: `src-tauri`, holding `packs/`.
     pub fn app_resources() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
@@ -826,9 +716,6 @@ pub mod testing {
         }
     }
 
-    /// A resource dir holding one fetch provider pack named `id` whose required
-    /// `account` is a select fetched with its secret credential (var `var`) from
-    /// `api.<id>.test`, which cannot resolve.
     pub fn choices_pack(resources: &Path, id: &str, var: &str) {
         let root = resources.join("packs").join(id);
         write(
@@ -872,7 +759,6 @@ adapter:
         format!(r#"{{"success":true,"result":[{items}]}}"#)
     }
 
-    /// A listing stand-in that records each request and answers with `answer`.
     pub fn listing(
         seen: &std::sync::Arc<std::sync::Mutex<Vec<PreparedRequest>>>,
         answer: impl Fn() -> choices::test_listing::Answer + Send + Sync + 'static,

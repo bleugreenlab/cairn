@@ -7,8 +7,6 @@ use crate::config::{
 };
 use std::path::Path;
 
-/// Preserve desktop-automation opt-in when converting fleet selections. An
-/// offered pack is not installed by the ordinary startup sync.
 pub(crate) fn migrate_desktop_automation(
     git: &dyn cairn_core_base::services::GitClient,
     fs: &dyn cairn_core_base::services::FileSystem,
@@ -25,8 +23,6 @@ pub(crate) fn migrate_desktop_automation(
         .is_empty()
         && pack::lock::read_lock(config_dir, "axon").is_none()
     {
-        // Also repairs a selection persisted by an earlier conversion, or by
-        // a conversion whose pack install failed. Never resync an existing pack.
         let source = pack::source_dir(config_dir)
             .ok_or("Cannot migrate Axon selection: no recorded app resource directory")?;
         sync_one_pack(git, fs, &source, config_dir, "axon")?;
@@ -35,7 +31,6 @@ pub(crate) fn migrate_desktop_automation(
 }
 #[cfg(test)]
 const DEFAULT_BRANCH: &str = "main";
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -62,7 +57,6 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
-    /// A shipped pack's source root inside a fake resource dir.
     fn source_pack(resources: &Path, id: &str) -> PathBuf {
         resources.join("packs").join(id)
     }
@@ -75,7 +69,6 @@ mod tests {
     fn agent_body(body: &str) -> String {
         format!("---\nname: Explore\ndescription: d\ntools: Read\n---\n\n{body}\n")
     }
-    /// A complete default `core` pack: one of every library kind.
     fn write_complete_resources(resources: &Path) {
         write_manifest(resources, "core", true);
         let root = source_pack(resources, "core");
@@ -92,8 +85,6 @@ mod tests {
             "name: Example\n",
         );
     }
-    /// A non-default pack carrying one skill and one MCP server, the `matlab`
-    /// archetype in miniature.
     fn write_optional_pack(resources: &Path, id: &str) {
         write_manifest(resources, id, false);
         let root = source_pack(resources, id);
@@ -106,8 +97,6 @@ mod tests {
             &format!("mcpServers:\n  {id}:\n    type: stdio\n    command: ${{{id}_BIN}}\n"),
         );
     }
-    /// Every file in the workspace except git internals, so a sync can be
-    /// asserted to have written nothing.
     fn snapshot_tree(root: &Path) -> BTreeMap<String, String> {
         fn walk(root: &Path, dir: &Path, into: &mut BTreeMap<String, String>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -135,9 +124,6 @@ mod tests {
         walk(root, root, &mut map);
         map
     }
-    /// A workspace exactly as the pre-pack bundle sync left one: every shipped
-    /// file materialized flat, committed under a legacy bundle subject, and a
-    /// global `.bundle-sync` marker. No `packs/` directory anywhere.
     fn seed_legacy_workspace(repo: &Path, resources: &Path, pack_ids: &[&str]) {
         std::fs::create_dir_all(repo).unwrap();
         for id in pack_ids {
@@ -251,8 +237,6 @@ mod tests {
         migrate_desktop_automation(&RealGitClient, &RealFileSystem, &repo).unwrap();
         assert_eq!(snapshot_tree(&repo), before);
     }
-    /// Every connector this repository ships must actually reach the catalog,
-    /// and one that asks for nothing must be ready the moment it installs.
     #[test]
     fn every_shipped_connector_reaches_the_catalog_and_states_its_readiness() {
         use crate::config::mcp_servers::NotReady;
@@ -360,9 +344,6 @@ mod tests {
         assert!(pack_lock::read_lock(&repo, "matlab").is_none());
         assert!(!repo.join("packs/matlab").exists());
     }
-    /// A shipped route takes the pack's next version in place; a route the
-    /// user defines under the same name is a different file in front of it,
-    /// untouched by the update and in force until they delete it.
     #[test]
     fn a_shipped_route_updates_in_place_under_the_users_own() {
         let temp = TempDir::new().unwrap();
@@ -388,10 +369,6 @@ mod tests {
             "name: followed v2\n"
         );
     }
-    /// A workspace from before packs holds flat copies committed by the old
-    /// bundle sync. The first in-place sync adopts the packs, deletes the
-    /// copies it can prove are theirs, keeps one the user edited, and commits
-    /// the move once.
     #[test]
     fn a_pre_pack_workspace_migrates_its_copies_into_the_packs() {
         let temp = TempDir::new().unwrap();
@@ -400,7 +377,6 @@ mod tests {
         write_complete_resources(&resources);
         write_optional_pack(&resources, "matlab");
         seed_legacy_workspace(&repo, &resources, &["core", "matlab"]);
-        // An edit made after the old sync's commit is the user's.
         write(&repo.join("agents/explore.md"), &agent_body("my edit"));
 
         sync_workspace_packs(&RealGitClient, &RealFileSystem, &resources, &repo, "1.0.0").unwrap();
@@ -430,8 +406,6 @@ mod tests {
         assert!(!again.updated, "{again:?}");
         assert_eq!(snapshot_tree(&repo), after);
     }
-    /// An uninstall must survive the next startup, and a user's own definition
-    /// of a name the pack shipped is a separate file the uninstall never touches.
     #[test]
     fn an_uninstall_holds_across_a_restart_and_keeps_your_definitions() {
         let temp = TempDir::new().unwrap();
@@ -464,9 +438,6 @@ mod tests {
         sync_workspace_packs(&git, &fs, &resources, &repo, "1.0.0").unwrap();
         assert!(pack_lock::read_lock(&repo, "matlab").is_some());
     }
-    /// Removing one item keeps the pack installed and updating around it: a
-    /// removed library item stays staged but resolves for nothing, a removed
-    /// MCP server leaves the layer, and restoring is one explicit action.
     #[test]
     fn a_removed_item_stays_removed_while_its_pack_keeps_updating() {
         let temp = TempDir::new().unwrap();
@@ -517,8 +488,6 @@ mod tests {
             .is_some());
         assert!(pack::mcp::load_pack_mcp_servers(&repo).contains_key("matlab"));
     }
-    /// The same guarantee for a `default: true` pack, which the planner would
-    /// otherwise reinstall wholesale on every launch.
     #[test]
     fn uninstalling_a_default_pack_also_holds() {
         let temp = TempDir::new().unwrap();
@@ -545,9 +514,6 @@ mod tests {
         assert!(pack_lock::read_lock(&repo, "core").is_some());
         assert!(pack_lock::read_lock(&repo, "matlab").is_none());
     }
-    /// A route deleted from its pack's source leaves a workspace that had it
-    /// installed at the next sync: the staged tree is replaced whole, so the
-    /// installed copy goes and the pack no longer records it.
     #[test]
     fn a_route_deleted_from_its_pack_is_removed_from_an_installed_workspace() {
         let temp = TempDir::new().unwrap();
@@ -578,8 +544,6 @@ mod tests {
     }
     #[test]
     fn a_retired_resource_is_no_longer_shipped() {
-        // Retiring a pack resource means deleting it from the pack's source
-        // tree; listing it under `retired:` alone would leave it shipping.
         let packs = pack::discover_available_packs(shipped_resources());
         assert!(
             !packs.is_empty(),
@@ -631,8 +595,6 @@ mod tests {
         assert!(!provision_workflow_runtime(&RealFileSystem, &resource_dir, &cairn_home).unwrap());
         assert!(!cairn_home.join("runtime").exists());
     }
-    /// A pack's machine service is inventoried by its lock and never copied
-    /// into the workspace: it runs from the app bundle's declaration.
     #[test]
     fn a_packed_service_is_inventoried_and_never_mirrored() {
         let temp = TempDir::new().unwrap();
@@ -655,9 +617,6 @@ mod tests {
         let entry = &pack::mcp::load_pack_mcp_servers(&repo)["probe"];
         assert_eq!(entry.config.service.as_deref(), Some("probe"));
     }
-    /// Shipped workflows load on a fresh workspace and take pack updates in
-    /// place; a workflow the user defines under the same name is theirs and
-    /// survives every later sync.
     #[test]
     fn a_packed_workflow_lists_updates_in_place_and_yields_to_yours() {
         fn write_workflow(resources: &Path, body: &str) {

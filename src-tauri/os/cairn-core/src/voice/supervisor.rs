@@ -131,18 +131,10 @@ pub enum ProtocolEvent {
 
 type EventSink = Arc<dyn Fn(ProtocolEvent) + Send + Sync>;
 
-/// How many times, and how far apart, an engine spawn waits out a busy
-/// executable. See [`spawn_engine`].
 const BUSY_EXECUTABLE_RETRIES: u32 = 50;
 const BUSY_EXECUTABLE_BACKOFF: Duration = Duration::from_millis(10);
 
-/// Spawn an engine, waiting out a moment in which its file is busy.
-///
-/// Linux refuses to execute a file that any process holds open for writing
-/// (ETXTBSY). An engine is executed moments after it is written (a handoff is
-/// copied and then probed), and any thread of this process that forks during
-/// that write gives its child the descriptor until the child execs. The window
-/// is a fork's length and closes on its own, so a short retry is the remedy.
+// WHY: Linux can return ETXTBSY just after a handoff while the rebuilding process still holds its write handle.
 pub(super) async fn spawn_engine(command: &mut Command) -> std::io::Result<Child> {
     let mut attempts = 0;
     loop {
@@ -159,8 +151,6 @@ pub(super) async fn spawn_engine(command: &mut Command) -> std::io::Result<Child
     }
 }
 
-/// One verified child whose stdout is drained for its entire lifetime. Commands
-/// subscribe before writing, so responses cannot race their waiter.
 pub struct VoiceProcess {
     child: Arc<tokio::sync::Mutex<Child>>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
@@ -186,10 +176,7 @@ impl VoiceProcess {
             .kill_on_drop(true)
             .env_clear()
             .env("RUST_BACKTRACE", "0");
-        // Its own process group is all `terminate_process_tree` needs for
-        // `kill(-pid)`. A `pre_exec(setsid)` would do the same and also force
-        // the spawn onto `fork()`, which on macOS holds the allocator's locks
-        // process-wide; the engine has piped stdio and no terminal to leave.
+        // WHY: A pre-exec hook can deadlock on inherited allocator locks after fork on macOS.
         #[cfg(unix)]
         command.process_group(0);
         let mut child = spawn_engine(&mut command)
@@ -352,10 +339,7 @@ impl VoiceProcess {
     ) -> VoiceResult<ProtocolEvent> {
         let mut receiver = self.events_tx.subscribe();
         self.write(command).await?;
-        // The idle clock belongs to this request, so only this request's events
-        // re-arm it. Re-arming on every event the dispatcher broadcasts would
-        // measure the engine's general liveness instead, letting a chatty
-        // neighbour keep a request that will never be answered waiting forever.
+        // WHY: Unrelated stream events must not extend the reply deadline.
         let mut deadline = tokio::time::Instant::now() + timeout;
         loop {
             let event = tokio::time::timeout_at(deadline, receiver.recv())
@@ -529,8 +513,6 @@ mod tests {
         directory
     }
 
-    /// A spawn that meets an engine still open for writing, as a fork elsewhere
-    /// in the process leaves it, waits for the writer to let go.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_engine_still_open_for_writing_spawns_once_released() {
@@ -638,13 +620,10 @@ done"#,
         process.shutdown().await.unwrap();
     }
 
-    /// A waiter measures its own request, not the engine's pulse.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_waiter_times_out_on_its_own_silence_not_the_engines() {
-        // An engine that chatters about a different request and never answers
-        // this one. While the timeout re-armed on every event, this waiter
-        // outlived its deadline for as long as the chatter continued.
+        // WHY: Unrelated engine events must not extend the reply deadline.
         let engine = fake_engine(
             r#"while IFS= read -r command; do
   case "$command" in

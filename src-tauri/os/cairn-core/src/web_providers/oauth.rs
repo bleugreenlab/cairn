@@ -1,21 +1,3 @@
-//! Authorizing a pack's `oauth` credential: the declared pre-registered client,
-//! run by the generic PKCE and token-store code in [`crate::security::mcp_oauth`].
-//!
-//! Nothing here names a provider. The endpoints, client id, scopes and redirect
-//! come from the credential's declaration; the token lives in the OAuth store
-//! at the same account a secret would (`pack:{pack}/{credential}`), so one
-//! keychain namespace holds every pack credential whatever its kind.
-//!
-//! A relay redirect completes out of band: the authorization server sends the
-//! operator to the app relay page, which deep-links `cairn://auth-callback?
-//! provider=<relay>&code=…&state=…` into the desktop, and [`resolve_relay`]
-//! finds the one installed credential that claims that relay. The pending
-//! record's `state` is the authority on completion; the relay only routes.
-//!
-//! No refresh token is issued unless the client allows `offline_access` and
-//! the declaration asks for it. The store refreshes whenever one exists, so
-//! that is a change to the declaration alone.
-
 use std::path::Path;
 
 use cairn_packs::provider::{CredentialDecl, OAuthDecl, OAuthRedirect};
@@ -25,10 +7,8 @@ use crate::security::mcp_oauth::{
     build_authorize_url, exchange_code, generate_pkce, generate_state,
 };
 
-/// How long a started authorization may wait for its callback.
 const PENDING_MAX_AGE_SECS: i64 = 600;
 
-/// The OAuth-store account holding a pack credential's token.
 pub fn account(pack: &str, credential: &str) -> String {
     crate::config::secrets::pack_credential_key(pack, credential)
 }
@@ -37,7 +17,6 @@ fn pending_account(pack: &str, credential: &str) -> String {
     format!("{}/pending", account(pack, credential))
 }
 
-/// The authorization status of a pack credential. Never refreshes.
 pub fn status(pack: &str, credential: &str) -> OAuthStatus {
     store::status(&account(pack, credential))
 }
@@ -50,20 +29,15 @@ fn declared(config_dir: &Path, pack: &str, credential: &str) -> Result<OAuthDecl
         .ok_or_else(|| format!("Credential `{pack}/{credential}` is not an OAuth credential"))
 }
 
-/// The redirect a declared credential uses: its relay page, or `loopback`.
 pub fn redirect(config_dir: &Path, pack: &str, credential: &str) -> Result<OAuthRedirect, String> {
     Ok(declared(config_dir, pack, credential)?.redirect)
 }
 
-/// A started authorization: the URL to open, and the redirect it names.
 pub struct Started {
     pub url: String,
     pub redirect_uri: String,
 }
 
-/// Start authorizing a credential: record the pending PKCE verifier and state,
-/// and return the authorize URL. `loopback_uri` is the listener's redirect for
-/// a `loopback` declaration and is ignored for a relay.
 pub fn begin(
     config_dir: &Path,
     pack: &str,
@@ -102,14 +76,10 @@ pub fn begin(
     Ok(Started { url, redirect_uri })
 }
 
-/// Drop a started authorization that will not complete.
 pub fn abandon(pack: &str, credential: &str) {
     let _ = store::take_pending(&pending_account(pack, credential));
 }
 
-/// The scopes to record for a completed authorization. RFC 6749 §5.1 omits
-/// `scope` from a token response when the grant matches the request, so an
-/// absent value means everything asked for, not nothing.
 fn granted_scopes(response_scope: Option<&str>, requested: &[String]) -> Vec<String> {
     match response_scope.map(str::trim).filter(|s| !s.is_empty()) {
         Some(scope) => scope.split_whitespace().map(str::to_string).collect(),
@@ -117,24 +87,17 @@ fn granted_scopes(response_scope: Option<&str>, requested: &[String]) -> Vec<Str
     }
 }
 
-/// The issuer recorded for a declared client: the authorize endpoint's origin.
 fn issuer_of(authorize: &str) -> Option<String> {
     let url = url::Url::parse(authorize).ok()?;
     Some(format!("{}://{}", url.scheme(), url.host_str()?))
 }
 
-/// Drop the pending authorization of the credential that claims `relay`: the
-/// callback carried an error, or no code, so it will not complete. A relay no
-/// credential claims has nothing pending.
 pub fn abandon_relay(config_dir: &Path, relay: &str) {
     if let Ok((pack, credential)) = resolve_relay(config_dir, relay) {
         abandon(&pack, &credential);
     }
 }
 
-/// Finish an authorization: consume the pending record, check its age and
-/// `state`, exchange the code, and store the token. Then any option whose
-/// choices the token can list is settled; that never fails the connect.
 pub async fn complete(
     config_dir: &Path,
     pack: &str,
@@ -187,7 +150,6 @@ pub async fn complete(
     Ok(store::status(&account))
 }
 
-/// Complete a relay callback for the credential that claims `relay`.
 pub async fn complete_relay(
     config_dir: &Path,
     relay: &str,
@@ -202,16 +164,11 @@ pub async fn complete_relay(
     Ok((pack, credential))
 }
 
-/// Remove a credential's token and any pending authorization. Succeeds when
-/// none is stored.
 pub fn sign_out(pack: &str, credential: &str) -> Result<(), String> {
     abandon(pack, credential);
     store::delete(&account(pack, credential))
 }
 
-/// The one installed credential that claims `relay`, as `(pack, credential)`.
-/// A relay no installed credential claims is refused by name, never routed to
-/// a default; install keeps a relay to one claimant, and two are refused too.
 pub fn resolve_relay(config_dir: &Path, relay: &str) -> Result<(String, String), String> {
     let mut holders = cairn_packs::provider::relay_holders(config_dir, relay);
     match holders.len() {
@@ -233,18 +190,13 @@ pub fn resolve_relay(config_dir: &Path, relay: &str) -> Result<(String, String),
     }
 }
 
-/// What [`adopt_legacy_record`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyRecordAdoption {
     Absent,
     Moved,
-    /// The pack account already held a record; the legacy one was deleted.
     Superseded,
 }
 
-/// Move an OAuth record a compiled provider kept at `{slot}/{pack}` to the
-/// pack credential's account, deleting the old record and its pending entry.
-/// One stored truth: after this, nothing reads the old account.
 pub(super) fn adopt_legacy_record(
     legacy: &str,
     credential: &CredentialDecl,

@@ -1,6 +1,3 @@
-//! Complete reconstructed job history, selected before any context projection.
-//! The reader lives in cairn-db so crates below core share the one canonical
-//! source; this module keeps core's established path.
 pub use cairn_core_base::storage::events::job_history::{
     load_job_history, load_job_history_reporting, HistoryMode, LoadedJobHistory,
 };
@@ -39,7 +36,6 @@ mod tests {
             audit.reconstruction[&fixture.undecodable],
             Reconstruction::Undecodable
         );
-        // The restored row displays after the cut but has an earlier sequence.
         let suffix = [
             &fixture.tied,
             &fixture.read_result,

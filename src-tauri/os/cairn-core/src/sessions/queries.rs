@@ -1,5 +1,3 @@
-//! Session CRUD operations and rotation logic.
-
 use crate::models::Session;
 #[cfg(test)]
 use crate::models::SessionStatus;
@@ -10,60 +8,21 @@ use cairn_core_base::storage::{DbError, LocalDb};
 use cairn_db::turso::params;
 pub use cairn_session::sessions::*;
 
-/// Why a job stopped using the session it was on.
-///
-/// Rotation is one of the most common ways a conversation ends, so the
-/// predecessor row records *which* rotation ended it rather than a single opaque
-/// constant. `sessions.terminal_reason` is the durable answer to "why did this
-/// conversation stop", and every rotation trigger already knows its own answer
-/// at the call site (CAIRN-4613).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RotationReason {
-    /// An explicit model edit moved the job to another provider.
     ProviderChange,
-    /// The job's model moved to a provider the session's backend cannot serve.
     BackendChange,
-    /// A cold or forced reseed rebuilt the conversation from its own digest.
     Reseed,
-    /// A thread compacted its era into a seed and continued on a fresh session.
     Compaction,
-    /// The provider's prompt cache went cold, and the bounded seed was measured
-    /// to cost materially less than recreating the whole prefix (CAIRN-4757).
-    /// Separable from [`RotationReason::Reseed`] in a census precisely because
-    /// this is the one cause a clock participates in.
     CacheExpiry,
-    /// A session an older build closed as
-    /// `provider_silence_already_terminal_reconciled` was continued onto a
-    /// successor. Legacy data only — CAIRN-4618 stopped watchdog reconciliation
-    /// from closing anything, so no session minted since can reach this. The
-    /// source is already terminal when this rotation runs, so the close below
-    /// leaves it alone and this reason is never the one written; it names the
-    /// call site rather than an outcome.
     RecoveryReplacement,
-    /// The operator compacted a session that had live work: its processes were
-    /// killed, its asks withdrawn and waits abandoned, and the job continues on
-    /// a fresh session seeded from the digest.
     OperatorCompact,
-    /// The provider was launched under this session's id and created its
-    /// conversation there, but the launch never confirmed the handle. The
-    /// provider refuses that id on a second fresh start, so the job continues
-    /// on a successor with a fresh id (cairn/4978).
     UnconfirmedStart,
-    /// The job's issue was reopened after a resolution closed its session, and
-    /// the job continues on a successor that forks the closed conversation
-    /// ([`continues_closed_work`]). The source is already closed with the
-    /// resolution's reason, which it keeps as history, so the close below
-    /// leaves it alone and this reason is never the one written; like
-    /// [`RotationReason::RecoveryReplacement`], it names the call site.
     Reopened,
-    /// The operator replaced the latest delivered message. The successor carries
-    /// the corrected message and its response; the predecessor keeps the
-    /// abandoned suffix as audit history.
     MessageReplacement,
 }
 
 impl RotationReason {
-    /// The value written to the predecessor's `sessions.terminal_reason`.
     pub(crate) fn terminal_reason(self) -> &'static str {
         match self {
             RotationReason::ProviderChange => "provider_change",
@@ -80,15 +39,6 @@ impl RotationReason {
     }
 }
 
-/// Whether a successor of `parent` continues work a cancel or a resolution
-/// closed, rather than starting over: `parent` was closed with one of the
-/// reasons a cancel records (`issue_merged`, `issue_closed`, `node_removed`,
-/// `job_cancelled`) and is not a superseded attempt.
-///
-/// Only a reopen mints such a successor ([`RotationReason::Reopened`]). Unlike
-/// every other rotation, whose successor starts on a seed of its own, it forks
-/// the closed session's native conversation, so the reopened node picks its
-/// work back up with its context intact.
 pub(crate) fn continues_closed_work(parent: &Session) -> bool {
     parent.status == crate::models::SessionStatus::Closed
         && parent
@@ -97,22 +47,12 @@ pub(crate) fn continues_closed_work(parent: &Session) -> bool {
             .is_some_and(reopenable_close_reason)
 }
 
-/// Whether a session closed with `terminal_reason` can be reopened by forking
-/// its native conversation: a reason a cancel or a resolution records, other
-/// than a superseded attempt. Claude transcript retention keeps such a
-/// session's record through its reopen grace and no other.
 pub(crate) fn reopenable_close_reason(terminal_reason: &str) -> bool {
     use cairn_workflow::advancement::SessionCloseReason;
     SessionCloseReason::parse(terminal_reason)
         .is_some_and(|reason| reason != SessionCloseReason::Superseded)
 }
 
-/// The durable mark of a session whose provider launch went out under its id
-/// and never came back confirmed: no `backend_id`, and a run that crashed after
-/// `started_at` was stamped. `started_at` is written only by the post-spawn
-/// `starting -> live` transition, so a launch that failed before spawning (job
-/// preparation, attach) leaves it NULL and does not match. `?1` binds the
-/// crashed status.
 const UNCONFIRMED_SPAWNED_LAUNCH: &str = "s.backend_id IS NULL
      AND EXISTS (
          SELECT 1 FROM runs r
@@ -121,7 +61,6 @@ const UNCONFIRMED_SPAWNED_LAUNCH: &str = "s.backend_id IS NULL
             AND r.started_at IS NOT NULL
      )";
 
-/// Whether `session_id` carries [`UNCONFIRMED_SPAWNED_LAUNCH`].
 pub(crate) async fn session_has_unconfirmed_spawned_launch(
     db: &LocalDb,
     session_id: &str,
@@ -146,18 +85,15 @@ pub(crate) async fn session_has_unconfirmed_spawned_launch(
     .await
 }
 
-/// An open session carrying [`UNCONFIRMED_SPAWNED_LAUNCH`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnconfirmedLaunchSession {
     pub job_id: Option<String>,
     pub session_id: String,
     pub backend: String,
     pub crashed_spawned_runs: i64,
-    /// Lineage generation (`rotate_session` sets parent + 1), not a launch count.
     pub sequence: i64,
 }
 
-/// Every open session carrying [`UNCONFIRMED_SPAWNED_LAUNCH`].
 pub(crate) async fn list_unconfirmed_spawned_launch_sessions(
     db: &LocalDb,
 ) -> Result<Vec<UnconfirmedLaunchSession>, DbError> {
@@ -194,48 +130,21 @@ pub(crate) async fn list_unconfirmed_spawned_launch_sessions(
     .await
 }
 
-/// The rest of a rotation's durable state, committed by the same transaction as
-/// the rotation itself.
-///
-/// A model edit that crosses providers is one transition, not three writes that
-/// usually happen together. When `jobs.model` could commit ahead of the
-/// compare-and-swap, a failed rotation left the job naming the new provider
-/// while still pointing at an open session recorded on the old one — the exact
-/// stale-backend state the rotation exists to prevent — and a snapshot edit
-/// could strand an arbitrary prefix of its jobs there with no coherent retry,
-/// since repeating the edit would see already-mutated model state.
-///
-/// The boundary is the same kind of fact for every transition that carries
-/// one: the marker explaining the seam lands with the session close it
-/// describes, or not at all.
 #[derive(Clone, Default)]
 pub(crate) struct RotationCommit {
-    /// The job's new model, applied with the swap that makes it runnable.
     pub model: Option<String>,
-    /// The transcript marker for this replacement. `None` for a job that has
-    /// never run, which has no transcript to mark.
     pub boundary: Option<BoundaryCommit>,
-    /// The job's pending head turn, moved onto the successor in the same
-    /// transaction, so no state exists with the job on the successor and its
-    /// head still on the predecessor. A turn that is no longer the job's
-    /// pending head rolls the whole rotation back.
     pub adopt_pending_turn: Option<String>,
 }
 
-/// A `system:session_boundary` event written on the predecessor session.
 #[derive(Clone)]
 pub(crate) struct BoundaryCommit {
-    /// The run whose transcript carries the boundary.
     pub run_id: String,
-    /// The turn the boundary belongs to, when the run has one.
     pub turn_id: Option<String>,
-    /// The boundary payload (`kind` and its detail), as the transcript reads it.
     pub payload: serde_json::Value,
 }
 
 impl RotationCommit {
-    /// An explicit model edit crossing providers: the new model, and a
-    /// `provider_change` boundary on `run_id` when the job has run.
     pub(crate) fn provider_change(
         from_backend: &str,
         to_backend: &str,
@@ -259,9 +168,6 @@ impl RotationCommit {
     }
 }
 
-/// Rotate while explicitly recording the backend that will serve the successor.
-/// Seeded rebuilds use this even when the provider did not change: a model edit
-/// can precede a reseed, so inheriting the predecessor's label is not truthful.
 pub(crate) async fn rotate_job_session_with_backend(
     db: &LocalDb,
     old: &Session,
@@ -299,22 +205,7 @@ pub(crate) async fn rotate_job_session_with_backend(
     .await
 }
 
-/// Mint the successor session, hand the job to it, close the predecessor, and
-/// announce the job change.
-///
-/// All four are one write. The successor only exists because the job is moving
-/// to it, so there is no rotation that leaves the job behind — and the
-/// predecessor's close is only honest because the same transaction re-pointed
-/// the job away from it.
-///
-/// The emit is taken here rather than at the call sites because rotation is the
-/// one write that swaps `jobs.current_session_id` out from under whatever is
-/// already on screen. Every surface that reads a node through a session id — the
-/// chat minimap's skyline bars, the context-usage meter, the last-event digest —
-/// keys off the job's *current* session, so without this emit they keep polling
-/// a session nobody writes to again and go silently stale until a reload
-/// (CAIRN-3262). Owning the emit inside the rotation seam is what makes that
-/// impossible to forget when a fourth rotation trigger is added.
+// WHY: Session-keyed consumers such as the skyline need a job change to discover the successor instead of polling the closed predecessor.
 async fn rotate_session(
     db: &LocalDb,
     source: &Session,
@@ -326,7 +217,6 @@ async fn rotate_session(
 ) -> Result<Session, String> {
     let source = source.clone();
     let job_id = job_id.to_string();
-    // The successor inherits the source backend unless a switch was requested.
     let backend = target_backend.unwrap_or_else(|| source.backend.clone());
 
     let rotated = db
@@ -350,13 +240,6 @@ async fn rotate_session(
     Ok(rotated)
 }
 
-/// The transaction of [`rotate_session`], for a caller already holding a
-/// write: mint the successor on `backend`, hand the job to it, and close the
-/// predecessor. The caller owns the emit [`rotate_session`] makes after its
-/// write commits.
-/// Move the job's pending head turn `turn_id` onto `session_id`, at that
-/// session's next sequence. False, changing nothing, when the turn is no
-/// longer pending or no longer the job's head.
 pub(crate) async fn adopt_pending_turn_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -386,7 +269,6 @@ pub(crate) async fn adopt_pending_turn_conn(
     Ok(true)
 }
 
-// Callers own teardown: lifecycle rotations stop first; provider changes stop after commit.
 pub(crate) async fn rotate_session_conn(
     conn: &cairn_db::storage::TrackedConnection,
     source: &Session,
@@ -434,17 +316,6 @@ pub(crate) async fn rotate_session_conn(
     )
     .await?;
 
-    // Being replaced is terminal for the predecessor: the job no longer
-    // points at it, so no turn will ever run there again. Closing it in
-    // this same transaction is what lets a reader take `sessions.status`
-    // at face value — there is no window in which both the predecessor
-    // and its successor read open (CAIRN-4613).
-    //
-    // The `status = 'open'` guard is the same one every other closer
-    // carries, and here it is load-bearing rather than defensive: the
-    // legacy recovery rotation and the reopen rotation start from a session
-    // already closed with the reason it actually ended for, and that reason
-    // describes the ending better than the rotation that followed it does.
     conn.execute(
         "UPDATE sessions
          SET status = 'closed', terminal_reason = ?1, closed_at = ?2, updated_at = ?2
@@ -453,9 +324,6 @@ pub(crate) async fn rotate_session_conn(
     )
     .await?;
 
-    // The rest of the transition rides in this transaction, so the
-    // model the job will launch, the session it will launch under,
-    // and the marker explaining the seam either all land or none do.
     if let Some(commit) = commit {
         if let Some(model) = commit.model.as_deref() {
             conn.execute(
@@ -527,8 +395,6 @@ mod tests {
         );
     }
 
-    /// The unconfirmed-launch mark is exactly: no provider handle, and a run
-    /// that crashed after the post-spawn `live` transition stamped `started_at`.
     #[tokio::test]
     async fn unconfirmed_spawned_launch_needs_a_crashed_run_that_spawned() {
         let db = cairn_core_base::storage::migrated_test_db("session-unconfirmed-launch.db").await;
@@ -572,7 +438,6 @@ mod tests {
             );
         }
 
-        // The listing is the same predicate, over open sessions only.
         assert_eq!(
             list_unconfirmed_spawned_launch_sessions(&db)
                 .await
@@ -587,8 +452,6 @@ mod tests {
         );
     }
 
-    /// Seed a node whose job carries `model` and whose open session runs on
-    /// `claude`, so a provider change to `codex` has somewhere to fail.
     async fn seed_provider_change(file: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(file).await;
         db.execute_script(
@@ -658,9 +521,6 @@ mod tests {
         })
     }
 
-    /// An operator Compact closes its session and marks the seam in one write:
-    /// the predecessor closes `operator_compact`, and the one boundary it
-    /// carries is the digest reseed the operator asked for.
     #[tokio::test]
     async fn an_operator_compact_closes_the_session_with_its_boundary() {
         let db = seed_provider_change("operator-compact-rotation.db").await;
@@ -717,12 +577,6 @@ mod tests {
         );
     }
 
-    /// The model and the boundary are written BY the rotation, not around it.
-    ///
-    /// This is the half of the invariant the rollback tests cannot show on their
-    /// own: if the model is written by the edit surface beforehand, a rotation
-    /// that never touches it still leaves the old value here, and every failure
-    /// test would pass while the real composition stayed separable.
     #[tokio::test]
     async fn a_provider_change_writes_the_model_and_boundary_with_the_swap() {
         let db = seed_provider_change("provider-change-writes-with-swap.db").await;
@@ -768,21 +622,11 @@ mod tests {
         );
     }
 
-    /// A provider change that loses the compare-and-swap must leave NOTHING
-    /// behind — not the model it was going to launch, not the backend it was
-    /// going to launch on, and not the divider announcing the switch.
-    ///
-    /// This is the state the operation existed to prevent and used to produce:
-    /// the model was committed by the edit surface before the rotation ran, so a
-    /// lost race left `jobs.model` naming a provider that `sessions.backend`
-    /// contradicted, and the job could only refuse to start.
     #[tokio::test]
     async fn a_lost_swap_leaves_the_model_session_and_boundary_all_unchanged() {
         let db = seed_provider_change("provider-change-lost-swap.db").await;
         let source = get(&db, "sess-pc-1").await.expect("source session");
 
-        // Someone else rotates the job first: the swap this call is about to
-        // attempt can no longer match.
         db.execute_script(
             "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
               VALUES ('sess-pc-2', 'job-pc', 'claude', 'open', 2, 1, 1);
@@ -829,12 +673,6 @@ mod tests {
         );
     }
 
-    /// If the boundary cannot be written, the replacement it describes must not
-    /// exist either. The marker and the rotation are one fact.
-    ///
-    /// The failure is injected by aiming the boundary at a run that does not
-    /// exist, so the event insert is the one statement in the transaction that
-    /// cannot succeed while every other statement can.
     #[tokio::test]
     async fn a_boundary_that_cannot_be_written_rolls_back_the_whole_transition() {
         let db = seed_provider_change("provider-change-unwritable-boundary.db").await;
@@ -886,11 +724,6 @@ mod tests {
 
     #[tokio::test]
     async fn rotating_the_active_session_announces_the_job_change() {
-        // Every surface that reads a node through a session id keys off
-        // `jobs.current_session_id`. Rotation swaps it, so rotation owes the
-        // frontend a scoped `jobs` emit — without it the chat minimap, the
-        // context meter, and the last-event digest keep reading a session that
-        // will never be written to again (CAIRN-3262).
         let db = cairn_core_base::storage::migrated_test_db("session-rotation-emit.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
@@ -925,8 +758,7 @@ mod tests {
         assert_eq!(changes.len(), 1, "exactly one announcement: {changes:?}");
         assert_eq!(changes[0]["table"], "jobs");
         assert_eq!(changes[0]["jobId"], "job-rot");
-        // The frontend invalidates precisely from these ids and has no
-        // cache-scan fallback, so the payload must carry project scope too.
+        // WHY: Frontend invalidation is keyed by project as well as job; it does not scan cached queries for matching IDs.
         assert_eq!(changes[0]["projectId"], "proj-rot");
 
         let current = db
@@ -1014,9 +846,6 @@ mod tests {
 
     #[tokio::test]
     async fn rotation_closes_the_session_it_replaced() {
-        // A rotated-out session used to keep reading `open` forever with a NULL
-        // terminal reason, so "does this node have a live session" answered yes
-        // for every predecessor a job had ever held (CAIRN-4613).
         let db =
             cairn_core_base::storage::migrated_test_db("session-rotation-closes-source.db").await;
         db.execute_script(
@@ -1123,11 +952,6 @@ mod tests {
 
     #[tokio::test]
     async fn rotation_leaves_an_already_terminal_predecessor_its_own_reason() {
-        // Watchdog recovery in older builds closed the session it reconciled
-        // with the reason it actually died of, and a continuation then rotated
-        // off that closed row. That reason describes the death better than the
-        // rotation that followed it does, so the close is guarded on
-        // `status = 'open'` rather than overwriting (CAIRN-4613).
         let db =
             cairn_core_base::storage::migrated_test_db("session-rotation-keeps-reason.db").await;
         db.execute_script(
