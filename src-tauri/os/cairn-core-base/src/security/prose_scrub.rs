@@ -1,29 +1,3 @@
-//! Secret stripping for prose bound for a hosted model: an issue's title and
-//! description, sent to a decide offer or an embedding endpoint.
-//!
-//! The model crossings run the shared sanitizer exact-only, because the
-//! agent's own observed work must not be mangled (see the module docs of
-//! [`crate::security`]). Prose an operator filed and Cairn forwards to a
-//! third party is the other case: a false positive costs a word of context,
-//! a false negative leaks a credential. So this runs, in order:
-//!
-//! 1. Credential shapes the publisher refuses: Anthropic and OpenAI-style
-//!    keys, PEM private-key blocks, AWS access-key ids, GitHub and Slack
-//!    tokens, and URL userinfo.
-//! 2. The shared sanitizer in structural mode: every value a credential
-//!    producer registered (the configured secret literals), bearer and basic
-//!    blobs, JWTs, and `token|secret|password|api_key = value` assignments.
-//! 3. Long mixed-class tokens: 32 or more characters of key alphabet mixing
-//!    upper case, lower case and digits (UUIDs and git hashes are lower case
-//!    and survive).
-//!
-//! The result is rescanned with the same layers; any remaining match refuses
-//! the text, so a caller fails closed rather than sending it.
-//!
-//! These are the layers of `bench/lib/redact.py`, which cairn/6271's measured
-//! filing text went through, less its operator-literal file: in production the
-//! registry holds the literals.
-
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -31,10 +5,8 @@ use regex::Regex;
 use cairn_common::security::sanitize::{RedactionPolicy, Sanitizer};
 use cairn_common::security::REDACTED;
 
-/// Why prose could not be made safe to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrubRefused {
-    /// The layers that still matched after scrubbing.
     pub remaining: Vec<&'static str>,
 }
 
@@ -79,8 +51,6 @@ static SHAPES: LazyLock<Vec<Shape>> = LazyLock::new(|| {
     ]
 });
 
-/// A maximal run of key alphabet; runs are maximal, so no boundary check is
-/// needed beyond the length.
 static KEY_RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9_\-+=]{32,}").expect("valid regex"));
 
@@ -107,7 +77,7 @@ fn remaining(text: &str, policy: &RedactionPolicy) -> Vec<&'static str> {
     let mut hits: Vec<&'static str> = SHAPES
         .iter()
         .filter(|shape| match shape.label {
-            // A scrubbed userinfo leaves `://[REDACTED]@`, which is the shape.
+            // WHY: Redacted URL userinfo still matches the URL shape.
             "url_userinfo" => shape
                 .pattern
                 .find_iter(text)
@@ -126,8 +96,6 @@ fn remaining(text: &str, policy: &RedactionPolicy) -> Vec<&'static str> {
     hits
 }
 
-/// `text` with every secret shape replaced by [`REDACTED`], or a refusal
-/// when the rescan still finds one.
 pub fn scrub_prose(text: &str) -> Result<String, ScrubRefused> {
     let policy = RedactionPolicy::default();
     let mut out = text.to_string();

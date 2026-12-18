@@ -1,15 +1,9 @@
-//! JWT encoding/decoding and encryption for account storage.
-//!
-//! Moved from the legacy teams module. Used by AccountManager for JWT lifecycle.
-
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
 use cairn_models::accounts::crypto;
 
-/// Domain separator for JWT encryption
 const JWT_KEY_DOMAIN: &[u8] = b"cairn-team-v1";
 
-/// Claims extracted from a JWT payload (no signature verification — API already verified).
 #[derive(Debug, Clone)]
 pub struct JwtClaims {
     pub sub: String,
@@ -20,7 +14,6 @@ pub struct JwtClaims {
     pub email: Option<String>,
 }
 
-/// Decode JWT claims from the payload segment without verifying signature.
 pub fn decode_jwt_claims(jwt: &str) -> Result<JwtClaims, String> {
     let parts: Vec<&str> = jwt.split('.').collect();
     if parts.len() != 3 {
@@ -53,8 +46,6 @@ pub fn decode_jwt_claims(jwt: &str) -> Result<JwtClaims, String> {
         email: payload["email"].as_str().map(|s| s.to_string()),
     })
 }
-
-// === Encryption helpers ===
 
 fn derive_key(machine_id: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -125,13 +116,11 @@ fn decrypt_jwt(encrypted_b64: &str, machine_id: &str) -> Result<String, String> 
     String::from_utf8(plaintext).map_err(|e| format!("Invalid UTF-8: {}", e))
 }
 
-/// Encrypt a JWT for storage using the current machine's identity.
 pub fn encrypt_jwt_for_storage(jwt: &str) -> Result<String, String> {
     let machine_id = crypto::get_machine_id();
     encrypt_jwt(jwt, &machine_id)
 }
 
-/// Decrypt a stored JWT using the current machine's identity.
 pub fn decrypt_jwt_from_storage(encrypted: &str) -> Result<String, String> {
     let machine_id = crypto::get_machine_id();
     decrypt_jwt(encrypted, &machine_id)

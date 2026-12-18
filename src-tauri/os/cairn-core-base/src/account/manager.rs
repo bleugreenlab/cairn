@@ -1,8 +1,3 @@
-//! AccountManager — manages the desktop's connection to cairn.computer.
-//!
-//! Handles device code auth flow, JWT storage/refresh, and connection lifecycle.
-//! Replaces TeamManager for the single-account model.
-
 use std::{future::Future, sync::Arc};
 use tokio::sync::{watch, Mutex};
 
@@ -14,14 +9,10 @@ use crate::storage::{DbError, RowExt};
 
 use super::connection::{canonical_plan, AccountConnection, DbAccount, OrgMembership};
 
-const CHECK_INTERVAL_SECS: u64 = 30 * 60; // 30 minutes
-                                          // Must exceed CHECK_INTERVAL_SECS: with a 1-hour token, the T+30 tick then sees
-                                          // ~30 min of validity left (below this threshold) and refreshes while the token
-                                          // is still good, instead of the T+60 tick refreshing an already-expired token
-                                          // and leaning on the API's short post-expiry grace window.
-const REFRESH_THRESHOLD_SECS: i64 = 45 * 60; // 45 minutes before expiry
+const CHECK_INTERVAL_SECS: u64 = 30 * 60;
+// WHY: The threshold exceeds the poll interval so a one-hour JWT refreshes before expiry.
+const REFRESH_THRESHOLD_SECS: i64 = 45 * 60;
 
-/// Manages the desktop's connection to cairn.computer.
 pub struct AccountManager {
     db: Arc<DbState>,
     emitter: Arc<dyn EventEmitter>,
@@ -51,9 +42,6 @@ impl AccountManager {
         }
     }
 
-    /// Connect with a JWT received via deep link callback.
-    /// The server registers the device and issues the JWT; the deep link
-    /// passes back device_id, plan, and user info.
     pub async fn connect_with_jwt(
         &self,
         jwt: &str,
@@ -63,11 +51,10 @@ impl AccountManager {
         user_email: &str,
         orgs_json: Option<&str>,
     ) -> Result<AccountConnection, String> {
-        // Clear any cached org tokens from a previous session/user
         self.org_token_cache.lock().await.clear();
 
         let claims = super::jwt::decode_jwt_claims(jwt).or_else(|_| {
-            // Device JWTs may not have org_id/org_role — parse manually
+            // WHY: The cloud issues device JWTs without organization claims.
             decode_device_jwt_claims(jwt)
         })?;
 
@@ -77,10 +64,6 @@ impl AccountManager {
         let encrypted_jwt = encrypt_jwt_for_storage(jwt)?;
         let now = chrono::Utc::now().timestamp() as i32;
 
-        // Canonicalize the deep-link plan at the write boundary so a malformed or
-        // legacy callback (or a direct invocation with a retired literal) never
-        // persists `pro`/`remote` into SQLite or returns it in the connection
-        // result/event. Mirrors the read-boundary guard in AccountConnection::from.
         let plan = canonical_plan(plan);
 
         let db_account = DbAccount {
@@ -115,19 +98,15 @@ impl AccountManager {
             serde_json::json!({"table": "account", "action": "upsert"}),
         );
 
-        // Start JWT refresh
         self.start_refresh().await;
 
         Ok(connection)
     }
 
-    /// Disconnect from the account. Deactivates device on server, stops refresh, removes from DB.
     pub async fn disconnect(&self) -> Result<(), String> {
-        // Stop refresh
         let mut handle = self.refresh_handle.lock().await;
         *handle = None;
 
-        // Attempt API deactivation (best-effort — local state clears regardless)
         if let Ok(Some(jwt)) = get_jwt_from_db(&self.db).await {
             if let Ok(Some(connection)) = get_account_connection(&self.db).await {
                 let url = self.api_config.device_url(&connection.device_id);
@@ -158,7 +137,6 @@ impl AccountManager {
             }
         }
 
-        // Clear org token cache
         self.org_token_cache.lock().await.clear();
 
         delete_account(&self.db).await?;
@@ -174,28 +152,19 @@ impl AccountManager {
         Ok(())
     }
 
-    /// Get current connection (if any).
     pub fn get_connection(&self) -> Result<Option<AccountConnection>, String> {
         let db = self.db.clone();
         block_on_account_db(async move { get_account_connection(&db).await })
     }
 
-    /// Get the decrypted JWT for API calls, or `None` when no token is stored
-    /// or the stored token has expired. Mirrors
-    /// `AnonDeviceManager::get_anon_jwt`: an expired token is useless for API
-    /// calls (every gateway 401s it) and would shadow the anonymous `/embed`
-    /// fallback, so it is treated as absent. The background refresh loop reads
-    /// the raw token via `get_jwt_data`, so it can still renew an expired token.
     pub fn get_jwt(&self) -> Result<Option<String>, String> {
         let db = self.db.clone();
         block_on_account_db(async move { get_jwt_from_db(&db).await })
     }
 
-    /// Start the JWT refresh background task.
     async fn start_refresh(&self) {
         let mut handle = self.refresh_handle.lock().await;
 
-        // Stop existing task
         *handle = None;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -207,7 +176,6 @@ impl AccountManager {
         cairn_common::task::spawn(refresh_loop(db, emitter, cancel_rx, api_config));
     }
 
-    /// Start refresh if an account exists. Called on app startup.
     pub async fn start_refresh_if_connected(&self) {
         let has_account = match get_account_connection(&self.db).await {
             Ok(account) => account.is_some(),
@@ -223,7 +191,6 @@ impl AccountManager {
         }
     }
 
-    /// Stop the refresh task (for shutdown).
     pub async fn stop(&self) {
         let mut handle = self.refresh_handle.lock().await;
         *handle = None;
@@ -237,12 +204,7 @@ async fn refresh_loop(
     api_config: crate::api::ApiConfig,
 ) {
     let mut consecutive_failures: u32 = 0;
-    // Tracked separately from generic failures: a 401 is auth-definitive (the
-    // stored token will never be accepted again), so it drives a hard clear of
-    // local account state rather than the soft log-and-retry that transient
-    // network/parse failures get.
     let mut consecutive_401s: u32 = 0;
-    // Started at boot: wait for the root load without holding a worker.
     cairn_tls::ready().await;
     let client = cairn_tls::client().clone();
     const MAX_FAILURES: u32 = 3;
@@ -259,7 +221,6 @@ async fn refresh_loop(
             }
         }
 
-        // Load JWT from DB
         let jwt_data = get_jwt_data(&db).await;
 
         let (encrypted_jwt, expires_at_opt) = match jwt_data {
@@ -284,11 +245,6 @@ async fn refresh_loop(
             }
         };
 
-        // Reconcile org memberships each connected tick, independent of the
-        // token-expiry gate below. The token refresh only fires near expiry, so
-        // it alone can't bound how quickly a team joined mid-session becomes
-        // visible; polling the read-only orgs endpoint here caps that latency at
-        // one interval. Best-effort: any error leaves the stored set untouched.
         reconcile_org_memberships(&db, &emitter, &client, &api_config, &jwt).await;
 
         let expires_at = match expires_at_opt {
@@ -351,10 +307,6 @@ async fn refresh_loop(
                                 }
                             }
                         } else {
-                            // A 200 with no token/expires_at is a malformed
-                            // success: we can't advance the stored token, so count
-                            // it as a failure rather than silently no-op'ing and
-                            // letting the token drift to expiry unnoticed.
                             log::warn!("Account refresh: 200 response missing token/expires_at");
                             consecutive_failures += 1;
                         }
@@ -370,13 +322,6 @@ async fn refresh_loop(
                 log::warn!("Account JWT refresh rejected (401): {}", body);
                 consecutive_401s += 1;
                 if consecutive_401s >= MAX_FAILURES {
-                    // Auth-definitive dead token: it will never be accepted
-                    // again, so stop the zombie 401-loop by clearing local
-                    // account state (mirrors the local clear in `disconnect`; the
-                    // server-side device deactivation is skipped — it can't
-                    // succeed with a dead token). DB and UI now agree the user is
-                    // signed out, and the refresh task ends until a reconnect
-                    // starts a fresh one.
                     log::error!(
                         "Account refresh: {} consecutive 401s, clearing account and disconnecting",
                         consecutive_401s
@@ -415,11 +360,6 @@ async fn refresh_loop(
     }
 }
 
-/// Fetch the account's current org memberships and, when they differ from the
-/// stored set, persist the new set and emit `account-updated` so the frontend
-/// can auto-connect newly-joined teams (and drop ones the user left). Compares
-/// full `(org_id, org_name, role)` tuples so a rename also refreshes the cached
-/// account view. Best-effort and side-effect-free on error or when unchanged.
 async fn reconcile_org_memberships(
     db: &DbState,
     emitter: &Arc<dyn EventEmitter>,
@@ -437,7 +377,6 @@ async fn reconcile_org_memberships(
 
     let stored = match get_account_connection(db).await {
         Ok(Some(conn)) => conn.org_memberships,
-        // No account (raced with a disconnect) or a read error: nothing to do.
         _ => return,
     };
 
@@ -469,10 +408,6 @@ async fn reconcile_org_memberships(
     let _ = emitter.emit("account-updated", serde_json::json!({}));
 }
 
-/// Fetch the account's org memberships from the read-only `/tokens/device/orgs`
-/// endpoint. Returns an error (not an empty list) on any non-success status or
-/// transport failure, so the caller leaves the stored set untouched rather than
-/// wiping memberships on a transient blip.
 async fn fetch_org_memberships(
     client: &reqwest::Client,
     api_config: &crate::api::ApiConfig,
@@ -498,8 +433,6 @@ async fn fetch_org_memberships(
     serde_json::from_value(orgs).map_err(|e| format!("deserialize orgs failed: {e}"))
 }
 
-/// Order-insensitive equality of two membership sets on `(org_id, org_name,
-/// role)`, so a reorder from the api doesn't spuriously churn the stored set.
 fn memberships_match(a: &[OrgMembership], b: &[OrgMembership]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -517,7 +450,6 @@ fn memberships_match(a: &[OrgMembership], b: &[OrgMembership]) -> bool {
     a == b
 }
 
-/// Persist a new `org_memberships` JSON blob on the account row.
 async fn update_org_memberships(db: &DbState, memberships_json: &str) -> Result<(), String> {
     let json = memberships_json.to_string();
     db.local
@@ -653,12 +585,6 @@ async fn get_jwt_data(db: &DbState) -> Result<Option<(String, Option<i64>)>, Str
 
 async fn get_jwt_from_db(db: &DbState) -> Result<Option<String>, String> {
     match get_jwt_data(db).await? {
-        // An expired token is treated as absent: callers get `None` rather than
-        // a credential every gateway rejects with 401. Critically, this lets
-        // `resolve_embed_token` fall through to the anonymous device token
-        // instead of letting a lapsed account JWT shadow it and silently kill
-        // vibe coloring. A token with no recorded expiry is returned as-is (the
-        // legacy posture — we can't prove it stale).
         Some((_encrypted, Some(exp))) if exp <= chrono::Utc::now().timestamp() => Ok(None),
         Some((encrypted, _)) => decrypt_jwt_from_storage(&encrypted).map(Some),
         None => Ok(None),
@@ -697,7 +623,6 @@ where
     crate::storage::run_db_blocking(move || future)
 }
 
-/// Decode JWT claims for device tokens (no org_id/org_role required).
 fn decode_device_jwt_claims(jwt: &str) -> Result<super::jwt::JwtClaims, String> {
     use base64::Engine as _;
 
@@ -743,12 +668,6 @@ mod tests {
 
     #[test]
     fn refresh_threshold_exceeds_check_interval() {
-        // Invariant: the near-expiry threshold must sit ABOVE the tick interval so
-        // a 1-hour token is refreshed on the T+30 tick while still valid, rather
-        // than on the T+60 tick after it has already expired (relying on the API's
-        // short post-expiry grace window). If the threshold ever drops below the
-        // interval, every refresh lands post-expiry and a sleep/wake across the
-        // boundary can strand the token.
         assert!(REFRESH_THRESHOLD_SECS > CHECK_INTERVAL_SECS as i64);
     }
 
@@ -770,7 +689,6 @@ mod tests {
         assert_eq!(claims.exp, 9999999999);
         assert_eq!(claims.name, Some("Alice".to_string()));
         assert_eq!(claims.email, Some("alice@example.com".to_string()));
-        // Device JWTs don't have org_id/org_role — defaults to empty
         assert_eq!(claims.org_id, "");
         assert_eq!(claims.org_role, "");
     }
@@ -831,7 +749,6 @@ mod tests {
     #[test]
     fn memberships_match_detects_join_leave_and_rename() {
         let base = vec![membership("o1", "One", "member")];
-        // A newly-joined team.
         assert!(!memberships_match(
             &base,
             &[
@@ -839,12 +756,10 @@ mod tests {
                 membership("o2", "Two", "member")
             ]
         ));
-        // A rename (same id, different name) still counts as a change.
         assert!(!memberships_match(
             &base,
             &[membership("o1", "Renamed", "member")]
         ));
-        // A role change counts as a change.
         assert!(!memberships_match(
             &base,
             &[membership("o1", "One", "owner")]
@@ -853,7 +768,6 @@ mod tests {
 
     #[test]
     fn decode_device_jwt_standard_base64_also_works() {
-        // Standard base64 (with +/= padding) should also decode
         let payload = serde_json::json!({
             "sub": "user-std",
             "exp": 1234567890_i64,

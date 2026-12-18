@@ -1,10 +1,5 @@
-//! Installation identity stored in the local database.
-
 use crate::storage::RowExt;
 
-/// Human-readable presence name for this machine: hostname + platform. The
-/// display label the runner picker and owner UI show for a device; v1 has no
-/// user-editable override.
 pub fn machine_device_name() -> String {
     let host = hostname::get()
         .ok()
@@ -14,7 +9,6 @@ pub fn machine_device_name() -> String {
     format!("{host} ({})", std::env::consts::OS)
 }
 
-/// Read the stable device id, minting and persisting it on first use.
 pub async fn installation_device_id(local: &crate::storage::LocalDb) -> Result<String, String> {
     let stored = local
         .query_opt("SELECT device_id FROM anon_device LIMIT 1", (), |row| {

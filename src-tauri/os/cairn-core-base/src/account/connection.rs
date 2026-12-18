@@ -1,5 +1,3 @@
-//! Account connection types.
-
 use crate::storage::{DbError, RowExt};
 pub use cairn_common::desktop_protocol::{AccountConnection, OrgMembership};
 
@@ -12,7 +10,7 @@ pub struct DbAccount {
     pub plan: String,
     pub jwt_encrypted: Option<String>,
     pub jwt_expires_at: Option<i32>,
-    pub org_memberships: Option<String>, // JSON
+    pub org_memberships: Option<String>,
     pub connected_at: i32,
     pub updated_at: i32,
 }
@@ -34,17 +32,6 @@ impl DbAccount {
     }
 }
 
-/// Canonicalize a plan value to the current vocabulary.
-///
-/// `POST /tokens/device` now emits only `"team"` or `"free"` (CAIRN-2519); the
-/// retired `"pro"`/`"remote"` values may still sit in a local `account` row
-/// written before that change, or arrive from a malformed/legacy callback URL.
-/// Fold anything that is not `"team"` down to `"free"` so a stale row or bad
-/// callback renders as the Free plan instead of surfacing a dead label. Applied
-/// at both the write boundary (`AccountManager::connect_with_jwt`) and the read
-/// boundary (`AccountConnection::from`) so a retired literal is never stored,
-/// returned, emitted, or displayed — there is a single local row and no
-/// migration ceremony is warranted.
 pub fn canonical_plan(plan: &str) -> String {
     match plan {
         "team" => "team".to_string(),
@@ -97,9 +84,6 @@ mod tests {
 
     #[test]
     fn from_db_account_normalizes_retired_plan_values() {
-        // Rows written before CAIRN-2519 may still hold the retired `pro`/`remote`
-        // plan strings. Reading them for display must fold to `free` rather than
-        // surface a dead label.
         for stale in ["pro", "remote", "anything-unknown"] {
             let db = DbAccount {
                 user_id: "u1".to_string(),
@@ -119,7 +103,6 @@ mod tests {
 
     #[test]
     fn from_db_account_parses_org_memberships() {
-        // OrgMembership uses #[serde(rename_all = "camelCase")]
         let orgs = serde_json::json!([
             {"orgId": "org-1", "orgName": "Acme", "role": "admin"},
             {"orgId": "org-2", "orgName": "Beta", "role": "member"},

@@ -1,5 +1,3 @@
-//! Durable, runner-scoped device enrollment credentials; raw bearers never enter synced state.
-
 use crate::storage::{DbResult, LocalDb, RowExt};
 use base64::Engine;
 use cairn_common::executor_protocol::{
@@ -16,12 +14,6 @@ pub enum DeviceKind {
     Companion,
 }
 
-/// Whether a bearer may reach the identity-bearing handshake. This deliberately
-/// does not authenticate an enrollment: the protocol layer still validates
-/// identity, revocation, expiry recovery, and supersession before attachment.
-///
-/// `Err` means the credential store could not be read, which is not evidence
-/// about the bearer; callers answer it as a service failure, never a refusal.
 pub async fn token_may_open_handshake(db: &LocalDb, kind: DeviceKind, raw: &str) -> DbResult<bool> {
     let kind = kind.as_str();
     let digest = hash(raw);
@@ -31,36 +23,23 @@ pub async fn token_may_open_handshake(db: &LocalDb, kind: DeviceKind, raw: &str)
     })}).await
 }
 
-/// What a bearer that failed admission turned out to be. Admission answers only
-/// yes or no; an operator reading the refusal needs to know whether a known
-/// machine is presenting the wrong one of its own secrets or a stranger is
-/// knocking. Classifies only — nothing here admits anything.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UnrecognizedBearer {
-    /// A one-time grant that was already spent. The machine that spent it was
-    /// issued a credential in the same transaction, so a daemon presenting this
-    /// is replaying its grant instead of the credential the grant bought.
     ConsumedGrant {
         consumed_at: i64,
         subject: BearerSubject,
     },
-    /// A grant nobody used before it expired.
     ExpiredGrant {
         expires_at: i64,
         subject: BearerSubject,
     },
-    /// A credential this runner issued that is revoked, expired, or superseded.
     InactiveCredential {
         revoked: bool,
         subject: BearerSubject,
     },
-    /// Matches no grant or credential this runner has issued.
     Unknown,
 }
 
-/// The enrolled machine a grant or credential belongs to, as far as the
-/// runner's records name it. A grant minted for a machine the runner has not
-/// enrolled yet names nobody.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BearerSubject {
     pub enrolled_endpoint_id: Option<String>,
@@ -135,7 +114,6 @@ pub async fn describe_unrecognized_bearer(
             match row.opt_i64(0)? {
                 Some(consumed_at) => return Ok(UnrecognizedBearer::ConsumedGrant{consumed_at,subject}),
                 None if expires_at<=now => return Ok(UnrecognizedBearer::ExpiredGrant{expires_at,subject}),
-                // Still live: admission raced its consumption or expiry.
                 None => {}
             }
         }
@@ -170,16 +148,11 @@ pub async fn recover_binding_credential(
         let device = device.clone();
         let runner = runner.clone();
         Box::pin(async move {
-            // The SET expressions all read the pre-update row. In particular,
-            // COALESCE classifies an older unconfirmed predecessor as superseded
-            // before the current credential takes its place in the previous slot.
+            // WHY: SQLite SET expressions see the old row, so superseded captures the displaced predecessor.
             let changed = conn.execute("UPDATE executor_enrollments SET superseded_credential_hash=COALESCE(previous_credential_hash,superseded_credential_hash),superseded_at=CASE WHEN previous_credential_hash IS NOT NULL THEN ?3 ELSE superseded_at END,previous_credential_hash=credential_hash,previous_expires_at=expires_at,credential_hash=?1,expires_at=?2,updated_at=?3 WHERE credential_hash=?4 AND device_kind=?8 AND enrolled_endpoint_id=?5 AND device_id=?6 AND runner_device_id=?7 AND revoked_at IS NULL", params![replacement_hash.clone(),expires_at,now,presented_hash.clone(),endpoint.clone(),device.clone(),runner.clone(),kind]).await?;
             if changed == 1 {
                 return Ok(Some(RecoverySource::Current));
             }
-            // A previous credential means the active replacement was never
-            // confirmed received. Discard that replacement, but keep the
-            // predecessor acceptable until this new delivery is acknowledged.
             let changed = conn.execute("UPDATE executor_enrollments SET credential_hash=?1,expires_at=?2,updated_at=?3 WHERE previous_credential_hash=?4 AND device_kind=?8 AND enrolled_endpoint_id=?5 AND device_id=?6 AND runner_device_id=?7 AND revoked_at IS NULL", params![replacement_hash,expires_at,now,presented_hash,endpoint,device,runner,kind]).await?;
             Ok((changed == 1).then_some(RecoverySource::Previous))
         })
@@ -203,9 +176,6 @@ pub struct DeviceBinding {
 }
 
 const CREDENTIAL_LIFETIME_SECONDS: i64 = 7 * 24 * 60 * 60;
-// Rotate once a credential is past half its life. A narrower window makes
-// refresh a lottery: a machine only rotates if it happens to be connected
-// during it, and a fleet of laptops loses that lottery routinely.
 const CREDENTIAL_ROTATE_BEFORE_SECONDS: i64 = CREDENTIAL_LIFETIME_SECONDS / 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,7 +191,6 @@ pub enum AcceptOutcome {
     Recovered(String, RecoverySource),
 }
 
-// Only hashes cross the persistence boundary; raw bearer material is returned once.
 fn hash(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
@@ -272,10 +241,6 @@ async fn create_grant_at(
     Ok(raw)
 }
 
-/// Whether `raw` is a live grant or credential issued for exactly this device
-/// kind. `Ok(false)` is authentication evidence: the bearer is unknown,
-/// expired, consumed, revoked, or belongs to the other kind. `Err` means the
-/// credential store could not be read, which says nothing about the bearer.
 pub async fn token_is_known(db: &LocalDb, kind: DeviceKind, raw: &str) -> DbResult<bool> {
     token_is_known_at(db, kind, raw, chrono::Utc::now().timestamp()).await
 }
@@ -289,8 +254,6 @@ async fn token_is_known_at(db: &LocalDb, kind: DeviceKind, raw: &str, now: i64) 
     })}).await
 }
 
-/// The public name of the enrolled executor whose live credential `raw` is,
-/// for an artifact route that answers per machine.
 pub async fn executor_name_for_token(db: &LocalDb, kind: DeviceKind, raw: &str) -> Option<String> {
     let kind = kind.as_str();
     let digest = hash(raw);
@@ -300,11 +263,6 @@ pub async fn executor_name_for_token(db: &LocalDb, kind: DeviceKind, raw: &str) 
     })}).await.ok().flatten()
 }
 
-/// Mint a recovery grant only while the exact runner-owned machine remains
-/// actively enrolled. The authority check and grant insertion share one write
-/// transaction; `revoke` deletes every unconsumed grant inserted before its own
-/// write, so revocation wins regardless of which operation reaches the database
-/// first.
 pub async fn create_recovery_grant(
     db: &LocalDb,
     kind: DeviceKind,
@@ -353,8 +311,6 @@ pub async fn accept(
     runner_device_id: &str,
 ) -> Result<AcceptOutcome, EnrollmentRejectionReason> {
     match enrollment {
-        // Which launch a colocated Hello is, the nonce, is the transport's
-        // admission question; the bearer already proved it is this runner's.
         ExecutorEnrollmentIdentity::Colocated { .. } => Ok(AcceptOutcome::Reattached),
         ExecutorEnrollmentIdentity::Grant {
             token,
@@ -434,20 +390,6 @@ pub async fn accept(
     }
 }
 
-/// Bind this executor's public name to its enrollment, or confirm it still
-/// holds it.
-///
-/// A public name is an address: every placement request is written in one, so a
-/// second machine answering to a name already in use would route work to the
-/// wrong host with nothing to see. The read of the current holder and the write
-/// of the claim share one transaction, so two executors presenting the same name
-/// at once cannot both win.
-///
-/// `identity` carries the name the runner addresses the machine by, which for
-/// an enrolled remote is its declared name rather than the label its own
-/// executor.json advertises (`Fleet::addressed_identity`). A machine whose name
-/// changed simply moves its own claim, because the row is keyed by executor
-/// identity.
 async fn claim_executor_name(
     db: &LocalDb,
     identity: &ExecutorIdentity,
@@ -517,11 +459,6 @@ async fn accept_grant_with_name(
     {
         return Err(EnrollmentRejectionReason::IdentityMismatch);
     }
-    // The public name is settled in the SAME transaction that spends the grant
-    // and writes the enrollment. Checking it afterwards would burn a one-time
-    // grant and leave a nameless active enrollment behind for a machine that was
-    // refused — an executor that can never attach and an operator who cannot
-    // retry without minting a new grant.
     let name = match kind {
         "executor" => Some(
             normalize_executor_name(executor_display_name.unwrap_or_default())
@@ -536,8 +473,6 @@ async fn accept_grant_with_name(
     let runner = runner_device_id.to_string();
     let credential_expires = now + CREDENTIAL_LIFETIME_SECONDS;
     let outcome = db.write(|conn| { let digest=digest.clone(); let credential_hash=credential_hash.clone(); let binding=binding.clone(); let runner=runner.clone(); let name=name.clone(); Box::pin(async move {
-        // Read the holder before anything is written, so the refusal path
-        // commits an empty transaction rather than a half-finished enrollment.
         if let Some(name) = name.as_ref() {
             let mut rows = conn.query("SELECT enrolled_endpoint_id FROM executor_enrollments WHERE device_kind='executor' AND executor_name=?1 AND revoked_at IS NULL AND enrolled_endpoint_id<>?2", params![name.clone(), binding.enrolled_endpoint_id.clone()]).await?;
             if let Some(row) = rows.next().await? {
@@ -587,12 +522,9 @@ async fn accept_grant_at(
     accept_grant_with_name(db, kind, raw, binding, runner_device_id, None, now).await
 }
 
-/// What the one transaction that spends a grant decided.
 enum GrantOutcome {
     Enrolled,
-    /// The grant was consumed by someone else between the read and the write.
     GrantLost,
-    /// Another live machine already answers to this public name.
     NameHeldBy(String),
 }
 
@@ -682,17 +614,11 @@ pub async fn rotate_binding_credential(
         let device = device.clone();
         let runner = runner.clone();
         Box::pin(async move {
-            // SQLite evaluates every SET expression against the pre-update row,
-            // so the COALESCE retains the stale previous hash before that slot is
-            // replaced by the current credential below.
+            // WHY: SQLite SET expressions see the old row, so superseded captures the displaced predecessor.
             let changed = conn.execute("UPDATE executor_enrollments SET superseded_credential_hash=COALESCE(previous_credential_hash,superseded_credential_hash),superseded_at=CASE WHEN previous_credential_hash IS NOT NULL THEN ?3 ELSE superseded_at END,previous_credential_hash=credential_hash,previous_expires_at=expires_at,credential_hash=?1,expires_at=?2,updated_at=?3 WHERE credential_hash=?4 AND (previous_credential_hash IS NULL OR previous_expires_at<=?3) AND device_kind=?9 AND enrolled_endpoint_id=?5 AND device_id=?6 AND runner_device_id=?7 AND revoked_at IS NULL AND expires_at>?3 AND expires_at<=?8", params![replacement_hash.clone(),expires_at,now,current_hash.clone(),endpoint.clone(),device.clone(),runner.clone(),rotate_by,kind]).await?;
             if changed == 1 {
                 return Ok(changed);
             }
-            // A reconnect may present the bounded previous credential after the
-            // active replacement was lost in transit. Since raw active secrets
-            // are never stored, replace that undelivered active hash with a new
-            // one while preserving the same previous credential and expiry.
             let recovered = conn.execute("UPDATE executor_enrollments SET credential_hash=?1,expires_at=?2,updated_at=?3 WHERE previous_credential_hash=?4 AND previous_expires_at>?3 AND device_kind=?8 AND enrolled_endpoint_id=?5 AND device_id=?6 AND runner_device_id=?7 AND revoked_at IS NULL", params![replacement_hash,expires_at,now,current_hash,endpoint,device,runner,kind]).await?;
             Ok(recovered)
         })
@@ -764,12 +690,6 @@ pub async fn confirm_rotated_credential(
     .await
 }
 
-/// Move an enrolled machine's public-name claim.
-///
-/// An operator rename has to land here as well as in configuration: the claim is
-/// what makes a name an exclusive address, so leaving it on the old value would
-/// have the machine's own reconnection refused as a second claimant of a name it
-/// no longer uses.
 pub async fn rename(
     db: &LocalDb,
     enrolled_endpoint_id: &str,
@@ -811,13 +731,6 @@ pub async fn rename(
     }
 }
 
-/// Revoke the machine's enrollment and delete every unconsumed grant bound to
-/// the same runner, endpoint and device.
-///
-/// The grants go whether or not an enrollment row exists: an initial add that
-/// fails before the executor ever dials in leaves only its grant behind, and
-/// that grant must die with the rollback. The returned bool reports only
-/// whether an active enrollment row was revoked.
 pub async fn revoke(
     db: &LocalDb,
     kind: DeviceKind,
@@ -898,8 +811,6 @@ mod tests {
             .unwrap(),
         );
 
-        // The spent grant is refused at the handshake and named as a replay
-        // by the machine it enrolled, not as a stranger.
         assert!(!token_may_open_handshake(&db, DeviceKind::Executor, &grant)
             .await
             .unwrap());
@@ -942,7 +853,6 @@ mod tests {
             describe_unrecognized_bearer(&db, DeviceKind::Executor, "never-issued").await,
             UnrecognizedBearer::Unknown
         );
-        // Kinds never answer for each other.
         assert_eq!(
             describe_unrecognized_bearer(&db, DeviceKind::Companion, &grant).await,
             UnrecognizedBearer::Unknown
@@ -1075,11 +985,6 @@ mod tests {
         );
     }
 
-    /// Enrolling a removed machine's host again reactivates its record with a
-    /// fresh credential. The old credential then matches nothing, so the daemon
-    /// still holding it is refused as a stranger and is never told to
-    /// uninstall, which only a revoked credential earns, and so never deletes
-    /// the installation the re-enrollment just put there.
     #[tokio::test]
     async fn a_reenrolled_machine_turns_its_revoked_credential_into_a_strangers() {
         let db = db().await;
@@ -1290,8 +1195,6 @@ mod tests {
         };
         let credential = enroll(&db, "remote-a", "fedora").await.unwrap();
         let now = chrono::Utc::now().timestamp();
-        // Fedora last connected 29 hours before expiry: five hours before the old
-        // 24-hour window, but well inside half of a seven-day credential life.
         let fedora_time_to_expiry = 29 * 60 * 60;
         db.execute(
             "UPDATE executor_enrollments SET expires_at=?1 WHERE credential_hash=?2",
@@ -1356,8 +1259,6 @@ mod tests {
         assert!(token_is_known(&db, DeviceKind::Executor, &credential)
             .await
             .unwrap());
-        // Simulate disconnect before delivery: reconnecting with the previous
-        // credential mints a new recoverable active secret.
         let (replacement, _) =
             rotate_credential(&db, DeviceKind::Executor, &credential, &identity, "runner")
                 .await
@@ -1492,9 +1393,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The claim records the normalized address, not the operator's label: the
-    /// label is what a person typed, and the address is what placement and
-    /// `cairn://executors` both speak.
     #[tokio::test]
     async fn enrollment_claims_the_normalized_public_name() {
         let db = db().await;
@@ -1505,15 +1403,6 @@ mod tests {
         );
     }
 
-    /// A second machine cannot take over an address that already routes work.
-    /// The refusal names the address and the machine holding it, because an
-    /// operator has to know which of the two to rename.
-    ///
-    /// The refusal must also cost nothing. A grant is one-time and an enrollment
-    /// row is what lets a machine attach at all, so spending the first or
-    /// creating the second on the way to saying "no" would leave the operator
-    /// unable to retry and the fleet holding an enrollment for a machine it
-    /// refused.
     #[tokio::test]
     async fn a_second_machine_cannot_claim_a_name_already_in_use() {
         let db = db().await;
@@ -1560,7 +1449,6 @@ mod tests {
             .diagnostic()
             .expect("a name conflict is actionable");
 
-        // Nothing was spent, and nothing was created.
         assert!(
             token_is_known(&db, DeviceKind::Executor, &grant)
                 .await
@@ -1573,7 +1461,6 @@ mod tests {
             "a refused enrollment must leave no row behind"
         );
 
-        // So the operator retries with the same grant once the name is free.
         let renamed = ExecutorIdentity {
             display_name: "bglab-mac".into(),
             ..identity
@@ -1594,9 +1481,6 @@ mod tests {
         );
     }
 
-    /// Reconnecting under a name you already hold is not a conflict with
-    /// yourself, and a machine whose label changed moves its own claim rather
-    /// than being locked out of the address it is about to use.
     #[tokio::test]
     async fn a_machine_keeps_and_may_move_its_own_claim() {
         let db = db().await;
@@ -1699,9 +1583,6 @@ mod tests {
         .is_none());
     }
 
-    /// An initial add that fails before the executor dials in has no enrollment
-    /// row to revoke; its rollback must still kill the grant it minted, and only
-    /// that grant.
     #[tokio::test]
     async fn revoking_with_no_enrollment_still_kills_an_outstanding_grant() {
         let db = db().await;
@@ -1780,8 +1661,6 @@ mod tests {
         }
     }
 
-    /// A revoked machine releases its address for whatever replaces it, which is
-    /// what makes `cairn executor remove` followed by a re-add work.
     #[tokio::test]
     async fn revoking_an_enrollment_releases_its_public_name() {
         let db = db().await;
@@ -1800,9 +1679,6 @@ mod tests {
             .expect("a released name is claimable");
     }
 
-    /// An operator rename moves the durable claim. Left behind, the machine's
-    /// own reconnection under the new label would be refused as a second
-    /// claimant of a name nothing uses.
     #[tokio::test]
     async fn an_operator_rename_moves_the_claim_and_refuses_a_taken_name() {
         let db = db().await;
@@ -1825,9 +1701,6 @@ mod tests {
         assert!(rename(&db, "remote-a", "---").await.is_err());
     }
 
-    /// A label carrying nothing that can be part of an address is not an
-    /// enrollment the runner can route to, so it is refused at the door rather
-    /// than admitted as a machine no request can name.
     #[tokio::test]
     async fn an_unaddressable_label_is_refused_at_enrollment() {
         let db = db().await;
@@ -1839,8 +1712,7 @@ mod tests {
 
     #[tokio::test]
     async fn companion_credentials_are_kind_isolated_and_identity_neutral() {
-        // One fixed instant for every step, so a loaded host that takes longer
-        // than the grant's lifetime between steps cannot expire it mid-test.
+        // WHY: A slow host must not run down the grant lifetime between test steps.
         const NOW: i64 = 1_800_000_000;
         let db = db().await;
         let binding = DeviceBinding {
@@ -1865,7 +1737,6 @@ mod tests {
         assert!(!token_is_known_at(&db, DeviceKind::Executor, &grant, NOW)
             .await
             .unwrap());
-        // Expiry is exact at the boundary and still answered per kind.
         assert!(
             token_is_known_at(&db, DeviceKind::Companion, &grant, NOW + 59)
                 .await
@@ -1925,9 +1796,6 @@ mod tests {
         assert_eq!(rows, vec![None]);
     }
 
-    /// A credential store that cannot be read is not evidence that a bearer is
-    /// unknown. Both lookups must hand the failure to their caller, for either
-    /// device kind, rather than answering `false`.
     #[tokio::test]
     async fn credential_lookup_surfaces_a_failed_read_instead_of_false() {
         let db = db().await;

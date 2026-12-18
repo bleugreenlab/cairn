@@ -1,9 +1,3 @@
-//! Executor-only adapter over the kind-scoped device enrollment rail.
-//!
-//! Keeping this boundary lets executor transport callers remain explicitly
-//! executor-specific while the shared persistence implementation requires a
-//! device kind for every lookup and mutation.
-
 use super::device_enrollment::{self, DeviceKind};
 pub use super::device_enrollment::{
     AcceptOutcome, BearerSubject, RecoverySource, UnrecognizedBearer,

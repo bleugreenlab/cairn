@@ -1,12 +1,9 @@
-//! Account table operations.
-
 use cairn_db::turso::params;
 
 use crate::storage::{LocalDb, RowExt};
 
 use super::connection::{AccountConnection, DbAccount};
 
-/// Get the current account connection, if any.
 pub async fn get(db: &LocalDb) -> Result<Option<AccountConnection>, String> {
     db.query_opt(
         "SELECT user_id, email, name, device_id, plan, jwt_encrypted,
@@ -20,7 +17,6 @@ pub async fn get(db: &LocalDb) -> Result<Option<AccountConnection>, String> {
     .map_err(|e| format!("Failed to get account: {e}"))
 }
 
-/// Upsert the account connection.
 pub async fn upsert(db: &LocalDb, acct: &DbAccount) -> Result<(), String> {
     let acct = acct.clone();
     db.write(|conn| {
@@ -54,7 +50,6 @@ pub async fn upsert(db: &LocalDb, acct: &DbAccount) -> Result<(), String> {
     .map_err(|e| format!("Failed to upsert account: {e}"))
 }
 
-/// Delete the account connection.
 pub async fn delete(db: &LocalDb) -> Result<(), String> {
     db.execute("DELETE FROM account", ())
         .await
@@ -62,7 +57,6 @@ pub async fn delete(db: &LocalDb) -> Result<(), String> {
         .map_err(|e| format!("Failed to delete account: {e}"))
 }
 
-/// Update the JWT for the account.
 pub async fn update_jwt(db: &LocalDb, encrypted_jwt: &str, expires_at: i64) -> Result<(), String> {
     let encrypted_jwt = encrypted_jwt.to_string();
     db.execute(
@@ -74,7 +68,6 @@ pub async fn update_jwt(db: &LocalDb, encrypted_jwt: &str, expires_at: i64) -> R
     .map_err(|e| format!("Failed to update account JWT: {e}"))
 }
 
-/// Get the encrypted JWT and expiry, if present.
 pub async fn get_jwt_data(db: &LocalDb) -> Result<Option<(String, Option<i64>)>, String> {
     db.read(|conn| {
         Box::pin(async move {

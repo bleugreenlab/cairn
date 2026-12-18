@@ -1,13 +1,3 @@
-//! AnonDeviceManager — a user-less device identity for the cloud `/embed`
-//! gateway, so embedding (vibe coloring, recommender, …) works with no account
-//! connected.
-//!
-//! Mirrors the relay posture: the app self-registers an anonymous device JWT
-//! (no login) and sends it as the Bearer token to `/embed`. The token is
-//! long-lived (~30 days), persisted locally in the single-row `anon_device`
-//! table, and re-registered lazily near expiry. When an account *is* connected,
-//! the account JWT takes precedence (see `resolve_embed_token`).
-
 use std::{future::Future, sync::Arc};
 
 use crate::account::device::{insert_anon_device_in, installation_device_id};
@@ -17,19 +7,13 @@ use crate::api::ApiConfig;
 use crate::db::DbState;
 use crate::storage::RowExt;
 
-/// Re-register when the stored JWT is within this window of expiring.
-const REFRESH_THRESHOLD_SECS: i64 = 2 * 24 * 3600; // 2 days
+const REFRESH_THRESHOLD_SECS: i64 = 2 * 24 * 3600;
 
-/// Default token lifetime assumed when the API omits/!parses `expiresAt`.
-const DEFAULT_TTL_SECS: i64 = 30 * 24 * 3600; // 30 days
+const DEFAULT_TTL_SECS: i64 = 30 * 24 * 3600;
 
-/// Manages the anonymous device JWT used for the `/embed` gateway.
 pub struct AnonDeviceManager {
     db: Arc<DbState>,
     api_config: ApiConfig,
-    /// Process cache of the resolved stable machine `device_id`, so the
-    /// team-ownership guard/sweep don't hit the DB on every claim and so the id
-    /// stays fixed for the life of the process even if the row were disturbed.
     device_id_cache: std::sync::Mutex<Option<String>>,
 }
 
@@ -42,19 +26,6 @@ impl AnonDeviceManager {
         }
     }
 
-    /// The stable per-machine `device_id` used as the team-execution OWNERSHIP
-    /// key (CAIRN-2629).
-    ///
-    /// This is the same UUID `ensure_registered` persists for the `/embed`
-    /// gateway: generated once on first run, kept across sign-in/out and account
-    /// switches (no code path clears or regenerates it). Unlike the account/cloud
-    /// device id — which the server caps at one per USER and so cannot tell two
-    /// machines apart — this id distinguishes any two machines, exactly what
-    /// runner ownership needs.
-    ///
-    /// Sync, and self-healing: if the row does not exist yet (called before
-    /// `ensure_registered`), it generates and persists one so ownership is never
-    /// keyed on an empty id. Cached after first resolution.
     pub fn device_id(&self) -> String {
         {
             let guard = self.device_id_cache.lock().unwrap();
@@ -68,7 +39,6 @@ impl AnonDeviceManager {
                 log::warn!("resolving machine device_id failed, using a process-local id: {e}");
                 uuid::Uuid::new_v4().to_string()
             });
-        // get_or_insert makes concurrent first-callers converge on one value.
         self.device_id_cache
             .lock()
             .unwrap()
@@ -76,12 +46,6 @@ impl AnonDeviceManager {
             .clone()
     }
 
-    /// Ensure an anonymous device JWT is registered and fresh.
-    ///
-    /// Generates and persists a stable `device_id` on first run, then registers
-    /// (or re-registers near expiry) an anonymous token via the API.
-    /// Best-effort: failures are logged and swallowed so embedding simply stays
-    /// neutral until the next attempt.
     pub async fn ensure_registered(&self) {
         if let Err(e) = self.ensure_registered_inner().await {
             log::warn!("anon device registration failed: {e}");
@@ -91,7 +55,6 @@ impl AnonDeviceManager {
     async fn ensure_registered_inner(&self) -> Result<(), String> {
         let row = get_anon_device(&self.db).await?;
 
-        // Resolve a stable device_id, persisting a fresh one on first run.
         let device_id = match row.as_ref() {
             Some(r) => r.device_id.clone(),
             None => {
@@ -101,7 +64,6 @@ impl AnonDeviceManager {
             }
         };
 
-        // Skip if the stored JWT is still comfortably valid.
         let now = chrono::Utc::now().timestamp();
         if let Some(r) = row.as_ref() {
             if let (Some(_), Some(exp)) = (r.jwt_encrypted.as_ref(), r.jwt_expires_at) {
@@ -111,7 +73,6 @@ impl AnonDeviceManager {
             }
         }
 
-        // Register (or re-register) an anonymous token, reusing the stable id.
         let resp = cairn_tls::client()
             .post(self.api_config.anon_device_url())
             .timeout(std::time::Duration::from_secs(10))
@@ -147,10 +108,6 @@ impl AnonDeviceManager {
         Ok(())
     }
 
-    /// Get the decrypted anonymous JWT for gateway auth.
-    ///
-    /// Sync, mirroring `AccountManager::get_jwt`. Returns `None` when no token
-    /// is stored or it has expired (callers fall back to neutral coloring).
     pub fn get_anon_jwt(&self) -> Result<Option<String>, String> {
         let db = self.db.clone();
         block_on_anon_db(async move {
@@ -167,7 +124,6 @@ impl AnonDeviceManager {
         })
     }
 
-    /// Hold `jwt` as this device's registered token, as registration would.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn store_token_for_test(&self, jwt: &str) {
         insert_anon_device(&self.db, "test-device").await.unwrap();
@@ -185,10 +141,6 @@ struct AnonDeviceRow {
     jwt_expires_at: Option<i64>,
 }
 
-/// The unexpired anonymous token stored in `db`, decrypted. Only a database
-/// this machine wrote (or a copy of one) decrypts, because the key is the
-/// machine's: this is how offline tools working on a copy of this install's
-/// database reach the gateway without the token being handed around.
 pub async fn stored_anon_jwt(db: &crate::storage::LocalDb) -> Result<Option<String>, String> {
     let row = db
         .query_opt(

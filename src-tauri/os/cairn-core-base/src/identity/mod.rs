@@ -1,5 +1,3 @@
-//! Runtime identity projection and author display resolution.
-
 pub mod display;
 pub mod local;
 
@@ -7,30 +5,19 @@ pub use cairn_db::models::GitIdentity;
 use cairn_models::accounts::*;
 use serde::{Deserialize, Serialize};
 
-/// Universal user identity — populated from local config OR auth service JWT claims.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserIdentity {
-    /// Unique ID (local: generated UUID, auth service: service-issued)
     pub user_id: String,
-    /// User's email address (used for git identity)
     pub email: String,
-    /// User's display name (used for git identity)
     pub name: String,
-    /// Claude/Anthropic authentication (optional — only present in local identity, never in JWT claims)
     pub claude_auth: Option<ClaudeAuth>,
-    /// Codex/OpenAI authentication (optional — stores full auth.json contents or API key)
     pub codex_auth: Option<CodexAuth>,
-    /// GitHub personal access token (optional — separate from GitHub App auth)
     pub github_token: Option<String>,
 }
 
-/// Assemble the application runtime context from stored accounts and author values.
-/// Persistence and provider selection remain in `cairn-credentials`.
 pub trait CredentialStoreExt {
     fn from_user_identity(identity: &UserIdentity) -> Self;
-    /// The provider's API-key account a routed launch falls back to, and the
-    /// identity it resolves to.
     fn resolve_routed_api_key_fallback(
         &self,
         provider: RoutedProvider,
@@ -134,8 +121,6 @@ impl CredentialStoreExt for CredentialStore {
             }],
             project_overrides: Default::default(),
             retired_logins: Vec::new(),
-            // A server-provided identity carries credentials, not a local
-            // configuration root; it never resolves a managed profile.
             config_dir: std::path::PathBuf::new(),
         }
     }
@@ -210,7 +195,6 @@ impl CredentialStoreExt for CredentialStore {
             github_token,
         } = self.resolve_auth(project_id, overrides);
         let git_override = overrides.and_then(|o| o.git_identity_id.as_deref());
-        // Resolve git identity: inline project values first, then legacy gitIdentityId, then default.
         let inline_git = overrides.and_then(|o| match (&o.git_name, &o.git_email) {
             (Some(name), Some(email)) if !name.trim().is_empty() && !email.trim().is_empty() => {
                 Some((name.clone(), email.clone()))
@@ -402,8 +386,6 @@ mod tests {
 
     #[test]
     fn a_managed_profile_resolves_to_its_account() {
-        // Resolution names the account; where its home lives is asked of the
-        // installed subscription support at spawn.
         let mut store = test_store();
         let mut account = test_account(
             ApiProvider::Anthropic,
@@ -476,9 +458,6 @@ mod tests {
 
     #[test]
     fn anthropic_setup_tokens_are_not_usable_credentials() {
-        // `claude setup-token` output authenticates a session Cairn cannot
-        // route by usage or sign out of, so it buys nothing the profile model
-        // does not already own.
         let account = test_account(ApiProvider::Anthropic, oauth_auth("oauth-token"));
         assert!(account.compatible_backends().is_empty());
 
@@ -513,14 +492,12 @@ mod tests {
         store.accounts.push(acc1);
         store.accounts.push(acc2);
 
-        // Without override: primary wins
         let identity = store.resolve(None, None);
         match &identity.claude_auth {
             Some(ClaudeAuth::ApiKey(key)) => assert_eq!(key, "primary-key"),
             other => panic!("Expected primary key, got {:?}", other),
         }
 
-        // With override: secondary wins
         let overrides = AccountOverrides {
             anthropic_account_id: Some("acc_secondary".to_string()),
             ..Default::default()
@@ -626,7 +603,6 @@ mod tests {
             Some(CodexAuth::ApiKey(key)) => assert_eq!(key, "sk-openai-key"),
             other => panic!("Expected CodexAuth::ApiKey, got {:?}", other),
         }
-        // Anthropic should remain unset
         assert!(identity.claude_auth.is_none());
     }
 
@@ -643,11 +619,9 @@ mod tests {
         store.accounts.push(acc1);
         store.accounts.push(acc2);
 
-        // Without override: first account wins
         let identity = store.resolve(None, None);
         assert_eq!(identity.github_token, Some("ghp_primary".to_string()));
 
-        // With override: selected account wins
         let overrides = AccountOverrides {
             github_account_id: Some("gh_2".to_string()),
             ..Default::default()
@@ -659,7 +633,6 @@ mod tests {
     #[test]
     fn resolve_git_identity_override() {
         let mut store = test_store();
-        // test_store() already has gi_1 with sort_order 0
         store.git_identities.push(GitIdentity {
             id: "gi_2".to_string(),
             label: "Work".to_string(),
@@ -668,12 +641,10 @@ mod tests {
             sort_order: 1,
         });
 
-        // Without override: default (sort_order 0) wins
         let identity = store.resolve(None, None);
         assert_eq!(identity.name, "Test User");
         assert_eq!(identity.email, "test@example.com");
 
-        // With override: selected git identity wins
         let overrides = AccountOverrides {
             git_identity_id: Some("gi_2".to_string()),
             ..Default::default()
@@ -685,19 +656,15 @@ mod tests {
 
     #[test]
     fn resolve_invalid_override_no_fallback() {
-        // When an explicit override points to a nonexistent account,
-        // resolve returns None for that auth — it does NOT fall back.
         let mut store = test_store();
         store.accounts.push(test_account(
             ApiProvider::Anthropic,
             api_key_auth("real-key"),
         ));
 
-        // Without override: works fine
         let identity = store.resolve(None, None);
         assert!(identity.claude_auth.is_some());
 
-        // With invalid override: no fallback
         let overrides = AccountOverrides {
             anthropic_account_id: Some("nonexistent_id".to_string()),
             ..Default::default()
@@ -711,15 +678,12 @@ mod tests {
 
     #[test]
     fn resolve_invalid_git_identity_override_falls_back() {
-        // Git identity override with invalid ID falls back to default
-        // (different behavior from account overrides — see line 322-326)
         let store = test_store();
         let overrides = AccountOverrides {
             git_identity_id: Some("nonexistent_gi".to_string()),
             ..Default::default()
         };
         let identity = store.resolve(None, Some(&overrides));
-        // Falls back to default git identity
         assert_eq!(identity.name, "Test User");
         assert_eq!(identity.email, "test@example.com");
     }

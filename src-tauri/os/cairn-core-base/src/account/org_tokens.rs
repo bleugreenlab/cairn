@@ -1,12 +1,6 @@
-//! Org-scoped JWT cache for remote server access.
-//!
-//! Desktop apps exchange their device JWT for org-scoped JWTs via `POST /tokens/issue`.
-//! This module caches those tokens and handles refresh.
-
 use serde::Deserialize;
 use std::collections::HashMap;
 
-/// How close to expiry before we consider a token stale (5 minutes).
 const REFRESH_MARGIN_SECS: i64 = 5 * 60;
 
 #[derive(Debug, Clone)]
@@ -15,7 +9,6 @@ struct CachedOrgToken {
     expires_at: i64,
 }
 
-/// In-memory cache of org-scoped JWTs, keyed by org_id.
 #[derive(Debug, Default)]
 pub struct OrgTokenCache {
     tokens: HashMap<String, CachedOrgToken>,
@@ -35,7 +28,6 @@ impl OrgTokenCache {
         }
     }
 
-    /// Get a cached token if it's still valid (not within refresh margin of expiry).
     pub fn get(&self, org_id: &str) -> Option<&str> {
         let cached = self.tokens.get(org_id)?;
         let now = chrono::Utc::now().timestamp();
@@ -46,18 +38,15 @@ impl OrgTokenCache {
         }
     }
 
-    /// Store a token in the cache.
     pub fn set(&mut self, org_id: &str, token: String, expires_at: i64) {
         self.tokens
             .insert(org_id.to_string(), CachedOrgToken { token, expires_at });
     }
 
-    /// Clear all cached tokens (e.g. on logout).
     pub fn clear(&mut self) {
         self.tokens.clear();
     }
 
-    /// Get all org IDs with cached tokens that are near expiry (within margin).
     pub fn expiring_org_ids(&self) -> Vec<String> {
         let now = chrono::Utc::now().timestamp();
         self.tokens
@@ -68,7 +57,6 @@ impl OrgTokenCache {
     }
 }
 
-/// Fetch a new org-scoped JWT from the API using a device JWT.
 pub async fn fetch_org_token(
     client: &reqwest::Client,
     device_jwt: &str,
@@ -118,7 +106,6 @@ mod tests {
     #[test]
     fn cache_get_returns_none_for_near_expiry() {
         let mut cache = OrgTokenCache::new();
-        // Within 5-minute margin
         let near = chrono::Utc::now().timestamp() + 60;
         cache.set("org-1", "token-1".to_string(), near);
         assert_eq!(cache.get("org-1"), None);

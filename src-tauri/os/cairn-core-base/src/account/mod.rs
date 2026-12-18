@@ -1,9 +1,3 @@
-//! Account management — unified user account connection to cairn.computer.
-//!
-//! Replaces the multi-team TeamManager approach with a single account connection.
-//! The account subsumes team connections: org features work through the account's
-//! org memberships. JWT refresh is handled for the account token.
-
 pub mod anon_device;
 pub mod connection;
 pub mod device;

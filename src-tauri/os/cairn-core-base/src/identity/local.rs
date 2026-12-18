@@ -1,11 +1,8 @@
-//! Runtime identity adapters over the credential store.
-
 use super::{CredentialStoreExt, GitIdentity, UserIdentity};
 use cairn_models::accounts::store::*;
 use cairn_models::accounts::*;
 use std::path::Path;
 
-/// Seed author metadata for a new credential store from the host Git config.
 pub fn credential_store_from_git_config(config_dir: &Path) -> CredentialStore {
     let name = git_config_value("user.name").unwrap_or_default();
     let email = git_config_value("user.email").unwrap_or_default();
@@ -45,11 +42,6 @@ fn git_config_value(key: &str) -> Option<String> {
         })
 }
 
-// === Backward-compatible API (delegates to store) ===
-
-/// Load identity from `<config_dir>/credentials.yaml` (backward-compatible).
-///
-/// Returns the resolved `UserIdentity` from the store (v1 or v2).
 pub fn load_local_identity(config_dir: &Path) -> Result<Option<UserIdentity>, String> {
     match load_credential_store(config_dir)? {
         Some(store) => Ok(Some(store.resolve(None, None))),
@@ -57,9 +49,6 @@ pub fn load_local_identity(config_dir: &Path) -> Result<Option<UserIdentity>, St
     }
 }
 
-/// Save identity to `<config_dir>/credentials.yaml` (backward-compatible).
-///
-/// Merges the `UserIdentity` fields into the existing store, or creates a new v2 store.
 pub fn save_local_identity(config_dir: &Path, identity: &UserIdentity) -> Result<(), String> {
     let mut store = load_credential_store(config_dir)?.unwrap_or_else(|| CredentialStore {
         user_id: identity.user_id.clone(),
@@ -70,7 +59,6 @@ pub fn save_local_identity(config_dir: &Path, identity: &UserIdentity) -> Result
         config_dir: config_dir.to_path_buf(),
     });
 
-    // Update git identity
     if store.git_identities.is_empty() {
         store.git_identities.push(GitIdentity {
             id: format!("gi_{}", uuid::Uuid::new_v4()),
@@ -85,7 +73,6 @@ pub fn save_local_identity(config_dir: &Path, identity: &UserIdentity) -> Result
         gi.email = identity.email.clone();
     }
 
-    // Update Claude auth
     update_account_from_auth(
         &mut store.accounts,
         ApiProvider::Anthropic,
@@ -95,7 +82,6 @@ pub fn save_local_identity(config_dir: &Path, identity: &UserIdentity) -> Result
         }),
     );
 
-    // Update Codex auth
     update_account_from_auth(
         &mut store.accounts,
         ApiProvider::OpenAI,
@@ -105,7 +91,6 @@ pub fn save_local_identity(config_dir: &Path, identity: &UserIdentity) -> Result
         }),
     );
 
-    // Update GitHub token
     update_account_from_auth(
         &mut store.accounts,
         ApiProvider::GitHub,
@@ -118,22 +103,17 @@ pub fn save_local_identity(config_dir: &Path, identity: &UserIdentity) -> Result
     save_credential_store(config_dir, &store)
 }
 
-// === Internal helpers ===
-
-/// Update or insert the first configured account for a provider.
 fn update_account_from_auth(
     accounts: &mut Vec<ProviderAccount>,
     provider: ApiProvider,
     auth: Option<ProviderAuth>,
 ) {
-    // Find first configured account for this provider
     let existing_idx = accounts
         .iter()
         .position(|a| a.api_provider == provider && a.source == AccountSource::Configured);
 
     match (existing_idx, auth) {
-        // A `UserIdentity` can say "managed profile" but carries none of its
-        // tokens, so it must not overwrite the ones the store holds.
+        // WHY: A projected identity carries no managed-profile tokens to write back.
         (Some(idx), Some(ProviderAuth::ClaudeProfile { oauth: None }))
             if matches!(accounts[idx].auth, ProviderAuth::ClaudeProfile { .. }) => {}
         (Some(idx), Some(new_auth)) => {
@@ -160,7 +140,7 @@ fn update_account_from_auth(
                 health: None,
             });
         }
-        (None, None) => {} // Nothing to do
+        (None, None) => {}
     }
 }
 
@@ -334,8 +314,6 @@ mod tests {
             load_local_identity,
         );
 
-        // The stored shape is the account, not a path: resolution names the
-        // account, and its home is placed at spawn.
         assert!(matches!(
             loaded.claude_auth,
             Some(ClaudeAuth::ManagedProfile { .. })
@@ -438,7 +416,6 @@ mod tests {
     fn test_backward_compat_save_merges_into_existing_store() {
         let dir = TempDir::new().unwrap();
 
-        // First save creates a store with Claude auth
         let identity1 = user_identity(
             "user-1",
             "test@test.com",
@@ -449,7 +426,6 @@ mod tests {
         );
         save_local_identity(dir.path(), &identity1).unwrap();
 
-        // Second save adds Codex auth — should merge, not replace
         let identity2 = user_identity(
             "user-1",
             "test@test.com",
@@ -460,7 +436,6 @@ mod tests {
         );
         save_local_identity(dir.path(), &identity2).unwrap();
 
-        // Load the store directly to verify structure
         let store = load_credential_store(dir.path()).unwrap().unwrap();
         let anthropic_accs: Vec<_> = store
             .accounts
