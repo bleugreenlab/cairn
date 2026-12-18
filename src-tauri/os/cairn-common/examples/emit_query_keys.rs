@@ -1,5 +1,3 @@
-//! Emit the read-target split vocabulary from the live resource registry.
-//! Regenerate the frontend's committed copy with `bun run gen:query-keys`.
 fn main() {
     println!(
         "{}",

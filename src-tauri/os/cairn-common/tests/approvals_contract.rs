@@ -1,11 +1,3 @@
-//! Rust's half of the cross-language approvals contract.
-//!
-//! One checked-in fixture is the point: `bun run approvals:fixtures:generate`
-//! writes it from the TypeScript service's canonical encoders, this test reads
-//! the same file through Rust's, and the downstream Swift client reads it too.
-//! If either side drifts, it fails here rather than surfacing much later as a
-//! phone signature that verifies on one side and not the other.
-
 use base64::Engine as _;
 use cairn_common::approvals::{
     is_safe_head_ref, parse_canonical_p256_der_signature, validate_display_text, ApprovalDecision,
@@ -82,7 +74,6 @@ fn phone_ceremony_signing_bytes_match_the_service() {
         .canonical_signing_bytes(&ApprovalIntent::BaseMergeV2(intent))
         .unwrap();
     assert_eq!(signing, base64_bytes(&recorded["signingBytesBase64"]));
-    // The recorded signature is also a canonical DER encoding by this side's rules.
     assertion.validate().unwrap();
 }
 
@@ -102,8 +93,6 @@ fn enrollment_and_revocation_bindings_match_the_service() {
         );
     }
 
-    // The two approval-key proofs wrap the same binding under distinct domains,
-    // so neither can ever be presented as the other.
     let enrollment = &fixture["enrollmentBinding"];
     let binding: ApprovalEnrollmentBindingV1 =
         serde_json::from_value(enrollment["binding"].clone()).unwrap();
@@ -132,8 +121,6 @@ fn a_reset_binding_never_decodes_as_an_enrollment() {
     let mut value = fixture["resetBinding"]["binding"].clone();
     value["purpose"] = Value::String("enroll".into());
     let binding: ApprovalEnrollmentBindingV1 = serde_json::from_value(value).unwrap();
-    // Still naming a retired lineage, so the shape is refused rather than
-    // silently encoding as an ordinary enrollment.
     assert!(binding.canonical_bytes().is_err());
 }
 
