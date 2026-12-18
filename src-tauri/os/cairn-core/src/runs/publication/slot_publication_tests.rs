@@ -6,8 +6,6 @@ use cairn_core_base::jj::tests::{git, git_stdout};
 
 use std::sync::Arc;
 
-/// A publication reservation of `branches` in `fx`'s store, as a commit
-/// barrier takes it: before, and never while holding, the store guard.
 async fn reserve(orch: &Orchestrator, fx: &Straddle, branches: &[&str]) -> BranchReservation {
     orch.reserve_branches(
         fx.store(),
@@ -18,8 +16,6 @@ async fn reserve(orch: &Orchestrator, fx: &Straddle, branches: &[&str]) -> Branc
     .await
     .unwrap()
 }
-/// Prepare `branch` for its live owner and drain its held deltas under the
-/// store lock, exactly as a commit barrier does before its own landing.
 async fn drain(orch: &Orchestrator, fx: &Straddle, branch: &str) -> Vec<held::Drained> {
     let coordinate = prepare_publication(orch, "project", branch, None, None)
         .await
@@ -44,7 +40,6 @@ async fn drain(orch: &Orchestrator, fx: &Straddle, branch: &str) -> Vec<held::Dr
     .expect("nothing moved between preparation and the drain")
     .drained
 }
-/// The store's writer lock, as a commit barrier takes it.
 async fn lock(orch: &Orchestrator, fx: &Straddle) -> JjStoreGuard {
     acquire_store_lock(
         orch,
@@ -58,10 +53,6 @@ async fn lock(orch: &Orchestrator, fx: &Straddle) -> JjStoreGuard {
     .expect("the managed store has a lock")
 }
 
-/// Advance `main` past the routed base the way a base advance reaches the
-/// store: its Git ref moves and the store imports it. Every branch cut
-/// from the old base is then behind, so preparing one installs a replay.
-/// Returns the new base.
 fn advance_base(fx: &Straddle, file: &str) -> String {
     let upstream = side_commit(fx, &fx.base, &[(file, "from main\n")]);
     git(
@@ -85,7 +76,6 @@ fn is_ancestor(fx: &Straddle, ancestor: &str, descendant: &str) -> bool {
         .unwrap()
         .success()
 }
-/// `fx`'s own delta landed as check output.
 fn exact_delta(fx: &Straddle, slot: PreparedSlot) -> OwnDelta<'_> {
     OwnDelta {
         fold: DeltaFold::Exact,
@@ -98,11 +88,6 @@ fn published_paths(patch: &str) -> Vec<String> {
         .map(|change| change.path)
         .collect()
 }
-/// The whole point, through the runner's own publication funnel. A batch
-/// routed at one commit publishes onto the commit the bookmark actually
-/// holds, the branch ends up carrying both the sibling's work and the
-/// batch's, and the patch the agent is shown covers only the batch's own
-/// changes rather than crediting it with the sibling's.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_straddled_batch_publishes_onto_the_head_the_branch_moved_to() {
@@ -163,8 +148,6 @@ async fn a_straddled_batch_publishes_onto_the_head_the_branch_moved_to() {
     assert_eq!(fx.blob(&landed.head, "advanced.rs"), "after the advance");
     assert_eq!(fx.blob(&landed.head, "mine.rs"), "the batch's work");
 }
-/// A commit parented at `parent` carrying `files`, made in a scratch worktree
-/// so the colocated checkout is never touched.
 fn side_commit(fx: &Straddle, parent: &str, files: &[(&str, &str)]) -> String {
     let worktree = tempfile::tempdir().unwrap();
     let path = worktree.path().join("side");
@@ -191,11 +174,6 @@ fn side_commit(fx: &Straddle, parent: &str, files: &[(&str, &str)]) -> String {
     );
     commit
 }
-/// The compare-and-set behind preparing outside the lock. A batch is
-/// prepared and planned against the head it finds, then a sibling lands
-/// before the batch reaches the lock. Revalidation under the lock catches
-/// the move, the branch is prepared again, and the batch lands on the
-/// sibling's commit, never on a head no preparation captured.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_head_that_moves_after_preparation_is_prepared_again_under_the_lock() {
@@ -277,11 +255,6 @@ async fn a_head_that_moves_after_preparation_is_prepared_again_under_the_lock() 
     assert_eq!(fx.blob(&landed.head, "mine.rs"), "the batch's work");
     assert_eq!(published_paths(&patch), ["mine.rs"]);
 }
-/// Cancelling a commit barrier mid-publication cannot release its store
-/// guard early. With the publication held between its land and export
-/// legs, the caller is aborted from this task: no second writer gets the
-/// guard until the publication finishes, a preparation queued meanwhile
-/// captures the head it published, and the store has one operation head.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(jj)]
 async fn a_cancelled_publication_keeps_the_store_guard_until_it_finishes() {
@@ -366,11 +339,6 @@ async fn a_cancelled_publication_keeps_the_store_guard_until_it_finishes() {
     );
     drop(lock(&orch, &fx).await);
 }
-/// The incident's shape through Cairn's own paths: a run resolving its
-/// branch while the commit barrier lands and exports onto it, which
-/// publishes several jj operations back to back. Every resolution answers,
-/// with the head before or the head after, and the first one after the
-/// barrier returns names the commit it just landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(jj)]
 async fn a_run_resolving_its_branch_beside_a_publication_is_never_refused() {
@@ -427,9 +395,6 @@ async fn a_run_resolving_its_branch_beside_a_publication_is_never_refused() {
     seen.remove(&published);
     assert!(seen.is_empty(), "no third head was ever served: {seen:?}");
 }
-/// A landing is only as good as the reservation it runs under. One whose
-/// reservation does not cover its branch is held, its sealed commit kept
-/// under its ref, and the branch is never published.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_landing_without_a_covering_reservation_is_held_not_published() {
@@ -483,9 +448,6 @@ async fn a_landing_without_a_covering_reservation_is_held_not_published() {
     assert_eq!(held_status(&orch, "attempt-3231").await, ("held".into(), 1));
     assert_eq!(fx.bookmark(), fx.base, "the branch was never published");
 }
-/// A cancel that arrives once the result upload is observed is not sent:
-/// the object grant and the branch hold stay, and the sealed delta
-/// publishes and settles with its commit, its reason naming the cancel.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_cancel_after_the_upload_is_observed_leaves_the_publication_to_stand() {
@@ -618,10 +580,6 @@ async fn a_cancel_after_the_upload_is_observed_leaves_the_publication_to_stand()
         .is_none()
     );
 }
-/// `commit_msg: "^"` rewrites the commit the bookmark holds, which after a
-/// move is not the one this batch built on. It becomes a child of the moved
-/// head keeping that head's description, so a sibling's landed commit is
-/// never edited out from under it.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_amend_that_straddles_becomes_a_child_of_the_moved_head() {
@@ -661,9 +619,6 @@ async fn an_amend_that_straddles_becomes_a_child_of_the_moved_head() {
         "the converted amend keeps the head's own description"
     );
 }
-/// Stage `fx`'s delta as a managed upload the way an executor's object
-/// channel does, and hang the resulting receipt on the delta. Returns the
-/// receipt so a test can check whether the runner finalized it.
 fn stage_managed_upload(
     orch: &Orchestrator,
     fx: &mut Straddle,
@@ -701,8 +656,6 @@ async fn managed_delta_cleanup_survives_executor_link_rotation() {
     assert!(orch.object_plane.staged_delta(&receipt).is_none());
     assert!(!staged_path.exists());
 }
-/// A superseded check upload is fully handled even when the newer head
-/// already carries its content: discard it and finalize its receipt.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_already_landed_managed_delta_still_finalizes_its_upload() {
@@ -797,10 +750,6 @@ async fn a_durable_check_fold_recovers_its_publication_before_supersession() {
     .landed
     .head;
 
-    // Recovery identifies this request's earlier fold without restoring
-    // content a later commit removed.
-    // A restarted caller has no checkpoint, only the same durable request
-    // and delta.
     let replay = publish_and_seal_slot_delta_replayable(
         &orch,
         fx.store(),
@@ -843,7 +792,6 @@ async fn a_durable_check_fold_recovers_its_publication_before_supersession() {
         "recovery adds no second fold"
     );
 
-    // An unrelated request cannot adopt an equivalent publication key.
     let mut unrelated = fx.request.clone();
     unrelated.request_id.push_str("-unrelated");
     assert!(publish_and_seal_slot_delta_replayable(
@@ -868,8 +816,6 @@ async fn a_durable_check_fold_recovers_its_publication_before_supersession() {
         "neither keyed recovery nor a stale unrelated fold moves the branch"
     );
 }
-/// A fold told to withhold a path lands the rest of the fix without it,
-/// and a fix of nothing but withheld paths lands nothing at all.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_check_fold_withholds_the_paths_it_is_told_to() {
@@ -979,7 +925,7 @@ async fn a_check_fold_prepared_before_base_replay_preserves_the_new_base() {
     let orch = orchestrator(&fx).await;
     let original_base = fx.base.clone();
     let source = side_commit(&fx, &original_base, &[("mine.rs", "unformatted\n")]);
-    // A bookmark target must be indexed by jj, not merely present in Git.
+    // WHY: jj must index the target before its bookmark can point to it.
     git(
         &fx.repository,
         &["update-ref", "refs/heads/source", &source],
@@ -1015,8 +961,6 @@ async fn a_check_fold_prepared_before_base_replay_preserves_the_new_base() {
         .await
         .unwrap();
 
-    // Replay the source change onto a newer main, rather than adding a
-    // sibling child to its old head. The old source is not an ancestor.
     let new_main = side_commit(
         &fx,
         &original_base,
@@ -1104,7 +1048,6 @@ async fn a_failed_check_publication_cannot_be_replayed_after_a_removal() {
         .await
         .expect("jj is required for the check-fold regression");
     let orch = orchestrator(&fx).await;
-    // Simulate a transient fence-read failure after input validation.
     orch.db
         .local
         .write(|conn| {
@@ -1174,10 +1117,6 @@ async fn a_failed_check_publication_cannot_be_replayed_after_a_removal() {
     assert_eq!(fx.bookmark(), moved);
     assert_eq!(fx.blob(&moved, "mine.rs"), "");
 }
-/// The one publication failure that leaves real work behind. Divergent edits
-/// to one file cannot be merged, so nothing is published, the sealed delta is
-/// kept alive under a durable ref, and the agent is told what collided and
-/// how to replay it.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_straddle_that_cannot_merge_strands_the_delta_and_says_so() {
@@ -1275,8 +1214,6 @@ async fn held_status(orch: &Orchestrator, attempt_id: &str) -> (String, i64) {
         .unwrap()
         .expect("the hold was recorded")
 }
-/// Republication lands the held commit exactly as it was sealed, under the
-/// batch's own message, and retires both the row and the ref.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_drain_lands_a_held_delta_once_the_branch_can_take_it() {
@@ -1324,13 +1261,6 @@ async fn a_drain_lands_a_held_delta_once_the_branch_can_take_it() {
         "a landed delta is not drained twice"
     );
 }
-/// cairn/5536: exactly once must survive landing on a moved base. The
-/// first runner process lands the batch on a head that moved under it, so
-/// the landed commit is an integration whose id nobody recorded, and then
-/// dies before saying it landed. The next process's re-drive asks the
-/// store's operation log for a landing under the batch's key before it
-/// lands anything: it finds that one, lands no second commit, and reports
-/// the commit that did land.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_redriven_landing_on_a_moved_base_finds_the_first_and_lands_nothing() {
@@ -1410,9 +1340,6 @@ async fn a_redriven_landing_on_a_moved_base_finds_the_first_and_lands_nothing() 
         "no second commit landed"
     );
 }
-/// A carried commit the runner never received (it never reached the store,
-/// so nothing holds it) is published together with the batch built on it,
-/// rather than lost or waited on forever.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_carried_commit_nothing_holds_is_published_with_the_batch_built_on_it() {
@@ -1447,10 +1374,6 @@ async fn a_carried_commit_nothing_holds_is_published_with_the_batch_built_on_it(
     assert_eq!(fx.blob(&landed.head, "mine.rs"), "the batch's work");
     assert_eq!(fx.blob(&landed.head, "other.rs"), "next");
 }
-/// A drain that lands a held commit and is then interrupted before its push
-/// (a runner stopping, or a merge arriving while the push is in flight)
-/// leaves the gate shut: the row is already blocking when the store lock
-/// is released, so the next barrier owes the push before any merge.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_drain_interrupted_before_its_push_still_blocks_the_merge() {
@@ -1467,7 +1390,6 @@ async fn a_drain_interrupted_before_its_push_still_blocks_the_merge() {
         &["remote", "add", "origin", &unreachable.to_string_lossy()],
     );
 
-    // Landed under the lock, and never settled.
     let drained = drain(&orch, &fx, "later").await;
     assert!(held::any_landed(&drained), "{drained:?}");
     drop(drained);
@@ -1478,9 +1400,6 @@ async fn a_drain_interrupted_before_its_push_still_blocks_the_merge() {
         .refuse_merge()
         .expect_err("the push is still owed");
 }
-/// A held commit the branch already carries (a landing whose row was never
-/// updated, say) still owes its push. Clearing it on local content equality
-/// alone would let a merge ship the remote head without it.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_held_commit_already_on_the_branch_still_owes_its_push() {
@@ -1490,9 +1409,6 @@ async fn a_held_commit_already_on_the_branch_still_owes_its_push() {
     };
     let orch = orchestrator(&fx).await;
     hold(&orch, &mut fx, "later").await;
-    // The branch already carries the held content: landed through the
-    // sanctioned barrier, as a drain that never got to settle its row would
-    // have landed it.
     create_bookmark(&fx, "later", &fx.base);
     cairn_core_base::jj::publish_logical_head_exported(
         &fx.jj,
@@ -1531,10 +1447,6 @@ async fn a_held_commit_already_on_the_branch_still_owes_its_push() {
         .refuse_merge()
         .is_err());
 }
-/// The merge gate's other half. A held commit that lands here but whose
-/// push fails is not on the pull request, so a merge would ship the old
-/// remote head without it. It stays merge-blocking across barriers until a
-/// push carries it.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_held_commit_that_lands_but_cannot_be_pushed_keeps_blocking_the_merge() {
@@ -1585,10 +1497,6 @@ async fn a_held_commit_that_lands_but_cannot_be_pushed_keeps_blocking_the_merge(
         .expect("once a push carries it, the merge may proceed");
     assert_eq!(held_status(&orch, "attempt-3231").await.0, "landed");
 }
-/// An owed push is discharged by the next landing on the branch whose
-/// push succeeds, not only by a PR artifact action: that push carries the
-/// branch's whole head. Left owed, the row reads as queued work nothing
-/// will publish (cairn/8356).
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_ordinary_landing_whose_push_succeeds_settles_an_unpublished_held_row() {
@@ -1624,7 +1532,6 @@ async fn an_ordinary_landing_whose_push_succeeds_settles_an_unpublished_held_row
             &origin.path().to_string_lossy(),
         ],
     );
-    // The rung every landing climbs after its logical-head transaction.
     let head = bookmark_at(&fx, "later");
     let report = climb_landing_rungs(
         &orch,
@@ -1650,11 +1557,6 @@ async fn an_ordinary_landing_whose_push_succeeds_settles_an_unpublished_held_row
         .unwrap()
         .is_empty());
 }
-/// A base that advances between preparation and the lock is caught by
-/// revalidation: the branch is prepared again onto the new base and the
-/// sealed delta is planned again onto that preparation, so what lands
-/// carries the base it was prepared on rather than a head-only integration
-/// onto a base nothing prepared.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_base_that_advances_after_preparation_is_caught_and_prepared_again() {
@@ -1719,10 +1621,6 @@ async fn row_count(orch: &Orchestrator, table: &str) -> i64 {
         .await
         .unwrap()
 }
-/// Branch advance is lazy: publishing a run's delta onto a branch that
-/// other live branches were cut from moves that branch alone. Its dormant
-/// children keep their tips, and nothing is queued, messaged or woken on
-/// their behalf; each catches up only when its own owner next publishes.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_run_publication_leaves_the_branches_cut_from_it_dormant() {
@@ -1789,9 +1687,6 @@ async fn a_run_publication_leaves_the_branches_cut_from_it_dormant() {
         );
     }
 }
-/// An installed delta whose barrier cannot take the store lock is held
-/// under its ref with its upload spent: the store has it, so it is never
-/// reported as having missed the store.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_barrier_without_its_lock_holds_the_installed_delta_and_spends_its_upload() {
@@ -1837,10 +1732,6 @@ async fn a_barrier_without_its_lock_holds_the_installed_delta_and_spends_its_upl
     assert_eq!(held_status(&orch, "attempt-3231").await, ("held".into(), 1));
     assert_eq!(fx.bookmark(), fx.base);
 }
-/// A commit barrier drains held deltas ahead of the batch's own: both held
-/// deltas land oldest first, each on the head the one before it left, and
-/// the own delta, planned on the prepared head, is planned again onto the
-/// drained head and reported as integrated.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_barrier_lands_held_deltas_in_order_before_its_own() {
@@ -1937,11 +1828,6 @@ async fn a_barrier_lands_held_deltas_in_order_before_its_own() {
     assert_eq!(fx.blob(&landed.head, "other.rs"), "next");
     assert_eq!(fx.blob(&landed.head, "third.rs"), "own");
 }
-/// A held delta D1 that a sibling's write drains, and the write's own
-/// commit rewriting D1's line, all before the batch built on D1 (whose
-/// delta also sets `files`) publishes. `settle` climbs the drain's
-/// remaining rungs (`landed`); without it the row stays `unpublished`.
-/// Returns the write's head and the batch's publication.
 async fn publish_over_a_rewritten_carried_parent(
     fx: &mut Straddle,
     orch: &Orchestrator,
@@ -1985,11 +1871,6 @@ async fn publish_over_a_rewritten_carried_parent(
     .await;
     (written, publication)
 }
-/// The carried parent a drain landed is still the merge base after a
-/// sibling's write rewrote its line: the batch built on it contributes only
-/// its own file, and the write's rewrite stands. Falling back to the routed
-/// base would have read the batch as re-applying the parent's line, and
-/// stranded it over a conflict it never made.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_carried_parent_a_write_rewrote_after_its_drain_is_still_the_merge_base() {
@@ -2021,9 +1902,6 @@ async fn a_carried_parent_a_write_rewrote_after_its_drain_is_still_the_merge_bas
         assert_eq!(fx.blob(&landed.head, "other.rs"), "next");
     }
 }
-/// The same shape where the batch reverted the parent's line: that is a
-/// real conflict with the write's rewrite, so the batch is stranded and
-/// says so, never silently dropping either side.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_batch_reverting_a_carried_parent_a_write_rewrote_is_stranded() {
@@ -2055,12 +1933,6 @@ async fn set_held_path(orch: &Orchestrator, attempt_id: &str, column: &str, path
         .await
         .unwrap();
 }
-/// A held row is republished only into the store and object repository it
-/// was held for. The held-row query selects by project and branch, so a row
-/// recorded against another store, or whose objects live in a repository
-/// other than the one behind this branch's store, is refused before
-/// anything is pinned: it stays held and the branch does not move. An alias
-/// of the same store is the same store.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_held_row_lands_only_in_the_store_and_repository_it_was_held_for() {
@@ -2115,10 +1987,6 @@ async fn a_held_row_lands_only_in_the_store_and_repository_it_was_held_for() {
         }
     }
 }
-/// A drain stops at the first held delta it still cannot publish, here
-/// because its objects are not in the store: the ones before it have landed,
-/// it stays held with its attempt recorded, and every later one stays held
-/// untouched, in order, for the next barrier.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_drain_stops_at_a_held_delta_whose_objects_are_missing() {
@@ -2184,8 +2052,6 @@ async fn a_drain_stops_at_a_held_delta_whose_objects_are_missing() {
         "the later delta is not attempted ahead of the one that failed"
     );
 }
-/// A check fold whose head cannot be read fails closed and finalizes its
-/// upload rather than leaving stale formatting available for later replay.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_unresolvable_check_branch_still_finalizes_its_upload() {

@@ -9,12 +9,6 @@ use cairn_core_base::storage::SearchIndex;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// A project Git repository with its Cairn-managed jj store (the store
-/// `project_store_dir` derives under `_home`, backed by the repository as
-/// external Git) holding a `feature` bookmark, plus everything the runner
-/// has in hand at publication time: the routed request, the sealed delta,
-/// and the publication target. Git object reads go to `repository`; jj
-/// bookmark and view operations go to `target.store_dir`.
 pub struct Straddle {
     pub _home: tempfile::TempDir,
     pub _repo: tempfile::TempDir,
@@ -24,9 +18,7 @@ pub struct Straddle {
     pub target: RunnerPublicationTarget,
     pub request: CellRequest,
     pub delta: crate::fleet::MutationDelta,
-    /// The commit the batch was routed at.
     pub base: String,
-    /// Where the bookmark stands when the batch tries to publish.
     pub head: String,
 }
 
@@ -35,7 +27,6 @@ impl Straddle {
         &self.target.store_dir
     }
 
-    /// The orchestrator config directory the store lives under.
     pub fn home(&self) -> &std::path::Path {
         self._home.path()
     }
@@ -71,11 +62,6 @@ impl Straddle {
     }
 }
 
-/// Build the straddle. `advance` is what a sibling lands on the bookmark
-/// while the batch runs, or `None` for the ordinary unmoved case; `batch` is
-/// what the agent's batch wrote. Both are sealed off to the side, parented
-/// at the routed commit and referenced by nothing, which is the shape a
-/// delta actually arrives in. `None` when jj is not resolvable here.
 pub async fn straddle(
     advance: Option<&[(&str, &str)]>,
     batch: &[(&str, &str)],
@@ -109,9 +95,6 @@ pub async fn straddle(
     let delta_commit = side(batch, "the batch");
     git(path, &["checkout", "-q", "main"]);
 
-    // The store production resolves for this project: keyed by the same
-    // repository path the project row carries, under the orchestrator's
-    // config directory.
     let store = cairn_core_base::jj::project_store_dir(home.path(), &repository);
     cairn_core_base::jj::ensure_project_store(&jj, &store, &repository).unwrap();
     jj.run(
@@ -136,9 +119,6 @@ pub async fn straddle(
     let head = match sibling {
         None => base.clone(),
         Some(sibling) => {
-            // Through the same sanctioned barrier the runner uses, so the
-            // sibling's advance reaches the branch ref exactly as a real
-            // landing would.
             cairn_core_base::jj::publish_logical_head_exported(
                 &jj,
                 &store,
@@ -178,8 +158,6 @@ pub async fn straddle(
         waiting_since_unix_ms: 0,
         timeout_ms: 1_000,
         mutation_policy: cairn_common::executor_protocol::MutationPolicy::AllowDelta,
-        // The job that routed (and so parked) the batch, which its sealed
-        // result names.
         requesting_job_id: Some(FEATURE_JOB.into()),
         affinity_key: None,
         executor: None,
@@ -226,17 +204,10 @@ pub async fn straddle(
     })
 }
 
-/// The live owner of the `feature` branch.
 pub const FEATURE_JOB: &str = "job-feature";
 
-/// The live owner of the `later` branch the hold tests publish to.
 pub const LATER_JOB: &str = "job-later";
 
-/// An orchestrator over `fx`'s managed store: its config directory is the
-/// one the store was derived under, the project row carries the real
-/// repository path (so `project_store_dir` resolves to `fx.target.store_dir`),
-/// and each branch the tests publish to has a live managed owner job, as
-/// branch preparation requires.
 pub async fn orchestrator(fx: &Straddle) -> Orchestrator {
     orchestrator_with_ports(fx, crate::surface_testing::surface_ports()).await
 }
@@ -248,9 +219,6 @@ pub async fn orchestrator_with_ports(
     orchestrator_with_services(fx, ports, TestServicesBuilder::new().build()).await
 }
 
-/// [`orchestrator_with_ports`] over caller-built services, for a test that
-/// reaches a remote (GitHub over a mocked HTTP client, origin through real
-/// git).
 pub async fn orchestrator_with_services(
     fx: &Straddle,
     ports: crate::surface_ports::SurfacePorts,
@@ -306,10 +274,6 @@ pub fn own_delta<'a>(
     }
 }
 
-/// Hold `fx`'s delta the way a failed publication does: the store takes
-/// its objects, then the branch cannot take them. A branch that does not
-/// exist yet cannot be prepared, the deterministic stand-in for anything
-/// that stops an installed delta from landing.
 pub async fn hold(orch: &Orchestrator, fx: &mut Straddle, branch: &str) -> held::HeldDelta {
     fx.target.branch = branch.into();
     match publish_visible_slot_delta(
@@ -328,7 +292,6 @@ pub async fn hold(orch: &Orchestrator, fx: &mut Straddle, branch: &str) -> held:
     }
 }
 
-/// Give `FEATURE_JOB` an agent whose run may capture a committing batch.
 pub async fn seed_publisher_agent(orch: &Orchestrator) {
     let snapshot = serde_json::json!({
         "recipe": {
@@ -367,10 +330,6 @@ pub async fn seed_publisher_agent(orch: &Orchestrator) {
         .unwrap();
 }
 
-/// Grant `control`, a committing batch whose provisional row is recorded,
-/// the way the fleet does once a machine takes it: the durable bind to the
-/// branch's current head on `fx`'s `feature` bookmark, then acceptance. It
-/// is `running` and holds its branch afterwards.
 pub async fn bind_publication_batch(
     orch: &Orchestrator,
     fx: &Straddle,
@@ -398,7 +357,6 @@ pub async fn bind_publication_batch(
     assert_eq!(row.state, detached::DetachedState::Running);
 }
 
-/// How many `held_publications` rows are in `status`.
 pub async fn held_publication_count(orch: &Orchestrator, status: &str) -> i64 {
     orch.db
         .local
@@ -411,16 +369,11 @@ pub async fn held_publication_count(orch: &Orchestrator, status: &str) -> i64 {
         .unwrap()
 }
 
-/// A second batch routed at the same base but opened on the first batch's
-/// unpublished commit, as an execution home that carried that commit
-/// forward seals it: its parent is the first delta, and its own diff is
-/// `files`.
 pub fn absorbing_delta(
     fx: &Straddle,
     files: &[(&str, &str)],
 ) -> (CellRequest, crate::fleet::MutationDelta) {
-    // Through a side index, never the working tree: jj owns the colocated
-    // checkout's HEAD here, and a checkout would fight it.
+    // WHY: a checkout would disturb the colocated HEAD that jj owns.
     let path = fx.repository.as_path();
     let index = tempfile::tempdir().unwrap();
     let index = index.path().join("index");
@@ -482,17 +435,6 @@ pub fn absorbing_delta(
     (request, delta)
 }
 
-/// A queued committing batch permits sibling writes, then binds its base
-/// and unchanged home fence at grant. Its durable record survives restart.
-/// Once granted, its row holds its branch until its
-/// commit lands and the origin push an open pull request requires is done.
-/// The landing and that push both name the batch's sealed result, so a
-/// batch never reports itself as what blocks its own publication, while an
-/// ordinary writer is refused by it until then. Once published it holds
-/// nothing, though its call still waits inline for its write checks.
-/// Stage `fx`'s delta as the upload `executor_id` makes for `request` on
-/// its link `generation`, the way an executor's object channel does, and
-/// return the receipt that upload is answered with.
 pub fn stage_upload(
     orch: &Orchestrator,
     fx: &Straddle,
@@ -505,7 +447,6 @@ pub fn stage_upload(
         cairn_codec::transfer::build_delta_pack(&fx.repository, &fx.delta.delta_commit, &fx.base)
             .unwrap()
             .expect("the delta is packable");
-    // The receipt hashes the raw pack exactly as uploaded to the runner.
     let validated = cairn_codec::transfer::validate_pack(
         &pack,
         cairn_codec::transfer::PackLimits::default(),
@@ -558,7 +499,6 @@ pub async fn landed_head(orch: &Orchestrator, attempt_id: &str) -> String {
         .unwrap_or_else(|| panic!("{attempt_id} recorded where it landed"))
 }
 
-/// Finish the ordinary landing of a fixture's already-exported head.
 pub async fn finish_exported_landing(
     orch: &Orchestrator,
     store_dir: &Path,
@@ -628,8 +568,6 @@ pub fn identity_request(project_id: &str, repository_id: &str) -> CellRequest {
     }
 }
 
-/// Offer a fixture delta through ordinary publication, preserving the error
-/// classification for tests that expect an installed delta to be held.
 pub async fn publish_delta(
     orch: &Orchestrator,
     fx: &Straddle,
