@@ -1,23 +1,7 @@
-//! The writers' half of the contract, read from their source: every literal a
-//! production writer joins onto a Cairn home root names a registered entry.
-//!
-//! A new directory under the home is born at a `.join("<name>")` on the home,
-//! so this is where a writer without a rule is caught, by name, before it
-//! ships. Joins through a constant or a computed name are not seen; the
-//! production-home fixture and the walk's unclaimed holdings catch those.
-//!
-//! It also refuses `.join(".cairn")` on the OS home directory: that spelling
-//! ignores `CAIRN_HOME` and the dev suffix, so a dev build writes into the
-//! production home (`paths::cairn_home` is the one resolver).
-//!
-//! Test code is skipped (test directories and files, and the body of each
-//! `#[cfg(test)] mod`), because a test's home is a tempdir it owns.
-
 use std::path::{Path, PathBuf};
 
 use super::classify;
 
-/// The receivers that are a Cairn home, as the code spells them.
 const HOME_ROOTS: &[&str] = &[
     "cairn_home()",
     "get_config_dir()",
@@ -30,17 +14,12 @@ const HOME_ROOTS: &[&str] = &[
 ];
 
 struct Exemption {
-    /// The `src-tauri`-relative file.
     file: &'static str,
-    /// A substring of the exempted line.
     needle: &'static str,
     reason: &'static str,
-    /// The issue that retires the exemption.
     follow_up: &'static str,
 }
 
-/// Bounded, so the exemptions stay a short list of named debts rather than a
-/// second registry.
 const EXEMPTION_CAP: usize = 20;
 
 const EXEMPTIONS: &[Exemption] = &[
@@ -107,12 +86,8 @@ fn rust_files(root: &Path, directory: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// A source file's lines with each test module's body blanked, so line numbers
-/// still match the file. A test module is an inline `mod` gated `#[cfg(test)]`,
-/// or gated `#[cfg(any(test, feature = "test-utils"))]`: a crate's fixtures
-/// shared with its dependents' tests. Braces are counted naively, which a
-/// brace inside a string literal can mislead; the cost is a missed line, never
-/// a false refusal of production code outside a test module.
+// WHY: Blanking test modules preserves source line numbers in findings. Brace counting is lexical,
+// so a brace inside a string can throw off the scan.
 fn production_lines(source: &str) -> Vec<&str> {
     let mut lines = source.lines().collect::<Vec<_>>();
     let mut index = 0;

@@ -1,11 +1,4 @@
-//! Derives `EXECUTOR_PROTOCOL_VERSION`, and the oldest executor protocol a
-//! runner accepts (`MIN_SUPPORTED_EXECUTOR_PROTOCOL`), from the paragraphs that
-//! describe them.
-//!
-//! See `src/executor_protocol_ledger.rs` for the grammar, which this script
-//! compiles in by path so the build and the landing binder read the ledger one
-//! way.
-
+// WHY: The build and landing binder compile the same parser so they interpret the ledger identically.
 #[path = "src/executor_protocol_ledger.rs"]
 #[allow(dead_code)]
 mod executor_protocol_ledger;

@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn the_registry_is_well_formed() {
-    // Every name the executor layout spells is a line here.
     for name in [
         crate::runtime::BUILD_SLOTS_DIR,
         crate::executor_paths::MANAGED_OBJECTS_DIR,
@@ -61,9 +60,6 @@ fn the_tool_cache_has_an_enforced_rule() {
 
 #[test]
 fn entries_match_exact_names_and_children_refine_their_parent() {
-    // A name that merely shares a registered entry's prefix is nothing that
-    // entry's enforcer reaches: an unrelated backup or directory stays
-    // unclaimed, so the walk names it once it is large.
     for unrelated in ["cairn.db.backup", "orch.err.log.2"] {
         assert_eq!(classify(unrelated, None), None, "{unrelated}");
     }
@@ -90,10 +86,7 @@ fn entries_match_exact_names_and_children_refine_their_parent() {
     );
 }
 
-/// The production home's top-level listing: the 11-09 census (performance
-/// journal 53, cairn://p/cairn/performance/db/journal/53) and the local
-/// executor's home as listed on 11-12, less the names no current code writes
-/// (below), plus the executor-only names a remote executor's home holds.
+// WHY: This fixture combines the production-home census with entries specific to remote executors.
 const PRODUCTION_HOME: &[&str] = &[
     ".cairn-build-root",
     ".cairn-runtime.lock",
@@ -178,10 +171,7 @@ const PRODUCTION_HOME: &[&str] = &[
     "worktrees",
 ];
 
-/// Names in the local executor's home on 11-12 that no current code writes:
-/// retired writers' leftovers and the operator's own files. They stay
-/// unclaimed on purpose, so the walk names any of them that grows past the
-/// threshold instead of the registry vouching for bytes nothing bounds.
+// WHY: Retired and operator-owned files have no enforcing writer; the walk reports large leftovers as unclaimed.
 const WRITERLESS_LEFTOVERS: &[&str] = &[
     "cairn-dev.db",
     "cairn.db.db-log",
@@ -243,12 +233,11 @@ fn writerless_leftovers_stay_unclaimed() {
 fn inference_is_enforced_and_its_orchestrator_cache_is_its_own() {
     let inference = classify(crate::executor_paths::INFERENCE_DIR, None).unwrap();
     assert!(matches!(inference.rule, HomeRule::Lifecycle { .. }));
-    // A stopped server's state under `run/` is the parent's rule.
     assert_eq!(classify("inference", Some("run")), Some(inference));
     assert!(matches!(
         classify("inference", Some("engine-pins")).unwrap().rule,
         HomeRule::Replaced { .. }
     ));
-    // Never a former build root's: the orchestrator's engine pins live there.
+    // WHY: The home's inference directory holds orchestrator engine pins, so former-root retirement excludes it.
     assert!(!FORMER_BUILD_ROOT_ENTRIES.contains(&crate::executor_paths::INFERENCE_DIR));
 }

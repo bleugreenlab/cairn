@@ -1,15 +1,3 @@
-//! One render-time projection of a [`PrincipalRef`] into what a person reads.
-//!
-//! Stored attribution is immutable ids — a machine IS its `device_id`, an agent
-//! IS its node home URI — and nothing here changes a stored byte. Aliases
-//! resolve at render time from registries the backend can see, and travel
-//! ALONGSIDE the raw ref, so a surface renders a name without ever mapping one
-//! itself.
-//!
-//! This module is the only place the per-kind rules live. The desktop timelines
-//! and the `cairn://` resources both consume what it produces; neither prettifies
-//! a principal on its own.
-
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -17,33 +5,19 @@ use serde::{Deserialize, Serialize};
 use super::{Address, AppearanceSnapshot, PrincipalRef};
 use cairn_uri::{parse_uri, CairnResource};
 
-/// What a surface shows when attribution is genuinely absent — an issue created
-/// before authorship was recorded at all. An id that merely failed to resolve is
-/// never this: it renders as itself.
 pub const UNATTRIBUTED: &str = "Unattributed";
 
-/// Identifiers longer than this are shortened in `label`. `detail` always keeps
-/// the full form, so shortening costs a reader nothing.
 const ELIDE_ABOVE: usize = 12;
 const ELIDE_TO: usize = 8;
 
-/// What one principal looks like to a person.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrincipalDisplay {
-    /// The readable name a surface shows: an alias when one resolved, an honest
-    /// (possibly shortened) rendering of the id when none did.
     pub label: String,
-    /// The full canonical identity `label` stands for — the tooltip, and the
-    /// form a reader can act on. Never elided, never a guess.
     pub detail: String,
 }
 
 impl PrincipalDisplay {
-    /// One line for a surface with no tooltip to demote `detail` into — the
-    /// `cairn://` resource renderings. The parenthetical is dropped when
-    /// `detail` already opens with what `label` says, so a label that is a
-    /// prefix or a shortening of the canonical form is not printed twice.
     pub fn inline(&self) -> String {
         let stem = self.label.trim_end_matches('…');
         if !stem.is_empty() && self.detail.starts_with(stem) {
@@ -54,22 +28,12 @@ impl PrincipalDisplay {
     }
 }
 
-/// The alias registries one display pass resolves against, read once and held
-/// for the pass.
-///
-/// Only names this installation can PROVE belong here: its own device row, and
-/// the executors it enrolled. Authorship replicates to teammates, so a device id
-/// this machine has never met stays unresolved and renders as itself — a wrong
-/// name is worse than a raw id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrincipalAliases {
     device_names: HashMap<String, String>,
 }
 
 impl PrincipalAliases {
-    /// Record what a device is called. A later call for the same id wins, which
-    /// is how this installation's own presence name takes precedence over an
-    /// enrollment name for the same machine.
     pub fn with_device(mut self, device_id: impl Into<String>, name: impl Into<String>) -> Self {
         let name = name.into();
         if !name.trim().is_empty() {
@@ -78,11 +42,6 @@ impl PrincipalAliases {
         self
     }
 
-    /// How `principal` reads, given what this pass can resolve.
-    ///
-    /// `appearance` is the evidence recorded with this same principal, when the
-    /// caller kept it. It carries the only alias an external correspondent ever
-    /// has; every other kind resolves without it.
     pub fn display(
         &self,
         principal: Option<&PrincipalRef>,
@@ -95,9 +54,6 @@ impl PrincipalAliases {
             };
         };
         match principal {
-            // A person is their subject. The issuer that vouched for them, and
-            // the organization they hold it through, are provenance rather than
-            // name, so they ride in `detail`.
             PrincipalRef::Human {
                 issuer,
                 subject,
@@ -134,8 +90,6 @@ impl PrincipalAliases {
     }
 }
 
-/// A long opaque id, shortened for a glance. Short ids — a chosen name, a
-/// hostname — are already readable and survive whole.
 fn elide(id: &str) -> String {
     if id.chars().count() <= ELIDE_ABOVE {
         return id.to_string();
@@ -144,12 +98,6 @@ fn elide(id: &str) -> String {
     format!("{head}…")
 }
 
-/// The alias a channel observed for this correspondent, when the evidence
-/// recorded with this very principal carries one.
-///
-/// An alias is only usable as a name when the snapshot is about the same
-/// principal AND names the same sender: an observed alias belongs to the address
-/// it was observed at, not to whatever principal a caller pairs it with.
 fn observed_alias(
     principal: &PrincipalRef,
     appearance: Option<&AppearanceSnapshot>,
@@ -174,12 +122,8 @@ fn observed_alias(
     }
 }
 
-/// An agent's home URI as a person addresses it — the same shape the app's own
-/// resource labels use, so a name in a timeline matches the row it points at.
-/// `None` for anything that does not parse as a home, which then renders raw.
 fn agent_label(node: &str) -> Option<String> {
-    // Delegated, so a child thread's home is read off its address in the one
-    // place that knows the grammar.
+    // WHY: Use the shared URI grammar so attribution and resource labels identify the same thread.
     match cairn_uri::delegate_thread_descendant(parse_uri(node)?).ok()? {
         CairnResource::Task {
             project,
@@ -212,7 +156,6 @@ fn agent_label(node: &str) -> Option<String> {
             "{}/{number} / {node_id} / {task_name}",
             project.to_lowercase()
         )),
-        // A thread has exactly one identifier: its name.
         delegated => cairn_uri::thread_home_path(&delegated)
             .map(|(project, home, _)| format!("{}/{}", project.to_lowercase(), home.path())),
     }
@@ -278,8 +221,6 @@ mod tests {
         assert_eq!(named.label, "mitch");
     }
 
-    // An alias belongs to the address it was observed at. Evidence about some
-    // other sender is not a name for this one.
     #[test]
     fn an_alias_observed_for_another_sender_is_not_borrowed() {
         let display = aliases().display(
