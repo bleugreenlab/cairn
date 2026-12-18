@@ -1,29 +1,13 @@
-//! An issue's success criteria (cairn/8651, tenet 1509 step 2): the
-//! `issue_criteria` rows and the statements every caller reaches them through.
-//! cairn-core `issues::criteria` files, freezes, starts, judges and delivers on
-//! top of this; `docs/metrics.md`, "Success criteria", is the design.
-//!
-//! Every write that moves a criterion's state names the states it moves from,
-//! so a retried pass, a second scheduler or a racing resolution changes
-//! nothing: the row moves once. Every statement over the waiting and due sets
-//! spells the partial index's state predicate literally, so the index is
-//! chosen; the plan tests pin that.
+// WHY: Guard state transitions against retries and races; keep waiting and due predicates literal to match their partial indexes.
 
 use super::metrics::{AlertOp, WindowAggregate};
 use super::{DbError, DbResult, RowExt, TrackedConnection};
 use crate::turso::{params, Row, Value};
 
-/// The shortest and longest `within` a criterion may name. The longest is the
-/// one-shot measure's own ceiling, and keeps a baseline window plus a judged
-/// window inside the 365 days readings are kept.
 pub const MIN_WITHIN_SECONDS: i64 = 3_600;
 pub const MAX_WITHIN_SECONDS: i64 = 180 * 86_400;
-/// How long a start waiting on a runner boot, or on a `liveAt` that could not
-/// be read, waits before the criterion answers not enough data.
 pub const START_BOUND_MS: i64 = 30 * 86_400_000;
-/// Room past a window's end for a read already in flight to land.
 pub const JUDGE_GRACE_MS: i64 = 120_000;
-/// Due criteria one scheduler pass takes.
 pub const DUE_CANDIDATES: i64 = 32;
 
 macro_rules! text_enum {
@@ -61,12 +45,10 @@ text_enum!(Starts { Live => "live", Merge => "merge", Revision => "revision" });
 text_enum!(StartKind { Merge => "merge", RunnerBoot => "runner_boot", Revision => "revision" });
 
 impl CriterionState {
-    /// Before the merge: the prediction may still be edited or withdrawn.
     pub fn is_editable(self) -> bool {
         matches!(self, Self::PendingBaseline | Self::Open)
     }
 
-    /// A verdict, a drop or a withdrawal: nothing moves it again.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -74,13 +56,11 @@ impl CriterionState {
         )
     }
 
-    /// Judged: met, missed, or not enough data.
     pub fn is_answered(self) -> bool {
         matches!(self, Self::Met | Self::Missed | Self::Insufficient)
     }
 }
 
-/// What a criterion predicts, as filed or edited.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CriterionSpec {
     pub comparison: AlertOp,
@@ -91,12 +71,10 @@ pub struct CriterionSpec {
     pub confidence: Option<f64>,
 }
 
-/// The evidence a criterion's metric held before the change.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Baseline {
     pub from_ms: i64,
     pub to_ms: i64,
-    /// The mean of the evidence readings; `None` when there were none.
     pub value: Option<f64>,
     pub readings: i64,
     pub failed: i64,
@@ -116,7 +94,6 @@ impl Baseline {
     }
 }
 
-/// What the merge fixed about a criterion.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Freeze {
     pub frozen_at_ms: i64,
@@ -161,7 +138,6 @@ pub struct Criterion {
 }
 
 impl Criterion {
-    /// Whether the prediction differs from what was first filed.
     pub fn moved_since_filing(&self) -> bool {
         self.spec.comparison != self.first_comparison
             || self.spec.threshold != self.first_threshold
@@ -262,31 +238,19 @@ async fn all(
     Ok(out)
 }
 
-/// An issue's criteria that are not withdrawn, by metric name: a walk of
-/// `(issue_id, metric_name)`.
 pub const ISSUE_CRITERIA: &str =
     "WHERE issue_id = ?1 AND state <> 'withdrawn' ORDER BY metric_name";
-/// The one live criterion an issue holds on a metric.
 pub const ISSUE_METRIC: &str = "WHERE issue_id = ?1 AND metric_name = ?2 AND state <> 'withdrawn'";
-/// Criteria the scheduler owes a pass, earliest deadline first.
 pub const DUE: &str = "WHERE state IN ('awaiting_start','judging') AND deadline_at_ms <= ?1 \
      ORDER BY deadline_at_ms, id LIMIT ?2";
-/// The earliest deadline of any criterion waiting to start or being judged.
 pub const NEXT_DUE: &str = "SELECT deadline_at_ms FROM issue_criteria \
      WHERE state IN ('awaiting_start','judging') AND deadline_at_ms IS NOT NULL \
      ORDER BY deadline_at_ms, id LIMIT 1";
-/// A project's criteria on one metric that a landed reading may move: a
-/// pending baseline, or a start waiting on revision readings.
 pub const WAITING: &str = "WHERE project_id = ?1 AND metric_name = ?2 \
      AND (state IN ('pending_baseline','awaiting_start') OR (state = 'judging' AND baseline_at_ms IS NULL)) ORDER BY id";
-/// Frozen criteria whose start the merge left for the scheduler to resolve
-/// (the base commit, the `liveAt` there, the boot): no start kind yet and no
-/// `liveAt` recorded. Neither is set by the merge, so the store is never read
-/// inside the write that settles it.
 pub const PENDING_START: &str = "WHERE state IN ('awaiting_start','judging') \
      AND deadline_at_ms IS NOT NULL AND state = 'awaiting_start' \
      AND start_kind IS NULL AND live_at_raw IS NULL ORDER BY deadline_at_ms, id";
-/// Criteria waiting on a runner boot that contains their merge.
 pub const AWAITING_BOOT: &str = "WHERE state IN ('awaiting_start','judging') \
      AND deadline_at_ms IS NOT NULL AND state = 'awaiting_start' \
      AND start_kind = 'runner_boot' ORDER BY deadline_at_ms, id";
@@ -298,7 +262,6 @@ pub async fn issue_criteria_conn(
     all(conn, ISSUE_CRITERIA, vec![issue_id.into()]).await
 }
 
-/// Criteria shown on an issue, including withdrawals Cairn made with a reason.
 pub async fn issue_criteria_for_display_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -312,7 +275,6 @@ pub async fn issue_criteria_for_display_conn(
     .await
 }
 
-/// A stored criterion and the issue that filed it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricCriterion {
     pub criterion: Criterion,
@@ -320,9 +282,6 @@ pub struct MetricCriterion {
     pub issue_title: String,
 }
 
-/// One page of a project's predictions for a metric, newest filings first.
-/// Use the last returned `(created_at_ms, id)` as the exclusive next cursor.
-/// Names, not metric IDs, also find predictions awaiting their first reading.
 pub async fn metric_criteria_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -401,24 +360,18 @@ pub async fn pending_start_conn(conn: &TrackedConnection) -> DbResult<Vec<Criter
     all(conn, PENDING_START, Vec::new()).await
 }
 
-/// What resolving a pending start writes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedStart {
     pub base_commit: Option<String>,
-    /// Set (with `start_kind` left `None`) when `liveAt` could not be read,
-    /// which takes the row out of the pending set while it waits out its bound.
     pub live_at_raw: Option<String>,
     pub start_kind: Option<StartKind>,
     pub state: CriterionState,
     pub reason: Option<String>,
     pub start_at_ms: Option<i64>,
-    /// `None` keeps the bound the merge set.
     pub deadline_at_ms: Option<i64>,
     pub metric_generation: Option<i64>,
 }
 
-/// Resolve a pending start once. `false` when another pass resolved it, or
-/// it answered, first.
 pub async fn resolve_start_conn(
     conn: &TrackedConnection,
     id: i64,
@@ -451,7 +404,6 @@ pub async fn resolve_start_conn(
     Ok(changed > 0)
 }
 
-/// A criterion to insert, validated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewCriterion {
     pub project_id: String,
@@ -532,9 +484,6 @@ fn opt_text(text: Option<&str>) -> Value {
     text.map_or(Value::Null, Value::from)
 }
 
-/// Write an edit made before the merge: the prediction, the metric it now
-/// resolves to, and the baseline the edit kept or re-captured. Counts the
-/// edit. `false` when the criterion was frozen, dropped or withdrawn first.
 pub async fn save_edit_conn(
     conn: &TrackedConnection,
     criterion: &Criterion,
@@ -570,7 +519,6 @@ pub async fn save_edit_conn(
     Ok(changed > 0)
 }
 
-/// Withdraw a criterion before the merge; the row is kept.
 pub async fn withdraw_conn(
     conn: &TrackedConnection,
     id: i64,
@@ -587,7 +535,6 @@ pub async fn withdraw_conn(
     Ok(changed > 0)
 }
 
-/// Withdraw every unanswered prediction whose metric can never deploy.
 pub async fn withdraw_for_metric_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -606,7 +553,6 @@ pub async fn withdraw_for_metric_conn(
     Ok(())
 }
 
-/// Record the first evidence baseline without changing a frozen criterion's state.
 pub async fn capture_baseline_conn(
     conn: &TrackedConnection,
     id: i64,
@@ -630,22 +576,18 @@ pub async fn capture_baseline_conn(
     Ok(changed > 0)
 }
 
-/// What a freeze writes besides the [`Freeze`] itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frozen {
     pub freeze: Freeze,
     pub state: CriterionState,
     pub reason: Option<String>,
     pub metric_id: Option<i64>,
-    /// Recorded when the metric exists but never read before the merge.
     pub baseline: Option<Baseline>,
     pub start_at_ms: Option<i64>,
     pub deadline_at_ms: Option<i64>,
     pub metric_generation: Option<i64>,
 }
 
-/// Freeze a criterion at its issue's merge. `false` when it was no longer
-/// editable (already frozen, dropped or withdrawn).
 pub async fn freeze_conn(conn: &TrackedConnection, id: i64, frozen: &Frozen) -> DbResult<bool> {
     let f = &frozen.freeze;
     let mut binds: Vec<Value> = vec![
@@ -684,8 +626,6 @@ pub async fn freeze_conn(conn: &TrackedConnection, id: i64, frozen: &Frozen) -> 
     Ok(changed > 0)
 }
 
-/// Drop every criterion of `issue_id` that has not answered: the issue was
-/// resolved without the merge its prediction waited on. Returns the ids.
 pub async fn drop_unanswered_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -707,8 +647,6 @@ pub async fn drop_unanswered_conn(
     Ok(ids)
 }
 
-/// Start a waiting criterion's clock. `false` when it had already started or
-/// answered.
 pub async fn start_conn(
     conn: &TrackedConnection,
     id: i64,
@@ -728,7 +666,6 @@ pub async fn start_conn(
     Ok(changed > 0)
 }
 
-/// Say what a waiting start is waiting on.
 pub async fn set_waiting_reason_conn(
     conn: &TrackedConnection,
     id: i64,
@@ -742,18 +679,15 @@ pub async fn set_waiting_reason_conn(
     Ok(())
 }
 
-/// A judgment to record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict {
     pub state: CriterionState,
     pub judged: Option<WindowAggregate>,
     pub reason: Option<String>,
-    /// A revision criterion's baseline, read at judgment from the base commit.
     pub baseline: Option<Baseline>,
     pub at_ms: i64,
 }
 
-/// Record a verdict once. `false` when another pass answered first.
 pub async fn verdict_conn(conn: &TrackedConnection, id: i64, verdict: &Verdict) -> DbResult<bool> {
     debug_assert!(verdict.state.is_answered());
     let judged = verdict.judged.as_ref();
@@ -786,7 +720,6 @@ pub async fn verdict_conn(conn: &TrackedConnection, id: i64, verdict: &Verdict) 
     Ok(changed > 0)
 }
 
-/// Drop one criterion that has not answered, with why.
 pub async fn drop_conn(
     conn: &TrackedConnection,
     id: i64,

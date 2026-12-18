@@ -1,27 +1,3 @@
-//! A check run's plain passes, kept as one row per observation rather than one
-//! `check_test_results` row per passing test (cairn/7717).
-//!
-//! A *plain pass* passed on its first attempt, is not flaky, and carries no
-//! failure excerpt, skip reason or skip declaration: everything it says is that
-//! it ran and passed, in so many milliseconds ([`is_plain_pass`], the row-level
-//! twin of `CheckTestResult::is_plain_pass`, which `check_result_cache` keeps by).
-//! Every other outcome keeps its full row.
-//!
-//! Membership stays exact, because the readers need it: the main cadence tells a
-//! test that went red from one born since the row it compares with, and the
-//! base-rate window and corroboration count the rows that ran a test. A test ran
-//! in an observation when it has a row there or is in the observation's plain
-//! passes, and the two never overlap: the writer splits them, and the fold
-//! deletes each row in the transaction that adds it here.
-//!
-//! The storage is `check_test_roster`, which numbers each test id of a
-//! (project, check) once, and `check_observation_passes`, one row per
-//! observation holding a bitmap over those numbers and a duration byte per set
-//! bit (see the migration `check_observation_passes` for the layout). A
-//! duration byte is a log-scale bucket about 10% wide, so a plain pass's
-//! duration reads back approximate, and its start offset and attempt count not
-//! at all.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -29,13 +5,10 @@ use crate::sql::{placeholders, IN_LIST_CHUNK};
 use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::Value;
 
-/// [`is_plain_pass`] over the columns of `check_test_results`, unqualified.
 pub const PLAIN_PASS_ROW: &str = "status = 'passed' AND flaky = 0 \
      AND (attempt_count IS NULL OR attempt_count <= 1) \
      AND failure_excerpt IS NULL AND skip_reason IS NULL AND declaration_source IS NULL";
 
-/// Whether a test outcome is a plain pass: passed on its first attempt, not
-/// flaky, and nothing beyond its identity and timing.
 pub fn is_plain_pass(
     status: &str,
     attempt_count: Option<i64>,
@@ -52,14 +25,10 @@ pub fn is_plain_pass(
         && declaration_source.is_none()
 }
 
-/// The duration byte for a run that recorded none.
 const UNRECORDED: u8 = u8::MAX;
 
-/// A bucket is a tenth wider than the one below it.
 const BUCKET_BASE: f64 = 1.1;
 
-/// `ms` as its duration byte: `round(ln(1 + ms) / ln(1.1))`, about 10%
-/// resolution from 0 ms to far beyond any test.
 pub fn duration_bucket(ms: Option<i64>) -> u8 {
     match ms {
         None => UNRECORDED,
@@ -70,13 +39,10 @@ pub fn duration_bucket(ms: Option<i64>) -> u8 {
     }
 }
 
-/// The duration a bucket stands for, at its centre: `1.1^b - 1` ms. `None` for
-/// a run that recorded none.
 pub fn bucket_duration_ms(bucket: u8) -> Option<i64> {
     (bucket != UNRECORDED).then(|| (BUCKET_BASE.powi(i32::from(bucket)) - 1.0).round() as i64)
 }
 
-/// Whether bit `ordinal` is set in a stored bitmap.
 pub fn bit_is_set(bitmap: &[u8], ordinal: i64) -> bool {
     usize::try_from(ordinal).is_ok_and(|ordinal| {
         bitmap
@@ -85,16 +51,12 @@ pub fn bit_is_set(bitmap: &[u8], ordinal: i64) -> bool {
     })
 }
 
-/// One observation's plain passes, by roster ordinal, each with its duration
-/// byte.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PassSet {
     entries: BTreeMap<i64, u8>,
 }
 
 impl PassSet {
-    /// The stored form, read leniently: a duration blob whose length does not
-    /// match the bitmap reads as no durations recorded.
     pub fn decode(bitmap: &[u8], durations: &[u8]) -> Self {
         let ordinals: Vec<i64> = bitmap
             .iter()
@@ -117,7 +79,6 @@ impl PassSet {
         Self { entries }
     }
 
-    /// `(passed, bitmap, durations)` as `check_observation_passes` stores them.
     pub fn encode(&self) -> (i64, Vec<u8>, Vec<u8>) {
         let mut bitmap = Vec::new();
         let mut durations = Vec::with_capacity(self.entries.len());
@@ -132,8 +93,6 @@ impl PassSet {
         (self.entries.len() as i64, bitmap, durations)
     }
 
-    /// Add a plain pass; a later duration for the same ordinal replaces the
-    /// earlier one.
     pub fn insert(&mut self, ordinal: i64, duration_ms: Option<i64>) {
         self.entries.insert(ordinal, duration_bucket(duration_ms));
     }
@@ -150,7 +109,6 @@ impl PassSet {
         self.entries.is_empty()
     }
 
-    /// Each ordinal with its approximate duration, in ordinal order.
     pub fn iter(&self) -> impl Iterator<Item = (i64, Option<i64>)> + '_ {
         self.entries
             .iter()
@@ -158,15 +116,12 @@ impl PassSet {
     }
 }
 
-/// A plain pass as a reader reconstructs it: the test and its approximate
-/// duration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainPass {
     pub test_id: String,
     pub duration_ms: Option<i64>,
 }
 
-/// The roster ordinals `tests` already hold in `(project, check)`.
 async fn roster_ordinals(
     conn: &TrackedConnection,
     project: &str,
@@ -197,9 +152,6 @@ async fn roster_ordinals(
     Ok(found)
 }
 
-/// The ordinal each of `tests` holds in the roster of `(project, check)`,
-/// numbering each id it has never seen next. Runs inside the caller's write, so
-/// two writers cannot take one number.
 async fn assign_ordinals(
     conn: &TrackedConnection,
     project: &str,
@@ -250,7 +202,6 @@ async fn assign_ordinals(
     Ok(ordinals)
 }
 
-/// The stored set of one observation, if it has one.
 async fn stored_set(conn: &TrackedConnection, observation_id: &str) -> DbResult<Option<PassSet>> {
     let mut rows = conn
         .query(
@@ -264,10 +215,6 @@ async fn stored_set(conn: &TrackedConnection, observation_id: &str) -> DbResult<
     }
 }
 
-/// Add `passes` (test id, duration) to the plain passes of `observation_id`,
-/// a check `check` of `project`, inside the caller's write. Adding to a set
-/// already stored merges with it, which is how the fold carries one
-/// observation's rows across pages.
 pub async fn record_plain_passes(
     conn: &TrackedConnection,
     observation_id: &str,
@@ -301,7 +248,6 @@ pub async fn record_plain_passes(
     Ok(())
 }
 
-/// How many tests plainly passed in `observation_id`.
 pub async fn plain_pass_count(conn: &TrackedConnection, observation_id: &str) -> DbResult<usize> {
     let mut rows = conn
         .query(
@@ -315,8 +261,6 @@ pub async fn plain_pass_count(conn: &TrackedConnection, observation_id: &str) ->
     })
 }
 
-/// Every test that plainly passed in `observation_id`, in test-id order, with
-/// its approximate duration.
 pub async fn plain_passes_of(
     conn: &TrackedConnection,
     observation_id: &str,
@@ -339,8 +283,8 @@ pub async fn plain_passes_of(
     if set.is_empty() {
         return Ok(Vec::new());
     }
-    // The roster of one check is tens of thousands of short rows, read by its
-    // key prefix in one range, cheaper than seeking each ordinal.
+    // WHY: A check's roster has tens of thousands of short rows, so one key-prefix
+    // range read costs less than seeking each ordinal.
     let mut roster = conn
         .query(
             "SELECT ordinal, test_id FROM check_test_roster
@@ -363,8 +307,6 @@ pub async fn plain_passes_of(
     Ok(passes)
 }
 
-/// Which of `tests` plainly passed in each of `observations`, every one of them
-/// a run of `check` in `project`: the `(observation, test)` pairs.
 pub async fn plain_passes_among(
     conn: &TrackedConnection,
     project: &str,
@@ -404,35 +346,20 @@ pub async fn plain_passes_among(
     Ok(found)
 }
 
-/// The page size the backlog walk starts at.
 pub const BACKLOG_START_ROWS: usize = 100;
 
-/// Plain passes one backlog page folds at most.
 pub const BACKLOG_PAGE_ROWS: usize = 500;
 
-/// The smallest page the walk shrinks to.
 pub const BACKLOG_FLOOR_ROWS: usize = 25;
 
-/// The write hold a page aims for. A page at or under it grows the next by
-/// half, up to [`BACKLOG_PAGE_ROWS`]; one over it halves the next, down to
-/// [`BACKLOG_FLOOR_ROWS`]. The size is chosen by what this store's writes
-/// actually cost, because an idle copy (2 to 6 ms a 500-row page) and the live
-/// store (1.5 to 23 s, 12-09) disagree by three orders of magnitude.
+// WHY: Live-store write holds govern the adaptive page size; idle copies understate contention.
 pub const BACKLOG_HOLD_TARGET: Duration = Duration::from_millis(250);
 
-/// A page at the floor that holds longer than this stops the walk for
-/// [`BACKLOG_STALL_PAUSE_S`]: something outside the page is making writes slow,
-/// and the walk is the one writer that can wait.
 pub const BACKLOG_STALL_HOLD: Duration = Duration::from_secs(2);
 pub const BACKLOG_STALL_PAUSE_S: i64 = 600;
 
-/// Rowids one backlog page looks across at most. Where the history is already
-/// folded a window holds a few hundred kept rows, so a page stays short however
-/// sparse the plain passes are.
 pub const BACKLOG_WINDOW_ROWIDS: i64 = 20_000;
 
-/// The next page's size after a page of `rows` that held its write `hold`, and
-/// whether that page stalls the walk.
 pub fn next_backlog_rows(rows: usize, hold: Duration) -> (usize, bool) {
     if hold <= BACKLOG_HOLD_TARGET {
         ((rows + rows / 2).min(BACKLOG_PAGE_ROWS), false)
@@ -442,8 +369,6 @@ pub fn next_backlog_rows(rows: usize, hold: Duration) -> (usize, bool) {
     }
 }
 
-/// The plain-pass rows in one rowid window, `(?1, ?2]`, at most `?3`, each with
-/// its observation's project and check.
 pub fn backlog_walk_sql() -> String {
     format!(
         "SELECT t.rowid, t.observation_id, t.test_id, t.duration_ms, o.project_id, o.check_name
@@ -454,23 +379,18 @@ pub fn backlog_walk_sql() -> String {
     )
 }
 
-/// A page's passes grouped by observation, project and check, each pass a test
-/// with its duration.
 type PagePasses = Vec<((String, String, String), Vec<(String, Option<i64>)>)>;
 
-/// Where the backlog walk stands, as `check_pass_backlog_state` holds it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BacklogState {
     pub cursor_rowid: i64,
     pub folded: i64,
     pub pages: i64,
     pub completed: bool,
-    /// The size of the next page.
     pub page_rows: i64,
     pub max_hold_ms: i64,
     pub pages_over_250ms: i64,
     pub pages_over_1s: i64,
-    /// Unix seconds before which a stalled walk does not page.
     pub resume_at: Option<i64>,
 }
 
@@ -497,43 +417,20 @@ pub async fn backlog_state(db: &LocalDb) -> DbResult<BacklogState> {
     .await
 }
 
-/// What one backlog page did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BacklogPage {
-    /// Plain-pass rows folded into pass sets and deleted.
     pub folded: usize,
-    /// The page size it was run at.
     pub rows_asked: usize,
-    /// Observations whose pass sets the page wrote.
     pub observations: usize,
-    /// The observation with the most rows in the page.
     pub largest_observation: Option<String>,
-    /// The cursor after the page.
     pub cursor: i64,
-    /// The walk has reached the end of the table, in this page or before.
     pub completed: bool,
-    /// The walk is stalled until its `resume_at`; nothing was read.
     pub paused: bool,
-    /// This page stalled the walk.
     pub stalled: bool,
-    /// How long the page held its write.
     pub write: Duration,
 }
 
-/// One page of the walk that folds the plain-pass rows written before
-/// cairn/7717 (see the migration `check_pass_backlog`). In ONE write: read the
-/// plain passes in the next rowid window after the stored cursor (at most the
-/// stored page size, across at most [`BACKLOG_WINDOW_ROWIDS`]), add each to its
-/// observation's pass set, delete their rows, and move the cursor past them.
-/// Reading inside the write means a row the observation evictor removed
-/// meanwhile is simply not there, and a restart resumes at the stored cursor
-/// without folding anything twice. Once the cursor passes the table's last row
-/// the walk is complete and every later page is one read: writers store no
-/// plain-pass rows, so none can appear behind it.
-///
-/// A second one-row write then records the page's hold and the next page size
-/// ([`next_backlog_rows`]), so both callers, the startup drain and the retention
-/// rule, share one control, and a stall stops both.
+// WHY: Read, fold, delete and advance the cursor in one write to keep membership disjoint across eviction and restart.
 pub async fn fold_backlog_page(db: &LocalDb) -> DbResult<BacklogPage> {
     let started = Instant::now();
     let mut page = db
@@ -682,16 +579,10 @@ pub async fn fold_backlog_page(db: &LocalDb) -> DbResult<BacklogPage> {
     Ok(page)
 }
 
-/// How the startup drain paces itself between pages.
 #[derive(Debug, Clone, Copy)]
 pub struct DrainPacing {
-    /// The least rest after a page. The rest is at least the page's own hold,
-    /// so the walk holds a write slot at most half the time.
     pub min_rest: Duration,
-    /// How long the walk stands aside, before looking again, while a pooled
-    /// write is queued for a slot or a fold is in the engine.
     pub yield_pause: Duration,
-    /// How often a stalled walk looks whether its pause has run out.
     pub paused_poll: Duration,
 }
 
@@ -703,32 +594,21 @@ impl DrainPacing {
     };
 }
 
-/// What one [`drain_backlog`] call did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DrainReport {
     pub pages: usize,
     pub folded: usize,
     pub longest_write: Duration,
-    /// Times the walk stood aside for another write or a fold.
     pub yields: usize,
     pub stalls: usize,
     pub folds: usize,
-    /// The walk has reached the end, in this call or an earlier one.
     pub completed: bool,
 }
 
-/// Whether another writer should go first: a pooled write is queued for a
-/// slot, or a fold is in the engine.
 fn writer_wanted(db: &LocalDb) -> bool {
     db.write_path().pooled_writes_waiting > 0 || db.checkpoint_in_engine()
 }
 
-/// Page the backlog from the stored cursor to the end: stand aside while
-/// another write wants the path, run one [`fold_backlog_page`], fold the log by
-/// the shared rule, rest at least as long as the page held, and wait out a
-/// stall. `after_page` sees each page and the running report, and returns
-/// whether to go on; the startup task logs progress there and a clone probe
-/// samples memory and bounds the run.
 pub async fn drain_backlog(
     db: &LocalDb,
     pacing: DrainPacing,

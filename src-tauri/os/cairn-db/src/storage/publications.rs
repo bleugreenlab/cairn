@@ -1,12 +1,8 @@
-//! The publication ledger (cairn/5962): one row per publication and one per
-//! (publication, target, leg). Rows update in place until they settle; a
-//! settled row never moves again, which the schema's triggers enforce.
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The reason a leg found `running` at boot is failed with.
 pub const RESTARTED_MID_LEG: &str = "runner restarted mid-leg";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,37 +17,23 @@ pub struct LegAsset {
 pub struct Publication {
     pub id: String,
     pub project_id: String,
-    /// `executor`, `toolPin` or `desktopRelease`.
     pub kind: String,
     pub commit: Option<String>,
     pub protocol: Option<i64>,
-    /// `merge`, `heartbeat`, `manual`, or `accepted` (a desktop release the
-    /// operator accepted; the only trigger a desktop release has).
     pub trigger: String,
     pub requested_by: Option<String>,
     pub force_targets: Vec<String>,
     pub tool: Option<String>,
     pub plan: Option<Value>,
-    /// `shadow` or `live`.
     pub mode: String,
-    /// `queued`, `running` or `settled`.
     pub state: String,
     pub summary: Option<String>,
     pub created_at: i64,
     pub ended_at: Option<i64>,
-    /// The targets whose legs run live, as the commit declared at start.
     pub live_targets: Vec<String>,
-    /// A desktop release's accepting operator request attempt; set exactly
-    /// for kind `desktopRelease`.
     pub act_id: Option<String>,
-    /// The `X.Y.Z` a desktop release publishes; set exactly for kind
-    /// `desktopRelease`.
     pub version: Option<String>,
-    /// The accepted effect that started it, unique: replaying that effect
-    /// finds this row instead of starting another. A re-queue's row has none.
     pub start_key: Option<String>,
-    /// `stable`, or `dev` for a desktop release of main to the rolling dev
-    /// prerelease.
     pub channel: String,
 }
 
@@ -60,15 +42,10 @@ pub struct Publication {
 pub struct PublicationLeg {
     pub publication_id: String,
     pub target: String,
-    /// `plan`, `tag`, `build`, `sign`, `publish`, `mirror`, `combine` or
-    /// `verify`.
     pub leg: String,
-    /// The order legs were laid out in, for display.
     pub seq: i64,
     pub builder: Option<String>,
-    /// `fleet` or `hosted`.
     pub builder_kind: String,
-    /// `queued`, `running`, `succeeded`, `failed`, `deferred` or `refused`.
     pub state: String,
     pub reason: Option<String>,
     pub started_at: Option<i64>,
@@ -80,7 +57,6 @@ pub struct PublicationLeg {
     pub build_jobs: Option<Value>,
     pub log_ref: Option<String>,
     pub request_id: Option<String>,
-    /// `shadow` (uploads nothing, ever) or `live`. Fixed when laid out.
     pub mode: String,
 }
 
@@ -94,7 +70,6 @@ pub fn is_terminal_leg_state(state: &str) -> bool {
     matches!(state, "succeeded" | "failed" | "deferred" | "refused")
 }
 
-/// What a start asks for. The ledger assigns nothing but its row.
 #[derive(Debug, Clone)]
 pub struct NewPublication {
     pub id: String,
@@ -114,15 +89,12 @@ pub struct NewPublication {
     pub channel: String,
 }
 
-/// A start's effect: the new publication, and the queued one it replaced.
 #[derive(Debug, Clone)]
 pub struct Started {
     pub publication: Publication,
     pub replaced: Option<String>,
 }
 
-/// The terminal (or running) facts one leg update writes. `None` leaves the
-/// column as it is.
 #[derive(Debug, Clone, Default)]
 pub struct LegUpdate {
     pub state: Option<String>,
@@ -139,18 +111,12 @@ pub struct LegUpdate {
     pub request_id: Option<String>,
 }
 
-/// What the ledger says about one target's executor at one protocol, for the
-/// rebuild gate (cairn/6236) and anyone else asking "is it there yet".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum TargetState {
-    /// A live publish leg for it succeeded. Shadow legs never count.
     Live,
-    /// A publication that would publish it has not settled.
     InFlight,
-    /// The most recent settled attempt failed at this leg.
     Failed { leg: String, reason: String },
-    /// The ledger knows nothing about it.
     None,
 }
 
@@ -233,11 +199,8 @@ async fn load_publication(conn: &TrackedConnection, id: &str) -> DbResult<Option
     }
 }
 
-/// The force list that names every target.
 pub const FORCE_ALL: &str = "all";
 
-/// The union of force lists, first appearance first, with no repeats; `all`
-/// absorbs every list it meets.
 pub fn union_forced<'a>(lists: impl IntoIterator<Item = &'a [String]>) -> Vec<String> {
     let mut union: Vec<String> = Vec::new();
     for target in lists.into_iter().flatten() {
@@ -251,17 +214,6 @@ pub fn union_forced<'a>(lists: impl IntoIterator<Item = &'a [String]>) -> Vec<St
     union
 }
 
-/// Record a start. One pending publication per project and kind (tenet 653):
-/// a start replaces the still-queued ones of its own kind (and, for `toolPin`,
-/// its own tool), settling each with the reason, and never touches a running
-/// one, behind which the new one queues. A publication of another kind is never
-/// replaced; whether it is waited on is its lane's question (`claim_next`).
-///
-/// Replacing never loses a forced rebuild: the new row forces the union of its
-/// own targets and every replaced row's, and each replaced row's summary names
-/// the id its forced targets carried into. So a forced target survives
-/// replacement until a publication carrying it runs. The union is computed
-/// before the insert because a row's force list never changes once written.
 pub async fn start(db: &LocalDb, new: NewPublication, why_replaced: &str) -> DbResult<Started> {
     let why_replaced = why_replaced.to_string();
     db.write(move |conn| {
@@ -285,9 +237,7 @@ async fn start_in(
             });
         }
     }
-    // Each desktop release is its own accepted effect (a version, or a
-    // rehearsal), never a newer copy of a queued one: they queue in order and
-    // none replaces another.
+    // WHY: Each desktop release represents a separate accepted effect; a newer release cannot replace it.
     let mut rows = conn
         .query(
             "SELECT id, force_targets_json FROM publications
@@ -362,10 +312,6 @@ async fn start_in(
     })
 }
 
-/// The lane a publication kind runs in. Executor publications and tool pins
-/// share one: a tool pin attaches its tool to the executor-protocol release
-/// (tenet 1349), so the two must never write that release at once. A desktop
-/// release is its own lane, so an hours-long release holds back neither.
 pub fn lane_of(kind: &str) -> &'static str {
     if kind == "desktopRelease" {
         "desktopRelease"
@@ -374,17 +320,9 @@ pub fn lane_of(kind: &str) -> &'static str {
     }
 }
 
-/// [`lane_of`] in SQL, over a row's `kind`.
 const LANE_SQL: &str =
     "(CASE WHEN kind = 'desktopRelease' THEN 'desktopRelease' ELSE 'shared' END)";
 
-/// Claim the oldest queued publication of `kind`'s lane ([`lane_of`]) for
-/// running, unless one of that lane is already running there. Returns the
-/// claimed row, which may be of another kind in the same lane.
-///
-/// A lane runs one publication at a time, oldest first: executor publications
-/// and tool pins one after the other, desktop releases one after the other,
-/// and a desktop release beside either.
 pub async fn claim_next(
     db: &LocalDb,
     project_id: &str,
@@ -430,9 +368,6 @@ pub async fn claim_next(
     .await
 }
 
-/// The lanes with a queued publication and none of their lane running, as
-/// `(project_id, kind)` with the oldest queued row's kind: what `claim_next`
-/// would claim from, one entry per project and lane.
 pub async fn queued_lanes(db: &LocalDb) -> DbResult<Vec<(String, String)>> {
     let lane = |table: &str| LANE_SQL.replace("kind", &format!("{table}.kind"));
     let (p, r, q) = (lane("p"), lane("r"), lane("q"));
@@ -453,8 +388,6 @@ pub async fn queued_lanes(db: &LocalDb) -> DbResult<Vec<(String, String)>> {
     .await
 }
 
-/// Record what the publication's plan resolved: the commit, the protocol, and
-/// the plan document verbatim.
 pub async fn record_plan(
     db: &LocalDb,
     id: &str,
@@ -480,8 +413,6 @@ pub async fn settle(db: &LocalDb, id: &str, summary: &str, at: i64) -> DbResult<
     Ok(())
 }
 
-/// Lay out a leg as queued, `shadow` or `live`. Laying out an existing leg is
-/// a no-op.
 pub async fn add_leg(
     db: &LocalDb,
     publication_id: &str,
@@ -504,7 +435,6 @@ pub async fn add_leg(
     Ok(())
 }
 
-/// Apply one update to a leg. A settled leg refuses it (the schema's trigger).
 pub async fn update_leg(
     db: &LocalDb,
     publication_id: &str,
@@ -556,8 +486,6 @@ pub async fn get(db: &LocalDb, id: &str) -> DbResult<Option<Publication>> {
     .await
 }
 
-/// A project's publications newest first; `limit: None` lists every row
-/// past `offset`.
 pub async fn list(
     db: &LocalDb,
     project_id: &str,
@@ -576,7 +504,6 @@ pub async fn list(
     .await
 }
 
-/// The newest publications of every project on this install.
 pub async fn list_recent(db: &LocalDb, limit: usize) -> DbResult<Vec<Publication>> {
     db.query_all(
         format!("SELECT {PUBLICATION_COLUMNS} FROM publications ORDER BY created_at DESC, id DESC LIMIT ?1"),
@@ -608,8 +535,6 @@ async fn load_by_start_key(conn: &TrackedConnection, key: &str) -> DbResult<Opti
     }
 }
 
-/// The publication an accepted effect started, by its start key: how a
-/// replayed effect recovers what it already did.
 pub async fn by_start_key(db: &LocalDb, key: &str) -> DbResult<Option<Publication>> {
     db.query_opt(
         format!("SELECT {PUBLICATION_COLUMNS} FROM publications WHERE start_key=?1"),
@@ -619,9 +544,6 @@ pub async fn by_start_key(db: &LocalDb, key: &str) -> DbResult<Option<Publicatio
     .await
 }
 
-/// When the first publication of an accepted desktop release act was
-/// created: its re-queues keep the act, so a deadline measured from here
-/// survives a runner restart.
 pub async fn act_started_at(db: &LocalDb, act_id: &str) -> DbResult<Option<i64>> {
     db.query_opt(
         "SELECT MIN(created_at) FROM publications WHERE kind='desktopRelease' AND act_id=?1",
@@ -632,9 +554,6 @@ pub async fn act_started_at(db: &LocalDb, act_id: &str) -> DbResult<Option<i64>>
     .map(Option::flatten)
 }
 
-/// Whether a live desktop release of `version` in `project_id` was verified
-/// public (a succeeded `verify` on `all`), and whether one is queued or
-/// running.
 pub async fn version_release_state(
     db: &LocalDb,
     project_id: &str,
@@ -658,7 +577,6 @@ pub async fn version_release_state(
     .map(Option::unwrap_or_default)
 }
 
-/// One target an earlier desktop release already published.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedPublish {
     pub target: String,
@@ -667,10 +585,6 @@ pub struct CarriedPublish {
     pub artifact_location: Option<String>,
 }
 
-/// The targets earlier live desktop releases of `version` at `commit`
-/// published (a succeeded per-target `publish` row), newest first, one per
-/// target, excluding `publication_id` itself. A retry of the release builds
-/// only the targets this does not name: their assets are already on the draft.
 pub async fn earlier_desktop_publishes(
     db: &LocalDb,
     project_id: &str,
@@ -735,8 +649,6 @@ async fn abandon_in(
     Ok(())
 }
 
-/// Settle a publication whose actor stopped before it finished: every leg not
-/// yet settled fails, naming `reason`, and the publication settles with it.
 pub async fn abandon(db: &LocalDb, id: &str, reason: &str, at: i64) -> DbResult<()> {
     let (id, reason) = (id.to_string(), reason.to_string());
     db.write(move |conn| {
@@ -758,10 +670,6 @@ pub async fn abandon(db: &LocalDb, id: &str, reason: &str, at: i64) -> DbResult<
 
 const NEVER_RAN_RESTARTED: &str = "never ran: the runner restarted before this leg's turn";
 
-/// The publications a runner stop or restart interrupted: every row still
-/// `running`, oldest first. At boot no actor is running any of them. A
-/// publication whose leg the stop cancelled is left `running` by its actor
-/// for exactly this read, so both doors arrive here.
 pub async fn interrupted(db: &LocalDb) -> DbResult<Vec<Publication>> {
     db.query_all(
         format!("SELECT {PUBLICATION_COLUMNS} FROM publications WHERE state='running' ORDER BY created_at, id"),
@@ -771,14 +679,6 @@ pub async fn interrupted(db: &LocalDb) -> DbResult<Vec<Publication>> {
     .await
 }
 
-/// Settle what a restart interrupted and re-queue what it asked for as `new`,
-/// in one transaction. A leg found `running` has no live batch behind it any
-/// more, so it fails; a queued leg never ran and fails with it; the
-/// publication settles naming the new id. The new row goes through the same
-/// start as any other (`start`), so it unions with whatever of its kind is
-/// already queued. Nothing is resumed: the new publication re-plans from the
-/// live release. `None`, with nothing written, when the row is no longer
-/// running.
 pub async fn requeue_interrupted(
     db: &LocalDb,
     interrupted: &str,
@@ -809,8 +709,6 @@ pub async fn requeue_interrupted(
     .await
 }
 
-/// Settle what a restart interrupted without re-queueing it, for a row whose
-/// re-queue could not be formed (its project is gone or unresolvable).
 pub async fn settle_interrupted(db: &LocalDb, id: &str, at: i64) -> DbResult<()> {
     let id = id.to_string();
     db.write(move |conn| {
@@ -830,12 +728,6 @@ pub async fn settle_interrupted(db: &LocalDb, id: &str, at: i64) -> DbResult<()>
     .await
 }
 
-/// The ledger's answer for one target's executor at one protocol: live if any
-/// publication's publish leg for it succeeded, in flight if an unsettled
-/// publication at that protocol (or one not yet planned) still carries a leg
-/// for it, failed with the leg and reason of the newest settled failure, and
-/// none otherwise. Only live legs count: a shadow leg uploads nothing, even
-/// inside a live publication, so it never reads as live, in flight or failed.
 pub async fn target_state(db: &LocalDb, protocol: i64, target: &str) -> DbResult<TargetState> {
     let live = db
         .query_opt_i64(
@@ -1064,9 +956,6 @@ mod tests {
     const X86: &str = "x86_64-unknown-linux-gnu";
     const ARM: &str = "aarch64-unknown-linux-gnu";
 
-    /// A forced queued start replaced by unforced ones keeps its targets
-    /// through every replacement, accumulating with any forced later, and each
-    /// replaced row names where its targets went.
     #[tokio::test]
     async fn a_replaced_start_carries_its_forced_targets_forward() {
         let db = migrated_test_db("publications-carry").await;
@@ -1117,10 +1006,6 @@ mod tests {
         assert_eq!(queued, ["after"]);
     }
 
-    /// A start replaces only its own kind (and tool): a queued tool pin and a
-    /// queued executor publication stand side by side, each in its own lane,
-    /// so a running executor publication holds back no tool pin; a running
-    /// row is never touched and its force is not carried.
     #[tokio::test]
     async fn a_start_replaces_only_its_own_kind_and_tool() {
         let db = migrated_test_db("publications-kind").await;
@@ -1144,8 +1029,6 @@ mod tests {
         let exec2 = start(&db, new("exec2", 6, "shadow"), "").await.unwrap();
         assert_eq!(exec2.replaced.as_deref(), Some("exec"));
         assert_eq!(get(&db, "running").await.unwrap().unwrap().state, "running");
-        // Executor publications and tool pins share one lane: nothing of
-        // either kind runs beside the running executor publication.
         assert!(claim_next(&db, "p", "executor").await.unwrap().is_none());
         assert!(claim_next(&db, "p", "toolPin").await.unwrap().is_none());
         settle(&db, "running", "done", 7).await.unwrap();
@@ -1165,8 +1048,6 @@ mod tests {
         );
     }
 
-    /// A queued tool pin waits behind a running executor publication, the
-    /// two sharing a lane, while a desktop release runs beside both.
     #[tokio::test]
     async fn a_tool_pin_waits_behind_an_executor_publication_while_a_desktop_release_runs() {
         let db = migrated_test_db("publications-shared-lane").await;
@@ -1200,9 +1081,6 @@ mod tests {
         assert_eq!(get(&db, "d1").await.unwrap().unwrap().state, "running");
     }
 
-    /// A merge-started executor publication neither replaces nor queues
-    /// behind a running desktop release, which runs in its own lane, while a
-    /// second desktop release queues behind the first.
     #[tokio::test]
     async fn a_running_desktop_release_holds_back_only_desktop_releases() {
         let db = migrated_test_db("publications-desktop-lane").await;
@@ -1260,8 +1138,6 @@ mod tests {
         assert_eq!(get(&db, "merge").await.unwrap().unwrap().state, "running");
     }
 
-    /// A desktop release is bound to an accepting act and a version, and
-    /// starts only from an acceptance; the schema refuses one without them.
     #[tokio::test]
     async fn a_desktop_release_without_its_act_version_or_acceptance_is_refused() {
         let db = migrated_test_db("publications-desktop-check").await;
@@ -1297,8 +1173,6 @@ mod tests {
         assert!(raw.unwrap_err().to_string().contains("immutable"));
     }
 
-    /// A stable desktop release is plain X.Y.Z, only a desktop release has a
-    /// dev channel, and the channel is part of a publication's identity.
     #[tokio::test]
     async fn the_dev_channel_carries_prereleases_and_stable_never_does() {
         let db = migrated_test_db("publications-channel").await;
@@ -1325,7 +1199,6 @@ mod tests {
             )
             .await;
         assert!(raw.unwrap_err().to_string().contains("immutable"));
-        // The lag backstop reads stable releases only.
         assert_eq!(
             version_release_state(&db, "p", "1.2.4-dev.7")
                 .await
@@ -1334,8 +1207,6 @@ mod tests {
         );
     }
 
-    /// The rebuild carries every publication and leg across unchanged, with
-    /// no act or version, and keeps the triggers that guard them.
     #[tokio::test]
     async fn the_desktop_release_rebuild_keeps_every_row_and_trigger() {
         use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
@@ -1365,8 +1236,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // The columns the rows had before the rebuild, read raw: the ledger's
-        // own reads name act_id and version, which do not exist yet.
+        // WHY: Read raw columns here because the ledger reader requires columns this schema does not yet have.
         const OLD_COLUMNS: &str = "id,project_id,kind,\"commit\",protocol,trigger,requested_by,force_targets_json,tool,plan_json,mode,state,summary,created_at,ended_at,live_targets_json";
         async fn raw(db: &LocalDb) -> DbResult<Vec<Vec<String>>> {
             db.query_all(
@@ -1396,7 +1266,6 @@ mod tests {
         );
         assert_eq!(before, after);
         assert_eq!(after.0.len(), 2);
-        // The ledger's own reads name every later column, so migrate on.
         MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
             .run(&db)
             .await
@@ -1423,9 +1292,6 @@ mod tests {
         }
     }
 
-    /// A publication interrupted mid-run is settled naming its re-queue, which
-    /// keeps its kind, tool and forced targets and unions with what is queued;
-    /// one that settled normally is not interrupted and is not re-queued.
     #[tokio::test]
     async fn an_interrupted_publication_is_requeued_with_its_force_and_kind() {
         let db = migrated_test_db("publications-requeue").await;
@@ -1591,9 +1457,6 @@ mod tests {
         assert_eq!(target_state(&db, 8, t).await.unwrap(), TargetState::None);
     }
 
-    /// The never-uploads rule follows the leg: in a live publication a shadow
-    /// leg still refuses an artifact location and a live one records it, a
-    /// leg's mode never changes, and only a live publish reads as live.
     #[tokio::test]
     async fn a_shadow_leg_never_uploads_even_inside_a_live_publication() {
         let db = migrated_test_db("publications-leg-mode").await;

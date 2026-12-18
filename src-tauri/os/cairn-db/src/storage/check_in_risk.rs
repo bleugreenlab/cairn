@@ -1,13 +1,9 @@
-//! Turso storage for Check-In risk shadow evaluations, append-only counterfactual
-//! outcome witnesses, and versioned joint calibrator specs (tenet #1547).
-
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 
-/// Opaque primary key of a `check_in_risk_evaluations` row.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RiskRecordId(pub String);
@@ -18,7 +14,6 @@ impl RiskRecordId {
     }
 }
 
-/// Exact commit-pair idempotency key for a Check-In evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckInRiskKey {
@@ -27,14 +22,12 @@ pub struct CheckInRiskKey {
     pub base_commit_sha: String,
 }
 
-/// Non-key provenance attached to a Check-In evaluation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckInEvalMeta {
     pub queue_entry_id: Option<String>,
 }
 
-/// Target evaluation(s) to attach a verified outcome witness to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OutcomeTarget {
@@ -42,7 +35,6 @@ pub enum OutcomeTarget {
     Key(CheckInRiskKey),
 }
 
-/// Lifecycle state of a `check_in_risk_evaluations` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckInEvalStatus {
@@ -72,7 +64,6 @@ impl CheckInEvalStatus {
     }
 }
 
-/// Disposition reason for non-training outcomes (excluded from single-PR calibration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NonTrainingReason {
@@ -105,7 +96,6 @@ impl NonTrainingReason {
     }
 }
 
-/// Typed counterfactual outcome witness attached to a Check-In evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OutcomeWitnessKind {
@@ -141,18 +131,15 @@ impl OutcomeWitnessKind {
     }
 }
 
-/// Input payload for `attach_outcome`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifiedOutcome {
     pub target: OutcomeTarget,
     pub witness_ref_id: String,
     pub witness: OutcomeWitnessKind,
-    /// `check_result_observations.id` values (TEXT primary keys).
     pub evidence_observation_ids: Vec<String>,
 }
 
-/// Result of an idempotent `attach_outcome` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeAttachDisposition {
@@ -160,14 +147,12 @@ pub enum OutcomeAttachDisposition {
     AlreadyAttached,
 }
 
-/// Outcome of an idempotent pending-row creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingEvalInsert {
     pub id: RiskRecordId,
     pub inserted: bool,
 }
 
-/// Input fields for creating a `pending` evaluation row.
 #[derive(Debug, Clone)]
 pub struct NewPendingEvaluation {
     pub key: CheckInRiskKey,
@@ -180,7 +165,6 @@ pub struct NewPendingEvaluation {
     pub created_at_ms: i64,
 }
 
-/// Completed evaluation payload written by the background shadow worker.
 #[derive(Debug, Clone)]
 pub struct CompletedEvaluationUpdate {
     pub id: RiskRecordId,
@@ -202,7 +186,6 @@ pub struct CompletedEvaluationUpdate {
     pub completed_at_ms: i64,
 }
 
-/// Stored row from `check_in_risk_evaluations`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckInRiskEvaluationRow {
     pub id: RiskRecordId,
@@ -236,7 +219,6 @@ pub struct CheckInRiskEvaluationRow {
     pub completed_at_ms: Option<i64>,
 }
 
-/// Stored row from `check_in_risk_outcomes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckInRiskOutcomeRow {
     pub id: String,
@@ -257,7 +239,6 @@ pub struct CheckInRiskOutcomeRow {
     pub attached_at_ms: i64,
 }
 
-/// Stored row from `check_in_risk_calibrators`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckInRiskCalibratorRow {
     pub calibrator_version: String,
@@ -339,11 +320,6 @@ fn row_to_outcome(row: &crate::turso::Row) -> DbResult<CheckInRiskOutcomeRow> {
     })
 }
 
-/// Idempotently find or insert a `pending` Check-In risk evaluation row keyed by
-/// `(project_id, head_sha, base_commit_sha, evaluator_profile_id)`.
-///
-/// Checks existence inside the write transaction before inserting so duplicate
-/// calls never burn rowid allocations.
 pub async fn get_or_insert_pending(
     db: &LocalDb,
     new_eval: NewPendingEvaluation,
@@ -423,8 +399,6 @@ pub async fn get_or_insert_pending(
     .await
 }
 
-/// Mark a pending evaluation `complete` with its Arm-0 findings, Rep S scores,
-/// localization outputs, and `CheckInSymbolDelta`.
 pub async fn mark_evaluation_complete(
     db: &LocalDb,
     update: CompletedEvaluationUpdate,
@@ -474,7 +448,6 @@ pub async fn mark_evaluation_complete(
     Ok(())
 }
 
-/// Mark a pending evaluation `failed` with its diagnostic error message (fail-open).
 pub async fn mark_evaluation_failed(
     db: &LocalDb,
     id: &RiskRecordId,
@@ -491,7 +464,6 @@ pub async fn mark_evaluation_failed(
     Ok(())
 }
 
-/// Fetch one evaluation by primary key.
 pub async fn get_evaluation(
     db: &LocalDb,
     id: &RiskRecordId,
@@ -504,7 +476,6 @@ pub async fn get_evaluation(
     .await
 }
 
-/// Fetch all versioned evaluations for an exact `(project_id, head_sha, base_commit_sha)` key.
 pub async fn list_evaluations_by_key(
     db: &LocalDb,
     key: &CheckInRiskKey,
@@ -524,7 +495,6 @@ pub async fn list_evaluations_by_key(
     .await
 }
 
-/// Fetch evaluations tagged with a specific merge-queue entry provenance id.
 pub async fn list_evaluations_by_queue_entry(
     db: &LocalDb,
     queue_entry_id: &str,
@@ -540,14 +510,6 @@ pub async fn list_evaluations_by_queue_entry(
     .await
 }
 
-/// Append a counterfactual outcome witness idempotently.
-///
-/// - When `outcome.target` is [`OutcomeTarget::Key`], attaches to every evaluation
-///   row matching `(project_id, head_sha, base_commit_sha)`.
-/// - When `outcome.witness` is [`OutcomeWitnessKind::VerifiedPairwiseCollision`],
-///   writes symmetric witness rows for both `risk_record_id` and `partner_record_id`
-///   inside the same transaction.
-/// - Returns `Ok(None)` if no target evaluation record exists yet.
 pub async fn attach_outcome(
     db: &LocalDb,
     outcome: VerifiedOutcome,
@@ -565,10 +527,6 @@ pub async fn attach_outcome(
                 return Ok(None);
             }
 
-            // Validate pairwise collision symmetry invariants BEFORE inserting any row so
-            // missing, cross-project, self-referential, ambiguous multi-profile, or
-            // conflictingly reused witness_ref_id targets never leave orphaned or
-            // asymmetric witness rows committed.
             let validated_partner_project: Option<String> = match &outcome.witness {
                 OutcomeWitnessKind::VerifiedPairwiseCollision {
                     partner_record_id,
@@ -603,10 +561,7 @@ pub async fn attach_outcome(
                         )));
                     }
 
-                    // Check existing collision rows on BOTH sides before inserting anything so
-                    // reusing a witness_ref_id for a different partner, suite, survivor
-                    // observation, or evidence payload fails atomically rather than committing
-                    // an asymmetric link or silently discarding updated evidence.
+                    // WHY: Validate both witness rows before inserting so conflicting replays cannot create asymmetric links or discard evidence.
                     if let Some(ex) = fetch_existing_pairwise_collision(
                         conn,
                         target_id,
@@ -911,7 +866,6 @@ async fn insert_outcome_row(
     Ok(true)
 }
 
-/// List all outcome witnesses attached to a single `RiskRecordId`.
 pub async fn list_outcomes_for_record(
     db: &LocalDb,
     risk_record_id: &RiskRecordId,
@@ -924,8 +878,6 @@ pub async fn list_outcomes_for_record(
     .await
 }
 
-/// List verified single-PR training witnesses (`witness_kind = 'solo_suite' AND exact_base_verified = 1`)
-/// for a project, excluding pairwise collisions, bounces, and non-training dispositions.
 pub async fn list_solo_training_outcomes(
     db: &LocalDb,
     project_id: &str,
@@ -942,7 +894,6 @@ pub async fn list_solo_training_outcomes(
     .await
 }
 
-/// Store or update a versioned joint calibrator spec.
 pub async fn upsert_calibrator(db: &LocalDb, row: CheckInRiskCalibratorRow) -> DbResult<()> {
     db.write(move |conn| {
         let row = row.clone();
@@ -992,7 +943,6 @@ pub async fn upsert_calibrator(db: &LocalDb, row: CheckInRiskCalibratorRow) -> D
     .await
 }
 
-/// Fetch a joint calibrator spec by exact version identifier.
 pub async fn get_calibrator(
     db: &LocalDb,
     calibrator_version: &str,
@@ -1061,7 +1011,6 @@ mod tests {
         assert!(!second.inserted);
         assert_eq!(first.id, second.id);
 
-        // Swapping evaluator_profile_id inserts a new versioned row without overwriting history.
         let third = get_or_insert_pending(&db, sample_pending("profile-v2", "head1", "base1"))
             .await
             .unwrap();
@@ -1081,7 +1030,6 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| r.shadow_only));
 
-        // Transition one to complete and one to failed.
         mark_evaluation_complete(
             &db,
             CompletedEvaluationUpdate {
@@ -1134,7 +1082,6 @@ mod tests {
             .unwrap()
             .id;
 
-        // 1. Solo suite outcome + idempotent retry
         let solo_rust = VerifiedOutcome {
             target: OutcomeTarget::RecordId(rec_a.clone()),
             witness_ref_id: "obs-rust-1".to_string(),
@@ -1155,7 +1102,6 @@ mod tests {
             Some(OutcomeAttachDisposition::AlreadyAttached)
         );
 
-        // 2. Second suite on same RiskRecordId accumulates cleanly
         let solo_lint = VerifiedOutcome {
             target: OutcomeTarget::RecordId(rec_a.clone()),
             witness_ref_id: "obs-lint-1".to_string(),
@@ -1172,7 +1118,6 @@ mod tests {
             Some(OutcomeAttachDisposition::Inserted)
         );
 
-        // 3. TargetedBounce pass and fail
         for (idx, passed) in [(1, true), (2, false)] {
             let bounce = VerifiedOutcome {
                 target: OutcomeTarget::RecordId(rec_a.clone()),
@@ -1190,7 +1135,6 @@ mod tests {
             );
         }
 
-        // 4. Symmetric VerifiedPairwiseCollision writes to both rec_a and rec_b
         let collision = VerifiedOutcome {
             target: OutcomeTarget::RecordId(rec_a.clone()),
             witness_ref_id: "batch-collision-99".to_string(),
@@ -1209,7 +1153,6 @@ mod tests {
             Some(OutcomeAttachDisposition::Inserted)
         );
 
-        // 5. NonTrainingDisposition on rec_b
         let non_train = VerifiedOutcome {
             target: OutcomeTarget::RecordId(rec_b.clone()),
             witness_ref_id: "disp-flake-1".to_string(),
@@ -1233,7 +1176,6 @@ mod tests {
                 && r.survivor_verified_observation_id.as_deref() == Some("obs-survivor-42")
         }));
 
-        // Training query returns ONLY solo_suite with exact_base_verified = 1 (never bounce/collision/non-training).
         let training = list_solo_training_outcomes(&db, "project").await.unwrap();
         assert_eq!(training.len(), 2);
         assert!(training.iter().all(|r| r.witness_kind == "solo_suite"));
@@ -1304,7 +1246,6 @@ mod tests {
         other_proj.key.project_id = "project2".to_string();
         let rec_other_proj = get_or_insert_pending(&db, other_proj).await.unwrap().id;
 
-        // 1. Missing partner leaves zero rows committed.
         let missing = VerifiedOutcome {
             target: OutcomeTarget::RecordId(rec_a1.clone()),
             witness_ref_id: "col-missing".to_string(),
@@ -1321,7 +1262,6 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // 2. Cross-project partner is rejected with zero rows committed.
         let cross_proj = VerifiedOutcome {
             target: OutcomeTarget::RecordId(rec_a1.clone()),
             witness_ref_id: "col-cross".to_string(),
@@ -1342,7 +1282,6 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // 3. Ambiguous multi-profile OutcomeTarget::Key is rejected cleanly.
         let ambiguous = VerifiedOutcome {
             target: OutcomeTarget::Key(CheckInRiskKey {
                 project_id: "project".to_string(),
@@ -1389,7 +1328,6 @@ mod tests {
             .unwrap()
             .id;
 
-        // 1. Attach A <-> B with witness_ref_id W.
         let ab = VerifiedOutcome {
             target: OutcomeTarget::RecordId(rec_a.clone()),
             witness_ref_id: "W".to_string(),
@@ -1405,7 +1343,6 @@ mod tests {
             Some(OutcomeAttachDisposition::Inserted)
         );
 
-        // 2. Identical retry (both A -> B and symmetric B -> A) returns AlreadyAttached.
         assert_eq!(
             attach_outcome(&db, ab, 201).await.unwrap(),
             Some(OutcomeAttachDisposition::AlreadyAttached)
@@ -1425,8 +1362,6 @@ mod tests {
             Some(OutcomeAttachDisposition::AlreadyAttached)
         );
 
-        // 3. Reusing W for A <-> C (or C <-> A) MUST fail atomically and leave C with zero rows
-        //    and A still pointing exclusively to B.
         let ac = VerifiedOutcome {
             target: OutcomeTarget::RecordId(rec_a.clone()),
             witness_ref_id: "W".to_string(),
@@ -1451,9 +1386,6 @@ mod tests {
         };
         assert!(attach_outcome(&db, ca, 204).await.is_err());
 
-        // 4. Retrying the SAME pair A <-> B (or B <-> A) under W with a changed
-        //    evidence_observation_ids payload MUST fail rather than silently returning
-        //    AlreadyAttached and discarding the new evidence.
         let ab_changed_evidence = VerifiedOutcome {
             target: OutcomeTarget::RecordId(rec_a.clone()),
             witness_ref_id: "W".to_string(),

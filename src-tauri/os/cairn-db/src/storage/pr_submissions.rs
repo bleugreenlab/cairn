@@ -1,34 +1,6 @@
-//! PR submissions: the exact heads of a pull request that Cairn observed
-//! published for review (docs/recipe-execution.md, "Submission").
-//!
-//! A submission is written only after its head is seen on the forge (or, for
-//! a project without an origin, sealed by the publish step), in the same
-//! transaction as whatever settled that publication. Each merge request has a
-//! numbered sequence of generations and at most one current row; recording a
-//! new head supersedes the current one in the same transaction. Rows are
-//! otherwise immutable, which the table's triggers enforce.
-//!
-//! Every function here takes a [`TrackedConnection`] so callers compose a
-//! submission into the transaction that observed the publication. Two
-//! concurrent submitters for one merge request conflict on the current row
-//! they both supersede and on `idx_pr_submissions_one_current`, so one loses
-//! and retries rather than both committing.
-//!
-//! # What the merge queue cites
-//!
-//! [`SubmittedHead`] is the submission half of the queue's
-//! `AuthorizedExactHead`: the submission id, the producing project, issue,
-//! execution, job and node, the merge request, PR number and branch, and the
-//! exact head, observed base and generation, with when it was submitted.
-//! Approval and priority come from merge authorization, not from here. The
-//! queue's check-in carries a `submission_id` naming a row of this table and
-//! admits it only while [`is_current_conn`] holds for its head.
-
 use super::{DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::Value;
 
-/// A head observed published, to record as the merge request's current
-/// submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewSubmission {
     pub project_id: String,
@@ -37,22 +9,17 @@ pub struct NewSubmission {
     pub job_id: String,
     pub node_id: String,
     pub merge_request_id: String,
-    /// `None` only for a project without a forge PR.
     pub pr_number: Option<i64>,
     pub branch: String,
     pub head_oid: String,
     pub base_oid: Option<String>,
     pub artifact_id: String,
     pub artifact_version: i64,
-    /// The publish attempt that opened the PR, on the first-open path.
     pub publish_attempt_id: Option<String>,
-    /// The submission Cairn carried onto a new base to produce this head.
     pub carried_from: Option<String>,
     pub now_ms: i64,
 }
 
-/// The identity of one submitted head: what the merge queue's exact-head
-/// proof takes from submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmittedHead {
     pub submission_id: String,
@@ -70,7 +37,6 @@ pub struct SubmittedHead {
     pub submitted_at_ms: i64,
 }
 
-/// A stored submission: its head plus the provenance that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Submission {
     pub head: SubmittedHead,
@@ -87,18 +53,14 @@ impl Submission {
         self.superseded_at_ms.is_none()
     }
 
-    /// The review fingerprint a submission-gated job is announced under.
     pub fn fingerprint(&self) -> String {
         format!("submission:{}", self.head.submission_id)
     }
 }
 
-/// What [`submit_conn`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Submit {
-    /// A new generation is now current.
     Recorded(Box<Submission>),
-    /// The current submission already names this head; nothing was written.
     Unchanged(Box<Submission>),
 }
 
@@ -166,11 +128,6 @@ async fn one(
     rows.next().await?.map(|row| map(&row)).transpose()
 }
 
-/// Record `new` as its merge request's current submission, in the caller's
-/// transaction. Idempotent on the head: when the current submission already
-/// names `new.head_oid` this writes nothing and returns it as
-/// [`Submit::Unchanged`]. Otherwise it supersedes the current row and inserts
-/// the next generation.
 pub async fn submit_conn(conn: &TrackedConnection, new: &NewSubmission) -> DbResult<Submit> {
     let current = current_for_merge_request_conn(conn, &new.merge_request_id).await?;
     if let Some(current) = current.as_ref() {
@@ -240,8 +197,6 @@ pub async fn current_for_merge_request_conn(
     .await
 }
 
-/// The issue's current submission. An issue has one PR at a time, so the
-/// newest current row is the one in force.
 pub async fn current_for_issue_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -266,8 +221,6 @@ pub async fn current_for_job_conn(
     .await
 }
 
-/// Whether submission `id` is current and names `head_oid`: the predicate
-/// landing and queue ingress hold an exact head to.
 pub async fn is_current_conn(conn: &TrackedConnection, id: &str, head_oid: &str) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -279,7 +232,6 @@ pub async fn is_current_conn(conn: &TrackedConnection, id: &str, head_oid: &str)
     Ok(rows.next().await?.is_some())
 }
 
-/// Every current submission, for boot recovery of what each one owes.
 pub async fn all_current(db: &LocalDb) -> DbResult<Vec<Submission>> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM pr_submissions WHERE superseded_at_ms IS NULL"),
@@ -307,7 +259,6 @@ pub async fn current_for_issue(db: &LocalDb, issue_id: &str) -> DbResult<Option<
     .await
 }
 
-/// Whether the job is launched under the submission contract.
 pub async fn job_is_gated(db: &LocalDb, job_id: &str) -> DbResult<bool> {
     Ok(db
         .query_opt(
@@ -407,7 +358,6 @@ mod tests {
             format!("submission:{}", first.head.submission_id)
         );
 
-        // The same head again, even from a later write, is unchanged.
         let again = submit(&db, new("h1", 11)).await;
         assert_eq!(again, Submit::Unchanged(first.clone()));
 
@@ -450,7 +400,6 @@ mod tests {
         assert!(!is_current(&db, &second.head.submission_id, "h1").await);
         assert!(!is_current(&db, &first.head.submission_id, "h1").await);
 
-        // Returning to an earlier head is a new generation, never a revival.
         let Submit::Recorded(third) = submit(&db, new("h1", 30)).await else {
             panic!("an earlier head records again");
         };

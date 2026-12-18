@@ -1,18 +1,5 @@
-//! Main's ledger entries for landed merge-queue batch observations
-//! (docs/checks.md, "Promotion to main's ledger").
-//!
-//! Neither table copies an observation. A **promotion** says one immutable
-//! `merge_queue` observation is main's verdict for a lane at the commit main
-//! landed, and main's readers resolve it to that observation with its commit
-//! projected to the landed one. A **filtered receipt** records a green scoped
-//! batch run at a landing; only the main cadence's merge scheduling reads it,
-//! and no reader of main's result ever does. The migration's source triggers
-//! refuse any row whose source does not qualify, so the tables cannot hold a
-//! promotion of a red or filtered run whatever a caller asks.
-
 use super::{DbResult, LocalDb, RowExt};
 
-/// Which of the two tables a row lives in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerKind {
     Promotion,
@@ -28,8 +15,6 @@ impl LedgerKind {
     }
 }
 
-/// The governing configuration revision at the landed commit, in the storage
-/// coordinates `check_result_observations` uses (`config_source`, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredRevision {
     pub source: String,
@@ -38,7 +23,6 @@ pub struct StoredRevision {
     pub config_store_sha: Option<String>,
 }
 
-/// One row to write into either table.
 #[derive(Debug, Clone)]
 pub struct LedgerWrite {
     pub project_id: String,
@@ -57,7 +41,6 @@ pub struct LedgerWrite {
     pub promoted_at: i64,
 }
 
-/// A stored row as the readers need it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerEntry {
     pub source_observation_id: String,
@@ -81,9 +64,6 @@ fn entry(row: &crate::turso::Row) -> DbResult<LedgerEntry> {
     })
 }
 
-/// Writes `write` into `kind`'s table in one transaction. `Ok(true)` when the
-/// row for `(source_observation_id, landed_commit_sha)` already existed, in
-/// which case nothing changed.
 pub async fn record(db: &LocalDb, kind: LedgerKind, write: LedgerWrite) -> DbResult<bool> {
     let sql = format!(
         "INSERT INTO {} (project_id, landed_commit_sha, check_name, verdict_platform,
@@ -130,8 +110,6 @@ pub async fn record(db: &LocalDb, kind: LedgerKind, write: LedgerWrite) -> DbRes
     Ok(changed == 0)
 }
 
-/// Which table already holds `(source_observation_id, landed_commit_sha)` for
-/// `project_id`.
 pub async fn recorded(
     db: &LocalDb,
     project_id: &str,
@@ -161,7 +139,6 @@ pub async fn recorded(
     Ok(None)
 }
 
-/// The newest filtered receipt for one lane at `landed_commit_sha`.
 pub async fn filtered_receipt_on(
     db: &LocalDb,
     project_id: &str,
@@ -187,8 +164,6 @@ pub async fn filtered_receipt_on(
     .await
 }
 
-/// One lane's promotions: those onto `landed_commit_sha` when it is given,
-/// otherwise the newest `limit` by when they were promoted.
 pub async fn promotions(
     db: &LocalDb,
     project_id: &str,
@@ -227,9 +202,6 @@ pub async fn promotions(
     .await
 }
 
-/// One lane's promotions onto each of `commits`, at most `limit` per commit,
-/// in one read: one seek per commit. The flag is whether any commit's read came
-/// back full, so older promotions there went unread.
 pub async fn promotions_on_commits(
     db: &LocalDb,
     project_id: &str,
@@ -284,8 +256,6 @@ pub async fn promotions_on_commits(
     .await
 }
 
-/// The lane's newest promotion that is a complete row: its landed commit and
-/// when its source observation finished.
 pub async fn newest_promoted_run(
     db: &LocalDb,
     project_id: &str,
@@ -309,7 +279,6 @@ pub async fn newest_promoted_run(
     .await
 }
 
-/// One promotion by its key.
 pub async fn promotion(
     db: &LocalDb,
     source_observation_id: &str,
@@ -329,11 +298,6 @@ pub async fn promotion(
     .await
 }
 
-/// A predicate, for a statement over `check_result_observations` aliased
-/// `observation`, that the row is promoted onto the commit bound at `commit`
-/// (a placeholder such as `?2`). Every reader of main's result at an exact
-/// commit ORs it beside its own `commit_sha` match, and it seeks the
-/// `(source_observation_id, landed_commit_sha)` key.
 pub fn promoted_onto(observation: &str, commit: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM check_main_promotions pm
