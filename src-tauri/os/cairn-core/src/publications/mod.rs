@@ -1659,7 +1659,7 @@ async fn place_leg(
                 name: name.clone(),
                 input_hash: format!("{}:{}:{}:{commit}", publication.id, spec.target, spec.leg),
                 resource_identity: CheckResourceIdentityInput::Checkpoint {
-                    name: format!("publish {}", spec.leg),
+                    name: format!("publish {} {} {}", publication.kind, spec.target, spec.leg),
                     command: spec.command.clone(),
                 },
                 command: spec.command.clone(),
@@ -2087,6 +2087,7 @@ mod tests {
         #[derive(Debug, Clone)]
         struct Placed {
             name: String,
+            checkpoint_name: String,
             command: String,
             custody: Option<PublicationCustody>,
             env: Vec<(String, String)>,
@@ -2107,8 +2108,13 @@ mod tests {
             ) -> futures_util::future::BoxFuture<'_, Result<PlannedCheckBatchOutcome, String>>
             {
                 let item = &request.item;
+                let CheckResourceIdentityInput::Checkpoint { name, .. } = &item.resource_identity
+                else {
+                    panic!("publication placement must use a checkpoint identity");
+                };
                 self.placed.lock().unwrap().push(Placed {
                     name: item.name.clone(),
+                    checkpoint_name: name.clone(),
                     command: item.command.clone(),
                     custody: request.publication,
                     env: item.env.clone(),
@@ -2705,6 +2711,10 @@ mod tests {
                 CellCommandClass::ReleaseBuild
             );
             assert!(live_build.command.contains("publish-leg.ts publish"));
+            assert_eq!(
+                live_build.checkpoint_name,
+                "publish executor x86_64-unknown-linux-gnu build"
+            );
             let combined_verify = placed
                 .iter()
                 .find(|placed| placed.name == "publish all verify")
@@ -2716,6 +2726,39 @@ mod tests {
                 "the combined verify waits for the bytes its combine uploaded: {}",
                 combined_verify.command
             );
+        }
+
+        #[tokio::test]
+        async fn tool_pin_verify_uses_its_own_placement_suite() {
+            let h = harness(
+                fleet(),
+                Box::new(|name| {
+                    assert_eq!(name, "publish codex verify");
+                    (0, result(json!({"leg": "verify", "target": "codex"})))
+                }),
+            )
+            .await;
+            let commit = "c".repeat(40);
+            let request = StartRequest {
+                kind: Some("toolPin".into()),
+                tool: Some("codex".into()),
+                trigger: "manual".into(),
+                ..Default::default()
+            };
+            let queued = new_publication("p", &request, commit.clone(), Vec::new());
+            ledger::start(&h.db, queued, "").await.unwrap();
+            let publication = ledger::claim_next(&h.db, "p", "toolPin")
+                .await
+                .unwrap()
+                .unwrap();
+
+            run_tool_pin(&h.actor, &h.context, &publication, &commit)
+                .await
+                .unwrap();
+
+            let placed = h.placed();
+            assert_eq!(placed.len(), 1);
+            assert_eq!(placed[0].checkpoint_name, "publish toolPin codex verify");
         }
 
         #[tokio::test]
@@ -3535,6 +3578,10 @@ mod tests {
                 .collect();
                 assert_eq!(order, expected);
                 assert_eq!(
+                    row(&legs, WIN, "build").log_ref.as_deref(),
+                    Some("cairn://p/cairn/publish/rel-1/x86_64-pc-windows-msvc/build/log")
+                );
+                assert_eq!(
                     row(&legs, MAC, "publish").assets[0].name,
                     "cairn_1.2.3_aarch64.dmg"
                 );
@@ -3548,6 +3595,28 @@ mod tests {
                     })));
                 let names = names(&h);
                 let at = |name: &str| names.iter().position(|placed| placed == name).unwrap();
+                let windows: Vec<_> = placed
+                    .iter()
+                    .filter(|leg| leg.name == "publish x86_64-pc-windows-msvc build")
+                    .collect();
+                assert_eq!(windows.len(), 2);
+                for poll in windows {
+                    assert!(poll
+                        .command
+                        .contains("desktop-release-leg.ts windows-status "));
+                    assert_eq!(
+                        poll.checkpoint_name,
+                        "publish desktopRelease x86_64-pc-windows-msvc build"
+                    );
+                }
+                assert_eq!(
+                    placed[at("publish x86_64-unknown-linux-gnu build")].checkpoint_name,
+                    "publish desktopRelease x86_64-unknown-linux-gnu build"
+                );
+                assert_eq!(
+                    placed[at("publish aarch64-apple-darwin build")].checkpoint_name,
+                    "publish desktopRelease aarch64-apple-darwin build"
+                );
                 assert_eq!(names[0], "publish all plan");
                 assert!(at("publish all mirror") > at("publish aarch64-apple-darwin build"));
                 assert!(at("publish all mirror") > at("publish x86_64-unknown-linux-gnu build"));
