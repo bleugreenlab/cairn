@@ -1,18 +1,3 @@
-//! Committing an upload lease: verify, promote, bind.
-//!
-//! [`BucketService::commit`] runs in a fixed order. The lease must be open,
-//! unexpired and held by the same principal *and* the same job, so a
-//! binding's run, issue and commit are always the uploading run's. The actor
-//! is authorized again for the lease's mutation. Verification and promotion
-//! run outside any transaction and branch on the lease's `upload_mode`, fixed
-//! at `begin_upload`, never on what `bucket_blobs` holds now: a `staged`
-//! lease is always verified from its own staging key, even when the blob is
-//! already inventoried, so a lease that uploaded nothing cannot bind another
-//! bucket's blob. Then one exclusive transaction refuses a sha GC is
-//! collecting, inventories the blob, checks the quota on live logical bytes,
-//! and supersedes the path's head with the new binding. The staging key is
-//! deleted on commit and on refusal.
-
 use cairn_common::authorization::{AuthorityAction, AuthorityMutation};
 use cairn_common::buckets::BucketPath;
 use sha2::{Digest, Sha256};
@@ -25,7 +10,6 @@ use super::{
 };
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
-/// One `bucket_uploads` row.
 #[derive(Debug, Clone)]
 pub(crate) struct Lease {
     pub id: String,
@@ -38,7 +22,6 @@ pub(crate) struct Lease {
     pub principal_json: String,
     pub job_id: Option<String>,
     pub expires_at: i64,
-    /// `upload_mode = 'staged'`; otherwise `already_present`.
     pub staged: bool,
     pub state: String,
     pub authorized_grant_id: Option<String>,
@@ -57,14 +40,12 @@ impl Lease {
     }
 }
 
-/// What a commit bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committed {
     pub object_id: String,
     pub path: String,
     pub sha256: String,
     pub size_bytes: i64,
-    /// The head this binding superseded, when the path had one.
     pub superseded: Option<String>,
 }
 
@@ -139,8 +120,6 @@ pub(crate) async fn load_lease(db: &LocalDb, id: &str) -> Result<Option<Lease>, 
         .await?)
 }
 
-/// Refuse an actor that is not the lease's holder: the same principal from
-/// the same job.
 pub(crate) fn check_holder(actor: &BucketActor, lease: &Lease) -> Result<(), BucketError> {
     if actor.principal_json() == lease.principal_json && actor.job_id() == lease.job_id.as_deref() {
         return Ok(());
@@ -152,7 +131,6 @@ pub(crate) fn check_holder(actor: &BucketActor, lease: &Lease) -> Result<(), Buc
     )))
 }
 
-/// End an open lease as refused.
 pub(crate) async fn mark_refused(db: &LocalDb, id: &str) {
     if let Err(error) = db
         .execute(
@@ -165,8 +143,6 @@ pub(crate) async fn mark_refused(db: &LocalDb, id: &str) {
     }
 }
 
-/// Whether `mutation` fits the head of `path`'s chain: create needs no live
-/// binding, update needs one.
 pub(crate) fn check_mutation(
     head: Option<&Head>,
     mutation: AuthorityMutation,
@@ -184,8 +160,6 @@ pub(crate) fn check_mutation(
     }
 }
 
-/// Whether binding `size` bytes at a path whose head is `head` keeps the
-/// bucket's live logical bytes within its quota.
 pub(crate) fn check_quota(
     bucket: &Bucket,
     live_bytes: i64,
@@ -195,8 +169,6 @@ pub(crate) fn check_quota(
     let replaced = head
         .filter(|head| head.is_binding)
         .map_or(0, |head| head.size_bytes);
-    // Widened, so a declared size near i64::MAX can neither overflow nor
-    // wrap below the quota.
     let after = i128::from(live_bytes) - i128::from(replaced) + i128::from(size);
     if after > i128::from(bucket.max_bytes) {
         return Err(BucketError::OverQuota(format!(
@@ -208,7 +180,6 @@ pub(crate) fn check_quota(
     Ok(())
 }
 
-/// The advisory mutation and quota check, before a lease or a promotion.
 pub(crate) async fn precheck(
     db: &LocalDb,
     bucket: &Bucket,
@@ -260,7 +231,6 @@ impl BucketService<'_> {
         self.commit(actor, upload_id).await
     }
 
-    /// Verify and bind the bytes upload lease `upload_id` declared.
     pub async fn commit(
         &self,
         actor: &BucketActor,
@@ -272,15 +242,9 @@ impl BucketService<'_> {
         let bucket = super::load_bucket(self.db(), &lease.bucket_id).await?;
         let scope = lease.scope(bucket.address());
         let path = BucketPath::from_stored(&lease.path).map_err(BucketError::Invalid)?;
-        // A refusal of someone else's lease is journaled, and the lease is
-        // left as it was: only its holder ends it.
         if let Err(error) = check_holder(actor, &lease) {
             return Err(self.refused(actor, &lease.id, &scope, &error).await);
         }
-        // One commit of a lease runs at a time, from its snapshot to its
-        // settlement: the snapshot key is the lease's, so an overlapping
-        // attempt could replace the bytes this one hashed before it promotes
-        // them. The lease is read again under the claim.
         let Some(_claim) = self.store.claim_commit(&lease.id) else {
             let error = BucketError::Retry(format!(
                 "upload lease {upload_id} is already being committed; commit again once that settles"
@@ -307,8 +271,6 @@ impl BucketService<'_> {
             Ok(bucket) => bucket,
             Err(error) => return Err(self.fail(actor, &lease, &scope, error).await),
         };
-        // WHY: holder facts are read again here, so an issue that resolved or moved, or
-        // a thread that closed, since the lease was minted binds nothing.
         let authorized = authorize_commit(
             self.orch,
             actor,
@@ -340,7 +302,6 @@ impl BucketService<'_> {
                 return Err(error);
             }
         }
-        // Bytes that could not be bound are not promoted.
         if let Err(error) =
             precheck(self.db(), &bucket, &path, lease.mutation, lease.size_bytes).await
         {
@@ -359,7 +320,6 @@ impl BucketService<'_> {
             Err(error @ BucketError::Retry(_)) => {
                 return Err(self.refused(actor, &lease.id, &scope, &error).await)
             }
-            // Storage that could not answer leaves the lease open to retry.
             Err(error) => return Err(error),
         }
 
@@ -379,8 +339,6 @@ impl BucketService<'_> {
                 self.delete_staging(&lease).await;
                 Ok(committed)
             }
-            // GC holds the blob: the lease stays open and its staged bytes
-            // stay, so the same commit succeeds once collection is over.
             Err(error @ BucketError::Retry(_)) => {
                 Err(self.refused(actor, &lease.id, &scope, &error).await)
             }
@@ -388,11 +346,6 @@ impl BucketService<'_> {
         }
     }
 
-    /// A staged lease: its staging object must hold exactly the declared
-    /// bytes. The lease's presigned URL can still replace staging, so it is
-    /// read once, by a copy to the lease's snapshot key that only the
-    /// orchestrator writes; the snapshot is what is hashed in full and what
-    /// becomes the blob.
     async fn verify_and_promote(&self, lease: &Lease) -> Result<(), BucketError> {
         let backend = self.store.backend();
         let staging = self.store.staging_key(&lease.id);
@@ -440,8 +393,6 @@ impl BucketService<'_> {
                 return Err(mismatch());
             }
         }
-        // Every promoter of a sha copies a snapshot it hashed itself, so a
-        // racing promoter writes the same content.
         let blob = self.store.blob_key(&lease.sha256)?;
         if backend.head(&blob).await?.map(|meta| meta.length) != Some(size) {
             backend.copy(&snapshot, &blob).await?;
@@ -454,8 +405,6 @@ impl BucketService<'_> {
         }
     }
 
-    /// An `already_present` lease: the inventory and the stored blob must
-    /// both hold the declared size.
     async fn verify_present(&self, lease: &Lease) -> Result<(), BucketError> {
         let inventoried = self
             .db()
@@ -494,8 +443,6 @@ impl BucketService<'_> {
         }
     }
 
-    /// The binding transaction. `Ok(Err(..))` is a refusal decided before
-    /// anything was written.
     async fn bind(
         &self,
         actor: &BucketActor,
@@ -648,8 +595,6 @@ impl BucketService<'_> {
             .await?)
     }
 
-    /// Refuse a lease its holder is committing: the lease ends refused, its
-    /// staged bytes are deleted, and the refusal is journaled.
     async fn fail(
         &self,
         actor: &BucketActor,
@@ -668,7 +613,6 @@ impl BucketService<'_> {
         }
         for key in self.store.lease_keys(&lease.id) {
             if let Err(error) = self.store.backend().delete(&key).await {
-                // The stray sweep reaps it once the lease is no longer open.
                 log::warn!(
                     "buckets: {key} for lease {} was not deleted: {error}",
                     lease.id

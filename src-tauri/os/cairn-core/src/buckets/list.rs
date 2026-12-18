@@ -1,5 +1,3 @@
-//! Reading a bucket: its live bindings, and one path's whole chain.
-
 use cairn_common::authorization::AuthorityAction;
 use cairn_common::buckets::BucketPath;
 
@@ -8,10 +6,8 @@ use super::events::GrantScope;
 use super::{int, load_bucket, text, BucketActor, BucketError, BucketService};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The most entries one listing page returns.
 pub const MAX_PAGE: u32 = 1000;
 
-/// One live binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BucketEntry {
     pub object_id: String,
@@ -27,15 +23,12 @@ pub struct BucketEntry {
     pub created_at: i64,
 }
 
-/// One page of live bindings, in path order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BucketListing {
     pub entries: Vec<BucketEntry>,
-    /// Pass as `after` for the next page; `None` on the last.
     pub next_after: Option<String>,
 }
 
-/// One row of a path's chain, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub object_id: String,
@@ -74,7 +67,6 @@ fn entry(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Bucke
     })
 }
 
-/// The live binding at `path`, if one is.
 pub(crate) async fn live_entry(
     db: &LocalDb,
     bucket_id: &str,
@@ -318,7 +310,6 @@ impl BucketService<'_> {
         })
     }
 
-    /// Every row of `path`'s chain, oldest first, tombstones included.
     pub async fn history(
         &self,
         actor: &BucketActor,
@@ -359,7 +350,6 @@ impl BucketService<'_> {
             .await?)
     }
 
-    /// Reads cover deleted buckets too: their bindings stay as history.
     async fn authorize_read(
         &self,
         actor: &BucketActor,

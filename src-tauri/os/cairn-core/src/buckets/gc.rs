@@ -1,33 +1,3 @@
-//! Bucket garbage collection: reaps blobs nothing references, never one that
-//! is.
-//!
-//! One looping task per orchestrator runs a [`pass`] every [`PASS_INTERVAL`],
-//! never overlapping itself, over bounded pages of [`PAGE`] rows. A pass:
-//!
-//! 1. expires open leases past their `expires_at`; an ended lease keeps
-//!    shielding its sha for [`LEASE_GRACE_MS`];
-//! 2. removes leases ended past that grace, deleting their staging objects
-//!    and snapshots first, and takes each one's sha as a candidate when the inventory has
-//!    no row for it (a promotion whose binding never landed);
-//! 3. collects candidates (`collecting` rows left by a crash, unreferenced
-//!    `present` rows, and those orphans) through the collecting handshake:
-//!    one exclusive transaction re-checks [`bucket_blob_references_conn`]
-//!    and claims the sha as `collecting` (inserting the row when absent);
-//!    the object is deleted outside it; a second transaction deletes the row.
-//!    `begin_upload` and `commit` refuse a `collecting` sha, and every lease
-//!    predates its upload, so no commit can bind a blob being deleted. A
-//!    crash leaves `collecting`, and the next pass resumes it;
-//! 4. every [`STRAY_SWEEP_EVERY`] passes, sweeps one listing page each of
-//!    `blobs/` and `staging/` for objects older than [`STRAY_AGE_MS`]: a blob
-//!    no row of any bucket table names, or a staging object whose lease is
-//!    not open (an abandoned PUT, a delete lost to a crash, or a presigned URL
-//!    replayed after its commit).
-//!
-//! GC acts only on this install's own store and only on what this install's
-//! tables say: a binding whose blob has no `bucket_blobs` row (copied in by a
-//! preview seed or an import, bytes not carried) is a reference, never a
-//! reason to delete anything. [`GC_ENV`] turns it off.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,19 +7,13 @@ use super::{int, text, BucketBlobStore, LEASE_GRACE_MS};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
-/// Set to `off`, `0`, `false` or `no` to stop bucket GC without a rebuild.
 pub const GC_ENV: &str = "CAIRN_BUCKET_GC";
 pub const PASS_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// Rows (or listed objects) one page covers.
 pub const PAGE: i64 = 500;
-/// Candidate pages one pass collects at most.
 const PAGES_PER_PASS: usize = 10;
-/// How old an unaccounted-for object must be before the stray sweep reaps it.
 pub const STRAY_AGE_MS: i64 = 24 * 60 * 60_000;
-/// The stray sweep runs on every this-many passes, starting with the first.
 pub const STRAY_SWEEP_EVERY: u64 = 6;
 
-/// What survives between passes.
 #[derive(Default)]
 pub struct GcState {
     passes: u64,
@@ -72,13 +36,6 @@ impl GcReport {
     }
 }
 
-/// The one reference predicate of the `buckets/` namespace, as SQL over the
-/// digest expression `sha` at time `now`. A blob is referenced while a
-/// binding names it whose chain has not moved past it (a live head of a live
-/// bucket) or did so within its bucket's retention (superseded, or its bucket
-/// deleted, counted from whichever came first), or while an open lease or one
-/// ended within [`LEASE_GRACE_MS`] names it. Any future consumer of the
-/// namespace joins here.
 fn references_sql(sha: &str, now: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM bucket_objects o JOIN buckets b ON b.id = o.bucket_id
@@ -92,7 +49,6 @@ fn references_sql(sha: &str, now: &str) -> String {
     )
 }
 
-/// Whether blob `sha256` is referenced at `now` (see [`references_sql`]).
 pub(crate) async fn bucket_blob_references_conn(
     conn: &TrackedConnection,
     sha256: &str,
@@ -119,8 +75,6 @@ fn enabled(setting: Option<&str>) -> bool {
     )
 }
 
-/// Start the GC loop for this install's bucket store, unless [`GC_ENV`]
-/// turns it off or the install has no bucket storage.
 pub fn spawn(orch: &Orchestrator) {
     let setting = std::env::var(GC_ENV).ok();
     if !enabled(setting.as_deref()) {
@@ -147,7 +101,6 @@ pub fn spawn(orch: &Orchestrator) {
     });
 }
 
-/// One GC pass at `now` (unix milliseconds).
 pub async fn pass(
     db: &Arc<LocalDb>,
     store: &BucketBlobStore,
@@ -225,9 +178,6 @@ pub async fn pass(
     report
 }
 
-/// Step 2: leases ended more than [`LEASE_GRACE_MS`] ago. Their staging
-/// objects go first, then their rows; returns the shas they named that the
-/// inventory has no row for.
 async fn remove_dead_leases(
     db: &LocalDb,
     store: &BucketBlobStore,
@@ -310,19 +260,12 @@ async fn remove_dead_leases(
     orphans
 }
 
-/// What the claim transaction found.
 enum Claim {
-    /// Referenced and not being collected: leave it.
     Kept,
-    /// Claimed as `collecting`: delete the object, then the row.
     Collecting,
-    /// Referenced, yet left `collecting` by an earlier pass: whether its
-    /// bytes survive decides between restoring and dropping the row.
     ReferencedWhileCollecting,
 }
 
-/// Step 3 for one sha: claim, delete, forget. A failure leaves the row as
-/// it is, and the next pass resumes from there.
 async fn collect(
     db: &LocalDb,
     store: &BucketBlobStore,
@@ -428,7 +371,6 @@ async fn collect(
     }
 }
 
-/// Step 4: one listing page each of `blobs/` and `staging/`.
 async fn sweep_strays(
     db: &LocalDb,
     store: &BucketBlobStore,
@@ -457,8 +399,6 @@ async fn sweep_strays(
                 let Some(sha) = store.sha_of_blob_key(&entry.key) else {
                     continue;
                 };
-                // Any row naming the sha, of any age or state, accounts for
-                // it; only a blob no table knows is a stray.
                 let known = db
                     .query_opt_i64(
                         "SELECT EXISTS (SELECT 1 FROM bucket_blobs WHERE sha256 = ?1)

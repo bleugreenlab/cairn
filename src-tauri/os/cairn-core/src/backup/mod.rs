@@ -1,31 +1,3 @@
-//! Continuous backup of this instance's durable state to the configured S3
-//! backend, and verified restore from it (cairn/8450).
-//!
-//! Two streams run today, each a [`BackupJob`]:
-//!
-//! - [`db_job::DbJob`]: cairn.db. A copy-on-write clone of the live set under
-//!   one held read (`LocalDb::clone_snapshot`), compacted and verified with
-//!   `storage::reclaim`, tarred, zstd-compressed and streamed up as one object.
-//! - [`jj_job::JjJob`]: each project's jj-store and the git objects and refs it
-//!   rests on, as a content-addressed tree (`cairn_storage::backup::tree`):
-//!   immutable files by hash, mutable state captured under the store lock.
-//!
-//! Every key sits under this instance's id (`backups/db/<instance>/...`,
-//! `backups/jj/<instance>/<project>/...`), so each prefix has one writer and
-//! one pruner. A snapshot exists once its manifest is written and read back;
-//! retention prunes only in a pass that has just committed its own.
-//!
-//! The [`scheduler`] runs due passes every few minutes and serializes every
-//! pass, scheduled or manual, through one permit. Restores never swap
-//! anything: they lay a verified copy out in a fresh directory and say how to
-//! swap it in. `CAIRN_STORAGE_BACKUP=off` stops all of it.
-//!
-//! A tick with nothing due costs one settings read and a few indexed reads of
-//! the pass records. A jj pass on an unchanged store costs a cheap fingerprint
-//! (a few `stat`s and directory listings) with no hashing and no requests
-//! (tenet 1459). The database stream has no unchanged case: each pass records
-//! itself in that database, so its interval bounds its cost.
-
 pub mod db_job;
 pub mod jj_job;
 mod restore;
@@ -56,29 +28,20 @@ use crate::security::broker::slot::storage_use::{StorageCause, StorageUse};
 use cairn_common::authorization::StorageUsePurpose;
 use cairn_core_base::storage::LocalDb;
 
-/// The stream type, under the name callers outside the crate use.
 pub use cairn_db::storage::backups::BackupStream as BackupStreamName;
 pub use restore::{RestoreKind, RestoreOptions, RestoreRequest, RestoreState, RestoreStatus};
 pub use scheduler::{trigger_manual, ManualRequest};
 pub use summary::{summary, BackupSummary, RunSummary, SubjectSummary};
 
-/// The environment switch that stops every backup pass: `off`, `0`, `false`
-/// or `no`.
 pub const KILL_SWITCH_ENV: &str = "CAIRN_STORAGE_BACKUP";
-/// The database stream's one subject.
 pub const DB_SUBJECT: &str = "cairn.db";
-/// Scratch for one pass at a time, under the home: wiped at scheduler start
-/// and after every pass.
 pub const STAGING_DIR: &str = "backup-staging";
-/// The jj index cache, rebuildable from the newest remote index.
 pub const STATE_DIR: &str = "backup-state";
 
-/// Whether the environment lets backups run.
 pub fn kill_switch_allows() -> bool {
     cairn_core_base::archival::switch_enabled(std::env::var(KILL_SWITCH_ENV).ok().as_deref())
 }
 
-/// The sentence a refused manual pass carries when the switch is off.
 pub fn kill_switch_refusal() -> String {
     format!(
         "Backups are switched off by {KILL_SWITCH_ENV} in the runner's environment; unset it \
@@ -90,16 +53,13 @@ pub(crate) fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-/// What one job backs up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Subject {
     pub id: String,
-    /// A name a person recognizes (the project key).
     pub label: String,
 }
 
-/// A committed snapshot, as listed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotSummary {
@@ -112,31 +72,20 @@ pub struct SnapshotSummary {
     pub detail: String,
 }
 
-/// Everything a pass, listing or restore needs.
 pub struct JobContext {
     pub orch: Orchestrator,
     pub db: Arc<LocalDb>,
     pub backend: Arc<dyn BlobBackend>,
-    /// The backend's normalized key prefix: `""` or `"a/b/"`.
     pub prefix: String,
-    /// This runner's instance: the one namespace it writes and prunes.
     pub instance_id: String,
-    /// The instance whose snapshots listings, verifies and restores read:
-    /// this one, unless a caller recovering another (a lost database's) names
-    /// it with [`Self::reading_from`].
     pub source_instance: String,
     pub settings: BackupSettings,
     pub archive: ArchiveLocation,
     pub cancel: watch::Receiver<bool>,
-    /// The Cairn home (the orchestrator's config directory).
     pub home: PathBuf,
-    /// The storage session `backend` signs through, and what derives another
-    /// operation's; `None` over a backend that signs no slot (a test's).
     pub signed: Option<SignedContext>,
 }
 
-/// A context's S3 backend as the broker signs it: its binding, the session
-/// this context's requests are journaled under, and that session's cause.
 #[derive(Clone)]
 pub struct SignedContext {
     pub s3: cairn_storage::s3::S3Backend,
@@ -146,10 +95,6 @@ pub struct SignedContext {
 }
 
 impl JobContext {
-    /// The context the workspace settings configure, or `None` when backups
-    /// are not active (a local backend, or `storage.backup.enabled: false`).
-    /// Its requests are journaled as one `purpose` operation caused by
-    /// `cause`; [`Self::finish`] ends it.
     pub async fn configured(
         orch: &Orchestrator,
         cancel: watch::Receiver<bool>,
@@ -178,9 +123,6 @@ impl JobContext {
         Ok(Some(ctx))
     }
 
-    /// This context for another operation: the same bucket and settings,
-    /// signing through a fresh session for `purpose` caused by `cause`.
-    /// `None` when this context signs no slot.
     pub fn for_operation(&self, purpose: StorageUsePurpose, cause: StorageCause) -> Option<Self> {
         let signed = self.signed.as_ref()?;
         let session = signed.binding.session(purpose, cause.clone());
@@ -205,9 +147,6 @@ impl JobContext {
         })
     }
 
-    /// The context one pass signs through: its own `backup_pass` session,
-    /// naming `backup_run:<id>`, under the cause of the tick or trigger that
-    /// started it. `None` over a backend that signs no slot.
     pub(crate) fn for_pass(&self, id: i64) -> Option<Arc<Self>> {
         let cause =
             self.cause()?
@@ -220,19 +159,16 @@ impl JobContext {
             .map(Arc::new)
     }
 
-    /// The cause this context's operation was opened for.
     pub fn cause(&self) -> Option<&StorageCause> {
         self.signed.as_ref().map(|signed| &signed.cause)
     }
 
-    /// End this context's storage operation, journaling its last window.
     pub async fn finish(&self) {
         if let Some(signed) = &self.signed {
             signed.session.finish().await;
         }
     }
 
-    /// A context over `backend`, with the bucket and prefix `settings` name.
     pub async fn with_backend(
         orch: &Orchestrator,
         backend: Arc<dyn BlobBackend>,
@@ -270,8 +206,6 @@ impl JobContext {
         })
     }
 
-    /// Read snapshots from `instance` instead of this runner's own. Writing
-    /// and pruning stay under [`Self::instance_id`].
     pub fn reading_from(mut self, instance: Option<String>) -> Result<Self, String> {
         if let Some(instance) = instance {
             if instance.is_empty()
@@ -309,15 +243,11 @@ impl JobContext {
     }
 }
 
-/// One backup stream: what it backs up, how a pass runs, and how a snapshot
-/// is listed, verified and restored. The sealed secret store (cairn/8501)
-/// registers as the `secrets` stream through this trait.
 #[async_trait]
 pub trait BackupJob: Send + Sync {
     fn stream(&self) -> BackupStream;
     fn interval(&self, settings: &BackupSettings) -> Duration;
     async fn subjects(&self, ctx: &JobContext) -> Result<Vec<Subject>, String>;
-    /// One pass. `last_ok` is the newest committed pass of this subject.
     async fn run(
         &self,
         ctx: &JobContext,
@@ -325,17 +255,12 @@ pub trait BackupJob: Send + Sync {
         last_ok: Option<&BackupRun>,
     ) -> RunFinish;
     async fn list(&self, ctx: &JobContext, subject: &str) -> Result<Vec<SnapshotSummary>, String>;
-    /// Download a snapshot and check every hash, keeping nothing.
     async fn verify(
         &self,
         ctx: &JobContext,
         subject: &str,
         snapshot: &SnapshotId,
     ) -> Result<String, String>;
-    /// Lay a verified copy of a snapshot out in `work` (a private, empty
-    /// directory the caller publishes as `publish_as` once this succeeds) and
-    /// return the report, which names `publish_as` and ends with how to swap
-    /// it in.
     async fn restore(
         &self,
         ctx: &JobContext,
@@ -347,10 +272,6 @@ pub trait BackupJob: Send + Sync {
     ) -> Result<String, String>;
 }
 
-/// The storage settings backups run under: the backend this process booted
-/// with, which the archive uses until a restart, and the backup section read
-/// fresh, so schedule and retention edits apply on the next tick. A saved
-/// backend change never sends backups to a bucket the archive is not using.
 pub(crate) fn in_force(orch: &Orchestrator) -> Result<StorageSettings, String> {
     let booted = orch.db.booted_storage().clone()?;
     let saved = cairn_config::storage::load_storage_settings(&orch.config_dir)?;
@@ -360,7 +281,6 @@ pub(crate) fn in_force(orch: &Orchestrator) -> Result<StorageSettings, String> {
     })
 }
 
-/// The stream a name spells: `db`, `jj` or `secrets`.
 pub fn parse_stream(name: &str) -> Result<BackupStream, String> {
     BackupStream::parse(name).ok_or_else(|| format!("unknown backup stream {name:?}: use db or jj"))
 }
@@ -381,9 +301,6 @@ pub(crate) async fn read_context(
         .map(Arc::new)
 }
 
-/// Committed snapshots, newest first: of one stream or both, of this
-/// instance or `instance`, and for the jj stream of one project or every one
-/// the source instance backed up. One `catalog` operation caused by `cause`.
 pub async fn list(
     orch: &Orchestrator,
     stream: Option<BackupStream>,
@@ -407,8 +324,6 @@ pub(crate) async fn list_with(
         out.extend(db_job::DbJob.list(ctx, DB_SUBJECT).await?);
     }
     if stream.is_none_or(|stream| stream == BackupStream::Jj) {
-        // The projects the source instance backed up, read from the bucket:
-        // a recovering runner may not have their rows.
         let found = discover(ctx).await.map_err(backup_error)?;
         let projects = found
             .into_iter()
@@ -426,21 +341,16 @@ pub(crate) async fn list_with(
     Ok(out)
 }
 
-/// One instance that has backups in the bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceSummary {
     pub instance_id: String,
-    /// This runner's own.
     pub this_runner: bool,
     pub db_snapshots: u64,
     pub newest_db_snapshot: Option<String>,
-    /// Project ids with jj snapshots.
     pub jj_projects: Vec<String>,
 }
 
-/// Every instance with keys under the backup namespaces, read from the
-/// bucket alone, so a runner that lost its database can find its backups.
 pub(crate) async fn discover(ctx: &JobContext) -> Result<Vec<InstanceSummary>, BackupError> {
     fn entry<'a>(
         found: &'a mut BTreeMap<String, InstanceSummary>,
@@ -494,8 +404,6 @@ pub(crate) async fn discover(ctx: &JobContext) -> Result<Vec<InstanceSummary>, B
     Ok(found.into_values().collect())
 }
 
-/// The instances with backups in the configured bucket. One `catalog`
-/// operation caused by `cause`.
 pub async fn instances(
     orch: &Orchestrator,
     cause: StorageCause,
@@ -506,7 +414,6 @@ pub async fn instances(
     found
 }
 
-/// The recorded passes with these ids, for a caller waiting on them.
 pub async fn runs(orch: &Orchestrator, ids: &[i64]) -> Result<Vec<RunSummary>, String> {
     let mut out = Vec::new();
     for id in ids {
@@ -520,7 +427,6 @@ pub async fn runs(orch: &Orchestrator, ids: &[i64]) -> Result<Vec<RunSummary>, S
     Ok(out)
 }
 
-/// Every registered job.
 pub fn jobs() -> Vec<Arc<dyn BackupJob>> {
     vec![Arc::new(db_job::DbJob), Arc::new(jj_job::JjJob)]
 }
@@ -529,21 +435,12 @@ pub fn job_for(stream: BackupStream) -> Option<Arc<dyn BackupJob>> {
     jobs().into_iter().find(|job| job.stream() == stream)
 }
 
-/// The orchestrator's backup state: the one pass permit, whether the kill
-/// switch allowed the scheduler at boot, and the restores and verifies running
-/// or finished in this process.
 pub struct BackupService {
     pass: tokio::sync::Semaphore,
     allowed: OnceLock<bool>,
     shutdown: OnceLock<watch::Receiver<bool>>,
     restores: Mutex<BTreeMap<String, RestoreStatus>>,
-    /// Write transactions the backup's own bookkeeping committed on the live
-    /// database ([`records`]).
     own_writes: std::sync::atomic::AtomicU64,
-    /// After the newest committed cairn.db pass: the database handle and its
-    /// mutation count less [`Self::own_writes`]. Equal later means nothing but
-    /// backup bookkeeping has written since. In memory, so the first pass of
-    /// every process runs.
     db_baseline: Mutex<Option<(u64, u64)>>,
 }
 
@@ -565,27 +462,19 @@ impl BackupService {
         }
     }
 
-    /// `db`'s mutation count less the backup's own writes. A write the
-    /// backup is still making shows here before it is counted, which only
-    /// ever makes the database look changed.
     fn foreign_generation(&self, db: &LocalDb) -> (u64, u64) {
         let own = self.own_writes.load(std::sync::atomic::Ordering::SeqCst);
         (db.instance(), db.mutation_generation().saturating_sub(own))
     }
 
-    /// Record that a cairn.db pass just committed `db` as it now stands.
     pub(crate) fn mark_db_committed(&self, db: &LocalDb) {
         *self.db_baseline.lock().unwrap() = Some(self.foreign_generation(db));
     }
 
-    /// Whether nothing but backup bookkeeping has written `db` since the
-    /// last committed cairn.db pass in this process.
     pub(crate) fn db_unchanged(&self, db: &LocalDb) -> bool {
         *self.db_baseline.lock().unwrap() == Some(self.foreign_generation(db))
     }
 
-    /// Whether passes may run: the kill switch as read when the scheduler
-    /// started, or as the environment says now if it has not.
     pub fn allowed(&self) -> bool {
         self.allowed
             .get()
@@ -609,9 +498,6 @@ impl std::fmt::Debug for BackupService {
     }
 }
 
-/// The backup's writes to the live database, each counted so a cairn.db
-/// pass can tell the backup's own bookkeeping from a real change. Every
-/// write to `backup_runs` and `backup_instance` goes through here.
 pub(crate) mod records {
     use cairn_db::storage::backups::{self as rows, BackupStream, BackupTrigger, RunFinish};
 
@@ -630,7 +516,6 @@ pub(crate) mod records {
         Ok(value)
     }
 
-    /// One insert-or-ignore write, then a read.
     pub async fn instance_id(orch: &Orchestrator) -> Result<String, String> {
         let result = rows::instance_id(&orch.db.local, now_ms()).await;
         counted(orch, result, 1).map_err(|error| format!("read the backup instance id: {error}"))
@@ -670,8 +555,6 @@ pub(crate) fn backup_error(error: BackupError) -> String {
     error.to_string()
 }
 
-/// A snapshot under a listing prefix: its id, every key beneath it, and
-/// whether its manifest is among them.
 #[derive(Debug, Clone)]
 pub(crate) struct ListedSnapshot {
     pub id: SnapshotId,
@@ -687,9 +570,6 @@ impl ListedSnapshot {
     }
 }
 
-/// Every snapshot directly under `prefix` (which ends in `/`), grouped by
-/// the snapshot-id segment, oldest first. Keys whose segment is not a
-/// snapshot id are ignored.
 pub(crate) async fn list_snapshots(
     backend: &dyn BlobBackend,
     prefix: &str,
@@ -721,12 +601,10 @@ pub(crate) async fn list_snapshots(
         .collect())
 }
 
-/// What [`apply_retention`] removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Pruned {
     pub snapshots: Vec<SnapshotId>,
     pub orphans: Vec<SnapshotId>,
-    /// The committed snapshots that remain, by verified manifest.
     pub kept: Vec<SnapshotId>,
 }
 
@@ -736,19 +614,12 @@ impl Pruned {
     }
 }
 
-/// Delete what `policy` does not keep among `snapshots`: each pruned
-/// snapshot's manifest first, so it stops existing before its objects go,
-/// then the rest of its keys; then every orphan past the grace. Call only
-/// from a pass that has just committed and read back its own manifest.
 pub(crate) async fn apply_retention(
     backend: &dyn BlobBackend,
     snapshots: &[ListedSnapshot],
     policy: RetentionPolicy,
     now: DateTime<Utc>,
 ) -> Result<Pruned, BackupError> {
-    // A manifest key is not yet a commit: only a manifest that parses as a
-    // commit of its own snapshot counts, so a malformed or foreign one can
-    // neither fill the retention floor nor be kept as a good snapshot.
     let mut checked = Vec::with_capacity(snapshots.len());
     for snapshot in snapshots {
         let committed = match snapshot.manifest_key() {
@@ -802,7 +673,6 @@ pub(crate) async fn apply_retention(
     Ok(pruned)
 }
 
-/// Remove `path` and everything beneath it, ignoring absence.
 pub(crate) fn remove_tree(path: &Path) {
     match std::fs::remove_dir_all(path) {
         Ok(()) => {}
@@ -811,7 +681,6 @@ pub(crate) fn remove_tree(path: &Path) {
     }
 }
 
-/// Wipe every pass's staging under `home`.
 pub(crate) fn wipe_staging(home: &Path) {
     remove_tree(&home.join(STAGING_DIR));
 }

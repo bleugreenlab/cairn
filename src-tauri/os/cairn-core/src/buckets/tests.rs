@@ -1,7 +1,3 @@
-//! The bucket service against an in-memory backend, MockS3 and a temp-dir
-//! `FileBackend`. Buckets are inserted directly: filing and accepting a
-//! `create_bucket` card is `operator_requests::create_bucket`'s.
-
 use std::sync::Arc;
 
 use cairn_common::authorization::AuthorityMutation::{Create, Update};
@@ -27,11 +23,6 @@ async fn sql(orch: &Orchestrator, statement: &str) {
     orch.db.local.execute(statement, ()).await.unwrap();
 }
 
-/// An orchestrator whose bucket store is `store`, with thread `thread`
-/// (devops) owning buckets `b1` (1000 bytes) and `b2`, and thread `other`
-/// owning `ob`. Runs: `thread-run` and `thread-run-2` (the thread's session
-/// job), `task-run` (a task the thread spawned), `other-run` (another
-/// thread) and `issue-run` (an issue's node).
 async fn fixture_with(store: BucketBlobStore) -> Orchestrator {
     let root = tempfile::tempdir().unwrap().keep();
     let local = LocalDb::open_migrated_for_test(root.join("buckets.db"))
@@ -109,8 +100,6 @@ fn callback(run: &str) -> CallbackRequest {
     }
 }
 
-// Fixture files are scanned apart from their declaring module, so the
-// desktop-operator origin's constructor carries its own cfg(test).
 #[cfg(test)]
 fn desktop() -> CallbackRequest {
     CallbackRequest {
@@ -160,7 +149,6 @@ async fn begin(
         .await
 }
 
-/// The whole upload: lease, in-process PUT when one is needed, commit.
 async fn upload(
     orch: &Orchestrator,
     run: &str,
@@ -201,7 +189,6 @@ async fn lease_state(orch: &Orchestrator, id: &str) -> String {
         .unwrap()
 }
 
-/// `(kind, reason)` of every bucket grant event for `grant`.
 async fn events_for(orch: &Orchestrator, grant: &str) -> Vec<(String, Option<String>)> {
     orch.db
         .local
@@ -222,8 +209,6 @@ async fn read_all(mut stream: ByteStream) -> Result<Vec<u8>, cairn_storage::back
     Ok(out)
 }
 
-/// A create over a live binding is refused by the service, and a raw
-/// second head is refused by the one-head index itself.
 #[tokio::test]
 async fn create_on_a_live_path_is_refused_by_service_and_index() {
     let (orch, _) = fixture().await;
@@ -247,8 +232,6 @@ async fn create_on_a_live_path_is_refused_by_service_and_index() {
     assert!(raw.is_err(), "the head index refuses a second head");
 }
 
-/// Update supersedes and keeps the old row whole; delete is an attributed
-/// tombstone; a later create chains after it. Provenance is the actor's own.
 #[tokio::test]
 async fn chains_keep_every_act_with_its_provenance() {
     let (orch, _) = fixture().await;
@@ -326,8 +309,6 @@ async fn chains_keep_every_act_with_its_provenance() {
     assert_eq!(listing.entries[0].sha256, sha(b"v3"));
 }
 
-/// Two paths of the same bytes count twice against the quota and once in
-/// storage; an update counts its delta; a commit past the quota is refused.
 #[tokio::test]
 async fn quota_counts_live_logical_bytes() {
     let (orch, backend) = fixture().await;
@@ -365,8 +346,6 @@ async fn quota_counts_live_logical_bytes() {
         1000
     );
 
-    // A declared size near i64::MAX on a nonempty bucket is over quota; the
-    // sum never overflows or wraps below the limit.
     let huge = orch
         .buckets()
         .unwrap()
@@ -383,10 +362,6 @@ async fn quota_counts_live_logical_bytes() {
     assert!(matches!(huge, Err(BucketError::OverQuota(_))), "{huge:?}");
 }
 
-/// A memory backend with two interpositions a test can arm: `replace` swaps
-/// one key's bytes just after the next read of that key answers (a presigned
-/// PUT landing mid-commit), and `pause_promotion` holds the next copy out of
-/// a snapshot, announcing it on `promoting`, until `release`.
 struct Interposed {
     inner: Arc<MemoryBackend>,
     replace: std::sync::Mutex<Option<(String, Vec<u8>)>>,
@@ -479,9 +454,6 @@ impl BlobBackend for Interposed {
     }
 }
 
-/// Staging stays writable by its presigned URL until the lease ends. Bytes
-/// that replace it once a commit has read it are never promoted: the commit
-/// hashes and promotes one snapshot of it.
 #[tokio::test]
 async fn staging_replaced_mid_commit_never_becomes_the_blob() {
     let (orch, memory, backend) = interposed_fixture().await;
@@ -513,9 +485,6 @@ async fn staging_replaced_mid_commit_never_becomes_the_blob() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
-/// A second commit of a lease that overlaps the first, after staging was
-/// replaced, is told to retry: it cannot re-snapshot the replaced bytes over
-/// the snapshot the first commit hashed and is about to promote.
 #[tokio::test]
 async fn overlapping_commits_of_one_lease_promote_only_verified_bytes() {
     let (orch, memory, backend) = interposed_fixture().await;
@@ -533,7 +502,6 @@ async fn overlapping_commits_of_one_lease_promote_only_verified_bytes() {
     let who = actor(&orch, "thread-run").await;
     let first = service.commit(&who, &grant.upload_id);
     let second = async {
-        // The first commit has hashed its snapshot and waits to promote it.
         backend.promoting.notified().await;
         memory.insert(&staging, b"twelve bytez".to_vec());
         let second = service.commit(&who, &grant.upload_id).await;
@@ -548,9 +516,6 @@ async fn overlapping_commits_of_one_lease_promote_only_verified_bytes() {
     assert_eq!(lease_state(&orch, &grant.upload_id).await, "committed");
 }
 
-/// Missing, short and wrong bytes refuse the commit: no binding, the lease
-/// refused, a refused event, the staging object deleted. An already-present
-/// lease whose declared size disagrees with the inventory is refused.
 #[tokio::test]
 async fn commits_verify_their_bytes() {
     let (orch, backend) = fixture().await;
@@ -603,10 +568,6 @@ async fn commits_verify_their_bytes() {
     );
 }
 
-/// A sha bound only in a bucket the actor cannot read gets exactly the
-/// answer an absent sha gets, and its lease cannot commit without the bytes
-/// even though the inventory holds them. The same sha bound in the actor's
-/// own bucket is already present.
 #[tokio::test]
 async fn dedup_never_reveals_or_lends_another_buckets_blob() {
     let (orch, _) = fixture().await;
@@ -669,9 +630,6 @@ async fn dedup_never_reveals_or_lends_another_buckets_blob() {
         .unwrap();
 }
 
-/// Only the run and job that began a lease commit it: another run of the
-/// same job, another job of the thread, or the same principal under another
-/// job are refused, and the lease stays open.
 #[tokio::test]
 async fn a_lease_commits_only_for_its_own_run_and_job() {
     let (orch, _) = fixture().await;
@@ -704,7 +662,6 @@ async fn a_lease_commits_only_for_its_own_run_and_job() {
     service.commit(&holder, &grant.upload_id).await.unwrap();
 }
 
-/// A caller that names no run is never the operator; the desktop operator
 #[tokio::test]
 async fn only_the_owner_and_the_verified_operator_are_admitted() {
     let (orch, _) = fixture().await;
@@ -791,8 +748,6 @@ async fn only_the_owner_and_the_verified_operator_are_admitted() {
     assert_eq!(history.len(), 1, "a deleted bucket keeps its bindings");
 }
 
-/// The issued row names the lease and carries the bucket path; a refusal is
-/// its own row.
 #[tokio::test]
 async fn grant_events_carry_the_bucket_scope() {
     let (orch, _) = fixture().await;
@@ -859,8 +814,6 @@ async fn grant_events_carry_the_bucket_scope() {
     assert_eq!(refused["bucketId"], "b1");
 }
 
-/// A blob shared by two buckets survives deleting one and is reaped once the
-/// other's binding is superseded past retention; the history rows stay.
 #[tokio::test]
 async fn gc_reaps_only_what_nothing_references() {
     let (orch, backend) = fixture().await;
@@ -911,9 +864,6 @@ async fn gc_reaps_only_what_nothing_references() {
     assert_eq!(count(&orch, "SELECT count(*) FROM bucket_uploads").await, 0);
 }
 
-/// An open lease, or one ended within the grace, shields its sha; a sha GC
-/// is collecting refuses new leases and commits retryably; a crash mid
-/// collection resumes; an abandoned upload's staging goes after the grace.
 #[tokio::test]
 async fn leases_shield_and_collection_hands_off_cleanly() {
     let (orch, backend) = fixture().await;
@@ -950,7 +900,6 @@ async fn leases_shield_and_collection_hands_off_cleanly() {
         .object(&store.staging_key(&held.upload_id))
         .is_none());
 
-    // Collection in progress refuses new leases and commits, retryably.
     upload(&orch, "thread-run", "b1", "c", Create, b"busy")
         .await
         .unwrap();
@@ -969,11 +918,9 @@ async fn leases_shield_and_collection_hands_off_cleanly() {
         "{refused:?}"
     );
     assert_eq!(lease_state(&orch, &grant.upload_id).await, "open");
-    // Still referenced: the next pass finds the bytes and restores the row.
     gc::pass(&orch.db.local, &store, &mut state, now_ms()).await;
     service.commit(&who, &grant.upload_id).await.unwrap();
 
-    // A crash after the claim: the next pass finishes the job.
     let orphan = b"orphaned";
     let orphan_key = store.blob_key(&sha(orphan)).unwrap();
     backend.insert(&orphan_key, orphan.to_vec());
@@ -989,8 +936,6 @@ async fn leases_shield_and_collection_hands_off_cleanly() {
     assert_eq!(report.blobs_collected, 1, "{report:?}");
     assert!(backend.object(&orphan_key).is_none());
 
-    // An upload that was never committed: its staging and lease go after
-    // the grace, and so does a blob it promoted without a binding.
     let abandoned = begin(&orch, "thread-run", "b1", "f", Create, b"abandoned")
         .await
         .unwrap();
@@ -1022,10 +967,6 @@ async fn leases_shield_and_collection_hands_off_cleanly() {
     );
 }
 
-/// Against S3: a presigned URL replayed after its commit only rewrites its
-/// staging key, never the blob, and the stray sweep reaps it; two uploads
-/// of one sha both commit; a binding copied in without its blob row (a
-/// preview seed, an import) is never a reason to delete anything.
 #[tokio::test]
 async fn staging_is_the_only_writable_key_and_strays_are_reaped() {
     let mock = MockS3::start().await;
@@ -1056,7 +997,6 @@ async fn staging_is_the_only_writable_key_and_strays_are_reaped() {
     let blob = store.blob_key(&sha(bytes)).unwrap();
     assert_eq!(mock.object(&blob).unwrap().as_ref(), bytes);
 
-    // A replay of the first lease's URL after its commit.
     let staging = store.staging_key(&first.upload_id);
     mock.insert(
         &staging,
@@ -1066,7 +1006,6 @@ async fn staging_is_the_only_writable_key_and_strays_are_reaped() {
     let (_, served) = service.local_get(&who, "b1", &p("a")).await.unwrap();
     assert_eq!(read_all(served).await.unwrap(), bytes);
 
-    // A binding whose blob this install never inventoried.
     let foreign = b"seeded binding";
     orch.db
         .local
@@ -1100,9 +1039,6 @@ async fn staging_is_the_only_writable_key_and_strays_are_reaped() {
     assert_eq!(count(&orch, "SELECT count(*) FROM bucket_blobs").await, 1);
 }
 
-/// Bucket bytes live under `<home>/bucket-blobs`, never in `blob-cache`:
-/// filling and evicting a tiered cache in the same home leaves bucket reads
-/// verifying.
 #[tokio::test]
 async fn blob_cache_eviction_never_touches_bucket_bytes() {
     use cairn_core_base::storage::content_store::ContentStore;

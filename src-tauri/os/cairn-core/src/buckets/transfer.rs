@@ -1,20 +1,3 @@
-//! Upload leases and downloads: what a bucket transfer is granted.
-//!
-//! [`BucketService::begin_upload`] runs in a fixed order: authorize, the
-//! advisory mutation and quota check, the lease (refused while GC is
-//! collecting the sha), then the transfer and its `issued` row. The transfer
-//! is [`Transfer::AlreadyPresent`] only when the sha is already bound in the
-//! target bucket itself (a live head, or superseded within the bucket's
-//! retention), which the actor was just authorized on. A sha present anywhere
-//! else in the install never changes the answer: the actor gets the staging
-//! PUT an absent blob gets, verified at commit and deduplicated at promotion,
-//! so a digest seen in a listing is neither a read capability nor an
-//! install-wide existence oracle.
-//!
-//! A staged upload's bytes go only to `staging/<upload_id>`. Nothing but a
-//! commit's promotion writes under `blobs/`, so no presigned URL, concurrent
-//! or replayed after its commit, can overwrite a committed blob.
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cairn_common::authorization::{
@@ -33,20 +16,14 @@ use super::{
     COMMIT_GRACE_MS, PRESIGN_TTL_SECS,
 };
 
-/// The longest content type a binding records.
 const MAX_CONTENT_TYPE_BYTES: usize = 255;
 
-/// How the bytes of a grant move.
 pub enum Transfer {
-    /// The bucket already holds this blob: commit the lease, upload nothing.
     AlreadyPresent,
-    /// Send the request to this URL before it expires.
     Presigned {
         method: &'static str,
         url: PresignedUrl,
     },
-    /// The orchestrator moves the bytes in-process ([`BucketService::local_put`],
-    /// [`BucketService::local_get`]): local installs cannot presign.
     Local,
 }
 
@@ -71,22 +48,18 @@ impl Transfer {
 }
 
 impl std::fmt::Debug for Transfer {
-    /// A presigned URL is a bearer credential and is never printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.kind())
     }
 }
 
-/// An upload lease and how to send its bytes.
 #[derive(Debug)]
 pub struct UploadGrant {
     pub upload_id: String,
-    /// Unix milliseconds after which the lease can no longer be committed.
     pub expires_at: i64,
     pub transfer: Transfer,
 }
 
-/// A download of one live binding.
 #[derive(Debug)]
 pub struct DownloadGrant {
     pub download_id: String,
@@ -110,8 +83,6 @@ fn validate_content_type(content_type: Option<&str>) -> Result<(), BucketError> 
 }
 
 impl BucketService<'_> {
-    /// Lease `path` of `bucket_id` for `mutation` (create or update) to the
-    /// blob `sha256` of `size` bytes.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_upload(
         &self,
@@ -263,8 +234,6 @@ impl BucketService<'_> {
                                     .into(),
                             )));
                         }
-                        // Bound in this bucket, live or within retention, and
-                        // inventoried at the declared size: nothing to send.
                         let present_here = match blob {
                             Some((_, size)) if size == lease.size_bytes => {
                                 let mut rows = conn
@@ -340,9 +309,6 @@ impl BucketService<'_> {
         })
     }
 
-    /// Stream an open staged lease's bytes into its staging key in-process,
-    /// hashing as they arrive: bytes that do not hash to the lease's sha are
-    /// never put in place.
     pub async fn local_put(
         &self,
         actor: &BucketActor,
@@ -388,7 +354,6 @@ impl BucketService<'_> {
             })
     }
 
-    /// A download of the live binding at `path`.
     pub async fn begin_download(
         &self,
         actor: &BucketActor,
@@ -498,8 +463,6 @@ impl BucketService<'_> {
         Ok((entry, bytes))
     }
 
-    /// Serve the live binding at `path` in-process: its bytes verify against
-    /// their sha at the end of the stream. Records `served`.
     pub async fn local_get(
         &self,
         actor: &BucketActor,
@@ -536,7 +499,6 @@ impl BucketService<'_> {
         Ok((entry, verified_stream(stream, sha256)))
     }
 
-    /// The live binding at `path`, once the actor may read it.
     async fn readable_entry(
         &self,
         actor: &BucketActor,
@@ -576,8 +538,6 @@ impl BucketService<'_> {
         Ok((entry, scope, download_id))
     }
 
-    /// One presigned URL for `key`, its own journaled act naming the actor
-    /// as its recipient.
     async fn presign(
         &self,
         actor: &BucketActor,
@@ -615,7 +575,6 @@ impl BucketService<'_> {
         signed.map_err(|error| BucketError::Unavailable(format!("presigning failed: {error}")))
     }
 
-    /// Journal the refusal of grant `grant_id` and hand back `error`.
     pub(super) async fn refused(
         &self,
         actor: &BucketActor,

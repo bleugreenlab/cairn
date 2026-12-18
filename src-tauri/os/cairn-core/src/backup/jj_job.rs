@@ -1,22 +1,3 @@
-//! The jj-store stream: each project's store and the git objects and refs it
-//! rests on, as a content-addressed tree.
-//!
-//! What is backed up, as paths in the tree:
-//!
-//! - `jj/`: the store's `.jj/repo` (less the rebuildable `index/`),
-//!   `.jj/working_copy` and `.jj/cairn-origin-authoritative-branches`.
-//! - `git/`: the linked git directory's `objects/`, `refs/`, `packed-refs` and
-//!   `HEAD`. Never `config`, hooks, worktrees or logs.
-//!
-//! Operations, views, the commit store's extra files, packs and loose objects
-//! never change once written, so they are listed under the store lock and
-//! uploaded by content after it is released. Everything else is copied into
-//! staging under the lock and uploaded as one `state.tar.zst`.
-//!
-//! Keys are `backups/jj/<instance>/<project id>/...`. The store directory's
-//! own name is a process hash of the repository path, not stable across
-//! builds, so it never appears in a key.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -45,11 +26,8 @@ pub struct JjJob;
 
 const STATE_NAME: &str = "state.tar.zst";
 const INDEX_NAME: &str = "index.json.zst";
-/// The relative `git_target` a restored store points at its git directory
-/// with, from `jj-store/.jj/repo/store/` up to the restore root.
 const RESTORED_GIT_TARGET: &str = "../../../../git";
 
-/// Where a project's store and its git directory are.
 #[derive(Debug, Clone)]
 pub(crate) struct StoreLayout {
     pub store: PathBuf,
@@ -83,14 +61,10 @@ fn failed(reason: &str, detail: impl std::fmt::Display) -> RunFinish {
     finish
 }
 
-/// How a file in the tree is backed up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileClass {
-    /// Never changes once written: uploaded by content outside the lock.
     Immutable,
-    /// Copied into the state tar under the lock.
     Mutable,
-    /// Not backed up: rebuildable, or a lock or temporary file.
     Skip,
 }
 
@@ -98,7 +72,6 @@ fn is_hex(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The class of a tree path (`jj/...` or `git/...`).
 pub(crate) fn classify(path: &str) -> FileClass {
     let segments: Vec<&str> = path.split('/').collect();
     let name = segments.last().copied().unwrap_or_default();
@@ -106,7 +79,6 @@ pub(crate) fn classify(path: &str) -> FileClass {
         return FileClass::Skip;
     }
     match segments.as_slice() {
-        // The backend marker jj reads before it will rebuild the rest.
         ["jj", "repo", "index", "type"] => FileClass::Mutable,
         ["jj", "repo", "index", ..] => FileClass::Skip,
         ["jj", "repo", "op_store", "operations" | "views", _] => FileClass::Immutable,
@@ -123,8 +95,6 @@ pub(crate) fn classify(path: &str) -> FileClass {
     }
 }
 
-/// Every regular file under `root`, as `(tree path, path on disk)`, with the
-/// tree path built from `base`. Symlinks are not followed.
 fn walk(root: &Path, base: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
     let metadata = match std::fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
@@ -142,8 +112,6 @@ fn walk(root: &Path, base: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::R
     while let Some((dir, prefix)) = pending.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            // A directory a concurrent repack removed is a vanished source;
-            // the tree pass catches what matters.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
@@ -162,7 +130,6 @@ fn walk(root: &Path, base: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::R
     Ok(())
 }
 
-/// Every file the backup covers, as `(tree path, path on disk)`.
 pub(crate) fn tree_files(layout: &StoreLayout) -> std::io::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     let jj = layout.store.join(".jj");
@@ -182,9 +149,6 @@ pub(crate) fn tree_files(layout: &StoreLayout) -> std::io::Result<Vec<(String, P
     Ok(out)
 }
 
-/// A cheap fingerprint of what a pass would capture: the op heads, the git
-/// HEAD, `packed-refs`' size and mtime, every loose ref's name, size and
-/// mtime, and the pack names. Reads no file content beyond HEAD.
 pub(crate) fn generation(layout: &StoreLayout) -> String {
     let mut digest = Sha256::new();
     let names = |dir: &Path| {
@@ -224,9 +188,6 @@ pub(crate) fn generation(layout: &StoreLayout) -> String {
     format!("{:x}", digest.finalize())
 }
 
-/// Every ref of the git directory at `git`, as sorted `<sha> <ref>` lines,
-/// read from `packed-refs` and the loose refs (a loose ref wins). Symbolic
-/// refs are left out.
 pub(crate) fn ref_lines(git: &Path) -> Vec<String> {
     let mut refs: BTreeMap<String, String> = BTreeMap::new();
     if let Ok(packed) = std::fs::read_to_string(git.join("packed-refs")) {
@@ -260,16 +221,12 @@ fn refs_digest(lines: &[String]) -> String {
     sha256_hex(lines.join("\n").as_bytes())
 }
 
-/// What the locked part of a pass captured.
 struct Capture {
-    /// Mutable files, copied into staging: `(tree path, staged copy)`.
     state: Vec<(String, PathBuf)>,
     immutable: Vec<ListedFile>,
     lock_held: Duration,
 }
 
-/// The mutable state files copied aside (store path, copy), and the
-/// immutable files listed in place.
 type CapturedFiles = (Vec<(String, PathBuf)>, Vec<ListedFile>);
 
 fn capture_files(layout: &StoreLayout, state_dir: &Path) -> Result<CapturedFiles, String> {
@@ -297,8 +254,6 @@ fn capture_files(layout: &StoreLayout, state_dir: &Path) -> Result<CapturedFiles
                 }
                 match std::fs::copy(&abs, &staged) {
                     Ok(_) => state.push((path, staged)),
-                    // Removed between the listing and the copy: a ref or op
-                    // head replaced under a writer outside the lock.
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(format!("stage {path}: {error}")),
                 }
@@ -339,12 +294,10 @@ async fn capture(
     })
 }
 
-/// Where this runner writes and prunes a project's tree.
 fn tree_keys(ctx: &JobContext, project_id: &str) -> TreeKeys {
     keys_in(ctx, &ctx.instance_id, project_id)
 }
 
-/// Where listings and restores read it: the source instance's tree.
 fn source_keys(ctx: &JobContext, project_id: &str) -> TreeKeys {
     keys_in(ctx, &ctx.source_instance, project_id)
 }
@@ -388,8 +341,6 @@ async fn read_index(ctx: &JobContext, manifest: &JjManifest) -> Result<Index, Ba
     Index::from_bytes(&bytes)
 }
 
-/// The index of the newest committed snapshot: the local cache when the
-/// snapshot it came from is still committed, otherwise the remote copy.
 async fn previous_index(
     ctx: &JobContext,
     keys: &TreeKeys,
@@ -431,7 +382,6 @@ fn write_cache(ctx: &JobContext, project_id: &str, snapshot: &SnapshotId, index:
         })
         .and_then(|()| std::fs::write(dir.join("last-index.snapshot"), snapshot.as_str()));
     if let Err(error) = written {
-        // The next pass rebuilds the cache from the remote index.
         log::warn!("backup: could not write the jj index cache for {project_id}: {error}");
     }
 }
@@ -462,9 +412,6 @@ impl JjJob {
         let generation = tokio::task::spawn_blocking(move || generation(&layout_for))
             .await
             .unwrap_or_default();
-        // Unchanged since the last committed pass, and that pass's snapshot
-        // is still committed where backups now go: one HEAD, so a moved or
-        // emptied destination is backed up rather than skipped.
         let unchanged_since = last_ok
             .filter(|run| run.generation.as_deref() == Some(generation.as_str()))
             .and_then(|run| run.snapshot_id.as_deref())
@@ -521,8 +468,6 @@ impl JjJob {
             Err(error) => return failed("index", error),
         };
 
-        // A file that changes under the pass (a repack, an operator's
-        // `git gc`) aborts the attempt with nothing committed; one retry.
         let mut attempt = 0;
         let (captured, uploaded) = loop {
             attempt += 1;
@@ -656,8 +601,6 @@ impl JjJob {
     }
 }
 
-/// Retention for one project, then, when it removed anything, a sweep of
-/// the blobs and segments no kept snapshot's index references.
 async fn prune(
     ctx: &JobContext,
     keys: &TreeKeys,
@@ -762,8 +705,6 @@ fn run_git(git: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The refs `git for-each-ref` lists, symbolic refs left out, as sorted
-/// `<sha> <ref>` lines: the form [`ref_lines`] reads from files.
 fn git_ref_lines(git: &Path) -> Result<Vec<String>, String> {
     let listed = run_git(
         git,
@@ -788,9 +729,6 @@ fn git_ref_lines(git: &Path) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// Lay a snapshot out under `into` and check it; see [`JjJob::restore`].
-/// Lay the snapshot out in `into` and check it; the report names `display`,
-/// where the caller publishes it.
 async fn restore_into(
     ctx: &JobContext,
     project_id: &str,
@@ -835,8 +773,8 @@ async fn restore_into(
     .map_err(|error| error.to_string())?;
     std::fs::write(store.join(".jj/repo/store/git_target"), RESTORED_GIT_TARGET)
         .map_err(|error| error.to_string())?;
-    // The index's segments are not backed up; with its `type` marker and
-    // these empty directories jj rebuilds it on first load (jj 0.42).
+    // WHY: jj loads the saved index type without initializing the store's
+    // directories; a missing operation link triggers the index rebuild.
     for dir in ["op_links", "segments", "changed_paths"] {
         std::fs::create_dir_all(store.join(".jj/repo/index").join(dir))
             .map_err(|error| error.to_string())?;
@@ -938,8 +876,6 @@ impl BackupJob for JjJob {
             .map_err(backup_error)?;
         let mut out = Vec::new();
         for snapshot in snapshots.iter().rev().filter(|snapshot| snapshot.committed) {
-            // A manifest that does not parse as this snapshot's commit is
-            // not a snapshot.
             let Ok(Some(manifest)) = read_manifest(ctx, &keys, &snapshot.id).await else {
                 continue;
             };

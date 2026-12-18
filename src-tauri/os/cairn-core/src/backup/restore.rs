@@ -1,12 +1,3 @@
-//! Restores and verifies, run in the background because a restore moves
-//! gigabytes and an invoke call should not be held for it.
-//!
-//! A restore refuses a target that is not empty, or that is, contains or
-//! sits inside the live data directory, a live jj-store, or a project's
-//! checkout. It lays a verified copy out in the target and never swaps
-//! anything: its report ends with the steps to swap it in. A failed restore
-//! removes what it wrote.
-
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,22 +13,17 @@ use cairn_core_base::storage::RowExt;
 
 #[derive(Debug, Clone, Default)]
 pub struct RestoreOptions {
-    /// `quick_check` instead of `integrity_check` on a restored database.
     pub quick: bool,
-    /// Give a restored database a new backup instance id.
     pub fork_instance: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct RestoreRequest {
     pub stream: BackupStream,
-    /// The project id or key, for the jj stream.
     pub project: Option<String>,
     pub snapshot: String,
     pub into: PathBuf,
     pub options: RestoreOptions,
-    /// The instance whose snapshot this is, when it is not this runner's
-    /// own: a lost database's, found with `cairn storage backup instances`.
     pub instance: Option<String>,
 }
 
@@ -86,7 +72,6 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// `path` with its longest existing ancestor resolved through symlinks.
 fn resolved(path: &Path) -> PathBuf {
     let path = lexical(path);
     let mut existing = path.as_path();
@@ -113,8 +98,6 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-/// Why `into` may not take a restore, if it may not: not absolute, not
-/// empty, or overlapping a live path.
 pub(crate) fn refusal(into: &Path, live: &[PathBuf]) -> Option<String> {
     if !into.is_absolute() {
         return Some(format!("{} is not an absolute path", into.display()));
@@ -139,8 +122,6 @@ pub(crate) fn refusal(into: &Path, live: &[PathBuf]) -> Option<String> {
     })
 }
 
-/// The paths a restore must stay clear of: the database's directory, the
-/// jj-stores, and every project checkout.
 async fn live_paths(orch: &Orchestrator) -> Vec<PathBuf> {
     let mut live = vec![orch.config_dir.join("jj-stores")];
     if let Some(dir) = orch.db.local.path().parent() {
@@ -161,9 +142,6 @@ async fn live_paths(orch: &Orchestrator) -> Vec<PathBuf> {
     live
 }
 
-/// The project id `project` names: a local project's key or id resolved to
-/// its id, or, for a project this runner has no row for (one being
-/// recovered), the id as given.
 pub(crate) async fn project_id(orch: &Orchestrator, project: &str) -> String {
     orch.db
         .local
@@ -178,7 +156,6 @@ pub(crate) async fn project_id(orch: &Orchestrator, project: &str) -> String {
         .unwrap_or_else(|| project.to_string())
 }
 
-/// The jj subject a request names.
 async fn jj_subject(orch: &Orchestrator, project: Option<&str>) -> Result<String, String> {
     let project = project.ok_or("the jj stream needs --project")?;
     if project.is_empty()
@@ -228,8 +205,6 @@ fn settle(orch: &Orchestrator, id: &str, outcome: Result<String, String>) {
     }
 }
 
-/// A private directory beside `into`, on its volume, for one restore to
-/// work in until it publishes.
 fn claim_work_dir(into: &Path) -> Result<PathBuf, String> {
     let parent = into
         .parent()
@@ -246,10 +221,9 @@ fn claim_work_dir(into: &Path) -> Result<PathBuf, String> {
     Ok(work)
 }
 
-/// Move a finished restore into place in one rename, which fails, publishing
-/// nothing, unless `into` is absent or still an empty directory.
 fn publish(work: &Path, into: &Path) -> Result<(), String> {
-    // Elsewhere a rename never replaces a directory, empty or not.
+    // WHY: Windows rename cannot replace an empty directory on filesystems
+    // without FileRenameInfoEx support.
     #[cfg(not(unix))]
     let _ = std::fs::remove_dir(into);
     std::fs::rename(work, into).map_err(|error| {
@@ -260,8 +234,6 @@ fn publish(work: &Path, into: &Path) -> Result<(), String> {
     })
 }
 
-/// The context one restore or verify reads through: a single `purpose` act
-/// caused by `cause`, naming the operation `id`.
 async fn context(
     orch: &Orchestrator,
     instance: Option<String>,
@@ -280,7 +252,6 @@ async fn context(
 }
 
 impl Orchestrator {
-    /// The restores and verifies this process has run, newest first.
     pub fn backup_restores(&self) -> Vec<RestoreStatus> {
         let mut all: Vec<RestoreStatus> = self
             .backups
@@ -298,8 +269,6 @@ impl Orchestrator {
         self.backups.restores.lock().unwrap().get(id).cloned()
     }
 
-    /// Check the request, then restore in the background. Returns its id.
-    /// The restore is one act caused by `cause`, the verified invoker.
     pub async fn start_backup_restore(
         &self,
         request: RestoreRequest,
@@ -359,9 +328,6 @@ impl Orchestrator {
         let task_id = id.clone();
         cairn_common::task::spawn(async move {
             let into = request.into.clone();
-            // The restore works in a directory of its own and publishes it
-            // whole; a failure removes only that directory, never anything
-            // another restore or process put at the target.
             let outcome = match claim_work_dir(&into) {
                 Ok(work) => {
                     let restored = job
@@ -381,9 +347,6 @@ impl Orchestrator {
         Ok(id)
     }
 
-    /// Download a snapshot and check every hash in the background, keeping
-    /// nothing. Returns its id. The verify is one act caused by `cause`, the
-    /// verified invoker.
     pub async fn start_backup_verify(
         &self,
         stream: BackupStream,

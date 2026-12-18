@@ -1,6 +1,3 @@
-//! The backup jobs end to end against an in-memory S3 server, through the real
-//! `S3Backend` with the multipart threshold at its minimum.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,9 +38,6 @@ async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
     (builder.build(), root)
 }
 
-/// Backups run over the backend this process booted with: a backend saved
-/// since applies at the next start, while the saved backup section applies at
-/// once.
 #[tokio::test]
 async fn backups_use_the_booted_backend_and_the_saved_backup_section() {
     use cairn_config::storage::{BackupSettings, StorageBackendSettings};
@@ -113,8 +107,6 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// Rows across tables, and enough incompressible bytes that the upload is
-/// multipart.
 async fn seed(db: &LocalDb) {
     db.execute_script(cairn_core_base::storage::TEST_PROJECT_SQL)
         .await
@@ -168,9 +160,6 @@ async fn table_rows(db: &LocalDb) -> Vec<(i64, String)> {
     .unwrap()
 }
 
-/// A cairn.db pass uploads multipart, commits its manifest last, and a
-/// restore of it verifies both hashes and opens with every row; a corrupted
-/// object fails the restore and leaves nothing behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     let (orch, root) = orchestrator(None).await;
@@ -206,8 +195,6 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
 
     let rows_at_first = table_rows(&orch.db.local).await;
 
-    // Nothing but the backup's own bookkeeping has written since: the next
-    // pass has nothing to do. A real write gives it something.
     let unchanged = run_pass(
         &ctx,
         Arc::new(DbJob),
@@ -247,9 +234,6 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     .unwrap();
     s3.corrupt(&corrupt_manifest.object_key);
 
-    // Two restores race for one target; the corrupt one fails. Whichever
-    // order they finish in, the good restore's output is what stands there,
-    // and the failed one leaves nothing of its own.
     let parent = tempfile::tempdir().unwrap().keep();
     let into = parent.join("restore");
     let request = |snapshot: &str| RestoreRequest {
@@ -288,15 +272,12 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
         "no restore left its work behind: {leftovers:?}"
     );
 
-    // A target that is not empty is refused before anything runs.
     let refused = orch
         .start_restore_with(ctx.clone(), request(manifest.snapshot_id.as_str()))
         .await
         .unwrap_err();
     assert!(refused.contains("not empty"), "{refused}");
 
-    // A runner that lost this database: fresh, on the same bucket, it finds
-    // the instance from the bucket alone and restores its snapshot.
     let (fresh, _fresh_root) = orchestrator(None).await;
     let (fresh_ctx, _fresh_cancel) = context(&fresh, &s3).await;
     assert_ne!(fresh_ctx.instance_id, ctx.instance_id);
@@ -343,8 +324,6 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     assert_eq!(table_rows(&restored).await, rows_at_first);
 }
 
-/// A failed part, a failed completion and a cancelled upload each leave no
-/// manifest and prune nothing; a pass that commits prunes to the policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_the_policy() {
     let (orch, root) = orchestrator(None).await;
@@ -356,9 +335,6 @@ async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_t
     let (ctx, cancel) = context(&orch, &s3).await;
     let prefix = format!("team/backups/db/{}/", ctx.instance_id);
 
-    // Forty committed snapshots over ten weeks, and one whose manifest key
-    // exists but does not parse: not a commit, so it neither counts toward
-    // the floor nor survives once past the orphan grace.
     let now = chrono::Utc::now();
     let mut seeded = Vec::new();
     for n in 0..40i64 {
@@ -472,7 +448,6 @@ async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_t
         "a malformed manifest is an orphan, swept past the grace"
     );
 
-    // With only a floor, exactly the floor survives.
     let mut floor_settings = settings();
     let mut backup = floor_settings.backup();
     backup.retention = cairn_config::storage::BackupRetention {
@@ -502,10 +477,6 @@ fn git(repo: &Path, args: &[&str]) {
     cairn_vcs::jj::testing::git(repo, args);
 }
 
-/// A jj-store pass, then a second after one more commit: the second uploads
-/// only the new objects. The restore of the second matches its refs, passes
-/// fsck, and jj loads it; nothing of the git config, hooks or logs reached
-/// the bucket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
     let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
@@ -561,8 +532,6 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
         unchanged.detail
     );
 
-    // The same unchanged store, pointed at an empty destination, is backed
-    // up there rather than skipped on the strength of the old one.
     let elsewhere = MockS3::start().await;
     let (moved, _moved_cancel) = context(&orch, &elsewhere).await;
     let fresh_destination = run_pass(
@@ -652,8 +621,6 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
     );
     assert!(into.join("jj-store/.jj/repo/op_heads/heads").is_dir());
 
-    // A fresh runner with no row for the project restores it by id from the
-    // lost instance.
     let (fresh, _fresh_root) = orchestrator(Some(&bin)).await;
     let (fresh_ctx, _fresh_cancel) = context(&fresh, &s3).await;
     let reading = Arc::new(
@@ -697,8 +664,6 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
     );
 }
 
-/// The kill switch refuses a manual pass with a sentence naming it, and the
-/// summary reports what ran.
 #[tokio::test]
 async fn the_kill_switch_refuses_manual_passes_and_the_summary_reports_runs() {
     let (orch, _root) = orchestrator(None).await;

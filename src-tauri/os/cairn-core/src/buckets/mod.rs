@@ -1,19 +1,3 @@
-//! Thread-owned durable buckets (tenet 1551, cairn/9601): the service that
-//! binds paths to verified blobs under a quota, with attributed history.
-//!
-//! A bucket (`buckets`) is a named, quota'd set of paths owned by one thread.
-//! Each path is a chain of `bucket_objects` rows: the head (`superseded_by IS
-//! NULL`) is its current binding or a tombstone, and every earlier row keeps
-//! who wrote it, from which run, job, issue and commit. Bytes live in the
-//! install's dedicated `buckets/` namespace ([`store`]), inventoried by
-//! `bucket_blobs` and reached only through upload leases (`bucket_uploads`)
-//! that the orchestrator verifies before anything is bound.
-//!
-//! Every call names a [`BucketActor`] built from the caller's authenticated
-//! run or the verified desktop operator, never from arguments, and passes
-//! the one authorization call site ([`authorize`]). `docs/database.md`
-//! ("Thread buckets") is the design.
-
 mod actor;
 mod authorize;
 mod commit;
@@ -47,18 +31,12 @@ pub use transfer::{DownloadGrant, Transfer, UploadGrant};
 
 pub(crate) use store::install as install_store;
 
-/// How long an upload lease's presigned PUT lives.
 pub const PRESIGN_TTL_SECS: u64 = 900;
-/// How long after its URL expires a lease may still be committed: the PUT may
-/// finish at the URL's last second.
 pub const COMMIT_GRACE_MS: i64 = 5 * 60_000;
-/// How long an ended lease keeps shielding its sha from collection.
 pub const LEASE_GRACE_MS: i64 = 60 * 60_000;
 
-/// Why a bucket call did not do what it asked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BucketError {
-    /// The actor may not do this here, or is not an actor at all.
     #[error("{0}")]
     Refused(String),
     #[error("{0}")]
@@ -67,18 +45,14 @@ pub enum BucketError {
     NotFound(String),
     #[error("{0}")]
     Invalid(String),
-    /// The path's chain is not in the state the mutation needs.
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
     OverQuota(String),
-    /// The uploaded bytes are missing or are not what the lease declared.
     #[error("{0}")]
     Unverified(String),
-    /// Garbage collection holds the blob; the same call succeeds shortly.
     #[error("{0}")]
     Retry(String),
-    /// Storage or the database could not answer.
     #[error("{0}")]
     Unavailable(String),
 }
@@ -101,14 +75,12 @@ impl From<cairn_storage::backend::StorageError> for BucketError {
     }
 }
 
-/// The bucket service over one orchestrator and its install's store.
 pub struct BucketService<'a> {
     orch: &'a Orchestrator,
     store: Arc<BucketBlobStore>,
 }
 
 impl Orchestrator {
-    /// The bucket service, or why this install has no bucket storage.
     pub fn buckets(&self) -> Result<BucketService<'_>, BucketError> {
         let store = self.bucket_store.clone().ok_or_else(|| {
             BucketError::Unavailable(
@@ -171,7 +143,6 @@ impl Bucket {
     }
 }
 
-/// Bucket `id`, live or deleted.
 pub(crate) async fn load_bucket(db: &LocalDb, id: &str) -> Result<Bucket, BucketError> {
     let id = id.to_string();
     let found = db
@@ -226,7 +197,6 @@ pub(crate) async fn load_bucket_conn(
     }))
 }
 
-/// Bucket `id`, refused when it has been deleted.
 pub(crate) async fn load_live_bucket(db: &LocalDb, id: &str) -> Result<Bucket, BucketError> {
     let bucket = load_bucket(db, id).await?;
     if bucket.deleted_at.is_some() {
@@ -238,7 +208,6 @@ pub(crate) async fn load_live_bucket(db: &LocalDb, id: &str) -> Result<Bucket, B
     Ok(bucket)
 }
 
-/// The head of `path`'s chain in `bucket_id`: its row id, kind and size.
 pub(crate) struct Head {
     pub id: String,
     pub is_binding: bool,
@@ -267,8 +236,6 @@ pub(crate) async fn head_conn(
     }))
 }
 
-/// Live logical bytes of a bucket: the sizes of its live binding heads,
-/// counted once per path however many paths share a blob.
 pub(crate) async fn live_bytes_conn(
     conn: &TrackedConnection,
     bucket_id: &str,

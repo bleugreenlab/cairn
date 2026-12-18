@@ -1,14 +1,3 @@
-//! The `object_grant_events` rows bucket transfers leave.
-//!
-//! A bucket grant is an upload lease or a download: `issued` when the
-//! orchestrator mints it, `refused` when a mint or a commit is refused, and
-//! `served` only when the orchestrator streams the bytes itself (local
-//! installs). A direct S3 GET through a presigned URL is not observable here
-//! and leaves no `served` row. Every row is the orchestrator's own act
-//! (`first_hand`). They are written directly rather than through the object
-//! mirror's droppable queue, so an `issued` row exists for every grant the
-//! service returns.
-
 use cairn_common::identity::PrincipalRef;
 use cairn_db::turso::Value;
 use serde::Serialize;
@@ -34,16 +23,12 @@ impl EventKind {
     }
 }
 
-/// What a bucket grant is for, as `scope_json` carries it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GrantScope {
     pub bucket_id: String,
     pub bucket_uri: String,
     pub path: Option<String>,
-    /// `PUT` for a staged upload, `BIND` for a lease whose blob the bucket
-    /// already holds (nothing is transferred), `GET` for a download and
-    /// `DELETE` for a refused delete.
     pub method: &'static str,
     pub sha256: Option<String>,
     pub size: Option<u64>,
@@ -51,18 +36,14 @@ pub(crate) struct GrantScope {
 
 pub(crate) struct GrantEvent<'a> {
     pub kind: EventKind,
-    /// The upload lease's id, or a download's own id.
     pub grant_id: &'a str,
     pub principal: &'a PrincipalRef,
     pub scope: &'a GrantScope,
-    /// Unix seconds.
     pub expires_at: Option<i64>,
     pub reason: Option<&'a str>,
     pub bytes: Option<u64>,
 }
 
-/// Append `event`. A row that cannot be written is logged: the act it
-/// records has already been decided.
 pub(crate) async fn record(orch: &Orchestrator, event: GrantEvent<'_>) {
     let principal_json =
         |principal: &PrincipalRef| serde_json::to_string(principal).unwrap_or_default();

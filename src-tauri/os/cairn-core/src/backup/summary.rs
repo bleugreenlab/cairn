@@ -1,6 +1,3 @@
-//! What the backups are doing, for the settings page and
-//! `cairn storage backup status`.
-
 use cairn_db::storage::backups::{self as records, BackupOutcome, BackupRun};
 use serde::Serialize;
 
@@ -55,18 +52,14 @@ pub struct SubjectSummary {
     pub subject: String,
     pub last_ok: Option<RunSummary>,
     pub last: Option<RunSummary>,
-    /// When the scheduler next runs it; `None` is the next tick.
     pub next_due_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupSummary {
-    /// The kill switch allows passes.
     pub allowed: bool,
-    /// Settings make backups run: an S3 backend and `storage.backup.enabled`.
     pub active: bool,
-    /// Why nothing runs, when nothing does.
     pub reason: Option<String>,
     pub instance_id: Option<String>,
     pub subjects: Vec<SubjectSummary>,
@@ -74,8 +67,6 @@ pub struct BackupSummary {
     pub restores: Vec<RestoreStatus>,
 }
 
-/// The summary, from the pass records and the settings alone: no request
-/// goes to the backend.
 pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
     let db = orch.db.local.clone();
     let allowed = orch.backups.allowed();
@@ -177,8 +168,6 @@ fn when(ms: Option<i64>) -> String {
 }
 
 impl BackupSummary {
-    /// The summary as markdown: the settings page section and the CLI's
-    /// status output.
     pub fn render(&self) -> String {
         let mut out = String::new();
         if let Some(reason) = &self.reason {

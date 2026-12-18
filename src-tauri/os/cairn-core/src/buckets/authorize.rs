@@ -1,7 +1,3 @@
-//! The one place a bucket call is authorized.
-//!
-//!
-
 use cairn_common::authorization::{
     AuthorityAction, AuthorityDecision, AuthorityMutation, AuthorityRequest,
 };
@@ -13,14 +9,11 @@ use crate::orchestrator::Orchestrator;
 use super::events::{self, EventKind, GrantEvent, GrantScope};
 use super::{Bucket, BucketActor, BucketError};
 
-/// What is being authorized: the place, the action and the mutation, with
-/// the grant attempt a refusal is journaled under.
 pub(crate) struct Ask<'a> {
     pub bucket: &'a Bucket,
     pub path: &'a [String],
     pub action: AuthorityAction,
     pub mutation: Option<AuthorityMutation>,
-    /// The upload lease or download this call would mint or commit.
     pub grant_id: &'a str,
     pub scope: &'a GrantScope,
 }
@@ -114,8 +107,6 @@ async fn decide(
     let authority = actor
         .authority()
         .ok_or_else(|| BucketError::Refused("this run's authority could not be resolved".into()))?;
-    // WHY: the one-time grant a lease opened under is already spent, yet it still
-    // answers that lease's commit while unrevoked, unlapsed and matching.
     if let Some(grant_id) = held_grant {
         if let Some(grant) = authorization::get_grant(&orch.db.local, grant_id)
             .await

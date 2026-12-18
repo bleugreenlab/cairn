@@ -1,13 +1,3 @@
-//! Who a bucket call is, resolved from the caller's credentials alone.
-//!
-//! A [`BucketActor`] is built only from an authenticated agent run (its
-//! principal and appearance, its job, the issue and thread its job acts for)
-//! or from the verified desktop operator. A caller that is neither (a request
-//! naming no run, a page or service row write, an unverified local process or
-//! an outside API client) is refused, never taken for the operator. No
-//! service method accepts provenance as an argument: a binding's run, job,
-//! issue and commit are always the actor's own.
-
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 
 use crate::authorization::{self, AuthorityActor};
@@ -17,15 +7,11 @@ use cairn_core_base::run_context::{self, AuthenticatedAgent};
 
 use super::{now_ms, BucketError};
 
-/// The run behind an agent actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunAttribution {
     pub run_id: String,
     pub job_id: String,
-    /// The issue the run's job acts for, through any depth of tasks.
     pub issue_uri: Option<String>,
-    /// The thread the run acts for: its session, or a task beneath it at any
-    /// depth. `None` for an issue's run and for a service run.
     pub acting_thread_id: Option<String>,
 }
 
@@ -39,8 +25,6 @@ pub struct BucketActor {
 }
 
 impl BucketActor {
-    /// The actor behind `request`: the verified desktop operator, or the
-    /// authenticated run it carries. Everything else is refused.
     pub async fn from_request(
         orch: &Orchestrator,
         request: &McpCallbackRequest,
@@ -65,7 +49,6 @@ impl BucketActor {
         Self::from_agent(orch, &agent, authority).await
     }
 
-    /// The actor for an authenticated agent run.
     async fn from_agent(
         orch: &Orchestrator,
         agent: &AuthenticatedAgent,
@@ -78,8 +61,6 @@ impl BucketActor {
         let context = run_context::lookup_run_by_id(&db, &agent.run_id)
             .await
             .map_err(BucketError::Refused)?;
-        // A service acts under its own authority, never as its thread's
-        // session, so it does not act for the thread here.
         let service = matches!(
             context.agent_config_id.as_deref(),
             Some("service" | "action")
@@ -113,8 +94,6 @@ impl BucketActor {
         })
     }
 
-    /// The verified desktop operator behind `request`, attributed to this
-    /// installation's machine. Refused for any other caller.
     pub fn from_operator(
         orch: &Orchestrator,
         request: &McpCallbackRequest,
@@ -169,7 +148,6 @@ impl BucketActor {
         serde_json::to_string(&self.appearance).unwrap_or_default()
     }
 
-    /// What this actor is, for a refusal: its node, or the operator.
     pub(crate) fn describe(&self) -> String {
         match &self.principal {
             PrincipalRef::Agent { node, .. } => node.clone(),

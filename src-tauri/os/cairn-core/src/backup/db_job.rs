@@ -1,23 +1,3 @@
-//! The cairn.db stream: a clone of the live set under one held read,
-//! compacted and verified, then streamed up as one tar.zst object.
-//!
-//! A pass runs serially, and nothing after the clone touches the live
-//! database:
-//!
-//! 1. Refuse when the volume cannot clone, or lacks room for the compacted
-//!    copy (its live-page estimate times 1.25, plus `minFreeBytes`). There is
-//!    no unchanged-source skip: every pass records itself in this same
-//!    database, so the set a pass sees has always changed since the last
-//!    one, and its interval is what bounds its cost.
-//! 2. Clone the set (`LocalDb::clone_snapshot`, 30 s deadline, no byte-copy
-//!    fallback).
-//! 3. Compact the clone (`reclaim::copy_compacted`) and verify the copy
-//!    against it (`reclaim::verify`) on a thread of their own, with the memory
-//!    cap set 2 GiB above the process's footprint when the copy starts.
-//! 4. Tar and compress the compacted set into one upload, then check the
-//!    stored length.
-//! 5. Commit the manifest and read it back; only then prune.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,30 +20,23 @@ use super::{
 };
 use cairn_core_base::storage::{db_set_paths, LocalDb, RowExt, TURSO_MIGRATIONS};
 
-/// How long the capture may hold its read.
 pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(30);
-/// Headroom the compaction may use above the process's footprint at its start.
 pub const COMPACT_MEMORY_HEADROOM: u64 = 2 << 30;
-/// The tar's object name within a snapshot.
 const OBJECT_NAME: &str = "cairn-db.tar.zst";
-/// The set's member names inside the tar.
 const SET_NAME: &str = "cairn.db";
 
 pub struct DbJob;
 
-/// A failed pass, with the short reason the status shows first.
 fn failed(reason: &str, detail: impl std::fmt::Display) -> RunFinish {
     let mut finish = RunFinish::new(BackupOutcome::Failed);
     finish.detail = Some(format!("{reason}: {detail}"));
     finish
 }
 
-/// Where this runner writes and prunes its snapshots.
 pub(crate) fn snapshots_prefix(ctx: &JobContext) -> String {
     format!("{}backups/db/{}/", ctx.prefix, ctx.instance_id)
 }
 
-/// Where listings and restores read: the source instance's snapshots.
 fn source_prefix(ctx: &JobContext) -> String {
     format!("{}backups/db/{}/", ctx.prefix, ctx.source_instance)
 }
@@ -88,7 +61,6 @@ async fn scalar(db: &LocalDb, sql: &'static str) -> Result<i64, String> {
         .map_err(|error| format!("{sql}: {error}"))
 }
 
-/// Bytes the live pages take: what the compacted copy will need.
 async fn live_estimate(db: &LocalDb) -> Result<u64, String> {
     let pages = scalar(db, "PRAGMA page_count").await?;
     let free = scalar(db, "PRAGMA freelist_count").await?;
@@ -96,8 +68,6 @@ async fn live_estimate(db: &LocalDb) -> Result<u64, String> {
     Ok((pages.saturating_sub(free).max(0) as u64).saturating_mul(size.max(0) as u64))
 }
 
-/// Run `make` to completion on a thread of its own with its own runtime, so a
-/// copy that takes hours holds no worker of the shared runtime.
 async fn on_own_thread<T, F, Fut>(name: &str, make: F) -> Result<T, String>
 where
     T: Send + 'static,
@@ -120,7 +90,6 @@ where
         .map_err(|_| "the backup thread ended without an answer".to_string())?
 }
 
-/// The compacted copy and what its verification found.
 struct Compacted {
     source_set_bytes: u64,
     verify: DbVerifySummary,
@@ -168,8 +137,6 @@ async fn compact_and_verify(clone: PathBuf, out: PathBuf) -> Result<Compacted, S
         digest.update(table.dest_rows.to_le_bytes());
         rows += table.dest_rows;
     }
-    // The verification opened the copy; fold whatever that left in its log so
-    // the set uploaded is one main file.
     let store = open_store(&out).await?;
     let head = migration_head(&store).await?;
     let fold = store
@@ -197,8 +164,6 @@ async fn compact_and_verify(clone: PathBuf, out: PathBuf) -> Result<Compacted, S
 
 impl DbJob {
     async fn pass(&self, ctx: &JobContext) -> RunFinish {
-        // Nothing but this backup's own bookkeeping has written since the
-        // last committed snapshot in this process: there is nothing new.
         if ctx.orch.backups.db_unchanged(&ctx.db) {
             let mut finish = RunFinish::new(BackupOutcome::Skipped);
             finish.detail = Some("unchanged since the last snapshot".into());
@@ -207,7 +172,6 @@ impl DbJob {
         let db_path = ctx.db.path().to_path_buf();
         let now = Utc::now();
         let snapshot = SnapshotId::mint(now);
-        // Beside the database, so the clone is on its volume.
         let staging = db_path
             .parent()
             .unwrap_or(Path::new("."))
@@ -269,7 +233,6 @@ impl DbJob {
             Err(error) => return failed("insufficient-space", error),
         }
 
-        // The capture: the only step that touches the live database.
         let clone = staging.join("clone").join(SET_NAME);
         let captured_at = Utc::now();
         let report = match ctx.db.clone_snapshot(&clone, CAPTURE_DEADLINE).await {
@@ -394,7 +357,6 @@ impl DbJob {
         finish.compressed_bytes = Some(stream.compressed_bytes as i64);
         finish.uploaded_bytes = Some(stream.compressed_bytes as i64);
         finish.lock_held_ms = Some(lock_held_ms);
-        // Committed and read back: only now may this pass prune.
         match prune(ctx, now).await {
             Ok(pruned) => finish.pruned = Some(pruned),
             Err(error) => finish.detail = Some(format!("committed; retention failed: {error}")),
@@ -413,7 +375,6 @@ pub(crate) async fn prune(ctx: &JobContext, now: chrono::DateTime<Utc>) -> Resul
     Ok(pruned.count())
 }
 
-/// A committed snapshot's manifest, from the source instance.
 async fn read_manifest(ctx: &JobContext, snapshot: &SnapshotId) -> Result<DbManifest, String> {
     let key = key_in(ctx, &ctx.source_instance, snapshot, manifest::MANIFEST_NAME)?;
     let manifest = manifest::read::<DbManifest>(ctx.backend.as_ref(), &key)
@@ -439,7 +400,6 @@ fn expected(manifest: &DbManifest) -> Expected {
     }
 }
 
-/// The tables a restore report counts, where they exist.
 const COUNTED_TABLES: &[&str] = &[
     "projects",
     "issues",
@@ -450,9 +410,6 @@ const COUNTED_TABLES: &[&str] = &[
     "events",
 ];
 
-/// Open a restored set and check it: the engine's integrity check, that this
-/// build can open it, and that its migration head is the manifest's. Returns
-/// the main tables' row counts.
 pub(crate) async fn verify_restored(
     path: &Path,
     quick: bool,
@@ -511,7 +468,6 @@ pub(crate) async fn verify_restored(
     Ok(counts)
 }
 
-/// The steps that put a restored set in place of the live one.
 fn swap_instructions(into: &Path, live: &Path) -> String {
     let live_dir = live
         .parent()
@@ -562,8 +518,6 @@ impl BackupJob for DbJob {
             .map_err(backup_error)?;
         let mut out = Vec::new();
         for snapshot in snapshots.iter().rev().filter(|snapshot| snapshot.committed) {
-            // A manifest that does not parse as this snapshot's commit is
-            // not a snapshot.
             let Ok(manifest) = read_manifest(ctx, &snapshot.id).await else {
                 continue;
             };
@@ -596,7 +550,6 @@ impl BackupJob for DbJob {
             ctx.backend.as_ref(),
             &manifest.object_key,
             expected(&manifest),
-            // Walk the tar so a truncated archive fails here too.
             |input| pipeline::walk_tar(input),
         )
         .await

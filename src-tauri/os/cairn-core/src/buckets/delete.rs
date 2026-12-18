@@ -1,11 +1,3 @@
-//! Deleting a path (a tombstone) and deleting a bucket.
-//!
-//! Neither touches bytes. A path's delete is a tombstone row that supersedes
-//! its live binding and carries the deleter's principal and appearance in
-//! the creator columns, so every act on a path leaves an attributed row. A
-//! bucket's delete marks the bucket deleted and leaves every binding in
-//! place; GC reaps the blobs once their retention runs out from the delete.
-
 use cairn_common::authorization::{AuthorityAction, AuthorityMutation};
 use cairn_common::buckets::BucketPath;
 
@@ -17,7 +9,6 @@ use super::{
 };
 
 impl BucketService<'_> {
-    /// Tombstone the live binding at `path`. Returns the tombstone's id.
     pub async fn delete_path(
         &self,
         actor: &BucketActor,
@@ -119,8 +110,6 @@ impl BucketService<'_> {
         }
     }
 
-    /// Delete bucket `bucket_id`: it takes no more writes and frees its name,
-    /// and its bindings stay as history.
     pub async fn delete_bucket(
         &self,
         actor: &BucketActor,

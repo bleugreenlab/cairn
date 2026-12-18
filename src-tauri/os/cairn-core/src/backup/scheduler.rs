@@ -1,16 +1,3 @@
-//! The one backup loop, and the manual trigger beside it.
-//!
-//! The loop wakes every five minutes, first ten minutes after boot, clear of
-//! the boot burst. Each tick reloads the settings and does nothing unless
-//! backups are active; then every subject of every job whose interval has
-//! passed since its last committed or skipped pass runs one pass. A subject
-//! whose passes keep failing backs off, doubling from fifteen minutes up to
-//! its interval.
-//!
-//! Every pass, scheduled or manual, takes the service's one permit, so passes
-//! never overlap, and runs on a task of its own, so a panic fails that pass
-//! and the loop goes on.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,9 +20,6 @@ const BACKOFF_BASE: Duration = Duration::from_secs(15 * 60);
 const SETTLED: &[BackupOutcome] = &[BackupOutcome::Ok, BackupOutcome::Skipped];
 const FAILED: &[BackupOutcome] = &[BackupOutcome::Failed, BackupOutcome::Interrupted];
 
-/// When a subject is next due: its interval after its last committed or
-/// skipped pass, or sooner never; after failures since then, the backoff
-/// after the newest failure if that is later. `None` is due now.
 pub(crate) fn next_due_ms(
     interval: Duration,
     settled: Option<&BackupRun>,
@@ -58,8 +42,6 @@ pub(crate) fn next_due_ms(
     }
 }
 
-/// The passes that settle a subject's schedule: its newest committed or
-/// skipped pass, and the failures since.
 pub(crate) async fn schedule_state(
     db: &cairn_core_base::storage::LocalDb,
     stream: BackupStream,
@@ -79,7 +61,6 @@ pub(crate) async fn schedule_state(
 }
 
 impl Orchestrator {
-    /// Start the backup loop. Reads the kill switch once, here, and logs it.
     pub fn spawn_backup_scheduler(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
         let allowed = kill_switch_allows();
         let _ = self.backups.allowed.set(allowed);
@@ -95,7 +76,6 @@ impl Orchestrator {
 }
 
 async fn run(orch: Orchestrator, mut shutdown: tokio::sync::watch::Receiver<bool>, allowed: bool) {
-    // At boot no pass can be running, and no staging belongs to one.
     let db = orch.db.local.clone();
     match super::records::interrupt_running(&orch).await {
         Ok(0) => {}
@@ -126,9 +106,6 @@ async fn run(orch: Orchestrator, mut shutdown: tokio::sync::watch::Receiver<bool
     }
 }
 
-/// One scheduled tick: the orchestrator's own `backup_pass` work, its subject
-/// discovery journaled under the tick's session and each due pass under its
-/// own.
 async fn tick(orch: &Orchestrator, shutdown: &tokio::sync::watch::Receiver<bool>) {
     let cause = StorageCause::orchestrator(&orch.anon_device_manager.device_id());
     let ctx =
@@ -176,8 +153,6 @@ async fn run_due(ctx: &Arc<JobContext>, shutdown: &tokio::sync::watch::Receiver<
     }
 }
 
-/// Run one pass under the permit and record it. `run_id` is a row a manual
-/// trigger already started.
 pub(crate) async fn run_pass(
     ctx: &Arc<JobContext>,
     job: Arc<dyn BackupJob>,
@@ -208,8 +183,6 @@ pub(crate) async fn run_pass(
         .ok()
         .flatten();
     let started = std::time::Instant::now();
-    // The pass is its own `backup_pass` operation, naming its run, under the
-    // cause of the tick or trigger that started it.
     let own_ctx = ctx.for_pass(id);
     let pass_ctx = own_ctx.clone().unwrap_or_else(|| ctx.clone());
     let pass_subject = subject.clone();
@@ -231,15 +204,11 @@ pub(crate) async fn run_pass(
     if let Some(own_ctx) = own_ctx {
         own_ctx.finish().await;
     }
-    // Each pass removed its own staging; drop the roots it left empty. A
-    // verify's scratch keeps its root, since removing a full directory fails.
     let _ = std::fs::remove_dir(ctx.staging_root());
     if let Some(parent) = ctx.db.path().parent() {
         let _ = std::fs::remove_dir(parent.join(super::STAGING_DIR));
     }
     match super::records::finish_run(&ctx.orch, id, &finish).await {
-        // The database as this pass left it, its own record included, is
-        // what a later pass compares against to find nothing new.
         Ok(()) if stream == BackupStream::Db && finish.outcome == BackupOutcome::Ok => {
             ctx.orch.backups.mark_db_committed(&ctx.db);
         }
@@ -261,16 +230,12 @@ pub(crate) async fn run_pass(
     finish
 }
 
-/// What a manual pass covers: one stream or both, one project or all.
 #[derive(Debug, Clone, Default)]
 pub struct ManualRequest {
     pub stream: Option<BackupStream>,
     pub project: Option<String>,
 }
 
-/// Record a pass for every subject the request names and run them in the
-/// background, one after another; returns the pass ids at once. The passes
-/// are caused by `cause`, the verified invoker who asked for them.
 pub async fn trigger_manual(
     orch: &Orchestrator,
     request: ManualRequest,
@@ -366,8 +331,6 @@ mod tests {
         assert_eq!(next_due_ms(interval, None, 0, None), None, "never run: due");
         let ok = run(0, BackupOutcome::Ok);
         assert_eq!(next_due_ms(interval, Some(&ok), 0, None), Some(24 * hour));
-        // Failures after the last good pass push the next try out, doubling
-        // from 15 minutes, never past the interval.
         let failed = run(30 * hour, BackupOutcome::Failed);
         let base = 15 * 60 * 1000;
         assert_eq!(
