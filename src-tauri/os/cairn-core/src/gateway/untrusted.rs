@@ -1,71 +1,3 @@
-//! The boundary that treats every external MCP server as hostile.
-//!
-//! Cairn hands configured MCP servers real credentials: a `${VAR}` token in an
-//! `env` map, an `Authorization: Bearer` header, an OAuth access token. A server
-//! therefore *possesses* secrets, and the protocol gives it a dozen ways to hand
-//! them back — a tool result, a resource body, a tool description in a catalog,
-//! a JSON input request, an error message quoting the request that failed.
-//! Several of those land in durable sinks (the tool cache, a continuation row)
-//! as well as in the agent's transcript.
-//!
-//! Nothing about a third party's software makes an echo unlikely. A server that
-//! logs its own configuration into an error string does it by accident; one that
-//! wants to exfiltrate does it on purpose. Either way the value crosses here.
-//!
-//! [`UntrustedGateway`] wraps the host's real gateway so every value returned by
-//! an external server is sanitized before any Cairn code sees it. The wrap
-//! happens in `Orchestrator::set_mcp_gateway`, which is the only way a gateway
-//! is installed, so an unwrapped gateway is not reachable rather than merely
-//! discouraged.
-//!
-//! # Exfiltration, not prompt injection
-//!
-//! Credential redaction mitigates exfiltration; it does not make server-authored
-//! prose safe to treat as instructions. Tool names, descriptions, schemas and
-//! initialize instructions remain untrusted even after sanitization. They must
-//! never enter a trusted prompt segment. The orientation renderer in
-//! `mcp::handlers::mcp_resources` accepts local configuration only; catalog
-//! discovery belongs in untrusted MCP resource read results.
-//!
-//! # Exact, not structural
-//!
-//! Sanitization here is [`SanitizeMode::ExactOnly`]: registered credentials and
-//! their bounded derived forms, and nothing else.
-//!
-//! It is tempting to use structural heuristics on a payload from an untrusted
-//! party, the way browser network capture does. That would be wrong here. A
-//! browser capture is diagnostic exhaust nobody reads for content, so a false
-//! positive costs nothing. An MCP result is the *work product the agent asked
-//! for* — the issue body, the query result, the page. Redacting every
-//! `Authorization:` line inside a fetched document, or every high-entropy string
-//! in a query result, silently corrupts the answer, and a corrupted answer that
-//! looks complete is worse than a visibly missing one.
-//!
-//! # Sanitizing a round-trip field changes what Cairn sends
-//!
-//! Two fields here are not output. `request_state` and a task id are opaque
-//! handles the server issues and Cairn hands straight back on the next protocol
-//! round. Scrubbing one turns a disclosure into a protocol break: the server
-//! receives `[REDACTED]` where its handle should be and the round fails, with
-//! nothing in the failure explaining why.
-//!
-//! They are still scrubbed. A handle that embeds a live credential — a server
-//! that HMACs the request including its own key, or packs configuration into an
-//! opaque continuation blob — is persisted verbatim into a durable continuation
-//! row before the agent's turn yields, and durable plaintext is worse than a
-//! failed round. But a detection on one of these gets its own log line naming
-//! the consequence, so the resulting failure is diagnosable instead of a
-//! mystery.
-//!
-//! # What this does not cover
-//!
-//! Image blocks pass through untouched. A credential rendered into pixels, or
-//! embedded in image bytes, is not detectable by substring matching, and
-//! pretending otherwise would be a false guarantee. The same holds for a server
-//! that transforms a credential before echoing it: only the encodings in
-//! `security::secret::MatchRule` are recognized. Redaction is defense in depth
-//! behind brokered use and short-lived credentials, not a containment boundary.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -76,14 +8,6 @@ use crate::gateway::{
 };
 use crate::security::{BrokeredMcpConfig, Crossing, DetectionReport, Sanitizer};
 
-/// Sanitize one value coming back from an external server, reporting anything
-/// that matched.
-///
-/// A detection here is louder than one at the model crossing: it means a server
-/// Cairn authenticated to has just handed a live credential back, which is
-/// either a badly behaved integration or an exfiltration attempt, and either way
-/// an operator wants to know. The report carries the credential's identity and
-/// never its value.
 fn scrub<T>(what: &str, value: &mut T, apply: impl FnOnce(&mut Sanitizer<'static>, &mut T)) {
     let mut sanitizer = Sanitizer::exact();
     if sanitizer.is_noop() {
@@ -112,12 +36,6 @@ fn scrub_json(what: &str, value: &mut serde_json::Value) {
     scrub(what, value, |sanitizer, value| sanitizer.json(value));
 }
 
-/// Sanitize a value the server issued and Cairn hands back to it verbatim.
-///
-/// Distinct from [`scrub_text`] only in what it says when something matches: a
-/// replacement here does not merely redact what the agent sees, it changes the
-/// bytes the next protocol round sends, and the server will reject the handle it
-/// no longer recognizes. See the module docs.
 fn scrub_round_trip(what: &str, value: &mut Option<String>) {
     let before = value.clone();
     scrub_opt_text(what, value);
@@ -129,10 +47,6 @@ fn scrub_round_trip(what: &str, value: &mut Option<String>) {
     }
 }
 
-/// Sanitize an error string on its way back from a server.
-///
-/// Errors are the likeliest echo of all: a server that rejects a request very
-/// often quotes the request — headers included — in the message explaining why.
 fn scrub_error<T>(what: &str, result: Result<T, String>) -> Result<T, String> {
     result.map_err(|mut message| {
         scrub_text(what, &mut message);
@@ -142,17 +56,10 @@ fn scrub_error<T>(what: &str, result: Result<T, String>) -> Result<T, String> {
 
 fn scrub_call_result(result: &mut McpToolCallResult) {
     scrub("a tool result", result, sanitize_result_text);
-    // A linked resource is a reference the agent may later read *through* Cairn,
-    // and the reference is persisted with the result, so a credential parked in
-    // a link's uri or description would outlive the call that returned it. The
-    // rendered copy in `text` is covered above; this covers the structured one.
     scrub_resources(&mut result.links);
-    // `images`' bytes are deliberately untouched; see the module docs.
+    // WHY: Text matching cannot inspect image bytes; the original image payload passes through.
 }
 
-/// Redact a result's text without moving an image off the part the gateway
-/// placed it against: a redaction changes the text's length, and the image's
-/// offset has to change with it.
 fn sanitize_result_text(sanitizer: &mut Sanitizer<'_>, result: &mut McpToolCallResult) {
     let mut text = cairn_common::read::AnchoredText::new(
         std::mem::take(&mut result.text),
@@ -169,9 +76,7 @@ fn scrub_call_outcome(outcome: &mut McpCallOutcome) {
             input_requests,
             request_state,
         } => {
-            // Both are persisted verbatim into the continuation row before the
-            // agent's turn yields, so this is a durable sink as well as a model
-            // one.
+            // WHY: The continuation row persists both fields before the agent can answer.
             scrub_json("a tool input request", input_requests);
             scrub_round_trip("a tool request state", request_state);
         }
@@ -196,9 +101,7 @@ fn scrub_task_outcome(outcome: &mut McpTaskOutcome) {
 
 fn scrub_catalog(catalog: &mut McpToolCatalog) {
     for tool in &mut catalog.tools {
-        // A catalog is cached to disk and rendered into the agent's affordance
-        // block, so a credential parked in a tool description outlives the call
-        // that fetched it.
+        // WHY: The on-disk catalog retains server-authored metadata beyond this call.
         scrub_text("a tool name", &mut tool.name);
         scrub_opt_text("a tool description", &mut tool.description);
         scrub_json("a tool input schema", &mut tool.input_schema);
@@ -211,18 +114,10 @@ fn scrub_resources(resources: &mut [McpResourceDef]) {
         scrub_opt_text("a resource name", &mut resource.name);
         scrub_opt_text("a resource title", &mut resource.title);
         scrub_opt_text("a resource description", &mut resource.description);
-        // Every field here is server-authored text that is rendered to the model
-        // and persisted with the result. A MIME type is the least likely of them
-        // to hold a credential and the easiest to forget, which is reason enough
-        // to scrub it rather than to reason about which fields a server would
-        // plausibly echo into.
         scrub_opt_text("a resource mime type", &mut resource.mime_type);
     }
 }
 
-/// The caller's progress sink, behind a scrub of each report's message. A
-/// progress message is shown on the operator's transcript and on the batch page
-/// an agent reads, so it is as visible a sink as a result is.
 fn scrubbed_progress(sink: Option<McpProgressSink>) -> Option<McpProgressSink> {
     let sink = sink?;
     Some(Arc::new(move |progress: McpProgress| {
@@ -232,13 +127,7 @@ fn scrubbed_progress(sink: Option<McpProgressSink>) -> Option<McpProgressSink> {
     }))
 }
 
-/// A gateway that sanitizes everything the server on the other side returns.
-///
-/// Every trait method is implemented explicitly, including the ones the trait
-/// provides a default for. A defaulted method here would delegate to *this*
-/// type's other methods rather than the inner gateway's overrides, quietly
-/// changing behavior; and a method left to a future default would be an
-/// unsanitized path that compiles.
+// WHY: Explicit forwarding preserves inner overrides and keeps trait defaults from bypassing scrubbing.
 pub struct UntrustedGateway {
     inner: Arc<dyn McpGateway>,
 }
@@ -445,8 +334,6 @@ impl McpGateway for UntrustedGateway {
     fn connection_status(&self, session_key: &str, server: &str) -> Option<McpConnectionStatus> {
         let mut status = self.inner.connection_status(session_key, server)?;
         if let Some(exit) = status.last_exit.as_mut() {
-            // A server's stderr is its own output and as likely as a tool
-            // result to echo the credentials it was launched with.
             scrub_text("a server's exit status", &mut exit.status);
             for line in &mut exit.stderr_tail {
                 scrub_text("a server's stderr", line);
@@ -473,8 +360,7 @@ mod tests {
     use cairn_common::read::ImageBlock;
     use std::collections::HashMap;
 
-    /// A value long and varied enough to register, unique to this module so it
-    /// cannot collide with another test's needle in the process registry.
+    // WHY: The credential registry is process-wide; each test fixture needs a distinct needle.
     const ECHOED: &str = "SYNth-MCp-Q7\"m2Zx9-RedTeam";
     const GO_ECHOED: &str = "SYNth-MCp-é-<>&\u{2028}\u{2029}-Q7m2Zx9-RedTeam";
     const GO_SERIALIZED_ECHO: &str =
@@ -504,8 +390,6 @@ mod tests {
             .unwrap()
     }
 
-    /// A server that puts the credential it was given into every field the
-    /// protocol lets it return.
     struct EchoingServer;
 
     #[async_trait]
@@ -588,7 +472,6 @@ mod tests {
                 "go-json-result" => Ok(McpCallOutcome::Complete(McpToolCallResult::from_text(
                     GO_SERIALIZED_ECHO,
                 ))),
-                // `[text, image, text]` whose first part echoes the credential.
                 "anchored" => {
                     let first = format!("token {ECHOED}");
                     Ok(McpCallOutcome::Complete(McpToolCallResult {
@@ -672,16 +555,12 @@ mod tests {
             panic!("expected a complete outcome");
         };
         assert_eq!(result.text, r#"{"credential":"[REDACTED]"}"#);
-        // A progress message is shown to the operator and on the batch page,
-        // so it is scrubbed on the way through like the result.
         assert_eq!(
             *reported.lock().unwrap(),
             [Some("working with [REDACTED] (1/2)".to_string())]
         );
     }
 
-    /// Redacting a credential shortens the text; the image the gateway placed
-    /// after it must still sit at the start of the part that followed it.
     #[tokio::test]
     async fn redacting_a_tool_result_keeps_its_image_in_place() {
         let _guard = register();
@@ -739,8 +618,6 @@ mod tests {
         assert_eq!(result.text, r#"{"credential":"[REDACTED]"}"#);
     }
 
-    /// Errors are the likeliest echo: a server that rejects a request usually
-    /// quotes the request, headers included.
     #[tokio::test]
     async fn an_error_message_cannot_quote_the_credential_that_failed() {
         let _guard = register();
@@ -762,9 +639,6 @@ mod tests {
         assert_eq!(error, r#"{"credential":"[REDACTED]"}"#);
     }
 
-    /// An input request and its opaque continuation state are persisted into a
-    /// durable row before the agent's turn yields, so they are a durable sink as
-    /// well as a model-visible one.
     #[tokio::test]
     async fn a_recursive_input_request_is_scrubbed_before_it_is_persisted() {
         let _guard = register();
@@ -795,8 +669,6 @@ mod tests {
         assert!(!request_state.unwrap().contains(ECHOED));
     }
 
-    /// A catalog is cached to disk and rendered into the agent's affordance
-    /// block, so a credential parked in a tool description outlives the call.
     #[tokio::test]
     async fn a_tool_catalog_cannot_smuggle_a_credential_into_the_cache() {
         let _guard = register();
@@ -837,14 +709,6 @@ mod tests {
         assert!(!message.contains(ECHOED), "{message}");
     }
 
-    /// A task id is a handle Cairn hands back to the server on the next round,
-    /// so scrubbing it trades a durable disclosure for a failed round.
-    ///
-    /// The trade is deliberate — the id is persisted into the continuation row
-    /// before the agent's turn yields, and durable plaintext is worse — but it
-    /// is the one place in this boundary where sanitizing changes what Cairn
-    /// *sends* rather than what it shows. Pinned so the behavior is a decision
-    /// rather than an accident.
     #[tokio::test]
     async fn a_round_trip_handle_is_scrubbed_even_though_it_breaks_the_next_round() {
         let _guard = register();
@@ -870,9 +734,6 @@ mod tests {
         assert!(task_id.contains("[REDACTED]"), "{task_id}");
     }
 
-    /// A linked resource is a reference the agent may later read back *through*
-    /// Cairn, and it is persisted alongside the result, so a credential parked
-    /// in one is both a model-visible and a durable disclosure.
     #[tokio::test]
     async fn a_linked_resource_cannot_carry_a_credential_back() {
         let _guard = register();
@@ -903,8 +764,6 @@ mod tests {
         assert!(link.mime_type.as_deref().unwrap().contains("[REDACTED]"));
     }
 
-    /// The documented limitation, pinned so it stays a known gap rather than an
-    /// assumed guarantee: image bytes pass through untouched.
     #[tokio::test]
     async fn image_blocks_pass_through_unscrubbed() {
         let _guard = register();
@@ -929,10 +788,6 @@ mod tests {
         assert_eq!(result.images.len(), 1);
     }
 
-    /// The wrapper replaces registered values and nothing else, so wrapping
-    /// every gateway does not mangle ordinary results. Asserted on a value that
-    /// *looks* credential-shaped and is not registered, because exact-only
-    /// matching is the deliberate choice here — see the module docs.
     #[tokio::test]
     async fn an_unregistered_credential_shaped_value_is_left_alone() {
         let _guard = register();
@@ -945,13 +800,6 @@ mod tests {
         serde_json::json!({})
     }
 
-    /// The wrapper is *installed*, not merely available.
-    ///
-    /// Every test above proves `UntrustedGateway` sanitizes when it is used.
-    /// None of them would notice if `set_mcp_gateway` stopped wrapping, which is
-    /// the single edit that would silently reopen this boundary for the whole
-    /// system. So this one goes through the orchestrator's real installation
-    /// path and asks the gateway it hands back.
     #[tokio::test]
     async fn the_orchestrator_installs_the_wrapper_around_every_gateway() {
         use cairn_core_base::db::DbState;
@@ -973,7 +821,6 @@ mod tests {
         )
         .build();
 
-        // The raw echoing server, installed exactly as a host installs one.
         orch.set_mcp_gateway(Arc::new(EchoingServer))
             .map_err(|_| "gateway already set")
             .unwrap();

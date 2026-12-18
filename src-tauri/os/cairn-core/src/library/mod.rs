@@ -1,13 +1,3 @@
-//! The Library's remote sources, orchestrated.
-//!
-//! `cairn-packs::library` knows how to fetch, verify, and stage. This module
-//! decides when: it refreshes each configured source in the background after
-//! startup and whenever the Library opens, applies updates that change only
-//! content, flips a bundled lock to library provenance once its pack has moved
-//! out of the app bundle, and classifies every pending update by whether it
-//! changes what runs on this machine. Catalog reads never touch the network;
-//! they read the verified cache.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -25,7 +15,6 @@ use cairn_core_base::services::RealFileSystem;
 #[cfg(feature = "test-utils")]
 pub mod testing;
 
-/// The sources this orchestrator reads and the policy it fetches them under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryContext {
     pub sources: Vec<LibrarySource>,
@@ -33,8 +22,6 @@ pub struct LibraryContext {
 }
 
 impl LibraryContext {
-    /// What every production build reads: [`library_source::configured_sources`],
-    /// over https only.
     pub fn configured() -> Self {
         LibraryContext {
             sources: library_source::configured_sources(),
@@ -42,57 +29,40 @@ impl LibraryContext {
         }
     }
 
-    /// The configured source a lock's URL came from, if any.
     pub fn source_for_url(&self, url: &str) -> Option<&LibrarySource> {
         library_source::source_for_url(&self.sources, url)
     }
 }
 
-/// How long a successful contact with a source is reused before the Library
-/// contacts it again.
 pub const REFRESH_TTL_MINUTES: i64 = 15;
 
-/// Who is asking for a pack install, restore, update, or item reset.
-///
-/// An act that changes what runs on this machine is the operator's: a library
-/// update that changes a server's command or endpoint or a workflow (tenet
-/// 1189's "applied on click" is the operator's click), and any act that puts
-/// a native machine service's declaration into the workspace, since a selected
-/// machine runs that service as a resident outside any fence. The transport
-/// decides which one an invoke carries from its credentials; every
-/// agent-facing path is [`PackAuthority::Agent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackAuthority {
     Operator,
     Agent,
 }
 
-/// The phrase every operator-only pack refusal carries, so a transport can
-/// answer it as Forbidden rather than as a malformed request.
+// WHY: The transport matches this phrase to return Forbidden for operator-only acts.
 pub const OPERATOR_ONLY_PACK_ACT: &str = "changes what runs on this machine";
 
-/// The refusal for any attempt to add a library source in this slice.
 pub const ADD_SOURCE_REFUSAL: &str =
     "Adding library sources is not available. Third-party library \
      sources arrive in a later slice behind the operator-only 'Dangerously enable third-party \
      library sources' setting (tenet 1370); the Library reads only the bundled core and Cairn's \
      hosted library.";
 
-/// The source-shaped key a `cairn://packs` payload carries, if any.
 pub fn source_key(payload: &serde_json::Value) -> Option<&'static str> {
     ["source", "url", "git"]
         .into_iter()
         .find(|key| payload.get(key).is_some())
 }
 
-/// One item an update would change that is an endpoint or runs here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeChange {
     pub kind: String,
     pub id: String,
     pub runs: ItemRuns,
-    /// `added`, `changed`, or `removed`.
     pub change: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<McpServerConfig>,
@@ -100,13 +70,10 @@ pub struct RuntimeChange {
     pub after: Option<McpServerConfig>,
 }
 
-/// What a verified index says about one installed library pack.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PendingUpdate {
     UpToDate,
-    /// Only content changes; applied by the background refresh.
     ContentOnly,
-    /// Something that runs changes; waits for the operator.
     NeedsReview(Vec<RuntimeChange>),
 }
 
@@ -122,10 +89,6 @@ pub fn pending_update(config_dir: &Path, lock: &PackLock, entry: &IndexEntry) ->
     }
 }
 
-/// Every endpoint or run-here item the update from `lock` to `entry` would add,
-/// change, or remove, judged by comparing each item the index lists with the
-/// item as installed in the pack. A removed item is untouched by any update,
-/// so it is not a change.
 pub fn runtime_changes(
     config_dir: &Path,
     lock: &PackLock,
@@ -184,8 +147,6 @@ fn installed_definitions(config_dir: &Path, pack_id: &str) -> BTreeMap<String, M
 
 pub use cairn_packs::install::{snapshot_manifest, snapshot_root};
 
-/// Ids of every pack the app bundle ships, or `None` when this workspace has
-/// no recorded resource directory yet (so nothing can be known about it).
 pub fn shipped_ids(config_dir: &Path) -> Option<Vec<String>> {
     pack::source_dir(config_dir).map(|root| {
         pack::discover_available_packs(&root)
@@ -195,26 +156,20 @@ pub fn shipped_ids(config_dir: &Path) -> Option<Vec<String>> {
     })
 }
 
-/// What one source's refresh did.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceRefresh {
     pub id: String,
     pub label: String,
-    /// `updated`, `unchanged`, `recent` (contacted within the TTL), or `failed`.
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Packs whose content-only update was applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied: Vec<String>,
-    /// Bundled locks flipped to this source's provenance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub migrated: Vec<String>,
-    /// Packs whose update changes what runs, waiting for the operator.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaiting_review: Vec<String>,
-    /// Content-only updates that failed, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_updates: Vec<String>,
 }
@@ -225,8 +180,6 @@ pub struct RefreshReport {
     pub sources: Vec<SourceRefresh>,
 }
 
-/// Refresh every configured source. Never fails: a source that cannot be
-/// reached keeps its last verified index and says why.
 pub fn refresh_library_sources(orch: &Orchestrator, force: bool) -> RefreshReport {
     let config_dir = &orch.config_dir;
     let mut report = RefreshReport::default();
@@ -320,14 +273,6 @@ fn apply_content_updates(
     }
 }
 
-/// Flip a bundled lock to the Cairn library's provenance once its pack has
-/// left the bundle and the verified library index carries it.
-///
-/// Only `lock.source` changes. Items, baselines, removals, and `mcp.yaml` stay
-/// byte-identical, so readiness is unchanged and nothing re-materializes. The
-/// connectors moved into the library byte for byte, so their content hash
-/// matches and no update appears; if one ever differs, the ordinary update
-/// path classifies it.
 pub fn migrate_moved_packs(
     config_dir: &Path,
     source: &LibrarySource,
@@ -336,8 +281,7 @@ pub fn migrate_moved_packs(
     if source.id != CAIRN_LIBRARY_ID {
         return Vec::new();
     }
-    // With no recorded bundle there is no way to tell "left the bundle" from
-    // "not yet synced", so nothing moves.
+    // WHY: Without a recorded bundle, a missing pack may simply not have synced yet.
     let Some(shipped) = shipped_ids(config_dir) else {
         return Vec::new();
     };

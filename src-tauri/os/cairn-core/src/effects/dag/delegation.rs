@@ -19,8 +19,6 @@ mod tests {
         db
     }
 
-    /// A packet delegating `title` from `parent_job_id`, materialized onto
-    /// `node_id`.
     fn packet(id: &str, parent_job_id: &str, title: &str, node_id: &str) -> DelegatedWorkPacket {
         DelegatedWorkPacket {
             id: id.into(),
@@ -138,10 +136,6 @@ mod tests {
         assert_eq!(coordinate.3.as_deref(), Some("main"));
     }
 
-    /// A task that delegates its own task. Nesting needs no special case, but it
-    /// only works because a task now carries a branch of its own: while
-    /// delegated jobs were left branchless, every nested delegation was refused
-    /// or started from base.
     #[tokio::test]
     async fn a_nested_delegation_carries_the_same_branch_one_level_down() {
         let db = test_db().await;
@@ -168,8 +162,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // The child is now itself a delegating parent. Its branch is what its own
-        // task must inherit.
         reparent_delegated_jobs(
             &db,
             vec![(
@@ -194,15 +186,6 @@ mod tests {
         );
     }
 
-    // ---- The delegation edge's coordinate --------------------------------
-    //
-    // Three steps decide where a delegated task starts: expansion emits the
-    // node's branch mode, `resolve_node_behavior` reads that mode back off the
-    // stored node, and `select_job_coordinate` turns it into the commit the
-    // child begins from. The whole defect lived in the first step while the
-    // other two were correct, so these run all three against a real jj store
-    // rather than asserting an enum in isolation.
-
     use crate::execution::dag::recipe_node_to_db;
     use crate::execution::jobs::{select_job_coordinate, CoordinateRequest, ParentCoordinate};
     use crate::execution::step_behavior::{resolve_node_behavior, StepBehavior};
@@ -210,8 +193,6 @@ mod tests {
     use cairn_core_base::jj::{create_bookmark_at, ensure_project_store, JjEnv};
     use tempfile::TempDir;
 
-    /// The behavior a delegated packet's node resolves to, taken through the
-    /// same serialization the execution snapshot stores it with.
     fn delegated_behavior() -> StepBehavior {
         let node = delegated_agent_node(
             "delegated-packet-1-agent".into(),
@@ -234,12 +215,6 @@ mod tests {
         parent_head: String,
     }
 
-    /// A store whose `main` sits at the project's git tip while `agent/parent`
-    /// holds one further commit reachable from no other branch: a builder with
-    /// unpushed work, at the moment it delegates a task.
-    ///
-    /// `None` when jj is not resolvable on this machine, matching the skip
-    /// convention the rest of the real-store suites use.
     fn parent_ahead_of_main() -> Option<ParentAhead> {
         let bin = jj_bin()?;
         let home = TempDir::new().unwrap();
@@ -283,13 +258,6 @@ mod tests {
         })
     }
 
-    /// THE defect (CAIRN-3309): a task delegated by a job holding unpushed
-    /// commits was cut from `main`, so anything it read, built, or tested was
-    /// the pre-change code its parent had already moved past.
-    ///
-    /// Every input here is the one production supplies: the node expansion
-    /// pushes, the lineage reparenting records, and a parent row whose
-    /// `base_commit` is stale at the commit main was on when the parent started.
     #[test]
     #[serial_test::serial(jj)]
     fn a_delegated_task_starts_at_the_parent_head_not_the_base_branch() {
@@ -371,11 +339,6 @@ mod tests {
         assert_eq!(base_commit.as_deref(), Some(fx.main_tip.as_str()));
     }
 
-    /// The second form of the same defect: the parent's branch *name* is intact,
-    /// so lineage looks healthy, but the store cannot resolve the bookmark. The
-    /// degrading ladder would answer with the parent's recorded base and then
-    /// `main` — a child row reading `branch = agent/parent` whose commit is
-    /// pre-change code. A delegated task refuses instead.
     #[test]
     #[serial_test::serial(jj)]
     fn a_delegated_task_refuses_a_parent_branch_the_store_cannot_resolve() {
@@ -399,8 +362,6 @@ mod tests {
             &fx.store,
             |_| {
                 Ok(ParentCoordinate {
-                    // Never created in this store, and a recorded base that
-                    // resolves — the exact shape the ladder would accept.
                     branch: Some("agent/vanished".into()),
                     recorded_base: Some(recorded_base),
                 })
@@ -411,10 +372,6 @@ mod tests {
         .expect_err("an unresolvable parent branch must refuse rather than degrade to base");
     }
 
-    /// The strict grade is scoped to the delegation edge. An authored `inherit`
-    /// node — the PR review node is the one in the bundled recipes — keeps the
-    /// ladder that CAIRN-3226 weighed and kept, so this change cannot have
-    /// quietly made every inheriting node fail-closed.
     #[test]
     #[serial_test::serial(jj)]
     fn an_authored_inherit_node_still_degrades() {
@@ -496,8 +453,6 @@ mod tests {
             description: Some("Submit the task result".to_string()),
         };
         let config = schema_config_from_output_contract(&contract);
-        // A custom inline schema writes to the canonical `return` artifact and
-        // bakes the schema verbatim into the node config.
         assert_eq!(config.name, "return");
         assert_eq!(config.schema, Some(inline));
     }
@@ -511,7 +466,6 @@ mod tests {
         };
         let config = schema_config_from_output_contract(&contract);
         assert_eq!(config.name, "review");
-        // The preset's embedded JSON Schema is baked in (review requires approval).
         let schema = config.schema.expect("preset schema resolved");
         assert!(schema["required"]
             .as_array()

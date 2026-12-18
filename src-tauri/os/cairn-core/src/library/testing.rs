@@ -1,6 +1,3 @@
-//! A fixture Cairn library: a real git repository in marketplace layout whose
-//! signed index is published on `cairn-index`, fetched over `file://`.
-
 use std::path::{Path, PathBuf};
 
 use crate::config::pack::library::derive::{derive_index, PolicyFetch};
@@ -36,7 +33,6 @@ impl LibraryFixture {
         }
     }
 
-    /// Write `content` at `plugins/<pack>/<relative>`.
     pub fn write(&self, pack: &str, relative: &str, content: &str) {
         self.repo
             .write(&format!("plugins/{pack}/{relative}"), content);
@@ -51,8 +47,6 @@ impl LibraryFixture {
         }
     }
 
-    /// Commit `main`, derive its index, sign it, and publish it on
-    /// `cairn-index`, as the library's CI does. Returns the index bytes.
     pub fn publish(&mut self) -> String {
         let plugins: Vec<String> = std::fs::read_dir(self.repo.root.join("plugins"))
             .map(|entries| {
@@ -95,19 +89,16 @@ impl LibraryFixture {
         bytes
     }
 
-    /// Publish exactly `bytes`, correctly signed (a forged-but-signed index).
     pub fn publish_signed(&self, bytes: &str) {
         self.repo
             .publish_index(bytes, &self.signer.sign(bytes.as_bytes()));
     }
 
-    /// Publish `bytes` with a signature that does not match them.
     pub fn publish_tampered(&self, bytes: &str) {
         let signature = self.signer.sign(b"something else");
         self.repo.publish_index(bytes, &signature);
     }
 
-    /// The Cairn library, pointed at this fixture.
     pub fn source(&self) -> LibrarySource {
         let mut source = signed_source(&self.repo.url(), &self.signer);
         source.id = CAIRN_LIBRARY_ID.to_string();

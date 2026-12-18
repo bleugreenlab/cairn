@@ -14,8 +14,6 @@ use delegation::*;
 mod tests {
     use super::*;
 
-    // ---- reparent_delegated_jobs disambiguation -------------------------------
-
     async fn migrated_db() -> LocalDb {
         let temp = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(temp.keep().join("dag-reparent-test.db"))
@@ -117,16 +115,11 @@ mod tests {
         .unwrap()
     }
 
-    /// A batch whose task titles collide with an existing child of the same node
-    /// must disambiguate with -N suffixes (not violate the unique index) and
-    /// re-parent every job (no top-level sibling leakage). This is the exact
-    /// failure that sank the first attempt.
     #[tokio::test]
     async fn reparent_disambiguates_against_existing_children() {
         let db = migrated_db().await;
         insert_job(&db, "parent", None, None, Some("builder")).await;
         insert_job(&db, "existing", None, Some("parent"), Some("explore")).await;
-        // New jobs start top-level with stale colliding segments.
         insert_job(&db, "new-1", Some("node-1"), None, Some("explore")).await;
         insert_job(&db, "new-2", Some("node-2"), None, Some("explore")).await;
 
@@ -151,8 +144,6 @@ mod tests {
         assert_eq!(segs, vec!["explore-2".to_string(), "explore-3".to_string()]);
     }
 
-    /// Two jobs in the same batch with identical titles must disambiguate against
-    /// each other via the per-parent reserved set.
     #[tokio::test]
     async fn reparent_disambiguates_within_batch() {
         let db = migrated_db().await;
@@ -224,11 +215,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Child jobs spawned by one change→tasks call must carry the originating
-    /// tool-use id (shared across the batch) and their task_index, so the
-    /// transcript can locate them via `list_child_jobs` ordered by task_index.
-    /// Without the parent_tool_use_id write the column stays NULL and the live
-    /// task windows can never resolve — the core CAIRN-1149 linking fix.
     #[tokio::test]
     async fn reparent_links_children_by_parent_tool_use_id() {
         let db = migrated_db().await;

@@ -1,4 +1,3 @@
-/// Every site that advances a managed branch, with its source.
 const PUBLICATION_SITES: &[(&str, &str)] = &[
     (
         "run",
@@ -10,9 +9,6 @@ const PUBLICATION_SITES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The verbs that commit on behalf of an agent, and therefore owe an origin
-/// push while a remote PR is open on the branch. Each carries every source
-/// file its ladder is spread across.
 const AGENT_COMMIT_VERBS: &[(&str, &[&str])] = &[
     (
         "run",
@@ -27,27 +23,11 @@ const AGENT_COMMIT_VERBS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Paths that push a managed branch on their own initiative rather than at an
-/// explicit publication barrier (opening or re-saving a pull request). Each must
-/// ask the same publication rule the commit verbs ask, or it becomes a second
-/// definition of when a branch belongs on origin.
-///
-/// One today: a carry. Base advance is lazy about WHEN a branch moves, but a
-/// branch it moves that an open remote pull request needs (its head, or the
-/// base a child PR targets) is published in the same operation by
-/// `base_advance::publish_carried_branch`, which `prepare_branch` calls once
-/// its guards and reservation are released. Left local, that carry is the
-/// commit a GitHub merge into the branch forks from, and the store and origin
-/// diverge. The preparer modules themselves still name no push
-/// (`base_advance_publishes_nothing`). A path that starts publishing on its
-/// own belongs here.
 const AUTOMATIC_PUBLISHERS: &[(&str, &str)] = &[(
     "base-advance carry publication",
     include_str!("../orchestrator/base_advance.rs"),
 )];
 
-/// The base-advance modules whose whole source is production code (their tests
-/// live in sibling files), none of which may push.
 const NON_PUBLISHING_ADVANCERS: &[(&str, &str)] = &[
     (
         "base-advance preparer",
@@ -135,11 +115,6 @@ fn automatic_publishers_consult_the_commit_verbs_rule() {
     }
 }
 
-/// Base advance reaches origin through one door only. `base_advance.rs` holds
-/// the managed publication wrapper, so its production code names the wrapper
-/// twice: at its definition, and in `publish_carried_branch`, which asks the
-/// commit verbs' rule first. The modules beside it name no push at all. Any
-/// other base-advance path that publishes must go through that function.
 #[test]
 fn base_advance_publishes_nothing() {
     let wrapper_home = include_str!("../orchestrator/base_advance.rs")
