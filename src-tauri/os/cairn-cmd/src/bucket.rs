@@ -65,19 +65,23 @@ impl std::fmt::Debug for Descriptor {
 }
 
 pub(crate) fn parse_descriptor(text: &str) -> Result<Descriptor, String> {
-    let value = if let Ok(value) = serde_json::from_str::<Value>(text) {
-        value
-    } else {
-        let start = text
-            .find('{')
-            .ok_or_else(|| format!("no descriptor in the answer:\n{}", text.trim()))?;
-        serde_json::Deserializer::from_str(text.get(start..).unwrap_or_default())
-            .into_iter::<Value>()
-            .next()
-            .and_then(Result::ok)
-            .ok_or_else(|| format!("no descriptor in the answer:\n{}", text.trim()))?
+    let descriptor = match serde_json::from_str::<Value>(text) {
+        Ok(value) => descriptor_from(&value).or_else(|| {
+            let inner = value.get("text")?.as_str()?;
+            embedded_descriptor(inner)
+        }),
+        Err(_) => embedded_descriptor(text),
     };
-    descriptor_from(&value).ok_or_else(|| format!("no descriptor in the answer:\n{}", text.trim()))
+    descriptor.ok_or_else(|| format!("no descriptor in the answer:\n{}", text.trim()))
+}
+
+fn embedded_descriptor(text: &str) -> Option<Descriptor> {
+    let start = text.find('{')?;
+    let value = serde_json::Deserializer::from_str(text.get(start..)?)
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    descriptor_from(&value)
 }
 
 fn descriptor_from(value: &Value) -> Option<Descriptor> {
@@ -761,6 +765,54 @@ mod tests {
         let printed = format!("{shown:?}");
         for leak in [SIGNATURE, "Bearer", "http"] {
             assert!(!printed.contains(leak), "{printed}");
+        }
+    }
+
+    #[test]
+    fn download_descriptors_parse_from_read_callback_envelopes() {
+        for (transfer, kind, ticket, url) in [
+            (
+                json!({"kind": "presigned", "ticket": "test-ticket"}),
+                "presigned",
+                Some("test-ticket"),
+                None,
+            ),
+            (
+                json!({"kind": "local", "method": "GET", "url": "http://x"}),
+                "local",
+                None,
+                Some("http://x"),
+            ),
+        ] {
+            let body = json!({
+                "downloadId": "d-1", "path": "a.bin", "sha256": "ab", "size": 3,
+                "expiresAt": 1, "transfer": transfer
+            });
+            let uri = "cairn://p/p/t/buckets/b/a.bin?transfer=get";
+            let rendered = format!(
+                "=== {uri} ===\n{}\n\n## Bucket path\n",
+                serde_json::to_string_pretty(&body).unwrap()
+            );
+            let envelope = json!({
+                "text": rendered,
+                "images": [],
+                "segments": [],
+                "affordances": []
+            });
+            let parsed = parse_descriptor(&envelope.to_string()).unwrap();
+            assert_eq!(
+                parsed,
+                Descriptor {
+                    id: "d-1".into(),
+                    path: "a.bin".into(),
+                    sha256: "ab".into(),
+                    size: 3,
+                    kind: kind.into(),
+                    url: url.map(str::to_owned),
+                    headers: vec![],
+                    ticket: ticket.map(str::to_owned),
+                }
+            );
         }
     }
 
