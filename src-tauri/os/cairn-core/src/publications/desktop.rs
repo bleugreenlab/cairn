@@ -1,32 +1,3 @@
-//! The `desktopRelease` kind: Cairn's desktop app built, signed, published and
-//! verified from the fleet (docs/releases.md, "Release Workflow").
-//!
-//! One release is the one commit and version a person accepted. Its legs, in
-//! ledger order:
-//! - `plan` (all) checks the checkout is that release and opens the public
-//!   draft `vX.Y.Z`;
-//! - `tag` (all) pushes the annotated tag from the actor, under the lease
-//!   "must not exist" (the same tag at the same commit is a no-op);
-//! - each fleet target builds, signs and publishes to the draft in one batch
-//!   on a `desktopRelease` publisher, one ledger row per phase; Windows is
-//!   GitHub's job until cairn/7055, and its `build` row polls the draft for
-//!   that job's assets;
-//! - `mirror` (all) publishes the sources;
-//! - `combine` then `publish` (all), one batch, compose and dual-sign
-//!   latest.json and publish the draft as the latest release;
-//! - `verify` (all) reads the release back through its public URLs.
-//!
-//! All or nothing: mirror and what follows run only once every target
-//! published, and a row a stopped release never reached settles deferred,
-//! naming what stopped it. A retry of the same version at the same commit
-//! carries each target an earlier attempt published instead of rebuilding it.
-//! A rehearsal (`mode: shadow`) runs plan and every fleet target's build and
-//! sign on the real publishers, and touches nothing public.
-//!
-//! Every leg that does not succeed messages `publish.desktop.notify`, as does
-//! a release still running at [`DEADLINE`]; a published release sends one
-//! passive message there.
-
 use super::*;
 use cairn_common::executor_protocol::PublicationKind;
 use cairn_db::storage::publications::CarriedPublish;
@@ -36,28 +7,18 @@ use crate::messages::queued::DeliveryUrgency;
 
 const LEG_SCRIPT: &str = "scripts/desktop-release-leg.ts";
 
-/// The Windows target, built and signed by GitHub Actions until cairn/7055.
 pub(super) const WINDOWS: &str = "x86_64-pc-windows-msvc";
 
-/// Every desktop target. Each is required on every release.
 pub(super) const DESKTOP_TARGETS: [&str; 3] =
     ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", WINDOWS];
 
-/// How long after its start a release still running messages its notify
-/// thread.
 pub(super) const DEADLINE: Duration = Duration::from_secs(8 * 60 * 60);
 
-/// How often the Windows row probes the draft, and how long it waits in all.
 pub(super) const WINDOWS_POLL: Duration = Duration::from_secs(60);
 pub(super) const WINDOWS_BOUND: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// How long main's version may stay unreleased after its bump landed.
 pub(super) const RELEASE_LAG: Duration = Duration::from_secs(48 * 60 * 60);
 
-/// The backstop for a release that never started or never finished: the
-/// notice to send when main's `version` landed (`landed_ms`) over
-/// [`RELEASE_LAG`] ago and no release of it is verified public or in flight.
-/// Measured against the clock, so it fires without any new commit.
 pub(super) fn release_lag(
     version: &str,
     landed_ms: Option<i64>,
@@ -76,27 +37,20 @@ pub(super) fn release_lag(
     ))
 }
 
-/// Every leg of a desktop release runs on a publisher enrolled for this kind:
-/// there is no shadow or unprivileged desktop leg, and never an unsigned
-/// fallback.
 const CUSTODY: PublicationCustody = PublicationCustody {
     publisher_required: true,
     kind: PublicationKind::DesktopRelease,
 };
 
-/// The Linux release publisher (`cairn-release`): plan, the Windows probe,
-/// mirror, combine and verify run there, beside the ML-DSA release key.
 const RELEASE_MACHINE: TargetSpec = TargetSpec {
     triple: "x86_64-unknown-linux-gnu",
     os: "linux",
     builder_arch: "x86_64",
 };
 
-/// A target the fleet builds, and the ledger rows its one batch settles.
 struct FleetTarget {
     spec: TargetSpec,
     phases: &'static [&'static str],
-    /// A rehearsal's rows: everything but the upload.
     shadow_phases: &'static [&'static str],
 }
 
@@ -117,11 +71,6 @@ static FLEET_TARGETS: [FleetTarget; 2] = [
     },
 ];
 
-/// `publish.desktop` at the release commit, checked for `channel`. Every
-/// target named must be known and built where it can be: the fleet for all but
-/// Windows, Windows in GitHub Actions until its signing moves. A stable release
-/// requires every desktop target; a dev release builds darwin alone, so it
-/// requires only darwin on the fleet.
 pub(super) fn validate_settings_for(
     desktop: Option<&DesktopPublishSettings>,
     channel: &str,
@@ -142,9 +91,6 @@ pub(super) fn validate_settings_for(
     }
 }
 
-/// `publish.desktop` at the release commit, checked for a stable release:
-/// every desktop target named, the fleet building all but Windows, and Windows
-/// in GitHub Actions until its signing moves.
 pub(super) fn validate_settings(desktop: Option<&DesktopPublishSettings>) -> Result<(), String> {
     let Some(desktop) = desktop.filter(|desktop| !desktop.targets.is_empty()) else {
         return Err(
@@ -166,7 +112,6 @@ pub(super) fn validate_settings(desktop: Option<&DesktopPublishSettings>) -> Res
     Ok(())
 }
 
-/// Each declared target is known and built where it can be.
 fn validate_builders(desktop: &DesktopPublishSettings) -> Result<(), String> {
     for (triple, builder) in &desktop.targets {
         if !DESKTOP_TARGETS.contains(&triple.as_str()) {
@@ -193,15 +138,10 @@ fn validate_builders(desktop: &DesktopPublishSettings) -> Result<(), String> {
     Ok(())
 }
 
-/// The thread a desktop release or rehearsal reports to. A `publish.desktop`
-/// that declares only `notify` (no targets) keeps a live release inert
-/// ([`validate_settings`]) while giving a pre-cutover rehearsal its recipient.
 pub(super) fn notify_of(desktop: Option<&DesktopPublishSettings>) -> Option<String> {
     desktop.and_then(|desktop| desktop.notify.clone())
 }
 
-/// What a desktop release does beyond the ledger and the fleet: production
-/// pushes the tag and messages the notify thread, a test records both.
 pub(crate) trait ReleaseEffects: Send + Sync {
     fn tag(
         &self,
@@ -212,8 +152,6 @@ pub(crate) trait ReleaseEffects: Send + Sync {
         '_,
         Result<(cairn_core_base::jj::ReleaseTag, Vec<u8>), String>,
     >;
-    /// Tell the notify thread once per `key`: a replay of the same key (a
-    /// re-queued run of the same accepted act) delivers nothing more.
     fn notify(
         &self,
         content: String,
@@ -226,7 +164,6 @@ pub(super) struct FleetEffects {
     pub orch: Orchestrator,
     pub project_id: String,
     pub store: PathBuf,
-    /// `publish.desktop.notify`: the thread told about this release.
     pub notify: Option<String>,
 }
 
@@ -288,9 +225,6 @@ impl ReleaseEffects for FleetEffects {
     }
 }
 
-/// Deliver `content` to the thread `thread` names as a system direct to its
-/// session, once per `key` (`queue_system_direct_once_to_job`): the message
-/// id derives from the key, so a replay writes nothing new.
 pub(super) async fn deliver_notice(
     orch: &Orchestrator,
     project_id: &str,
@@ -325,7 +259,6 @@ pub(super) async fn deliver_notice(
     .map_err(|error| format!("the notice delivery panicked: {error}"))?
 }
 
-/// One desktop release as it runs.
 pub(super) struct Release<'a> {
     pub actor: &'a Actor,
     pub context: &'a ProjectContext,
@@ -336,10 +269,8 @@ pub(super) struct Release<'a> {
     pub windows_bound: Duration,
 }
 
-/// What one target's legs came to.
 struct TargetOutcome {
     published: bool,
-    /// What its publish recorded (Windows: what its build found on the draft).
     assets: Vec<LegAsset>,
 }
 
@@ -352,14 +283,11 @@ impl Release<'_> {
         self.publication.mode == "shadow"
     }
 
-    /// A dev release of main: darwin only, to the rolling dev prerelease,
-    /// with no tag pushed, no mirror, and no Windows build (an MSI version must
-    /// be numeric).
+    // WHY: The dev version has a prerelease suffix, which Windows MSI's numeric version cannot carry.
     fn dev(&self) -> bool {
         self.publication.channel == "dev"
     }
 
-    /// The fleet targets this release builds: darwin alone on the dev channel.
     fn fleet_targets(&self) -> &'static [FleetTarget] {
         if self.dev() {
             &FLEET_TARGETS[..1]
@@ -372,9 +300,6 @@ impl Release<'_> {
         cairn_uri::build_project_publication_uri(&self.actor.project_key, &self.publication.id)
     }
 
-    /// A notice's durable identity: the accepting act and what it is about.
-    /// A runner re-queue keeps the act, so it repeats no notice; a retry is a
-    /// new act, so its outcome is news.
     fn notice_key(&self, about: &str) -> String {
         format!(
             "desktop-release:{}:{about}",
@@ -382,9 +307,6 @@ impl Release<'_> {
         )
     }
 
-    /// Run the release to its end, messaging the notify thread once if it is
-    /// still running [`DEADLINE`] after its act first started (a re-queue keeps
-    /// the act, so the deadline survives a runner restart).
     pub(super) async fn run(&self) -> Result<String, String> {
         let Some(act_id) = self.publication.act_id.as_deref() else {
             return Err("a desktop release names no accepting act".into());
@@ -426,10 +348,6 @@ impl Release<'_> {
         }
     }
 
-    /// Plan first: what it finds decides the rest. A version already public as
-    /// this pipeline's release of this commit (a publish whose verify never
-    /// finished) only has its tag confirmed and is verified again, with
-    /// nothing rebuilt or uploaded.
     async fn drive(&self) -> Result<String, String> {
         self.lay_out(&[(ALL_TARGETS, "plan")], 0).await?;
         let (plan, documents) = self
@@ -460,7 +378,6 @@ impl Release<'_> {
             let published =
                 !self.rehearsal() && document.is_some_and(|document| document["published"] == true);
             if published && self.dev() {
-                // A dev release pushes no tag: verifying the manifest is all.
                 self.lay_out(&[(ALL_TARGETS, "verify")], 1).await?;
                 self.verify().await?
             } else if published {
@@ -538,7 +455,6 @@ impl Release<'_> {
         }
     }
 
-    /// Lay out `rows` in ledger order, numbered from `first`.
     async fn lay_out(&self, rows: &[(&str, &str)], first: i64) -> Result<(), String> {
         for (offset, (target, leg)) in rows.iter().enumerate() {
             add_leg(
@@ -554,9 +470,6 @@ impl Release<'_> {
         Ok(())
     }
 
-    /// Every row after plan this release lays out, in ledger order. A carried
-    /// target has only its publish row, which it settles from the earlier
-    /// attempt.
     fn layout(&self, carried: &[CarriedPublish]) -> Vec<(&'static str, &'static str)> {
         let mut rows = Vec::new();
         if self.rehearsal() {
@@ -608,8 +521,6 @@ impl Release<'_> {
         rows
     }
 
-    /// A version this pipeline already made public at this commit: confirm
-    /// the tag (a no-op at the same commit), then verify it publicly.
     async fn resume(&self) -> Result<Option<String>, String> {
         if self.tag(false).await?.is_none() {
             return Ok(Some("the tag was not pushed".into()));
@@ -632,8 +543,6 @@ impl Release<'_> {
             .then(|| "the public release did not verify".to_string()))
     }
 
-    /// The legs after plan, in order. `Some(why)` when the release stopped
-    /// short.
     async fn legs(&self, carried: &[CarriedPublish]) -> Result<Option<String>, String> {
         if self.rehearsal() {
             let outcomes = futures_util::future::join_all(
@@ -710,8 +619,6 @@ impl Release<'_> {
         self.combine_and_verify(&expectation).await
     }
 
-    /// Compose, sign and publish the manifest over what the targets uploaded,
-    /// then verify it publicly.
     async fn combine_and_verify<A: serde::Serialize>(
         &self,
         expectation: &BTreeMap<&str, A>,
@@ -736,8 +643,6 @@ impl Release<'_> {
         self.verify().await
     }
 
-    /// A leg's command. The version, commit, id and triple are validated
-    /// opaque tokens before they get here, so they need no quoting.
     fn command(&self, leg: &str, target: Option<&str>) -> String {
         let mut command = format!(
             "bun {LEG_SCRIPT} {leg} --version {} --commit {} --publication {}",
@@ -757,9 +662,6 @@ impl Release<'_> {
         command
     }
 
-    /// Place one batch on a desktop release publisher of `machine`'s platform,
-    /// settling `leg` and each of `phases` from its result lines, and message
-    /// the notify thread about the first row that did not succeed.
     async fn place(
         &self,
         target: &str,
@@ -858,8 +760,6 @@ impl Release<'_> {
         Ok((verdicts, documents))
     }
 
-    /// Message the notify thread that `leg` of `target` did not succeed. A
-    /// leg a runner stop cut short is not news: the release re-queues.
     async fn note(&self, target: &str, leg: &str, verdict: &LegVerdict) {
         if *verdict == LegVerdict::Succeeded || self.actor.interrupted.load(Ordering::SeqCst) {
             return;
@@ -875,8 +775,7 @@ impl Release<'_> {
         } else {
             "release"
         };
-        // The tag already stands, so a retry only polls the draft again:
-        // Windows needs its GitHub job rerun first.
+        // WHY: The tag already stands; retrying polls the draft, but does not trigger another GitHub build.
         let retry = if target == WINDOWS {
             format!(
                 "\nTo retry: rerun the Windows GitHub job for v{0} (it uploads to the draft; a complete set of assets supersedes its failure marker), then accept `release` for {0}.",
@@ -900,8 +799,7 @@ impl Release<'_> {
             .await;
     }
 
-    /// The tag leg, run by the actor itself: it needs origin's credential,
-    /// which the orchestrator host holds, and no publisher secret.
+    // WHY: Tagging needs the orchestrator host's origin credential, not a publisher secret.
     async fn tag(&self, for_mirror: bool) -> Result<Option<Vec<u8>>, String> {
         let log_ref = cairn_uri::build_project_publication_leg_log_uri(
             &self.actor.project_key,
@@ -1001,7 +899,6 @@ impl Release<'_> {
         })
     }
 
-    /// Settle a target's publish row from the earlier attempt that published it.
     async fn carry(&self, carried: &CarriedPublish) -> Result<(), String> {
         let target = carried.target.as_str();
         let log = leg_log_path(
@@ -1046,9 +943,6 @@ impl Release<'_> {
         .map_err(|error| error.to_string())
     }
 
-    /// Windows' `build` row: probe the draft for the GitHub job's assets until
-    /// they are all there, the job's failure marker is, or the bound passes.
-    /// Each probe is a short batch, so no batch is held while GitHub builds.
     async fn windows(&self) -> Result<TargetOutcome, String> {
         let started = tokio::time::Instant::now();
         loop {
@@ -1070,8 +964,6 @@ impl Release<'_> {
                 )
                 .await?;
             let verdict = verdicts.into_iter().next().unwrap_or(LegVerdict::Succeeded);
-            // A probe that ran printed its result; a deferral without one is
-            // the fleet's (no publisher), which waiting does not change.
             let probed = !documents.is_empty();
             let waiting = matches!(verdict, LegVerdict::Deferred(_)) && probed;
             let interrupted = self.actor.interrupted.load(Ordering::SeqCst);
@@ -1100,8 +992,7 @@ impl Release<'_> {
     }
 }
 
-/// The environment variable combine reads each target's published assets
-/// from (`EXPECT_ENV` in `scripts/desktop-release-leg.ts`).
+// WHY: The names must match `EXPECT_ENV` in `scripts/desktop-release-leg.ts`.
 const EXPECT_ENV: &str = "CAIRN_DESKTOP_EXPECT";
 
 fn target_documents(documents: &[Value], target: &str, leg: &str) -> Vec<Value> {
@@ -1112,7 +1003,6 @@ fn target_documents(documents: &[Value], target: &str, leg: &str) -> Vec<Value> 
         .collect()
 }
 
-/// The verdict one phase's result line records.
 fn document_verdict(document: &Value) -> LegVerdict {
     let field = |key: &str| document[key].as_str().map(str::to_string);
     if let Some(error) = field("error") {
@@ -1126,10 +1016,6 @@ fn document_verdict(document: &Value) -> LegVerdict {
     }
 }
 
-/// The rows of a batch that runs several phases (`legs`, in order), each
-/// from its own result line. A phase after one that did not succeed is
-/// deferred naming it; a phase that printed no result line takes the batch's
-/// own ending, and a batch that exited 0 without it failed.
 pub(super) fn phase_verdicts(
     result: &Result<CheckExecResult, CheckExecutionFailure>,
     target: &str,
@@ -1281,8 +1167,6 @@ mod tests {
         );
     }
 
-    /// A notice replayed under its key (a re-queued run of the same act
-    /// failing the same leg again) lands in the thread's session once.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_replayed_notice_is_delivered_once() {
         let db = cairn_core_base::storage::migrated_test_db("desktop-release-notice").await;
@@ -1333,8 +1217,6 @@ mod tests {
         }
     }
 
-    /// Before the cutover, `publish.desktop` declares only where notices go:
-    /// a live release stays refused, and a rehearsal reports there.
     #[test]
     fn a_notify_only_publish_desktop_gives_a_rehearsal_its_recipient_and_no_release() {
         let (settings, _) = crate::config::project_settings::parse_project_settings(
@@ -1351,8 +1233,6 @@ mod tests {
         assert_eq!(notify_of(None), None);
     }
 
-    /// A darwin-only fleet declaration starts a dev release, which builds
-    /// darwin alone, and is refused for a stable one, which ships every target.
     #[test]
     fn a_darwin_only_declaration_starts_dev_and_not_stable() {
         use DesktopBuilder::{Fleet, GithubActions};

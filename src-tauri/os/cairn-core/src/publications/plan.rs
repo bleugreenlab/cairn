@@ -1,6 +1,3 @@
-//! The pure half of a publication: which targets exist, which machines could
-//! build each, what each leg runs, and what its outcome means for its row.
-//! Nothing here touches the fleet, the ledger, or a clock.
 use crate::execution::checks::CheckExecutionFailure;
 use crate::execution::checks::SubstrateFailureShape;
 use crate::fleet::{KnownMachinePlatform, MachineRole, PlacementWorkClass, PublicationCustody};
@@ -8,33 +5,26 @@ use crate::runs::batches::checks::CheckExecResult;
 use cairn_common::executor_protocol::{PublicationKind, PublishIsolationVerdict};
 use serde_json::Value;
 
-/// The prefix `scripts/publish-leg.ts` writes its result line with.
+// WHY: `scripts/publish-leg.ts` emits this stdout marker.
 pub(crate) const LEG_RESULT_MARKER: &str = "CAIRN_LEG_RESULT ";
-/// The prefix `scripts/plan-executor-publication.ts` writes its plan line with.
+// WHY: `scripts/plan-executor-publication.ts` emits this stdout marker.
 pub(crate) const PLAN_RESULT_MARKER: &str = "CAIRN_PLAN_RESULT ";
-/// `publish-leg.ts`'s exit codes for the ledger states other than success
-/// and failure (sysexits' EX_TEMPFAIL and EX_NOPERM).
+// WHY: `publish-leg.ts` uses sysexits EX_TEMPFAIL and EX_NOPERM for deferred and refused rows.
 pub(crate) const EXIT_DEFERRED: i32 = 75;
 pub(crate) const EXIT_REFUSED: i32 = 77;
 
-/// The row key of a leg that belongs to no one target.
 pub(crate) const ALL_TARGETS: &str = "all";
 
-/// The rust toolchain a build leg's machine must advertise.
 const RUST: &str = "rust";
 
-/// A published executor target and the machine that builds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TargetSpec {
     pub triple: &'static str,
-    /// The OS of the machine that builds it, in the fleet's vocabulary.
     pub os: &'static str,
-    /// The architecture of that machine. Both Linux targets build on x86_64:
-    /// zig cross-links aarch64 there, as the workflow does today.
     pub builder_arch: &'static str,
 }
 
-/// `PUBLISHED_TARGETS` in `scripts/build-executor-manifest.ts`, in its order.
+// WHY: Keep the target order in sync with `PUBLISHED_TARGETS` in `scripts/build-executor-manifest.ts`.
 pub(crate) const EXECUTOR_TARGETS: [TargetSpec; 4] = [
     TargetSpec {
         triple: "aarch64-apple-darwin",
@@ -65,14 +55,10 @@ pub(crate) fn target_spec(triple: &str) -> Option<TargetSpec> {
         .find(|spec| spec.triple == triple)
 }
 
-/// Why the Windows build leg never runs on a Cairn builder yet.
 pub(crate) const WINDOWS_SIGNING_REFUSAL: &str = "the Windows executor is signed with Azure Trusted Signing through GitHub's OIDC credential (azure/login), which no Cairn builder can present; it stays with GitHub Actions until the Azure credential moves, and a Windows leg never falls back to an unsigned build";
 
-/// Why Windows cannot be a live target (`publish.liveTargets`).
 pub(crate) const WINDOWS_LIVE_REFUSAL: &str = "Windows signing needs the Azure act (cairn/7055)";
 
-/// A project's `publish.liveTargets`, checked: each a published target, none
-/// of them Windows, each once, in the published order.
 pub(crate) fn validate_live_targets(declared: &[String]) -> Result<Vec<String>, String> {
     for triple in declared {
         match target_spec(triple) {
@@ -98,27 +84,14 @@ pub(crate) fn validate_live_targets(declared: &[String]) -> Result<Vec<String>, 
         .collect())
 }
 
-/// The machines that could build one target, and the machines of its OS that
-/// cannot and so are steered away from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Builders {
     pub eligible: Vec<String>,
     pub avoid: Vec<String>,
-    /// Known machines on the target's OS, as `name (os/arch)`, for the reason
-    /// a deferral names.
     pub same_os: Vec<String>,
-    /// Machines of the right platform that placement's role clause refuses
-    /// this leg, as `name <placement's own refusal>`.
     pub refusals: Vec<String>,
 }
 
-/// Which known machines could build `spec`: its OS and builder architecture,
-/// and the rust toolchain once attached (an enrolled machine that has not
-/// attached counts, as placement counts it, because what it will advertise is
-/// not known until it does), and that placement's role clause admits for a
-/// publication leg with `custody`. A secret-bearing leg's builder must be a
-/// publisher whose isolation measured PASS by `now_unix_ms`; an unattached
-/// machine has measured nothing and never is one.
 pub(crate) fn builders_for(
     spec: TargetSpec,
     machines: &[KnownMachinePlatform],
@@ -165,14 +138,6 @@ pub(crate) fn builders_for(
     builders
 }
 
-/// Publishers that may yet take a secret-bearing leg for `spec` but have not
-/// reported a judged isolation verdict: enrolled for `custody.kind`, on the
-/// target's platform, and either not attached (no evidence yet) or attached
-/// with its verdict Unmeasured (the probe pending, or not judged). A FAIL, a
-/// stale PASS, another kind or another role never becomes eligible by
-/// waiting, and neither does an attached executor with no isolation evidence
-/// at all (not started as a publisher), so none of those is settling. Empty when the leg needs no publisher. Sorted
-/// by name.
 pub(crate) fn settling_publishers(
     spec: TargetSpec,
     machines: &[KnownMachinePlatform],
@@ -196,7 +161,6 @@ pub(crate) fn settling_publishers(
                 .as_ref()
                 .map(|evidence| &evidence.verdict)
             {
-                // Only an unattached machine has advertised no toolchains.
                 None => machine.toolchains.is_none(),
                 Some(PublishIsolationVerdict::Unmeasured { .. }) => true,
                 Some(_) => false,
@@ -209,8 +173,6 @@ pub(crate) fn settling_publishers(
     names
 }
 
-/// Whether `machine` has the rust toolchain, or has not attached and so has
-/// not said.
 fn has_rust(machine: &KnownMachinePlatform) -> bool {
     machine
         .toolchains
@@ -218,13 +180,10 @@ fn has_rust(machine: &KnownMachinePlatform) -> bool {
         .is_none_or(|toolchains| toolchains.iter().any(|toolchain| toolchain == RUST))
 }
 
-/// Tenet 953's wording for a target no builder can take.
 pub(crate) fn deferred_no_builder(triple: &str, why: &str) -> String {
     format!("deferred: no eligible builder for {triple}: {why}")
 }
 
-/// The deferral a target with no eligible builder gets, naming what was
-/// wanted and what the fleet has instead.
 pub(crate) fn no_builder_reason(spec: TargetSpec, builders: &Builders) -> String {
     if !builders.refusals.is_empty() {
         return deferred_no_builder(
@@ -253,8 +212,6 @@ pub(crate) fn no_builder_reason(spec: TargetSpec, builders: &Builders) -> String
     deferred_no_builder(spec.triple, &format!("{wanted}; {have}"))
 }
 
-/// What an executor target's legs need of placement: a live target's build
-/// carries the release secret, a shadow target's carries nothing.
 pub(crate) fn custody_for(live: bool) -> PublicationCustody {
     PublicationCustody {
         publisher_required: live,
@@ -262,8 +219,6 @@ pub(crate) fn custody_for(live: bool) -> PublicationCustody {
     }
 }
 
-/// The targets the plan leg is told have a builder (`--eligible-targets`): a
-/// live target's builder must be a measured publisher.
 pub(crate) fn eligible_targets_csv(
     machines: &[KnownMachinePlatform],
     live_targets: &[String],
@@ -283,14 +238,13 @@ pub(crate) fn eligible_targets_csv(
         .join(",")
 }
 
-/// The scratch directory a leg writes into on its builder. Ids and triples are
-/// validated to opaque segments before they get here, so they need no quoting.
+// WHY: Leg commands interpolate Cairn-generated publication IDs, fixed or
+// allowlisted targets, and resolved hex commit IDs without shell escaping.
 fn out_dir(publication: &str, target: &str) -> String {
     format!("\"${{TMPDIR:-/tmp}}/cairn-publication-{publication}-{target}\"")
 }
 
-/// The environment variable a leg's command reads the plan document from: a
-/// placed batch carries environment, not files.
+// WHY: Placement transfers the plan through the environment, not through files on the runner.
 pub(crate) const PLAN_ENV: &str = "CAIRN_PUBLICATION_PLAN";
 
 fn with_plan_file(publication: &str, target: &str) -> String {
@@ -298,8 +252,6 @@ fn with_plan_file(publication: &str, target: &str) -> String {
     format!("out={out}; mkdir -p \"$out\" && printf '%s' \"${PLAN_ENV}\" > \"$out/plan.json\"")
 }
 
-/// The plan leg: the pure planner over the live release and this checkout,
-/// told which targets placement found a builder for.
 pub(crate) fn plan_command(publication: &str, eligible_csv: &str, force: &[String]) -> String {
     let out = out_dir(publication, ALL_TARGETS);
     let force = if force.is_empty() {
@@ -312,9 +264,6 @@ pub(crate) fn plan_command(publication: &str, eligible_csv: &str, force: &[Strin
     )
 }
 
-/// The build leg: build (or carry) the target's distribution, then assemble
-/// and shape-check its per-target manifest, in one cell so the bytes never
-/// leave it.
 pub(crate) fn build_command(publication: &str, target: &str, commit: &str) -> String {
     let common =
         format!("--target {target} --publication {publication} --out \"$out\" --commit {commit}");
@@ -324,10 +273,6 @@ pub(crate) fn build_command(publication: &str, target: &str, commit: &str) -> St
     )
 }
 
-/// A live target's one batch on its publisher: build, manifest, then publish,
-/// in one cell so the bytes never leave the account that holds the secret.
-/// Each step prints its own result line; the progress recorder settles the
-/// build row at the manifest's and the publish row from the batch's end.
 pub(crate) fn live_build_command(publication: &str, target: &str, commit: &str) -> String {
     let common =
         format!("--target {target} --publication {publication} --out \"$out\" --commit {commit}");
@@ -337,8 +282,6 @@ pub(crate) fn live_build_command(publication: &str, target: &str, commit: &str) 
     )
 }
 
-/// The combine leg: merge the live per-target manifests into the combined one,
-/// whichever system finishes last; a no-op once it is current.
 pub(crate) fn combine_command(publication: &str, commit: &str) -> String {
     let out = out_dir(publication, "combine");
     format!(
@@ -346,12 +289,6 @@ pub(crate) fn combine_command(publication: &str, commit: &str) -> String {
     )
 }
 
-/// The verify after combine: every target and the combined manifest, live.
-///
-/// `expect_sha256` is the combined manifest the combine leg uploaded: the leg
-/// waits until the public URL serves exactly those bytes, so a previous
-/// combined manifest still served there after the replacement is never
-/// verified in its place.
 pub(crate) fn combined_verify_command(
     publication: &str,
     commit: &str,
@@ -363,13 +300,6 @@ pub(crate) fn combined_verify_command(
     )
 }
 
-/// The verify leg: once the live per-target manifest names this commit, the
-/// published bytes verify; until then it defers.
-///
-/// After Cairn's own publish (`after_publish`), the fact is one the leg just
-/// made true and only the release's download URLs lag behind it, so the leg
-/// waits out that lag before deferring: a deferred row is final, and no later
-/// plan would place this verify again.
 pub(crate) fn verify_command(
     publication: &str,
     target: &str,
@@ -387,12 +317,10 @@ pub(crate) fn verify_command(
     )
 }
 
-/// A tool pin's verify leg (`kind: toolPin`).
 pub(crate) fn tool_verify_command(tool: &str) -> String {
     format!("bun run scripts/tool-pin.ts {tool} verify")
 }
 
-/// Every line of `output` carrying `marker`, decoded, oldest first.
 pub(crate) fn marked_documents(output: &str, marker: &str) -> Vec<Value> {
     output
         .lines()
@@ -401,8 +329,6 @@ pub(crate) fn marked_documents(output: &str, marker: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The planned targets a plan document says publish or defer, with the
-/// planner's reason for each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannedTarget {
     pub triple: String,
@@ -410,9 +336,6 @@ pub(crate) struct PlannedTarget {
     pub reason: String,
 }
 
-/// The targets this publication has work for: those the plan publishes, and
-/// those it defers. A target the live release already serves gets no row; the
-/// plan document, kept verbatim, says why.
 pub(crate) fn planned_targets(plan: &Value) -> Vec<PlannedTarget> {
     plan["plans"]
         .as_array()
@@ -429,12 +352,10 @@ pub(crate) fn planned_targets(plan: &Value) -> Vec<PlannedTarget> {
         .collect()
 }
 
-/// Whether the plan read the combined manifest as live, when it said.
 pub(crate) fn combined_live(plan: &Value) -> Option<bool> {
     plan["combinedLive"].as_bool()
 }
 
-/// What a leg's ending means for its row.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LegVerdict {
     Succeeded,
@@ -473,8 +394,6 @@ fn last_line(output: &str) -> String {
         .collect()
 }
 
-/// The verdict of a leg whose command ran to an end, from its exit code and
-/// the result documents it printed (the last one wins).
 pub(crate) fn completed_verdict(result: &CheckExecResult, documents: &[Value]) -> LegVerdict {
     let last = documents.last();
     let field = |key: &str| {
@@ -510,10 +429,6 @@ pub(crate) fn completed_verdict(result: &CheckExecResult, documents: &[Value]) -
     }
 }
 
-/// The verdict of a leg that did not run to an end. A fleet with no machine
-/// that could ever take it defers the leg (tenet 953: the publication ends with
-/// nothing queued); a busy fleet never reaches here, because submission keeps
-/// waiting on capacity.
 pub(crate) fn failure_verdict(target: &str, failure: &CheckExecutionFailure) -> LegVerdict {
     match failure {
         CheckExecutionFailure::NotPlaceable(why) => {
@@ -621,8 +536,6 @@ mod tests {
         );
     }
 
-    /// A live target's builder is a measured publisher, and a fleet without
-    /// one defers the target in placement's own words.
     #[test]
     fn a_live_target_is_built_only_by_a_measured_publisher() {
         use cairn_common::executor_protocol::{PublishIsolationEvidence, PublishIsolationVerdict};
@@ -657,7 +570,6 @@ mod tests {
         }
     }
 
-    /// Only a publisher that may yet measure PASS is worth waiting for.
     #[test]
     fn settling_publishers_names_only_publishers_that_may_yet_pass() {
         use cairn_common::executor_protocol::PublishIsolationEvidence;

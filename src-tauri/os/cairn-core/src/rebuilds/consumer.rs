@@ -1,20 +1,3 @@
-//! The `devops.rebuild` operator-request consumer (macOS).
-//!
-//! An accepted request is the only way a rebuild starts. The request primitive
-//! claims the attempt and hands this consumer a checked context. The consumer
-//! records a launch intent on the attempt's `rebuilds` ledger row, stages a
-//! credential-free actor spec that names the attempt, rechecks the context and
-//! bootstraps the one launchd job, `computer.cairn.rebuild`. The actor builds
-//! exactly the accepted commit and journals as it always has; ingestion turns
-//! the journal into the ledger row, and one reconciler maps that row onto the
-//! primitive's report, both while the runner is live and after it restarts.
-//!
-//! Liveness is launchd's answer, never an assumption. A running or unreadable
-//! label, whoever loaded it, refuses a launch and holds a launched attempt
-//! open. The actor is a one-shot whose definition outlives its process, so
-//! the runner owns unloading it: an exited actor's attempt is settled first,
-//! then its label booted out. Nothing in this module ever relaunches an attempt.
-
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -50,36 +33,23 @@ use crate::updates::UpdateInstall;
 use cairn_core_base::storage::RowExt;
 
 pub(crate) const ACTOR_LABEL: &str = "computer.cairn.rebuild";
-/// The actor script, staged per attempt at `<rebuilds>/<id>/rebuild.js`. The
-/// runtime is shared, so this argument is what names a definition's attempt.
+// WHY: The script argument identifies the attempt in launchd; every attempt shares the same Bun path.
 const ACTOR_SCRIPT: &str = "rebuild.js";
 const KIND: &str = "rebuild";
 const ACTOR: &str = "devops.rebuild";
-/// Main's Linux full Rust suite compiles workspace libraries and test targets
-/// under `test-utils`; rust-lint separately covers benches and examples.
-/// Test execution proves compilation even when tests fail. Reported, never gated.
 const COMPILE_CHECK: &str = "rust-tests";
 const VERIFY_TIMEOUT_SECONDS: u64 = 600;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
-/// Where the desktop writes a verified update payload for the runner to take,
-/// inside the protected floor (cairn/6384): `<rebuilds>/incoming/`.
 pub(crate) const INCOMING: &str = "incoming";
-/// The payload's name once it is moved into its install's directory.
 const UPDATE_PAYLOAD: &str = "update.app.tar.gz";
 
-/// The production consumer, which the runner's `install_update` route reaches.
 static INSTALLED: std::sync::OnceLock<Arc<RebuildConsumer>> = std::sync::OnceLock::new();
 
 pub(crate) fn installed() -> Option<Arc<RebuildConsumer>> {
     INSTALLED.get().cloned()
 }
 
-/// The protected `~/.cairn/rebuilds` write floor (cairn/6384) is proven to hold
-/// under nested Seatbelt: both `rebuild_floor_*_live` tests ran and passed from
-/// an unconfined terminal on macOS 26.4 arm64 at main `0c29467f`, posted as
-/// cairn/6384 comment #13. Turning this off again is a reviewed commit that says
-/// why the proof no longer holds and changes the test that pins it; filing,
-/// acceptance and launch then refuse with [`FLOOR_REFUSAL`].
+// WHY: Dispatch depends on live proof that nested Seatbelt protects the rebuild write floor.
 pub(crate) const MACOS_FLOOR_PROVEN: bool = true;
 pub(crate) const FLOOR_REFUSAL: &str = "rebuild dispatch is held: the protected ~/.cairn/rebuilds write floor (cairn/6384) has no live proof yet. `rebuild_floor_refuses_child_writes_even_after_an_approved_crossing_live` and `rebuild_floor_protects_relocated_roots_and_their_ancestors_live` must pass from an unconfined macOS terminal, with the summary posted on cairn/6384, before a request can launch the rebuild actor";
 
@@ -87,7 +57,6 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// One attempt, one rebuild id, so restart recovery finds the same row.
 pub(crate) fn rebuild_id(attempt_id: &str) -> String {
     format!("req-{attempt_id}")
 }
@@ -103,17 +72,13 @@ fn full_commit(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// launchd, injected so tests never touch the real domain.
 #[async_trait]
 pub(crate) trait Launchd: Send + Sync {
     async fn state(&self) -> ActorJob;
     async fn bootstrap(&self, plist: &Path) -> Result<(), String>;
-    /// Remove the label's definition. Called only for an exited actor: booting
-    /// out a running one would kill it mid-install.
     async fn bootout(&self) -> Result<(), String>;
 }
 
-/// The operator's `gui/<uid>` domain.
 #[cfg(target_os = "macos")]
 struct GuiDomain;
 
@@ -159,7 +124,6 @@ impl Launchd for GuiDomain {
     }
 }
 
-/// The project that builds this app, as its own store sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Source {
     pub project_id: String,
@@ -172,15 +136,12 @@ pub(crate) struct Source {
 pub(crate) struct CommitsSince {
     pub count: usize,
     pub capped: bool,
-    /// Newest first: (commit, subject).
     pub recent: Vec<(String, String)>,
 }
 
-/// The source questions the consumer asks, injected so tests need no jj store.
 #[async_trait]
 pub(crate) trait SourceStore: Send + Sync {
     async fn resolve(&self, orch: &Orchestrator) -> Result<Source, String>;
-    /// The full commit id `revision` names in the source project's store.
     async fn resolve_commit(
         &self,
         orch: &Orchestrator,
@@ -206,8 +167,6 @@ pub(crate) trait SourceStore: Send + Sync {
         source: &Source,
         commit: &str,
     ) -> Result<String, String>;
-    /// The Git object repository the acceptance was checked against, which the
-    /// actor fetches the accepted commit from: a local path, so no credential.
     async fn object_repository(
         &self,
         orch: &Orchestrator,
@@ -215,12 +174,8 @@ pub(crate) trait SourceStore: Send + Sync {
     ) -> Result<PathBuf, String>;
 }
 
-/// Production answers: the runner-owned jj store of the one project whose
-/// checkout builds a product named Cairn.
 struct ProjectStores;
 
-/// The signing identity `src-tauri/tauri.conf.json` names at `commit`, read
-/// from the project's object repository (a working tree or a bare store).
 pub(crate) fn signing_identity_at(
     object_repository: &Path,
     commit: &str,
@@ -246,10 +201,6 @@ pub(crate) fn signing_identity_of(tauri_conf: &str) -> Result<String, String> {
     }
 }
 
-/// The bundle identifier of the Cairn app, which is what makes a checkout the
-/// one that builds Cairn. `productName` is only a display string; the
-/// identifier carries signing, updates and keychain/TCC grants, so it does not
-/// drift casually.
 pub(crate) const CAIRN_BUNDLE_IDENTIFIER: &str = "com.cairn.desktop";
 
 pub(crate) fn builds_cairn(tauri_conf: &str) -> bool {
@@ -390,16 +341,11 @@ impl SourceStore for ProjectStores {
     }
 }
 
-/// Where a rebuild lives on this machine.
 #[derive(Debug, Clone)]
 pub(crate) struct RebuildHost {
-    /// The Cairn home (`~/.cairn`); the actor's `CAIRN_HOME`.
     pub home: PathBuf,
-    /// The protected journal root, `<home>/rebuilds`.
     pub rebuilds: PathBuf,
-    /// `~/Library/LaunchAgents`, where the one-shot plist goes.
     pub launch_agents: PathBuf,
-    /// The installed bundle this runner runs from, if it runs from one.
     pub app: Option<PathBuf>,
 }
 
@@ -423,7 +369,6 @@ impl RebuildHost {
     }
 }
 
-/// The bundle containing this executable, when it is `<X>.app/Contents/MacOS/<bin>`.
 pub(crate) fn installed_bundle(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
@@ -434,7 +379,6 @@ pub(crate) fn installed_bundle(exe: &Path) -> Option<PathBuf> {
         .then(|| bundle.to_path_buf())
 }
 
-/// What the facts provider gathered, before it is shaped into a document.
 #[derive(Debug, Clone)]
 pub(crate) struct FactsInputs {
     pub source: Source,
@@ -457,7 +401,6 @@ pub(crate) struct CheckResult {
     pub failure_kind: Option<String>,
     pub tests_ran: bool,
     pub commit: String,
-    /// Milliseconds since the Unix epoch.
     pub ran_at_ms: i64,
 }
 
@@ -471,11 +414,6 @@ fn median(values: &[i64]) -> Option<i64> {
     }
 }
 
-/// Shape the card's facts. Every fact carries when it was true: the document's
-/// `observedAt`, and each check result's own run time (the card computes its
-/// age, so a stored version does not go stale by the clock alone). Check results
-/// and compile status are reported for the operator, never gated (readiness is
-/// "builds only").
 pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
     let checks: Vec<Value> = inputs
         .checks
@@ -496,7 +434,6 @@ pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
         })
         .map(|(check, document)| {
             let mut document = document.clone();
-            // Incomplete or infrastructure evidence cannot establish a compile failure.
             document["verdict"] = json!(if !check.complete || check.failure_kind.is_some() {
                 "unknown"
             } else if check.tests_ran {
@@ -555,9 +492,6 @@ pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
     }
 }
 
-/// Map a settled ledger row onto the primitive's report. `None` while the
-/// actor may still be running: launched, and launchd shows it neither absent
-/// nor exited.
 pub(crate) fn decide_report(
     row: &RebuildRecord,
     launch: &LaunchIntent,
@@ -607,7 +541,6 @@ pub(crate) fn decide_report(
         "outcome": row.outcome, "summary": row.summary, "detail": detail,
         "lastPhase": last_phase, "launched": launched,
     });
-    // What the fence removed before this attempt's own actor could launch.
     if !row.actor_unloads.is_empty() {
         document["removedDefinitions"] = json!(row
             .actor_unloads
@@ -619,8 +552,6 @@ pub(crate) fn decide_report(
         receipt_id: receipt_id(&launch.attempt_id),
         document,
         outcome,
-        // Either nothing was ever launched, or launchd positively shows the
-        // label gone: the attempt's actor is fenced in both cases.
         settled: true,
         built_commit,
         frozen_at: at,
@@ -659,7 +590,6 @@ fn escape_xml(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The one-shot job: same shape the slice-one launcher wrote.
 pub(crate) fn actor_plist(argv: &[String], env: &[(String, String)], log: &Path) -> String {
     let strings = argv
         .iter()
@@ -676,15 +606,12 @@ pub(crate) fn actor_plist(argv: &[String], env: &[(String, String)], log: &Path)
         })
         .collect::<String>();
     let log = escape_xml(&log.display().to_string());
-    // Verification plus five minutes for cutover.
     let exit_timeout = VERIFY_TIMEOUT_SECONDS + 5 * 60;
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key><string>{ACTOR_LABEL}</string><key>ProgramArguments</key><array>{strings}</array><key>EnvironmentVariables</key><dict>{environment}</dict><key>RunAtLoad</key><true/><key>ExitTimeOut</key><integer>{exit_timeout}</integer><key>StandardOutPath</key><string>{log}</string><key>StandardErrorPath</key><string>{log}</string></dict></plist>"#
     )
 }
 
-/// An explicit allowlist: no run credential, release secret or callback
-/// address can reach a process that outlives every run.
 fn actor_env(home: &Path) -> Vec<(String, String)> {
     let mut env = vec![
         (
@@ -727,9 +654,6 @@ fn write_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
-/// The runner speaks in the journal only for an attempt whose actor it never
-/// launched: it records why, as the attempt's terminal outcome, so the refusal
-/// travels the same ledger path as every actor outcome.
 fn journal_refusal(root: &Path, id: &str, summary: &str) -> Result<(), String> {
     create_private_dir(root)?;
     let event = json!({
@@ -748,10 +672,6 @@ fn journal_refusal(root: &Path, id: &str, summary: &str) -> Result<(), String> {
         .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
-/// The actor's phases that run cargo: from the first rustc of the app build
-/// to the end of the voice engine's, the rebuild is compile work on this host.
-/// Every other phase the ledger accepts is general work: fetching, checking,
-/// signing, installing, handing over.
 const CARGO_PHASES: [(&str, &str); 2] = [
     ("build", "bun run tauri build --bundles app"),
     (
@@ -764,14 +684,9 @@ fn is_cargo_phase(phase: &str) -> bool {
     CARGO_PHASES.iter().any(|(name, _)| *name == phase)
 }
 
-/// The phase a launched attempt is in, as the colocated executor is told it.
-/// A cargo phase is a `ReleaseBuild`, compile work learned under the
-/// release-build profile; every other phase is `Other`, which no compile
-/// predicate counts and which learns nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RebuildPhase {
     pub name: String,
-    /// The command line the executor lists the adopted tree under.
     pub command: String,
     pub cargo: bool,
 }
@@ -801,8 +716,6 @@ impl RebuildPhase {
     }
 }
 
-/// The rebuild work the runner wants its colocated executor to count now:
-/// the open phase of one launched attempt, led by the actor's process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DesiredAdoption {
     pub key: String,
@@ -812,8 +725,6 @@ pub(crate) struct DesiredAdoption {
     pub leader_pid: u32,
 }
 
-/// The phase `row` is in now: its latest phase still open. The ledger admits
-/// only the phases the actor journals, so every one it holds maps.
 fn open_phase(row: &RebuildRecord) -> Option<RebuildPhase> {
     row.phases
         .iter()
@@ -822,11 +733,6 @@ fn open_phase(row: &RebuildRecord) -> Option<RebuildPhase> {
         .map(|open| RebuildPhase::named(&open.name))
 }
 
-/// What the colocated executor should be counting, from launchd's answer and
-/// the ingested ledger: `Some` only while the label is Running with a pid
-/// and a launched attempt with no outcome has a phase open. The label alone
-/// is never enough: the executor verifies and measures that pid's tree, so
-/// what is counted is the tree.
 pub(crate) fn desired_adoption(job: &ActorJob, rows: &[RebuildRecord]) -> Option<DesiredAdoption> {
     if job.state != ActorState::Running {
         return None;
@@ -835,7 +741,6 @@ pub(crate) fn desired_adoption(job: &ActorJob, rows: &[RebuildRecord]) -> Option
     rows.iter()
         .filter(|row| row.outcome.is_none())
         .filter_map(|row| {
-            // An updater install has no request attempt; its row names it.
             let (recorded_at, attempt_id) = match (&row.launch, &row.update) {
                 (Some(launch), _) => (launch.recorded_at, launch.attempt_id.clone()),
                 (None, Some(update)) => (update.recorded_at, row.id.clone()),
@@ -857,8 +762,6 @@ pub(crate) fn desired_adoption(job: &ActorJob, rows: &[RebuildRecord]) -> Option
         .map(|(_, desired)| desired)
 }
 
-/// Whether `phase` of `rebuild_id` ended reporting success. A phase still
-/// open when its tree was released ended with its actor, which is a failure.
 fn phase_succeeded(rows: &[RebuildRecord], rebuild_id: &str, phase: &str) -> bool {
     rows.iter()
         .find(|row| row.id == rebuild_id)
@@ -871,8 +774,6 @@ fn phase_succeeded(rows: &[RebuildRecord], rebuild_id: &str, phase: &str) -> boo
         .is_some_and(|ended| ended.outcome.as_deref() == Some("ok"))
 }
 
-/// The one identity every rebuild's release build is learned under, so its
-/// memory profile accumulates across rebuilds as a lane's does across runs.
 fn release_build_identity() -> CommandResourceIdentity {
     CommandResourceIdentity {
         version: COMMAND_RESOURCE_IDENTITY_VERSION,
@@ -881,12 +782,9 @@ fn release_build_identity() -> CommandResourceIdentity {
     }
 }
 
-/// The colocated executor, injected so tests never need a live link.
 #[async_trait]
 pub(crate) trait TreeAdopter: Send + Sync {
     fn generation(&self, orch: &Orchestrator) -> Option<u64>;
-    /// The keys the colocated executor's latest snapshot reports adopted under
-    /// the actor's label: its own account, which survives a link gap.
     fn adopted_keys(&self, orch: &Orchestrator) -> Vec<String>;
     async fn reservation(
         &self,
@@ -950,27 +848,15 @@ impl TreeAdopter for ColocatedExecutor {
     }
 }
 
-/// What this runner asked of the colocated executor. Never the authority on
-/// what the executor holds, which is its own report: this only remembers a
-/// key the report may not show yet (an adopt answered late, or a tree whose
-/// leader ended before its release) and paces asking again.
 #[derive(Default)]
 struct AdoptionAsks {
-    /// The key last asked to be adopted, until it is released.
     asked: Option<String>,
-    /// When that key was last asked for, on which link, and how many asks in
-    /// a row went unconfirmed.
     last_ask: Option<(u64, i64, u32)>,
 }
 
-/// The first wait before asking again for an adoption the executor has not
-/// reported: a refusal may be a transient read, and an older executor never
-/// answers. Doubles per unconfirmed ask, to [`ADOPT_RETRY_MAX_MS`].
 const ADOPT_RETRY_MS: i64 = 30_000;
 const ADOPT_RETRY_MAX_MS: i64 = 600_000;
 
-/// The attempt and phase an adoption key names, `rebuild:<attempt>:<phase>`,
-/// so a key read back from the executor can be settled after a runner restart.
 fn adoption_key_parts(key: &str) -> Option<(&str, &str)> {
     key.strip_prefix("rebuild:")?.rsplit_once(':')
 }
@@ -980,18 +866,14 @@ pub(crate) struct RebuildConsumer {
     launchd: Arc<dyn Launchd>,
     source: Arc<dyn SourceStore>,
     adopter: Arc<dyn TreeAdopter>,
-    /// [`MACOS_FLOOR_PROVEN`] in production.
     dispatch_enabled: bool,
-    /// The primitive holds this from before its claim until dispatch returns,
-    /// and reconciliation holds it too: a claimed attempt with no ledger row
-    /// seen under it was abandoned by an earlier runner, never in flight here.
+    // WHY: Dispatch and reconciliation share this lock across the claim so a rowless in-flight claim is not recovered as abandoned.
     serial: Arc<tokio::sync::Mutex<()>>,
     adoption: tokio::sync::Mutex<AdoptionAsks>,
     adopt_retry_ms: i64,
 }
 
 impl RebuildConsumer {
-    /// The gate is the constant; no runtime value can change it.
     pub(crate) fn new(
         host: RebuildHost,
         launchd: Arc<dyn Launchd>,
@@ -1016,7 +898,6 @@ impl RebuildConsumer {
         self
     }
 
-    /// Exercise the held path in tests only.
     #[cfg(test)]
     fn with_gate_closed_for_test(mut self) -> Self {
         self.dispatch_enabled = false;
@@ -1079,7 +960,6 @@ impl RebuildConsumer {
         })
     }
 
-    /// Every refusal before bootstrap is journalled as the attempt's outcome.
     async fn launch(
         &self,
         orch: &Orchestrator,
@@ -1113,7 +993,6 @@ impl RebuildConsumer {
             &bun,
             &script,
         )?;
-        // The last check before the physical act, against the live attempt.
         context
             .recheck_for(orch, &acceptance)
             .await
@@ -1123,16 +1002,13 @@ impl RebuildConsumer {
             .await
             .map_err(|error| error.to_string())?;
         if let Err(error) = self.launchd.bootstrap(&plist).await {
-            // Not a refusal: launchd may have loaded the job before failing to
-            // answer. The reconciler settles it from launchd's own state.
+            // WHY: A failed bootstrap reply can follow a successful load; reconcile against launchd rather than settling a refusal here.
             tracing::warn!(rebuild = id, %error, "rebuild actor bootstrap reported an error");
         }
         Ok(())
     }
 
-    /// The physical fence is the label itself, whoever loaded it. An exited
-    /// definition holds the label without an actor: its attempt is settled
-    /// first, then it is booted out and named on `id`'s row.
+    // WHY: An unreadable label cannot prove the actor absent; settle an exited attempt before unloading its surviving one-shot definition.
     async fn fence(&self, orch: &Orchestrator, id: &str) -> Result<(), String> {
         let job = self.launchd.state().await;
         match job.state {
@@ -1171,10 +1047,6 @@ impl RebuildConsumer {
         }
     }
 
-    /// The ledger row of the launched attempt or updater install whose staged
-    /// actor script (`<rebuilds>/<id>/rebuild.js`) the definition runs. A
-    /// definition naming no such row (a hand-run rebuild, a stale staging
-    /// directory) is never adopted as any act's outcome.
     async fn launched_owner(
         &self,
         orch: &Orchestrator,
@@ -1199,8 +1071,6 @@ impl RebuildConsumer {
             .filter(RebuildRecord::bootstrap_requested))
     }
 
-    /// Boot an exited definition out, confirm the label is gone, and record
-    /// both on `record_on`'s row.
     async fn unload(
         &self,
         orch: &Orchestrator,
@@ -1234,11 +1104,6 @@ impl RebuildConsumer {
         Ok(unload)
     }
 
-    /// After a pass's reports: an exited actor whose own attempt has frozen
-    /// its report is booted out, so the domain returns to absent. A definition
-    /// no launched attempt owns is left to the next launch's fence, which
-    /// names it on that attempt's report. One try per attempt: a bootout that
-    /// failed is retried by that fence, not every pass.
     async fn unload_settled(&self, orch: &Orchestrator, job: &ActorJob) -> Result<(), String> {
         let Some(owner) = self.launched_owner(orch, job).await? else {
             return Ok(());
@@ -1275,9 +1140,7 @@ impl RebuildConsumer {
     ) -> Result<PathBuf, String> {
         let dir = self.stage_dir(id)?;
         let env_file = source.checkout.join(".env");
-        // A reference to the checked attempt, never a bearer: the actor holds no
-        // credential, and the protected floor is what makes this file the
-        // runner's.
+        // WHY: The protected floor authenticates this staged attempt reference without giving the actor a bearer credential.
         let spec = json!({
             "id": id,
             "home": self.host.home,
@@ -1304,7 +1167,6 @@ impl RebuildConsumer {
         self.stage_actor(id, &dir, &spec, bun, script)
     }
 
-    /// The install's private directory, `<rebuilds>/<id>`, created fresh.
     fn stage_dir(&self, id: &str) -> Result<PathBuf, String> {
         let root = &self.host.rebuilds;
         create_private_dir(root)?;
@@ -1320,8 +1182,6 @@ impl RebuildConsumer {
         Ok(dir)
     }
 
-    /// Stage the actor beside `spec` and write the one-shot plist that runs
-    /// it: the parts every act shares, whatever its mode.
     fn stage_actor(
         &self,
         id: &str,
@@ -1331,7 +1191,7 @@ impl RebuildConsumer {
         script: &Path,
     ) -> Result<PathBuf, String> {
         let root = &self.host.rebuilds;
-        // One bun for every rebuild, so the operator's macOS grants to it last.
+        // WHY: A stable Bun path preserves the operator's macOS grants across rebuilds.
         let staged_bun = super::stage_actor_runtime(root, bun)?;
         let staged_script = dir.join(ACTOR_SCRIPT);
         fs::copy(script, &staged_script)
@@ -1359,11 +1219,6 @@ impl RebuildConsumer {
         Ok(plist)
     }
 
-    /// Install an update the desktop operator consented to, through the
-    /// actor's install mode. No source store, acceptance or checkout is read:
-    /// the payload the desktop verified is the whole input. Returns the
-    /// install's ledger id; a refusal after its row exists is journalled as
-    /// its outcome too, so the desktop reads it back after any restart.
     pub(crate) async fn launch_update(
         &self,
         orch: &Orchestrator,
@@ -1442,10 +1297,6 @@ impl RebuildConsumer {
         Ok(())
     }
 
-    /// The payload must be a regular file the runner's user owns alone,
-    /// directly inside `<rebuilds>/incoming`, with one link and no symlink on
-    /// the way: the floor makes that directory the desktop's and the runner's,
-    /// never an agent's.
     fn incoming_payload(&self, payload: &Path) -> Result<PathBuf, String> {
         use std::os::unix::fs::MetadataExt;
         let incoming = self.host.rebuilds.join(INCOMING);
@@ -1506,9 +1357,6 @@ impl RebuildConsumer {
         }
     }
 
-    /// Freeze an updater install's outcome once its actor is gone. Runs under
-    /// `serial`, as `launch_update` does, so a recorded row with no bootstrap
-    /// and no outcome is one an earlier runner abandoned, never one in flight.
     async fn settle_update(
         &self,
         orch: &Orchestrator,
@@ -1564,8 +1412,6 @@ impl RebuildConsumer {
         Ok(true)
     }
 
-    /// Record, once per act, the migrations it applied unshown, and the
-    /// `app_version_changed` fact that carries them.
     #[allow(clippy::too_many_arguments)]
     async fn record_version_change(
         &self,
@@ -1607,7 +1453,6 @@ impl RebuildConsumer {
         }
     }
 
-    /// Claims an earlier runner made and never recorded a launch for.
     async fn adopt_abandoned_claims(&self, orch: &Orchestrator) -> Result<(), String> {
         let requests = request_store::list_requests(
             &orch.db.local,
@@ -1634,9 +1479,6 @@ impl RebuildConsumer {
                 {
                     continue;
                 }
-                // No ledger row proves the actor never launched. An
-                // acceptance a runner restart interrupted there is carried,
-                // or re-asked, on the facts standing now (tenet 1512).
                 if crate::operator_requests::carry::evaluate_gated(orch, attempt)
                     .await
                     .is_ok()
@@ -1660,9 +1502,7 @@ impl RebuildConsumer {
         Ok(())
     }
 
-    /// Observe launchd, then ingest, then decide: an actor that wrote its
-    /// outcome and exited is read from a final journal, never declared dead.
-    /// Only then is an exited actor's definition unloaded.
+    // WHY: Read launchd before ingesting, so an observed exit is paired with the actor's final journal.
     async fn reconcile_locked(&self, orch: &Orchestrator) -> Result<usize, String> {
         self.adopt_abandoned_claims(orch).await?;
         let job = self.launchd.state().await;
@@ -1696,10 +1536,6 @@ impl RebuildConsumer {
         Ok(reported)
     }
 
-    /// Hold new operator acts for this Mac while a rebuild waits to relaunch
-    /// or stops the runner, and answer the waiting actor with what is still
-    /// running here. An answer that cannot be read or written leaves the
-    /// actor to proceed after its silence bound, as rebuilds always have.
     async fn sync_relaunch_hold(&self, orch: &Orchestrator, rows: &[RebuildRecord]) {
         let (held, waiting) = relaunch_hold(rows);
         orch.fleet.set_relaunch_hold(held);
@@ -1725,15 +1561,6 @@ impl RebuildConsumer {
         self.reconcile_locked(orch).await
     }
 
-    /// Bring the colocated executor's count of the rebuild's build in line
-    /// with [`desired_adoption`], reconciling against what the executor itself
-    /// reports adopted. Every key it reports, or that this runner asked for,
-    /// other than the desired one is released, so an adoption that survived a
-    /// link gap, or that was accepted after its answer timed out, is settled
-    /// when its phase ends. The desired key is asked for until the executor
-    /// reports it, with backoff, and at once on a new link. Visibility only:
-    /// what the executor does with the count is its ordinary measured
-    /// admission, never a hold of this module's.
     async fn sync_adoption(&self, orch: &Orchestrator, job: &ActorJob, rows: &[RebuildRecord]) {
         let desired = desired_adoption(job, rows);
         let Some(generation) = self.adopter.generation(orch) else {
@@ -1785,8 +1612,6 @@ impl RebuildConsumer {
             concurrency_units: 0,
             ..ResourceReservation::default()
         };
-        // Only cargo is priced by what release builds have measured; a general
-        // phase is visible and measured, never charged or learned.
         let (resource_reservation, identity) = if desired.phase.cargo {
             let identity = release_build_identity();
             let reservation = self
@@ -1809,8 +1634,7 @@ impl RebuildConsumer {
             resource_reservation,
             command_resource_identity: identity,
         };
-        // An error is an unknown outcome, never a refusal to remember: the
-        // executor may still accept it, and its report is what settles it.
+        // WHY: A timed-out adoption can still take effect; the executor's report, not the reply, settles it.
         match self
             .adopter
             .change(
@@ -1832,11 +1656,6 @@ impl RebuildConsumer {
         }
     }
 
-    /// Release `key` and, when the phase it names runs cargo, teach the
-    /// release-build profile its measurement, as a success only when that
-    /// phase ended reporting `ok`. The key's own phase decides, so a key read
-    /// back after a runner restart is classified as when it was adopted. A
-    /// general phase, or a key the executor no longer holds, teaches nothing.
     async fn release_adoption(
         &self,
         orch: &Orchestrator,
@@ -1889,8 +1708,6 @@ impl RebuildConsumer {
             return Err("the launch intent names a different attempt".into());
         }
         let adapter = orch.operator_requests.consumer(KIND)?;
-        // Restart and live paths alike: the checked context comes from durable
-        // state, and recovery is effect-free; only `report` follows.
         let context = recover_claimed_request(
             orch,
             &launch.authorization_event_id,
@@ -1909,9 +1726,6 @@ impl RebuildConsumer {
                     .map_err(|error| error.to_string())?
             }
         };
-        // A rebuild names no migrations before it runs, so every one it
-        // applied is unshown. The settling runner is the new one, whose boot
-        // recorded the build it replaced.
         let from = crate::orchestrator::wakes::current_boot()
             .and_then(|boot| boot.build_change.as_ref())
             .map(|change| change.from_version.clone());
@@ -1926,8 +1740,7 @@ impl RebuildConsumer {
             row.outcome.as_deref().unwrap_or("failed"),
         )
         .await;
-        // A replay after a crash before acknowledgement sends the same bytes
-        // under the same receipt; the primitive treats it as the ack it missed.
+        // WHY: Replay after a lost acknowledgment must use the frozen bytes and receipt.
         context
             .report(
                 orch,
@@ -1947,8 +1760,6 @@ impl RebuildConsumer {
     }
 }
 
-/// Whether a row's act has frozen its outcome: a request launch's report, or
-/// an updater install's settlement.
 fn row_settled(row: &RebuildRecord) -> bool {
     row.consumer_report.is_some()
         || row
@@ -1957,7 +1768,6 @@ fn row_settled(row: &RebuildRecord) -> bool {
             .is_some_and(|update| update.settled.is_some())
 }
 
-/// The applied migrations the operator was not shown before the act.
 pub(crate) fn unshown_migrations(
     applied: Vec<MigrationRef>,
     shown: &[MigrationRef],
@@ -1982,7 +1792,6 @@ fn intent(acceptance: &RequestAcceptance, authorization_event_id: &str) -> Launc
     }
 }
 
-/// The latest main-cadence verdict per check and platform, newest first.
 async fn latest_main_checks(orch: &Orchestrator, project_id: &str) -> Vec<CheckResult> {
     let Ok(db) = cairn_core_base::routing::routing_db_for_id(&orch.db, project_id).await else {
         return vec![];
@@ -2000,8 +1809,6 @@ async fn latest_main_checks(orch: &Orchestrator, project_id: &str) -> Vec<CheckR
             tests_ran: row.i64(7)? != 0,
         })
     };
-    // A merge-queue landing promoted to main's ledger is main's verdict at
-    // the landed commit.
     let promoted = db
         .query_all(
             "SELECT pm.check_name,pm.verdict_platform,o.verdict,pm.landed_commit_sha,o.ran_at,o.complete,o.failure_kind,EXISTS(SELECT 1 FROM check_test_results t WHERE t.observation_id=o.id AND t.status IN ('passed','failed')) FROM check_main_promotions pm INDEXED BY idx_check_main_promotions_recent JOIN check_result_observations o ON o.id=pm.source_observation_id WHERE pm.project_id=?1 AND pm.promoted_at>?2 ORDER BY pm.promoted_at DESC LIMIT 2000".to_string(),
@@ -2040,8 +1847,6 @@ impl RequestConsumer for RebuildConsumer {
     }
 
     async fn availability(&self, _: &Orchestrator) -> Result<(), String> {
-        // Filing is refused too: a card that can never be accepted is worse
-        // than an immediate, named refusal to the requesting thread.
         self.gate()?;
         self.host.bundled_actor().map(|_| ())
     }
@@ -2137,8 +1942,6 @@ impl RequestConsumer for RebuildConsumer {
         Err("rebuild has no executor target".into())
     }
 
-    /// The ledger row is the evidence: a report is accepted only when it is the
-    /// exact one this consumer froze on the attempt's row.
     async fn verify_report(
         &self,
         orch: &Orchestrator,
@@ -2173,15 +1976,12 @@ impl RequestConsumer for RebuildConsumer {
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
     ) -> Result<(), String> {
-        // Runs under `exclusion`, which the primitive took before claiming.
         let acceptance = context.acceptance().clone();
         let id = rebuild_id(&acceptance.attempt_id);
         let event = context.authorization_event_id();
         if let Err(error) =
             ledger::record_launch_intent(&orch.db.local, &id, intent(&acceptance, event)).await
         {
-            // Nothing was staged or launched: settle the attempt directly so the
-            // request reopens instead of holding the fence on nothing.
             let document = json!({"rebuild": format!("cairn://rebuilds/{id}"), "detail": format!("the launch intent could not be recorded: {error}"), "launched": false});
             return context
                 .report(
@@ -2238,13 +2038,10 @@ impl RequestConsumer for RebuildConsumer {
                 .unwrap_or("stop-runner");
             return Err(format!("cancellation refused during {phase}: the rebuild has passed stop-runner and will finish or roll back by itself"));
         }
-        // The actor polls this marker and owns its own stop fence, so a marker
-        // that races stop-runner is reported by the actor as too late.
+        // WHY: The actor owns the stop fence; only it can say whether a racing cancellation marker arrived in time.
         write_marker(&self.host.rebuilds.join(&id).join("cancel"), operator)
     }
 
-    /// Relaunch now: the actor stops waiting for operator acts still running
-    /// on this Mac and goes on to stop the runner, which stops them.
     async fn proceed(
         &self,
         orch: &Orchestrator,
@@ -2269,7 +2066,6 @@ impl RequestConsumer for RebuildConsumer {
     }
 }
 
-/// Write an operator's marker for the actor; an existing one stands.
 fn write_marker(marker: &Path, operator: &PrincipalRef) -> Result<(), String> {
     let content = json!({"requestedAt": chrono::Utc::now().to_rfc3339(), "operator": operator});
     match write_private(marker, format!("{content}\n").as_bytes(), 0o600) {
@@ -2279,8 +2075,7 @@ fn write_marker(marker: &Path, operator: &PrincipalRef) -> Result<(), String> {
     }
 }
 
-/// The phase in which the actor waits for operator acts running on this Mac
-/// before it stops the runner (`awaitRelaunchClearance` in `rebuild-lib.ts`).
+// WHY: Match `awaitRelaunchClearance` in `scripts/rebuild-lib.ts`.
 const RELAUNCH_WAIT: &str = "relaunch-wait";
 
 fn open_phase_name(row: &RebuildRecord) -> Option<&str> {
@@ -2291,11 +2086,6 @@ fn open_phase_name(row: &RebuildRecord) -> Option<&str> {
         .map(|phase| phase.name.as_str())
 }
 
-/// Whether a rebuild holds new operator acts for this Mac, and the one
-/// waiting to relaunch, if any. The hold covers the wait, the runner stop
-/// that follows it, and the moment between the two, when the journal shows
-/// the wait ended and the stop not yet begun. It ends with the row's outcome
-/// or any later phase.
 fn relaunch_hold(rows: &[RebuildRecord]) -> (bool, Option<&RebuildRecord>) {
     let mut held = false;
     let mut waiting = None;
@@ -2315,7 +2105,6 @@ fn relaunch_hold(rows: &[RebuildRecord]) -> (bool, Option<&RebuildRecord>) {
     (held, waiting)
 }
 
-/// What `relaunch.json` says: the acts held, and `clear` when there are none.
 fn relaunch_document(holding: &[impl serde::Serialize], written_at_unix_ms: i64) -> Value {
     json!({
         "writtenAt": written_at_unix_ms,
@@ -2324,7 +2113,6 @@ fn relaunch_document(holding: &[impl serde::Serialize], written_at_unix_ms: i64)
     })
 }
 
-/// Replace `path` whole, so the actor never reads a partial answer.
 fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let staged = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     write_private(&staged, bytes, 0o600)?;
@@ -2334,9 +2122,7 @@ fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Register the consumer and start its reconciler. Hosts call this once,
-/// before the request delivery worker, so no accepted dispatch can find the
-/// kind unregistered.
+// WHY: Register before starting request delivery so an accepted dispatch always finds its consumer.
 #[cfg(target_os = "macos")]
 pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
     let consumer = Arc::new(RebuildConsumer::production(orch));

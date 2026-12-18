@@ -1,30 +1,16 @@
-//! Stable tokio runtime metrics.
-//!
-//! Only metrics that compile WITHOUT the `tokio_unstable` cfg (which a shipped
-//! build cannot set) are collected. On the workspace's pinned tokio (1.49) that
-//! is exactly: `num_workers`, `num_alive_tasks`, `global_queue_depth`, and the
-//! per-worker `worker_total_busy_duration` (gated on 64-bit atomics via
-//! `cfg_64bit_metrics!`, NOT on `tokio_unstable`). Verified against the pinned
-//! source: `spawned_tasks_count`, `worker_mean_poll_time`, and
-//! `io_driver_ready_count` are all behind `feature! { #![all(tokio_unstable,
-//! ...)] }` in 1.49, so they are deliberately omitted here.
+// WHY: Shipped builds cannot set `tokio_unstable`; collect only metrics available on stable Tokio.
 
 use tokio::runtime::RuntimeMetrics;
 
-/// A point-in-time read of the stable tokio runtime metrics.
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeSnapshot {
     pub(crate) num_workers: usize,
     pub num_alive_tasks: usize,
     pub global_queue_depth: usize,
-    /// Sum of every worker's cumulative busy duration, in nanoseconds. `None`
-    /// on targets without 64-bit atomics, where the underlying metric does not
-    /// exist (every Cairn target has them, so this is `Some` in practice).
     pub(crate) total_worker_busy_nanos: Option<u128>,
 }
 
 impl RuntimeSnapshot {
-    /// Read the stable metrics from a runtime's [`RuntimeMetrics`] handle.
     pub fn read(metrics: &RuntimeMetrics) -> Self {
         let num_workers = metrics.num_workers();
         Self {
@@ -35,10 +21,6 @@ impl RuntimeSnapshot {
         }
     }
 
-    /// Mean busy ratio across workers between two snapshots: busy-time delta /
-    /// (wall elapsed x workers). ~1.0 means every worker was fully busy the
-    /// whole interval. `None` when either snapshot lacks the busy metric or the
-    /// denominator is zero.
     pub fn busy_ratio_since(&self, prev: &RuntimeSnapshot, elapsed_nanos: u128) -> Option<f64> {
         let now = self.total_worker_busy_nanos?;
         let then = prev.total_worker_busy_nanos?;

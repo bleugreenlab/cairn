@@ -1,74 +1,3 @@
-//! Bridged reads: what a page's frame may read, and with whose authority.
-//!
-//! # Authority
-//!
-//! A page is agent-authored code, so a bridged read never runs with the
-//! viewer's authority. It runs as the page's OWNER would run it: a thread's
-//! page as that thread, a draft on an issue node as that node's run. Two
-//! things make that true:
-//!
-//! - Every deictic target is expanded against the owner before dispatch:
-//!   `cairn:~/...` joins the owner's canonical home (the same join the read
-//!   path uses for an agent), and `cairn:@/...` its project. Nothing in the
-//!   batch is relative to the viewer.
-//! - The batch is dispatched as a read with no run identity, and a read with
-//!   no run identity is otherwise the operator's own. Every producer that
-//!   widens on that is gated here instead: attachments are reachable only
-//!   inside the owner's project, and the run-windowed posts corpus is refused.
-//!   The structural fix, an explicit owner context the run-keyed producers
-//!   consult, replaces these special cases (see the issue linked from
-//!   `docs/pages.md`).
-//!
-//! # Rows only
-//!
-//! On top of the owner's authority, a page reads only database rows (tenet
-//! #1312): the tables of thread databases in its own project, and the
-//! application database's announced tables read-only, as one table's rows,
-//! one row, or `?sql=` over either store ([`gate_targets`]). Every other
-//! target is refused with the pattern that replaces it: a service reads the
-//! source and writes rows, and the page shows the rows. The gate also asks
-//! for JSON and passes the page's own `limit`/`offset` through unchanged, so a
-//! page reads every row its target names unless it asks for fewer, as any
-//! read from code does; [`target_scope`] names the tables whose change
-//! re-reads a target, which is all the host's liveness consults. So no page,
-//! however it is written, holds a subscription that re-reads on "any change".
-//!
-//! The viewer is recorded on every logged call as the actor who had the page
-//! open. The caller derives that record from verified credentials only.
-//!
-//! # The reader's grants
-//!
-//! A frame viewer is only recorded: a page never borrows a person's authority
-//! (cairn/5450). A rendered read is different, because its output goes to the
-//! agent that asked: a page must not show an agent what that agent could not
-//! read itself. So a bridged read's effective authority is the INTERSECTION
-//! of the owner's authority, the page's manifest, and the reader's grants
-//! ([`PageReader`]). Intersection only narrows, so no read ever runs with more
-//! than the owner's authority. Where the reader's grants cannot be represented,
-//! every read is refused: the absence of a representable grant never selects
-//! the owner's authority instead.
-//!
-//! A page reads only databases, so the intersection is a question about
-//! databases: which ones may the reader read itself? Through its own read path
-//! an agent run may read the application database (read-only) and every thread
-//! database, which is everything the owner gate admits, so an agent reader
-//! narrows nothing today. An enrolled outside client's grant covers rendered
-//! resources and never storage, so every page read is refused to it. A caller
-//! that names no one is held to exactly the rule its own run-less read is.
-//! A reader whose grants cannot be represented is refused every read.
-//!
-//! Who the reader is comes from the request's verified origin, never from
-//! the absence of a run: a request with no run is the operator only when the
-//! transport stamped it as the verified desktop operator.
-//!
-//! # Origin
-//!
-//! A bridged read is dispatched with an explicit origin marker
-//! ([`PAGE_READ_ORIGIN`]) on its request, so a page reading another page's
-//! rendered view is refused rather than spawning a render from inside a render.
-//! The marker travels with the request through every dispatch, including one
-//! a spawned task performs, which a task-local would not survive.
-
 use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
 use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
 use cairn_uri::{canonical_project, parse_uri, CairnResource};
@@ -84,16 +13,10 @@ use crate::resource_support::sql_policy::{referenced_tables, CatalogEntry};
 use cairn_common::protocol::ApiClientOrigin;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Why a bridged read is being made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageReadPurpose {
-    /// A one-shot `cairn.read` / `cairn.readBatch`.
     Read,
-    /// A subscription's opening read.
     SubscribeOpen,
-    /// A subscription's re-read on a change to its table. Not logged here: the
-    /// opening call's row covers the target, and the host that ran the
-    /// re-reads records them as counted `refresh` rows.
     SubscribeRefresh,
 }
 
@@ -115,67 +38,37 @@ impl PageReadPurpose {
     }
 }
 
-/// `page_read`'s arguments.
 #[derive(Debug, Clone)]
 pub struct PageReadRequest {
     pub project_id: String,
-    /// The canonical page URI.
     pub page: String,
     pub version: i32,
     pub paths: Vec<String>,
     pub include_bodies: bool,
     pub purpose: PageReadPurpose,
-    /// Whose grants the read is intersected with.
     pub reader: PageReader,
 }
 
-/// The `_cairn_origin` a bridged read's dispatch carries.
 pub(crate) const PAGE_READ_ORIGIN: &str = "page";
 
-/// Whether `request` is a page's own bridged read.
 pub(crate) fn is_page_read(request: &McpCallbackRequest) -> bool {
     request.payload.get("_cairn_origin").and_then(Value::as_str) == Some(PAGE_READ_ORIGIN)
 }
 
-/// Who a bridged read is FOR, as distinct from whose authority it runs with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageReader {
-    /// A person with the page open in a frame. Recorded on the log, never
-    /// consulted: the cairn/5450 ruling that a page does not borrow a viewer's
-    /// authority.
     FrameViewer,
-    /// The verified desktop operator: a request the transport stamped
-    /// `DispatchOrigin::DesktopOperator` (`is_desktop_operator`) after the
-    /// invoke proved operator authority. It narrows nothing, because
-    /// the operator may already read everything a page's owner may.
     Operator,
-    /// An agent run reading the page's rendered view.
     Agent(AgentReader),
-    /// An enrolled outside agent (tenets 1334, 1407), narrowed by the same
-    /// per-target rule its own reads meet ([`api_client::origin_read_target_refusal`]).
-    /// A page reads only databases, which that grant never covers, so every
-    /// read is refused.
     Client(Box<ApiClientOrigin>),
-    /// A caller nothing identifies (tenet 1407): no origin, or a local process
-    /// that speaks for no run. Held to exactly what its own run-less read may
-    /// reach ([`is_run_less_readable`]) and recorded as unattributed.
     Unattributed(UnattributedReader),
-    /// A reader whose grants cannot be represented. Every read is refused with
-    /// this reason.
     Unrepresentable(String),
 }
 
-/// Which unattributed caller a [`PageReader::Unattributed`] read came from.
-/// Recorded, never consulted: every one of them reaches the same reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnattributedReader {
-    /// A request with no run and no origin, such as the app's Read pane, whose
-    /// door takes no operator credential.
     NoOrigin,
-    /// The machine credential (which is also the runner's session token) at
-    /// the callback.
     UnverifiedLocal,
-    /// A resident process Cairn started for no run, named by its relay.
     RelayedRunLessProcess,
 }
 
@@ -189,21 +82,13 @@ impl UnattributedReader {
     }
 }
 
-/// An agent run reading a page's rendered view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentReader {
     pub run_id: String,
-    /// The run's canonical home.
     pub home: String,
 }
 
 impl PageReader {
-    /// The reader of a resource read, from the request's verified origin: the
-    /// desktop operator only when the transport stamped it so, an enrolled
-    /// client as itself, a caller that speaks for no run as unattributed, the
-    /// authenticated agent run behind a run id, or unrepresentable when that
-    /// run id does not resolve to an agent. A missing run is never the
-    /// operator.
     pub async fn for_request(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
         if request.is_desktop_operator() {
             return Self::Operator;
@@ -232,8 +117,6 @@ impl PageReader {
         }
     }
 
-    /// The actor the call log records for this reader, or `None` to keep the
-    /// caller's own record (a frame's verified viewer).
     pub(crate) fn actor(&self) -> Option<Value> {
         match self {
             Self::FrameViewer => None,
@@ -260,10 +143,6 @@ impl PageReader {
         }
     }
 
-    /// The targets this reader may receive, or every refusal. All-or-nothing,
-    /// like the owner gate. Each reader is narrowed by the rule its own reads
-    /// meet (see "The reader's grants" above), so a page never hands a reader
-    /// a row that reader's own read would be refused.
     pub(crate) fn narrow(&self, targets: &[PageTarget]) -> Result<(), Vec<String>> {
         let refuse = |why: &dyn Fn(&str) -> Option<String>| {
             let refusals: Vec<String> = targets
@@ -289,7 +168,6 @@ impl PageReader {
     }
 }
 
-/// `page_log_event`'s arguments.
 #[derive(Debug, Clone)]
 pub struct PageLogEvent {
     pub project_id: String,
@@ -301,14 +179,10 @@ pub struct PageLogEvent {
     pub detail: String,
 }
 
-/// Why a bridged call did not return a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageCallError {
-    /// The request itself is malformed or names no such page.
     BadRequest(String),
-    /// A target the page may not read. Logged.
     Refused(String),
-    /// The read could not complete. Logged.
     Failed(String),
 }
 
@@ -329,7 +203,6 @@ pub(super) struct ResolvedPage {
     pub(super) row: PageRow,
 }
 
-/// The page version a call names, refusing one from another project.
 pub(super) async fn resolve(
     orch: &Orchestrator,
     project_id: &str,
@@ -361,10 +234,7 @@ pub(super) async fn resolve(
     })
 }
 
-/// The application tables a page may read. Each announces its writes as a
-/// `db-change` naming the table, which is what re-reads a page's subscription;
-/// a table that announced nothing would sit stale on the page, so it is
-/// refused instead. A page's own pages are rows of `artifacts`.
+// WHY: Only admit app tables that announce their writes; otherwise subscriptions silently go stale.
 pub const PAGE_APP_TABLES: &[&str] = &[
     "issues",
     "comments",
@@ -380,47 +250,31 @@ pub const PAGE_APP_TABLES: &[&str] = &[
     "issue_criteria",
 ];
 
-/// What a page reads instead of anything that is not rows, named in every
-/// refusal of such a target.
 const ROWS_ONLY: &str = "a page reads only database rows: its thread's tables (cairn:~/db/<table>, cairn:~/db/<table>/<pk>), the application database read-only (cairn://db/<table>), or ?sql= over either, through useRows, useRow and useQuery. Anything else (an https API, vcs history, transcripts, any other resource) reaches a page as rows a service writes: a service method, called on demand or on the service's schedule, reads the source with its own authority and writes rows to the thread's database, and the page shows those rows";
 
-/// The database a page target reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PageStore {
-    /// A thread's database in the page's own project.
     Thread {
         project: String,
         home: cairn_uri::ThreadHome,
     },
-    /// The application database, read-only.
     App,
 }
 
-/// What a page target reads from its store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PageReadShape {
-    /// One table's rows (`.../db/<table>`).
     Rows { table: String },
-    /// One row by primary key (`.../db/<table>/<pk>`).
     Row { table: String },
-    /// A read-only `?sql=` statement over the store.
     Sql { sql: String },
 }
 
-/// One admitted page target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageTarget {
-    /// The canonical target the read dispatches: deictics expanded against the
-    /// owner, the page's own window kept, `format=json`.
     pub(crate) uri: String,
     pub(crate) store: PageStore,
     pub(crate) shape: PageReadShape,
 }
 
-/// Each requested target as the owner would read it, or every refusal.
-///
-/// Refusal is all-or-nothing: a batch with one refused target reads nothing,
-/// so a page never receives a partial answer it might mistake for a whole one.
 pub fn gate_targets(
     address: &PageAddress,
     paths: &[String],
@@ -521,7 +375,6 @@ fn gate_target(
     Ok(PageTarget { uri, store, shape })
 }
 
-/// Why a page may not read the application table `table`, if it may not.
 fn app_table_refusal(table: &str) -> Option<String> {
     (!PAGE_APP_TABLES
         .iter()
@@ -534,10 +387,7 @@ fn app_table_refusal(table: &str) -> Option<String> {
     })
 }
 
-/// The query a page read dispatches with: the page's own keys, its window
-/// among them exactly as asked (the engine refuses a bad one by name), and
-/// `format=json`. `sql` goes last: its value is taken verbatim, so nothing
-/// after it can be mistaken for part of the statement.
+// WHY: Emit `sql` last because the query parser consumes the remainder verbatim.
 fn with_page_params(identity: &str, params: Vec<QueryParam>) -> String {
     let mut kept = Vec::with_capacity(params.len() + 1);
     let mut sql = None;
@@ -556,14 +406,6 @@ fn with_page_params(identity: &str, params: Vec<QueryParam>) -> String {
     format!("{identity}?{}", encode_query_params(&kept))
 }
 
-/// The tables whose change re-reads `target`, in the shape the host matches a
-/// `db-change` against: `{store: "thread", thread, tables}` or `{store: "app",
-/// tables}`. A row or collection read follows its own table. A SQL read follows
-/// the tables the statement reads, derived here from the store's catalog
-/// ([`referenced_tables`]); `tables: null` (a thread database not created
-/// yet, whose first tables the statement may name) follows every table in that
-/// thread. A SQL read of the application database that reaches a table outside
-/// [`PAGE_APP_TABLES`] is refused.
 pub(crate) async fn target_scope(
     orch: &Orchestrator,
     target: &PageTarget,
@@ -602,7 +444,6 @@ pub(crate) async fn target_scope(
     })
 }
 
-/// The tables `sql` reads in `db`.
 async fn statement_tables(db: &LocalDb, sql: &str) -> Result<Vec<String>, PageCallError> {
     let catalog = db
         .query_all(
@@ -628,8 +469,6 @@ async fn statement_tables(db: &LocalDb, sql: &str) -> Result<Vec<String>, PageCa
     Ok(referenced_tables(sql, &catalog))
 }
 
-/// Run the batch as the owner would: deictics already expanded, no run id,
-/// every target whole, bounded only by an explicit caller window.
 pub async fn dispatch_as_owner(
     orch: &Orchestrator,
     targets: &[String],
@@ -653,10 +492,6 @@ pub async fn dispatch_as_owner(
     orch.callbacks().read_for_page_owner(orch, &request).await
 }
 
-/// The read's envelope, or why there is none. A read that would have waited
-/// on a permission answer comes back as a plain message rather than an
-/// envelope; a page has no one to answer it, so that is an error here, never a
-/// suspension.
 pub fn envelope_or_error(raw: &str) -> Result<ReadBatchEnvelope, String> {
     serde_json::from_str(raw).map_err(|_| {
         format!("the read did not complete, and a page's read cannot wait on a permission answer: {raw}")
@@ -698,10 +533,6 @@ pub(super) async fn log_call(
     }
 }
 
-/// A bridged read for a page's frame, returning the `{result, reminders}`
-/// callback response the MCP `read_batch` tool returns, so the SDK client
-/// parses it unchanged, plus `scopes`: each target's [`target_scope`], in
-/// target order, which is what the host's liveness re-reads on.
 pub async fn page_read(
     orch: &Orchestrator,
     request: &PageReadRequest,
@@ -793,9 +624,6 @@ pub async fn page_read(
     Ok(json!({ "result": raw, "reminders": [], "scopes": scopes }))
 }
 
-/// Record something a page's frame or its host observed: a diagnostic, a
-/// stopped navigation, a refused write, a subscription event. The page version
-/// must exist.
 pub async fn page_log_event(
     orch: &Orchestrator,
     event: &PageLogEvent,

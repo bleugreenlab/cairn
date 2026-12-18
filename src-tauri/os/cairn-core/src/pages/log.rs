@@ -1,34 +1,20 @@
-//! The `page_calls` audit trail: what a page's open frames did on this install.
-
 use cairn_db::turso::params;
 use serde_json::Value;
 
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Rows kept per page; older ones are pruned as each new one lands.
 pub(crate) const RETAINED_PER_PAGE: usize = 2_000;
 
-/// The longest `detail` stored, in bytes.
 pub const DETAIL_MAX_BYTES: usize = 8 * 1024;
 
-/// What a logged call was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageCallVerb {
-    /// A one-shot bridged read.
     Read,
-    /// Opening a subscription.
     Subscribe,
-    /// A subscription's re-reads, counted by the host that ran them: one row
-    /// per frame per minute that had any, naming each target, how often it
-    /// re-read, and which table's change triggered it.
     Refresh,
-    /// An uncaught error or `console.error` the frame reported.
     Diag,
-    /// A navigation the host stopped.
     Navigation,
-    /// A write attempt (refused until page writes land).
     Write,
-    /// A call to a project service through the bridge.
     Service,
 }
 
@@ -59,7 +45,6 @@ impl PageCallVerb {
     }
 }
 
-/// How a logged call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageCallOutcome {
     Ok,
@@ -86,7 +71,6 @@ impl PageCallOutcome {
     }
 }
 
-/// One call to record.
 pub struct PageCall<'a> {
     pub project_id: &'a str,
     pub page_artifact_id: &'a str,
@@ -99,7 +83,6 @@ pub struct PageCall<'a> {
     pub detail: &'a str,
 }
 
-/// `detail` cut to [`DETAIL_MAX_BYTES`] on a character boundary.
 pub fn truncate_detail(detail: &str) -> String {
     if detail.len() <= DETAIL_MAX_BYTES {
         return detail.to_string();
@@ -112,7 +95,6 @@ pub fn truncate_detail(detail: &str) -> String {
     format!("{}{MARK}", &detail[..end])
 }
 
-/// Record one call, then prune the page's log to its newest rows.
 pub(crate) async fn record(local: &LocalDb, call: &PageCall<'_>) -> Result<(), String> {
     record_retaining(local, call, RETAINED_PER_PAGE).await
 }
@@ -163,7 +145,6 @@ pub async fn record_retaining(
                     ],
                 )
                 .await?;
-                // The oldest row still kept; everything older goes.
                 let mut cutoff = conn
                     .query(
                         "SELECT created_at, rowid FROM page_calls WHERE page_uri = ?1
@@ -191,7 +172,6 @@ pub async fn record_retaining(
         .map_err(|error| format!("Failed to record page call: {error}"))
 }
 
-/// Remove every call recorded for `page_uri`: its page was deleted.
 pub(crate) async fn delete(local: &LocalDb, page_uri: &str) -> Result<(), String> {
     let page_uri = page_uri.to_string();
     local
@@ -210,7 +190,6 @@ pub(crate) async fn delete(local: &LocalDb, page_uri: &str) -> Result<(), String
         .map_err(|error| format!("Failed to delete the page's call log: {error}"))
 }
 
-/// One recorded call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageCallRow {
     pub page_version: i32,
@@ -219,11 +198,9 @@ pub struct PageCallRow {
     pub targets: Vec<String>,
     pub outcome: String,
     pub detail: String,
-    /// Unix milliseconds.
     pub created_at: i64,
 }
 
-/// A page's calls, newest first; `limit: None` is every call.
 pub async fn list(
     local: &LocalDb,
     page_uri: &str,

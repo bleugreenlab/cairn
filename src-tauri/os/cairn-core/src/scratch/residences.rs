@@ -1,46 +1,3 @@
-//! The runner's scratch root (`<cairn_home>/scratch`), reconciled against who
-//! owns each entry in it.
-//!
-//! The root holds one residence per job (see [`super`]): the agent process's
-//! working directory, named for its node. It is not the node's `$TMPDIR`,
-//! which is the portable node scratch ([`crate::node_scratch`]), but it is the
-//! node's all the same and it ends with the node. The root also holds
-//! directories nothing registered: before the fence stopped granting the whole
-//! root for writes (it now grants a spawn only its own `$TMPDIR`, see
-//! `cairn_sandbox::scratch_refusal`), an agent that wanted a large host-local
-//! workspace could make one beside its residence. Those belong to no node, so
-//! no node's end reclaims them.
-//!
-//! Every top-level entry is therefore one of:
-//!
-//! - **live**: a job registered to it belongs to a node that has not ended, is
-//!   held by a live agent process or REPL, or could not be judged;
-//! - **ended**: every job registered to it belongs to a resolved issue, a
-//!   closed thread, or nothing that still exists;
-//! - **unowned**: nothing registered names it.
-//!
-//! An ended residence goes as soon as nothing holds it: when its owner ends,
-//! at runner start, and on every maintenance tick. A live residence is never
-//! taken, only reported. An unowned entry goes once nothing has been written
-//! into it for seven days, on any pass that measured it, pressure or not.
-//! Under disk pressure it goes sooner, after a shorter quiet floor, and among
-//! those the largest goes first, so the pass meets its ask by destroying as few
-//! entries as it can. Either way an unowned entry goes only if its removal
-//! would free at least [`UNOWNED_SIZE_FLOOR`]. An entry under the size floor is
-//! never taken: removing it relieves nothing a volume can notice, and a small
-//! hand-placed file (a key, a config, a note) is exactly what someone keeps on
-//! purpose and cannot regenerate.
-//!
-//! The root is Cairn's: a large unowned directory in it is reclaimed once it
-//! goes quiet, so durable files, credentials especially, belong outside it.
-//!
-//! Sizes are measured twice: logically (what `du` reports) and as exclusive
-//! bytes ([`cairn_common::cow::exclusive_bytes`]), which on a copy-on-write
-//! volume is what removal actually frees. A tree full of clones can be hundreds
-//! of gigabytes logically and free a few, so the pressure pass credits
-//! exclusive bytes, or the free space the volume visibly gained, never logical
-//! ones.
-
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,64 +16,31 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// How often the maintenance pass runs. Its first tick is at runner start,
-/// which is what catches nodes that ended while the runner was down.
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// How long a measurement stands before a tick takes another, when disk
-/// pressure does not ask for one sooner. Measuring visits every file.
 const CENSUS_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-/// How long nothing may have been written into an unowned entry before disk
-/// pressure takes it: long enough that a workspace an agent is still working
-/// in is left alone.
 const UNOWNED_QUIET_UNDER_PRESSURE: Duration = Duration::from_secs(24 * 60 * 60);
-/// The same floor at the critical line, where admission is close.
 const UNOWNED_QUIET_WHEN_CRITICAL: Duration = Duration::from_secs(60 * 60);
-/// How long nothing may have been written into an unowned entry before a pass
-/// takes it with no disk pressure at all. Nothing owns such an entry, so no
-/// node's end will ever reclaim it; a week of silence is the evidence that
-/// nobody is still working in it.
 pub const UNOWNED_QUIET_OUTSIDE_PRESSURE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// The fewest exclusive bytes an unowned entry must hold for pressure to take
-/// it, in either band. The pressure line is 64 GiB, so an ask is normally
-/// gigabytes, and an entry under this frees a sixty-thousandth of the line at
-/// most: what pressure is relieved by (build trees, datasets, clones) sits
-/// orders above it, and what a person places by hand sits well below it. A
-/// fixed floor, rather than a share of the ask, gives an author one rule to
-/// read, where a share would spare a file under one ask and take it under the
-/// next.
 pub const UNOWNED_SIZE_FLOOR: u64 = 1024 * 1024;
-/// What an entry is renamed to before its removal starts, so nothing resolves
-/// its name to a half-deleted tree, and a removal the runner dies in the middle
-/// of is finished by the next tick.
 const RECLAIMING_PREFIX: &str = ".reclaiming-";
-/// Removals the report keeps, newest last.
 const REMOVALS_KEPT: usize = 20;
 
-/// Who answers for one top-level entry of the root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Owner {
-    /// A job registered to it is live, is held by a live agent process or
-    /// REPL, or could not be judged.
-    Live { jobs: Vec<String> },
-    /// Every job registered to it belongs to a node that has ended.
+    Live {
+        jobs: Vec<String>,
+    },
     Ended {
         jobs: Vec<String>,
         reason: &'static str,
     },
-    /// Nothing registered names it.
     Unowned,
 }
 
-/// What one entry occupies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Footprint {
-    /// File lengths summed: what `du` reports, and what a clone overstates.
     pub logical_bytes: u64,
-    /// Each file's bytes no other file shares, summed. Removing the entry frees
-    /// at least this much; blocks its own files share with one another count in
-    /// neither file, so it can free more.
     pub exclusive_bytes: u64,
-    /// The newest modification time of anything in the tree.
     pub newest_write_unix_ms: u64,
 }
 
@@ -128,7 +52,6 @@ pub struct Entry {
     pub footprint: Option<Footprint>,
 }
 
-/// One entry the runner removed, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Removal {
     pub name: String,
@@ -137,9 +60,6 @@ pub struct Removal {
     pub at_unix_ms: u64,
 }
 
-/// The free-space lines a pass judges the volume against: the colocated
-/// executor's own, so the runner's root and the executor's trees answer to one
-/// verdict about the volume they share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lines {
     pub pressure_free_bytes: u64,
@@ -174,7 +94,6 @@ fn quiet_floor(band: StoragePressureBand) -> Duration {
     }
 }
 
-/// A count of entries and what they occupy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tally {
     pub count: usize,
@@ -192,51 +111,35 @@ impl Tally {
     }
 }
 
-/// What a pass under disk pressure asked for and took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PressurePass {
     pub at_unix_ms: u64,
     pub band: StoragePressureBand,
     pub free_bytes_before: u64,
     pub free_bytes_after: u64,
-    /// The pressure line less free space when the pass started.
     pub asked_bytes: u64,
-    /// Per removal, the larger of its exclusive bytes and the free space the
-    /// volume gained across it, summed.
     pub credited_bytes: u64,
     pub removed: Vec<Removal>,
-    /// Live residences, which pressure never takes.
     pub kept_live: Tally,
-    /// Unowned entries written to inside the quiet floor.
     pub kept_quiet: Tally,
-    /// Unowned entries past the quiet floor whose exclusive bytes are under
-    /// [`UNOWNED_SIZE_FLOOR`], which pressure never takes.
     pub kept_small: Tally,
 }
 
-/// Every entry as the last measurement found it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Census {
     pub measured_at_unix_ms: u64,
     pub entries: Vec<Entry>,
 }
 
-/// What the executor page renders: the last census, recent removals of ended
-/// residences, recent seven-day removals of unowned entries, and the last
-/// pressure pass.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     pub census: Option<Census>,
     pub removals: VecDeque<Removal>,
-    /// Kept apart from `removals`: the ended residences a first pass sweeps
-    /// number in the hundreds and would push these out.
     pub quiet_removals: VecDeque<Removal>,
-    /// Every seven-day removal since the runner started.
     pub quiet_reclaimed: Tally,
     pub pressure: Option<PressurePass>,
 }
 
-/// The orchestrator's handle on the root: one pass at a time, and its report.
 #[derive(Default)]
 pub struct ResidenceState {
     pass: tokio::sync::Mutex<()>,
@@ -249,22 +152,16 @@ impl ResidenceState {
     }
 }
 
-/// One top-level entry and the jobs that may answer for it, before any
-/// database has been asked.
 struct Candidate {
     name: String,
     path: PathBuf,
     registered: Vec<String>,
-    /// For an entry nothing registered, the job id its name would be if it is
-    /// a residence created before its node's URI resolved.
     unregistered_job: Option<String>,
 }
 
 struct Scan {
     candidates: Vec<Candidate>,
-    /// Every registry record: (job id, the directory name it registers).
     registrations: Vec<(String, String)>,
-    /// Removals an earlier pass staged and did not finish.
     staged: Vec<PathBuf>,
 }
 
@@ -283,7 +180,6 @@ fn registrations(root: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether two paths name one directory entry, without following a link.
 #[cfg(unix)]
 fn same_entry(left: &Path, right: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -296,8 +192,6 @@ fn same_entry(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Whether two paths name one directory entry. Without a file id in std this
-/// resolves both; a link entry read as its target errs toward live.
 #[cfg(not(unix))]
 fn same_entry(left: &Path, right: &Path) -> bool {
     match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
@@ -312,10 +206,7 @@ fn scan(root: &Path) -> Scan {
     for (job, name) in &registrations {
         by_name.entry(name.as_str()).or_default().push(job.clone());
     }
-    // A case-insensitive volume (APFS, NTFS) lists a residence under the
-    // spelling it was created with, which a registration rewritten since (a
-    // project key lowercased) no longer matches as text. Read as text, a live
-    // thread's residence was unowned, and the live-process check never ran.
+    // WHY: On case-folding volumes, spelling changes must not turn a registered live residence into unowned scratch.
     let mut by_folded: HashMap<String, Vec<&str>> = HashMap::new();
     for name in by_name.keys() {
         by_folded
@@ -365,12 +256,9 @@ fn scan(root: &Path) -> Scan {
     }
 }
 
-/// A job's standing, for deciding whose its residence is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum JobFate {
     Owner(OwnerFate),
-    /// No job row: the job's issue or project was deleted, or the name was
-    /// never a job id at all.
     Missing,
 }
 
@@ -404,8 +292,6 @@ async fn job_fate(
     }
 }
 
-/// Jobs whose residence a live process may be using: an agent process the
-/// runner holds, or a live REPL.
 fn held_jobs(orch: &Orchestrator) -> HashSet<String> {
     let mut held = orch.process_state.live_job_ids();
     held.extend(
@@ -457,8 +343,6 @@ fn unix_ms(time: std::time::SystemTime) -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// Measure a tree without following a link out of it. Best-effort: an entry
-/// that vanishes or cannot be read is skipped.
 pub fn measure(path: &Path) -> Footprint {
     let mut footprint = Footprint::default();
     let mut pending = vec![path.to_path_buf()];
@@ -485,7 +369,6 @@ pub fn measure(path: &Path) -> Footprint {
 
 fn remove_staged(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        // A link is removed as the link: nothing it points at is touched.
         Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -493,7 +376,6 @@ fn remove_staged(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Rename an entry out of its name, then delete it.
 fn remove(root: &Path, path: &Path) -> io::Result<()> {
     let staged = root.join(format!(
         "{RECLAIMING_PREFIX}{}",
@@ -503,8 +385,6 @@ fn remove(root: &Path, path: &Path) -> io::Result<()> {
     remove_staged(&staged)
 }
 
-/// Remove every ended entry, measuring each first so the log and the report
-/// say what it held.
 fn remove_ended(root: &Path, entries: &mut Vec<Entry>, now_unix_ms: u64) -> Vec<Removal> {
     let mut removals = Vec::new();
     entries.retain(|entry| {
@@ -540,13 +420,6 @@ fn remove_ended(root: &Path, entries: &mut Vec<Entry>, now_unix_ms: u64) -> Vec<
     removals
 }
 
-/// Remove every unowned entry nothing has written into for
-/// [`UNOWNED_QUIET_OUTSIDE_PRESSURE`], whatever the volume's free space, unless
-/// its removal would free less than [`UNOWNED_SIZE_FLOOR`], which no pass takes.
-///
-/// Acts only on footprints this pass measured, never on a carried-forward
-/// reading: the last write that makes an entry due must be current, so the
-/// rule is late by at most one census interval and never early.
 fn remove_quiet_unowned(root: &Path, entries: &mut Vec<Entry>, now_unix_ms: u64) -> Vec<Removal> {
     let cutoff = now_unix_ms.saturating_sub(UNOWNED_QUIET_OUTSIDE_PRESSURE.as_millis() as u64);
     let mut removals = Vec::new();
@@ -595,7 +468,6 @@ fn rfc3339(unix_ms: u64) -> String {
     )
 }
 
-/// Drop the registry record of every ended job whose directory is gone.
 fn unregister_ended(root: &Path, registrations: &[(String, String)], ended_jobs: &HashSet<String>) {
     for (job, name) in registrations {
         if !ended_jobs.contains(job) || root.join(name).exists() {
@@ -610,9 +482,6 @@ fn unregister_ended(root: &Path, registrations: &[(String, String)], ended_jobs:
     }
 }
 
-/// Take unowned entries past the quiet floor and the size floor, largest first,
-/// until the volume is back above the pressure line. `None` when the volume is
-/// above it, or cannot be read.
 fn pressure_pass(
     root: &Path,
     entries: &mut Vec<Entry>,
@@ -643,8 +512,6 @@ fn pressure_pass(
                 kept_small.add(&footprint)
             }
             Owner::Unowned => candidates.push((at, footprint)),
-            // Removed before any pass; one whose removal failed is retried
-            // there, not here.
             Owner::Ended { .. } => {}
         }
     }
@@ -713,7 +580,6 @@ fn pressure_pass(
     })
 }
 
-/// One maintenance pass over the runner's own root and volume.
 pub async fn maintain(orch: &Orchestrator) {
     let lines = orch.fleet.colocated_storage_lines().map_or_else(
         Lines::default,
@@ -733,11 +599,6 @@ pub async fn maintain(orch: &Orchestrator) {
     .await;
 }
 
-/// The pass itself, over `root` with `free` reading the volume, so a test can
-/// stage both. Closes the portable scratch of every ended node, removes every
-/// ended residence, and, when the census is stale or the volume is under the
-/// pressure line, measures every entry, takes unowned ones seven days quiet,
-/// and then takes further unowned ones under pressure.
 pub(crate) async fn tick<F>(
     orch: &Orchestrator,
     root: PathBuf,
@@ -825,7 +686,6 @@ pub(crate) async fn tick<F>(
             for entry in &mut entries {
                 entry.footprint = Some(measure(&entry.path));
             }
-            // Before pressure, so its accounting sees only what is left.
             quiet = remove_quiet_unowned(&root, &mut entries, now_unix_ms);
             if pressured {
                 pressure = pressure_pass(&root, &mut entries, lines, now_unix_ms, &free);
@@ -862,7 +722,6 @@ pub(crate) async fn tick<F>(
             entries,
         });
     } else if let Some(census) = report.census.as_mut() {
-        // Ownership moves between measurements; sizes keep their last reading.
         let footprints: HashMap<String, Option<Footprint>> = census
             .entries
             .drain(..)
@@ -881,9 +740,6 @@ pub(crate) async fn tick<F>(
     }
 }
 
-/// Remove the residences of a closed thread's jobs, as its node ends. One a
-/// live process still holds is left for the maintenance pass, which removes it
-/// once nothing does.
 pub async fn end_thread(orch: &Orchestrator, db: &LocalDb, thread_id: &str) {
     let jobs = match db
         .query_all(

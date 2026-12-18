@@ -1,18 +1,3 @@
-//! A page's badge, evaluated: how many rows of its own thread's table match
-//! the filter its stored version declares.
-//!
-//! The badge is the app's, not the page's: no page code runs to produce it, and
-//! the count is never baked into the artifact. Every caller (the tab strip and
-//! Pages index through `page_badge`, and the agent-facing page reads) counts
-//! through [`evaluate`], against the stored declaration only, so a caller
-//! cannot choose a table or a filter.
-//!
-//! A count that cannot be taken (the thread has no database yet, the table is
-//! missing, a filter names a column the table lacks) hides the badge rather
-//! than showing zero, and is recorded once per page version and reason as a
-//! `diag` error in the page's call log. The scope is returned even then, so
-//! the next write to the table recounts and the badge recovers.
-
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -25,40 +10,29 @@ use super::read::{resolve, PageCallError, PageReadShape, PageReader, PageStore, 
 use super::store::{PageAddress, PageOwner, PageRow};
 use crate::orchestrator::Orchestrator;
 
-/// `page_badge`'s arguments: a page version, and nothing about what it counts.
 #[derive(Debug, Clone)]
 pub struct PageBadgeRequest {
     pub project_id: String,
-    /// The canonical page URI.
     pub page: String,
     pub version: i32,
 }
 
-/// A badge, evaluated.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageBadgeState {
     pub page: String,
     pub version: i32,
-    /// The matching rows; `None` when the count could not be taken.
     pub count: Option<u64>,
-    /// `neutral` or `attention`.
     pub tone: &'static str,
-    /// The `db-change` scope whose change recounts, in `PageReadScope`'s shape:
-    /// `{store: "thread", thread, tables: [table]}`. Null only when the stored
-    /// declaration itself does not parse.
     pub scope: Value,
-    /// Why there is no count.
     pub error: Option<String>,
 }
 
 impl PageBadgeState {
-    /// The number shown beside the title: a positive count, and nothing else.
     pub fn shown(&self) -> Option<u64> {
         self.count.filter(|count| *count > 0)
     }
 
-    /// `Title [N]` when a count shows, else the title alone.
     pub(crate) fn label(&self, title: &str) -> String {
         match self.shown() {
             Some(count) => format!("{title} [{count}]"),
@@ -67,16 +41,13 @@ impl PageBadgeState {
     }
 }
 
-/// The page a badge belongs to, from whichever listing found it.
 pub(crate) struct BadgeSubject<'a> {
     pub project_id: &'a str,
     pub project_key: &'a str,
     pub page_uri: String,
-    /// The owning thread's name and id; `None` for a draft.
     pub thread: Option<(cairn_uri::ThreadHome, &'a str)>,
     pub artifact_id: &'a str,
     pub version: i32,
-    /// The stored `badge` value, when the version declares one.
     pub badge: Option<&'a Value>,
 }
 
@@ -103,8 +74,6 @@ impl<'a> BadgeSubject<'a> {
     }
 }
 
-/// Count the badge the page version declares, as `reader` may see it. `None`
-/// when the version declares no badge.
 pub(crate) async fn evaluate(
     orch: &Orchestrator,
     subject: &BadgeSubject<'_>,
@@ -137,8 +106,6 @@ pub(crate) async fn evaluate(
     let db_root = format!("{}/db", cairn_uri::build_thread_uri(&project, &thread_home));
     let table_uri = cairn_uri::build_db_table_uri(&db_root, &badge.table);
 
-    // The count is a read of the owning thread's table, so it is narrowed
-    // exactly as a page's read of that table would be.
     let target = PageTarget {
         uri: table_uri.clone(),
         store: PageStore::Thread {
@@ -191,8 +158,6 @@ pub(crate) async fn evaluate(
     }
 }
 
-/// The badge of one page version, for the app's chrome: counted as the page's
-/// owning thread would read it, recorded against `actor` if it fails.
 pub async fn page_badge_state(
     orch: &Orchestrator,
     request: &PageBadgeRequest,
@@ -203,13 +168,8 @@ pub async fn page_badge_state(
     Ok(evaluate(orch, &subject, &PageReader::FrameViewer, actor).await)
 }
 
-/// The most page versions whose last failure is remembered; past it the memory
-/// starts over, which at worst logs a repeated failure once more.
 const REMEMBERED_FAILURES: usize = 1024;
 
-/// The last failure logged per page version (by its artifact id), so a badge
-/// recounted on every write to its table logs a failure once rather than once
-/// per write.
 fn failures() -> &'static Mutex<HashMap<String, String>> {
     static FAILURES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -221,9 +181,6 @@ fn forget_failure(subject: &BadgeSubject<'_>) {
     }
 }
 
-/// Hide the badge, and record why in the page's log against `actor` (the
-/// viewer or agent whose listing counted it) unless that exact reason was the
-/// last one recorded for this version.
 async fn fail(
     orch: &Orchestrator,
     subject: &BadgeSubject<'_>,
@@ -260,8 +217,6 @@ async fn fail(
             outcome: PageCallOutcome::Error,
             detail: &detail,
         };
-        // The badge hides either way: a log that cannot be written must not
-        // take the tab or the listing with it.
         if let Err(error) = record(&orch.db.local, &call).await {
             log::warn!(
                 "badge failure for {} was not logged: {error}",

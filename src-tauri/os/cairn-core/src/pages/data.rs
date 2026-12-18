@@ -1,24 +1,16 @@
-//! What a page's data may be, and how a write composes onto the stored page.
-
 use serde_json::{json, Map, Value};
 
-/// The `artifact_type` every page row carries.
 pub const PAGE_ARTIFACT_TYPE: &str = "page";
 
-/// The entry module a page names when it names none.
 pub(crate) const DEFAULT_ENTRY: &str = "index.js";
 
-/// The cap on a page's files, all of them together.
 pub const MAX_PAGE_BYTES: usize = 1 << 20;
 
-/// The `output_name` a page is stored under. The prefix keeps a page called
-/// `plan` or `review` from colliding with the artifacts of that name.
+// WHY: Keep page names out of the namespace of ordinary job artifacts.
 pub(crate) fn output_name(name: &str) -> String {
     format!("pages/{name}")
 }
 
-/// A page name: `^[a-z0-9][a-z0-9-]{0,62}$`. It is a URI segment and a facet
-/// label, so it stays short and needs no escaping anywhere.
 pub fn validate_page_name(name: &str) -> Result<(), String> {
     let valid = (1..=63).contains(&name.len())
         && name
@@ -37,15 +29,6 @@ pub fn validate_page_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// The page (or thread service: the two are written alike) a write leaves
-/// behind.
-///
-/// `create` replaces the whole, defaulting `entry` to `default_entry`. `patch`
-/// merges `files` per path, where `null` deletes that file, and replaces every
-/// other key it carries. On either, `null` for any other key leaves it unset,
-/// so `badge: null` clears a badge. The generic artifact
-/// merge would replace `files` wholesale, which would make editing one file
-/// mean resending all of them.
 pub fn compose(
     base: Option<&Value>,
     payload: &Value,
@@ -91,11 +74,8 @@ pub fn compose(
     Ok(Value::Object(page))
 }
 
-/// Every rule a stored page satisfies: the `page` preset's shape, then what a
-/// JSON Schema cannot say.
 pub fn validate(page: &Value) -> Result<(), String> {
-    // Ahead of the schema, so a malformed entry is refused with the rule it
-    // breaks rather than a pattern mismatch.
+    // WHY: Validate before schema matching so malformed entries get their specific refusal.
     if page.pointer("/manifest/network").is_some() {
         return Err(NETWORK_RETIRED.to_string());
     }
@@ -144,19 +124,13 @@ pub fn validate(page: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Why a page may not declare `manifest.network` (tenet #1312).
 const NETWORK_RETIRED: &str = "manifest.network is retired: a page reads only database rows, never the network. To show data from an https API (or vcs history, transcripts, anything outside Cairn's databases), declare a service in manifest.services whose method fetches it, on demand or on the service's schedule, and writes rows to the thread's database; the page reads those rows with useRows. Remove manifest.network (a patch's manifest replaces the whole manifest)";
 
-/// The most services one page may declare.
 pub(crate) const MAX_PAGE_SERVICES: usize = 16;
 
-/// A service a page's manifest names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeclaredService {
-    /// A project service, by its id under `.cairn/services/`.
     Project(String),
-    /// A thread's service, by its canonical URI
-    /// `cairn://p/<project>/<thread>/services/<name>`.
     Thread {
         project: String,
         home: cairn_uri::ThreadHome,
@@ -165,8 +139,6 @@ pub(crate) enum DeclaredService {
 }
 
 impl DeclaredService {
-    /// One entry of `manifest.services`, or of a frame's call: a service id, or
-    /// a thread service's canonical URI.
     pub(crate) fn parse(entry: &str) -> Result<Self, String> {
         let entry = entry.trim();
         if crate::project_services::declaration::is_valid_service_id(entry) {
@@ -196,8 +168,6 @@ impl DeclaredService {
         }
     }
 
-    /// The service's canonical form, so a declaration and a call compare
-    /// however either spelled the project key.
     pub(crate) fn canonical(&self) -> String {
         match self {
             Self::Project(id) => id.clone(),
@@ -210,7 +180,6 @@ impl DeclaredService {
     }
 }
 
-/// The services a page's manifest declares, as written.
 pub(crate) fn service_names(page: &Value) -> Vec<String> {
     page.pointer("/manifest/services")
         .and_then(Value::as_array)
@@ -224,11 +193,6 @@ pub(crate) fn service_names(page: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Declared services are project service ids or thread service URIs, at most
-/// [`MAX_PAGE_SERVICES`], each once. Whether a service exists, and whether a
-/// thread's service is this page's own thread's to call, are questions for
-/// call time: the repository and the thread's services change after the page
-/// is written.
 fn validate_services(services: &[String]) -> Result<(), String> {
     if services.len() > MAX_PAGE_SERVICES {
         return Err(format!(
@@ -246,9 +210,6 @@ fn validate_services(services: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// A file path: segments of `[A-Za-z0-9._-]` joined by `/`, with no `.` or
-/// `..` segment, so every path names exactly one file inside the page (or
-/// thread service).
 pub(crate) fn validate_file_path(path: &str) -> Result<(), String> {
     let valid = !path.is_empty()
         && path.split('/').all(|segment| {
@@ -268,11 +229,8 @@ pub(crate) fn validate_file_path(path: &str) -> Result<(), String> {
     }
 }
 
-/// The most write scopes a page may declare.
 pub(crate) const MAX_WRITE_SCOPES: usize = 32;
 
-/// The thread-database tables a page's manifest declares it writes, as
-/// written (`cairn:~/db/<table>`).
 pub(crate) fn write_scopes(page: &Value) -> Vec<String> {
     page.pointer("/manifest/writes")
         .and_then(Value::as_array)
@@ -286,8 +244,6 @@ pub(crate) fn write_scopes(page: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The table `scope` names, when it is exactly one table of the page's own
-/// thread database, `cairn:~/db/<table>`.
 pub(crate) fn own_thread_table(scope: &str) -> Option<&str> {
     let table = scope.strip_prefix("cairn:~/db/")?;
     let valid = !table.is_empty()
@@ -297,8 +253,6 @@ pub(crate) fn own_thread_table(scope: &str) -> Option<&str> {
     valid.then_some(table)
 }
 
-/// Why `scope` is not exactly one table of the page's own thread database, or
-/// `None` when it is. The one rule for `manifest.writes` and `badge.table`.
 fn own_thread_table_refusal(scope: &str) -> Option<&'static str> {
     let Some(rest) = scope.strip_prefix("cairn:~/db/") else {
         return Some("it is not a table of the page's own thread database");
@@ -318,8 +272,6 @@ fn own_thread_table_refusal(scope: &str) -> Option<&'static str> {
     })
 }
 
-/// `manifest.writes`: at most [`MAX_WRITE_SCOPES`] distinct row collections of
-/// the page's own thread database, each exactly `cairn:~/db/<table>`.
 fn validate_writes(page: &Value) -> Result<(), String> {
     let Some(scopes) = page.pointer("/manifest/writes") else {
         return Ok(());
@@ -353,7 +305,6 @@ fn validate_writes(page: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// How a page's tab badge is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeTone {
     Neutral,
@@ -369,23 +320,14 @@ impl BadgeTone {
     }
 }
 
-/// A page's badge: the number of rows of one of its own thread's tables that
-/// match a row filter, which the app shows beside the page's title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageBadge {
-    /// The table, bare: the `<table>` of `cairn:~/db/<table>`.
     pub table: String,
-    /// The filter as the row grammar's `where=` values (`COL=VALUE`,
-    /// `COL!=VALUE`, `COL=null`, `COL!=null`), ANDed: exactly what the SDK's
-    /// `whereTerms` sends for the same `RowFilter`, once decoded.
     pub terms: Vec<String>,
     pub tone: BadgeTone,
 }
 
 impl PageBadge {
-    /// The declaration as the app's chrome reads it: `{table, where, tone}`
-    /// with the table in its declared `cairn:~/db/<table>` form and the tone
-    /// filled in.
     pub(crate) fn declaration(page: &Value) -> Option<Value> {
         let badge = page.get("badge")?;
         let parsed = parse_badge(badge).ok()?;
@@ -397,10 +339,8 @@ impl PageBadge {
     }
 }
 
-/// What a badge may say, named in every refusal of one.
 const BADGE_SHAPE: &str = "a badge is {table: \"cairn:~/db/<table>\", where?: {column: value | null | {not: value | null}}, tone?: \"neutral\" | \"attention\"}, counting rows of one of the page's own thread's tables";
 
-/// The page's badge, when it declares one, or why its declaration is refused.
 pub fn page_badge(page: &Value) -> Option<Result<PageBadge, String>> {
     page.get("badge").map(parse_badge)
 }
@@ -444,10 +384,6 @@ fn parse_badge(badge: &Value) -> Result<PageBadge, String> {
     Ok(PageBadge { table, terms, tone })
 }
 
-/// One `RowFilter` entry as the row grammar's `where=` value, exactly as the
-/// SDK's `whereTerms` serializes it: `null` matches null, `{not: v}` negates,
-/// booleans are 1 and 0, and the text `"null"`, which the grammar reads as
-/// SQL NULL, is refused rather than silently changing meaning.
 fn where_term(column: &str, value: &Value) -> Result<String, String> {
     if column.is_empty() || column.contains('=') || column.ends_with('!') {
         return Err(format!(
@@ -485,8 +421,6 @@ fn where_term(column: &str, value: &Value) -> Result<String, String> {
     Ok(format!("{column}{operator}{text}"))
 }
 
-/// A number as JavaScript's `String(n)` spells it for the values a filter
-/// holds: integers without a fraction (`2.0` is `2`), others shortest-form.
 fn js_number_text(number: &serde_json::Number) -> String {
     if number.is_i64() || number.is_u64() {
         return number.to_string();

@@ -1,47 +1,12 @@
-//! Process-wide allocation counters behind a `#[global_allocator]` wrapper.
-//!
-//! [`CountingAllocator`] wraps the [`System`] allocator and maintains three
-//! monotonic totals: bytes allocated, bytes freed, and allocation calls. The
-//! wrapper TYPE and its counters live here in shared code; each daemon binary
-//! (`cairn-orch`, `cairn-server`) installs it as its `#[global_allocator]`.
-//! The desktop app and cairn-core tests do NOT install it, so the counters
-//! simply stay at zero there.
-//!
-//! # Sharded counters
-//!
-//! Every allocation in the process passes through these counters, so a single
-//! set of global atomics is one cache line every allocating thread pulls
-//! exclusive on every call; under a many-threaded allocation burst that line
-//! dominates the profile. Instead the totals are split across [`SHARDS`]
-//! cache-line-aligned slots. Each thread is assigned a slot round-robin on its
-//! first allocation and only ever adds to that slot, so the relaxed
-//! `fetch_add`s hit a line no other thread is writing unless more than
-//! [`SHARDS`] threads have been assigned and two live ones share a slot.
-//! [`AllocSnapshot::read`] sums every slot; the sum is exact (no thread's
-//! counts are discarded when it exits) but not an atomic cut across slots,
-//! which the 10 s profiler record tolerates.
-//!
-//! The per-thread slot index is a `const`-initialised `Cell<usize>`
-//! thread-local. A `const` initialiser on a type without `Drop` compiles to a
-//! plain native TLS slot: reading it never allocates (no re-entry into this
-//! allocator), registers no destructor, and stays readable during thread
-//! teardown, so allocations made by other thread-local destructors are still
-//! counted. Should the key ever be unavailable, the call falls back to slot 0.
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// Number of counter slots. 256 slots of 128 bytes is 32 KiB of statics, and
-/// keeps live threads on distinct lines well past the daemon's thread count.
 const SHARDS: usize = 256;
 
-/// Marks a thread that has not been assigned a slot yet.
 const UNASSIGNED: usize = usize::MAX;
 
-/// One thread-group's share of the totals, aligned to 128 bytes (the cache
-/// line on Apple silicon, and the adjacent-line prefetch pair on x86) so no
-/// two slots share a line.
+// WHY: Separate Apple Silicon cache lines and x86 adjacent-line prefetch pairs to avoid allocator contention.
 #[repr(align(128))]
 struct Shard {
     allocated: AtomicU64,
@@ -63,9 +28,9 @@ struct ShardedCounters {
     shards: [Shard; SHARDS],
 }
 
-/// Next round-robin slot to hand a thread; touched once per thread.
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
+// WHY: Const, drop-free TLS avoids allocator reentry and remains readable during thread teardown.
 thread_local! {
     static SHARD_INDEX: Cell<usize> = const { Cell::new(UNASSIGNED) };
 }
@@ -111,8 +76,6 @@ impl ShardedCounters {
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
-    /// A realloc counts as free-old + alloc-new so live bytes stay accurate
-    /// across in-place and moved reallocations alike.
     #[inline]
     fn record_realloc(&self, old_bytes: usize, new_bytes: usize) {
         let shard = self.shard();
@@ -125,11 +88,6 @@ impl ShardedCounters {
         shard.count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Sum every slot, per counter. A slot's `deallocated` may exceed its
-    /// `allocated` when its threads free memory other slots' threads
-    /// allocated; that is harmless because only the per-counter sums are
-    /// compared. Wrapping adds only define u64 overflow, which a byte total
-    /// cannot reach in practice.
     fn snapshot(&self) -> AllocSnapshot {
         let mut snapshot = AllocSnapshot {
             total_allocated_bytes: 0,
@@ -153,8 +111,6 @@ impl ShardedCounters {
 
 static COUNTERS: ShardedCounters = ShardedCounters::new();
 
-/// A `#[global_allocator]`-compatible wrapper around [`System`] that counts the
-/// bytes allocated/freed and the number of allocations. Zero-sized.
 pub struct CountingAllocator;
 
 unsafe impl GlobalAlloc for CountingAllocator {
@@ -188,7 +144,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
-/// A point-in-time read of the allocation counters.
 #[derive(Debug, Clone, Copy)]
 pub struct AllocSnapshot {
     pub(crate) total_allocated_bytes: u64,
@@ -197,21 +152,16 @@ pub struct AllocSnapshot {
 }
 
 impl AllocSnapshot {
-    /// Read the current counters.
     pub(crate) fn read() -> Self {
         COUNTERS.snapshot()
     }
 
-    /// Live (not-yet-freed) bytes = allocated - deallocated. Saturating because
-    /// the slots are read one after another without a lock, so a concurrent
-    /// dealloc can momentarily make deallocated exceed the allocated value we
-    /// read.
+    // WHY: Reading shards without a lock can observe a free whose matching allocation was not sampled yet.
     pub(crate) fn live_bytes(&self) -> u64 {
         self.total_allocated_bytes
             .saturating_sub(self.total_deallocated_bytes)
     }
 
-    /// Bytes allocated since an earlier snapshot.
     pub(crate) fn allocated_since(&self, prev: &AllocSnapshot) -> u64 {
         self.total_allocated_bytes
             .saturating_sub(prev.total_allocated_bytes)
@@ -224,11 +174,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
-    // The process's real `#[global_allocator]` in the cairn-core test binary is
-    // the default System allocator, so nothing else touches these static
-    // counters. Driving `CountingAllocator`'s methods directly here exercises
-    // the counting logic and the System delegation without a second global
-    // allocator; before/after deltas stay robust to any parallel test.
+    // WHY: The test binary uses System globally, so parallel tests do not contribute to these counter deltas.
     #[test]
     fn counting_allocator_tracks_alloc_and_dealloc() {
         let before = AllocSnapshot::read();
@@ -250,10 +196,6 @@ mod tests {
         assert!(after.total_deallocated_bytes >= before.total_deallocated_bytes + 4096);
     }
 
-    /// More threads than slots, each recording a known pattern and exiting:
-    /// the summed totals are exact, including where threads shared a slot,
-    /// freed on a different slot than they allocated on, or were gone before
-    /// the read.
     #[test]
     fn totals_are_exact_after_threads_exit() {
         const THREADS: usize = SHARDS + 16;
@@ -282,8 +224,6 @@ mod tests {
         assert_eq!(snapshot.live_bytes(), size_sum);
     }
 
-    /// Allocations made by a thread-local destructor during thread teardown,
-    /// after the slot index was first touched or not, are still counted.
     #[test]
     fn allocations_during_thread_teardown_are_counted() {
         static TEARDOWN: ShardedCounters = ShardedCounters::new();
@@ -318,12 +258,9 @@ mod tests {
         };
         assert_eq!(now.live_bytes(), 2_000);
         assert_eq!(now.allocated_since(&prev), 2_000);
-        // Saturating: a stale prev never yields a negative/underflowed delta.
         assert_eq!(prev.allocated_since(&now), 0);
     }
 
-    /// The single-cache-line design this module replaced, kept only as the
-    /// bench's baseline.
     struct SharedLineAllocator;
     static SHARED_ALLOCATED: AtomicU64 = AtomicU64::new(0);
     static SHARED_DEALLOCATED: AtomicU64 = AtomicU64::new(0);
@@ -345,9 +282,6 @@ mod tests {
         }
     }
 
-    /// Mean per-thread wall time per alloc/free pair with `threads` threads
-    /// started together, each allocating and freeing a small block `pairs`
-    /// times through `allocator`.
     fn ns_per_pair<A: GlobalAlloc + Sync + 'static>(
         allocator: &'static A,
         threads: usize,
@@ -379,8 +313,6 @@ mod tests {
         total.as_nanos() as f64 / threads as f64 / f64::from(pairs)
     }
 
-    /// Run by hand in release mode:
-    /// `cargo test --release -p cairn-core --features test-utils --lib pressure::alloc::tests::bench_counter_contention -- --ignored --nocapture`
     #[test]
     #[ignore = "benchmark; run by hand with --release --nocapture"]
     fn bench_counter_contention() {

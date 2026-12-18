@@ -1,5 +1,4 @@
-//! Measured CPU headroom for integrity sweeps and preview seed refreshes.
-//! The standalone census evaluates the same cases in `load_admission_cases.json`.
+// WHY: The standalone census and this admission path share `load_admission_cases.json`.
 
 use std::{fmt, future::Future, pin::Pin, time::Duration};
 
@@ -180,8 +179,7 @@ fn telemetry_reading(health: &ExecutorSubstrateReport, now: u64) -> Option<CpuRe
         c.lower.logical_cpus.checked_add(c.highest.logical_cpus) == Some(measured.logical_cores)
     });
     let reading = CpuReading::new(measured.utilization, clusters)?;
-    // An executor may publish an aggregate when its cluster map is unavailable.
-    // On Apple Silicon, ask the direct probe rather than assuming P headroom.
+    // WHY: An aggregate Apple Silicon reading cannot establish performance-core headroom.
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) && reading.clusters.is_none() {
         return None;
     }
@@ -231,8 +229,7 @@ async fn sample_admission(
         Ok(Ok(None)) => (None, true),
         Ok(Err(_)) | Err(_) => (None, false),
     };
-    // Reading freshness and holding freshness are independent. Re-read the
-    // current connection so a hold that arrived during the probe also counts.
+    // WHY: A hold can arrive during the probe; sample holds independently of reading freshness.
     let (cpu, memory) = fleet
         .colocated_maintenance_health()
         .as_deref()
@@ -242,10 +239,8 @@ async fn sample_admission(
     LoadAdmission::evaluate(reading, unsupported, cpu, memory)
 }
 
-/// How often a postponement that persists says so again.
 const POSTPONED_LINE_EVERY: Duration = Duration::from_secs(60 * 60);
 
-/// When a postponement is worth a log line: the first, then once an hour.
 #[derive(Debug, Default)]
 pub(crate) struct PostponedLine {
     last: Option<Instant>,
@@ -263,7 +258,6 @@ impl PostponedLine {
         true
     }
 
-    /// Forget the last line, so the next postponement is reported at once.
     pub(crate) fn reset(&mut self) {
         self.last = None;
     }

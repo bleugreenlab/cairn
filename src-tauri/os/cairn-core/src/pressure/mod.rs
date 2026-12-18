@@ -1,21 +1,3 @@
-//! Backend resource sampler — the daemon-side counterpart of the desktop's
-//! webview-pressure sampler.
-//!
-//! Periodically emits a `backend-pressure` profiler event (memory footprint,
-//! CPU utilization, allocation counters, stable tokio runtime metrics, and the
-//! spawned agent-CLI process tree) into the same JSONL profiler pipeline
-//! (`tracing::info!(target: "profiler", ...)`) that `scripts/profiler.ts`
-//! already consumes. Started from `cairn-runner` and `cairn-server` startup.
-//!
-//! Cheap when disabled: the profiler log target ships `off` (see
-//! `cairn_common::logging`), so each cycle first checks
-//! `event_enabled!(target: "profiler", INFO)` and does NO sampling work — no
-//! `ps`, no syscalls, no metric reads — while the target is filtered out. The
-//! log level is fixed at process start, so this check is cheap and stable.
-//!
-//! The daemon binaries install [`alloc::CountingAllocator`] as their
-//! `#[global_allocator]`; without it the allocation counters read zero.
-
 pub mod alloc;
 pub mod load_admission;
 pub mod platform;
@@ -33,19 +15,11 @@ use platform::ResourceReading;
 use process_tree::ProcessRow;
 use runtime_metrics::RuntimeSnapshot;
 
-/// Sampling cadence. 10s balances resolution against the cost of shelling out
-/// to `ps` each cycle: the desktop sampler runs at 5s for interactive webview
-/// responsiveness, but backend pressure (memory growth, leak detection, the
-/// agent process tree) is a slower-moving signal, and the sampler is a no-op
-/// while the profiler target is disabled (the shipped default), so the interval
-/// only bears cost when profiling is explicitly enabled.
+// WHY: Ten seconds balances slow-moving daemon pressure signals against the cost of spawning `ps`.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Top processes (by CPU) retained per event, matching the desktop sampler's
-/// cap so event size stays bounded.
 const TOP_PROCESS_LIMIT: usize = 8;
 
-/// One process row in an emitted event.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProfiledProcess {
@@ -56,7 +30,6 @@ struct ProfiledProcess {
     command: String,
 }
 
-/// Everything sampled in one cycle.
 struct SampleData {
     resources: ResourceReading,
     alloc: AllocSnapshot,
@@ -65,8 +38,6 @@ struct SampleData {
     ps_rows: Result<Vec<ProcessRow>, String>,
 }
 
-/// Derived inter-sample deltas. All plain numbers, so [`build_event`] stays a
-/// pure, unit-testable function independent of `Instant`.
 #[derive(Debug, Default, Clone, Copy)]
 struct DerivedDeltas {
     interval_secs: Option<f64>,
@@ -75,7 +46,6 @@ struct DerivedDeltas {
     worker_busy_ratio: Option<f64>,
 }
 
-/// The baseline carried between samples for delta computation.
 #[derive(Clone, Copy)]
 struct PrevSample {
     at: Instant,
@@ -84,9 +54,6 @@ struct PrevSample {
     runtime: RuntimeSnapshot,
 }
 
-/// Spawn the backend resource sampler on the current tokio runtime. `source_tag`
-/// names the daemon (`"cairn-runner"` / `"cairn-server"`) and rides in each
-/// event's meta so multiple daemons' streams stay distinguishable.
 pub fn spawn_backend_sampler(source_tag: &'static str) {
     cairn_common::task::spawn(async move { run_sampler(source_tag).await });
 }
@@ -101,11 +68,7 @@ async fn run_sampler(source_tag: &'static str) {
     loop {
         interval.tick().await;
 
-        // Cheap gate: when the profiler target is filtered out (shipped
-        // default) do no sampling work at all.
         if !tracing::event_enabled!(target: "profiler", tracing::Level::INFO) {
-            // Drop the delta baseline so a later re-enable does not emit a delta
-            // that spans the disabled gap.
             prev = None;
             continue;
         }
@@ -154,7 +117,6 @@ async fn run_sampler(source_tag: &'static str) {
     }
 }
 
-/// Build the `backend-pressure` event payload. Pure over its inputs.
 fn build_event(
     source_tag: &str,
     root_pid: u32,
@@ -169,13 +131,11 @@ fn build_event(
         meta.insert("intervalSec".into(), json!(round_2(secs)));
     }
 
-    // Memory.
     if let Some(footprint) = data.resources.phys_footprint_bytes {
         meta.insert("physFootprintMb".into(), json!(bytes_to_mb(footprint)));
     }
     meta.insert("rssMb".into(), json!(bytes_to_mb(data.resources.rss_bytes)));
 
-    // CPU (self, from the precise cumulative-time delta).
     meta.insert(
         "cpuTimeSec".into(),
         json!(round_2(data.resources.cpu_time_nanos as f64 / 1e9)),
@@ -190,7 +150,6 @@ fn build_event(
         );
     }
 
-    // Allocations.
     meta.insert(
         "allocTotalMb".into(),
         json!(bytes_to_mb(data.alloc.total_allocated_bytes)),
@@ -204,7 +163,6 @@ fn build_event(
         meta.insert("allocatedSinceMb".into(), json!(bytes_to_mb(since)));
     }
 
-    // Tokio runtime (stable metrics only).
     meta.insert("tokioWorkers".into(), json!(data.runtime.num_workers));
     meta.insert(
         "tokioAliveTasks".into(),
@@ -218,7 +176,6 @@ fn build_event(
         meta.insert("tokioWorkerBusyRatio".into(), json!(round_2(ratio)));
     }
 
-    // The denominator is sampled from the same runtime as the counted sites.
     meta.insert("tokioCountedTasks".into(), json!(data.tasks.total_live));
     meta.insert("tokioTopSpawnSites".into(), json!(data.tasks.top_sites));
     meta.insert(
@@ -230,7 +187,6 @@ fn build_event(
         json!(data.tasks.runtime_alive_tasks),
     );
 
-    // Process tree (rooted at this daemon; captures spawned agent CLIs).
     match &data.ps_rows {
         Ok(rows) => {
             let tree = process_tree::select_process_tree(rows, root_pid);
@@ -367,7 +323,6 @@ mod tests {
         assert_eq!(meta["selfCpuPercent"], 12.5);
         assert_eq!(meta["allocLiveMb"], 500.0);
         assert_eq!(meta["tokioAliveTasks"], 42);
-        // Both processes are in the tree (200 is a child of root 100).
         assert_eq!(meta["processCount"], 2);
     }
 
@@ -383,7 +338,6 @@ mod tests {
         );
         let meta = &event["meta"];
         assert!(meta.get("processCount").is_none());
-        // First-sample deltas are absent.
         assert!(meta.get("selfCpuPercent").is_none());
     }
 }

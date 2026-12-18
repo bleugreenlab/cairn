@@ -42,20 +42,15 @@ impl FakeLaunchd {
     fn set(&self, state: ActorState) {
         *self.job.lock().unwrap() = state.into();
     }
-    /// An exited definition that ran `script` as its actor, as launchctl prints it.
     fn exited(&self, script: &Path) {
         self.ended(script, "last exit code = 0");
     }
-    /// A definition whose process the kernel killed: no exit code is printed.
     fn killed(&self, script: &Path) {
         self.ended(
             script,
             "last exit reason = JETSAM_REASON_MEMORY_PERPROCESSLIMIT",
         );
     }
-    /// A staged actor script runs under the shared runtime beside its rebuild
-    /// directory, and only the script argument says which attempt it was. Any
-    /// other path is a foreign definition's own program.
     fn ended(&self, launched: &Path, last_exit: &str) {
         let (program, arguments) =
             if launched.file_name() == Some(std::ffi::OsStr::new(ACTOR_SCRIPT)) {
@@ -123,7 +118,6 @@ impl Launchd for FakeLaunchd {
     }
 }
 
-/// A linear history a <- b <- c, with main at b.
 struct FixedSource;
 
 #[async_trait]
@@ -236,7 +230,7 @@ async fn orchestrator(root: &Path) -> Orchestrator {
 }
 
 async fn orchestrator_over(root: &Path, local: Arc<LocalDb>) -> Orchestrator {
-    // One search index per simulated process: the index holds a writer lock.
+    // WHY: Each simulated process needs its own search index because the index holds a writer lock.
     let search = Arc::new(
         SearchIndex::open_or_create(root.join(format!("search-{}", uuid::Uuid::new_v4()))).unwrap(),
     );
@@ -263,8 +257,6 @@ async fn seed(orch: &Orchestrator) {
     }
 }
 
-/// `gate_open` is the production construction; closed is the held path a
-/// reviewed `MACOS_FLOOR_PROVEN = false` would give.
 async fn fixture_with(state: ActorState, gate_open: bool) -> Fixture {
     let root = tempfile::tempdir().unwrap().keep();
     let orch = orchestrator(&root).await;
@@ -290,9 +282,6 @@ async fn fixture() -> Fixture {
     fixture_with(ActorState::Absent, true).await
 }
 
-/// A rebuild consumer registered on an orchestrator another test module built
-/// and seeded with this module's project, issue and run, so one test can join
-/// a rebuild to that module's requests.
 pub(crate) fn fixture_on(orch: Orchestrator) -> Fixture {
     let root = tempfile::tempdir().unwrap().keep();
     let launchd = FakeLaunchd::new(ActorState::Absent);
@@ -387,7 +376,6 @@ async fn get(orch: &Orchestrator, id: &str) -> OperatorRequest {
         .unwrap()
 }
 
-/// File, accept and deliver the dispatch intent: the one way in.
 pub(crate) async fn launched(f: &Fixture) -> (OperatorRequest, String) {
     let request = file(&f.orch).await;
     let accepted = accept(&f.orch, &request).await.unwrap();
@@ -398,8 +386,6 @@ pub(crate) async fn launched(f: &Fixture) -> (OperatorRequest, String) {
     (get(&f.orch, &request.id).await, rebuild_id(attempt))
 }
 
-// Holding request dispatch again is a reviewed change to this line and the
-// constant: the proof is cairn/6384 comment #13, at main 0c29467f.
 const _: () = assert!(
     MACOS_FLOOR_PROVEN,
     "the cairn/6384 floor proof is posted; rebuild dispatch is open on macOS"
@@ -408,8 +394,6 @@ const _: () = assert!(
 #[tokio::test]
 async fn a_held_consumer_refuses_filing_acceptance_and_launch() {
     let f = fixture_with(ActorState::Absent, false).await;
-    // Availability: the kind is UNAVAILABLE, so a requesting thread is refused
-    // at once by name instead of leaving a card that can never be accepted.
     requests::file(
         &f.orch,
         &CallbackRequest {
@@ -428,7 +412,6 @@ async fn a_held_consumer_refuses_filing_acceptance_and_launch() {
     .await
     .unwrap_err();
 
-    // validate_snapshot: an acceptance shaped exactly like a real one refuses.
     let open = fixture().await;
     let request = file(&open.orch).await;
     let accepted = accept(&open.orch, &request).await.unwrap();
@@ -438,7 +421,6 @@ async fn a_held_consumer_refuses_filing_acceptance_and_launch() {
         .await
         .unwrap_err();
 
-    // launch: a claimed context handed to the gated consumer stages nothing.
     crate::operator_requests::delivery::drain_once(&open.orch)
         .await
         .unwrap();
@@ -491,7 +473,6 @@ async fn an_accepted_request_launches_the_actor_once_from_its_claimed_attempt() 
     )
     .unwrap();
     assert_eq!(spec["commit"], commit('b'));
-    // The store the acceptance was checked against, never a network remote.
     assert_eq!(spec["origin"], "/nonexistent/store");
     assert_eq!(spec["request"]["attemptId"], attempt.acceptance.attempt_id);
     assert_eq!(
@@ -503,7 +484,6 @@ async fn an_accepted_request_launches_the_actor_once_from_its_claimed_attempt() 
         spec["request"]["factsVersion"],
         attempt.acceptance.facts_version
     );
-    // A reference, never a bearer.
     let text = spec.to_string();
     for secret in ["binding", "appearance", "MCP_SECRET", "claim"] {
         assert!(!text.contains(secret), "{secret}");
@@ -512,8 +492,6 @@ async fn an_accepted_request_launches_the_actor_once_from_its_claimed_attempt() 
         fs::read_to_string(f.host().launch_agents.join(format!("{ACTOR_LABEL}.plist"))).unwrap();
     assert!(plist.contains(&format!("<string>{ACTOR_LABEL}</string>")));
     assert!(plist.contains("--actor"));
-    // Every rebuild runs the one stable bun; the attempt's own directory holds
-    // its script and evidence, and no copy of bun.
     let runtime = crate::rebuilds::actor_runtime_path(&f.host().rebuilds);
     assert!(plist.contains(&format!("<string>{}</string>", runtime.display())));
     assert_eq!(fs::read_to_string(&runtime).unwrap(), "bun");
@@ -531,7 +509,6 @@ async fn an_accepted_request_launches_the_actor_once_from_its_claimed_attempt() 
     let mode = fs::metadata(f.journal(&id)).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
-    // Redelivery and reconciliation never start a second actor.
     crate::operator_requests::delivery::drain_once(&f.orch)
         .await
         .unwrap();
@@ -546,9 +523,7 @@ async fn the_launch_refuses_while_the_label_is_loaded_by_anyone() {
         let f = fixture_with(state, true).await;
         let (request, id) = launched(&f).await;
         assert_eq!(f.launchd.bootstraps(), 0, "{state:?}");
-        // A running or unreadable label is never booted out.
         assert_eq!(f.launchd.bootouts(), 0, "{state:?}");
-        // Nothing was launched, so the refusal settles and the request reopens.
         assert_eq!(request.state, RequestState::Open, "{state:?}");
         let attempt = request.attempts.last().unwrap();
         assert_eq!(attempt.outcome, Some(RequestAttemptOutcome::Failed));
@@ -558,7 +533,6 @@ async fn the_launch_refuses_while_the_label_is_loaded_by_anyone() {
     }
 }
 
-/// The staged actor script a launched attempt's definition runs.
 fn staged_script(f: &Fixture, id: &str) -> PathBuf {
     f.host().rebuilds.join(id).join(ACTOR_SCRIPT)
 }
@@ -572,7 +546,6 @@ async fn an_exited_actor_settles_its_attempt_and_is_booted_out() {
         &id,
         json!({"type":"outcome","outcome":"done","summary":"installed"}),
     );
-    // launchd keeps a finished one-shot loaded and not running.
     f.launchd.exited(&staged_script(&f, &id));
     assert_eq!(f.consumer.reconcile(&f.orch).await.unwrap(), 1);
     assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Done);
@@ -585,7 +558,6 @@ async fn an_exited_actor_settles_its_attempt_and_is_booted_out() {
     assert_eq!(unload[0].owner.as_deref(), Some(id.as_str()));
     assert!(unload[0].removed);
     assert_eq!(unload[0].last_exit.as_deref(), Some("last exit code = 0"));
-    // The report froze from the ledger outcome before the bootout.
     let frozen = row.consumer_report.unwrap();
     assert_eq!(frozen.outcome, RequestAttemptOutcome::Done);
     assert!(frozen.document.get("removedDefinitions").is_none());
@@ -624,7 +596,6 @@ async fn a_bootout_the_reconciler_could_not_finish_is_tried_once() {
 #[tokio::test]
 async fn the_fence_boots_out_a_definition_no_request_launched_and_launches() {
     let f = fixture().await;
-    // A hand-run rebuild's leftover: a journalled row with no launch intent.
     let stale = "20261108T193554-1890af";
     create_private_dir(&f.host().rebuilds).unwrap();
     write_private(&f.journal(stale), b"", 0o600).unwrap();
@@ -633,7 +604,6 @@ async fn the_fence_boots_out_a_definition_no_request_launched_and_launches() {
         json!({"type":"outcome","outcome":"done","summary":"installed"}),
     );
     f.launchd.exited(&staged_script(&f, stale));
-    // The reconciler never adopts or unloads a definition it did not launch.
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(f.launchd.bootouts(), 0);
 
@@ -657,7 +627,6 @@ async fn the_fence_boots_out_a_definition_no_request_launched_and_launches() {
         )
     );
 
-    // The new actor's own outcome is its report, naming what was removed.
     f.append(&id, json!({"type":"fact","facts":{"commit": commit('b')}}));
     f.append(
         &id,
@@ -687,7 +656,6 @@ async fn the_fence_settles_an_exited_launched_actor_before_booting_it_out() {
         json!({"type":"outcome","outcome":"failed","summary":"build failed"}),
     );
     f.launchd.exited(&staged_script(&f, &earlier_id));
-    // A later attempt's fence reaches the label before any reconciler pass.
     let attempt = earlier.attempts.last().unwrap();
     let next = "req-next";
     ledger::record_launch_intent(
@@ -751,7 +719,6 @@ async fn the_launch_refuses_without_an_acting_claimed_attempt() {
     let f = fixture_with(ActorState::Running, true).await;
     let (request, _) = launched(&f).await;
     assert_eq!(request.state, RequestState::Open);
-    // A context recovered for the settled attempt cannot launch anything.
     let attempt = request.attempts.last().unwrap();
     let context = recover_claimed_request(
         &f.orch,
@@ -787,7 +754,6 @@ async fn each_actor_outcome_maps_onto_the_request() {
             &id,
             json!({"type":"outcome","outcome":outcome,"summary":outcome}),
         );
-        // Still loaded: the outcome waits for launchd to show the actor gone.
         f.consumer.reconcile(&f.orch).await.unwrap();
         assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Acting);
         f.launchd.set(ActorState::Absent);
@@ -802,12 +768,9 @@ async fn each_actor_outcome_maps_onto_the_request() {
         if expected == RequestAttemptOutcome::Done {
             assert_eq!(after.state, RequestState::Done);
         } else {
-            // The attempt stays as it was; the request reopens for a new
-            // acceptance. Cancelled is not declined.
             assert_eq!(after.state, RequestState::Open, "{outcome}");
             assert_eq!(attempt.state, RequestState::Failed, "{outcome}");
         }
-        // Settled once: later passes report nothing new.
         assert_eq!(f.consumer.reconcile(&f.orch).await.unwrap(), 0);
     }
 }
@@ -842,7 +805,6 @@ async fn an_actor_that_exits_without_an_outcome_fails_naming_its_phase() {
     f.launchd.set(ActorState::Unknown);
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Acting);
-    // Not running is death evidence, exactly as absent is.
     f.launchd.exited(&staged_script(&f, &id));
     f.consumer.reconcile(&f.orch).await.unwrap();
     let after = get(&f.orch, &request.id).await;
@@ -858,7 +820,6 @@ async fn a_killed_actor_settles_as_failed_and_is_booted_out() {
         &id,
         json!({"type":"phase","name":"build","state":"started"}),
     );
-    // Jetsam or SIGKILL leaves no exit code, only launchd's reason for the end.
     f.launchd.killed(&staged_script(&f, &id));
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Open);
@@ -881,7 +842,6 @@ async fn restart_recovery_neither_duplicates_nor_relaunches() {
     let (request, id) = launched(&f).await;
     assert_eq!(f.launchd.bootstraps(), 1);
 
-    // A new runner process over the same database and home.
     let restarted = orchestrator_over(&f.root, f.orch.db.local.clone()).await;
     let launchd = FakeLaunchd::new(ActorState::Running);
     let consumer = Arc::new(RebuildConsumer::new(
@@ -925,7 +885,6 @@ async fn a_crash_after_report_and_before_acknowledgement_replays_the_same_receip
         json!({"type":"outcome","outcome":"failed","summary":"build failed"}),
     );
     f.launchd.set(ActorState::Absent);
-    // Do what the reconciler does, then "crash" before acknowledging.
     crate::rebuilds::ingest_once(&f.orch.db.local, &f.host().rebuilds, ActorState::Absent)
         .await
         .unwrap();
@@ -966,7 +925,6 @@ async fn a_crash_after_report_and_before_acknowledgement_replays_the_same_receip
         .unwrap();
     assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Open);
 
-    // The restart's pass replays the receipt as its acknowledgement.
     let restarted = orchestrator_over(&f.root, f.orch.db.local.clone()).await;
     let launchd = FakeLaunchd::new(ActorState::Absent);
     let consumer = Arc::new(RebuildConsumer::new(
@@ -1004,7 +962,6 @@ async fn a_claim_an_earlier_runner_never_launched_settles_without_a_launch() {
     let request = file(&f.orch).await;
     let accepted = accept(&f.orch, &request).await.unwrap();
     let attempt = accepted.attempts.last().unwrap();
-    // An earlier process claimed, then died before recording a launch.
     request_store::claim_request(
         &f.orch.db.local,
         &attempt.authorization_event_id,
@@ -1054,14 +1011,9 @@ async fn cancel_writes_the_marker_and_is_refused_past_stop_runner() {
         .await
         .unwrap_err();
     assert!(!marker.exists());
-    // Cancelling never settles the attempt itself.
     assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Acting);
 }
 
-/// cairn/9125: while the actor waits to relaunch, the reconciler holds new
-/// operator acts for this Mac and answers with what is running there (here,
-/// nothing: `clear`). Relaunch now is accepted only during that wait; the
-/// hold stands through stop-runner and ends with the rebuild's outcome.
 #[tokio::test]
 async fn the_relaunch_wait_holds_acts_answers_the_actor_and_takes_relaunch_now() {
     let f = fixture().await;
@@ -1101,7 +1053,6 @@ async fn the_relaunch_wait_holds_acts_answers_the_actor_and_takes_relaunch_now()
         .unwrap();
     assert!(proceed.is_file());
 
-    // Between the wait's end and the stop's start, nothing parked may go on.
     f.append(
         &id,
         json!({"type":"phase","name":"relaunch-wait","state":"ended","outcome":"ok"}),
@@ -1181,7 +1132,6 @@ fn facts_carry_timestamps_and_report_checks_without_gating() {
     assert_eq!(doc["commitsSinceRunning"]["count"], 1);
     assert_eq!(doc["running"]["sourceCommit"], commit('a'));
     assert_eq!(doc["signingIdentity"], "Developer ID Application: Test");
-    // A failing check is reported, and the candidate is still offered.
     assert_eq!(facts.candidate_commit, Some(commit('b')));
     assert_eq!(facts.policy_project_id.as_deref(), Some("project"));
 
@@ -1260,7 +1210,6 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
-/// A non-bare repository whose one commit holds `files`; returns the commit.
 fn working_tree_with(dir: &Path, files: &[(&str, &str)]) -> String {
     git_in(dir, &["init", "-q", "-b", "main"]);
     for (path, content) in files {
@@ -1283,8 +1232,6 @@ fn the_signing_identity_is_read_at_a_commit_of_a_working_tree() {
             r#"{"bundle":{"macOS":{"signingIdentity":"Developer ID Application: X (TEAM)"}}}"#,
         )],
     );
-    // The working tree itself, whose git dir is `<path>/.git`, is what the
-    // project resolution hands over as the object repository.
     assert_eq!(
         signing_identity_at(dir.path(), &head).unwrap(),
         "Developer ID Application: X (TEAM)"
@@ -1323,9 +1270,6 @@ async fn a_runner_outside_an_installed_bundle_cannot_offer_rebuilds() {
     consumer.availability(&f.orch).await.unwrap_err();
 }
 
-/// A stock install has no project, no checkout and no toolchain: an update
-/// install that reached for any of them would fail there, so here it fails
-/// the test.
 struct NoSource;
 
 #[async_trait]
@@ -1371,8 +1315,6 @@ impl SourceStore for NoSource {
     }
 }
 
-/// A stock install: no project seeded, no repository, and the default
-/// adopter, which finds no colocated executor in a test orchestrator.
 async fn stock_fixture(state: ActorState) -> Fixture {
     let root = tempfile::tempdir().unwrap().keep();
     let orch = orchestrator(&root).await;
@@ -1420,7 +1362,6 @@ fn install(payload: PathBuf) -> UpdateInstall {
 async fn a_stock_install_stages_an_install_mode_actor_and_settles_without_a_request() {
     let f = stock_fixture(ActorState::Absent).await;
     assert!(f.consumer.adopter.generation(&f.orch).is_none());
-    // Everything already applied predates the install.
     f.orch
         .db
         .local
@@ -1451,7 +1392,6 @@ async fn a_stock_install_stages_an_install_mode_actor_and_settles_without_a_requ
     assert_eq!(row.kind.as_deref(), Some("update"));
     assert!(row.bootstrap_requested());
 
-    // The new runner applied the shown migration and one the prompt never named.
     for version in ["9001", "9002"] {
         f.orch
             .db
@@ -1571,20 +1511,13 @@ async fn an_update_without_an_installed_bundle_or_a_valid_version_is_refused() {
     assert_eq!(f.launchd.bootstraps(), 0);
 }
 
-/// A colocated executor that answers every adoption and release, and records
-/// what it was told and what the release taught. It reports a key adopted
-/// only on the link that adopted it: a new generation is an executor that
-/// holds nothing yet.
 #[derive(Default)]
 struct FakeAdopter {
     generation: Mutex<Option<u64>>,
     changes: Mutex<Vec<(u64, ProcessTreeAdoptionChange)>>,
     observed: Mutex<Vec<(String, bool)>>,
     adopted: Mutex<Vec<(u64, String)>>,
-    /// The profile identities a learned reservation was asked for.
     reserved: Mutex<Vec<String>>,
-    /// While set, an adopt goes unanswered (an unknown outcome); `true`
-    /// when the executor took it anyway, as one whose answer timed out does.
     unanswered: Mutex<Option<bool>>,
 }
 
@@ -1609,7 +1542,6 @@ impl FakeAdopter {
             })
             .collect()
     }
-    /// The latest adoption this executor was asked for.
     fn last_adoption(&self) -> ProcessTreeAdoption {
         self.changes
             .lock()
@@ -1730,8 +1662,6 @@ fn running_actor(pid: u32) -> ActorJob {
     }
 }
 
-/// A launched attempt's ledger row whose phases are `phases`, each
-/// `(name, ended)`.
 fn row_in(phases: &[(&str, bool)], outcome: Option<&str>) -> RebuildRecord {
     serde_json::from_value(json!({
         "id": "req-attempt",
@@ -1753,10 +1683,6 @@ fn row_in(phases: &[(&str, bool)], outcome: Option<&str>) -> RebuildRecord {
     .unwrap()
 }
 
-/// Every phase the ledger accepts, including retired phases from older actors,
-/// is counted while it is the attempt's open phase. Only the
-/// two cargo phases are compile work; this list is spelled out so the cargo
-/// set cannot grow without this test changing.
 #[test]
 fn every_phase_the_ledger_accepts_is_adopted_while_open_and_only_cargo_compiles() {
     for (cargo, _) in CARGO_PHASES {
@@ -1802,8 +1728,6 @@ fn every_phase_the_ledger_accepts_is_adopted_while_open_and_only_cargo_compiles(
     );
 }
 
-/// Only a Running label with a pid, a launched attempt with no outcome and a
-/// phase still open is counted, whichever phase it is.
 #[test]
 fn nothing_is_adopted_without_a_running_actor_an_open_phase_and_no_outcome() {
     let adopted = |job: &ActorJob, row: RebuildRecord| desired_adoption(job, &[row]);
@@ -1863,7 +1787,6 @@ async fn adopting_fixture(adopter: Arc<FakeAdopter>) -> Fixture {
     }
 }
 
-/// End `from` with `outcome` and open `to` in attempt `id`'s journal.
 fn advance(f: &Fixture, id: &str, from: Option<(&str, &str)>, to: &str) {
     if let Some((from, outcome)) = from {
         f.append(
@@ -1874,14 +1797,11 @@ fn advance(f: &Fixture, id: &str, from: Option<(&str, &str)>, to: &str) {
     f.append(id, json!({"type":"phase","name":to,"state":"started"}));
 }
 
-/// Twice, so a second pass proves the first said everything once.
 async fn reconcile_twice(f: &Fixture) {
     f.consumer.reconcile(&f.orch).await.unwrap();
     f.consumer.reconcile(&f.orch).await.unwrap();
 }
 
-/// A general phase is visible and nothing more: not compile-class, no
-/// reservation, no profile identity.
 fn assert_general(adoption: &ProcessTreeAdoption, phase: &str) {
     assert_eq!(adoption.command_class, CellCommandClass::Other, "{phase}");
     assert_eq!(adoption.command, format!("rebuild: {phase}"));
@@ -1896,7 +1816,6 @@ fn assert_general(adoption: &ProcessTreeAdoption, phase: &str) {
     assert_eq!(adoption.command_resource_identity, None, "{phase}");
 }
 
-/// A cargo phase is a release build priced by the learned profile.
 fn assert_cargo(adoption: &ProcessTreeAdoption, phase: &str) {
     assert_eq!(
         adoption.command_class,
@@ -1912,11 +1831,6 @@ fn assert_cargo(adoption: &ProcessTreeAdoption, phase: &str) {
     );
 }
 
-/// The reconciler tells the colocated executor once per phase, cargo or not,
-/// releasing the last phase's key before adopting the next, and again on a
-/// new link for the current phase only. Only cargo phases ask for the learned
-/// reservation, carry the profile identity, and teach it on release, as a
-/// success only when the phase reported ok.
 #[tokio::test]
 async fn the_reconciler_follows_every_phase_and_only_cargo_phases_are_release_builds() {
     let adopter = FakeAdopter::on_link(1);
@@ -1968,7 +1882,6 @@ async fn the_reconciler_follows_every_phase_and_only_cargo_phases_are_release_bu
         vec![(identity.clone(), true)]
     );
 
-    // The colocated executor reattached: only the current phase is told again.
     *adopter.generation.lock().unwrap() = Some(2);
     reconcile_twice().await;
     assert_eq!(
@@ -2000,7 +1913,6 @@ async fn the_reconciler_follows_every_phase_and_only_cargo_phases_are_release_bu
     );
     assert_general(&adopter.last_adoption(), "rollback");
 
-    // The actor exits with rollback still open.
     f.launchd.exited(&staged_script(&f, &id));
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(
@@ -2023,9 +1935,6 @@ async fn the_reconciler_follows_every_phase_and_only_cargo_phases_are_release_bu
     assert_eq!(adopter.told().len(), told, "nothing more to say");
 }
 
-/// An adopt whose answer is lost is asked again only after its backoff or on
-/// a new link, once; if the executor took it anyway, its own report names the
-/// key, and that key is released when the phase advances, before the next.
 #[tokio::test]
 async fn an_adoption_whose_answer_was_lost_is_retried_once_and_released_when_its_phase_ends() {
     let adopter = FakeAdopter::on_link(1);
@@ -2035,7 +1944,6 @@ async fn an_adoption_whose_answer_was_lost_is_retried_once_and_released_when_its
     let key = |phase: &str| format!("rebuild:{attempt}:{phase}");
     *f.launchd.job.lock().unwrap() = running_actor(4242);
 
-    // Refused or unreachable: nothing held, asked again only once paced.
     *adopter.unanswered.lock().unwrap() = Some(false);
     advance(&f, &id, None, "preflight");
     f.consumer.reconcile(&f.orch).await.unwrap();
@@ -2053,8 +1961,6 @@ async fn an_adoption_whose_answer_was_lost_is_retried_once_and_released_when_its
         "a new link is asked at once, and once"
     );
 
-    // The answer times out but the executor took it: its report settles it.
-    // What was asked and never confirmed is released as its phase ends.
     *adopter.unanswered.lock().unwrap() = Some(true);
     advance(&f, &id, Some(("preflight", "ok")), "dependencies");
     f.consumer.reconcile(&f.orch).await.unwrap();
@@ -2083,9 +1989,6 @@ async fn an_adoption_whose_answer_was_lost_is_retried_once_and_released_when_its
     assert!(adopter.observed.lock().unwrap().is_empty());
 }
 
-/// After a runner restart nothing in memory remembers what was asked: the
-/// executor's report names the keys, and each key's own phase decides
-/// whether its release teaches the release-build profile.
 #[tokio::test]
 async fn keys_recovered_after_a_restart_learn_by_their_own_phase() {
     let adopter = FakeAdopter::on_link(3);

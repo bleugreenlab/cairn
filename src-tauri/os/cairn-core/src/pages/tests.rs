@@ -1,7 +1,3 @@
-//! Pages' own tests. Those that write or read a page through its `cairn://`
-//! address, rendering included, live in cairn-resources'
-//! `tests/main/from_core/pages.rs`, beside the resource surface they go through.
-
 use super::data::{compose, page_badge, validate, MAX_PAGE_BYTES};
 use super::log::{list, record_retaining, truncate_detail, PageCall, DETAIL_MAX_BYTES};
 use super::read::{envelope_or_error, gate_targets};
@@ -150,7 +146,6 @@ fn the_gate_admits_only_rows_and_names_the_service_pattern() {
     }
     gate_targets(&thread_page(), &["cairn://db/page_calls".into()]).unwrap_err();
     gate_targets(&thread_page(), &["cairn://p/other/roadmap/db/x".into()]).unwrap_err();
-    // One refused target refuses the batch.
     assert!(gate_targets(
         &thread_page(),
         &["cairn:~/db/attempts".into(), "cairn:~/pages".into()]
@@ -304,8 +299,6 @@ fn a_badge_counts_one_own_thread_table_under_the_sdk_row_filter() {
         );
     }
 }
-/// The terms a badge counts under are exactly the decoded `where=` values the
-/// SDK's `whereTerms` sends for the same `RowFilter` (packages/sdk/src/db.ts).
 #[test]
 fn badge_terms_match_the_sdks_where_terms() {
     for (filter, terms) in [

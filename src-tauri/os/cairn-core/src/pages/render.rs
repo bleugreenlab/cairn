@@ -1,5 +1,3 @@
-//! The page resources as agents read them.
-
 use cairn_common::query::QueryParam;
 use serde_json::Value;
 
@@ -27,12 +25,9 @@ fn value<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-/// What a read of one page asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageView {
-    /// The page rendered as text: what the operator sees.
     Rendered,
-    /// Exactly what is stored.
     Source,
 }
 
@@ -60,7 +55,6 @@ fn wants_json(params: &[QueryParam], what: &str) -> Result<bool, String> {
     }
 }
 
-/// The listing's row limit under `limits`; `None` is every row.
 fn limit(
     params: &[QueryParam],
     limits: ReadLimits,
@@ -81,14 +75,12 @@ fn str_field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
     data.get(key).and_then(Value::as_str)
 }
 
-/// The actor a badge failure found by `reader`'s read is recorded against.
 fn reader_actor(reader: &PageReader) -> Value {
     reader
         .actor()
         .unwrap_or_else(|| serde_json::json!({ "kind": "anonymous" }))
 }
 
-/// A badge failure cut to one listing line.
 fn badge_failure_excerpt(error: &str) -> String {
     const MAX_CHARS: usize = 200;
     let line = error.lines().next().unwrap_or_default();
@@ -99,8 +91,6 @@ fn badge_failure_excerpt(error: &str) -> String {
     }
 }
 
-/// What a listing line says of a badge beyond the `[N]` beside the title: a
-/// failed count is named, so a hidden badge is never read as zero.
 fn badge_note(badge: Option<&PageBadgeState>) -> String {
     match badge.and_then(|badge| badge.error.as_deref()) {
         Some(error) => format!(" · badge hidden: {}", badge_failure_excerpt(error)),
@@ -108,16 +98,12 @@ fn badge_note(badge: Option<&PageBadgeState>) -> String {
     }
 }
 
-/// ` [N]` for a shown badge, else nothing.
 fn badge_suffix(badge: Option<&PageBadgeState>) -> String {
     badge
         .and_then(PageBadgeState::shown)
         .map_or_else(String::new, |count| format!(" [{count}]"))
 }
 
-/// `.../pages/{name}`: the page rendered as text (what the operator sees), or
-/// `?format=json` for exactly what is stored; `?version=N` for an earlier
-/// version.
 pub async fn read_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -181,7 +167,6 @@ pub async fn read_page(
             Err(error) => return Err(error),
         };
     let reader = PageReader::for_request(orch, request).await;
-    // Host-owned, so it is counted whether or not the page itself renders.
     let badge = evaluate_badge(
         orch,
         &BadgeSubject::of_page(&project_id, address, &owner, &row),
@@ -218,8 +203,6 @@ pub async fn read_page(
     }
 }
 
-/// The footer line naming a declared badge: what the tab shows, or why it
-/// shows no number.
 fn badge_line(badge: &PageBadgeState, title: &str) -> String {
     let table = badge
         .scope
@@ -240,7 +223,6 @@ fn badge_line(badge: &PageBadgeState, title: &str) -> String {
     }
 }
 
-/// The rendered page, then what it could not show, then where it came from.
 fn rendered_body(
     address: &PageAddress,
     owner: &PageOwner,
@@ -255,8 +237,6 @@ fn rendered_body(
     let mut sections: Vec<String> = Vec::new();
     match &rendered.outcome {
         RenderOutcome::Settled | RenderOutcome::Deadline { .. } => {
-            // The page's text is agent-authored output headed for a model's
-            // context: scrub it as the untrusted payload it is.
             let policy = cairn_common::security::sanitize::RedactionPolicy::default();
             let mut markdown = rendered.markdown.clone();
             cairn_common::security::sanitize::Sanitizer::structural(&policy)
@@ -342,7 +322,6 @@ fn rendered_body(
     out
 }
 
-/// `.../pages`: the pages a thread (or, as drafts, an issue node) owns.
 pub async fn read_pages(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -435,7 +414,6 @@ fn actor_label(actor: &Value) -> String {
     }
 }
 
-/// `.../pages/{name}/log`: what open frames of the page did, newest first.
 pub async fn read_page_log(
     local: &LocalDb,
     db: &LocalDb,
@@ -503,7 +481,6 @@ pub async fn read_page_log(
     Ok(out)
 }
 
-/// `cairn://p/{project}/pages`: the project's Pages index.
 pub async fn read_project_pages(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -549,8 +526,6 @@ pub async fn read_project_pages(
         badges.push(evaluate_badge(orch, &subject, &reader, &actor).await);
     }
     if json {
-        // The declaration stays the summary's own field; the evaluated count
-        // rides beside it as `badgeState`, never folded into the declaration.
         let listed: Vec<Value> = pages
             .iter()
             .zip(&badges)

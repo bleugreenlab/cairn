@@ -1,36 +1,3 @@
-//! Bridged writes: what a page's frame may write, and as whom.
-//!
-//! # Authority
-//!
-//! A page write is allowed only when three terms all hold, and each refuses on
-//! its own; nothing falls back to a broader authority.
-//!
-//! 1. **Actor.** The caller is a verified operator. The transport derives the
-//!    [`PageOperator`] from verified credentials only and refuses everyone
-//!    else before this module is reached.
-//! 2. **Manifest.** Every target is a row write to a table the stored page
-//!    version's `manifest.writes` declares: `append` to `cairn:~/db/<table>`,
-//!    `patch` or `delete` on `cairn:~/db/<table>/<pk>`, or `patch` or `delete`
-//!    on `cairn:~/db/<table>?where=...`. The manifest is read from the stored
-//!    row, never from the frame.
-//! 3. **Owner.** The page is a thread's (a draft cannot write) and the target
-//!    is that thread's own database. The write path's single ownership rule
-//!    (`owned_thread_scope`) takes the owner from the request's typed origin.
-//!
-//! The batch is gated whole before anything is dispatched: one refused item
-//! writes nothing, and every refusal is reported. The operator's own
-//! authority is never consulted: the dispatched request carries the page
-//! origin, which the write path confines to row writes and never lets cross
-//! an approval boundary.
-//!
-//! # Record
-//!
-//! A row write records no author in the row (the table's schema is its
-//! agent's), so provenance lives beside it, keyed by row URI: a `page_calls`
-//! row naming the actor and the page@version, and an authorization journal
-//! event per row carrying the actor, its verified appearance, and the page as
-//! the instrument.
-
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::protocol::{RowWriteInstrument, RowWriteOrigin};
 use cairn_uri::canonical_project;
@@ -43,25 +10,18 @@ use super::store::{load_page, PageAddress, PageOwner};
 use crate::orchestrator::Orchestrator;
 use crate::row_writes::{self, GatedChange, InputError};
 
-/// `page_write`'s arguments. `input` is the SDK's write input as the frame
-/// sent it: `{changes, atomic?}`.
 #[derive(Debug, Clone)]
 pub struct PageWriteRequest {
     pub project_id: String,
-    /// The canonical page URI.
     pub page: String,
     pub version: i32,
     pub input: Value,
 }
 
-/// The verified operator a row write is made as: through a page, or through
-/// the app's database browser.
 #[derive(Debug, Clone)]
 pub struct PageOperator {
-    /// The principal the verified invoke appearance names.
     pub actor: PrincipalRef,
     pub appearance: AppearanceSnapshot,
-    /// The viewer record the call log stores, as reads record it.
     pub log_actor: Value,
 }
 
@@ -71,7 +31,6 @@ fn page_label(address: &PageAddress, version: i32) -> String {
     format!("{}@v{version}", address.name)
 }
 
-/// Every change as the owner's canonical row write, or every refusal.
 fn gate_write_targets(
     address: &PageAddress,
     version: i32,
@@ -180,8 +139,6 @@ async fn refuse(
     PageCallError::Refused(detail)
 }
 
-/// The call log's actor for a write: the viewer record, with the page version
-/// it acted through.
 fn actor_record(page: &ResolvedPage, operator: &PageOperator) -> Value {
     let mut record = operator.log_actor.clone();
     if let Some(object) = record.as_object_mut() {
@@ -197,9 +154,6 @@ fn actor_record(page: &ResolvedPage, operator: &PageOperator) -> Value {
     record
 }
 
-/// A bridged write for a page's frame, made as `operator` through the page,
-/// returning exactly the `{result, reminders}` callback response the MCP
-/// `write` tool returns, so the SDK client parses its change report unchanged.
 pub async fn page_write(
     orch: &Orchestrator,
     request: &PageWriteRequest,
@@ -237,8 +191,7 @@ pub async fn page_write(
         }
     };
 
-    // A frame showing a superseded version would otherwise write under scopes
-    // the owner has since removed.
+    // WHY: A superseded frame must not keep write scopes the owner has removed.
     let db = orch.db.for_project(&page.address.project).await;
     let newest = load_page(&db, &page.address, None)
         .await
@@ -299,8 +252,6 @@ pub async fn page_write(
             return Err(PageCallError::Failed(detail));
         }
     };
-    // Unreachable past the gate, and closed if it is ever reached: a page has
-    // no one to answer a blocking append or an approval.
     if row_writes::is_blocking(&report) {
         let detail = "a page write cannot wait on an answer".to_string();
         log_call(

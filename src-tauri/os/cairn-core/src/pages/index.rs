@@ -1,5 +1,3 @@
-//! The project's Pages index.
-
 use cairn_db::turso::params;
 use serde::Serialize;
 use serde_json::Value;
@@ -7,38 +5,24 @@ use serde_json::Value;
 use super::data::PAGE_ARTIFACT_TYPE;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// One row of the Pages index: the newest version of a promoted thread page.
-/// The frontend's `PageSummary` (`packages/ui/src/types.ts`) is this shape.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageSummary {
     pub name: String,
     pub title: String,
     pub description: Option<String>,
-    /// The owning thread's address beneath the project, `name` or
-    /// `parent/child`, for display.
     pub thread_name: String,
     pub thread_id: String,
-    /// The owning thread's home, for building addresses.
     #[serde(skip)]
     pub(crate) thread_home: cairn_uri::ThreadHome,
     pub version: i32,
-    /// ISO 8601.
     pub updated_at: String,
-    /// `cairn://p/{project}/{thread}/pages/{name}`.
     pub uri: String,
-    /// The badge this version declares, `{table, where, tone}` with the tone
-    /// filled in; its count is evaluated separately (`page_badge`), never
-    /// stored here.
     pub badge: Option<Value>,
-    /// The version's artifact row, which a badge failure is logged against.
     #[serde(skip)]
     pub(crate) artifact_id: String,
 }
 
-/// One page version as the index reads it: output name, version, data,
-/// updated at, thread id, thread name, artifact id, and the thread's parent's
-/// name when it is a child thread.
 type PageIndexRow = (
     String,
     i32,
@@ -50,22 +34,13 @@ type PageIndexRow = (
     Option<String>,
 );
 
-/// Narrowings of the index.
 #[derive(Debug, Clone, Default)]
 pub struct PageIndexFilter {
-    /// Only the pages this thread (by name) owns.
     pub thread: Option<String>,
-    /// Case-insensitive substring of the name, title, or description.
     pub search: Option<String>,
     pub limit: Option<usize>,
 }
 
-/// The project's promoted pages, newest first.
-///
-/// Only a thread owns a page that can be listed: the rows considered are those
-/// under a thread's session jobs, and a page is listed when its NEWEST version
-/// has `promoted: true`. A draft on an issue node never appears, and neither
-/// does a page whose owner later un-promoted it.
 pub async fn list_project_pages(
     db: &LocalDb,
     project_id: &str,
@@ -127,7 +102,6 @@ pub async fn list_project_pages(
         let thread_home = cairn_db::lineage::thread_home(thread_name, parent);
         let thread_name = thread_home.path();
         let key = (thread_id.clone(), output.clone());
-        // Rows arrive newest-first per (thread, name): only the first counts.
         if previous.as_ref() == Some(&key) {
             continue;
         }

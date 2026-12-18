@@ -1,15 +1,3 @@
-//! A leg's progress while its batch runs: the placement request it was
-//! presented as, where it stands (queued, then the machine that claimed it),
-//! and its output chunk by chunk. Each event lands in the leg's ledger row and
-//! log file as it arrives, so an operator can tell a leg waiting for a builder
-//! from one compiling, see which machine has it, and read its output hours
-//! before it ends; a restart keeps whatever was written.
-//!
-//! A live target's build and publish run as one batch on the publisher, so
-//! the bytes never leave the cell that holds the secret. The ledger still
-//! keeps them as two rows with their own times: when the batch's `manifest`
-//! result line streams past without a failure, the recorder settles `build`
-//! and opens `publish` ([`PhaseSplit`]).
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -25,34 +13,22 @@ use cairn_core_base::storage::LocalDb;
 
 use super::plan::LEG_RESULT_MARKER;
 
-/// The prefix of a line Cairn writes into a leg's log, as against the leg's
-/// own output.
 pub(crate) const CAIRN_LINE: &str = "[cairn] ";
 
-/// Which row and file a recorder writes.
 pub(crate) struct LegLog {
     pub publication: String,
     pub target: String,
     pub leg: String,
     pub path: PathBuf,
-    /// For the publisher's build-and-publish batch: where the `build` row
-    /// ends and the `publish` row begins.
     pub split: Option<PhaseSplit>,
 }
 
-/// The point in one batch's output where its first row settles and its
-/// second opens: the successful `manifest` result, the last step of `build`.
 pub(crate) struct PhaseSplit {
-    /// The row opened when the first settles.
     pub next_leg: &'static str,
-    /// The log the opened row names (the batch's one log).
     pub log_ref: String,
-    /// Set once the split has been recorded, so the actor's final account
-    /// leaves the settled row alone.
     pub done: Arc<AtomicBool>,
 }
 
-/// The leg a result document belongs to, and whether it reports a failure.
 fn document_leg(document: &Value) -> Option<&str> {
     document["leg"].as_str()
 }
@@ -63,16 +39,13 @@ fn document_failed(document: &Value) -> bool {
         .any(|key| !document[*key].is_null())
 }
 
-/// What the recorder carries between events.
 #[derive(Default)]
 struct Recording {
     lines: Vec<String>,
     last_phase: Option<String>,
     builder: Option<String>,
     request_id: Option<String>,
-    /// Output not yet ended by a newline: result lines are read whole.
     partial: String,
-    /// The last `build` result document seen, whose assets the build row keeps.
     build_document: Option<Value>,
 }
 
@@ -88,8 +61,6 @@ fn phase_line(phase: &CheckPhaseStatus, builder: Option<&str>) -> Option<String>
     Some(line)
 }
 
-/// Record `events` into the leg's row and log until `done` fires, then drain
-/// what is left. Returns the lines Cairn wrote, for the final log to keep.
 pub(crate) async fn record(
     db: Arc<LocalDb>,
     log: LegLog,
@@ -202,15 +173,13 @@ async fn apply(
         }
     }
     if let (Some(file), Some(text)) = (file.as_mut(), text) {
-        // Flushed per event: the file is what a reader sees mid-build.
+        // WHY: Flush before the batch settles so readers can follow a live build.
         if file.write_all(text.as_bytes()).await.is_ok() {
             let _ = file.flush().await;
         }
     }
 }
 
-/// Read the whole result lines in `chunk`, and record the split when the
-/// batch's successful `manifest` result arrives.
 async fn read_results(
     db: &LocalDb,
     log: &LegLog,
@@ -397,7 +366,6 @@ mod tests {
         ))
         .unwrap();
 
-        // The batch has not ended: the log and the row already say what is happening.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let text = loop {
             let text = tokio::fs::read_to_string(&path).await.unwrap_or_default();
@@ -417,10 +385,6 @@ mod tests {
         assert_eq!(lines.len(), 3, "{lines:?}");
     }
 
-    /// The publisher's one batch is two rows: when the manifest's result
-    /// streams past (even split across chunks), build settles with its assets
-    /// and publish opens on the same machine and request, while the batch
-    /// still runs.
     #[tokio::test]
     async fn a_build_and_publish_batch_settles_build_at_its_manifest_and_opens_publish() {
         let dir = tempfile::tempdir().unwrap();

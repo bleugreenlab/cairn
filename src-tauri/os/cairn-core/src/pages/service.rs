@@ -1,18 +1,3 @@
-//! `page_service`: a page's call to a service, carried for its frame.
-//!
-//! The frame never reaches the service. Its only I/O is the bridge, and this is
-//! the bridge's `service` verb: the runner checks the page's manifest, calls
-//! the service with the page's caller frame, and logs the call in `page_calls`.
-//! A page names a project service by its id and a thread's service by its
-//! canonical URI; a thread's service answers only its own thread's pages.
-//!
-//! What the call may do inside the service is decided by
-//! `project_services::authority::delegation_for`, the same function an
-//! agent's call takes: for a page, read and write the page's owning thread's
-//! database and nothing else (the operator's decision on cairn/5518). Every
-//! record the service wrote for the call is a target of the call's
-//! `page_calls` row.
-
 use serde_json::{json, Value};
 use std::time::Instant;
 
@@ -24,10 +9,8 @@ use crate::project_services::protocol::{CallerFrame, CallerKind, Instrument};
 use crate::project_services::supervisor::{self, CallRequest, MAX_PARAMS_BYTES};
 use crate::project_services::{thread_store, ServiceOwner};
 
-/// The largest answer a page receives from a service.
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 
-/// A page's call to a project service.
 #[derive(Debug, Clone)]
 pub struct PageServiceRequest {
     pub project_id: String,
@@ -38,9 +21,6 @@ pub struct PageServiceRequest {
     pub params: Value,
 }
 
-/// The URIs of the pages of thread `thread` whose newest version declares the
-/// thread service `service_uri`: the pages a delete of that service leaves
-/// calling a name that answers `unknown_service`.
 pub async fn pages_declaring_service(
     orch: &Orchestrator,
     project_key: &str,
@@ -99,16 +79,10 @@ async fn refuse(
     answer_error(code, message)
 }
 
-/// Only the viewer's classification crosses to the service: it is context for
-/// the service's own decisions, and the service has no need of a person's
-/// issuer or subject.
 fn viewer_context(viewer: &Value) -> Value {
     json!({ "kind": viewer.get("kind").cloned().unwrap_or(json!("anonymous")) })
 }
 
-/// Carry one service call for a page. Answers `{ok: true, value}` or
-/// `{ok: false, error: {code, message}}`; the error form is an answer, not a
-/// transport failure, so the frame always sees the code.
 pub async fn page_service(
     orch: &Orchestrator,
     request: &PageServiceRequest,
@@ -212,12 +186,8 @@ pub async fn page_service(
     )
     .await;
     let millis = started.elapsed().as_millis();
-    // The call's row names what it touched: the service, and every record the
-    // service wrote into the thread's database for it.
     let mut targets = vec![target];
     targets.extend(outcome.writes);
-    // And the code it ran: each batch the service started for the page, under
-    // the call's own run.
     let ran: String = outcome
         .batches
         .iter()
@@ -225,8 +195,6 @@ pub async fn page_service(
         .collect();
     match outcome.result {
         Ok(mut value) => {
-            // The service's answer becomes the page's data, and through a
-            // headless render, model-visible text.
             let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
             crate::security::Sanitizer::structural(&policy).json(&mut value);
             let bytes = serde_json::to_vec(&value).map_or(0, |bytes| bytes.len());

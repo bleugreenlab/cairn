@@ -1,5 +1,3 @@
-//! Where a page's versions live, and the write that appends one.
-
 use cairn_db::turso::params;
 use cairn_uri::{build_node_page_uri, build_node_uri, CairnResource, NodeAddress};
 use serde_json::Value;
@@ -10,8 +8,6 @@ use super::data::{
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
-/// A page's coordinates: its owner's node coordinate (the reserved `(0, 0,
-/// thread)` one for a thread) and its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageAddress {
     pub project: String,
@@ -22,7 +18,6 @@ pub struct PageAddress {
 }
 
 impl PageAddress {
-    /// The page a `NodePage` or `NodePageLog` resource names.
     pub fn from_resource(resource: &CairnResource) -> Option<Self> {
         match resource {
             CairnResource::NodePage {
@@ -49,8 +44,6 @@ impl PageAddress {
         }
     }
 
-    /// Parse a canonical page URI, through the same thread resolver the read
-    /// and write dispatchers use.
     pub fn parse(uri: &str) -> Result<Self, String> {
         let refusal =
             || format!("`{uri}` is not a canonical page URI (cairn://p/PROJECT/THREAD/pages/NAME)");
@@ -72,7 +65,6 @@ impl PageAddress {
         )
     }
 
-    /// The owner's canonical home: the thread, or the issue node of a draft.
     pub(crate) fn home_uri(&self) -> String {
         build_node_uri(&self.project, self.number, self.exec_seq, &self.node_id)
     }
@@ -85,19 +77,13 @@ impl PageAddress {
     }
 }
 
-/// Who owns a page's version chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageOwner {
-    /// Every session job the thread has had: a page outlives its sessions.
     Thread { thread_id: String },
-    /// One issue node's job: a draft.
     Node { job_id: String },
 }
 
 impl PageOwner {
-    /// The `WHERE` clause selecting the owner's rows, bound to `?1`. A thread's
-    /// rows are those under its SESSION jobs; its tasks carry its id too, but a
-    /// page is only ever stored under the session.
     fn scope(&self) -> (String, String) {
         match self {
             Self::Thread { thread_id } => (
@@ -109,7 +95,6 @@ impl PageOwner {
     }
 }
 
-/// One stored version of a page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRow {
     pub id: String,
@@ -138,7 +123,6 @@ fn page_row(row: &cairn_db::turso::Row) -> DbResult<PageRow> {
     })
 }
 
-/// The owner of the page at `address`, or why there is none.
 async fn resolve_owner_conn(
     conn: &cairn_db::storage::TrackedConnection,
     address: &PageAddress,
@@ -169,7 +153,6 @@ async fn resolve_owner_conn(
     }
 }
 
-/// The newest version of `name` in the owner's chain, or exactly `version`.
 async fn page_row_conn(
     conn: &cairn_db::storage::TrackedConnection,
     owner: &PageOwner,
@@ -195,8 +178,6 @@ async fn page_row_conn(
     rows.next().await?.map(|row| page_row(&row)).transpose()
 }
 
-/// The page at `address` (its newest version, or `version`), with its owner.
-/// `Ok(None)` when the owner exists and holds no such page.
 pub async fn load_page(
     db: &LocalDb,
     address: &PageAddress,
@@ -218,14 +199,6 @@ pub async fn load_page(
     .map_err(|error| format!("Failed to load page: {error}"))?
 }
 
-/// A job's named artifact, with a thread's pages resolved across its sessions.
-///
-/// The app addresses a named artifact by `(job, output name)`. A thread page's
-/// chain spans every session job the thread has had, while the thread pane
-/// roots its tab strip at the current session, so it asks the current session
-/// for a page whose newest version may sit under an earlier one. A `pages/`
-/// name on a thread session job therefore resolves through the thread's chain;
-/// every other name, and every other job, is the job's own chain.
 pub async fn named_artifact_for_job(
     db: &LocalDb,
     job_id: &str,
@@ -269,8 +242,6 @@ pub async fn named_artifact_for_job(
     crate::artifacts::queries::get_named(db, job_id, output_name).await
 }
 
-/// The owner at `address`'s coordinate, and the newest version of every page
-/// it holds, by name. `address.name` is ignored.
 pub(crate) async fn list_owner_pages(
     db: &LocalDb,
     address: &PageAddress,
@@ -312,23 +283,11 @@ pub(crate) async fn list_owner_pages(
     .map_err(|error| format!("Failed to load pages: {error}"))?
 }
 
-/// Who is writing a page: an authenticated run, by the job it belongs to.
-///
-/// There is no run-less writer. A request without a run identity cannot be
-/// told apart from an agent shell that dropped its own, and a page is
-/// agent-authored by definition; an operator path, if one is ever wanted, has
-/// to come from a verified credential instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageWriter {
     pub job_id: String,
 }
 
-/// Whether `writer` may write a page `owner` holds.
-///
-/// A page reads with its owner's authority, so whoever writes it chooses what
-/// that authority reads and which declared hosts it may reach. Only the owner
-/// writes it: a thread's own jobs (its sessions and their tasks all carry its
-/// id), or, for a draft, the issue node's own job and the tasks it spawned.
 async fn may_write_conn(
     conn: &cairn_db::storage::TrackedConnection,
     owner: &PageOwner,
@@ -360,9 +319,6 @@ fn not_the_owner(address: &PageAddress) -> String {
     )
 }
 
-/// A draft has no thread database of its own, and no owning thread has
-/// adopted it, so it declares no writes and no badge (which counts rows of
-/// that database).
 fn refuse_draft_thread_db(address: &PageAddress, page: &Value) -> Result<(), String> {
     if address.thread_home().is_some() {
         return Ok(());
@@ -387,10 +343,6 @@ struct StoredPage {
     draft: bool,
 }
 
-/// Compose, validate, and append the next version, all inside one write
-/// transaction so the version number and the patch base are the same read.
-/// A refusal returns before a thread session is minted, so an invalid write
-/// leaves nothing behind.
 async fn store_conn(
     conn: &cairn_db::storage::TrackedConnection,
     address: &PageAddress,
@@ -465,8 +417,6 @@ async fn store_conn(
     }))
 }
 
-/// Every version of the page at `address`, newest first, as (artifact id,
-/// job id), when `writer` may delete it.
 async fn page_versions_conn(
     conn: &cairn_db::storage::TrackedConnection,
     address: &PageAddress,
@@ -504,10 +454,6 @@ async fn page_versions_conn(
     Ok(Ok(versions))
 }
 
-/// Delete the page at `address`: every version and its call log, so nothing is
-/// left under the name and a later write starts again at version 1. Only the
-/// page's writer may delete it, by the same rule as a write. A dry run checks
-/// the same and removes nothing.
 pub async fn delete_page(
     orch: &Orchestrator,
     address: &PageAddress,
@@ -541,8 +487,7 @@ pub async fn delete_page(
                     )
                     .await?;
                 }
-                // Newest first: each version names the one before it as its
-                // parent, so a child always goes before the row it references.
+                // WHY: Delete children before their parent versions to satisfy the artifact foreign key.
                 for (id, _) in &versions {
                     conn.execute("DELETE FROM artifacts WHERE id = ?1", params![id.as_str()])
                         .await?;
@@ -575,9 +520,6 @@ pub async fn delete_page(
     ))
 }
 
-/// Write (`create`) or revise (`patch`) the page at `address`, appending a
-/// version. A dry run composes and validates against the stored page and
-/// writes nothing.
 pub async fn write_page(
     orch: &Orchestrator,
     address: &PageAddress,
@@ -590,8 +532,6 @@ pub async fn write_page(
     let db = orch.db.for_project(&address.project).await;
     let uri = address.uri();
     if dry_run {
-        // A preview answers what the write would: an owner check it skipped
-        // would make "would write" the evidence for a write that is refused.
         let (address_in, writer_in) = (address.clone(), writer.clone());
         let allowed = db
             .read(move |conn| {
@@ -618,8 +558,6 @@ pub async fn write_page(
         return Ok(format!("Would {verb} page {uri}"));
     }
 
-    // Thread pages have no producing node branch. A node draft is an artifact
-    // version too, and uses the same logical-store provenance as other outputs.
     let written_at_commit = if address.thread_home().is_none() {
         let (address_in, writer_in) = (address.clone(), writer.clone());
         let job_id = db

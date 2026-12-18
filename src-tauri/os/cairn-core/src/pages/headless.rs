@@ -1,27 +1,3 @@
-//! Rendering a page headlessly: what `read cairn:~/pages/<name>` returns.
-//!
-//! The runner spawns bun on the page render bundle's host
-//! (`packages/page-kit/headless/host.ts`, built by
-//! `scripts/build-page-render.ts`), inside an isolated-child confinement
-//! (`cairn_sandbox::IsolatedChild`): no network, no IPC lookups, reads only of
-//! the bundle, the runtime and its scratch dir, and resource limits. The host
-//! runs the page with the kit's text projection and asks this side for every
-//! read over stdio; each one is answered by [`page_read`] exactly as a frame's
-//! is, with the page, version and project bound here and never taken from the
-//! child, and with the reading agent's grants intersected in. When the page
-//! settles (or the deadline arrives) the host serializes it once and exits.
-//!
-//! Bounds: two renders at a time across the process and one per reader; a
-//! hard wall clock of the settle deadline plus five seconds; a resident-memory
-//! watchdog; at most 1000 reads per render, 8 in flight; lines of at most 8 MiB.
-//! A kill takes the child's whole process group.
-//!
-//! Nothing the child does can block the loop that enforces those bounds: lines
-//! to the child go through a writer task, and the loop only enqueues them. A
-//! page that stops draining its stdin (an `Atomics.wait` costs no CPU, so the
-//! CPU limit never fires) fills the queue and is stopped at its byte bound or
-//! the wall clock, whichever comes first.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,9 +19,7 @@ use super::read::{
 use super::store::{PageAddress, PageRow};
 use crate::orchestrator::Orchestrator;
 
-/// How long a render waits for the page to settle before serializing it.
 pub(crate) const DEFAULT_SETTLE: Duration = Duration::from_secs(10);
-/// How far past the settle deadline the child may run before it is killed.
 const HARD_GRACE: Duration = Duration::from_secs(5);
 const MAX_RSS_BYTES: u64 = 512 * 1024 * 1024;
 const RSS_POLL: Duration = Duration::from_millis(250);
@@ -54,15 +28,10 @@ const MAX_STDERR_BYTES: usize = 8 * 1024;
 const MAX_READS: usize = 1000;
 const MAX_READS_IN_FLIGHT: usize = 8;
 const MAX_CONCURRENT_RENDERS: usize = 2;
-/// Bytes waiting for the child to read before the render is stopped. One line
-/// is always accepted onto an empty queue, so a single result as large as a
-/// page read allows still goes through.
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
-/// Diagnostics logged as `diag` rows per render, and how many the body lists.
 const MAX_LOGGED_DIAGNOSTICS: usize = 20;
 const MAX_LISTED_DIAGNOSTICS: usize = 5;
 
-/// The limits one render runs under.
 #[derive(Debug, Clone, Copy)]
 pub struct RenderLimits {
     pub settle: Duration,
@@ -82,8 +51,6 @@ impl RenderLimits {
     }
 }
 
-/// Answers a rendered page's reads. Production is [`page_read`]; a test wraps
-/// it to withhold a target or count calls.
 pub trait PageCallAnswerer: Send + Sync {
     fn answer<'a>(
         &'a self,
@@ -106,7 +73,6 @@ impl PageCallAnswerer for PageReadAnswerer {
     }
 }
 
-/// One page version to render, and for whom.
 pub struct RenderRequest<'a> {
     pub address: &'a PageAddress,
     pub project_id: &'a str,
@@ -114,18 +80,12 @@ pub struct RenderRequest<'a> {
     pub reader: PageReader,
 }
 
-/// How a render ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderOutcome {
-    /// The page settled and was serialized.
     Settled,
-    /// The deadline arrived first; unsettled parts read as still reading.
     Deadline { still_reading: Vec<String> },
-    /// The page threw while loading or rendering.
     Failed { message: String },
-    /// The child was killed at a bound.
     Stopped { message: String },
-    /// The render could not run here (no confinement, no bundle, busy).
     Refused { message: String },
 }
 
@@ -134,11 +94,8 @@ pub struct RenderedPage {
     pub outcome: RenderOutcome,
     pub markdown: String,
     pub elapsed: Duration,
-    /// Reads the page made (answered or refused).
     pub reads: usize,
-    /// Reads refused to this reader, with why: listed in the body.
     pub refused: Vec<String>,
-    /// The first diagnostics the page reported.
     pub diagnostics: Vec<String>,
 }
 
@@ -155,12 +112,8 @@ impl RenderedPage {
     }
 }
 
-/// The renders an orchestrator has in flight: a bound on how many run at once,
-/// and which readers hold one.
 pub(crate) struct RenderSlots {
     permits: Semaphore,
-    /// One render at a time per reader, so a page that reads many resources
-    /// cannot fan one reader out into many renders.
     readers: Mutex<HashMap<String, usize>>,
 }
 
@@ -221,7 +174,6 @@ impl Drop for ReaderSlot<'_> {
     }
 }
 
-/// Render one page version as Markdown.
 pub async fn render(
     orch: &Orchestrator,
     request: RenderRequest<'_>,
@@ -233,7 +185,6 @@ pub async fn render(
             "Rendered reads need kernel confinement, which this host lacks ({why}); read ?format=json for the page's source"
         ));
     }
-    // A development build may rebuild the bundle here, which runs bun.
     let bundle = match tokio::task::spawn_blocking(crate::runtime::page_render_bundle).await {
         Ok(Ok(bundle)) => bundle,
         Ok(Err(error)) => return RenderedPage::refused(error),
@@ -282,7 +233,7 @@ fn bun_program() -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("bun is not installed beside Cairn or on PATH, so pages cannot render here; read ?format=json for the source".to_string());
     }
-    // Confinement names the binary it allows to run, so name the real file.
+    // WHY: Confinement must allow the resolved Bun binary, not a symlink to it.
     Ok(path.canonicalize().unwrap_or(path))
 }
 
@@ -327,8 +278,6 @@ impl Session<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        // A rendered read is one moment: it opens subscriptions and reads once,
-        // and never refreshes.
         let purpose = match message.get("purpose").and_then(Value::as_str) {
             Some("read") => PageReadPurpose::Read,
             Some("subscribe-open") => PageReadPurpose::SubscribeOpen,
@@ -375,7 +324,6 @@ impl Session<'_> {
         }
     }
 
-    /// A call-log event the host reported: a page diagnostic or a refused verb.
     async fn host_event(&mut self, message: &Value) {
         let detail = message
             .get("detail")
@@ -402,7 +350,7 @@ impl Session<'_> {
     }
 }
 
-/// The loop's side of the child's stdin: enqueue a line, never wait on the pipe.
+// WHY: Keep pipe writes out of the watchdog loop: a child can stop draining stdin without consuming CPU.
 struct ToChild {
     lines: mpsc::Sender<String>,
     queued: Arc<AtomicUsize>,
@@ -425,19 +373,15 @@ impl ToChild {
         }
         match self.lines.try_send(line) {
             Err(mpsc::error::TrySendError::Full(_)) => Err(stopped()),
-            // The child's stdin is gone because the child is exiting; its
-            // stdout says how, so a late line is dropped, not a failure.
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
         }
     }
 }
 
-/// Write queued lines to the child until the queue closes or the pipe breaks.
 fn spawn_writer(
     mut stdin: tokio::process::ChildStdin,
 ) -> (ToChild, tokio::task::JoinHandle<std::io::Result<()>>) {
-    // Every line answers one read the child asked for (plus the init line), so
-    // the channel never fills before the byte bound does.
+    // WHY: The read budget plus the initialization line bounds queue entries before the byte cap.
     let (lines, mut outbox) = mpsc::channel::<String>(MAX_READS + 1);
     let queued = Arc::new(AtomicUsize::new(0));
     let drained = queued.clone();
@@ -479,7 +423,6 @@ fn resident_bytes(pid: Option<u32>) -> Option<u64> {
     OsMemoryProbe.process_rss_bytes(pid?)
 }
 
-/// Split complete lines off `buffer`, refusing a line longer than the cap.
 fn take_lines(buffer: &mut Vec<u8>) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
@@ -518,9 +461,7 @@ async fn run_child(
         "--no-install".to_string(),
         host.to_string_lossy().into_owned(),
     ]);
-    // On macOS, watch the violation log first, and until the render is over,
-    // so a child the profile kills can be told what it was refused. Elsewhere
-    // this is inert.
+    // WHY: Start the Seatbelt log stream before spawn so an immediate denial remains diagnosable.
     let watcher = isolated.clone();
     let _violation_watch = tokio::task::spawn_blocking(move || watcher.watch_violations()).await;
     let spawned_at = std::time::SystemTime::now();
@@ -638,12 +579,6 @@ async fn run_child(
                             }
                         }
                         Some("log") => session.host_event(&message).await,
-                        // A rendered read never writes, so an agent reading a
-                        // page cannot cause one. The render ends here, whatever
-                        // the page would have done with the refusal, and the
-                        // child is killed below. Nothing in this module can
-                        // reach `page_write`: only the invoke handler builds a
-                        // page-write origin.
                         Some("write") => {
                             let targets: Vec<String> = message
                                 .get("targets")
@@ -688,10 +623,7 @@ async fn run_child(
                     break 'run Err(outcome);
                 }
             }
-            // The writer ends early only when the child's stdin broke, which a
-            // host that has sent its verdict and exited does too. The end of
-            // stdout is the one signal the child is gone, so this only stops
-            // polling a finished task.
+            // WHY: A broken stdin pipe can precede the child's terminal stdout reply; keep reading stdout.
             _ = &mut writer, if !writer_done => {
                 writer_done = true;
             }
@@ -764,8 +696,6 @@ async fn run_child(
             (RenderOutcome::Failed { message: text }, String::new())
         }
         Err(RenderOutcome::Failed { .. }) => {
-            // The host exited without a verdict: a refused confinement shows
-            // here, before any page code ran.
             let message = if stderr.contains("sandbox_apply")
                 || stderr.contains("landlock")
                 || stderr.contains("seccomp")
@@ -788,8 +718,6 @@ async fn run_child(
     };
     let (mut outcome, markdown) = outcome_and_markdown;
     if let RenderOutcome::Failed { message } | RenderOutcome::Stopped { message } = &mut outcome {
-        // What the sandbox refused is the likeliest explanation of a child that
-        // died without saying why.
         let probe = isolated.clone();
         let denials = tokio::task::spawn_blocking(move || probe.denials_since(spawned_at))
             .await

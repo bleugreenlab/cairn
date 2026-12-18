@@ -82,8 +82,6 @@ fn bundled(dir: &Path, bytes: &str) -> PathBuf {
     path
 }
 
-/// Every rebuild launches the same bun path, so macOS's grant to it lasts.
-/// Identical bytes are left alone: same inode, same mtime.
 #[test]
 fn every_staging_shares_one_runtime_path_and_identical_bytes_are_not_rewritten() {
     let root = private_root();
@@ -102,8 +100,6 @@ fn every_staging_shares_one_runtime_path_and_identical_bytes_are_not_rewritten()
     assert_eq!(after.modified().unwrap(), before.modified().unwrap());
 }
 
-/// A new app's bun replaces the staged one by rename: a running actor keeps
-/// the inode it mapped, and no temporary is left behind.
 #[test]
 fn differing_bytes_replace_the_runtime_atomically() {
     let root = private_root();
@@ -128,9 +124,6 @@ fn differing_bytes_replace_the_runtime_atomically() {
     assert_eq!(names, [ACTOR_RUNTIME]);
 }
 
-/// Only a regular file at the runtime path is ever replaced: a symlink (at
-/// the file or its directory), a directory or a FIFO refuses the staging, and
-/// nothing behind a link is written.
 #[test]
 fn the_runtime_path_is_never_followed_or_replaced_unless_a_regular_file() {
     let app = tempfile::tempdir().unwrap();
@@ -183,8 +176,6 @@ fn phase_at(id: &str, event: &str, name: &str, at: chrono::DateTime<chrono::Utc>
     json!({"event":event,"rebuild":id,"at":at.to_rfc3339(),"type":"phase","name":name,"state":"started"})
 }
 
-/// A live actor silent in a phase that takes seconds is named on its ledger
-/// row, and the name goes once the journal moves. A long build is not a stall.
 #[tokio::test]
 async fn a_live_actor_silent_in_a_quick_phase_is_named_stalled() {
     let dir = root();
@@ -230,7 +221,6 @@ async fn a_live_actor_silent_in_a_quick_phase_is_named_stalled() {
         .stall
         .is_none());
 
-    // Unreadable liveness keeps what was observed; progress clears it.
     ingest_once(&db, dir.path(), ActorState::Unknown)
         .await
         .unwrap();
@@ -293,7 +283,6 @@ fn only_a_running_actor_in_an_open_quick_phase_past_the_bound_is_stalled() {
             "{phase}"
         );
     }
-    // A tree-lock that named the build holding the tree is waiting by design.
     let held = row(
         "tree-lock",
         60,
@@ -365,12 +354,7 @@ async fn absent_actor_fails_last_phase_but_unknown_liveness_stays_acting() {
     assert_eq!(row.status, "failed");
 }
 
-/// Captured verbatim from `launchctl print` on bgsrv-mac (macOS 26.6): a
-/// keepalive agent running, and a `RunAtLoad` one-shot that ran and exited,
-/// the shape an unbooted rebuild actor leaves. Agent batches there are
-/// Seatbelt-confined and launchd refuses their `bootstrap`, so these are live
-/// jobs of other labels; the parser never reads the label. The killed print is
-/// a jetsam-killed agent on macOS 26.4: it carries no `last exit code` at all.
+// WHY: Captured launchctl output includes a killed job without an exit code; the parser must use its exit reason or signal.
 const PRINT_RUNNING: &str = include_str!("fixtures/launchctl-print-running.txt");
 const PRINT_EXITED: &str = include_str!("fixtures/launchctl-print-exited.txt");
 const PRINT_KILLED: &str = include_str!("fixtures/launchctl-print-killed.txt");
@@ -390,7 +374,6 @@ fn launchctl_print_tells_running_from_exited() {
     assert_eq!(exited.state, ActorState::Exited);
     assert_eq!(exited.pid, None);
     assert_eq!(exited.program.as_deref(), Some("/opt/homebrew/bin/imsg"));
-    // The argv block, and nothing from the environment blocks after it.
     assert_eq!(
         exited.arguments,
         [
@@ -403,8 +386,6 @@ fn launchctl_print_tells_running_from_exited() {
     assert_eq!(exited.last_exit.as_deref(), Some("last exit code = 0"));
     assert!(exited.state.actor_gone() && !running.state.actor_gone());
 
-    // A killed process prints no exit code; its exit reason or terminating
-    // signal is the record. Nested coalitions print `state = active`.
     const JETSAM: &str = "\tlast exit reason = JETSAM_REASON_MEMORY_PERPROCESSLIMIT\n";
     assert!(!PRINT_KILLED.contains("last exit code"));
     let killed = job_state(Some(0), PRINT_KILLED, "");
@@ -428,8 +409,6 @@ fn launchctl_print_tells_running_from_exited() {
         ActorState::Unknown
     );
 
-    // Exited needs every sign; anything less is unknown, never death. Nested
-    // blocks print their own `state` and `active count`, which never count.
     for (from, to) in [
         ("\tstate = not running\n", ""),
         ("\tstate = not running\n", "\tstate = spawn scheduled\n"),
@@ -590,14 +569,10 @@ fn unexpected_phases_and_non_regular_files_are_refused() {
     );
 }
 
-/// The actor is the journal's only writer: every phase it names is a
-/// `journal.phase("…")` call or a `{ type: "phase", name: "…" }` append in
-/// `scripts/rebuild.ts`.
 #[test]
 fn the_actor_journals_exactly_the_phases_the_ledger_accepts() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/rebuild.ts");
     let source = fs::read_to_string(&path).unwrap();
-    // A name the scan cannot read as a literal is a phase it cannot check.
     let opaque =
         regex::Regex::new(r#"journal\.phase\(\s*[^"\s]|type:\s*"phase",\s*name:\s*[^"\s]"#)
             .unwrap();
@@ -675,8 +650,7 @@ fn owner_only_umask_modes_are_valid_but_special_modes_are_not() {
     let uid = unsafe { libc::geteuid() };
     let directory = open_directory(dir.path(), uid).unwrap().unwrap();
     assert!(read_journal(&directory, "r1.jsonl", uid).is_ok());
-    // Unprivileged macOS may silently clear setuid on chmod; the sticky bit
-    // survives, so assert the kernel established the special-mode fixture.
+    // WHY: Unprivileged macOS may clear setuid on chmod but preserves the sticky bit.
     let path = dir.path().join("r1.jsonl");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o1644)).unwrap();
     assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o1644);
@@ -690,8 +664,6 @@ fn owner_only_umask_modes_are_valid_but_special_modes_are_not() {
 async fn observes_actor_after_snapshot_so_launch_cannot_fail_a_new_journal() {
     let dir = root();
     let db = db().await;
-    // The observer simulates an actor launching after the snapshot was taken.
-    // That journal must not be seen with an earlier absent-job observation.
     ingest_with_observation(&db, dir.path(), || async {
         write_events(dir.path(), "r1", &[phase("r1", "e1")]);
         ActorState::Absent

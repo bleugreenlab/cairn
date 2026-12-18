@@ -86,10 +86,6 @@ fn an_entry_is_ended_only_when_every_job_it_answers_to_has_ended() {
     );
 }
 
-/// A residence created as `CAIRN.thread-ux` before its project key was
-/// lowercased is registered as `cairn.thread-ux`. On a volume that folds case
-/// those are one directory and it answers to its job; on one that does not, a
-/// registration naming an absent directory owns nothing.
 #[test]
 fn a_registration_spelled_in_another_case_owns_the_entry_only_when_the_volume_folds_case() {
     let temp = tempfile::tempdir().unwrap();
@@ -187,16 +183,12 @@ fn names(pass: &PressurePass) -> Vec<&str> {
 }
 
 const MIB: u64 = 1024 * 1024;
-/// A pressure line of 100 MiB with 10 MiB free: the pass asks for 90 MiB.
 const SMALL_LINES: Lines = Lines {
     pressure_free_bytes: 100 * MIB,
     critical_free_bytes: 5 * MIB,
 };
 const SMALL_FREE: u64 = 10 * MIB;
 
-/// Credit is exclusive bytes, so a tree of clones that is huge logically and
-/// frees little does not end the pass early, and the order is size: the ask is
-/// met by taking as few entries as possible, whichever is coldest.
 #[test]
 fn pressure_takes_the_largest_cold_unowned_entries_until_their_exclusive_bytes_meet_the_ask() {
     let temp = tempfile::tempdir().unwrap();
@@ -281,7 +273,6 @@ impl World {
         self.temp.path().join("scratch")
     }
 
-    /// A residence as session startup leaves one: registered and holding a file.
     fn residence(&self, job: &str, name: &str) {
         let root = self.root();
         std::fs::create_dir_all(root.join(SCRATCH_MAP_DIR)).unwrap();
@@ -371,8 +362,6 @@ impl World {
     }
 }
 
-/// A project with a live issue, a merged one, a live thread, and a closed
-/// thread, each with jobs.
 async fn world() -> World {
     let temp = tempfile::tempdir().unwrap();
     let config_dir = temp.path().join("config");
@@ -417,8 +406,7 @@ async fn world() -> World {
     World { temp, orch }
 }
 
-/// Bytes no compressing filesystem can shrink below their length, so the
-/// file's exclusive bytes are its size on every volume a test runs on.
+// WHY: Incompressible fixtures keep exclusive-byte assertions independent of filesystem compression.
 fn write_incompressible(path: &Path, len: u64) {
     use std::io::Write;
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
@@ -436,8 +424,6 @@ fn write_incompressible(path: &Path, len: u64) {
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
-/// Lines far above anything a fixture stages, so an ask under them is never met
-/// before every eligible entry has been taken.
 const LINES: Lines = Lines {
     pressure_free_bytes: 64 * GIB,
     critical_free_bytes: 16 * GIB,
@@ -446,11 +432,6 @@ const ABOVE: u64 = 128 * GIB;
 const UNDER_PRESSURE: u64 = 32 * GIB;
 const CRITICAL: u64 = GIB;
 
-/// The runner-start pass for a resolved issue and a closed thread whose
-/// teardown never reached the runner, under a Critical volume: every ended
-/// node's residence and portable scratch go, the executors' replicas are
-/// marked for removal, cold unowned entries go, and the live node's residence
-/// survives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_critical_pass_reclaims_everything_ended_and_unowned_and_keeps_the_live_node() {
     let world = world().await;
@@ -495,7 +476,6 @@ async fn a_critical_pass_reclaims_everything_ended_and_unowned_and_keeps_the_liv
         .await;
     world.hold("run-held", "closed-held");
 
-    // Two days on, so every unowned entry is past the critical quiet floor.
     tick(&world.orch, root.clone(), LINES, now() + 2 * DAY_MS, || {
         Some(CRITICAL)
     })
@@ -570,15 +550,12 @@ async fn a_critical_pass_reclaims_everything_ended_and_unowned_and_keeps_the_liv
         Owner::Ended { .. } => false,
     }));
 
-    // Once its process ends, the held residence of the closed thread goes too.
     world.release("run-held");
     tick(&world.orch, root, LINES, now(), || Some(ABOVE)).await;
     assert!(!world.exists("nsc.shut.task.design"));
     assert!(world.exists("nsc.1.1.builder"));
 }
 
-/// Above the pressure line nothing unowned is taken, and under it an unowned
-/// workspace written to inside the quiet floor is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unowned_workspace_in_use_is_left_alone() {
     let world = world().await;
@@ -603,11 +580,8 @@ async fn an_unowned_workspace_in_use_is_left_alone() {
     assert_eq!(pass.kept_quiet.count, 1);
 }
 
-/// A workspace the seven-day rule is for: well past the size floor.
 const LAB_BYTES: u64 = 2 * 1024 * 1024;
 
-/// The size floor binds the seven-day rule as it binds pressure: a small
-/// hand-placed file is never taken, however long it has been quiet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_small_unowned_entry_survives_seven_quiet_days() {
     let world = world().await;
@@ -623,9 +597,6 @@ async fn a_small_unowned_entry_survives_seven_quiet_days() {
     assert!(world.orch.host_scratch.report().quiet_removals.is_empty());
 }
 
-/// An unowned entry nothing has written to for seven days is reclaimed with the
-/// volume well above the pressure line, measured and reported, and a live
-/// residence beside it is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unowned_entry_quiet_for_seven_days_is_reclaimed_without_pressure() {
     let world = world().await;
@@ -661,9 +632,6 @@ async fn an_unowned_entry_quiet_for_seven_days_is_reclaimed_without_pressure() {
         .all(|entry| entry.name != "lab"));
 }
 
-/// The rule needs a last write measured in the same pass. A pass that only
-/// carries the previous census forward leaves the entry, however old that
-/// reading says its last write was, and the next measuring pass takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_seven_day_rule_never_acts_on_carried_forward_sizes() {
     let world = world().await;
@@ -672,12 +640,9 @@ async fn the_seven_day_rule_never_acts_on_carried_forward_sizes() {
     std::fs::write(root.join("lab/data.bin"), vec![3_u8; LAB_BYTES as usize]).unwrap();
     let first = now() + 7 * DAY_MS - HOUR_MS;
 
-    // Measured, and an hour short of seven days.
     tick(&world.orch, root.clone(), LINES, first, || Some(ABOVE)).await;
     assert!(world.exists("lab"));
 
-    // Past seven days by the carried reading, but the census is two hours
-    // old, so nothing is measured and nothing is taken.
     tick(
         &world.orch,
         root.clone(),
@@ -692,7 +657,6 @@ async fn the_seven_day_rule_never_acts_on_carried_forward_sizes() {
     );
     assert!(world.orch.host_scratch.report().quiet_removals.is_empty());
 
-    // The census is due again: measured, and taken.
     tick(&world.orch, root, LINES, first + 6 * HOUR_MS, || {
         Some(ABOVE)
     })
@@ -701,8 +665,6 @@ async fn the_seven_day_rule_never_acts_on_carried_forward_sizes() {
     assert_eq!(world.orch.host_scratch.report().quiet_reclaimed.count, 1);
 }
 
-/// Closing a thread removes the residences of its jobs that nothing holds and
-/// closes its portable scratch, whose replicas are then marked for removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_a_thread_removes_its_residences_and_closes_its_scratch() {
     let world = world().await;
@@ -753,8 +715,6 @@ async fn closing_a_thread_removes_its_residences_and_closes_its_scratch() {
     crate::scratch::remove_job_scratch_dir(&held);
 }
 
-/// Resolving an issue tears down its nodes' residences and closes their
-/// portable scratch, leaving the replicas marked for removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolving_an_issue_removes_its_residences_and_marks_its_replicas() {
     let world = world().await;
@@ -779,7 +739,6 @@ async fn resolving_an_issue_removes_its_residences_and_marks_its_replicas() {
         .scratch(&job, &uri, Some(&format!("issue-{suffix}")), None)
         .await;
 
-    // Resolved by raw SQL, with its resources already settled.
     let issue = format!("issue-{suffix}");
     let enrolled = issue.clone();
     world

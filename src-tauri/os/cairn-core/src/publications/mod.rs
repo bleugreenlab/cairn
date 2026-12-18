@@ -1,55 +1,3 @@
-//! Publish as placement (cairn/5962): one publish action, one publication
-//! ledger, and legs placed on fleet builders as ordinary counted batches.
-//!
-//! A publication is started by its action (`cairn://p/{project}/publish`,
-//! append `{action:"start"}`) or by the heartbeat. The driver claims the
-//! oldest queued publication of a project once none is running there, runs
-//! its plan leg, lays out a row per (target, leg) the plan has work for, runs
-//! each target's build then verify in parallel across targets, and settles the
-//! publication. Every leg is a one-item check batch with a free-form command,
-//! owned by no job, so placement, admission and capacity waiting are the same
-//! as for any other cell. A leg no builder can ever take is deferred with the
-//! fleet's own reason and the publication ends with nothing queued (tenet 953).
-//!
-//! A deferred row is final, like every settled row. A verify leg defers until
-//! the live per-target manifest names its commit, and nothing revisits it:
-//! once the live release serves the commit, a later plan has no work for that
-//! target and places no row. In this phase a Cairn verify runs by starting with
-//! `force` against a commit the live release already names; in Phase B the
-//! verify follows Cairn's own publish leg and meets its fact at once.
-//!
-//! The ledger is the actor's only state. A runner stop or restart never loses
-//! a publication: a leg the stop cancelled leaves its publication `running`,
-//! and boot settles every publication still running and re-queues what it
-//! asked for (kind, tool, forced targets) through the same start as any other,
-//! at the default branch's tip. Nothing is resumed: the re-queued publication
-//! re-plans from the live release, because the plan is a pure function of the
-//! release and the commit. A leg that finds no eligible publisher while one
-//! enrolled for its kind is still attaching or measuring its isolation waits
-//! up to 90 s for it, which is what lets a re-queued publication outlast its
-//! publishers' re-attach after a restart.
-//!
-//! A target is live when the publication's commit lists it in
-//! `publish.liveTargets` (snapshotted at start). A live target's build,
-//! manifest and publish run as ONE batch on a `publishOnly` executor whose
-//! isolation measured PASS: the release secret is in that account's home, so
-//! the bytes are built, re-hashed and uploaded without leaving it. The batch
-//! is still two ledger rows, `build` and `publish`, split at the manifest's
-//! result line (`progress`). Its verify follows only a publish that
-//! succeeded. After every target, when a live publish succeeded or the plan
-//! read the combined manifest as stale, `combine` runs on a publisher too
-//! (whichever system finishes last makes the combined manifest current) and
-//! a combined verify follows it. Order: plan < build < publish(target) <
-//! verify(target), and every publish < combine < verify(all).
-//!
-//! Every other target is a shadow, as in Phase A: its build leg produces
-//! evidence (asset hashes and a manifest-shape comparison against the live
-//! per-target manifest) and uploads nothing, which the schema enforces per
-//! leg. Shadow rows are laid out for manual and heartbeat starts only; a
-//! merge starts a publication only when the merged commit lists a live
-//! target, and lays out rows for its live targets alone, so a merge adds no
-//! shadow release-compile load on the hosts GitHub Actions' builds need.
-//! Windows stays refused: its signing is GitHub's (cairn/7055).
 mod desktop;
 pub mod plan;
 mod progress;
@@ -80,7 +28,7 @@ use plan::{LegVerdict, TargetSpec, ALL_TARGETS};
 
 pub use cairn_db::storage::publications::{Publication, PublicationLeg, Started, TargetState};
 
-/// Shared with the combine leg's bounded in-flight publication window.
+// WHY: The combine leg's in-flight publication window shares this heartbeat.
 static HEARTBEAT: LazyLock<Duration> = LazyLock::new(|| {
     let config: Value =
         serde_json::from_str(include_str!("heartbeat.json")).expect("valid publication heartbeat");
@@ -90,53 +38,26 @@ static HEARTBEAT: LazyLock<Duration> = LazyLock::new(|| {
         .expect("positive publication heartbeat seconds");
     Duration::from_secs(seconds)
 });
-/// A build leg compiles release binaries; past this it is not progressing.
-/// Phase A's bound, which a live build-and-publish batch keeps: the upload is
-/// minutes beside the compile, and this is no new kill rule (tenet 292).
 const BUILD_TIMEOUT_MS: u64 = 4 * 60 * 60 * 1000;
-/// Every other leg reads, plans or verifies.
 const SHORT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
-/// The script whose presence on a project's checkout marks it as one that
-/// publishes an executor (only Cairn's own repository).
 const LEG_SCRIPT: &str = "scripts/publish-leg.ts";
-/// Tools a `toolPin` publication may verify (`scripts/tool-pin.ts`).
 const PINNED_TOOLS: &[&str] = &["codex", "claude"];
 
-/// What a start asks for.
 #[derive(Debug, Clone, Default)]
 pub struct StartRequest {
-    /// `executor` (the default), `toolPin` or `desktopRelease`.
     pub kind: Option<String>,
     pub commit: Option<String>,
     pub force: Vec<String>,
     pub tool: Option<String>,
     pub requested_by: Option<String>,
-    /// `manual`, `heartbeat`, `merge`, or `accepted` (a desktop release the
-    /// operator accepted).
     pub trigger: String,
-    /// The release version (`X.Y.Z`) a desktop release publishes.
     pub version: Option<String>,
-    /// The accepted operator request attempt that started a desktop release:
-    /// its human approval, bound to `commit`.
     pub act_id: Option<String>,
-    /// A desktop release rehearsal: every leg runs in shadow mode on the real
-    /// publishers and touches nothing public.
     pub rehearsal: bool,
-    /// The accepted effect starting a desktop release (a request attempt's
-    /// chain slot or declared action). A start whose key already started a
-    /// publication returns that one and starts nothing (`started_by`).
     pub start_key: Option<String>,
-    /// A desktop release's channel: `stable` (the default) or `dev`, an
-    /// accepted release of main at [`dev_version`] to the rolling dev
-    /// prerelease.
     pub channel: Option<String>,
 }
 
-/// The dev channel's version for a commit of main: the next patch above the
-/// `X.Y.Z` its `package.json` names, with main's first-parent commit count as
-/// the prerelease number. The count strictly increases along main, is
-/// reproducible from history alone, and needs no stored counter, and semver
-/// orders it `X.Y.Z < X.Y.(Z+1)-dev.N < X.Y.(Z+1)`.
 pub fn dev_version(base: &str, first_parent_count: u64) -> Result<String, String> {
     if !is_release_version(base) {
         return Err(format!("the base version must be X.Y.Z, not `{base}`"));
@@ -153,7 +74,6 @@ pub fn dev_version(base: &str, first_parent_count: u64) -> Result<String, String
     ))
 }
 
-/// `X.Y.Z-dev.N`, what the dev channel publishes.
 pub fn is_dev_version(version: &str) -> bool {
     version.split_once("-dev.").is_some_and(|(core, number)| {
         is_release_version(core)
@@ -176,7 +96,6 @@ fn new_id() -> String {
     format!("pub-{at}-{}", &suffix[..8])
 }
 
-/// Validate what a start asks for, before anything is written.
 pub fn validate(request: &StartRequest) -> Result<(), String> {
     let kind = request.kind.as_deref().unwrap_or("executor");
     if kind != DESKTOP_RELEASE
@@ -237,12 +156,8 @@ pub fn validate(request: &StartRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// The `desktopRelease` publication kind.
 pub const DESKTOP_RELEASE: &str = "desktopRelease";
 
-/// A desktop release is bound to the one commit and version a person
-/// accepted: it never resolves a branch tip, and never starts without the
-/// acceptance that approved it.
 fn validate_desktop_release(request: &StartRequest) -> Result<(), String> {
     if request.trigger != "accepted" {
         return Err(
@@ -279,7 +194,6 @@ fn validate_desktop_release(request: &StartRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// `X.Y.Z`, each part decimal digits with no leading zero unless it is `0`.
 pub fn is_release_version(version: &str) -> bool {
     let parts: Vec<&str> = version.split('.').collect();
     parts.len() == 3
@@ -290,15 +204,6 @@ pub fn is_release_version(version: &str) -> bool {
         })
 }
 
-/// Record a start and wake the project's driver. One pending publication per
-/// project and kind (tenet 653): a start replaces one of its kind still
-/// queued, carrying that one's forced targets into its own, and queues behind
-/// one running.
-///
-/// The commit is resolved here (the one asked for, else the default branch's
-/// head), and its `publish.liveTargets` snapshotted with it, so the targets a
-/// publication may upload are the ones its own commit declared. A list that
-/// does not validate refuses the start.
 pub async fn start(
     orch: &Orchestrator,
     project_id: &str,
@@ -314,7 +219,6 @@ pub async fn start(
     record_start(orch, project_id, request, commit, live_targets).await
 }
 
-/// The commit a start builds and the live targets that commit declares.
 async fn resolve_start(
     orch: &Orchestrator,
     project_id: &str,
@@ -331,9 +235,6 @@ async fn resolve_start(
             )
             .await?
         }
-        // A rehearsal builds the fleet targets alone and publishes nothing, so
-        // it runs before `publish.desktop` is declared: that is when it is
-        // needed, to prove the publishers before the cutover.
         DESKTOP_RELEASE if request.rehearsal => Vec::new(),
         DESKTOP_RELEASE => {
             let publish = publish_settings_at(
@@ -360,8 +261,6 @@ fn new_publication(
     live_targets: Vec<String>,
 ) -> NewPublication {
     let kind = request.kind.clone().unwrap_or_else(|| "executor".into());
-    // A desktop release is live unless it is a rehearsal; the other kinds are
-    // live once their commit lists a live target.
     let live = if kind == DESKTOP_RELEASE {
         !request.rehearsal
     } else {
@@ -386,8 +285,6 @@ fn new_publication(
     }
 }
 
-/// The publication the accepted effect `start_key` started, if it started
-/// one: a replayed chain or action reports this rather than starting again.
 pub async fn started_by(orch: &Orchestrator, start_key: &str) -> Result<Option<Started>, String> {
     Ok(ledger::by_start_key(&orch.db.local, start_key)
         .await
@@ -419,8 +316,6 @@ async fn record_start(
     Ok(started)
 }
 
-/// A desktop release settled: the operator's notifications derive from the
-/// ledger on read, so the mounted view is told to read again.
 fn announce_settled(kind: &str, project_id: &str) {
     if kind == DESKTOP_RELEASE {
         crate::orchestrator::stored_status_announcements::announce(
@@ -430,11 +325,6 @@ fn announce_settled(kind: &str, project_id: &str) {
     }
 }
 
-/// Re-queue a publication a runner stop or restart interrupted: the same
-/// kind, tool, forced targets, trigger and requester, started afresh (at the
-/// default branch's tip, except a desktop release, which keeps its accepted
-/// commit), settling the interrupted row with the new id in one transaction.
-/// `None` when the row was no longer running.
 async fn requeue(orch: &Orchestrator, row: &Publication) -> Result<Option<Started>, String> {
     let request = requeue_request(row);
     let (commit, live_targets) = resolve_start(orch, &row.project_id, &request).await?;
@@ -448,11 +338,6 @@ async fn requeue(orch: &Orchestrator, row: &Publication) -> Result<Option<Starte
     .map_err(|error| format!("could not re-queue the publication: {error}"))
 }
 
-/// What an interrupted publication asked for, as a start with no commit, so
-/// it builds the default branch's tip like any other start. A desktop release
-/// is the exception: a person accepted one commit and version, so its
-/// re-queue keeps that commit, act, version and rehearsal mode, and never
-/// moves to a newer tip.
 fn requeue_request(row: &Publication) -> StartRequest {
     let request = StartRequest {
         kind: Some(row.kind.clone()),
@@ -475,16 +360,7 @@ fn requeue_request(row: &Publication) -> StartRequest {
     }
 }
 
-/// The commit a publication builds: the one asked for, else the default
-/// branch's head. A commit asked for must already be on the default branch.
-///
-/// Every leg of a publication runs that commit's own scripts, and any leg may
-/// land on a publisher (a secret-bearing one only there), whose account holds
-/// the release secret. So the trusted-source boundary is the default branch:
-/// what reaches it went through review and merge, and nothing else is ever
-/// built here, live or shadow. An agent that may start a publication can
-/// therefore choose only among merged commits, never run an unmerged one in
-/// the publisher's account.
+// WHY: Publisher accounts hold release secrets and run the selected commit's own scripts; only default-branch ancestry is trusted.
 async fn resolve_commit(context: &ProjectContext, asked: Option<&str>) -> Result<String, String> {
     let head = cairn_vcs::resolve_coordinate(&context.store_dir, &context.default_branch)
         .await
@@ -500,8 +376,6 @@ async fn resolve_commit(context: &ProjectContext, asked: Option<&str>) -> Result
     Ok(commit.to_string())
 }
 
-/// Refuse a commit that is not on the default branch, or whose ancestry could
-/// not be read: an unknown answer is a refusal, never a pass.
 fn require_on_default_branch(
     commit: &str,
     branch: &str,
@@ -518,8 +392,6 @@ fn require_on_default_branch(
     }
 }
 
-/// The project's selected config source. One that cannot be selected is an
-/// error, never a read of the built commit's tree in its place.
 async fn config_source(
     orch: &Orchestrator,
     project_id: &str,
@@ -536,10 +408,6 @@ async fn config_source(
     .map_err(|error| format!("the project's config source could not be selected: {error}"))
 }
 
-/// The live targets (`publish.liveTargets`, validated) that `config` governs
-/// for `commit`: that commit's tree for an in-tree project, the config store's
-/// pinned HEAD for a workspace-held one. No config, or no `publish` section,
-/// declares none.
 async fn live_targets_at(
     config: crate::config::project_source_context::ProjectSourceContext,
     store_dir: &std::path::Path,
@@ -553,8 +421,6 @@ async fn live_targets_at(
     )
 }
 
-/// The `publish` section `config` governs for `commit`, as
-/// [`live_targets_at`] reads it. No config, or no section, is `None`.
 async fn publish_settings_at(
     config: crate::config::project_source_context::ProjectSourceContext,
     store_dir: &std::path::Path,
@@ -586,12 +452,6 @@ async fn publish_settings_at(
     Ok(settings.publish)
 }
 
-/// A merge advanced the project's default branch. Live mode brings the merge
-/// trigger: when the merged commit lists live targets, start a `merge`
-/// publication of it through the one-pending rule. Its plan leg is the path
-/// filter: a merge that changed no publication input plans every target as
-/// carried and places nothing more. With no live targets a merge starts
-/// nothing, as in Phase A.
 pub(crate) fn note_base_advance(orch: &Orchestrator, project_id: &str) {
     let orch = orch.clone();
     let project_id = project_id.to_string();
@@ -610,9 +470,6 @@ async fn start_on_merge(orch: &Orchestrator, project_id: &str) -> Result<(), Str
     {
         return Ok(());
     }
-    // The live targets that make a merge run the commit's scripts are the
-    // config source's declaration: an untrusted in-tree project declares none
-    // in force, while a Workspace store's are trusted by construction.
     let config = config_source(orch, project_id).await?;
     if crate::config::project_settings::untrusted_checkout(&config.source()).is_some() {
         return Ok(());
@@ -630,17 +487,10 @@ async fn start_on_merge(orch: &Orchestrator, project_id: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Whether a merge's commit is published: only once it lists a live target.
 fn merge_starts_a_publication(live_targets: &[String]) -> bool {
     !live_targets.is_empty()
 }
 
-/// Run one lane's queued publications (`kind`'s lane, `ledger::lane_of`) one
-/// at a time until none is left. Safe to call whenever: the ledger's claim
-/// admits one running publication per lane, so a second driver of a busy lane
-/// claims nothing and ends. Executor publications and tool pins share a lane;
-/// desktop releases have their own, which drives beside it, so an hours-long
-/// release never holds back the other two.
 pub(crate) fn spawn_drive(orch: &Orchestrator, project_id: &str, kind: &str) {
     let orch = orch.clone();
     let (project_id, kind) = (project_id.to_string(), kind.to_string());
@@ -657,8 +507,6 @@ pub(crate) fn spawn_drive(orch: &Orchestrator, project_id: &str, kind: &str) {
                 }
             };
             let id = claimed.id.clone();
-            // Supervised, so a panicking run still settles its publication
-            // rather than holding its lane's one running slot forever.
             let run = cairn_common::task::spawn({
                 let orch = orch.clone();
                 async move { run_publication(&orch, &claimed).await }
@@ -680,8 +528,6 @@ pub(crate) fn spawn_drive(orch: &Orchestrator, project_id: &str, kind: &str) {
     });
 }
 
-/// Boot: settle and re-queue what a restart interrupted, drive whatever is
-/// queued, and start the heartbeat.
 pub(crate) async fn boot(orch: &Orchestrator) {
     let interrupted = match ledger::interrupted(&orch.db.local).await {
         Ok(rows) => rows,
@@ -725,9 +571,6 @@ pub(crate) async fn boot(orch: &Orchestrator) {
     spawn_release_lag_watch(orch);
 }
 
-/// Every hour, for every project whose default branch declares
-/// `publish.desktop`: tell its notify thread, once per version, when main's
-/// version has gone unreleased for [`desktop::RELEASE_LAG`] after its bump.
 fn spawn_release_lag_watch(orch: &Orchestrator) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
@@ -783,9 +626,6 @@ async fn watch_release_lag(orch: &Orchestrator, project_id: &str) -> Result<(), 
     .await
 }
 
-/// Start a publication for every project that publishes an executor, every
-/// [`HEARTBEAT`]. It closes whatever a merge left undone, the combined
-/// manifest included. The first tick waits a full interval.
 fn spawn_heartbeat(orch: &Orchestrator) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
@@ -829,8 +669,6 @@ async fn publishing_projects(orch: &Orchestrator) -> Vec<String> {
     projects
 }
 
-/// The ledger's answer for one target's executor at one protocol, for the
-/// rebuild gate (cairn/6236).
 pub async fn target_state(
     db: &LocalDb,
     protocol: i64,
@@ -841,8 +679,6 @@ pub async fn target_state(
         .map_err(|error| error.to_string())
 }
 
-/// A publication as the build center shows it: its row, its project's key,
-/// and its legs.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicationView {
@@ -852,7 +688,6 @@ pub struct PublicationView {
     pub legs: Vec<PublicationLeg>,
 }
 
-/// The newest publications on this install, each with its legs.
 pub async fn recent(orch: &Orchestrator, limit: usize) -> Result<Vec<PublicationView>, String> {
     let rows = ledger::list_recent(&orch.db.local, limit)
         .await
@@ -873,7 +708,6 @@ pub async fn recent(orch: &Orchestrator, limit: usize) -> Result<Vec<Publication
     Ok(views)
 }
 
-/// The last `lines` lines of one leg's log, or none before it has one.
 pub async fn leg_log_tail(
     orch: &Orchestrator,
     publication: &str,
@@ -903,7 +737,6 @@ pub async fn leg_log_tail(
     }
 }
 
-/// Where a leg's log lives on this install.
 pub fn leg_log_path(
     config_dir: &std::path::Path,
     publication: &str,
@@ -916,7 +749,6 @@ pub fn leg_log_path(
         .join(format!("{target}.{leg}.log"))
 }
 
-/// The project a publication runs in, resolved once.
 struct ProjectContext {
     project_id: String,
     project_key: String,
@@ -960,8 +792,6 @@ async fn project_context(orch: &Orchestrator, project_id: &str) -> Result<Projec
     })
 }
 
-/// Places one leg's request: production submits it to the fleet, a test
-/// answers it from a script.
 pub(crate) trait LegPlacer: Send + Sync {
     fn place(
         &self,
@@ -977,9 +807,7 @@ impl LegPlacer for FleetPlacer {
         mut request: PlannedCheckRequest,
     ) -> futures_util::future::BoxFuture<'_, Result<PlannedCheckBatchOutcome, String>> {
         Box::pin(async move {
-            // A Workspace project's leg runs under one sealed store snapshot,
-            // as its checks do; dispatch refuses a Workspace check-class cell
-            // without one.
+            // WHY: Dispatch requires a sealed configuration snapshot on Workspace check-class cells.
             let db =
                 cairn_core_base::routing::owning_db_for_project(&self.0.db, &request.project_id)
                     .await
@@ -997,20 +825,14 @@ impl LegPlacer for FleetPlacer {
     }
 }
 
-/// How long a leg with no eligible builder waits for a settling publisher
-/// (`plan::settling_publishers`) before deferring. Remote executors re-attach
-/// within about 30 s of a runner boot, and a publisher's first isolation
-/// probe is bounded at 60 s.
+// WHY: Allow roughly 30 seconds for publisher reattachment plus the isolation probe's 60-second budget.
 const PUBLISHER_SETTLE: Duration = Duration::from_secs(90);
 
-/// Changes to the fleet's publisher evidence, opened before the fleet is read
-/// so no change between the read and the wait is missed.
+// WHY: Subscribe before reading fleet state to avoid losing a publisher change between observation and wait.
 trait SettleWatch: Send {
-    /// Resolve at the next change, or once `within` has passed.
     fn next(&mut self, within: Duration) -> futures_util::future::BoxFuture<'_, ()>;
 }
 
-/// [`SettleWatch`] over [`crate::fleet::Fleet::publisher_changes`].
 struct FleetSettleWatch(tokio::sync::watch::Receiver<u64>);
 
 impl SettleWatch for FleetSettleWatch {
@@ -1018,21 +840,12 @@ impl SettleWatch for FleetSettleWatch {
         Box::pin(async move {
             let until = tokio::time::Instant::now() + within;
             if let Ok(Err(_)) = tokio::time::timeout(within, self.0.changed()).await {
-                // The fleet is gone and nothing will change: wait out the
-                // bound rather than spin.
                 tokio::time::sleep_until(until).await;
             }
         })
     }
 }
 
-/// What a running publication reads and writes beyond its own row: the
-/// ledger, where logs go, how legs are placed, and where it reads the fleet,
-/// the clock, and changes to the fleet's publishers. The fleet and clock are
-/// read each time a leg is placed, never kept from the claim: a publication
-/// can run for hours, and a publisher's isolation evidence ages and refreshes
-/// while it does. A leg that finds no eligible builder while a publisher for
-/// it is still settling waits for it first ([`Actor::settle`]).
 struct Actor {
     db: Arc<LocalDb>,
     config_dir: PathBuf,
@@ -1041,11 +854,9 @@ struct Actor {
     name_of: Arc<dyn Fn(&str) -> String + Send + Sync>,
     machines: Arc<dyn Fn() -> Vec<KnownMachinePlatform> + Send + Sync>,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// Monotonic time since an arbitrary origin, which bounds the settle wait.
     elapsed: Arc<dyn Fn() -> Duration + Send + Sync>,
     publisher_changes: Arc<dyn Fn() -> Box<dyn SettleWatch> + Send + Sync>,
     project_key: String,
-    /// Set once a leg ends because the runner is stopping.
     interrupted: AtomicBool,
 }
 
@@ -1075,9 +886,6 @@ impl Actor {
         }
     }
 
-    /// Which machines could take a leg for `spec`: the fleet and its
-    /// publish-isolation evidence as they stand once any publisher still
-    /// settling for it has settled or the wait is spent.
     async fn builders(
         &self,
         publication: &str,
@@ -1088,9 +896,6 @@ impl Actor {
         plan::builders_for(spec, &(self.machines)(), custody, (self.now)())
     }
 
-    /// The plan leg's `--eligible-targets`, from the fleet as it stands once
-    /// any publisher still settling for a target has settled, under one
-    /// shared bound.
     async fn eligible_targets_csv(&self, publication: &str, live_targets: &[String]) -> String {
         let wanted: Vec<(TargetSpec, PublicationCustody)> = plan::EXECUTOR_TARGETS
             .iter()
@@ -1104,14 +909,9 @@ impl Actor {
         plan::eligible_targets_csv(&(self.machines)(), live_targets, (self.now)())
     }
 
-    /// Wait, up to [`PUBLISHER_SETTLE`], while any of `wanted` has no
-    /// eligible builder but a publisher for it is still settling, waking on
-    /// each change to the fleet's publishers. Placement's own rule decides
-    /// afterwards; this only delays a deferral.
     async fn settle(&self, publication: &str, wanted: &[(TargetSpec, PublicationCustody)]) {
         let mut changes = (self.publisher_changes)();
-        // The budget is measured on the monotonic clock: the wall clock
-        // (`now`) judges isolation freshness only, and may step either way.
+        // WHY: Wall time can step; it is only for isolation freshness, not for timing the wait.
         let started = (self.elapsed)();
         let mut logged = false;
         loop {
@@ -1149,7 +949,6 @@ fn now_unix_ms() -> u64 {
     now_ms().max(0) as u64
 }
 
-/// One leg to place: what it runs, where it may go, and how long it may take.
 struct LegSpec {
     target: String,
     leg: &'static str,
@@ -1160,24 +959,14 @@ struct LegSpec {
     avoid: Vec<String>,
     timeout_ms: u64,
     custody: Option<PublicationCustody>,
-    /// Set for the publisher's build-and-publish batch: the row it opens when
-    /// its build settles.
     then: Option<&'static str>,
-    /// The rows after `leg` a desktop release batch also settles, in order,
-    /// each from its own result line once the batch ends.
     phases: &'static [&'static str],
-    /// One probe of a fact the caller polls for: a probe that ran and
-    /// reported it is still waiting leaves the row running, because a settled
-    /// row is final and the caller probes again. The caller settles it.
     poll: bool,
 }
 
-/// What one placed leg came back with. For a build-and-publish batch,
-/// `verdict` is the publish row's and `build` the build row's.
 struct LegEnding {
     verdict: LegVerdict,
     build: Option<LegVerdict>,
-    /// With [`LegSpec::phases`]: every row's verdict, `leg` first.
     phases: Vec<LegVerdict>,
 }
 
@@ -1227,10 +1016,7 @@ async fn run_publication(orch: &Orchestrator, publication: &Publication) -> Resu
     finish(&actor, publication, &summary).await
 }
 
-/// Settle a publication that ran to its end, unless a runner stop cut one of
-/// its legs short. That one stays `running`, so the next boot settles it and
-/// re-queues what it asked for (`boot`): a settled row could no longer name
-/// the id it was re-queued as, and the stopping runner must not start work.
+// WHY: Leave interrupted rows running so boot can settle and link the retry without starting work during shutdown.
 async fn finish(actor: &Actor, publication: &Publication, summary: &str) -> Result<(), String> {
     if actor.interrupted.load(Ordering::SeqCst) {
         log::info!(
@@ -1244,9 +1030,6 @@ async fn finish(actor: &Actor, publication: &Publication, summary: &str) -> Resu
         .map_err(|error| error.to_string())
 }
 
-/// Whether a leg ended because the runner was stopping, rather than for
-/// anything about the leg: cancelled for the stop, or left running on its
-/// builder when the runner stopped waiting.
 fn stopped_by_the_runner(result: &Result<CheckExecResult, CheckExecutionFailure>) -> bool {
     matches!(
         result,
@@ -1318,8 +1101,6 @@ fn plan_deferral(target: &str, spec: TargetSpec, builders: &plan::Builders) -> L
     LegVerdict::Deferred(reason.replacen(spec.triple, target, 1))
 }
 
-/// The machine a combine runs on: a Linux publisher, as for the Linux
-/// targets' publishes.
 const COMBINE_MACHINE: TargetSpec = TargetSpec {
     triple: "x86_64-unknown-linux-gnu",
     os: "linux",
@@ -1378,8 +1159,6 @@ async fn run_executor(
     )
     .await
     .map_err(|error| error.to_string())?;
-    // A merge lays out its live targets alone: shadow evidence is gathered on
-    // the action and the heartbeat, never on every merge.
     let merge = publication.trigger == "merge";
     let targets: Vec<(plan::PlannedTarget, bool)> = plan::planned_targets(&plan_document)
         .into_iter()
@@ -1446,7 +1225,6 @@ async fn run_executor(
     ))
 }
 
-/// What one target's legs ended in, and whether its publish succeeded.
 struct TargetEnding {
     states: Vec<&'static str>,
     published: bool,
@@ -1455,10 +1233,6 @@ struct TargetEnding {
 const PUBLISH_DID_NOT_SUCCEED: &str = "deferred: publish did not succeed";
 const BUILD_DID_NOT_SUCCEED: &str = "deferred: build did not succeed";
 
-/// One target's legs. A shadow target builds then verifies, the verify
-/// waiting on the live release whether or not the build succeeded. A live
-/// target builds and publishes in one publisher batch, and verifies only
-/// what it published.
 #[allow(clippy::too_many_arguments)]
 async fn run_target(
     actor: &Actor,
@@ -1492,15 +1266,10 @@ async fn run_target(
     let unplaced = if spec.os == "windows" {
         Some(LegVerdict::Refused(plan::WINDOWS_SIGNING_REFUSAL.into()))
     } else if builders.eligible.is_empty() {
-        // The fleet's own account, in placement's words for a publisher it
-        // refused: whether or not the plan found a builder, none is here now.
         Some(LegVerdict::Deferred(plan::no_builder_reason(
             spec, &builders,
         )))
     } else if target.deferred {
-        // The plan found no builder and one has appeared since. The plan
-        // already decided this target's rows, so its deferral stands, in its
-        // own words.
         Some(LegVerdict::Deferred(plan_deferred_reason(target)))
     } else {
         None
@@ -1550,8 +1319,7 @@ async fn run_target(
                     .verdict
             }
         };
-        // Verify reads the live release anonymously and waits on the fact that
-        // it names this commit, so it runs whether or not this shadow build did.
+        // WHY: Shadow verification checks the live release independently of whether this build succeeded.
         let verify = place_leg(actor, context, publication, commit, verify_spec)
             .await?
             .0
@@ -1593,8 +1361,6 @@ async fn run_target(
     })
 }
 
-/// The deferral a target the plan deferred keeps: the plan's own reason, which
-/// already reads `deferred: …`, or the plan's finding in tenet 953's words.
 fn plan_deferred_reason(target: &plan::PlannedTarget) -> String {
     let reason = target.reason.trim();
     if reason.starts_with("deferred:") {
@@ -1606,9 +1372,6 @@ fn plan_deferred_reason(target: &plan::PlannedTarget) -> String {
     }
 }
 
-/// Combine, then the combined verify. Combine needs the release secret, so a
-/// fleet with no measured Linux publisher when combine is laid out defers
-/// both with nothing queued.
 async fn run_combine(
     actor: &Actor,
     context: &ProjectContext,
@@ -1648,8 +1411,6 @@ async fn run_combine(
             },
         )
         .await?;
-        // The bytes combine uploaded (or found already live), which the
-        // combined verify waits for at the public URL.
         let sha256 = assets_of(&documents)
             .and_then(|assets| assets.into_iter().next())
             .map(|asset| asset.sha256);
@@ -1731,7 +1492,6 @@ async fn settle_leg(
     .map_err(|error| error.to_string())
 }
 
-/// The assets a leg's result documents record, from the last one naming any.
 pub(crate) fn assets_of(documents: &[Value]) -> Option<Vec<LegAsset>> {
     documents
         .iter()
@@ -1766,10 +1526,6 @@ fn documents_of(documents: &[Value], legs: &[&str]) -> Vec<Value> {
         .collect::<Vec<_>>()
 }
 
-/// The two rows of a build-and-publish batch, from how it ended. The build
-/// succeeded once its manifest did, which a publish record also proves; a
-/// build that did not succeed leaves its publish deferred. A publish that
-/// exited 0 without printing its record is not taken as one.
 fn split_verdicts(
     result: &Result<CheckExecResult, CheckExecutionFailure>,
     target: &str,
@@ -1814,9 +1570,6 @@ fn split_verdicts(
     (build, publish)
 }
 
-/// Place one leg as a one-item check batch owned by no job, record what it
-/// came back with, and write its log. Returns the ending and the result
-/// documents it printed.
 async fn place_leg(
     actor: &Actor,
     context: &ProjectContext,
@@ -1847,7 +1600,6 @@ async fn place_leg(
     .await
     .map_err(|error| error.to_string())?;
     let name = format!("publish {} {}", spec.target, spec.leg);
-    // Progress lands in the row and the log as it happens; see `progress`.
     let split_done = Arc::new(AtomicBool::new(false));
     let (events, received) = tokio::sync::mpsc::unbounded_channel();
     let (finished, done) = tokio::sync::oneshot::channel();
@@ -2004,8 +1756,6 @@ async fn place_leg(
     } else {
         output
     };
-    // The complete record replaces what streamed: Cairn's own lines, then the
-    // whole output, including any tail withheld until the batch settled.
     let mut text = progress_lines.join("\n");
     if !text.is_empty() {
         text.push('\n');
@@ -2110,8 +1860,6 @@ async fn place_leg(
                     state: Some(verdict.state().into()),
                     reason: verdict.reason().map(str::to_string),
                     builder: builder.filter(|_| *build == LegVerdict::Succeeded),
-                    // The stream opened it at the manifest; otherwise it opens
-                    // and closes here.
                     started_at: (*build == LegVerdict::Succeeded
                         && !split_done.load(Ordering::SeqCst))
                     .then_some(ended_at),
@@ -2303,7 +2051,6 @@ mod tests {
             "config",
         ]);
         let commit = git(&["rev-parse", "HEAD"]);
-        // The publication must read the pinned commit, not the working copy.
         std::fs::write(&config, "publish:\n  liveTargets: []\n").unwrap();
         let store = dir.path().join("store");
         let backend = store.join(".jj/repo/store");
@@ -2338,7 +2085,6 @@ mod tests {
         const LINUX: &str = "x86_64-unknown-linux-gnu";
         const MAC: &str = "aarch64-apple-darwin";
 
-        /// What one placed batch asked for.
         #[derive(Debug, Clone)]
         struct Placed {
             name: String,
@@ -2349,12 +2095,9 @@ mod tests {
 
         type Script = Box<dyn Fn(&str) -> (i32, String) + Send + Sync>;
 
-        /// Answers each leg by its name (`publish <target> <leg>`) from a
-        /// script, and records the order and custody it was placed with.
         struct FakePlacer {
             script: Script,
             placed: Mutex<Vec<Placed>>,
-            /// Legs the runner's stop cancels instead of the script answering.
             stopped: Mutex<Vec<String>>,
         }
 
@@ -2435,7 +2178,6 @@ mod tests {
         const COMBINED_SHA: &str =
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
-        /// A combine leg's result: the combined manifest it uploaded.
         fn combined_output() -> String {
             result(json!({"leg": "combine", "target": "all", "assets": [
                 {"name": "executor-manifest-v171.json", "sha256": COMBINED_SHA, "size": 9}
@@ -2460,8 +2202,6 @@ mod tests {
             )
         }
 
-        /// A build-and-publish batch's output: build, manifest, then publish
-        /// (succeeding or not).
         fn publisher_output(publish_ok: bool) -> (i32, String) {
             let mut out = result(json!({"leg": "build", "target": LINUX, "assets": asset()}));
             out.push_str(&result(json!({"leg": "manifest", "target": LINUX, "verifier": {"check": "manifest-shape", "result": "pass"}})));
@@ -2485,14 +2225,8 @@ mod tests {
             settle: FakeSettle,
         }
 
-        /// One change to the fleet a settle wait wakes to, given the clock.
         type Step = Box<dyn FnOnce(&mut Vec<KnownMachinePlatform>, u64) + Send>;
 
-        /// The publisher-change seam, driven by the test: each wait applies
-        /// the next queued step to the fleet 5 s later, or lets its whole
-        /// bound pass when none is queued. Both the wall clock and the
-        /// monotonic clock advance by that much; a step may then move the
-        /// wall clock as it likes. No real time passes.
         #[derive(Clone)]
         struct FakeSettle {
             fleet: Fleet,
@@ -2511,12 +2245,10 @@ mod tests {
                 self.steps.lock().unwrap().push_back(Box::new(step));
             }
 
-            /// Every bound a wait was asked for, in order.
             fn asked(&self) -> Vec<Duration> {
                 self.asked.lock().unwrap().clone()
             }
 
-            /// Make any wait a test failure.
             fn forbid(&self) {
                 self.forbidden.store(true, Ordering::SeqCst);
             }
@@ -2546,16 +2278,12 @@ mod tests {
             }
         }
 
-        /// `machine` as it is enrolled but before it attaches: nothing
-        /// advertised, so no toolchains and no isolation evidence.
         fn unattached(mut machine: KnownMachinePlatform) -> KnownMachinePlatform {
             machine.toolchains = None;
             machine.publish_isolation = None;
             machine
         }
 
-        /// `name` attaches with its usual toolchains and reports `verdict`
-        /// measured at `at`.
         fn attach(
             machines: &mut [KnownMachinePlatform],
             name: &str,
@@ -2574,8 +2302,6 @@ mod tests {
             });
         }
 
-        /// The fleet an actor reads, which a test's script may change between
-        /// legs.
         type Fleet = Arc<Mutex<Vec<KnownMachinePlatform>>>;
 
         async fn harness(machines: Vec<KnownMachinePlatform>, script: Script) -> Harness {
@@ -2587,7 +2313,6 @@ mod tests {
             .await
         }
 
-        /// A harness whose actor reads `fleet` and `clock` each time it asks.
         async fn harness_with(fleet: Fleet, clock: Arc<AtomicU64>, script: Script) -> Harness {
             let dir = tempfile::tempdir().unwrap();
             let db = Arc::new(
@@ -2729,7 +2454,6 @@ mod tests {
             ]
         }
 
-        /// Record a new publish-isolation measurement for `name`.
         fn measure(fleet: &Fleet, name: &str, verdict: PublishIsolationVerdict, at: u64) {
             let mut machines = fleet.lock().unwrap();
             let machine = machines
@@ -2745,9 +2469,6 @@ mod tests {
 
         const MINUTE_MS: u64 = 60_000;
 
-        /// Combine reads the fleet when it is laid out, after every target: a
-        /// publisher whose isolation failed while the targets ran is refused
-        /// there, in placement's words, and combine is never queued.
         #[tokio::test]
         async fn combine_reads_the_fleet_when_it_is_laid_out() {
             let fleet: Fleet = Arc::new(Mutex::new(fleet()));
@@ -2794,9 +2515,6 @@ mod tests {
                     || placed.name == "publish all plan"));
         }
 
-        /// The plan decides a target's rows: one it deferred for want of a
-        /// builder stays deferred, in the plan's words, when a publisher
-        /// attaches after the plan ran.
         #[tokio::test]
         async fn a_target_the_plan_deferred_keeps_the_plans_reason_when_a_builder_appears() {
             use crate::fleet::MachineRole;
@@ -2856,8 +2574,6 @@ mod tests {
             );
         }
 
-        /// A live target's publisher that attaches and measures PASS after the
-        /// claim is offered to the plan, rather than the target deferring.
         #[tokio::test]
         async fn a_live_targets_publisher_that_attaches_after_claim_is_offered_to_the_plan() {
             use crate::fleet::MachineRole;
@@ -2905,10 +2621,6 @@ mod tests {
             assert_eq!(h.settle.asked().len(), 1);
         }
 
-        /// A live target builds and publishes in one publisher batch carrying
-        /// the release secret's custody, verifies what it published, and the
-        /// publication ends with combine and the combined verify, in order. A
-        /// shadow target beside it keeps Phase A's shape and uploads nothing.
         #[tokio::test]
         async fn a_live_target_publishes_then_verifies_then_combines_in_order() {
             let h = harness(
@@ -3055,10 +2767,6 @@ mod tests {
             }
         }
 
-        /// A leg the runner's stop cancelled leaves its publication running,
-        /// so boot finds it interrupted and re-queues its kind and forced
-        /// targets; a publication that ran to its end settles and is not
-        /// interrupted.
         #[tokio::test]
         async fn a_runner_stop_leaves_its_publication_for_boot_to_requeue() {
             const ARM: &str = "aarch64-unknown-linux-gnu";
@@ -3121,9 +2829,6 @@ mod tests {
             assert_eq!(row.state, "settled", "{summary}");
         }
 
-        /// A publish that fails leaves its build succeeded and defers its
-        /// verify; with nothing published and the combined manifest current,
-        /// no combine is laid out.
         #[tokio::test]
         async fn a_failed_publish_defers_its_verify() {
             let h = harness(
@@ -3153,10 +2858,6 @@ mod tests {
             assert_eq!(h.placed().len(), 2, "plan and the publisher batch only");
         }
 
-        /// A fleet with no measured publisher defers every live row in
-        /// placement's words and queues nothing; a merge lays out no shadow
-        /// rows; a stale combined manifest still asks for combine, which
-        /// defers for the same reason.
         #[tokio::test]
         async fn without_a_publisher_live_rows_defer_with_nothing_queued() {
             use crate::fleet::MachineRole;
@@ -3194,8 +2895,6 @@ mod tests {
             assert_eq!(h.placed().len(), 1, "only the plan was placed");
         }
 
-        /// The heartbeat closes a combined manifest a run left stale even
-        /// when no target has anything to publish.
         #[tokio::test]
         async fn a_stale_combined_manifest_is_combined_with_no_target_to_publish() {
             let h = harness(
@@ -3248,8 +2947,6 @@ mod tests {
             assert_eq!(h.placed().len(), 2, "only plan and combine are placed");
         }
 
-        /// With no live targets nothing here changes: no publish rows, no
-        /// combine, whatever the combined manifest reads.
         #[tokio::test]
         async fn with_no_live_targets_the_publication_is_phase_a_shadow() {
             let h = harness(
@@ -3266,11 +2963,6 @@ mod tests {
                 .all(|row| row.mode == "shadow" && row.leg != "publish" && row.leg != "combine"));
         }
 
-        /// The trusted-source boundary: an agent may name a commit, but only
-        /// one already on the default branch; an unmerged one, or one whose
-        /// ancestry cannot be read, is refused before anything is recorded,
-        /// so no leg (live or shadow, which may land on a publisher too) ever
-        /// runs it.
         #[test]
         fn only_a_commit_on_the_default_branch_is_ever_published() {
             let sha = "d".repeat(40);
@@ -3279,9 +2971,6 @@ mod tests {
             require_on_default_branch(&sha, "main", Err("unknown commit".into())).unwrap_err();
         }
 
-        /// An interrupted desktop release re-queues the commit, act and
-        /// version a person accepted (and its rehearsal mode), never the
-        /// default branch's newer tip.
         #[test]
         fn a_requeued_desktop_release_keeps_its_accepted_commit_act_and_version() {
             let accepted = "a".repeat(40);
@@ -3359,7 +3048,6 @@ mod tests {
 
             const WIN: &str = desktop::WINDOWS;
 
-            /// Records what the release told its thread and how often it tagged.
             struct FakeEffects {
                 tag: Result<ReleaseTag, String>,
                 tags: AtomicUsize,
@@ -3417,7 +3105,6 @@ mod tests {
                 vec![
                     publisher("cairn-release", "linux"),
                     publisher("cairn-release-mac", "macos"),
-                    // The executor publisher never takes a desktop leg.
                     machine("cairn-publish", "linux", MachineRole::PublishOnly),
                 ]
             }
@@ -3434,8 +3121,6 @@ mod tests {
                 result(document)
             }
 
-            /// Every leg succeeds; the Windows job's assets show up on the
-            /// second probe.
             fn releasing(probes: Arc<AtomicUsize>) -> Script {
                 Box::new(move |name: &str| match name {
                     "publish all plan" => (
@@ -3492,8 +3177,6 @@ mod tests {
                 })
             }
 
-            /// The release fleet, both desktop publishers measured PASS at
-            /// `at`, and a clock reading `at`.
             fn measured_at(at: u64) -> (Fleet, Arc<AtomicU64>) {
                 let fleet: Fleet = Arc::new(Mutex::new(release_fleet()));
                 for publisher in ["cairn-release", "cairn-release-mac"] {
@@ -3502,8 +3185,6 @@ mod tests {
                 (fleet, Arc::new(AtomicU64::new(at)))
             }
 
-            /// `releasing`, with `change` run once as the first Windows probe
-            /// is answered, so the next probe sees what it changed.
             fn after_the_first_windows_probe(
                 probes: Arc<AtomicUsize>,
                 change: impl Fn() + Send + Sync + 'static,
@@ -3521,9 +3202,6 @@ mod tests {
                 })
             }
 
-            /// A Windows poll that outlasts the publishers' first
-            /// measurements' horizon keeps placing while they keep measuring:
-            /// eligibility is read at each probe, not from the claim.
             #[tokio::test]
             async fn a_publisher_that_keeps_measuring_stays_eligible_past_its_first_measurements_horizon(
             ) {
@@ -3559,8 +3237,6 @@ mod tests {
                 }
             }
 
-            /// A publisher that stops measuring mid-release goes stale on the
-            /// live clock, and the next Windows probe is refused for it.
             #[tokio::test]
             async fn a_publisher_that_stops_measuring_mid_release_is_refused_on_the_next_poll() {
                 let t0 = now_unix_ms();
@@ -3574,8 +3250,6 @@ mod tests {
                 assert_refused_on_the_next_poll(&h, &probes, "stale").await;
             }
 
-            /// A publisher whose isolation fails mid-release is refused on
-            /// the next Windows probe, though the claim saw it PASS.
             #[tokio::test]
             async fn a_publisher_whose_isolation_fails_mid_release_is_refused_on_the_next_poll() {
                 let t0 = now_unix_ms();
@@ -3596,10 +3270,6 @@ mod tests {
                 assert_refused_on_the_next_poll(&h, &probes, "isolation FAIL").await;
             }
 
-            /// Windows' `build` is deferred in placement's words for
-            /// `cairn-release` after one probe, and nothing after the targets
-            /// is placed. Linux and macOS ran beside the poll, so whether they
-            /// were placed before the change is not asserted.
             async fn assert_refused_on_the_next_poll(h: &Harness, probes: &AtomicUsize, why: &str) {
                 let publication = claim(h, "rel-1", "live").await;
                 let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
@@ -3679,8 +3349,6 @@ mod tests {
                 h.placed().into_iter().map(|placed| placed.name).collect()
             }
 
-            /// The release fleet with both desktop publishers enrolled but
-            /// not yet attached, as a runner sees it just after it boots.
             fn booting_fleet(publishers: &[&str]) -> Fleet {
                 let machines = release_fleet()
                     .into_iter()
@@ -3695,8 +3363,6 @@ mod tests {
                 Arc::new(Mutex::new(machines))
             }
 
-            /// A release claimed before its publishers re-attach waits for
-            /// them to attach and measure, then runs every leg.
             #[tokio::test]
             async fn a_release_claimed_before_its_publishers_attach_waits_for_them_and_runs() {
                 let t0 = now_unix_ms();
@@ -3736,8 +3402,6 @@ mod tests {
                 assert!(clock.load(Ordering::SeqCst) - t0 < PUBLISHER_SETTLE.as_millis() as u64);
             }
 
-            /// A publisher that measures FAIL ends the wait at once: the plan
-            /// defers in placement's words and nothing is placed.
             #[tokio::test]
             async fn a_publisher_that_measures_fail_defers_the_plan_without_waiting_out_the_bound()
             {
@@ -3775,8 +3439,6 @@ mod tests {
                 assert_eq!(h.settle.asked().len(), 1);
             }
 
-            /// A publisher that never attaches defers the plan with today's
-            /// reason once the bound has passed.
             #[tokio::test]
             async fn a_publisher_that_never_attaches_defers_the_plan_at_the_bound() {
                 let h = harness_with(
@@ -3801,8 +3463,6 @@ mod tests {
                 assert_eq!(h.settle.asked(), [PUBLISHER_SETTLE]);
             }
 
-            /// The settle budget is monotonic: a wall clock stepped back an
-            /// hour mid-wait neither extends the wait nor starts another.
             #[tokio::test]
             async fn a_wall_clock_stepped_back_mid_wait_does_not_extend_it() {
                 let t0 = now_unix_ms();
@@ -3827,7 +3487,6 @@ mod tests {
                 );
             }
 
-            /// Measured publishers are taken at once, with no wait.
             #[tokio::test]
             async fn a_release_whose_publishers_are_measured_does_not_wait() {
                 let h = harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
@@ -3839,10 +3498,6 @@ mod tests {
                 assert!(summary.contains("succeeded"), "{summary}");
             }
 
-            /// Plan, tag, every target's phases, then mirror, combine and
-            /// publish, and verify last, each on a desktopRelease publisher;
-            /// combine is told every target's published assets, and the thread
-            /// hears one passive message.
             #[tokio::test]
             async fn a_release_runs_every_leg_in_order_once_every_target_published() {
                 let probes = Arc::new(AtomicUsize::new(0));
@@ -3942,9 +3597,6 @@ mod tests {
                 assert!(notes[0].0.contains("Cairn 1.2.3 is published"));
             }
 
-            /// A target that does not sign defers its own publish and every
-            /// leg after the targets: nothing is mirrored, combined or
-            /// published. The thread hears about the one leg that failed.
             #[tokio::test]
             async fn a_target_that_does_not_sign_stops_the_release_before_anything_public() {
                 let probes = Arc::new(AtomicUsize::new(0));
@@ -4003,8 +3655,6 @@ mod tests {
                 assert!(notes[0].0.contains("/legs/") || notes[0].0.contains("Log: cairn://"));
             }
 
-            /// A retry at the same version and commit carries the target an
-            /// earlier attempt published, and builds only the others.
             #[tokio::test]
             async fn a_retry_carries_the_targets_an_earlier_attempt_published() {
                 let probes = Arc::new(AtomicUsize::new(1));
@@ -4048,8 +3698,6 @@ mod tests {
                 );
             }
 
-            /// A tag origin holds at another commit stops the release before
-            /// any target builds.
             #[tokio::test]
             async fn a_tag_at_another_commit_stops_the_release() {
                 let h = harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
@@ -4072,8 +3720,6 @@ mod tests {
                 assert_eq!(effects.notes().len(), 1);
             }
 
-            /// A Windows job that never finishes is deferred at the bound, by
-            /// name, and the release stops.
             #[tokio::test]
             async fn windows_that_never_finishes_is_deferred_at_the_bound() {
                 let probes = Arc::new(AtomicUsize::new(0));
@@ -4103,9 +3749,6 @@ mod tests {
                     .contains("did not finish within"));
             }
 
-            /// A version this pipeline already published at this commit, whose
-            /// verify never finished, is not rebuilt or re-uploaded: plan finds
-            /// it, the tag is confirmed, and only verify runs again.
             #[tokio::test]
             async fn a_release_already_published_by_this_pipeline_resumes_at_verify() {
                 let releasing = releasing(Arc::new(AtomicUsize::new(1)));
@@ -4143,8 +3786,6 @@ mod tests {
                 assert_eq!(effects.tags.load(Ordering::SeqCst), 1);
             }
 
-            /// A verify that fails after the publish stops the release and
-            /// tells the thread: the release is public but not proven.
             #[tokio::test]
             async fn a_verify_that_fails_after_the_publish_is_news() {
                 let releasing = releasing(Arc::new(AtomicUsize::new(1)));
@@ -4171,10 +3812,6 @@ mod tests {
                 assert!(notes[0].0.contains("all verify failed"), "{}", notes[0].0);
             }
 
-            /// Each accepted desktop release is its own effect: with one
-            /// running, later versions and a rehearsal all queue, in order,
-            /// and none replaces another. Executor publications keep the
-            /// one-pending rule.
             #[tokio::test]
             async fn accepted_desktop_releases_queue_and_never_replace_each_other() {
                 let h = harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
@@ -4222,7 +3859,6 @@ mod tests {
                         ("rel-shadow", "queued"),
                     ])
                 );
-                // A replayed start key finds its row and inserts nothing.
                 let replayed = ledger::start(&h.db, accepted("rel-b-again", "live", "rel-b"), "")
                     .await
                     .unwrap();
@@ -4230,9 +3866,6 @@ mod tests {
                 assert_eq!(ledger::list(&h.db, "p", None, 0).await.unwrap().len(), 4);
             }
 
-            /// The lag backstop is the clock's: it fires once 48 hours pass
-            /// after the bump with no new commit, and never while a release
-            /// of the version is in flight or verified.
             #[test]
             fn the_release_lag_fires_when_the_clock_crosses_48_hours() {
                 let hour = 60 * 60 * 1000;
@@ -4258,8 +3891,6 @@ mod tests {
                 );
             }
 
-            /// A rehearsal that fails tells the notify thread, as a release
-            /// would: the pre-cutover failure drill has a recipient.
             #[tokio::test]
             async fn a_failed_rehearsal_is_news() {
                 let releasing = releasing(Arc::new(AtomicUsize::new(0)));
@@ -4293,8 +3924,6 @@ mod tests {
                 assert_eq!(effects.tags.load(Ordering::SeqCst), 0);
             }
 
-            /// A rehearsal builds and signs every fleet target with --shadow,
-            /// and never tags, polls Windows, or publishes.
             #[tokio::test]
             async fn a_rehearsal_builds_and_signs_and_touches_nothing_public() {
                 let h = harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
@@ -4342,8 +3971,6 @@ mod dev_channel_tests {
         assert_eq!(dev_version("1.9.9", 0).unwrap(), "1.9.10-dev.0");
         assert!(dev_version("0.14.0-dev.3", 1).is_err());
         assert!(dev_version("0.14", 1).is_err());
-        // A later main commit is a later dev release, and every dev release of
-        // a base sorts between it and the next stable release.
         let parse = |v: &str| semver_like(v);
         assert!(
             parse(&dev_version("0.14.0", 5).unwrap()) < parse(&dev_version("0.14.0", 12).unwrap())
@@ -4352,8 +3979,6 @@ mod dev_channel_tests {
         assert!(parse(&dev_version("0.14.0", 12).unwrap()) < parse("0.14.1"));
     }
 
-    /// Semver precedence for the two shapes the channels publish: a release
-    /// sorts after every prerelease of its own version.
     fn semver_like(version: &str) -> (u64, u64, u64, u8, u64) {
         let (core, dev) = match version.split_once("-dev.") {
             Some((core, n)) => (core, Some(n.parse::<u64>().unwrap())),
