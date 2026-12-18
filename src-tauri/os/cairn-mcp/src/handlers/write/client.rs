@@ -298,18 +298,41 @@ mod tests {
     #[test]
     fn a_misspelt_key_is_read_the_way_an_agents_is() {
         let origin = origin();
-        let misspelt = item(
-            "cairn://p/cairn/general/messages",
-            ChangeMode::Append,
-            serde_json::json!({"contnet": "hello"}),
-        );
-        let verdict = item_refusal(&origin, 0, &misspelt, true, "none");
-        if let Some(refusal) = verdict {
-            assert!(
-                !refusal.contains("client's message grant")
-                    && !refusal.contains("enrolled outside agent"),
-                "{refusal}"
-            );
-        }
+        let target = "cairn://p/cairn/general/messages";
+        let agents = |payload: serde_json::Value| {
+            let mut read = item(target, ChangeMode::Append, payload);
+            let verdict =
+                cairn_core::internal::resource_support::payload_keys::normalize_payload_keys(
+                    0,
+                    &mut read,
+                    parse_uri(target).unwrap().kind(),
+                );
+            (read.payload, verdict)
+        };
+        let clients = |payload: serde_json::Value| {
+            item_refusal(
+                &origin,
+                0,
+                &item(target, ChangeMode::Append, payload),
+                true,
+                "none",
+            )
+        };
+
+        let misspelt = serde_json::json!({"contnet": "hello"});
+        assert_eq!(clients(misspelt.clone()), None);
+        let (corrected, adjustments) = agents(misspelt);
+        assert_eq!(corrected, Some(serde_json::json!({"content": "hello"})));
+        let applied: Vec<String> = adjustments
+            .unwrap()
+            .into_iter()
+            .map(|adjustment| adjustment.applied)
+            .collect();
+        assert_eq!(applied, ["`content`"]);
+
+        let unmapped = serde_json::json!({"content": "hello", "zqxj": 1});
+        let agent_refusal = agents(unmapped.clone()).1.unwrap_err();
+        assert!(agent_refusal.contains("zqxj"), "{agent_refusal}");
+        assert_eq!(clients(unmapped), Some(agent_refusal));
     }
 }
