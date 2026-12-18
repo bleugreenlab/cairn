@@ -1,30 +1,3 @@
-//! Parent attention for a child recipe node that is idle without handoff: a
-//! work turn ended without its terminal artifact, Cairn steered it, and a turn
-//! that saw the steer ended without it too and was not steered again
-//! (cairn/8038, cairn/9130).
-//!
-//! The notice says why, from the reason the mark recorded: the node stopped
-//! with no new commits and nothing it waits on (`quiet`), it kept committing
-//! past the re-steer cap (`progress_cap`), or its turns kept being cut off
-//! (`cut`). The first two quote what the node last said and count its open
-//! todos, so the parent can judge without opening the chat.
-//!
-//! The steer and the mark live in [`crate::execution::handoff_followup`], which
-//! decides at the node's own turn end. This module is only how that decision
-//! reaches the nodes watching the child: one `child-unhanded:{node}` push,
-//! fingerprinted on the turn that ended without the artifact, so a replayed
-//! turn end wakes nobody twice. It is observation, never authorization:
-//! nothing here writes to the child, and the parent decides whether to message
-//! it, replace it, or close it.
-//!
-//! While the child stays marked and holds its run-queue seat, the dead-air
-//! sweep re-raises it on a backoff ladder (tenet 1548,
-//! `execution::dead_air`): each reminder is the same key under a fingerprint
-//! naming the marked turn, the step and the silence's anchor
-//! (`{turn}#esc{k}@{anchor}`), so a new step is a new fact and a replayed one
-//! is not. The body says how long the child has been idle, when the next
-//! reminder and the operator's notice fall due, and the levers the parent has.
-
 use cairn_attention::push::CHILD_UNHANDED_PUSH_PREFIX;
 use cairn_uri::{parse_uri, CairnResource};
 
@@ -34,32 +7,23 @@ use cairn_core_base::storage::LocalDb;
 
 use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 
-/// The push key of one child node. Canonical, because the store canonicalizes
-/// the keys it writes.
 pub(crate) fn unhanded_push_key(node_uri: &str) -> String {
     cairn_uri::canonicalize_uri_identity(&format!("{CHILD_UNHANDED_PUSH_PREFIX}:{node_uri}"))
 }
 
-/// The fingerprint of reminder `k` of the silence anchored at `anchor`, about
-/// the turn `marked_turn` the child was marked on.
 fn escalation_fingerprint(marked_turn: &str, k: i64, anchor: i64) -> String {
     format!("{marked_turn}#esc{k}@{anchor}")
 }
 
-/// The marked turn a push's fingerprint names: the whole of a first notice's,
-/// the part before `#` of a reminder's.
 pub(crate) fn marked_turn_of(fingerprint: &str) -> &str {
     fingerprint.split('#').next().unwrap_or(fingerprint)
 }
 
-/// The reminder step a push's fingerprint names, if it is a reminder.
 fn escalation_of(fingerprint: &str) -> Option<i64> {
     let (_, rest) = fingerprint.split_once("#esc")?;
     rest.split('@').next()?.parse().ok()
 }
 
-/// Re-raise a still-marked child to its watchers: reminder `k` of the silence
-/// anchored at `anchor`. Returns the watchers a wake should rouse.
 pub(crate) async fn tell_watchers_again(
     db: &LocalDb,
     issue_id: &str,
@@ -83,8 +47,6 @@ pub(crate) async fn tell_watchers_again(
     .await
 }
 
-/// Tell the child's watchers that `node` is idle without handoff, and rouse
-/// them. Best-effort: the node's own mark stands whether or not this lands.
 pub(crate) fn tell_parent_unhanded(orch: &Orchestrator, job_id: &str, node: &UnhandedNode) {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
@@ -122,7 +84,6 @@ pub(crate) fn tell_parent_unhanded(orch: &Orchestrator, job_id: &str, node: &Unh
     }
 }
 
-/// The top-level job a node URI names, if any.
 async fn job_for_node_uri(db: &LocalDb, node_uri: &str) -> Option<String> {
     let CairnResource::Node {
         project,
@@ -149,34 +110,20 @@ async fn job_for_node_uri(db: &LocalDb, node_uri: &str) -> Option<String> {
     .flatten()
 }
 
-/// What the notice reports about a marked child, read at delivery.
 struct UnhandedFacts {
     reason: UnwrittenReason,
-    /// Steers after the first one.
     resteers: i64,
-    /// What the turn that caused the mark said, as one line.
     closing: Option<String>,
     open_todos: i64,
-    /// The cut chain that turn heads, while it is still the job's head.
     cuts: Option<cairn_db::job_head::CutTurns>,
-    /// That turn's own recorded cut, kept once later turns have followed it.
     marked_cut: Option<cairn_db::job_head::CutTurns>,
-    /// The child has ended a work turn since the one that caused the mark.
     turned_since: bool,
-    /// When its latest work turn ended.
     idle_since: Option<i64>,
-    /// The reminder step the push being shown is, if it is a reminder.
     escalation: Option<i64>,
-    /// The dead-air clock's anchor, once the sweep has stored one.
     anchor: Option<i64>,
-    /// The operator was told of this silence.
     operator_told: bool,
 }
 
-/// The facts of child `job_id`'s mark, anchored on the turn that caused it:
-/// the fingerprint of the push `recipient` is being shown for that child
-/// (`key`). A delivery delayed past a later turn still quotes and diagnoses
-/// the turn the mark is about, and says that the child has turned since.
 async fn unhanded_facts(
     db: &LocalDb,
     job_id: &str,
@@ -210,8 +157,6 @@ async fn unhanded_facts(
                     (row.opt_i64(5)?, anchor),
                     (Some(told), Some(anchor)) if told == anchor
                 );
-                // The pending row is the one being shown; a delivered one is
-                // the latest shown.
                 let fingerprint = conn
                     .query_first_row(
                         "SELECT fingerprint FROM attention_pushes
@@ -325,8 +270,6 @@ fn duration(secs: i64) -> String {
     }
 }
 
-/// How long the child has sat idle, which reminder this is, and when the next
-/// one and the operator's notice fall due. Empty when nothing is known.
 fn clock_line(facts: &UnhandedFacts, now: i64) -> String {
     use crate::execution::dead_air::{escalation_due, OPERATOR_AFTER_SECS};
     let mut said = String::new();
@@ -358,7 +301,6 @@ fn clock_line(facts: &UnhandedFacts, now: i64) -> String {
     said
 }
 
-/// What the parent can do about the child, each lever by its exact call.
 fn levers(node_uri: &str) -> String {
     format!(
         " Levers: message it at `{node_uri}/messages`; hold these reminders with `patch \
@@ -367,9 +309,6 @@ fn levers(node_uri: &str) -> String {
     )
 }
 
-/// " Its last words: \"…\". 2 of its todos are open.", each part left out when
-/// there is nothing to say; the quote is the marked turn's, named as such once
-/// the child has turned since.
 fn closing_and_todos(facts: &UnhandedFacts) -> String {
     let mut said = String::new();
     match (&facts.closing, facts.turned_since) {
@@ -389,12 +328,8 @@ fn closing_and_todos(facts: &UnhandedFacts) -> String {
     said
 }
 
-/// What a marked child has not handed off.
 enum Unhanded {
-    /// Its declared terminal artifact, by name.
     Artifact(String),
-    /// A submission-gated child's committed head `head` (the one its last
-    /// steer named), with its current submission's head and generation.
     Submission {
         head: Option<String>,
         submitted: Option<(String, i64)>,
@@ -402,8 +337,6 @@ enum Unhanded {
 }
 
 impl Unhanded {
-    /// The gerund phrase for what the turn ended without, and the past
-    /// participle for what the child has not done.
     fn phrases(&self) -> (String, String) {
         match self {
             Self::Artifact(what) => (format!("writing `{what}`"), format!("handed off `{what}`")),
@@ -432,10 +365,6 @@ fn short_oid(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
-/// A submission-gated child still marked idle without handoff, as the notice
-/// names it. Its artifact exists and it rests Idle, so the missing-output
-/// reader never lists it; what it owes is a submission of its head. `None`
-/// for a child outside the submission contract, or one no longer marked.
 async fn unsubmitted(db: &LocalDb, job_id: &str) -> Option<Unhanded> {
     use cairn_core_base::storage::RowExt;
     let head = db
@@ -462,8 +391,6 @@ async fn unsubmitted(db: &LocalDb, job_id: &str) -> Option<Unhanded> {
     Some(Unhanded::Submission { head, submitted })
 }
 
-/// The notice for a child still marked: why it was marked, then its clock and
-/// the parent's levers.
 fn standing_body(node_uri: &str, unhanded: &Unhanded, facts: &UnhandedFacts) -> String {
     let now = chrono::Utc::now().timestamp();
     format!(
@@ -474,7 +401,6 @@ fn standing_body(node_uri: &str, unhanded: &Unhanded, facts: &UnhandedFacts) -> 
     )
 }
 
-/// Why a child still marked was marked.
 fn why_marked(node_uri: &str, unhanded: &Unhanded, facts: &UnhandedFacts) -> String {
     use crate::messages::cut_turn::{cut_by, what_happened, what_next, NOTHING_CONTINUED};
     let (without, not_done) = unhanded.phrases();
@@ -497,7 +423,6 @@ fn why_marked(node_uri: &str, unhanded: &Unhanded, facts: &UnhandedFacts) -> Str
             said = closing_and_todos(facts)
         ),
         UnwrittenReason::Cut => {
-            // Nothing continued the cut only while no turn has followed it.
             let happened = if facts.turned_since {
                 let cause = facts.marked_cut.as_ref().map_or_else(
                     || "was cut off mid-work".to_string(),
@@ -522,8 +447,6 @@ fn why_marked(node_uri: &str, unhanded: &Unhanded, facts: &UnhandedFacts) -> Str
     }
 }
 
-/// The body a `child-unhanded:` push renders at delivery, re-derived from the
-/// live rows, so a child that has handed off since says so.
 pub async fn render_unhanded_push_body(
     orch: &Orchestrator,
     recipient_job_id: &str,

@@ -1,5 +1,3 @@
-//! Tenet 1548: the dead-air clock, driven through the sweep at injected times.
-
 use super::dead_air::sweep_dead_air_at;
 use super::handoff_followup_tests::{
     complete_turn_without_ending, fixture, job_status, on_blocking, parent_pushes, settle_directly,
@@ -12,14 +10,12 @@ use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 
 const HOUR: i64 = 60 * 60;
-/// When [`marked_child`] marks the builder: the silence's anchor.
 const MARKED: i64 = 100;
 
 async fn sweep(orch: &Orchestrator, now: i64) -> usize {
     on_blocking(orch, move |orch| sweep_dead_air_at(orch, now)).await
 }
 
-/// Every rung recorded, as `(rung, k, anchor)`, oldest first.
 async fn rungs(orch: &Orchestrator) -> Vec<(String, i64, i64)> {
     orch.db
         .local
@@ -51,7 +47,6 @@ async fn exec(orch: &Orchestrator, sql: &str) {
     orch.db.local.execute_script(sql).await.unwrap();
 }
 
-/// Give the builder's execution a run-queue seat.
 async fn seat(orch: &Orchestrator) {
     exec(
         orch,
@@ -61,8 +56,6 @@ async fn seat(orch: &Orchestrator) {
     .await;
 }
 
-/// The builder after a quiet turn, steered and marked idle without handoff at
-/// [`MARKED`], its parent told once, its execution seated.
 async fn marked_child(db_name: &str) -> Orchestrator {
     let orch = fixture(db_name).await;
     complete_turn_without_ending(&orch).await;
@@ -88,10 +81,6 @@ fn escalations(rungs: &[(String, i64, i64)]) -> Vec<i64> {
         .collect()
 }
 
-/// The cairn/9290 shape through time: a turn end excused by a wait owes
-/// nothing, and once the wait settles without a turn the sweep steers the
-/// node, not before the settle window. A quiet turn after the steer marks it
-/// and tells its parent, whose notice carries the idle clock and the levers.
 #[tokio::test(flavor = "multi_thread")]
 async fn deferred_dead_air_is_steered_after_the_window_then_reported() {
     let orch = fixture("dead-air-deferred.db").await;
@@ -125,8 +114,6 @@ async fn deferred_dead_air_is_steered_after_the_window_then_reported() {
         "a replayed tick steers nothing"
     );
     assert_eq!(steers(&orch).await.len(), 1);
-    // The Queue-urgency wake minted the turn that carries the steer: it sees
-    // the steer and ends quiet.
     let minted = text(
         &orch,
         "SELECT id FROM turns WHERE job_id = 'j-builder' AND id <> 'turn-1'",
@@ -178,14 +165,9 @@ async fn deferred_dead_air_is_steered_after_the_window_then_reported() {
     assert_eq!(recorded, ["nudge", "parent"]);
 }
 
-/// A marked, seated child is reminded at 2h, 4h and 8h after its anchor and
-/// at no tick between, each under a new fingerprint, and the operator is told
-/// exactly once at 8h. Re-running a tick changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_seated_marked_child_climbs_the_ladder_to_the_operator_once() {
     let orch = marked_child("dead-air-ladder.db").await;
-    // Every fingerprint seen on any push row after each tick: a delivered row
-    // stays, and an undelivered one is superseded in place.
     let mut fingerprints = std::collections::BTreeSet::new();
     for hours in 1..=9 {
         for minute in [0, 30] {
@@ -223,7 +205,6 @@ async fn a_seated_marked_child_climbs_the_ladder_to_the_operator_once() {
         [(format!("{BUILDER}:{MARKED}"), 1)]
     );
 
-    // The 8h reminder and the operator's notice fell due on the same tick.
     let told = text(
         &orch,
         "SELECT CAST(dead_air_operator_anchor AS TEXT) FROM jobs WHERE id = 'j-builder'",
@@ -232,7 +213,6 @@ async fn a_seated_marked_child_climbs_the_ladder_to_the_operator_once() {
     .unwrap();
     assert_eq!(told, MARKED.to_string(), "the told silence is its anchor");
 
-    // Losing the seat closes the operator's entry.
     exec(
         &orch,
         "UPDATE run_queue SET parked_at = 1 WHERE execution_id = 'e'",
@@ -245,8 +225,6 @@ async fn a_seated_marked_child_climbs_the_ladder_to_the_operator_once() {
     );
 }
 
-/// A child that gave up its run-queue seat costs no throughput: it stays at
-/// the one notice, with no reminders and no operator.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unseated_marked_child_is_never_escalated() {
     let orch = marked_child("dead-air-unseated.db").await;
@@ -258,9 +236,6 @@ async fn an_unseated_marked_child_is_never_escalated() {
     assert!(operator_entries(&orch).await.is_empty());
 }
 
-/// A watcher's message at 3h restarts the ladder from the message: the next
-/// reminder comes at message + 2h, and the operator is not told at the
-/// original 8h.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parent_message_restarts_the_ladder() {
     let orch = marked_child("dead-air-parent-message.db").await;
@@ -302,8 +277,6 @@ async fn a_parent_message_restarts_the_ladder() {
     );
 }
 
-/// A parent's defer holds the clock until it lapses, and the silence restarts
-/// from its end.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_defer_holds_the_clock_until_it_lapses() {
     let orch = marked_child("dead-air-defer.db").await;
@@ -346,9 +319,6 @@ fn a_defer_reads_durations_and_times_and_is_capped() {
     assert!(parse_defer_until("0h", 1000).is_err());
 }
 
-/// Each hard pause holds the clock across a simulated day: no steer, no
-/// reminder, no operator. Each case starts from a marked child that would
-/// climb on its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn hard_pauses_hold_the_clock() {
     let cases: [(&str, &str); 9] = [
@@ -411,8 +381,6 @@ async fn hard_pauses_hold_the_clock() {
     }
 }
 
-/// The no-spam invariant: a gated builder resting at its submitted head is
-/// never clocked, whatever its todos say.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_submitted_head_is_never_clocked() {
     let orch = marked_child("dead-air-submitted.db").await;
@@ -444,8 +412,6 @@ async fn a_submitted_head_is_never_clocked() {
     assert!(operator_entries(&orch).await.is_empty());
 }
 
-/// After twenty hours paused, the first unpaused tick fires one reminder, at
-/// the highest step overdue, and the operator once: no burst.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lifted_pause_fires_once_at_the_highest_overdue_step() {
     let orch = marked_child("dead-air-lift.db").await;
@@ -476,9 +442,6 @@ async fn a_lifted_pause_fires_once_at_the_highest_overdue_step() {
     );
 }
 
-/// Work a node took on after writing its artifact and left open is owed;
-/// a list left from before the handoff is not; a new artifact version ends the
-/// episode.
 #[tokio::test(flavor = "multi_thread")]
 async fn open_work_after_the_handoff_is_owed() {
     const ARTIFACT: &str =
@@ -510,8 +473,6 @@ async fn open_work_after_the_handoff_is_owed() {
     )
     .await;
     complete_turn_without_ending(&orch).await;
-    // This fixture's recipe completes a node once its artifact is written;
-    // the shape owed here is one the derivation leaves idle after it.
     exec(
         &orch,
         "UPDATE jobs SET status = 'idle' WHERE id = 'j-builder'",
@@ -527,7 +488,6 @@ async fn open_work_after_the_handoff_is_owed() {
         sent[0]
     );
 
-    // A new version of the artifact ends the episode.
     orch.db
         .local
         .write(|conn| {
@@ -564,7 +524,6 @@ async fn open_work_after_the_handoff_is_owed() {
     assert!(open_work_steers(&orch).await.is_empty());
 }
 
-/// The 8h notice renders in the operator's center with the node's address.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_operator_entry_names_the_idle_node() {
     let orch = marked_child("dead-air-entry.db").await;
@@ -591,8 +550,6 @@ async fn the_operator_entry_names_the_idle_node() {
     );
 }
 
-/// A reminder pushed by a tick that died before claiming its step is claimed
-/// by the next tick without a second push: no reminder is lost, none doubled.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_pushed_but_never_claimed_is_claimed_next_tick() {
     let orch = marked_child("dead-air-unclaimed.db").await;
@@ -627,9 +584,6 @@ async fn a_reminder_pushed_but_never_claimed_is_claimed_next_tick() {
     );
 }
 
-/// A sweep that resumes after a gap, with the old silence's notice still open
-/// and the new silence already past eight hours, closes only the old notice:
-/// the new one it opens on the same tick stays open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reanchored_silence_keeps_its_own_notice_when_the_old_one_closes() {
     let orch = marked_child("dead-air-reanchor-gap.db").await;
@@ -663,12 +617,9 @@ async fn a_reanchored_silence_keeps_its_own_notice_when_the_old_one_closes() {
     );
 }
 
-/// A parent action that lands after the old silence was reported starts a
-/// silence the operator has not heard of: its eight hours report it too.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_earlier_report_never_suppresses_a_later_silence() {
     let orch = marked_child("dead-air-stamp.db").await;
-    // The old silence was reported late, after the message below was sent.
     let message_at = MARKED + 8 * HOUR + 60;
     exec(
         &orch,
@@ -697,10 +648,6 @@ async fn an_earlier_report_never_suppresses_a_later_silence() {
     );
 }
 
-/// A reminder whose step was claimed but whose wake was lost after the claim
-/// (the process exited, or the wake failed) is still owed: the reconcile every
-/// tick ends with wakes its idle watcher from the standing push, whatever the
-/// escalation counter says, and keeps doing so until the push is delivered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wake_lost_after_the_claim_is_recovered_by_the_reconcile() {
     let orch = marked_child("dead-air-lost-wake.db").await;
@@ -715,7 +662,6 @@ async fn a_wake_lost_after_the_claim_is_recovered_by_the_reconcile() {
     )
     .await
     .unwrap();
-    // The claim committed; nothing woke the parent.
     exec(
         &orch,
         &format!(
@@ -731,7 +677,6 @@ async fn a_wake_lost_after_the_claim_is_recovered_by_the_reconcile() {
     .await;
     assert_eq!(woken, ["parent-job".to_string()]);
 
-    // A delivered reminder is owed nothing more.
     exec(
         &orch,
         "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,

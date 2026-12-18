@@ -6,8 +6,6 @@ use crate::agent_process::stream::TranscriptEvent;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::Value;
 
-/// Every assistant and tool_result row of a turn: what the note derived its
-/// answer from before it read the answers alone.
 const WHOLE_TURN_SQL: &str = "SELECT data FROM events
      WHERE +run_id = ?1 AND turn_id = ?2 AND +event_type IN ('assistant', 'tool_result')
      ORDER BY sequence ASC, rowid ASC";
@@ -25,9 +23,6 @@ async fn transcript(db: &LocalDb, sql: &str, run: &str, turn: &str) -> Vec<Trans
         .collect()
 }
 
-/// A turn of `calls` run calls, each answered by its own 4 KB result except
-/// the last two, which a settlement answered: one for a process loss and one
-/// for a user stop.
 async fn seed_long_turn(db: &LocalDb, run: &str, turn: &str, calls: usize) {
     db.execute_script(format!(
         "INSERT INTO runs (id, status, created_at, updated_at) VALUES ('{run}', 'exited', 1, 1);
@@ -63,8 +58,6 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
     let db = LocalDb::open_migrated_for_test(temp.path().join("lost-calls.db"))
         .await
         .unwrap();
-    // Other work in the table, which the note once walked through its type
-    // index for every turn it answered.
     seed_long_turn(&db, "run-other", "turn-other", 1000).await;
     for (turn, calls) in [("turn-long", 400), ("turn-longer", 800)] {
         let run = format!("run-{turn}");
@@ -90,13 +83,11 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
             .unwrap();
         assert!(note.contains(&format!("`run` on `echo {}`: lost-marker", calls - 2)));
 
-        // The answers read fetches the two answers however long the turn is.
         assert_eq!(
             transcript(&db, CALL_ANSWERS_SQL, &run, turn).await.len(),
             2,
             "{turn}"
         );
-        // A turn whose answers are for no asked reason reads nothing more.
         let before = db.read_statement_count();
         assert!(lost_calls_note(&db, &run, turn, &[HOST_RESTART_REASON])
             .await

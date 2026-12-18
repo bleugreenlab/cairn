@@ -1,78 +1,3 @@
-//! Who is told when a job's turn was cut (by a host restart, a process that
-//! died, or a provider that failed it) and the automatic resume gave up, and
-//! the parent-facing fact for a child issue's node.
-//!
-//! ## The failure this names
-//!
-//! cairn/4751's builder stopped amid executor link failures on 2026-09-05. Its
-//! queued successor turn was minted with no run, and the boot sweep settled it
-//! `cancelled/orphaned_pending`. The job stayed non-terminal, nothing was
-//! running, and the work sat invisible until someone happened to message the
-//! node twenty-four days later. Its parent coordinator heard nothing.
-//!
-//! The cut-turn resume (`runs::queries::resume_owed_restart_turns`) now owns
-//! that turn as an obligation, retried within a bound and recorded on the turn.
-//! What it leaves open is the obligation it gives up, and
-//! [`tell_cut_resume_given_up`] tells exactly one party about each, chosen by
-//! the job's shape:
-//!
-//! - a child issue's own node: its parent's watchers, through this module's
-//!   `child-unresumed:` fact;
-//! - a sub-agent task: the spawner waiting on it, through the task park
-//!   (`execution::delegation::runtime::operator_park`);
-//! - a top-level node or a thread session: the operator, through the
-//!   launch-refused entry.
-//!
-//! A permanent refusal (the thread was closed, the job cancelled, the
-//! execution superseded) tells nobody: whoever did that already knows.
-//!
-//! ## The predicate is durable rows, not the resume's outcome
-//!
-//! The fact stands while the child's latest work turn, not counting refused
-//! launches, is still the cut one, and that turn carries a
-//! non-permanent give-up in the cut-resume ledger. Both are rows, so the
-//! fact holds across any number of boots, needs nothing in memory to say the
-//! resume has had its chance, and is retired on its own by a later turn.
-//!
-//! ## One wake per parent
-//!
-//! Each child node keeps its own push, keyed by the node's URI, because a
-//! parent's mute of a child is matched against that suffix
-//! (`cairn_attention::push::CHILD_UNRESUMED_PUSH_PREFIX`). A restart gives up
-//! its obligations together, a bound after its boot, so one sweep finds them
-//! together: it rouses each recipient once, and delivery renders every pending
-//! push into one block.
-//!
-//! ## Its own question about motion
-//!
-//! This asks "is something actually moving this job?" and not watchdog recovery's
-//! `PENDING_RESUME_TRIGGER_SQL`, which answers a different question and is too
-//! loose for this one. Any non-terminal sub-task satisfies it, and the standard
-//! recipe creates a builder's review task at the start of the execution, where it
-//! sits `pending` waiting for that builder. cairn/4751's builder had one for the
-//! whole of its twenty-four days, so reading that constant would have kept this
-//! fact silent for the very specimen it exists for. A sub-task counts here only
-//! when it is in motion, and a sub-task the same restart stranded does not, since
-//! it is excluded from having a fact of its own and would otherwise silence both.
-//! Wake subscriptions do not count either: one may never fire, and a muted one
-//! rouses nothing. A parent woken early by one reads a withdrawn or re-derived
-//! fact, which is much cheaper than open-ended silence. See cairn/6124 for the
-//! recovery side of the same looseness.
-//!
-//! ## Separate from provider-silence stalls
-//!
-//! [`super::child_stall`] is about a node holding no session that could do the
-//! work, and it enters on a watchdog-closed session. Nothing here looks at
-//! sessions. cairn/4751's builder held an open provider session throughout, and
-//! an open session is no evidence that orphaned work is progressing.
-//!
-//! ## Observation, never authorization
-//!
-//! Nothing here writes to the child's job, turns, sessions or runs. The resume
-//! has spent its bound, and a second mechanism starting turns from a different
-//! vantage point would be a retry loop nobody budgeted. The parent is told, and
-//! the parent decides whether to resume, replace or close.
-
 use std::collections::HashSet;
 
 use crate::models::TurnEndReason;
@@ -84,7 +9,6 @@ use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 
 use cairn_attention::push::CHILD_UNRESUMED_PUSH_PREFIX;
 
-/// The turn that was cut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Episode {
     pub(crate) turn_id: String,
@@ -94,41 +18,29 @@ pub(crate) struct Episode {
     pub(crate) sequence: i64,
     pub(crate) ended_at: i64,
     pub(crate) run_id: Option<String>,
-    /// Whether the turn is a cut turn, read with the cut-turn resume's own
-    /// predicate (`runs::queries::cut_turn_sql`), because this fact is that
-    /// resume's report.
     pub(crate) cut: bool,
 }
 
 impl Episode {
-    /// A watchdog cut whose recovery's claim was handed to the cut-turn
-    /// resume: the watchdog interrupted it, and the restart killed the
-    /// recovery that would have continued it.
     fn watchdog_cut(&self) -> bool {
         self.end_reason == TurnEndReason::WatchdogRecovery.to_string()
     }
 }
 
-/// The newest run the rows can name as evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunEvidence {
     pub(crate) id: String,
     pub(crate) status: String,
     pub(crate) exit_reason: Option<String>,
-    /// Whether the cancelled turn was bound to this run. A runless turn has only
-    /// its job's last run to point at, which is what cairn/4751's crash looked
-    /// like from the parent's side.
     pub(crate) bound: bool,
 }
 
-/// The refused launches since the episode's turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Refusals {
     pub(crate) count: i64,
     pub(crate) newest_at: Option<i64>,
 }
 
-/// One child node whose restart resume did not take, with the evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnresumedChild {
     pub(crate) issue_id: String,
@@ -137,18 +49,11 @@ pub(crate) struct UnresumedChild {
     pub(crate) episode: Episode,
     pub(crate) run: Option<RunEvidence>,
     pub(crate) refusals: Refusals,
-    /// Active resume hold identity and its live release description.
     pub(crate) resume_hold: Option<(String, String)>,
-    /// Why the restart resume gave up, from its ledger.
     pub(crate) given_up_reason: String,
 }
 
 impl UnresumedChild {
-    /// One episode is one turn, so repeated sweeps, repeated boots and later
-    /// refused launches keep this value and wake nobody. A hold has its own
-    /// passive identity, so losing it can report the orphan as actionable.
-    /// A new orphan after real recovery is a new turn. Nothing time-derived
-    /// appears here.
     pub(crate) fn fingerprint(&self) -> String {
         match &self.resume_hold {
             Some((id, _)) => format!("{}:held:{id}", self.episode.turn_id),
@@ -160,8 +65,6 @@ impl UnresumedChild {
         unresumed_push_key(&self.node_uri)
     }
 
-    /// The fact in words, as the parent reads it. `now` is a parameter so the
-    /// rendered spans can be pinned in a test.
     pub(crate) fn render(&self, now: i64) -> String {
         if let Some((_, description)) = &self.resume_hold {
             return format!(
@@ -169,9 +72,6 @@ impl UnresumedChild {
                 self.node_uri, self.issue_uri, self.turn_sentence(now),
             );
         }
-        // One line, the child's address first, so a block of several reads as a
-        // list; delivery does not yet group pushes of one kind under a shared
-        // instruction.
         let mut out = format!(
             "`{}` ({} still open): nothing is running its unfinished work. {} {}",
             self.node_uri,
@@ -250,18 +150,10 @@ impl UnresumedChild {
     }
 }
 
-/// The push key of one child node. Canonical, because the store canonicalizes
-/// the keys it writes and the withdrawal below compares against what it stored.
 fn unresumed_push_key(node_uri: &str) -> String {
     cairn_uri::canonicalize_uri_identity(&format!("{CHILD_UNRESUMED_PUSH_PREFIX}:{node_uri}"))
 }
 
-/// Every node of a child issue that is not over and could hold a stranded turn.
-///
-/// `parent_job_id IS NULL` scopes this to a child issue's own nodes. A sub-agent
-/// task is its parent node's problem, and a job's execution must be the issue's
-/// canonical one: a superseded execution can leave a job Pending indefinitely,
-/// and telling the parent about work its own re-run replaced would be false.
 const CANDIDATE_SQL: &str = concat!(
     "SELECT j.id, j.status, i.id, p.key, i.number, e.seq, j.uri_segment
        FROM jobs j
@@ -278,10 +170,6 @@ const CANDIDATE_SQL: &str = concat!(
     ", 'failed')"
 );
 
-/// The job's latest work turn, not counting a refused launch: the same reading
-/// `restart_resume_note` makes when it decides what a later launch owes the
-/// agent. Any later queued, running or started turn takes this position, and
-/// that is how the child's own recovery retires the fact.
 async fn episode_turn(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, String> {
     static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
@@ -314,7 +202,6 @@ async fn episode_turn(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, Str
     else {
         return Ok(None);
     };
-    // A turn that has not ended is not an episode, whatever else it is.
     Ok(ended_at.map(|ended_at| Episode {
         turn_id,
         end_reason,
@@ -327,17 +214,12 @@ async fn episode_turn(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, Str
     }))
 }
 
-/// Whether a job is running, or has something durable that will start it: a run,
-/// a queued message, or a wait such as an unanswered question.
 const IN_MOTION_SQL: &str = "SELECT 1 WHERE
        EXISTS (SELECT 1 FROM runs WHERE job_id = ?1 AND status IN ('starting', 'live'))
        OR EXISTS (SELECT 1 FROM queued_messages WHERE job_id = ?1 AND delivered_at IS NULL)
        OR EXISTS (SELECT 1 FROM agent_waits WHERE job_id = ?1 AND state IN ('pending', 'resolving'))
      LIMIT 1";
 
-/// A job's open sub-tasks, each with whether its latest work turn has yet to end.
-/// A task that never started has no such turn, and neither does one the restart
-/// stranded, whose latest turn has ended.
 const OPEN_TASKS_SQL: &str = "SELECT task.id,
             COALESCE((SELECT head.ended_at IS NULL FROM turns head
                        WHERE head.job_id = task.id
@@ -354,9 +236,6 @@ async fn job_in_motion(db: &LocalDb, job_id: &str) -> Result<bool, String> {
         .map_err(|error| format!("unresumed-child sweep failed to read job motion: {error}"))
 }
 
-/// Whether anything is actually moving this job, on it or on a sub-task at any
-/// depth. A task blocked on its own sub-task holds no run of its own, so the walk
-/// has to go all the way down. `parent_job_id` is a tree, so it terminates.
 async fn in_motion(db: &LocalDb, job_id: &str, claimed: &HashSet<String>) -> Result<bool, String> {
     if claimed.contains(job_id) || job_in_motion(db, job_id).await? {
         return Ok(true);
@@ -433,7 +312,6 @@ async fn refusals_since(db: &LocalDb, job_id: &str, episode: &Episode) -> Result
     .map_err(|error| format!("unresumed-child sweep failed to count refusals: {error}"))
 }
 
-/// One candidate node, before the turn evidence is read.
 struct Candidate {
     job_id: String,
     job_status: String,
@@ -442,11 +320,6 @@ struct Candidate {
     node_uri: String,
 }
 
-/// Every child node in `db` whose restart cut its turn, whose restart resume
-/// gave up, and which nothing is moving.
-///
-/// `claimed` is the set of jobs with a launch in flight, which is held in memory
-/// and so is passed in rather than read here.
 pub(crate) async fn unresumed_children(
     db: &LocalDb,
     claimed: &HashSet<String>,
@@ -477,16 +350,6 @@ pub(crate) async fn unresumed_children(
     Ok(unresumed)
 }
 
-/// Decide one candidate. The cheap disqualifiers run first, and each gate is a
-/// distinct claim:
-///
-/// 1. **The job is not over.** Its parent hears about a terminal job through the
-///    resolution path.
-/// 2. **Its latest work turn is the cut one.**
-/// 3. **The cut-turn resume gave up on that turn**, for a reason that was not
-///    permanent (its ledger says so), or a resume hold owns it, which is told
-///    passively as held.
-/// 4. **Nothing is moving it** ([`in_motion`]).
 async fn evaluate(
     db: &LocalDb,
     candidate: Candidate,
@@ -544,8 +407,6 @@ async fn evaluate(
             };
             (hold.id, description)
         });
-    // A standing resume hold owns the continuation, so the parent hears it
-    // passively as held; otherwise only the ledger's give-up is a fact.
     if given_up.is_none() && resume_hold.is_none() {
         return Ok(None);
     }
@@ -566,7 +427,6 @@ async fn evaluate(
     }))
 }
 
-/// Tell the child's watchers, and hand back the ones a wake should rouse.
 async fn tell_unresumed_watchers(
     db: &LocalDb,
     child: &UnresumedChild,
@@ -589,15 +449,6 @@ async fn tell_unresumed_watchers(
     .await
 }
 
-/// Delete every undelivered fact whose node no longer stands, and report how
-/// many went.
-///
-/// An undelivered fact whose episode ended owes nothing: the child's own turns
-/// are the record of what happened. `attention_pushes` has no retirement reason
-/// for this, and adding one means rebuilding that table, so the row is withdrawn
-/// rather than retired. A delivered row is left alone, because the parent has
-/// already read it. A standing node whose fingerprint changed needs nothing here,
-/// since the push that told it superseded the row in place.
 async fn withdraw_settled(db: &LocalDb, standing: &[UnresumedChild]) -> Result<usize, String> {
     let pending = db
         .query_all(
@@ -622,16 +473,12 @@ async fn withdraw_settled(db: &LocalDb, standing: &[UnresumedChild]) -> Result<u
     Ok(withdrawn)
 }
 
-/// What one pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct UnresumedSweep {
-    /// Each node that produced a rousing notice, with who it roused.
     pub(crate) told: Vec<(String, Vec<String>)>,
     pub(crate) withdrawn: usize,
 }
 
-/// The database half of one pass: tell, then withdraw. A notice that fails for
-/// one node is logged and does not cost the others theirs.
 pub(crate) async fn sweep_unresumed_in(
     db: &LocalDb,
     claimed: &HashSet<String>,
@@ -654,10 +501,6 @@ pub(crate) async fn sweep_unresumed_in(
     Ok(sweep)
 }
 
-/// The periodic pass. This host's private database only, the same scope as the
-/// restart resume, because a team replica's jobs are resumed by their owner's
-/// host. Each recipient is roused once, however many of its children it was
-/// told about.
 pub(crate) async fn sweep_unresumed_children(orch: &Orchestrator) -> UnresumedSweep {
     let sweep = match sweep_unresumed_in(&orch.db.local, &orch.claimed_launch_job_ids()).await {
         Ok(sweep) => sweep,
@@ -691,12 +534,6 @@ pub(crate) async fn sweep_unresumed_children(orch: &Orchestrator) -> UnresumedSw
     sweep
 }
 
-/// The body a `child-unresumed:` push renders at delivery, re-derived from the
-/// live rows.
-///
-/// The sweep withdraws a fact whose episode ended, but delivery can beat it by up
-/// to one tick, and a parent told about a node that has moved on should read that
-/// rather than spend a turn finding it out.
 pub(crate) async fn render_unresumed_push_body(
     orch: &Orchestrator,
     recipient_job_id: &str,
@@ -724,24 +561,13 @@ pub(crate) async fn render_unresumed_push_body(
     }
 }
 
-/// The shape of a job whose cut-turn resume gave up, which names who is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GivenUpShape {
-    /// A sub-agent task: its spawner.
     Task,
-    /// A child issue's own node: its parent's watchers.
     ChildNode,
-    /// A top-level node or a thread session: the operator.
     TopLevel,
 }
 
-/// Tell exactly one party that the cut-turn resume of `job_id` gave up for
-/// `reason`, chosen by the job's shape (see the module docs), on a blocking
-/// thread. What cut the turn is read from `turn_id` itself, so the words name
-/// the actual cause. `head_turn_id` is the head the give-up saw; a task is
-/// parked only while it still is. `true` when nothing is left to deliver, so
-/// the ledger records the delivery; `false` when it failed and a later pass
-/// retries.
 pub(crate) fn tell_cut_resume_given_up(
     orch: &Orchestrator,
     job_id: &str,
@@ -805,8 +631,6 @@ pub(crate) fn tell_cut_resume_given_up(
                 }
             }
         }
-        // The sweep in this module tells the parent's watchers from the
-        // ledger on its next tick, together with any sibling given up with it.
         GivenUpShape::ChildNode => {
             log::info!(
                 "child {short}'s cut-turn resume gave up on turn {turn_id}; its parent's \

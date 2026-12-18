@@ -1,29 +1,13 @@
-//! CAIRN-4609: a child that still claims to be working while holding no session
-//! that could do it must reach the node currently driving its parent, promptly,
-//! once — and the four healthy shapes that look similar from a distance must not.
-//!
-//! The fixtures are CAIRN-4602's own rows. Its builder's five sessions, their
-//! terminal reasons, and the instants they closed at are transcribed literally
-//! from the incident, so the states under test are states that actually happened
-//! rather than states that seemed plausible afterwards. That matters most for
-//! the cases where the answer is "do not fire": the incident's own final state
-//! is one of them.
-
 use super::child_stall::*;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The session terminal reason watchdog recovery writes. Spelled out here rather
-/// than imported so a rename of the constant has to face this test.
 const REASON: &str = "provider_silence_already_terminal_reconciled";
 
-// CAIRN-4602's builder, transcribed. Sessions 1-3 died to provider silence;
-// sessions 4 and 5 were minted and left open; the job failed as 5 was created.
 const DEATH_1: i64 = 1_787_617_320;
 const DEATH_2: i64 = 1_787_678_730;
 const DEATH_3: i64 = 1_787_691_963;
 const SESSION_4_BORN: i64 = 1_787_696_874;
 const SESSION_5_BORN: i64 = 1_787_697_655;
-/// A few minutes after the last thing that happened in the incident.
 const NOW: i64 = 1_787_700_000;
 
 const CHILD_ISSUE: &str = "cairn://p/proj/2";
@@ -33,12 +17,6 @@ async fn migrated_db() -> LocalDb {
     cairn_core_base::storage::migrated_test_db("child-stall.db").await
 }
 
-/// A parent issue with one live coordinator, and a child issue with one node
-/// that has no sessions yet.
-///
-/// Every fixture below differs from this only in the child node's job status and
-/// its session history — which is the point, since telling those apart is the
-/// whole of what the predicate does.
 async fn seed(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -68,7 +46,6 @@ async fn seed(db: &LocalDb) {
     .unwrap();
 }
 
-/// Add one session to the child node.
 async fn add_session(
     db: &LocalDb,
     id: &str,
@@ -95,12 +72,6 @@ async fn add_session(
     .unwrap();
 }
 
-/// Record that `id` was rotated out in favour of `successor`.
-///
-/// A separate step from [`add_session`] because `sessions.replaced_by_id` is a
-/// foreign key back into `sessions`: a chain can only ever be linked backwards,
-/// once the successor exists. Which is also why a real rotation leaves a window
-/// where the predecessor is open and unreplaced.
 async fn replaced_by(db: &LocalDb, id: &str, successor: &str) {
     db.execute(
         "UPDATE sessions SET replaced_by_id = ?1 WHERE id = ?2",
@@ -119,8 +90,6 @@ async fn set_child_job(db: &LocalDb, status: &str, current_session: Option<&str>
     .unwrap();
 }
 
-/// The incident's first shape: three recovery deaths, the last of them still the
-/// node's current session, and a job that goes on reading as running.
 async fn seed_shape_a(db: &LocalDb) {
     seed(db).await;
     add_session(db, "s1", 1, "closed", Some(REASON), 1, Some(DEATH_1)).await;
@@ -149,8 +118,6 @@ async fn seed_shape_a(db: &LocalDb) {
     set_child_job(db, "running", Some("s3")).await;
 }
 
-/// The incident's final shape: the same three deaths, then two sessions that
-/// were minted, left `open` with no terminal reason, and outlived the job.
 async fn seed_shape_b(db: &LocalDb) {
     seed_shape_a(db).await;
     add_session(db, "s4", 4, "open", None, SESSION_4_BORN, None).await;
@@ -160,9 +127,6 @@ async fn seed_shape_b(db: &LocalDb) {
     set_child_job(db, "failed", Some("s5")).await;
 }
 
-/// Observe the stall and tell its watchers, as one sweep tick would. Returns the
-/// recipients this tick actually roused, so an empty vector is the dedupe
-/// holding.
 async fn notify(db: &LocalDb) -> Vec<String> {
     let stalled = stalled_children(db, NOW).await.unwrap();
     tell_watchers(db, &stalled[0]).await.unwrap()
@@ -186,19 +150,10 @@ async fn undelivered_pushes(db: &LocalDb) -> Vec<(String, String, String, String
     .unwrap()
 }
 
-// ---------------------------------------------------------------------------
-// The viability predicate, on its own
-// ---------------------------------------------------------------------------
-
 #[test]
 fn a_terminal_or_absent_session_leaves_the_node_with_nothing() {
     assert_eq!(classify(None), Some(StallCause::NoSurvivingSession));
 }
-
-// ---------------------------------------------------------------------------
-// Acceptance 1 and 5 — the seventeen-hour shape reaches the parent, saying what
-// happened
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_child_whose_recovery_terminalized_its_session_reaches_the_parent_driver() {
@@ -230,22 +185,6 @@ async fn a_child_whose_recovery_terminalized_its_session_reaches_the_parent_driv
     );
 }
 
-// ---------------------------------------------------------------------------
-// The side-channel correction — the hard-failure shape, and telling the two apart
-// ---------------------------------------------------------------------------
-
-/// CAIRN-4602's final state, and the boundary of this fact.
-///
-/// The job hard-failed while two of its sessions still read `open` with NULL
-/// terminal reasons. That is a genuine bookkeeping lie (CAIRN-4613), and the
-/// viability predicate is built so it cannot be mistaken for health — but the
-/// node is over, and a node that is over is reported by its own resolution. The
-/// alternative is worse than silence: the newest thing that happened to this job
-/// is its own failure, and firing here would name a recovery death from hours
-/// earlier as the cause of a death it did not cause.
-///
-/// The same reasoning is what stops a child that recovered months ago from being
-/// relabelled the day it finally fails.
 #[tokio::test]
 async fn a_child_that_hard_failed_is_left_to_its_own_resolution() {
     let db = migrated_db().await;
@@ -254,10 +193,6 @@ async fn a_child_that_hard_failed_is_left_to_its_own_resolution() {
     assert!(stalled_children(&db, NOW).await.unwrap().is_empty());
 }
 
-/// The other half of the same boundary, without the hard failure: a node that
-/// lost a session, got a healthy one, and is working again is not stalled — and
-/// once that healthy session ends for some unrelated reason, the old recovery
-/// death must not be resurrected as its explanation.
 #[tokio::test]
 async fn a_recovered_child_is_not_relabelled_by_its_old_recovery_death() {
     let db = migrated_db().await;
@@ -271,7 +206,6 @@ async fn a_recovered_child_is_not_relabelled_by_its_old_recovery_death() {
         "recovery worked; the deaths behind it are history"
     );
 
-    // Much later, that healthy session ends for a reason of its own.
     db.execute(
         "UPDATE sessions SET status='closed', terminal_reason='node_removed', closed_at=?1
           WHERE id='s4'",
@@ -286,11 +220,6 @@ async fn a_recovered_child_is_not_relabelled_by_its_old_recovery_death() {
     );
 }
 
-/// Recovery does not only fail — it also DECLINES, on purpose, when the job has
-/// something that will resume it (`watchdog_recovery::has_pending_resume_trigger`,
-/// which this asks rather than re-implements). Such a node is session-less by
-/// design, and telling its parent that recovery had exhausted its attempts would
-/// be false twice over.
 #[tokio::test]
 async fn a_child_waiting_on_its_own_pending_work_is_not_stalled() {
     let db = migrated_db().await;
@@ -320,9 +249,6 @@ async fn a_child_waiting_on_its_own_pending_work_is_not_stalled() {
     );
 }
 
-/// The way an open row lies that this fact DOES fire on: the node's pointer is
-/// left on a session something else has already replaced, and the replacement
-/// died to provider silence during that pointer's life.
 #[tokio::test]
 async fn a_current_session_that_was_already_replaced_is_not_viable() {
     let db = migrated_db().await;
@@ -341,12 +267,6 @@ async fn a_current_session_that_was_already_replaced_is_not_viable() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Acceptance 2 — more deaths update the same condition, and never unbounded
-// ---------------------------------------------------------------------------
-
-/// The sweep re-observes a stall on every tick for as long as it lasts. What the
-/// parent must see is one notice per change, not one per tick.
 #[tokio::test]
 async fn repeated_deaths_update_one_notice_instead_of_accumulating_wakes() {
     let db = migrated_db().await;
@@ -361,7 +281,6 @@ async fn repeated_deaths_update_one_notice_instead_of_accumulating_wakes() {
     );
     assert!(notify(&db).await.is_empty());
 
-    // The second short-lived successor dies.
     add_session(
         &db,
         "s2",
@@ -380,7 +299,6 @@ async fn repeated_deaths_update_one_notice_instead_of_accumulating_wakes() {
         "a new death is new information and updates the condition"
     );
 
-    // And the third.
     add_session(
         &db,
         "s3",
@@ -404,8 +322,6 @@ async fn repeated_deaths_update_one_notice_instead_of_accumulating_wakes() {
     assert_eq!(pushes[0].3, "no-surviving-session:3:1787691963");
 }
 
-/// Observation, never authorization. The parent is told; nothing here reaches
-/// for the child's own lifecycle.
 #[tokio::test]
 async fn telling_the_parent_does_not_touch_the_child() {
     let db = migrated_db().await;
@@ -438,14 +354,6 @@ async fn telling_the_parent_does_not_touch_the_child() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Acceptance 3 — the healthy shapes that look similar from a distance
-// ---------------------------------------------------------------------------
-
-/// The four quiet-but-fine shapes. Each has been silent for as long as the
-/// incident's worst gap; none of them has lost a session, which is the whole
-/// difference and the reason the predicate is built on lifecycle evidence rather
-/// than on elapsed silence.
 #[tokio::test]
 async fn healthy_quiet_nodes_do_not_trigger() {
     for (label, job_status, session) in [
@@ -468,9 +376,6 @@ async fn healthy_quiet_nodes_do_not_trigger() {
     }
 }
 
-/// Recovery is allowed to work. A death inside the grace window is an ordinary
-/// provider-silence recovery in progress, and reporting those would make the
-/// fact mean nothing.
 #[tokio::test]
 async fn a_death_inside_the_recovery_grace_window_is_left_alone() {
     let db = migrated_db().await;
@@ -486,8 +391,6 @@ async fn a_death_inside_the_recovery_grace_window_is_left_alone() {
     );
 }
 
-/// A session closed for a reason that is not a recovery death is not evidence of
-/// one. Closing an issue closes its sessions, and that must not read as a stall.
 #[tokio::test]
 async fn an_ordinarily_closed_session_is_not_a_recovery_death() {
     let db = migrated_db().await;
@@ -507,7 +410,6 @@ async fn an_ordinarily_closed_session_is_not_a_recovery_death() {
     assert!(stalled_children(&db, NOW).await.unwrap().is_empty());
 }
 
-/// A resolved child needs no rescuing, whatever its sessions look like.
 #[tokio::test]
 async fn a_child_whose_issue_has_resolved_is_not_reported() {
     let db = migrated_db().await;
@@ -519,8 +421,6 @@ async fn a_child_whose_issue_has_resolved_is_not_reported() {
     assert!(stalled_children(&db, NOW).await.unwrap().is_empty());
 }
 
-/// An issue with no parent has no parent driver to tell. Its stall is the
-/// operator's to see on the issue itself.
 #[tokio::test]
 async fn a_root_issue_has_no_parent_to_wake() {
     let db = migrated_db().await;
@@ -535,9 +435,6 @@ async fn a_root_issue_has_no_parent_to_wake() {
     assert!(stalled_children(&db, NOW).await.unwrap().is_empty());
 }
 
-/// A sub-agent task that loses its session is its parent NODE's problem, felt as
-/// a task that never returns. Routing it to the grandparent issue's coordinator
-/// would address it to someone with no standing to act on it.
 #[tokio::test]
 async fn a_sub_agent_task_is_not_routed_to_the_grandparent() {
     let db = migrated_db().await;
@@ -555,13 +452,6 @@ async fn a_sub_agent_task_is_not_routed_to_the_grandparent() {
     assert!(stalled_children(&db, NOW).await.unwrap().is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// Acceptance 4 — parent succession
-// ---------------------------------------------------------------------------
-
-/// The CAIRN-3293 invariant, on this fact: the recipient is the node currently
-/// driving the parent issue, derived live, never a snapshot of whoever drove it
-/// when the child was filed.
 #[tokio::test]
 async fn the_notice_follows_the_parent_issues_current_coordinator() {
     let db = migrated_db().await;
@@ -588,16 +478,11 @@ async fn the_notice_follows_the_parent_issues_current_coordinator() {
     );
 }
 
-/// A node cannot act on its own death, and a sibling on the same issue is no
-/// better placed. The child's own jobs are excluded from its watchers.
 #[tokio::test]
 async fn the_childs_own_nodes_are_never_told_about_the_child() {
     let db = migrated_db().await;
     seed_shape_a(&db).await;
 
-    // Detected first: a subscription of the child's own is itself a pending
-    // resume trigger, so adding it before detection would exclude the child for
-    // an unrelated reason and prove nothing about the recipient set.
     let stalled = stalled_children(&db, NOW).await.unwrap();
     db.execute_script(
         "INSERT INTO wake_subscriptions(id,job_id,source_kind,source_ref,state,created_by,

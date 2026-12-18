@@ -1,13 +1,3 @@
-//! A child whose restart-cut turn the restart resume gave up on must reach the
-//! node driving its parent exactly once per episode, and the shapes that look
-//! similar from a distance (a resume that took, a resume still owed, a job about
-//! to resume itself, a node that is over) must not.
-//!
-//! These seed the row shape directly: every cut turn [`add_turn`] seeds carries
-//! the ledger's non-permanent give-up unless a test removes it. The path
-//! through the real reconcile, resume and give-up is pinned in
-//! `runs::restart_resume_tests`.
-
 use std::collections::HashSet;
 
 use super::child_stall::stalled_children;
@@ -27,10 +17,6 @@ async fn migrated_db() -> LocalDb {
     cairn_core_base::storage::migrated_test_db("child-unresumed.db").await
 }
 
-/// A parent issue with one live coordinator, and a child issue with one node
-/// holding an open session and no turns yet, plus the `review` task the standard
-/// recipe creates up front, `pending` with no turns. Both are the specimen's: the
-/// open session and the waiting review must neither enable nor suppress this fact.
 async fn seed(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -70,8 +56,6 @@ async fn seed(db: &LocalDb) {
     .unwrap();
 }
 
-/// One turn of `job`. `seq` is both its position and, offset from just before the
-/// boot, when it was created, so later seqs read as later turns.
 struct Turn<'a> {
     id: &'a str,
     job: &'a str,
@@ -112,7 +96,6 @@ async fn add_turn(db: &LocalDb, turn: Turn<'_>) {
     }
 }
 
-/// The restart resume's give-up on cut turn `turn`, as its ledger records it.
 async fn give_up(db: &LocalDb, turn: &str, job: &str, session: &str, permanent: bool) {
     db.execute(
         "INSERT OR IGNORE INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
@@ -143,7 +126,6 @@ async fn give_up(db: &LocalDb, turn: &str, job: &str, session: &str, permanent: 
     )
     .await
     .unwrap();
-    // Recovery folds the ledger row; the event above is its audit half.
     db.execute(
         "INSERT INTO cut_resume_ledger
             (source_event_id, turn_id, created_at, timestamp, sequence, source_rowid,
@@ -157,7 +139,6 @@ async fn give_up(db: &LocalDb, turn: &str, job: &str, session: &str, permanent: 
     .unwrap();
 }
 
-/// Take back the give-up on `turn`: the resume is still owed.
 async fn ungive_up(db: &LocalDb, turn: &str) {
     db.execute(
         "DELETE FROM cut_resume_ledger WHERE turn_id = ?1 AND kind = 'give_up'",
@@ -173,8 +154,6 @@ async fn ungive_up(db: &LocalDb, turn: &str) {
     .unwrap();
 }
 
-/// The specimen's turn: queued, runless, cancelled by the restart before it
-/// started.
 async fn orphan(db: &LocalDb, id: &str, seq: i64, ended_at: i64) {
     add_turn(
         db,
@@ -194,7 +173,6 @@ async fn orphan(db: &LocalDb, id: &str, seq: i64, ended_at: i64) {
     .await;
 }
 
-/// A launch the funnel refused after minting its turn.
 async fn refused(db: &LocalDb, id: &str, seq: i64) {
     add_turn(
         db,
@@ -214,7 +192,6 @@ async fn refused(db: &LocalDb, id: &str, seq: i64) {
     .await;
 }
 
-/// A later turn in `state`, which is the child having moved on.
 async fn later_turn(db: &LocalDb, id: &str, seq: i64, state: &str, started: bool) {
     add_turn(
         db,
@@ -247,8 +224,6 @@ async fn standing(db: &LocalDb) -> Vec<UnresumedChild> {
     unresumed_children(db, &HashSet::new()).await.unwrap()
 }
 
-/// `(recipient, key, content_ref, fingerprint, wake)` of every row, delivered or
-/// not.
 async fn pushes(db: &LocalDb) -> Vec<(String, String, String, String, String)> {
     db.query_all(
         "SELECT recipient, key, content_ref, fingerprint, wake FROM attention_pushes
@@ -305,13 +280,6 @@ async fn mark_delivered(db: &LocalDb) {
     .unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// The fact itself
-// ---------------------------------------------------------------------------
-
-/// A refusal before minting leaves only a log line. The head turn is still the
-/// orphan, which is exactly what the predicate reads, so this is told like any
-/// other, and says plainly that no resume turn exists.
 #[tokio::test]
 async fn a_refusal_before_minting_is_told_from_the_head_turn_alone() {
     let db = migrated_db().await;
@@ -331,9 +299,6 @@ async fn a_refusal_before_minting_is_told_from_the_head_turn_alone() {
     );
 }
 
-/// A refused launch does not hide the restart that preceded it. The refusals are
-/// counted as evidence and change nothing about whose episode this is, so a later
-/// refusal cannot re-wake a parent that has already heard.
 #[tokio::test]
 async fn refused_launches_are_evidence_and_never_a_new_episode() {
     let db = migrated_db().await;
@@ -353,7 +318,6 @@ async fn refused_launches_are_evidence_and_never_a_new_episode() {
     assert_eq!(pushes(&db).await.len(), 1);
 }
 
-/// A refused launch from before the episode is no evidence about its resume.
 #[tokio::test]
 async fn a_refusal_older_than_the_episode_is_not_counted() {
     let db = migrated_db().await;
@@ -365,8 +329,6 @@ async fn a_refusal_older_than_the_episode_is_not_counted() {
     assert_eq!(child.refusals.count, 0);
 }
 
-/// The same end reason covers a turn that was running, and that one's parent needs
-/// to know the outcome of its last call is in doubt.
 #[tokio::test]
 async fn a_started_host_restart_turn_says_it_was_interrupted_mid_flight() {
     let db = migrated_db().await;
@@ -403,8 +365,6 @@ async fn a_started_host_restart_turn_says_it_was_interrupted_mid_flight() {
     );
 }
 
-/// The specimen's run crashed while its runless successor waited. The turn cannot
-/// name that run as its own, but the parent should still see it.
 #[tokio::test]
 async fn a_runless_turn_points_at_the_nodes_last_run() {
     let db = migrated_db().await;
@@ -426,9 +386,6 @@ async fn a_runless_turn_points_at_the_nodes_last_run() {
     );
 }
 
-/// Two nodes on one child issue are two episodes. Sharing a key would make each
-/// tick's push overwrite the other's fingerprint, and the parent would be woken
-/// every thirty seconds for as long as both stood.
 #[tokio::test]
 async fn two_nodes_on_one_issue_are_told_once_each_and_never_flap() {
     let db = migrated_db().await;
@@ -487,10 +444,6 @@ async fn two_nodes_on_one_issue_are_told_once_each_and_never_flap() {
     assert_eq!(pushes(&db).await.len(), 2);
 }
 
-/// A child given up after its siblings were told is new information, so it is
-/// its own fact and rouses the parent once more; the siblings the parent has
-/// already read stay quiet. Each child keeps its own key, so a parent's mute
-/// of one child applies to that child alone.
 #[tokio::test]
 async fn a_child_given_up_later_is_its_own_notice_and_the_earlier_ones_stay_quiet() {
     let db = migrated_db().await;
@@ -548,12 +501,6 @@ async fn a_child_given_up_later_is_its_own_notice_and_the_earlier_ones_stay_quie
     assert_eq!(pushes(&db).await.len(), 3);
 }
 
-// ---------------------------------------------------------------------------
-// Retirement
-// ---------------------------------------------------------------------------
-
-/// The resume took: a later turn holds the head. Nothing is told, and that holds
-/// for each state a turn can be in on its way there.
 #[tokio::test]
 async fn a_later_turn_means_nothing_is_owed() {
     for (state, started) in [("pending", false), ("running", true), ("complete", true)] {
@@ -567,7 +514,6 @@ async fn a_later_turn_means_nothing_is_owed() {
     }
 }
 
-/// A successful child turn retires an undelivered fact.
 #[tokio::test]
 async fn a_later_turn_withdraws_an_undelivered_fact() {
     let db = migrated_db().await;
@@ -584,7 +530,6 @@ async fn a_later_turn_withdraws_an_undelivered_fact() {
     assert!(pushes(&db).await.is_empty());
 }
 
-/// So does terminal resolution of the job or of its issue.
 #[tokio::test]
 async fn terminal_resolution_withdraws_an_undelivered_fact() {
     for resolve in [
@@ -607,9 +552,6 @@ async fn terminal_resolution_withdraws_an_undelivered_fact() {
     }
 }
 
-/// A delivered row is the record of what the parent read, so it is never deleted,
-/// and it is what keeps an unchanged episode from waking anyone again. A new orphan
-/// after a real recovery is a new turn and a new wake.
 #[tokio::test]
 async fn a_delivered_fact_is_kept_and_only_a_new_episode_wakes_again() {
     let db = migrated_db().await;
@@ -633,13 +575,6 @@ async fn a_delivered_fact_is_kept_and_only_a_new_episode_wakes_again() {
     assert!(rows.iter().any(|row| row.3 == "turn-e2"), "{rows:?}");
 }
 
-// ---------------------------------------------------------------------------
-// Shapes that must not fire
-// ---------------------------------------------------------------------------
-
-/// Saying a resume did not take is false while the resume is still owed: only
-/// the ledger's give-up makes this fact, and a permanent one (the operator
-/// closed the thread, the job was cancelled) tells nobody.
 #[tokio::test]
 async fn only_a_given_up_resume_is_told_and_a_permanent_one_tells_nobody() {
     let db = migrated_db().await;
@@ -684,8 +619,6 @@ async fn a_message_or_a_wait_on_the_node_holds_the_fact_back() {
     assert_eq!(standing(&db).await.len(), 1);
 }
 
-/// A subscription may never fire and a muted one rouses nothing, so neither is
-/// grounds for open-ended silence.
 #[tokio::test]
 async fn a_wake_subscription_does_not_hold_the_fact_back() {
     for state in ["active", "muted"] {
@@ -705,8 +638,6 @@ async fn a_wake_subscription_does_not_hold_the_fact_back() {
     }
 }
 
-/// A sub-task in motion is real work the node is waiting on, whichever way it is
-/// moving, and the fact would be false.
 #[tokio::test]
 async fn a_sub_task_in_motion_holds_the_fact_back() {
     let db = migrated_db().await;
@@ -757,8 +688,6 @@ async fn a_sub_task_in_motion_holds_the_fact_back() {
     assert!(standing(&db).await.is_empty(), "a turn that has not ended");
 }
 
-/// A task blocked on its own sub-task holds no run, so the walk has to reach the
-/// one that does.
 #[tokio::test]
 async fn a_nested_task_in_motion_holds_the_fact_back() {
     let db = migrated_db().await;
@@ -780,9 +709,6 @@ async fn a_nested_task_in_motion_holds_the_fact_back() {
     assert!(standing(&db).await.is_empty());
 }
 
-/// A shared cause can refuse both the node's resume and its task's. The task is
-/// excluded from having a fact of its own, so if it held the node's fact back
-/// nobody would hear about either.
 #[tokio::test]
 async fn a_sub_task_the_restart_stranded_does_not_hold_the_fact_back() {
     let db = migrated_db().await;
@@ -844,8 +770,6 @@ async fn a_top_level_issue_has_no_parent_to_tell() {
     assert!(standing(&db).await.is_empty());
 }
 
-/// A sub-agent task is its parent node's problem, and routing it to the
-/// grandparent issue's coordinator would address someone with no standing.
 #[tokio::test]
 async fn a_sub_agent_task_is_not_a_child_node() {
     let db = migrated_db().await;
@@ -880,8 +804,6 @@ async fn a_sub_agent_task_is_not_a_child_node() {
     assert!(standing(&db).await.is_empty());
 }
 
-/// A re-run of the child issue replaced this work, and its old job can sit Pending
-/// indefinitely. Telling the parent it needs attention would be false.
 #[tokio::test]
 async fn a_superseded_execution_is_not_reported() {
     let db = migrated_db().await;
@@ -897,7 +819,6 @@ async fn a_superseded_execution_is_not_reported() {
     assert!(standing(&db).await.is_empty());
 }
 
-/// Any other reason a turn ended is not this fact's.
 #[tokio::test]
 async fn a_turn_ended_some_other_way_is_not_an_episode() {
     let db = migrated_db().await;
@@ -922,12 +843,6 @@ async fn a_turn_ended_some_other_way_is_not_an_episode() {
     assert!(standing(&db).await.is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// Recipients
-// ---------------------------------------------------------------------------
-
-/// A parent that muted the child still gets the fact, but as a passive ride-along
-/// that rouses nobody.
 #[tokio::test]
 async fn a_parent_that_muted_the_child_gets_a_passive_ride_along() {
     let db = migrated_db().await;
@@ -948,8 +863,6 @@ async fn a_parent_that_muted_the_child_gets_a_passive_ride_along() {
     assert_eq!(rows[0].4, "passive");
 }
 
-/// The CAIRN-3293 invariant, on this fact: the recipient is the node currently
-/// driving the parent issue, derived live.
 #[tokio::test]
 async fn the_fact_follows_the_parent_issues_current_coordinator() {
     let db = migrated_db().await;
@@ -972,13 +885,6 @@ async fn the_fact_follows_the_parent_issues_current_coordinator() {
     assert_eq!(sweep(&db).await, vec!["parent-job-2".to_string()]);
 }
 
-// ---------------------------------------------------------------------------
-// Separation from provider-silence stalls
-// ---------------------------------------------------------------------------
-
-/// Neither fact is the other's. A recovery-death stall with no restart-cancelled
-/// head is not a candidate here, the specimen is not a stall, and the two keep
-/// their own rows when a node happens to be both.
 #[tokio::test]
 async fn this_fact_and_the_stalled_child_fact_do_not_cross() {
     const REASON: &str = "provider_silence_already_terminal_reconciled";
@@ -988,12 +894,9 @@ async fn this_fact_and_the_stalled_child_fact_do_not_cross() {
          UPDATE jobs SET current_session_id = 'dead' WHERE id = 'child-job';"
     );
 
-    // The stalled-child fact reads a pending review task as a resume trigger, which
-    // would make every assertion about it here vacuous (cairn/6124).
     let without_review = "DELETE FROM sessions WHERE id = 'review-session';
                           DELETE FROM jobs WHERE id = 'review-job';";
 
-    // A stall alone: a stalled-child candidate, and not one here.
     let db = migrated_db().await;
     seed(&db).await;
     db.execute_script(without_review).await.unwrap();
@@ -1001,7 +904,6 @@ async fn this_fact_and_the_stalled_child_fact_do_not_cross() {
     assert_eq!(stalled_children(&db, NOW).await.unwrap().len(), 1);
     assert!(standing(&db).await.is_empty());
 
-    // The specimen alone: the reverse, open session and all.
     let db = migrated_db().await;
     seed(&db).await;
     db.execute_script(without_review).await.unwrap();
@@ -1009,7 +911,6 @@ async fn this_fact_and_the_stalled_child_fact_do_not_cross() {
     assert!(stalled_children(&db, NOW).await.unwrap().is_empty());
     assert_eq!(standing(&db).await.len(), 1);
 
-    // Both at once: two facts, two rows, neither overwriting the other.
     db.execute_script(&recovery_death).await.unwrap();
     let stalled = stalled_children(&db, NOW).await.unwrap();
     assert_eq!(stalled.len(), 1);

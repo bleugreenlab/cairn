@@ -1,23 +1,3 @@
-//! The dead-air sweep (tenet 1548): the periodic half of a recipe node's
-//! missing-handoff follow-up, judged from durable rows at `now`.
-//!
-//! Each tick reads every recipe node resting idle after a work turn
-//! ([`crate::execution::dead_air::candidates`]), skips the paused ones and
-//! those that owe nothing, and then:
-//!
-//! - a node not yet marked idle without handoff is settled again exactly as a
-//!   turn end would settle it ([`handoff_followup::settle_from_sweep`]): its
-//!   first steer (woken at Queue urgency, since no idle flush follows), a
-//!   re-steer, or the mark and its one parent notice;
-//! - a marked node climbs the backoff ladder while its seat is held: each
-//!   escalation re-pushes `child-unhanded:{node}` under a new fingerprint, and
-//!   at the operator threshold one `child_dead_air` notification opens.
-//!
-//! Every rung that acts records one `dead_air_rung` runner event, keyed by job,
-//! rung, step and anchor, which is what the dead-air metrics count. A
-//! notification whose silence no longer stands (the node turned, handed off,
-//! was paused, or lost its seat) is closed by the same tick.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -30,16 +10,12 @@ use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// A gated node's logical head, cached by the latest work turn it was read
-/// after: the head moves when the node commits, which happens inside a turn,
-/// so a node resting at the same turn is not re-read every tick.
+// WHY: A gated head can move inside a work turn, so the resting turn bounds cache reuse.
 static HEADS: LazyLock<Mutex<HashMap<String, HeadAtTurn>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The latest work turn a head was read after, and the head read.
 type HeadAtTurn = (String, Option<String>);
 
-/// What one tick decided about one node, before acting on it.
 #[derive(Debug)]
 enum Decision {
     Settle(Candidate, &'static str),
@@ -51,8 +27,6 @@ enum Decision {
     },
 }
 
-/// The periodic pass, after this process's restart resume has had its chance.
-/// Returns how many rungs acted.
 pub(crate) fn sweep_dead_air(orch: &Orchestrator) -> usize {
     if !orch.restart_resume_boot_pass_over() {
         return 0;
@@ -60,7 +34,6 @@ pub(crate) fn sweep_dead_air(orch: &Orchestrator) -> usize {
     sweep_dead_air_at(orch, chrono::Utc::now().timestamp())
 }
 
-/// [`sweep_dead_air`] at `now`, without the boot gate.
 pub(crate) fn sweep_dead_air_at(orch: &Orchestrator, now: i64) -> usize {
     let dbs = {
         let orch = orch.clone();
@@ -112,13 +85,6 @@ fn sweep_db(orch: &Orchestrator, db: &LocalDb, now: i64) -> usize {
     acted
 }
 
-/// Every idle watcher holding a dead-air reminder it has not been delivered,
-/// at wake level. A reminder is pushed before its step is claimed and woken
-/// after, so a tick that dies or fails anywhere between leaves the push
-/// standing with nobody roused, and the claimed step is never fired again.
-/// The wake owed is the stored push itself, so each tick re-derives it from
-/// those rows rather than from the escalation counter. A woken watcher's turn
-/// drains the push, which ends the obligation.
 const OWED_REMINDER_WAKES_SQL: &str = "SELECT DISTINCT p.recipient
        FROM attention_pushes p
        JOIN jobs j ON j.id = p.recipient
@@ -127,8 +93,6 @@ const OWED_REMINDER_WAKES_SQL: &str = "SELECT DISTINCT p.recipient
         AND j.head_turn = 'idle'
         AND j.status NOT IN ('failed', 'cancelled', 'complete')";
 
-/// Rouse every watcher [`OWED_REMINDER_WAKES_SQL`] finds. Returns the ones
-/// whose wake was accepted.
 pub(crate) fn reconcile_reminder_wakes(orch: &Orchestrator, db: &LocalDb) -> Vec<String> {
     let owed = cairn_core_base::storage::run_db_blocking(move || async move {
         db.query_all(OWED_REMINDER_WAKES_SQL, (), |row| row.text(0))
@@ -162,8 +126,6 @@ pub(crate) fn reconcile_reminder_wakes(orch: &Orchestrator, db: &LocalDb) -> Vec
     woken
 }
 
-/// Read every candidate in `db` and decide what each is owed. Also returns
-/// the operator entries whose silence still stands.
 async fn decide(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -265,7 +227,6 @@ async fn decide(
     Ok((decisions, standing))
 }
 
-/// A gated node's logical head, read once per latest work turn.
 async fn logical_head(orch: &Orchestrator, candidate: &Candidate) -> Option<String> {
     if let Some((turn, head)) = HEADS
         .lock()
@@ -288,8 +249,6 @@ async fn logical_head(orch: &Orchestrator, candidate: &Candidate) -> Option<Stri
     head
 }
 
-/// The fingerprint of the first `child-unhanded:` push about this node: the
-/// turn it was marked on.
 async fn first_unhanded_fingerprint(
     conn: &cairn_core_base::storage::TrackedConnection,
     node_uri: &str,
@@ -306,7 +265,6 @@ async fn first_unhanded_fingerprint(
         .flatten())
 }
 
-/// Re-run the turn end's settlement for a node not yet marked.
 fn settle(orch: &Orchestrator, candidate: &Candidate, owed: &str, now: i64) -> usize {
     let short = &candidate.job_id[..candidate.job_id.len().min(8)];
     let settled = match handoff_followup::settle_from_sweep(orch, &candidate.job_id) {
@@ -373,8 +331,6 @@ fn nudges_of(orch: &Orchestrator, job_id: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// One ladder step for a marked node: store a moved anchor, fire the due
-/// escalation, tell the operator.
 fn climb(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -385,10 +341,7 @@ fn climb(
     now: i64,
 ) -> usize {
     let mut acted = 0;
-    // The reminder is pushed before its step is claimed. The push is keyed on
-    // its fingerprint (step and anchor), so a tick that dies between the two
-    // or whose claim fails re-pushes nothing next time and claims then: a
-    // claimed step has always been pushed.
+    // WHY: Persist the reminder before claiming its step so a crash cannot lose the notice.
     let pushed = match step.escalate {
         Some(k) => {
             let (child, marked) = (candidate.clone(), marked_turn.to_string());
@@ -439,9 +392,6 @@ fn climb(
     };
     match (claimed, pushed) {
         (Ok(true), Some((k, fresh))) => {
-            // Only this tick's fresh pushes are woken here. A replayed push,
-            // or a wake lost after the claim, is owed by the reconcile every
-            // tick ends with (`reconcile_reminder_wakes`).
             log::info!(
                 "dead air: {} still idle without handoff; reminder {} to {} watcher(s)",
                 candidate.node_uri,
@@ -495,8 +445,6 @@ fn climb(
     acted
 }
 
-/// Close every open dead-air entry in `db` whose silence is not in
-/// `standing`.
 fn close_lapsed(db: &LocalDb, standing: &HashSet<String>, now: i64) {
     let standing = standing.clone();
     let closed = cairn_core_base::storage::run_db_blocking(move || async move {
@@ -519,8 +467,6 @@ fn close_lapsed(db: &LocalDb, standing: &HashSet<String>, now: i64) {
         db.write(move |conn| {
             let lapsed = lapsed.clone();
             Box::pin(async move {
-                // By the silence's own id: a job's newer silence, opened by
-                // this very tick, stays open.
                 for source in &lapsed {
                     let _ = cairn_db::stored_status::notifications::child_dead_air_lapsed(
                         conn, source, now,
@@ -538,7 +484,6 @@ fn close_lapsed(db: &LocalDb, standing: &HashSet<String>, now: i64) {
     }
 }
 
-/// Record one rung that acted, once per job, rung, step and anchor.
 fn record(
     orch: &Orchestrator,
     candidate: &Candidate,

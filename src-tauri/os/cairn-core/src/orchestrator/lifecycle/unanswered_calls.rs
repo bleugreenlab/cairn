@@ -1,24 +1,3 @@
-//! Answering the tool calls an interrupted turn left open.
-//!
-//! A turn can end while the model still owes itself results: an operator stopped
-//! it, or the host died under it. The turn's assistant events are the durable
-//! record of every call it made and its `tool_result` events of every answer, so
-//! the calls still owed are read from the transcript rather than from a table of
-//! in-flight work. Each is answered with a synthetic `tool_result` carrying
-//! `{"synthetic":true,"reason":...}` in `raw`.
-//!
-//! The causes differ in what they may claim. A stop happens beside a live
-//! carrier, so it answers run and write calls and waits, bounded, for a write
-//! still applying items. After a restart no carrier exists, so every open call is
-//! answered at once, and the answer states what is known about the call's effect
-//! in `raw.effect`. When the agent process alone ends (a kill, a crash, a reap)
-//! the host lives on: every write it was serving is asked to stop at its next
-//! boundary and waited for, bounded, so its ledger row then says exactly
-//! whether it took effect, and every open call is answered from that. A call an
-//! active `agent_waits` row speaks for is left to `durable_suspend::reconcile`,
-//! and a call any answer already closed is skipped, which is what keeps each
-//! call answered once.
-
 use crate::agent_process::stream::TranscriptEvent;
 use crate::callback::write_replay;
 use crate::orchestrator::Orchestrator;
@@ -32,47 +11,28 @@ use cairn_core_base::storage::{run_db_blocking, DbResult, LocalDb, RowExt};
 use cairn_session::agent_process::stream::{ToolUseInfo, TranscriptJson};
 use std::collections::{HashMap, HashSet};
 
-/// Why a turn's open calls are being answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InterruptCause {
-    /// An operator stopped the turn while its host stayed alive.
     UserStop,
-    /// The host serving the turn died; the boot sweep settled it.
     HostRestart,
     RunnerOutage(crate::runs::outage::RunnerOutage),
-    /// The agent process serving the turn ended while its host lived, for the
-    /// run's `exit_reason`: a kill (watchdog recovery, a stop, a provider
-    /// change), a crash, or a reap of a run with no process behind it.
     ProcessLost {
         exit_reason: String,
     },
     Resolution {
         exit_reason: String,
     },
-    /// The turn ended cleanly while calls of its own were still open on
-    /// Cairn: its provider closed it without taking their answers, and its
-    /// process lives on. Each was first set aside where it could be
-    /// ([`crate::runs::batches::open_calls::set_aside_open_calls`]), so a wait is kept
-    /// and a batch runs on; the answer says so, or what was lost. A call
-    /// `still_open` in the live registry is still deciding and is skipped.
     TurnEnded {
         still_open: crate::runs::batches::open_calls::StillOpen,
-        /// Each `run` call asked to detach, as `(tool_use_id, request_id)`.
         detaching: std::collections::BTreeMap<String, String>,
     },
 }
 
-/// What a restart's answer knows about a call's effect, recorded as
-/// `raw.effect` so tests and the UI need not read the prose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallEffect {
-    /// The call changed nothing.
     None,
-    /// The call may or may not have taken effect.
     Unknown,
-    /// Some of the call took effect, and the answer lists what is known.
     Partial,
-    /// The call took effect before its result was lost.
     Landed,
 }
 
@@ -97,11 +57,7 @@ struct PendingToolResult {
     is_error: bool,
     reason: &'static str,
     effect: Option<CallEffect>,
-    /// The run's exit reason, recorded as `raw.exit_reason` when the process
-    /// ending is what lost the result.
     exit_reason: Option<String>,
-    /// The report to seal a still-pending ledger row with, so a redelivery of
-    /// this call replays the answer instead of stalling on the pending marker.
     seal_report: Option<String>,
 }
 
@@ -127,13 +83,8 @@ const POST_EFFECT_STOP_ANNOTATION: &str =
 const DURING_WRITE_STOP_ANNOTATION: &str =
     "The user stopped the turn during this write. Items under applied took effect; do not resend them. Items under unsettled did not finish: one in state not_started or not_applied did not take effect, and the target of one in state unconfirmed must be read before retrying it.";
 
-/// How long a stop waits for a resource write that is applying items to stop
-/// at its next item boundary and seal its report.
 const WRITE_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// How long a process teardown waits for the writes it cut off to stop at
-/// their next boundary, or finish the publication they had begun, before it
-/// answers them. A write still running past this is answered `unknown`.
 const PROCESS_END_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) const USER_STOP_TOOL_RESULT: &str = "Run interrupted by user stop.";
@@ -195,15 +146,6 @@ async fn write_ledger_row(
     .await
 }
 
-/// The result a stop gives a `write` call that has no result yet, or `None`
-/// when the write never claimed its ledger row (nothing took effect).
-///
-/// A resource write still applying items was asked to stop before its next
-/// item; wait, bounded, for it to seal its row. A sealed row is reported as
-/// it stands. A row still pending when the wait runs out (or one no carrier
-/// is applying, such as a blocking group's checkpoint) is reported from its
-/// last checkpoint, with every other item `not confirmed`: the carrier may
-/// still be running, so nothing is ever called `not applied` from here.
 async fn stopped_write_result(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -239,20 +181,13 @@ async fn stopped_write_result(
     }
 }
 
-/// A write's row in the replay ledger, as evidence of how far it got.
 #[derive(Debug, Clone)]
 pub(crate) struct LedgerRow {
     pub(crate) report: String,
-    /// False only for a sealed commit whose delivery was interrupted before its
-    /// row settled. A pending resource claim reads as finalized here: it is told
-    /// apart by [`write_replay::is_pending`].
     pub(crate) finalized: bool,
-    /// The id `cairn:~/writes/<id>` reads this row at, if it has a valid one.
     pub(crate) outcome_id: Option<String>,
 }
 
-/// Every clause of a restart answer but a run's follows this one. A run's own
-/// wording opens with what action runs classify, so it has one source.
 const RESTART_OPENING: &str =
     "Cairn restarted while this call was in flight, so its result was lost.";
 
@@ -273,24 +208,18 @@ const RESTART_OUTCOME_UNKNOWN: &str =
 
 const PROCESS_END_WRITE_STILL_RUNNING: &str = "It was still finishing when this answer was written, so it may yet take effect. Look for its commit message in `cairn:@/vcs/log` and read its targets before re-sending it.";
 
-/// The opening of every answer the end-of-turn settlement writes.
 const TURN_ENDED_OPENING: &str = "Your turn ended before this call answered.";
 
 const PROCESS_END_WRITE_OUTSIDE_UNKNOWN: &str = "Files it targets outside the worktree are written as it goes and never rolled back, so some may have been written. Read them before re-sending it.";
 
-/// How a call's result was lost, which decides what its answer may claim.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Loss<'a> {
-    /// The host died under the call. Nothing drained its write, so a file
-    /// write may have committed without ever recording its ledger row.
+    // WHY: A host restart cannot drain writes before using the ledger as evidence.
     HostRestart,
     RunnerOutage {
+        // WHY: A runner outage cannot prove a remote batch stopped, even if it carried no commit.
         opening: &'a str,
     },
-    /// The call's process ended while the host lived, as `opening` says. A
-    /// write the teardown let reach its boundary (`drained`) has a ledger row
-    /// exactly when it took effect; one still running when the answer was
-    /// written may yet take effect.
     ProcessEnd {
         opening: &'a str,
         drained: bool,
@@ -307,7 +236,6 @@ impl Loss<'_> {
     }
 }
 
-/// The sentence a process-end answer opens with, naming why the process ended.
 pub(crate) fn process_end_opening(exit_reason: &str) -> String {
     use super::stop::{PROVIDER_SILENCE_RECOVERY_EXIT_REASON, WATCHDOG_ARM_FAILED_EXIT_REASON};
     let stopped_by_cairn = |why: &str| {
@@ -332,7 +260,6 @@ pub(crate) fn process_end_opening(exit_reason: &str) -> String {
     }
 }
 
-/// What a lost call's answer says about it.
 #[derive(Debug, Clone)]
 pub(crate) struct LostCallAnswer {
     pub(crate) text: String,
@@ -377,9 +304,6 @@ fn write_carries_file_targets(input: &serde_json::Value) -> bool {
     file_targets(input).next().is_some()
 }
 
-/// Whether a write may target a file outside its worktree, which it writes to
-/// disk while interpreting and never rolls back. Read from the target text
-/// alone, so an absolute path inside the worktree counts too.
 fn write_may_target_outside_worktree(input: &serde_json::Value) -> bool {
     file_targets(input).any(|target| {
         let path = target.strip_prefix("file:").unwrap_or(target);
@@ -392,15 +316,6 @@ fn write_may_target_outside_worktree(input: &serde_json::Value) -> bool {
     })
 }
 
-/// What can be said about a lost `write`, from its replay ledger row.
-///
-/// A resource-only batch claims its row before any dispatch, so no row means no
-/// item ran. A batch with file targets records its row only after publication:
-/// after a restart a commit can have landed before the row existed, so no row
-/// proves nothing; after a drained process end the write either stopped before
-/// its commit or finished recording it, so no row means nothing was committed.
-/// The resource claim needs the delivery to have named its own call, which
-/// byte-identical open twins cannot do: `has_identical_open_twin` marks that case.
 fn lost_write_answer(
     loss: Loss<'_>,
     input: &serde_json::Value,
@@ -423,8 +338,6 @@ fn lost_write_answer(
             answer_saying(loss, RESTART_WRITE_NEVER_STARTED, CallEffect::None)
         };
     };
-    // The row outlives this answer: name where it can be read again, since a
-    // late notice is never sent for a write the runner did not survive.
     let detail = |text: &str| match &row.outcome_id {
         Some(id) => format!("{text} Its outcome record is at `cairn:~/writes/{id}`."),
         None => text.to_string(),
@@ -466,8 +379,6 @@ fn lost_write_answer(
     )
 }
 
-/// What `loss` lets an answer say about the open call `name(input)`. `ledger`
-/// and `has_identical_open_twin` are consulted only for a `write`.
 pub(crate) fn lost_call_answer(
     loss: Loss<'_>,
     name: &str,
@@ -513,12 +424,7 @@ struct RecordedCall {
     parent_tool_use_id: Option<String>,
 }
 
-/// A turn's assistant and tool-result events, in transcript order.
-///
-/// The unary `+` keeps the planner off `idx_events_type_run`: led by
-/// `event_type`, it walks every assistant and tool_result event in the table
-/// and filters run and turn afterwards (about 850 ms on a 4.4M-event database).
-/// A turn's own events are a seek on `idx_events_turn_id`.
+// WHY: Unary plus keeps Turso from scanning the type-first index across unrelated turns.
 pub(crate) const RECORDED_CALLS_SQL: &str = "SELECT data, created_at
      FROM events
      WHERE +run_id = ?1
@@ -526,13 +432,11 @@ pub(crate) const RECORDED_CALLS_SQL: &str = "SELECT data, created_at
        AND +event_type IN ('assistant', 'tool_result')
      ORDER BY sequence ASC, rowid ASC";
 
-/// A turn's call ids in the order its transcript issued them.
 pub(crate) async fn call_order(db: &LocalDb, run_id: &str, turn_id: &str) -> DbResult<Vec<String>> {
     let (calls, _) = recorded_calls(db, run_id, turn_id).await?;
     Ok(calls.into_iter().map(|call| call.tool.id).collect())
 }
 
-/// A turn's calls in transcript order, and the ids its own events answered.
 async fn recorded_calls(
     db: &LocalDb,
     run_id: &str,
@@ -586,9 +490,6 @@ async fn recorded_calls(
     .await
 }
 
-/// The tool names of the calls `turn_id` of `run_id` has issued and not yet had
-/// answered, in transcript order: what the turn is doing between its tool
-/// boundaries. Empty while it is generating.
 pub(crate) async fn open_call_names(
     db: &LocalDb,
     run_id: &str,
@@ -624,8 +525,6 @@ fn tracked_callback_tool(call: &RecordedCall) -> Option<&'static str> {
     }
 }
 
-/// A serial client cannot dispatch later siblings while its first unanswered
-/// call is missing. Report it without classifying those later siblings as overdue.
 pub(crate) async fn missing_callback(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -751,7 +650,6 @@ async fn user_stop_results(
             writes.push(call);
         }
     }
-    // Outside the transcript read: a write still applying items is waited for.
     for call in writes {
         if completed.contains_key(&call.tool.id) {
             continue;
@@ -786,10 +684,6 @@ async fn user_stop_results(
         .collect())
 }
 
-/// Wait, bounded by [`PROCESS_END_DRAIN`], for every open write of `run_id` to
-/// leave [`write_replay::WriteStops`]: each was asked to stop at its next boundary,
-/// or is finishing the publication it had begun, or was aborted before it took
-/// any effect.
 async fn drain_open_writes(orch: &Orchestrator, run_id: &str, open: &[RecordedCall]) {
     let deadline = tokio::time::Instant::now() + PROCESS_END_DRAIN;
     while open.iter().any(|call| {
@@ -800,9 +694,6 @@ async fn drain_open_writes(orch: &Orchestrator, run_id: &str, open: &[RecordedCa
     }
 }
 
-/// The waits of `run_id` set aside at their turn's end, by the call each
-/// belongs to, with the label and deadline its answer names. Whatever their
-/// state, the call's answer is the end-of-turn settlement's.
 async fn set_aside_waits(
     db: &LocalDb,
     run_id: &str,
@@ -825,7 +716,6 @@ async fn set_aside_waits(
         .collect())
 }
 
-/// The calls of `run_id` a `tool_result` event has answered.
 async fn answered_call_ids(db: &LocalDb, run_id: &str) -> DbResult<HashSet<String>> {
     let ids = db
         .query_all(
@@ -837,7 +727,6 @@ async fn answered_call_ids(db: &LocalDb, run_id: &str) -> DbResult<HashSet<Strin
     Ok(ids.into_iter().flatten().collect())
 }
 
-/// Whether a `run` call's input is a `waitFor`.
 fn is_wait_call(input: &serde_json::Value) -> bool {
     input
         .get("commands")
@@ -845,12 +734,6 @@ fn is_wait_call(input: &serde_json::Value) -> bool {
         .is_some_and(|items| items.iter().any(|item| item.get("waitFor").is_some()))
 }
 
-/// What the end-of-turn settlement can say about a call that a set-aside
-/// speaks for, as `(text, effect, is_error)`: a wait kept as a set-aside
-/// durable wait, a wait that could not be kept, or a `run` batch, detached or
-/// answered on a socket nobody read. A batch is found by the request
-/// `detaching` names (the set-aside asked it to detach), else by its call's
-/// request row. `None` for any other call, which is answered as a lost call.
 async fn turn_ended_answer(
     db: &LocalDb,
     run_id: &str,
@@ -915,15 +798,6 @@ async fn turn_ended_answer(
     }))
 }
 
-/// Every call of the turn nothing has answered and no active wait speaks for,
-/// answered as `cause` (a restart, a process end, or the turn's own end)
-/// allows. At a turn's end a wait set aside for it is answered too: its row
-/// keeps the wait, not the call.
-///
-/// Answers are gathered per run, not per turn: a recorded tool result does not
-/// always carry its turn, and a false answer laid over a real result would be
-/// worse than leaving the call open. A provider can repeat a tool use across
-/// assistant events, so ids are also deduplicated here.
 async fn lost_call_results(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -969,17 +843,12 @@ async fn lost_call_results(
             } else {
                 !closed.contains(id)
             };
-            // A call still deciding is its handler's to settle; one the
-            // registry cannot name might be any `run` call.
             let deciding = deciding.ids.contains(id)
                 || (deciding.unidentified && is_run_tool_call(&call.tool.name, &call.tool.input));
             is_open && !deciding && seen.insert(id.clone())
         })
         .collect();
     let (reason, exit_reason, opening) = match cause {
-        // The process lives on and serves its writes to their end: wait for
-        // each, bounded, so its ledger row decides the answer. Nothing is
-        // stopped, since a write that finishes is one that took effect.
         InterruptCause::TurnEnded { .. } => {
             drain_open_writes(orch, run_id, &open).await;
             (
@@ -990,9 +859,6 @@ async fn lost_call_results(
         }
         InterruptCause::ProcessLost { exit_reason }
         | InterruptCause::Resolution { exit_reason } => {
-            // The host outlives the process, so its writes are still being
-            // served: stop each at its next boundary and wait for it there,
-            // so its ledger row is what decides the answer.
             orch.write_stops.raise(run_id);
             drain_open_writes(orch, run_id, &open).await;
             (
@@ -1102,7 +968,6 @@ async fn lost_call_results(
             session_id: call.session_id.clone(),
             parent_tool_use_id: call.parent_tool_use_id.clone(),
             result: answer.text,
-            // A write that landed succeeded; only the delivery of its result failed.
             is_error: answer.effect != CallEffect::Landed,
             reason,
             effect: Some(answer.effect),
@@ -1113,13 +978,10 @@ async fn lost_call_results(
     Ok(results)
 }
 
-/// `raw.reason` of a result the restart settlement wrote.
 pub(crate) const HOST_RESTART_REASON: &str = "host_restart";
 
-/// `raw.reason` of a result a process teardown's settlement wrote.
 pub(crate) const PROCESS_LOST_REASON: &str = "process_lost";
 
-/// `raw.reason` of a result the end-of-turn settlement wrote.
 pub(crate) const TURN_ENDED_REASON: &str = "turn_ended";
 pub(crate) const USER_STOP_REASON: &str = "user_stop";
 pub(crate) const USER_STOP_AFTER_WRITE_EFFECT_REASON: &str = "user_stop_after_write_effect";
@@ -1191,8 +1053,6 @@ fn pending_tool_results(
     })
 }
 
-/// The ids of the tool calls a turn still owes results for, as a user stop
-/// reads them.
 #[cfg(test)]
 pub(crate) fn pending_tool_result_ids(
     orch: &Orchestrator,
@@ -1203,13 +1063,6 @@ pub(crate) fn pending_tool_result_ids(
         .map(|pending| pending.into_iter().map(|call| call.tool_use_id).collect())
 }
 
-/// Answer every open call of `turn_id` as `cause` dictates, returning how many
-/// results were written.
-///
-/// A restart or process-end answer needs no idempotency key. No process remains
-/// that could answer the call, and a call answered by any means is excluded
-/// when the candidates are read, so a second settlement of the same turn finds
-/// nothing left to answer.
 pub(crate) fn settle_unanswered_calls(
     orch: &Orchestrator,
     run_id: &str,
@@ -1224,7 +1077,6 @@ pub(crate) fn settle_unanswered_calls(
     Ok(inserted)
 }
 
-/// Persist all answers before any notification can launch a successor.
 pub(crate) fn settle_unanswered_calls_unpublished(
     orch: &Orchestrator,
     run_id: &str,
@@ -1314,13 +1166,6 @@ pub(crate) fn settle_unanswered_calls_unpublished(
     Ok(changes)
 }
 
-/// Answer the open calls of `turn_id`, which the end of run `run_id`'s agent
-/// process cut off while this host lived on, for the run's `exit_reason`.
-///
-/// Called before the turn is terminalized and before any successor can be
-/// launched, because a successor's prompt is composed once and must carry
-/// these answers. A failure is logged and costs the turn only its answers:
-/// the teardown that calls this finalizes the run whatever happens here.
 pub(crate) fn settle_calls_cut_off_by_process_end(
     orch: &Orchestrator,
     run_id: &str,
@@ -1335,23 +1180,11 @@ pub(crate) fn settle_calls_cut_off_by_process_end(
     }
 }
 
-/// How long the end of a turn waits for the calls it set aside to commit what
-/// became of them (a wait's row, a batch's detached row) before it answers the
-/// rest. A call still deciding past this is left unanswered rather than
-/// answered falsely.
 #[cfg(not(test))]
 const TURN_END_SET_ASIDE_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]
 const TURN_END_SET_ASIDE_DRAIN: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Answer the call a turn-end set-aside just finished deciding, once its
-/// handler has left the live registry: the owner of that call's answer when
-/// the decision outlasted [`TURN_END_SET_ASIDE_DRAIN`], so the end of the
-/// turn skipped it. `own` is the call's `(tool_use_id, request_id)` when it is
-/// a detached batch. The settlement is idempotent: a call the end of the turn
-/// already answered is not answered again, and calls still deciding are left
-/// to their own handlers. Returns once the answers are persisted, so the
-/// caller arms the call's result only after its answer exists.
 pub async fn settle_late_set_aside(
     orch: &Orchestrator,
     run_id: &str,
@@ -1380,26 +1213,6 @@ pub async fn settle_late_set_aside(
     );
 }
 
-/// Set aside every call `turn_id` of `run_id` left open when it ended cleanly,
-/// then answer each call it left open, so none is silently dropped.
-///
-/// A provider can close a turn without taking a call's answer (Codex has done
-/// so with `waitFor` calls inside their inline budget, and with calls whose
-/// handler had already answered). A reply then reaches nobody. So an open wait
-/// becomes a set-aside durable wait whose result reaches the job as a notice,
-/// an open `run` batch detaches and reports the same way, and the turn's
-/// transcript answers each call it left open with a `turn_ended` result saying
-/// which of those happened, or what is known about a call nothing kept.
-///
-/// Synchronous, and run before the turn is released: the turn is still the
-/// job's running head, so no successor can be admitted, and its prompt (which
-/// carries these answers through `lost_calls_note`) is composed only after
-/// they exist. Each set-aside call stays in the live registry until its row
-/// commits, which is what the drain waits for; a call still deciding when the
-/// drain ends is not answered here, so no answer contradicts a row that
-/// commits a moment later. The open calls come from the live registries and
-/// from the turn's own transcript, which the provider writes before it reports
-/// the turn complete; a turn with none of either costs one indexed read.
 pub(crate) fn set_aside_calls_open_at_turn_end(orch: &Orchestrator, run_id: &str, turn_id: &str) {
     let registered = orch.steerable_calls.has_open(run_id);
     let mut detaching = std::collections::BTreeMap::new();
@@ -1479,8 +1292,6 @@ pub(crate) fn set_aside_calls_open_at_turn_end(orch: &Orchestrator, run_id: &str
     }
 }
 
-/// A quoted answer past this many characters is cut, so one write with a huge
-/// report cannot swamp the prompt that resumes its turn.
 const RESTART_NOTE_QUOTE_LIMIT: usize = 4_000;
 const RESTART_NOTE_SUBJECT_LIMIT: usize = 120;
 
@@ -1490,8 +1301,6 @@ fn truncated_chars(text: &str, limit: usize) -> Option<String> {
         .map(|(end, _)| text[..end].to_string())
 }
 
-/// What a call acted on, for naming it in a sentence: the first target, path or
-/// command in its input.
 fn call_subject(input: &serde_json::Value) -> Option<String> {
     use serde_json::Value;
     let first_of = |key: &str, fields: &[&str]| -> Option<(String, usize)> {
@@ -1524,13 +1333,7 @@ fn call_subject(input: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// A turn's tool results that carry a `raw.reason`, in transcript order. Only a
-/// settlement's answers carry one, so on almost every turn this is empty.
-///
-/// The reason test is spelled exactly as `idx_events_turn_call_answers` spells
-/// its predicate, which is what lets Turso substitute that partial index: the
-/// statement reads these rows and no other row of the turn or the table. The
-/// `json_valid` guard keeps `json_extract` off a body that is not JSON.
+// WHY: Turso needs the partial index predicate spelled identically to select the answers index.
 pub(crate) const CALL_ANSWERS_SQL: &str = "SELECT data
      FROM events
      WHERE turn_id = ?2
@@ -1539,10 +1342,7 @@ pub(crate) const CALL_ANSWERS_SQL: &str = "SELECT data
        AND +run_id = ?1
      ORDER BY sequence ASC, rowid ASC";
 
-/// A turn's assistant events, in transcript order: where the calls the answers
-/// name recorded their input. A seek on `idx_events_turn_id`; the unary `+`s
-/// keep the planner off `idx_events_type_run`, which leads with the type and
-/// walks every assistant event in the table.
+// WHY: Unary plus keeps Turso from scanning the type-first index across unrelated turns.
 pub(crate) const TURN_ASSISTANT_EVENTS_SQL: &str = "SELECT data
      FROM events
      WHERE turn_id = ?2
@@ -1550,9 +1350,7 @@ pub(crate) const TURN_ASSISTANT_EVENTS_SQL: &str = "SELECT data
        AND +event_type = 'assistant'
      ORDER BY sequence ASC, rowid ASC";
 
-/// The results the provider itself reported on a turn for the calls named in
-/// the JSON array `?3`, as opposed to a settlement's synthetic answers. A seek
-/// on `idx_events_turn_id`, spelled like [`TURN_ASSISTANT_EVENTS_SQL`].
+// WHY: Unary plus keeps Turso from scanning the type-first index across unrelated turns.
 pub(crate) const TURN_REAL_RESULTS_SQL: &str = "SELECT data
      FROM events
      WHERE turn_id = ?2
@@ -1563,7 +1361,6 @@ pub(crate) const TURN_REAL_RESULTS_SQL: &str = "SELECT data
        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.raw.synthetic') END IS NOT 1
      ORDER BY sequence ASC, rowid ASC";
 
-/// The events `sql` selects, bound as `?1` run, `?2` turn, then `extra`.
 async fn turn_transcript_events(
     db: &LocalDb,
     sql: &'static str,
@@ -1584,7 +1381,6 @@ async fn turn_transcript_events(
         .collect())
 }
 
-/// Whether `event` is an answer a settlement wrote for one of `reasons`.
 fn answers_for(event: &TranscriptEvent, reasons: &[&str]) -> bool {
     event
         .raw
@@ -1594,16 +1390,6 @@ fn answers_for(event: &TranscriptEvent, reasons: &[&str]) -> bool {
         .is_some_and(|reason| reasons.contains(&reason))
 }
 
-/// The list a resume prompt carries: each call a settlement with one of
-/// `reasons` (`raw.reason`) answered on this turn, named, with the settlement's
-/// own text. `None` when it answered none.
-///
-/// This prompt is what reaches the model: a native resume reads the provider's
-/// own session file, not the transcript event the settlement wrote.
-///
-/// It is composed on every resume, after nearly every turn, so it reads only
-/// the turn's settlement answers, and the turn's calls only when one of them
-/// is for `reasons`.
 pub(crate) async fn lost_calls_note(
     db: &LocalDb,
     run_id: &str,
@@ -1637,10 +1423,6 @@ fn is_synthetic(event: &TranscriptEvent) -> bool {
         == Some(true)
 }
 
-/// The note for the `answers` among `events` that are for `reasons`, naming
-/// each by the input its call recorded in `calls`. A call's own result among
-/// `results`, which can only have arrived after the settlement answered it,
-/// outranks that answer: it is what the call actually did.
 pub(crate) fn render_lost_calls(
     answers: &[TranscriptEvent],
     calls: &[TranscriptEvent],
