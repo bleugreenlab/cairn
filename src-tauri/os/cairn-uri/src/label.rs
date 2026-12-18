@@ -170,6 +170,7 @@ impl CairnResource {
                 comment_id,
             } => format!("Post {post_id} / comment {comment_id}"),
             Self::Settings => "Settings".to_string(),
+            Self::SettingsSection { section } => format!("Settings / {section}"),
             Self::Projects => "Projects".to_string(),
             Self::Packs => "Packs".to_string(),
             Self::Pack { pack_id } => workspace("Pack", Some(pack_id)),

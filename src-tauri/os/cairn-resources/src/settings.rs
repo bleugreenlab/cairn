@@ -1,5 +1,225 @@
 use cairn_core::internal::orchestrator::Orchestrator;
 
+pub(super) async fn read_section(
+    orch: &Orchestrator,
+    section: cairn_uri::SettingsSection,
+    json: bool,
+) -> Result<String, String> {
+    match section {
+        cairn_uri::SettingsSection::Storage => {
+            let saved = cairn_core::config::storage::load_saved_storage(&orch.config_dir);
+            let digest = saved.digest().to_owned();
+            let settings = saved.settings?;
+            use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
+
+            let open = cairn_core::operator_requests::list(
+                orch,
+                RequestFilter {
+                    status: Some(RequestState::Open),
+                    kind: Some(RequestKind::SettingsChange),
+                    ..RequestFilter::default()
+                },
+                None,
+            )
+            .await?;
+            let open_drafts: Vec<_> = open
+                .into_iter()
+                .filter(|request| request.target_identity == "cairn://settings/storage")
+                .map(|request| request.uri)
+                .collect();
+            let value = cairn_config::storage::backup_wire_value(&settings.backup());
+            if json {
+                let backend = orch
+                    .db
+                    .booted_storage()
+                    .as_ref()
+                    .map_or(&settings.backend, |booted| &booted.backend);
+                let destinations: Vec<_> = settings.destinations(backend).into_iter().map(|destination| {
+                    serde_json::json!({
+                        "id": destination.id,
+                        "schedule": cairn_config::storage::backup_wire_value(&destination.schedule),
+                    })
+                }).collect();
+                return serde_json::to_string_pretty(&serde_json::json!({
+                    "value": value,
+                    "backend": settings.backend,
+                    "destinations": destinations,
+                    "digest": digest,
+                    "requiresOperator": true,
+                    "openDrafts": open_drafts,
+                    "approvalHost": cairn_core::operator_requests::settings_change::approval_host(),
+                }))
+                .map_err(|error| error.to_string());
+            }
+            let value = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+            let drafts = open_drafts.join("\n");
+            Ok(format!(
+                "# Backups\n\nDigest: `{digest}`\n\nChanges require operator confirmation.\n\n```json\n{value}\n```\n\n{drafts}"
+            ))
+        }
+        cairn_uri::SettingsSection::Accounts => {
+            let accounts: Vec<_> = orch
+                .list_accounts(None)
+                .into_iter()
+                .map(|account| {
+                    serde_json::json!({
+                        "id": account.id,
+                        "label": account.label,
+                        "provider": account.api_provider,
+                        "authType": account.auth_type,
+                    })
+                })
+                .collect();
+            section_snapshot(
+                "Provider accounts",
+                &serde_json::json!(accounts),
+                true,
+                json,
+            )
+        }
+        cairn_uri::SettingsSection::Github => {
+            let status =
+                cairn_core::github::credentials::get_github_credentials(&orch.db.local).await?;
+            let value = serde_json::json!({
+                "configured": status.app_id.is_some(),
+                "app": status.app_slug,
+                "installation": status.installation_id,
+            });
+            section_snapshot("GitHub", &value, true, json)
+        }
+        cairn_uri::SettingsSection::Keybinds => section_snapshot(
+            "Keybinds",
+            &serde_json::json!({ "set": orch.get_keybinds().keybinds }),
+            false,
+            json,
+        ),
+        cairn_uri::SettingsSection::Channels => {
+            let status = cairn_mcp::channels::runtime_status(orch, "imessage").await;
+            section_snapshot(
+                "Channels",
+                &serde_json::json!({ "presenceMode": status.presence_mode }),
+                true,
+                json,
+            )
+        }
+        cairn_uri::SettingsSection::GitIdentities => {
+            let identities: Vec<_> = orch
+                .list_git_identities()
+                .into_iter()
+                .map(|identity| {
+                    serde_json::json!({
+                        "id": identity.id, "name": identity.name, "email": identity.email,
+                    })
+                })
+                .collect();
+            section_snapshot("Git identities", &serde_json::json!(identities), true, json)
+        }
+        cairn_uri::SettingsSection::BuildServices => {
+            let config = cairn_core::config::settings::load_build_services(&orch.config_dir);
+            let services: Vec<_> = orch
+                .build_service_statuses_from_config(config)
+                .into_iter()
+                .map(|service| {
+                    serde_json::json!({ "name": service.name, "enabled": service.enabled })
+                })
+                .collect();
+            section_snapshot("Build services", &serde_json::json!(services), true, json)
+        }
+        cairn_uri::SettingsSection::Inference => {
+            let config = cairn_core::config::settings::load_inference(&orch.config_dir);
+            let profiles: std::collections::BTreeMap<_, _> = config
+                .profiles
+                .into_iter()
+                .map(|(name, profile)| {
+                    let verbs = profile
+                        .verbs
+                        .as_ref()
+                        .map(|verbs| verbs.iter().map(|verb| verb.as_str()).collect::<Vec<_>>());
+                    (name, serde_json::json!({ "verbs": verbs }))
+                })
+                .collect();
+            section_snapshot(
+                "Inference",
+                &serde_json::json!({ "profiles": profiles }),
+                true,
+                json,
+            )
+        }
+        cairn_uri::SettingsSection::ServedApi => {
+            let config = cairn_core::config::settings::load_served_api(&orch.config_dir);
+            let value = serde_json::json!({
+                "bind": config.bind.as_ref().map(ToString::to_string),
+                "tls": config.tls.is_some(),
+                "loadWaitSeconds": config.load_wait().as_secs(),
+            });
+            section_snapshot("Served API", &value, true, json)
+        }
+        section => {
+            let (value, digest) =
+                cairn_core::operator_requests::settings_change::document_snapshot(orch, section)?;
+            let gated = cairn_common::requests::document_settings_draft(section);
+            let drafts = if gated {
+                use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
+                let address = format!("cairn://settings/{}", section.as_str());
+                cairn_core::operator_requests::list(
+                    orch,
+                    RequestFilter {
+                        status: Some(RequestState::Open),
+                        kind: Some(RequestKind::SettingsChange),
+                        ..RequestFilter::default()
+                    },
+                    None,
+                )
+                .await?
+                .into_iter()
+                .filter_map(|request| (request.target_identity == address).then_some(request.uri))
+                .collect::<Vec<_>>()
+            } else {
+                vec![]
+            };
+            if json {
+                Ok(serde_json::json!({
+                    "value": value, "digest": digest,
+                    "requiresOperator": !crate::mutations::settings::direct_document_section(section),
+                    "openDrafts": drafts,
+                    "approvalHost": cairn_core::operator_requests::settings_change::approval_host(),
+                })
+                .to_string())
+            } else {
+                Ok(format!(
+                    "# {}\n\nDigest: `{digest}`\n\n```json\n{value}\n```\n\n{}",
+                    section.as_str(),
+                    drafts.join("\n")
+                ))
+            }
+        }
+    }
+}
+
+fn section_snapshot(
+    title: &str,
+    value: &serde_json::Value,
+    requires_operator: bool,
+    json: bool,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let serialized = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    let digest = format!("{:x}", Sha256::digest(serialized.as_bytes()));
+    if json {
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "value": value,
+            "digest": digest,
+            "requiresOperator": requires_operator,
+            "openDrafts": [],
+        }))
+        .map_err(|error| error.to_string());
+    }
+    Ok(format!(
+        "# {title}\n\nDigest: `{digest}`\n\n```json\n{serialized}\n```"
+    ))
+}
+
 fn yes_no(value: bool) -> &'static str {
     if value {
         "yes"
@@ -410,6 +630,44 @@ fn secret_store_section(
 #[cfg(test)]
 mod tests {
     use cairn_core::models::UpdateSettings;
+
+    #[tokio::test]
+    async fn every_settings_section_has_a_readable_snapshot() {
+        let orch = crate::test_support::test_orchestrator(
+            cairn_core_base::storage::migrated_test_db("settings-sections.db").await,
+        );
+        for section in cairn_uri::SettingsSection::ALL {
+            let body = super::read_section(&orch, section, true)
+                .await
+                .unwrap_or_else(|error| panic!("{section}: {error}"));
+            let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(snapshot.get("value").is_some(), "{section}");
+            let digest = snapshot["digest"].as_str().expect("section digest");
+            assert_eq!(digest.len(), 64, "{section}");
+            assert!(
+                cairn_core::authorization::policy::settings_section_is_classified(section.as_str()),
+                "{section}"
+            );
+            if section == cairn_uri::SettingsSection::Storage {
+                let backup = cairn_core::storage_settings::BackupProposal::load(
+                    &orch,
+                    snapshot["value"].clone(),
+                    digest,
+                )
+                .await
+                .unwrap();
+                assert_eq!(backup.edit.from, backup.edit.to);
+            } else if cairn_common::requests::document_settings_draft(section) {
+                let diff = cairn_core::operator_requests::settings_change::validate_document_patch(
+                    &orch,
+                    section,
+                    snapshot["value"].clone(),
+                )
+                .unwrap_or_else(|error| panic!("{section}: {error}"));
+                assert!(diff.is_empty(), "{section}: {diff:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_secret_store_section_says_only_whether_and_when() {

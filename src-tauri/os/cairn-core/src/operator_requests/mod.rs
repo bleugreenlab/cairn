@@ -13,6 +13,7 @@ pub(crate) mod resolution;
 pub mod search_upgrade;
 pub mod secret_slot;
 pub mod security_key;
+pub mod settings_change;
 #[cfg(test)]
 mod tests;
 pub mod upstream_contribution;
@@ -93,6 +94,10 @@ async fn decorate(orch: &Orchestrator, mut request: OperatorRequest) -> Operator
     request.available = request.unavailable_reason.is_none();
     if let Ok(definition) = registry::definition(request.kind.as_str()) {
         request.verification_floor = definition.verification_floor;
+    }
+    if request.kind == RequestKind::SettingsChange {
+        request.verification_floor = settings_change::target_floor(request.target.as_deref())
+            .unwrap_or(cairn_common::identity::VerificationLevel::LocalUserVerification);
     }
     request
 }
@@ -672,6 +677,9 @@ async fn file_inner(
     if input.kind == RequestKind::CreateThread {
         return Err("A thread is requested by appending {name, jurisdiction} to the threads collection it would live in (cairn://p/PROJECT/threads, or a parent thread's cairn:~/threads), which checks who may ask and files the request; it is not filed here.".into());
     }
+    if input.kind == RequestKind::SettingsChange {
+        return Err("Propose a settings change by patching its settings section".into());
+    }
     if input.kind == RequestKind::CreateBucket {
         return Err("A bucket is requested by the thread that will own it, through the bucket service (operator_requests::create_bucket::request_create today; the agent-facing buckets collection arrives with Slice 3 of tenet 1551), which checks that the caller acts for that thread and files the request; it is not filed here.".into());
     }
@@ -903,7 +911,10 @@ async fn file_inner(
                 json!({"act": act}),
             )
         }
-        RequestKind::CreateThread | RequestKind::CreateBucket | RequestKind::SearchUpgrade => {
+        RequestKind::CreateThread
+        | RequestKind::CreateBucket
+        | RequestKind::SearchUpgrade
+        | RequestKind::SettingsChange => {
             unreachable!("refused at the top of file_inner")
         }
     };
@@ -1376,7 +1387,15 @@ fn meets_policy(
     appearance: &AppearanceSnapshot,
     now_ms: Option<i64>,
 ) -> Result<(), String> {
-    let floor = kind.verification_floor();
+    meets_verification_floor(kind, kind.verification_floor(), appearance, now_ms)
+}
+
+fn meets_verification_floor(
+    kind: RequestKind,
+    floor: cairn_common::identity::VerificationLevel,
+    appearance: &AppearanceSnapshot,
+    now_ms: Option<i64>,
+) -> Result<(), String> {
     if !cairn_common::requests::appearance_meets_request_floor(appearance, floor) {
         return Err(format!(
             "{} requires local user verification: accept it in the Cairn desktop app on macOS with Touch ID, the Mac password, or an enrolled security key",
@@ -1567,6 +1586,19 @@ pub(crate) async fn accept_with(
     };
     let request = require_request(orch, id).await?;
     validate_operator(principal, appearance)?;
+    if request.kind == RequestKind::SettingsChange {
+        settings_change::require_desktop(appearance)?;
+        if request.state == RequestState::Withdrawn
+            && request
+                .report
+                .as_ref()
+                .and_then(|report| report.get("decision"))
+                .and_then(Value::as_str)
+                == Some("stale")
+        {
+            return changed(orch, &request, vec![], "The saved settings changed".into()).await;
+        }
+    }
     if request.kind == RequestKind::SecretSlot {
         return Err(
             "A secret_slot card is answered by storing the secret on the card, not by accepting it"
@@ -1656,6 +1688,26 @@ pub(crate) async fn accept_with(
             return reask(orch, &request, &now_facts, changes).await;
         }
         let facts = &now_facts.facts;
+        if request.kind == RequestKind::SettingsChange {
+            let shown: SettingsChangeFacts = serde_json::from_value(shown.document.clone())
+                .map_err(|_| "The displayed settings draft is invalid")?;
+            let current = settings_change::target_floor(request.target.as_deref())?;
+            let floor = if shown.floor.satisfies(current) {
+                shown.floor
+            } else {
+                current
+            };
+            meets_verification_floor(
+                request.kind,
+                floor,
+                appearance,
+                Some(chrono::Utc::now().timestamp_millis()),
+            )?;
+            if floor != cairn_common::identity::VerificationLevel::OperatorCredential {
+                crate::security::local_verification::admit_appearance(orch, appearance, None)
+                    .await?;
+            }
+        }
         let mut ids = request.member_request_ids.clone();
         ids.sort();
         ids.dedup();
@@ -1907,6 +1959,20 @@ async fn check_snapshot(
                     != request.target_identity
             {
                 return Err("The displayed act differs from the request's frozen act".into());
+            }
+        }
+        RequestKind::SettingsChange => {
+            let reviewed: SettingsChangeFacts = serde_json::from_value(facts.document.clone())
+                .map_err(|_| "The displayed settings draft is invalid")?;
+            let frozen: SettingsChangeFacts = serde_json::from_str(
+                acceptance
+                    .target
+                    .as_deref()
+                    .ok_or("The acceptance has no settings draft")?,
+            )
+            .map_err(|_| "The acceptance has an invalid settings draft")?;
+            if acceptance.target != request.target || reviewed != frozen {
+                return Err("The displayed settings draft differs from the frozen draft".into());
             }
         }
         RequestKind::CreateBucket => {

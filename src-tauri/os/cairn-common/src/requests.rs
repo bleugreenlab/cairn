@@ -39,10 +39,11 @@ pub enum RequestKind {
     /// Filing freezes the thread, name, quota, retention and sensitivity; the
     /// bucket exists only once the operator accepts.
     CreateBucket,
+    SettingsChange,
 }
 impl RequestKind {
     /// Every kind, in the order the affordance lists them.
-    pub const ALL: [RequestKind; 9] = [
+    pub const ALL: [RequestKind; 10] = [
         Self::Rebuild,
         Self::LiftDrain,
         Self::FencedCommand,
@@ -52,6 +53,7 @@ impl RequestKind {
         Self::SearchUpgrade,
         Self::Grant,
         Self::CreateBucket,
+        Self::SettingsChange,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -65,6 +67,7 @@ impl RequestKind {
             Self::SearchUpgrade => "search_upgrade",
             Self::Grant => "grant",
             Self::CreateBucket => "create_bucket",
+            Self::SettingsChange => "settings_change",
         }
     }
 
@@ -80,9 +83,10 @@ impl RequestKind {
     /// chained-acceptance check both read it here.
     pub const fn verification_floor(self) -> VerificationLevel {
         match self {
-            Self::CreateThread | Self::SearchUpgrade | Self::CreateBucket => {
-                VerificationLevel::OperatorCredential
-            }
+            Self::CreateThread
+            | Self::SearchUpgrade
+            | Self::CreateBucket
+            | Self::SettingsChange => VerificationLevel::OperatorCredential,
             Self::Rebuild
             | Self::LiftDrain
             | Self::FencedCommand
@@ -685,6 +689,65 @@ impl CreateBucketAct {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateBucketFacts {
     pub act: CreateBucketAct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsChangeFacts {
+    pub section: cairn_uri::SettingsSection,
+    pub value: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diff: Vec<SettingsValueChange>,
+    pub from_digest: String,
+    pub summary: String,
+    pub rationale: Option<String>,
+    pub proposer: PrincipalRef,
+    pub edited_by_operator: bool,
+    pub floor: VerificationLevel,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsValueChange {
+    pub path: Vec<String>,
+    pub from: serde_json::Value,
+    pub to: serde_json::Value,
+    pub kind: SettingsValueChangeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingsValueChangeKind {
+    Added,
+    Changed,
+    Removed,
+}
+
+pub fn settings_draft_digest(target: &str) -> crate::authorization::ActDigest {
+    crate::authorization::ActDigest::of(RequestKind::SettingsChange.as_str(), |encoder| {
+        encoder.field("target", target);
+    })
+}
+
+pub fn document_settings_draft(section: cairn_uri::SettingsSection) -> bool {
+    use cairn_uri::SettingsSection::*;
+    matches!(
+        section,
+        BugReports
+            | ExternalReplies
+            | MaxConcurrentExecutions
+            | MaxPacedExecutions
+            | Updates
+            | DefaultRecipe
+            | DecisionModel
+            | ImageModel
+            | SpeechModel
+            | EmbeddingModel
+            | Models
+            | OpenrouterRouting
+            | RouteCallsViaOpenRouter
+    )
 }
 
 /// The facts a `grant` card shows: the frozen act and the lines derived from

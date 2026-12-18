@@ -22,6 +22,7 @@ pub const REGISTERED_KINDS: &[&str] = &[
     "search_upgrade",
     "grant",
     "create_bucket",
+    "settings_change",
 ];
 
 use cairn_common::identity::VerificationLevel;
@@ -89,6 +90,12 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         actor: super::create_bucket::ACTOR,
         dependency: "the create_bucket consumer, which every runner registers and which inserts the accepted bucket",
         verification_floor: RequestKind::CreateBucket.verification_floor(),
+    },
+    KindDefinition {
+        name: "settings_change",
+        actor: "settings",
+        dependency: "the settings section adapter for the proposed change",
+        verification_floor: RequestKind::SettingsChange.verification_floor(),
     },
 ];
 
@@ -251,6 +258,9 @@ pub(crate) fn act_digest(
     fenced: Option<&FencedCommandAcceptance>,
     contribution: Option<&UpstreamContributionAct>,
 ) -> cairn_common::authorization::ActDigest {
+    if kind == RequestKind::SettingsChange {
+        return cairn_common::requests::settings_draft_digest(target.unwrap_or(""));
+    }
     cairn_common::authorization::ActDigest::of(kind.as_str(), |encoder| {
         encoder.field("target", target.unwrap_or(""));
         if let Some(act) = contribution {

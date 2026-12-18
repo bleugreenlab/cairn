@@ -121,6 +121,7 @@ pub enum Surface {
     /// Settings, scoped to `project` when the address names one.
     Settings {
         project: Option<String>,
+        section: Option<crate::SettingsSection>,
     },
     /// The notification center's operator requests, focused on `request` when
     /// one is named.
@@ -140,8 +141,6 @@ pub enum Surface {
     Fleet {
         machine: Option<String>,
     },
-    /// Settings > Inference.
-    Inference,
     Logs,
     /// The application database, browsed read-only.
     Database,
@@ -170,7 +169,14 @@ impl CairnResource {
                 project: None,
                 post: Some(*post_id),
             },
-            Self::Settings => Surface::Settings { project: None },
+            Self::Settings => Surface::Settings {
+                project: None,
+                section: None,
+            },
+            Self::SettingsSection { section } => Surface::Settings {
+                project: None,
+                section: Some(*section),
+            },
             Self::Packs => Surface::Packs { pack: None },
             Self::Pack { pack_id } => Surface::Packs {
                 pack: Some(pack_id.clone()),
@@ -187,7 +193,10 @@ impl CairnResource {
             Self::Executor { name } | Self::ExecutorLease { name } => Surface::Fleet {
                 machine: Some(name.clone()),
             },
-            Self::Inference => Surface::Inference,
+            Self::Inference => Surface::Settings {
+                project: None,
+                section: Some(crate::SettingsSection::Inference),
+            },
             Self::Logs => Surface::Logs,
             Self::Db => Surface::Database,
             Self::Projects
@@ -310,6 +319,7 @@ impl CairnResource {
             },
             Self::ProjectSettings { project } => Surface::Settings {
                 project: Some(project.clone()),
+                section: None,
             },
             Self::ExecutionOutput { owner } => Surface::ExecutionOutput {
                 owner: owner.clone(),

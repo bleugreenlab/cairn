@@ -308,6 +308,7 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ProjectEventFeedback
         | K::Operator
         | K::Settings
+        | K::SettingsSection
         | K::ProjectSettings
         | K::Bug
         | K::Help

@@ -150,6 +150,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         reason: "Releases the privileged act frozen on a request card",
     },
     fixed(
+        "revise_operator_request",
+        OperatorCredential,
+        Evidence::Any,
+        "Changes a pending settings draft without approving it",
+    ),
+    fixed(
         "decline_operator_request",
         OperatorCredential,
         Evidence::Any,

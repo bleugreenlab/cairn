@@ -916,9 +916,10 @@ pub async fn dispatch_resource_change_under_store(
         off_frame(|| actions::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
-    } else if let Some(summary) =
+    } else if let Some((summary, data)) =
         off_frame(|| settings::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
+        applied_data = data;
         summary
     } else if let Some(summary) =
         off_frame(|| mcp::dispatch(orch, request, index, item, dry_run, &resource)).await?

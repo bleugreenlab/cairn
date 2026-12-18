@@ -1541,6 +1541,9 @@ pub enum CairnResource {
     /// accounts, keybinds, build services, and read-only GitHub status. Patch
     /// routes each present section key to its existing store.
     Settings,
+    SettingsSection {
+        section: crate::SettingsSection,
+    },
     /// Projects collection: list all projects (read) and create one (write).
     Projects,
     /// Project-scoped configuration (commands, worktree populate, default
@@ -1806,6 +1809,7 @@ impl CairnResource {
     pub fn kind(&self) -> ResourceKind {
         match self {
             Self::Settings => ResourceKind::Settings,
+            Self::SettingsSection { .. } => ResourceKind::SettingsSection,
             Self::Projects => ResourceKind::Projects,
             Self::ProjectSettings { .. } => ResourceKind::ProjectSettings,
             Self::Project { .. } => ResourceKind::Project,

@@ -161,6 +161,9 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                 RequestKind::SearchUpgrade => {
                     "waiting for the operator to accept the search index upgrade".into()
                 }
+                RequestKind::SettingsChange => {
+                    "for the operator to confirm the settings change".into()
+                }
                 RequestKind::CreateBucket => {
                     "the bucket does not exist yet, and waits for the operator to accept it".into()
                 }
@@ -244,10 +247,19 @@ pub async fn file_and_wait(
 ) -> Result<(FiledOperatorRequest, String, String), String> {
     let parsed = split_filing(payload)?;
     let filed = super::file_for(orch, request, parsed.input, true).await?;
-    crate::callback::delivery::note_effect_landed(None, None);
     let summary = filed_summary(&filed, &parsed.adjustments);
+    let outcome = wait_for_filed(orch, request, &filed).await;
+    Ok((filed, summary, outcome))
+}
+
+pub async fn wait_for_filed(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+    filed: &FiledOperatorRequest,
+) -> String {
+    crate::callback::delivery::note_effect_landed(None, None);
     let baseline = settled_attempts(&filed.request);
-    let outcome = match hold_inline(
+    match hold_inline(
         orch,
         &filed.request.id,
         Some(&filed.contribution_id),
@@ -257,13 +269,12 @@ pub async fn file_and_wait(
     .await
     {
         Ok(Some(settled)) => scrubbed_outcome(&settled, Some(&filed.contribution_id)),
-        Ok(None) => match park(orch, request, &filed, baseline.clone()).await {
+        Ok(None) => match park(orch, request, filed, baseline.clone()).await {
             Ok(marker) => marker,
-            Err(why) => not_waiting(orch, &filed, &baseline, &why).await,
+            Err(why) => not_waiting(orch, filed, &baseline, &why).await,
         },
-        Err(error) => not_waiting(orch, &filed, &baseline, &error).await,
-    };
-    Ok((filed, summary, outcome))
+        Err(error) => not_waiting(orch, filed, &baseline, &error).await,
+    }
 }
 
 fn settled_attempts(request: &OperatorRequest) -> Vec<String> {
@@ -505,17 +516,18 @@ fn files_a_request(name: &str, input: &Value) -> bool {
             .and_then(Value::as_array)
             .is_some_and(|changes| {
                 changes.iter().any(|item| {
-                    item.get("mode").and_then(Value::as_str) == Some("append")
-                        && item
-                            .get("target")
-                            .and_then(Value::as_str)
-                            .and_then(cairn_uri::parse_uri)
-                            .is_some_and(|target| {
-                                matches!(target, cairn_uri::CairnResource::Requests)
-                            })
-                        && item
-                            .get("payload")
-                            .is_some_and(|payload| wait_requested(payload) == Ok(true))
+                    use cairn_common::blocking_append::{
+                        blocking_append_kind, waiting_settings_patch, BlockingKind,
+                    };
+
+                    let Some(target) = item.get("target").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let mode = item.get("mode").and_then(Value::as_str);
+                    let payload = item.get("payload");
+                    (mode == Some("patch") && waiting_settings_patch(target, payload))
+                        || blocking_append_kind(target, mode == Some("append"), payload)
+                            == Some(BlockingKind::Requests)
                 })
             })
 }
@@ -616,6 +628,16 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
     };
     let report = attempt.report.as_ref().or(request.report.as_ref());
     let evidence = report.and_then(|report| report.get("evidence"));
+    if request.kind == RequestKind::SettingsChange {
+        if *outcome == RequestAttemptOutcome::Done {
+            return format!("Operator request {uri}: the settings were saved.");
+        }
+        let reason = evidence
+            .and_then(|document| document.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("The save did not complete");
+        return format!("Operator request {uri}: the settings were not saved. {reason}");
+    }
     if request.kind == RequestKind::CreateThread {
         let thread = evidence
             .and_then(|evidence| evidence.pointer("/thread/uri"))

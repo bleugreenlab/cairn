@@ -1564,32 +1564,8 @@ pub fn update_settings(
         let file: SettingsFile =
             serde_yaml::from_value(serde_yaml::Value::Mapping(root.clone()))
                 .map_err(|error| format!("Failed to parse settings file: {error}"))?;
-        let mut current = file.to_settings();
         let embedding_edit = input.embedding_model.is_some();
-        let enablement_changed = input.enabled_providers.is_some();
-        let models_changed = input.models.is_some();
-        let default_recipe_changed = input.default_recipe.is_some();
-        let enabled_before = current.enabled_providers.clone();
-        if let Some(Some(choice)) = &input.agy_plan_choice {
-            if !matches!(choice.as_str(), "ultra_5x" | "ultra_20x")
-                || !current.agy_subscription_tier.as_ref().is_some_and(|tier| {
-                    tier.name.eq_ignore_ascii_case("Google AI Ultra")
-                        || tier.name.eq_ignore_ascii_case("ultra")
-                })
-            {
-                return Err("Choose an option of the reported Antigravity Ultra plan".into());
-            }
-        }
-        apply_settings_update(&mut current, input);
-        drop_removed_providers(&mut current, &enabled_before);
-        place_added_providers(&mut current, &enabled_before, &file.legacy_grid());
-        validate_enabled_providers(&current, enablement_changed, provider_names)?;
-        if default_recipe_changed {
-            validate_default_recipe(&current)?;
-        }
-        if let (true, Some(models)) = (models_changed, &current.models) {
-            models.validate()?;
-        }
+        let mut current = validate_settings_update(&file, input, provider_names)?;
         merge_settings_keys(config_dir, root, &current)?;
         if embedding_edit {
             let revision = file
@@ -1602,6 +1578,48 @@ pub fn update_settings(
         current.revision = settings_revision(root)?;
         Ok(current)
     })
+}
+
+pub fn preview_settings_update(
+    config_dir: &std::path::Path,
+    input: UpdateSettings,
+    provider_names: &ProviderNames,
+) -> Result<Settings, String> {
+    let file = load_settings_file(config_dir)?;
+    validate_settings_update(&file, input, provider_names)
+}
+
+fn validate_settings_update(
+    file: &SettingsFile,
+    input: UpdateSettings,
+    provider_names: &ProviderNames,
+) -> Result<Settings, String> {
+    let mut current = file.to_settings();
+    let enablement_changed = input.enabled_providers.is_some();
+    let models_changed = input.models.is_some();
+    let default_recipe_changed = input.default_recipe.is_some();
+    let enabled_before = current.enabled_providers.clone();
+    if let Some(Some(choice)) = &input.agy_plan_choice {
+        if !matches!(choice.as_str(), "ultra_5x" | "ultra_20x")
+            || !current.agy_subscription_tier.as_ref().is_some_and(|tier| {
+                tier.name.eq_ignore_ascii_case("Google AI Ultra")
+                    || tier.name.eq_ignore_ascii_case("ultra")
+            })
+        {
+            return Err("Choose an option of the reported Antigravity Ultra plan".into());
+        }
+    }
+    apply_settings_update(&mut current, input);
+    drop_removed_providers(&mut current, &enabled_before);
+    place_added_providers(&mut current, &enabled_before, &file.legacy_grid());
+    validate_enabled_providers(&current, enablement_changed, provider_names)?;
+    if default_recipe_changed {
+        validate_default_recipe(&current)?;
+    }
+    if let (true, Some(models)) = (models_changed, &current.models) {
+        models.validate()?;
+    }
+    Ok(current)
 }
 
 fn drop_removed_providers(settings: &mut Settings, enabled_before: &[String]) {
@@ -2571,6 +2589,69 @@ mod tests {
         ("storage", "set_storage_settings"),
         ("judgment", "hand-edited YAML (load_judgment_settings)"),
     ];
+
+    const SECTION_GAPS: &[&str] = &[
+        "activeBackend",
+        "activePdf",
+        "activeWebFetch",
+        "activeWebSearch",
+        "agySubscriptionTier",
+        "archive",
+        "autoStartJobs",
+        "branchPrefix",
+        "browserNetworkSensitiveNames",
+        "buildSlots",
+        "defaultModel",
+        "eventLog",
+        "judgment",
+        "maxOpenChildrenPerThread",
+        "maxOpenPrsPerThread",
+        "mcp",
+        "mcpServers",
+        "pdf",
+        "preferredModels",
+        "pullOnMerge",
+        "sandboxDenyRead",
+        "search",
+        "subscriptionFees",
+        "tierDefaults",
+        "tiers",
+        "backends",
+        "voice",
+        "webFetch",
+        "webSearch",
+        "zeroDataRetentionProviders",
+        "acceptedFenceCommands",
+        EMBEDDING_INTENT_REVISION_KEY,
+    ];
+
+    #[test]
+    fn every_owned_settings_file_key_has_an_address_or_an_explicit_gap() {
+        let owned = SETTINGS_DTO_KEYS
+            .iter()
+            .copied()
+            .chain(OWNED_ELSEWHERE.iter().map(|(key, _)| *key));
+        let gaps: Vec<_> = owned
+            .filter(|key| {
+                cairn_uri::SettingsSection::parse(key).is_none() && !SECTION_GAPS.contains(key)
+            })
+            .collect();
+        assert!(
+            gaps.is_empty(),
+            "settings keys without a section URI or declared gap: {gaps:?}"
+        );
+        for &key in SECTION_GAPS {
+            assert!(
+                SETTINGS_DTO_KEYS.contains(&key)
+                    || OWNED_ELSEWHERE.iter().any(|(owned, _)| *owned == key),
+                "delete the obsolete settings gap {key}"
+            );
+            assert!(
+                cairn_uri::SettingsSection::parse(key).is_none(),
+                "remove {key} from the gaps"
+            );
+        }
+    }
 
     fn settings_file_keys() -> &'static [&'static str] {
         struct FieldNames<'a>(&'a mut &'static [&'static str]);

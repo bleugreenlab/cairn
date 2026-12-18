@@ -2705,3 +2705,15 @@ fn transcript_event_addresses_round_trip_across_job_homes() {
     assert!(parse_transcript_event_uri("cairn://p/cairn/research/chat").is_none());
     assert!(parse_transcript_event_uri("cairn://p/cairn/research/chat/turn/14").is_none());
 }
+
+#[test]
+fn settings_section_addresses_reject_non_sections() {
+    for uri in [
+        "cairn://settings/notASection",
+        "cairn://settings/storage#backup",
+        "cairn://settings/backup",
+        "cairn://p/example/settings/storage",
+    ] {
+        assert!(crate::parse_uri(uri).is_none(), "{uri}");
+    }
+}

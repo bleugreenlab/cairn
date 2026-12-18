@@ -251,6 +251,7 @@ pub enum ResourceKind {
     Searches,
     Mcp,
     Settings,
+    SettingsSection,
     Projects,
     ProjectSettings,
 }
@@ -508,6 +509,7 @@ impl ResourceKind {
         ResourceKind::Searches,
         ResourceKind::Mcp,
         ResourceKind::Settings,
+        ResourceKind::SettingsSection,
         ResourceKind::Projects,
         ResourceKind::ProjectSettings,
     ];

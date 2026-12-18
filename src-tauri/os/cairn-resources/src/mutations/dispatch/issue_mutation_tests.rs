@@ -3329,6 +3329,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         }
         K::Project => "cairn://p/cairn",
         K::Settings => "cairn://settings",
+        K::SettingsSection => "cairn://settings/storage",
         K::Projects => "cairn://projects",
         K::ProjectSettings => "cairn://p/cairn/settings",
         K::ProjectIssues => "cairn://p/cairn/issues",

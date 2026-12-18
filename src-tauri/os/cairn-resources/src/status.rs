@@ -297,6 +297,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::ProjectAction
         | K::StoredSearch
         | K::Settings
+        | K::SettingsSection
         | K::ProjectSettings => StatusSource::Unavailable(UnavailableReason::NotImplemented),
     }
 }

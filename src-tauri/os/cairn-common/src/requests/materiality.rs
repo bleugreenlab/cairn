@@ -138,11 +138,20 @@ pub enum FactField {
     GrantAct,
     // create_bucket
     BucketAct,
+    SettingsTarget,
+    SettingsValue,
+    SettingsFromDigest,
+    SettingsSummary,
+    SettingsRationale,
+    SettingsProposer,
+    SettingsOperatorEdit,
+    SettingsFloor,
+    SettingsRevision,
 }
 
 impl FactField {
     /// Every field, in declaration order.
-    pub const ALL: [FactField; 54] = [
+    pub const ALL: [FactField; 63] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -197,6 +206,15 @@ impl FactField {
         FactField::ThreadAct,
         FactField::GrantAct,
         FactField::BucketAct,
+        FactField::SettingsTarget,
+        FactField::SettingsValue,
+        FactField::SettingsFromDigest,
+        FactField::SettingsSummary,
+        FactField::SettingsRationale,
+        FactField::SettingsProposer,
+        FactField::SettingsOperatorEdit,
+        FactField::SettingsFloor,
+        FactField::SettingsRevision,
     ];
 
     /// The ruling. Exhaustive, so a new field has none until one is written.
@@ -218,7 +236,10 @@ impl FactField {
             }
             // Which act on which PR and which ref on origin: fixed by the
             // filing job, never by facts.
-            ContributionTarget => Class::Frozen,
+            ContributionTarget | SettingsTarget | SettingsProposer => Class::Frozen,
+            SettingsValue | SettingsFromDigest | SettingsSummary | SettingsOperatorEdit
+            | SettingsFloor | SettingsRevision => Class::Material,
+            SettingsRationale => Class::Immaterial,
             // Origin's tip moving (a hand push), the head to be pushed moving,
             // or the PR's state, base or head repository changing: the
             // operator must read the card again.
@@ -319,6 +340,15 @@ impl FactField {
             ThreadAct => "the requested thread",
             GrantAct => "the requested grant",
             BucketAct => "the requested bucket",
+            SettingsTarget => "the settings section",
+            SettingsValue => "the proposed value",
+            SettingsFromDigest => "the original settings",
+            SettingsSummary => "the change summary",
+            SettingsRationale => "the proposer’s rationale",
+            SettingsProposer => "the proposer",
+            SettingsOperatorEdit => "the operator edit",
+            SettingsFloor => "the verification floor",
+            SettingsRevision => "the draft revision",
         }
     }
 }
@@ -536,7 +566,77 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         RequestKind::SearchUpgrade => search_upgrade_document(w, document, &current.document),
         RequestKind::Grant => grant_document(w, document, &current.document),
         RequestKind::CreateBucket => bucket_document(w, document, &current.document),
+        RequestKind::SettingsChange => settings_document(w, document, &current.document),
     }
+}
+
+fn settings_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
+    let (Ok(from), Ok(to)) = (
+        super::SettingsChangeFacts::deserialize(shown),
+        super::SettingsChangeFacts::deserialize(current),
+    ) else {
+        w.json(
+            FactField::UnknownField,
+            "document",
+            Some(shown),
+            Some(current),
+        );
+        return;
+    };
+    w.typed(
+        FactField::SettingsTarget,
+        "document.section",
+        &from.section,
+        &to.section,
+    );
+    w.typed(
+        FactField::SettingsValue,
+        "document.value",
+        &from.value,
+        &to.value,
+    );
+    w.typed(
+        FactField::SettingsFromDigest,
+        "document.fromDigest",
+        &from.from_digest,
+        &to.from_digest,
+    );
+    w.typed(
+        FactField::SettingsSummary,
+        "document.summary",
+        &from.summary,
+        &to.summary,
+    );
+    w.typed(
+        FactField::SettingsRationale,
+        "document.rationale",
+        &from.rationale,
+        &to.rationale,
+    );
+    w.typed(
+        FactField::SettingsProposer,
+        "document.proposer",
+        &from.proposer,
+        &to.proposer,
+    );
+    w.typed(
+        FactField::SettingsOperatorEdit,
+        "document.editedByOperator",
+        &from.edited_by_operator,
+        &to.edited_by_operator,
+    );
+    w.typed(
+        FactField::SettingsFloor,
+        "document.floor",
+        &from.floor,
+        &to.floor,
+    );
+    w.typed(
+        FactField::SettingsRevision,
+        "document.revision",
+        &from.revision,
+        &to.revision,
+    );
 }
 
 /// A requested bucket's card is its frozen act, so any difference at all is
@@ -1799,7 +1899,16 @@ mod tests {
             | ContributionReview
             | ThreadAct
             | GrantAct
-            | BucketAct => ordinal(field) < FactField::ALL.len(),
+            | BucketAct
+            | SettingsTarget
+            | SettingsValue
+            | SettingsFromDigest
+            | SettingsSummary
+            | SettingsRationale
+            | SettingsProposer
+            | SettingsOperatorEdit
+            | SettingsFloor
+            | SettingsRevision => ordinal(field) < FactField::ALL.len(),
         }
     }
 

@@ -39,6 +39,39 @@ pub enum BlockingKind {
 const STAND_IN_PROJECT: &str = "cairn://p/blocking-classifier";
 const STAND_IN_HOME: &str = "cairn://p/blocking-classifier/1/1/node";
 
+pub fn settings_filing_waits(payload: &Value) -> Result<bool, String> {
+    match payload.get("wait") {
+        None => Ok(true),
+        Some(Value::Bool(wait)) => Ok(*wait),
+        Some(_) => Err("Invalid settings draft: wait must be true or false".into()),
+    }
+}
+
+pub fn settings_patch_draft<'a>(
+    resource: &CairnResource,
+    payload: &'a Value,
+) -> Option<(cairn_uri::SettingsSection, &'a Value)> {
+    use cairn_uri::SettingsSection;
+    match resource {
+        CairnResource::SettingsSection { section }
+            if *section == SettingsSection::Storage
+                || crate::requests::document_settings_draft(*section) =>
+        {
+            Some((*section, payload))
+        }
+        CairnResource::Settings if payload.as_object().is_some_and(|doc| doc.len() == 1) => payload
+            .get("storage")
+            .map(|draft| (SettingsSection::Storage, draft)),
+        _ => None,
+    }
+}
+
+pub fn waiting_settings_patch(target: &str, payload: Option<&Value>) -> bool {
+    parse_uri(target)
+        .and_then(|resource| settings_patch_draft(&resource, payload?))
+        .is_some_and(|(_, draft)| settings_filing_waits(draft) == Ok(true))
+}
+
 /// The kind of blocking group an item joins, if it is a blocking append: an
 /// append to a tasks, calls or questions collection, or a waiting request
 /// filing. A malformed request `wait` is not blocking, so the ordinary filing
@@ -126,10 +159,11 @@ pub fn change_has_blocking_append(payload: &Value) -> bool {
             .get("target")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let is_append = item.get("mode").and_then(Value::as_str) == Some("append");
+        let mode = item.get("mode").and_then(Value::as_str);
         let payload = item.get("payload");
-        blocking_append_kind(target, is_append, payload)
-            .is_some_and(|kind| append_waits(kind, payload))
+        (mode == Some("patch") && waiting_settings_patch(target, payload))
+            || blocking_append_kind(target, mode == Some("append"), payload)
+                .is_some_and(|kind| append_waits(kind, payload))
     })
 }
 
@@ -152,6 +186,20 @@ fn stand_in_canonical(target: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn backups_patch_waits_by_default_but_not_when_detached() {
+        for (extra, waits) in [(json!({}), true), (json!({"wait": false}), false)] {
+            let mut payload = extra;
+            payload["value"] = json!({});
+            assert_eq!(
+                change_has_blocking_append(&json!({"changes": [{
+                    "target": "cairn://settings/storage", "mode": "patch", "payload": payload
+                }]})),
+                waits
+            );
+        }
+    }
 
     fn classify(target: &str, mode: &str, payload: Value) -> Option<(BlockingKind, bool)> {
         let payload = Some(&payload);

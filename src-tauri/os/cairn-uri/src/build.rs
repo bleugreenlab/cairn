@@ -2124,6 +2124,7 @@ impl CairnResource {
                 build_project_action_uri(project, action_id)
             }
             Self::Settings => build_settings_uri(),
+            Self::SettingsSection { section } => format!("{}/{section}", build_settings_uri()),
             Self::Projects => build_projects_uri(),
             Self::ProjectSettings { project } => build_project_settings_uri(project),
         }

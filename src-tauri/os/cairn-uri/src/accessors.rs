@@ -155,7 +155,7 @@ impl CairnResource {
                 | OutputOwner::TaskBatchItem { project, .. } => Some(project),
             },
             Self::ProjectSettings { project } => Some(project),
-            Self::Settings | Self::Projects => None,
+            Self::Settings | Self::SettingsSection { .. } | Self::Projects => None,
             Self::Project { project }
             | Self::ProjectImage { project, .. }
             | Self::ProjectImages { project, .. }
@@ -417,7 +417,10 @@ impl CairnResource {
                 | OutputOwner::NodeBatchItem { number, .. }
                 | OutputOwner::TaskBatchItem { number, .. } => Some(*number),
             },
-            Self::Settings | Self::Projects | Self::ProjectSettings { .. } => None,
+            Self::Settings
+            | Self::SettingsSection { .. }
+            | Self::Projects
+            | Self::ProjectSettings { .. } => None,
             Self::Issue { number, .. }
             | Self::Node { number, .. }
             | Self::NodeChat { number, .. }

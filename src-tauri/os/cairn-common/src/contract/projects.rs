@@ -262,6 +262,30 @@ pub(crate) const PROJECT_CONTRACT: ResourceContract = ResourceContract {
     }],
 };
 
+pub(crate) const SETTINGS_SECTION_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::SettingsSection,
+    uri_template: "cairn://settings/<section>",
+    name: "Workspace settings section",
+    description: "Read a workspace settings section and its digest. Patch Backups to file a settings proposal or patch a direct preference to save it.",
+    read_projections: &[ProjectionSpec {
+        key: "format",
+        values: "json for the current value, digest, and open draft references",
+    }],
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[KeySpec::new("value", KeyType::Any, "Proposed section value")],
+        optional: &[
+            KeySpec::new("rationale", KeyType::Str, "Why the change is proposed"),
+            KeySpec::new("wait", KeyType::Bool, "Wait for the operator's decision (default true)"),
+        ],
+        authority: Authority::Anyone,
+        label: "change or propose a settings section",
+        example: "write({changes:[{target:\"cairn://settings/storage\",mode:\"patch\",payload:{value:{enabled:true,db:{interval:\"24h\",compact:true},jj:{interval:\"24h\"},retention:{hourly:24,daily:7,weekly:4,minimum:3},minFreeBytes:\"21474836480\"},rationale:\"Back up daily\"}}]})",
+    }],
+};
+
 pub(crate) const SETTINGS_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::Settings,
@@ -311,10 +335,11 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
                 SETTINGS_PRIVATE_DEDICATED_PROCESS_CAPACITY,
                 SETTINGS_CHANNELS,
                 SETTINGS_UPDATES,
+                KeySpec::new("storage", KeyType::Object, "File a Backups draft using {value, rationale?, wait?}. Submit this field on its own to wait."),
             ],
             label: "patch workspace settings",
             authority: Authority::OperatorApproval {
-                when: "; a patch touching accounts, enabledProviders, models, decisionModel, imageModel, speechModel, embeddingModel, openrouterRouting, routeCallsViaOpenRouter, defaultRecipe, buildServices, inference, servedApi, channels, externalReplies, gitIdentities, bugReports, maxConcurrentExecutions, maxPacedExecutions, or updates",
+                when: "; a patch touching storage, accounts, enabledProviders, models, decisionModel, imageModel, speechModel, embeddingModel, openrouterRouting, routeCallsViaOpenRouter, defaultRecipe, buildServices, inference, servedApi, channels, externalReplies, gitIdentities, bugReports, maxConcurrentExecutions, maxPacedExecutions, or updates",
                 after: "",
             },
             example: "write({changes:[{target:\"cairn://settings\",mode:\"patch\",payload:{mergeType:\"squash\",keybinds:{set:[{action:\"issue.create\",key:\"n\",modifiers:[\"meta\"]}]}}}]})",

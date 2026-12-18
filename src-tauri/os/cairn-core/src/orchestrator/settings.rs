@@ -376,6 +376,15 @@ impl Orchestrator {
 
         self.reconcile_subscription_periods();
 
+        let orch = self.clone();
+        self.spawn_detached(async move {
+            if let Err(error) =
+                crate::operator_requests::settings_change::close_stale_document_drafts(&orch).await
+            {
+                tracing::warn!(%error, "Could not close stale workspace settings drafts");
+            }
+        });
+
         // Emit config-changed event
         let _ = self.services.emitter.emit(
             "config-changed",

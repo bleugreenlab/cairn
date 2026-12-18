@@ -15,12 +15,19 @@ pub struct ResourceSample {
 macro_rules! resource_samples {
     ($($variant:ident { $($field:ident : $value:expr),* $(,)? } => $round_trip:ident),+ $(,)?) => {
         pub fn every_resource_variant() -> Vec<ResourceSample> {
-            vec![$(
+            let mut samples = vec![$(
                 ResourceSample {
                     resource: CairnResource::$variant { $($field: $value),* },
                     round_trip: RoundTrip::$round_trip,
                 }
-            ),+]
+            ),+];
+            samples.extend(crate::SettingsSection::ALL.into_iter().skip(1).map(|section| {
+                ResourceSample {
+                    resource: CairnResource::SettingsSection { section },
+                    round_trip: RoundTrip::Parser,
+                }
+            }));
+            samples
         }
 
         #[allow(dead_code)]
@@ -594,6 +601,7 @@ resource_samples! {
     Post { id: 12 } => Parser,
     PostComment { post_id: 12, comment_id: 3 } => Parser,
     Settings {} => Parser,
+    SettingsSection { section: crate::SettingsSection::ALL[0] } => Parser,
     Db {} => Parser,
     DbTable { table: "issues".to_string() } => Parser,
     DbRow { table: "issues".to_string(), pk: "a b/c".to_string() } => Parser,

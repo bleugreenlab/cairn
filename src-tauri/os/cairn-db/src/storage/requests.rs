@@ -1078,6 +1078,9 @@ pub async fn file_request_from_issue(
                     }
                 }
             }
+            if input.kind == RequestKind::SettingsChange {
+                replace_settings_drafts(conn, &input, now).await?;
+            }
             let filed = file_conn(conn, &input, now).await?;
             if let Some(generation) = filing_generation.filter(|_| filed.created) {
                 conn.execute(
@@ -1514,6 +1517,173 @@ pub struct WithdrawalSelection {
 pub struct InterruptedWithdrawal {
     pub attempt: RequestAttempt,
     pub reason: String,
+}
+
+pub async fn revise_settings_draft(
+    db: &LocalDb,
+    request: &str,
+    revision: i64,
+    target: String,
+    now: i64,
+) -> DbResult<()> {
+    let request = request.to_owned();
+    db.exclusive(move |conn| {
+        let request = request.clone();
+        let target = target.clone();
+        Box::pin(async move {
+            let current = get_conn(conn, &request)
+                .await?
+                .ok_or_else(|| error("request not found"))?;
+            if current.kind != RequestKind::SettingsChange
+                || current.state != RequestState::Open
+                || current.revision != revision
+            {
+                return Err(error("The open settings draft changed; read it again"));
+            }
+            conn.execute(
+                "UPDATE requests SET target=?2,updated_at=?3 WHERE id=?1",
+                params![request.clone(), target, now],
+            )
+            .await?;
+            conn.execute(
+                "UPDATE request_cohorts SET revision=revision+1,updated_at=?2 WHERE id=?1",
+                params![current.cohort_id, now],
+            )
+            .await?;
+            changed(conn, &request, Told::Nobody, now).await
+        })
+    })
+    .await
+}
+
+async fn replace_settings_drafts(
+    conn: &TrackedConnection,
+    input: &NormalizedRequest,
+    now: i64,
+) -> DbResult<()> {
+    let filer = &input.contribution;
+    let mut rows = conn
+        .query(
+            "SELECT r.id, r.cohort_id, c.id FROM requests r
+             JOIN request_requesters c ON c.request_id=r.id
+             WHERE r.workspace_id=?1 AND r.kind='settings_change' AND r.state='open'
+               AND r.target_identity=?2 AND c.active=1 AND c.run_id=?3 AND c.origin_uri=?4",
+            params![
+                input.workspace_id.clone(),
+                input.target_identity.clone(),
+                filer.run_id.clone(),
+                filer.origin_uri.clone()
+            ],
+        )
+        .await?;
+    let mut replaced = Vec::new();
+    while let Some(row) = rows.next().await? {
+        replaced.push((
+            row.get::<String>(0)?,
+            row.get::<String>(1)?,
+            row.get::<String>(2)?,
+        ));
+    }
+    drop(rows);
+    let attribution = RequestWithdrawal {
+        withdrawer_home: Some(filer.wake_destination.clone()),
+        withdrawer_uri: filer.origin_uri.clone(),
+        reason: Some("Replaced by a newer settings draft".into()),
+        at: now,
+    };
+    close_settings_drafts(conn, replaced, attribution, "replaced", now).await
+}
+
+pub async fn stale_settings_drafts(
+    db: &LocalDb,
+    workspace: &str,
+    target_identity: &str,
+    digest: &str,
+    now: i64,
+) -> DbResult<()> {
+    let workspace = workspace.to_owned();
+    let target_identity = target_identity.to_owned();
+    let digest = digest.to_owned();
+    db.exclusive(move |conn| {
+        let workspace = workspace.clone();
+        let target_identity = target_identity.clone();
+        let digest = digest.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT r.id, r.cohort_id, c.id FROM requests r
+                     JOIN request_requesters c ON c.request_id=r.id
+                     WHERE r.workspace_id=?1 AND r.kind='settings_change' AND r.state='open'
+                       AND r.target_identity=?2 AND c.active=1
+                       AND json_extract(r.target, '$.fromDigest') IS NOT ?3",
+                    params![workspace, target_identity.clone(), digest],
+                )
+                .await?;
+            let mut stale = Vec::new();
+            while let Some(row) = rows.next().await? {
+                stale.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            }
+            drop(rows);
+            close_settings_drafts(
+                conn,
+                stale,
+                RequestWithdrawal {
+                    withdrawer_home: None,
+                    withdrawer_uri: target_identity,
+                    reason: Some("Settings changed".into()),
+                    at: now,
+                },
+                "stale",
+                now,
+            )
+            .await
+        })
+    })
+    .await
+}
+
+async fn close_settings_drafts(
+    conn: &TrackedConnection,
+    drafts: Vec<(String, String, String)>,
+    attribution: RequestWithdrawal,
+    decision: &str,
+    now: i64,
+) -> DbResult<()> {
+    let encoded = encode(&attribution)?;
+    for (request, cohort, contribution) in drafts {
+        conn.execute(
+            "UPDATE request_requesters SET active=0,withdrawal_json=?2,filing_key=id WHERE id=?1",
+            params![contribution.clone(), encoded.clone()],
+        )
+        .await?;
+        let record = get_conn(conn, &request)
+            .await?
+            .ok_or_else(|| error("draft missing"))?;
+        if let Some(filer) = record
+            .requesters
+            .iter()
+            .find(|filer| filer.id == contribution && !filer.answered_by_call)
+        {
+            enqueue_withdrawal_notice(conn, &record, filer, now).await?;
+        }
+        recompute(conn, &cohort, now).await?;
+        conn.execute(
+            "UPDATE requests SET report_json=?2 WHERE id=?1 AND state='withdrawn'",
+            params![request.clone(), encode(&json!({"decision": decision}))?],
+        )
+        .await?;
+        changed(
+            conn,
+            &request,
+            Told::Withdrawn {
+                contributions: &[contribution],
+                by: &attribution.withdrawer_uri,
+            },
+            now,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn enqueue_withdrawal_notice(
@@ -1992,6 +2162,33 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             {
                 return Err(error(
                     "create_thread acceptance requires its exact frozen act and thread address",
+                ));
+            }
+        }
+        RequestKind::SettingsChange => {
+            let target = a
+                .target
+                .as_deref()
+                .ok_or_else(|| error("settings acceptance has no frozen draft"))?;
+            let draft: SettingsChangeFacts = decode(target)?;
+            if encode(&draft)? != target
+                || a.actor_id != "settings"
+                || a.target_identity != format!("cairn://settings/{}", draft.section.as_str())
+                || draft.revision < 1
+                || draft.from_digest.len() != 64
+                || !draft
+                    .from_digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+                || !nonblank(&draft.summary)
+                || !a.binding.names(&settings_draft_digest(target))
+                || a.appearance.evidence().transport != AppearanceTransport::AuthenticatedDesktop
+                || !appearance_meets_request_floor(&a.appearance, draft.floor)
+                || a.chained_from.is_some()
+                || a.carried_from.is_some()
+            {
+                return Err(error(
+                    "settings acceptance requires the exact verified draft",
                 ));
             }
         }
@@ -4802,6 +4999,45 @@ mod tests {
     async fn db() -> LocalDb {
         super::super::migrated_test_db("operator-requests.db").await
     }
+    #[tokio::test]
+    async fn settings_drafts_replace_revise_and_expire_without_mutating_other_runs() {
+        let db = db().await;
+        let mut draft = input(RequestKind::SettingsChange, "cairn://p/cairn/1", None);
+        draft.target_identity = "cairn://settings/storage".into();
+        draft.coalescing_key = None;
+        draft.target = Some(json!({"fromDigest": "initial", "revision": 1}).to_string());
+        let old = file_request(&db, &draft, 1).await.unwrap().request;
+        let mut other = draft.clone();
+        other.contribution.run_id = "another-run".into();
+        let other = file_request(&db, &other, 2).await.unwrap().request;
+        let new = file_request(&db, &draft, 3).await.unwrap().request;
+
+        let read = |id: &str| {
+            let id = id.to_owned();
+            let db = &db;
+            async move { get_request(db, &id).await.unwrap().unwrap() }
+        };
+        assert_eq!(read(&old.id).await.state, RequestState::Withdrawn);
+        assert_eq!(read(&other.id).await.state, RequestState::Open);
+        let revised = json!({"fromDigest": "initial", "revision": 2}).to_string();
+        revise_settings_draft(&db, &new.id, new.revision, revised.clone(), 4)
+            .await
+            .unwrap();
+        let current = read(&new.id).await;
+        assert_eq!(current.revision, new.revision + 1);
+        assert_eq!(current.target.as_deref(), Some(revised.as_str()));
+        assert!(
+            revise_settings_draft(&db, &new.id, new.revision, revised, 5)
+                .await
+                .is_err()
+        );
+        stale_settings_drafts(&db, "default", "cairn://settings/storage", "changed", 6)
+            .await
+            .unwrap();
+        assert_eq!(read(&new.id).await.state, RequestState::Withdrawn);
+        assert_eq!(read(&other.id).await.state, RequestState::Withdrawn);
+    }
+
     fn input(kind: RequestKind, origin: &str, minimum: Option<&str>) -> NormalizedRequest {
         NormalizedRequest {
             workspace_id: "default".into(),

@@ -45,6 +45,54 @@ pub(crate) const PREF_KEYS: &[&str] = &[
     "updates",
 ];
 
+pub(crate) const SECTION_GAPS: &[(cairn_uri::SettingsSection, &str, &str)] = &[
+    (
+        cairn_uri::SettingsSection::EnabledProviders,
+        "providers",
+        "cairn://p/cairn/10055",
+    ),
+    (
+        cairn_uri::SettingsSection::Channels,
+        "channels",
+        "cairn://p/cairn/10055",
+    ),
+    (
+        cairn_uri::SettingsSection::ServedApi,
+        "identity",
+        "cairn://p/cairn/10055",
+    ),
+    (
+        cairn_uri::SettingsSection::GitIdentities,
+        "identity",
+        "cairn://p/cairn/10055",
+    ),
+    (
+        cairn_uri::SettingsSection::BuildServices,
+        "devops",
+        "cairn://p/cairn/10055",
+    ),
+    (
+        cairn_uri::SettingsSection::Inference,
+        "models",
+        "cairn://p/cairn/10055",
+    ),
+];
+
+pub(crate) fn direct_document_section(section: cairn_uri::SettingsSection) -> bool {
+    let key = section.as_str();
+    (PREF_KEYS.contains(&key) || SECTION_KEYS.contains(&key))
+        && cairn_core::authorization::normalize::workspace_settings_write(
+            cairn_core::authorization::WORKSPACE_ID,
+            key,
+        )
+        .is_ok_and(|request| {
+            matches!(
+                cairn_core::authorization::policy::classify(&request.scope, false),
+                cairn_common::authorization::AuthorityPolicy::Direct
+            )
+        })
+}
+
 const CONTROL_KEYS: &[&str] = &["expectedRevision"];
 
 pub(crate) const SECTION_KEYS: &[&str] = &[
@@ -54,7 +102,15 @@ pub(crate) const SECTION_KEYS: &[&str] = &[
     "buildServices",
     "inference",
     "servedApi",
+    "storage",
 ];
+
+pub(super) fn whole_document_draft_section(key: &str) -> Option<cairn_uri::SettingsSection> {
+    cairn_uri::SettingsSection::parse(key).filter(|section| {
+        *section == cairn_uri::SettingsSection::Storage
+            || cairn_common::requests::document_settings_draft(*section)
+    })
+}
 
 pub(crate) fn is_workspace_settings_mutation(item: &ChangeItem) -> bool {
     item.mode == ChangeMode::Patch
@@ -74,12 +130,33 @@ pub(crate) fn workspace_settings_authority(
     let Some(sections) = payload.as_object() else {
         return Vec::new();
     };
-    if let Err(error) = validate_settings_keys(sections.keys().map(String::as_str))
-        .and_then(|()| settings_patch_preflight(orch, payload))
-    {
+    for (key, value) in sections {
+        if let Some(section) = whole_document_draft_section(key)
+            .filter(|section| cairn_common::requests::document_settings_draft(*section))
+        {
+            if let Err(reason) =
+                cairn_core::operator_requests::settings_change::validate_document_patch(
+                    orch,
+                    section,
+                    value.clone(),
+                )
+            {
+                return vec![Err(reason)];
+            }
+        }
+    }
+    let ordinary: serde_json::Map<_, _> = sections
+        .iter()
+        .filter(|(section, _)| whole_document_draft_section(section).is_none())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if let Err(error) = validate_settings_keys(ordinary.keys().map(String::as_str)) {
         return vec![Err(error)];
     }
-    sections
+    if let Err(error) = settings_patch_preflight(orch, &Value::Object(ordinary.clone())) {
+        return vec![Err(error)];
+    }
+    ordinary
         .iter()
         .filter(|(section, _)| !CONTROL_KEYS.contains(&section.as_str()))
         .map(|(section, value)| settings_section_request(section, value).map_err(|error| error.0))
@@ -113,6 +190,7 @@ fn validate_settings_keys<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(),
     let spec = mutation_spec(ResourceKind::Settings, ChangeMode::Patch);
     for key in keys {
         match key {
+            "storage" => return Err("Propose Backups in a separate write to cairn://settings/storage".into()),
             "github" => {
                 return Err(
                     "github is read-only via cairn://settings; connect/disconnect is UI-only"
@@ -295,7 +373,9 @@ fn settings_object(payload: &Value) -> Result<&serde_json::Map<String, Value>, S
         .ok_or_else(|| "payload must be an object of settings sections".to_string())
 }
 
-fn expected_revision(obj: &serde_json::Map<String, Value>) -> Result<Option<String>, String> {
+pub(super) fn expected_revision(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<String>, String> {
     serde_json::from_value(obj.get("expectedRevision").cloned().unwrap_or(Value::Null))
         .map_err(|error| format!("invalid expectedRevision: {error}"))
 }
@@ -584,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn every_settings_patch_key_has_an_authority_classification() {
+    fn every_settings_patch_key_has_a_section_and_authority_classification() {
         use cairn_core::authorization::policy::settings_section_is_classified;
 
         let spec = mutation_spec(ResourceKind::Settings, ChangeMode::Patch)
@@ -594,11 +674,15 @@ mod tests {
             .iter()
             .chain(spec.optional.iter())
             .flat_map(|key| std::iter::once(key.key).chain(key.aliases.iter().copied()))
-            .filter(|key| !CONTROL_KEYS.contains(key) && !settings_section_is_classified(key))
+            .filter(|key| {
+                !CONTROL_KEYS.contains(key)
+                    && (cairn_uri::SettingsSection::parse(key).is_none()
+                        || !settings_section_is_classified(key))
+            })
             .collect();
         assert!(
             unclassified.is_empty(),
-            "unclassified cairn://settings patch keys: {unclassified:?}"
+            "cairn://settings patch keys without a section URI or policy: {unclassified:?}"
         );
     }
 
@@ -742,17 +826,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_settings_patch_names_one_scope_per_section_it_touches() {
+    async fn a_workspace_patch_keeps_draftable_preferences_out_of_the_authority_prompt() {
         let orch = crate::test_support::bare_orchestrator().await;
         let item = settings_patch(serde_json::json!({
-            "keybinds": {}, "models": {}, "expectedRevision": orch.get_settings().revision
+            "keybinds": {}, "bugReports": true, "expectedRevision": orch.get_settings().revision
         }));
         let scopes: Vec<String> = workspace_settings_authority(&orch, &item)
             .into_iter()
             .map(|request| request.unwrap().scope.shorthand())
             .collect();
-        assert_eq!(scopes.len(), 2);
-        assert!(scopes.contains(&"workspace/default/settings/models:write".to_string()));
+        assert_eq!(scopes.len(), 1);
         assert!(scopes.contains(&"workspace/default/settings/keybinds:write".to_string()));
     }
 

@@ -1032,6 +1032,9 @@ impl OrchestratorBuilder {
         if let Err(error) = crate::operator_requests::create_bucket::register(&orchestrator) {
             tracing::error!(%error, "create_bucket consumer registration failed");
         }
+        if let Err(error) = crate::operator_requests::settings_change::register(&orchestrator) {
+            tracing::error!(%error, "settings_change consumer registration failed");
+        }
         // Register before the rebuilt notice so it can link the request it files.
         if let Err(error) = crate::operator_requests::search_upgrade::register(&orchestrator) {
             tracing::error!(%error, "search_upgrade consumer registration failed");

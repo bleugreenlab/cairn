@@ -220,7 +220,20 @@ fn each_address_opens_the_view_the_app_has_for_it() {
                 machine: Some("bbs".into()),
             },
         ),
-        ("cairn://settings", Surface::Settings { project: None }),
+        (
+            "cairn://settings",
+            Surface::Settings {
+                project: None,
+                section: None,
+            },
+        ),
+        (
+            "cairn://inference",
+            Surface::Settings {
+                project: None,
+                section: Some(crate::SettingsSection::Inference),
+            },
+        ),
         ("cairn://db", Surface::Database),
         ("cairn://logs", Surface::Logs),
         ("cairn://models", read("cairn://models")),

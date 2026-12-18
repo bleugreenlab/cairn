@@ -516,6 +516,7 @@ fn render_summary(
             .as_deref()
             .map(|target| format!("; search index: {}", single_line(target, usize::MAX)))
             .unwrap_or_default(),
+        RequestKind::SettingsChange => String::new(),
         RequestKind::CreateBucket => {
             operator_requests::create_bucket::decode_act(request.target.as_deref())
                 .map(|act| {

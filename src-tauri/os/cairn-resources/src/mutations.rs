@@ -15,7 +15,7 @@ mod projects;
 mod recipes;
 mod responses;
 mod routes;
-mod settings;
+pub(crate) mod settings;
 mod skills;
 
 pub(crate) use blocking::run_blocking_group;

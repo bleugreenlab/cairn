@@ -9,7 +9,7 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
-cairn-uri = { path = "../cairn-uri" }
+cairn-uri = { path = "../cairn-uri", features = ["serde"] }
 url = "2"
 regex = "1"
 globset = "0.4"

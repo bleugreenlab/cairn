@@ -70,6 +70,54 @@ pub(crate) async fn run_blocking_group(
                     "Request filing requires payload",
                 );
             };
+            if changes[index].mode == cairn_common::contract::ChangeMode::Patch {
+                use cairn_core::operator_requests::{settings_change, wait};
+
+                let Some((section, draft)) =
+                    parse_uri(&changes[index].target).and_then(|resource| {
+                        cairn_common::blocking_append::settings_patch_draft(&resource, payload)
+                    })
+                else {
+                    return BlockingGroupOutcome::refuse_all(indices, "Expected a settings draft");
+                };
+                match settings_change::apply_with_grant(orch, request, section, draft, None).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return BlockingGroupOutcome {
+                            applied: vec![BlockingApplied {
+                                index,
+                                summary: format!("Saved {}", section.as_str()),
+                                data: serde_json::Value::Null,
+                            }],
+                            blocking: None,
+                            failures: Vec::new(),
+                        }
+                    }
+                    Err(error) => return BlockingGroupOutcome::refuse_all(indices, error),
+                }
+                let filed = match settings_change::propose(orch, request, section, draft, false)
+                    .await
+                {
+                    Ok(Some(filed)) => filed,
+                    Ok(None) => return BlockingGroupOutcome::refuse_all(indices, "No draft filed"),
+                    Err(error) => return BlockingGroupOutcome::refuse_all(indices, error),
+                };
+                let summary = wait::filed_summary(&filed, &[]);
+                let outcome = wait::wait_for_filed(orch, request, &filed).await;
+                return BlockingGroupOutcome {
+                    applied: vec![BlockingApplied {
+                        index,
+                        summary,
+                        data: serde_json::to_value(&filed).unwrap_or_default(),
+                    }],
+                    blocking: Some(BlockingResult {
+                        text: outcome,
+                        artifact_uri: Some(filed.request.uri),
+                        answers: None,
+                    }),
+                    failures: Vec::new(),
+                };
+            }
             use super::not_filed::{serve_without_filing, NotFiled};
             use cairn_core::operator_requests::fenced_command::read_alternative;
             match serve_without_filing(orch, request, payload).await {

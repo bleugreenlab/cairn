@@ -38,6 +38,9 @@ fn candidate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<(), String
     if accepted.kind == RequestKind::CreateThread {
         return Err("a create_thread acceptance is dispatched or recovered by its own consumer, never carried".into());
     }
+    if accepted.kind == RequestKind::SettingsChange {
+        return Err("A settings approval is bound to one draft and cannot be carried".into());
+    }
     if accepted.kind == RequestKind::CreateBucket {
         return Err("a create_bucket acceptance is dispatched or recovered by its own consumer, never carried".into());
     }

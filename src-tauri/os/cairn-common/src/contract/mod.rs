@@ -172,6 +172,7 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     projects::PROJECT_ATTACHMENT_CONTRACT,
     projects::PROJECT_ATTACHMENTS_CONTRACT,
     projects::SETTINGS_CONTRACT,
+    projects::SETTINGS_SECTION_CONTRACT,
     projects::PROJECTS_CONTRACT,
     projects::PROJECT_SETTINGS_CONTRACT,
     projects::PROJECT_ISSUES_CONTRACT,

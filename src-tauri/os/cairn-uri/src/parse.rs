@@ -357,6 +357,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             name: (*name).to_string(),
         }),
         ["settings"] => Some(CairnResource::Settings),
+        ["settings", section] => Some(CairnResource::SettingsSection {
+            section: crate::SettingsSection::parse(section)?,
+        }),
         ["projects"] => Some(CairnResource::Projects),
         ["labels"] => Some(CairnResource::Labels),
         ["labels", label_id] => Some(CairnResource::Label {

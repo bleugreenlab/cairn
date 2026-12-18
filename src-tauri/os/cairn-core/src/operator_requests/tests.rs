@@ -1478,6 +1478,179 @@ async fn settled_failure_preserves_attempt_and_joins_late_successor_before_fresh
 }
 
 #[tokio::test]
+async fn a_preference_draft_survives_an_unrelated_save_and_uses_the_desktop_credential() {
+    let orch = fixture().await;
+    let before = orch.get_settings();
+    let section = cairn_uri::SettingsSection::BugReports;
+    let (_, baseline) = settings_change::document_snapshot(&orch, section).unwrap();
+    let filed = settings_change::propose(
+        &orch,
+        &callback("run"),
+        section,
+        &json!({"value": !before.bug_reports, "wait": false}),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request;
+    assert_eq!(
+        filed.verification_floor,
+        cairn_common::identity::VerificationLevel::OperatorCredential
+    );
+    let facts: cairn_common::requests::SettingsChangeFacts =
+        serde_json::from_str(filed.target.as_deref().unwrap()).unwrap();
+    assert_eq!(facts.diff.len(), 1);
+    assert_eq!(facts.diff[0].path, ["bugReports"]);
+    assert_eq!(facts.diff[0].from, json!(before.bug_reports));
+    assert_eq!(facts.diff[0].to, json!(!before.bug_reports));
+    assert_eq!(orch.get_settings().bug_reports, before.bug_reports);
+    orch.update_settings(crate::models::UpdateSettings {
+        orphan_cleanup_days: Some(before.orphan_cleanup_days.saturating_add(1)),
+        ..Default::default()
+    })
+    .unwrap();
+    let (principal, appearance) = operator();
+    let accepted = accepted(
+        accept(
+            &orch,
+            &filed.id,
+            filed.revision,
+            filed.facts.unwrap().version,
+            &principal,
+            &appearance,
+        )
+        .await,
+    )
+    .unwrap();
+    dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        require_request(&orch, &filed.id).await.unwrap().state,
+        RequestState::Done
+    );
+    assert_ne!(orch.get_settings().bug_reports, before.bug_reports);
+    let prior_patch = json!({"value": before.bug_reports, "wait": false});
+    assert!(settings_change::propose_against(
+        &orch,
+        &callback("run"),
+        section,
+        &prior_patch,
+        false,
+        Some(&baseline),
+    )
+    .await
+    .unwrap_err()
+    .contains("Settings changed"));
+    assert!(settings_change::apply_with_grant(
+        &orch,
+        &callback("run"),
+        section,
+        &prior_patch,
+        Some(&baseline),
+    )
+    .await
+    .unwrap_err()
+    .contains("Settings changed"));
+}
+
+#[tokio::test]
+async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination() {
+    let orch = fixture().await;
+    let folder = tempfile::tempdir().unwrap();
+    let mut destination =
+        cairn_config::storage::backup_wire_value(&cairn_config::storage::BackupSettings::default());
+    destination["id"] = json!("test-drive");
+    destination["label"] = json!("Test drive");
+    destination["target"] = json!({"kind": "directory", "path": folder.path()});
+    let initial = settings_change::propose(
+        &orch,
+        &callback("run"),
+        cairn_uri::SettingsSection::Storage,
+        &json!({"value": {"destination": destination.clone()}, "wait": false}),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request;
+    assert_eq!(
+        initial.verification_floor,
+        cairn_common::identity::VerificationLevel::LocalUserVerification
+    );
+    assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
+    let (credential_principal, credential_appearance) = operator();
+    let refusal = accept(
+        &orch,
+        &initial.id,
+        initial.revision,
+        initial.facts.as_ref().unwrap().version,
+        &credential_principal,
+        &credential_appearance,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refusal.contains("requires local user verification"),
+        "{refusal}"
+    );
+
+    destination["db"]["interval"] = json!("2d");
+    let revised = settings_change::revise(
+        &orch,
+        &initial.id,
+        initial.revision,
+        json!({"destination": destination}),
+    )
+    .await
+    .unwrap();
+    let (principal, appearance) = local_operator();
+    let attempt = accept(
+        &orch,
+        &initial.id,
+        initial.revision,
+        initial.facts.unwrap().version,
+        &principal,
+        &appearance,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(attempt, AcceptOutcome::Changed { .. }));
+    assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
+    let approved = accepted(
+        accept(
+            &orch,
+            &revised.id,
+            revised.revision,
+            revised.facts.as_ref().unwrap().version,
+            &principal,
+            &appearance,
+        )
+        .await,
+    )
+    .unwrap();
+    dispatch_accepted(&orch, &approved.attempts[0].authorization_event_id)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        require_request(&orch, &revised.id).await.unwrap().state,
+        RequestState::Done
+    );
+    let saved = cairn_config::storage::load_saved_storage(&orch.config_dir)
+        .settings
+        .unwrap();
+    let destinations = saved.destinations(&saved.backend);
+    assert_eq!(destinations.len(), 1);
+    assert_eq!(destinations[0].id, "test-drive");
+    assert_eq!(
+        cairn_config::storage::backup_wire_value(&destinations[0].schedule)["db"]["interval"],
+        json!("2d")
+    );
+}
+
+#[tokio::test]
 async fn request_done_by_its_own_attempt_records_that_attempt_as_its_fulfillment() {
     let orch = fixture().await;
     let consumer = register(&orch, RequestKind::Rebuild);
@@ -11136,6 +11309,7 @@ mod security_key_acceptance {
             RequestKind::CreateThread => {
                 unreachable!("a requested thread is filed by its collection append")
             }
+            RequestKind::SettingsChange => unreachable!("not a phone-signed card"),
             RequestKind::CreateBucket => {
                 unreachable!("a requested bucket is filed by the bucket service")
             }

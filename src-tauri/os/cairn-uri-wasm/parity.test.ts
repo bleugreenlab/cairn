@@ -28,7 +28,9 @@ const fixture: Fixture = JSON.parse(readFileSync(join(dir, "samples.json"), "utf
 describe("cairn-uri-wasm parity with the native grammar", () => {
   test("the fixture covers each kind and all execution output address shapes", () => {
     const output = fixture.samples.filter((sample) => sample.kind === "execution-output");
-    const other = fixture.samples.filter((sample) => sample.kind !== "execution-output");
+    const sections = fixture.samples.filter((sample) => sample.kind === "settings-section");
+    const other = fixture.samples.filter((sample) => sample.kind !== "execution-output" && sample.kind !== "settings-section");
+    expect(sections.map((sample) => sample.uri)).toContain("cairn://settings/storage");
     expect(output).toHaveLength(9);
     expect(new Set(other.map((sample) => sample.kind)).size).toBe(other.length);
     expect(new Set(fixture.samples.map((sample) => sample.uri)).size).toBe(fixture.samples.length);

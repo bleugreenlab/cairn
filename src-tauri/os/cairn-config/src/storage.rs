@@ -936,6 +936,10 @@ impl SavedStorage {
         }
     }
 
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
     fn unreadable(&self) -> String {
         format!("unreadable sha256={}", self.digest)
     }
@@ -1004,6 +1008,16 @@ pub fn destination_from_json(value: serde_json::Value) -> Result<BackupDestinati
         location_bounds(location, LocationField::Destination)?;
     }
     Ok(destination)
+}
+
+pub fn backup_wire_value(backup: &BackupSettings) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": backup.enabled,
+        "db": backup.db,
+        "jj": backup.jj,
+        "retention": backup.retention,
+        "minFreeBytes": backup.min_free_bytes.to_string(),
+    })
 }
 
 pub fn backup_from_json(value: serde_json::Value) -> Result<BackupSettings, String> {
@@ -1385,6 +1399,33 @@ pub enum StorageSection {
     Backup(BackupSettings),
     Destination(BackupDestination),
     RemoveDestination(String),
+}
+
+impl StorageSection {
+    pub fn from_json(key: &str, value: serde_json::Value) -> Result<Self, String> {
+        match key {
+            "backend" => backend_from_json(value).map(Self::Backend),
+            "backup" => {
+                let backup = backup_from_json(value)?;
+                backup.validate()?;
+                Ok(Self::Backup(backup))
+            }
+            _ => Err(format!("Unknown storage setting: {key}")),
+        }
+    }
+
+    pub fn edit_against(&self, current: &SavedStorage) -> Result<StorageEdit, String> {
+        match self {
+            Self::Backend(next) => Ok(backend_edit(current, next)),
+            Self::Backup(next) => {
+                if let Some(refused) = backup_save_refusal(current) {
+                    return Err(refused.into());
+                }
+                Ok(backup_edit(current, next))
+            }
+            _ => Err("Destination edits require destination classification".into()),
+        }
+    }
 }
 
 pub const STORAGE_CHANGED: &str = "Storage settings changed; review and save again";

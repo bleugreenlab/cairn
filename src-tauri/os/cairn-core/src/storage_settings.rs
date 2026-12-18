@@ -11,9 +11,338 @@ use cairn_common::identity::{
     AppearanceSnapshot, PrincipalPosition, PrincipalRef, VerificationLevel,
 };
 use cairn_common::operator_act::OperatorActType;
+use cairn_config::storage::{
+    self as config, BackupDestination, DestinationEdit, DestinationEditKind, DestinationTarget,
+    StorageSection,
+};
 use cairn_db::turso::params;
 
 use cairn_core_base::storage::LocalDb;
+
+pub fn backup_change_summary(edit: &config::StorageEdit) -> String {
+    let action = if edit.raises {
+        "Reduce backup recovery depth"
+    } else {
+        "Change backup settings"
+    };
+    format!("{action}: {} -> {}", edit.from, edit.to)
+}
+
+pub struct BackupProposal {
+    pub current: config::SavedStorage,
+    pub next: StorageSection,
+    pub edit: config::StorageEdit,
+    pub destination: Option<DestinationEdit>,
+}
+
+impl BackupProposal {
+    pub async fn load(
+        orch: &crate::internal::orchestrator::Orchestrator,
+        value: serde_json::Value,
+        from_digest: &str,
+    ) -> Result<Self, String> {
+        let current = config::load_saved_storage(&orch.config_dir);
+        if current.digest() != from_digest {
+            return Err(config::STORAGE_CHANGED.into());
+        }
+        current.settings.as_ref().map_err(Clone::clone)?;
+        if let Some(destination) = value.get("destination") {
+            if value.as_object().is_none_or(|object| object.len() != 1) {
+                return Err("A destination draft accepts only the destination field".into());
+            }
+            let (destination, next, _) =
+                classify_destination(orch, &current, destination.clone()).await?;
+            return Ok(Self {
+                current,
+                next: StorageSection::Destination(next),
+                edit: destination.storage_edit(),
+                destination: Some(destination),
+            });
+        }
+        let next = StorageSection::from_json("backup", value)?;
+        let edit = next.edit_against(&current)?;
+        Ok(Self {
+            current,
+            next,
+            edit,
+            destination: None,
+        })
+    }
+
+    pub fn facts(
+        &self,
+        proposer: PrincipalRef,
+        rationale: Option<String>,
+        edited_by_operator: bool,
+        revision: i64,
+    ) -> Result<cairn_common::requests::SettingsChangeFacts, String> {
+        let (value, summary) = match (&self.next, &self.destination) {
+            (StorageSection::Backup(backup), None) => (
+                config::backup_wire_value(backup),
+                backup_change_summary(&self.edit),
+            ),
+            (StorageSection::Destination(next), Some(destination)) => {
+                let mut value = serde_json::to_value(next).map_err(|error| error.to_string())?;
+                value["minFreeBytes"] = next.schedule.min_free_bytes.to_string().into();
+                let summary = destination_summary(destination)
+                    .unwrap_or_else(|| format!("Change backup schedule for {}", next.label));
+                (serde_json::json!({"destination": value}), summary)
+            }
+            _ => return Err("A Backups proposal must contain a schedule or destination".into()),
+        };
+        Ok(cairn_common::requests::SettingsChangeFacts {
+            section: cairn_uri::SettingsSection::Storage,
+            value,
+            diff: vec![],
+            from_digest: self.current.digest().to_owned(),
+            summary,
+            rationale,
+            proposer,
+            edited_by_operator,
+            floor: self.floor(),
+            revision,
+        })
+    }
+
+    pub async fn from_facts(
+        orch: &crate::internal::orchestrator::Orchestrator,
+        facts: &cairn_common::requests::SettingsChangeFacts,
+    ) -> Result<Self, String> {
+        let proposal = Self::load(orch, facts.value.clone(), &facts.from_digest).await?;
+        let current_facts = proposal.facts(
+            facts.proposer.clone(),
+            facts.rationale.clone(),
+            facts.edited_by_operator,
+            facts.revision,
+        )?;
+        if &current_facts != facts {
+            return Err("The reviewed draft does not match the validated Backups change".into());
+        }
+        Ok(proposal)
+    }
+
+    pub fn act_type(&self) -> Option<OperatorActType> {
+        match &self.destination {
+            Some(destination) => destination_act_type(destination.kind),
+            None => self
+                .edit
+                .raises
+                .then_some(OperatorActType::StorageBackupReduce),
+        }
+    }
+
+    pub fn floor(&self) -> VerificationLevel {
+        if self.edit.raises {
+            VerificationLevel::LocalUserVerification
+        } else {
+            VerificationLevel::OperatorCredential
+        }
+    }
+}
+
+// WHY: a folder a save adds or moves to is canonicalized here, before the
+// floor is decided, so the `to` the operator signs names the exact path the
+// settings keep; an existing folder whose path is unchanged is never touched,
+// so a dead drive can always be disabled or removed.
+pub async fn classify_destination(
+    orch: &crate::internal::orchestrator::Orchestrator,
+    current: &config::SavedStorage,
+    value: serde_json::Value,
+) -> Result<
+    (
+        DestinationEdit,
+        BackupDestination,
+        Option<BackupDestination>,
+    ),
+    String,
+> {
+    let mut next = config::destination_from_json(value)?;
+    let booted = &orch.db.booted_storage().as_ref().map_err(|_| {
+        "The storage settings this process started with are invalid; restart Cairn before changing backup destinations"
+    })?.backend;
+    let known = current
+        .settings
+        .as_ref()
+        .map(|saved| saved.destinations(booted))
+        .unwrap_or_default();
+    let previous = known.iter().find(|known| known.id == next.id).cloned();
+    let mut edit = config::destination_edit(current, booted, &next)?;
+    let moves_folder = matches!(
+        edit.kind,
+        DestinationEditKind::Add | DestinationEditKind::Retarget
+    ) && folder(&next).is_some();
+    if moves_folder {
+        let path = folder(&next).expect("a folder destination").to_string();
+        let canonical =
+            crate::backup::destination::checked_new_folder(orch, &next.id, &path, &known).await?;
+        if let crate::backup::destination::Marker::Names { destination } =
+            crate::backup::destination::read_marker(&canonical)
+        {
+            if destination != next.id {
+                return Err(format!(
+                    "{} already holds backups for the destination {destination}; choose \
+                     another folder",
+                    canonical.display()
+                ));
+            }
+        }
+        next.target = DestinationTarget::Directory {
+            path: canonical.to_string_lossy().into_owned(),
+        };
+        next.normalize()?;
+        edit = config::destination_edit(current, booted, &next)?;
+    }
+    Ok((edit, next, previous))
+}
+
+// WHY: a destination act's summary. It opens with the act in plain words and
+// the label, quoted and escaped as a descriptor value so it can imitate
+// nothing around it; the id and the complete target descriptor follow, and
+// they are the authoritative part. `None` for a non-destination save.
+pub fn destination_summary(edit: &DestinationEdit) -> Option<String> {
+    let label = format!("\"{}\"", config::descriptor_value(&edit.label));
+    let id = &edit.id;
+    let from_target = edit.from_target.as_deref().unwrap_or(&edit.from);
+    let to_target = edit.to_target.as_deref().unwrap_or(&edit.to);
+    Some(match edit.kind {
+        DestinationEditKind::Add => format!(
+            "Add backup destination {label} (id {id}): send backups to {to_target}; {}",
+            edit.to_schedule
+                .as_ref()
+                .map(config::backup_descriptor)
+                .unwrap_or_default()
+        ),
+        DestinationEditKind::Retarget => {
+            format!("Move backup destination {label} (id {id}) from {from_target} to {to_target}")
+        }
+        DestinationEditKind::Reduce => {
+            let (was, next) = (edit.from_schedule.as_ref()?, edit.to_schedule.as_ref()?);
+            format!(
+                "Reduce backup recovery depth for {label} (id {id}, {to_target}): {}; {} -> {}",
+                config::schedule_reductions(was, next).join("; "),
+                config::backup_descriptor(was),
+                config::backup_descriptor(next),
+            )
+        }
+        DestinationEditKind::Remove => format!(
+            "Remove backup destination {label} (id {id}, {from_target}); snapshots already there \
+             are kept"
+        ),
+        DestinationEditKind::Plain => return None,
+    })
+}
+
+pub fn destination_act_type(
+    kind: DestinationEditKind,
+) -> Option<cairn_common::operator_act::OperatorActType> {
+    use cairn_common::operator_act::OperatorActType as Act;
+    match kind {
+        DestinationEditKind::Add => Some(Act::StorageBackupDestinationAdd),
+        DestinationEditKind::Retarget => Some(Act::StorageBackupDestinationRetarget),
+        DestinationEditKind::Reduce => Some(Act::StorageBackupDestinationReduce),
+        DestinationEditKind::Remove => Some(Act::StorageBackupDestinationRemove),
+        DestinationEditKind::Plain => None,
+    }
+}
+
+fn folder(destination: &BackupDestination) -> Option<&str> {
+    match &destination.target {
+        DestinationTarget::Directory { path } => Some(path),
+        DestinationTarget::S3(_) => None,
+    }
+}
+
+fn mark_new_folder(
+    next: &StorageSection,
+    edit: Option<&DestinationEdit>,
+    verified: bool,
+) -> Result<(), String> {
+    let (Some(edit), StorageSection::Destination(next)) = (edit, next) else {
+        return Ok(());
+    };
+    let Some(path) = folder(next) else {
+        return Ok(());
+    };
+    if !matches!(
+        edit.kind,
+        DestinationEditKind::Add | DestinationEditKind::Retarget
+    ) {
+        return Ok(());
+    }
+    if !verified {
+        return Err("a new backup folder is marked only by a verified save".into());
+    }
+    crate::backup::destination::write_marker(std::path::Path::new(path), &next.id)
+}
+
+pub async fn apply(
+    orch: &crate::internal::orchestrator::Orchestrator,
+    current: &config::SavedStorage,
+    next: StorageSection,
+    destination: Option<&DestinationEdit>,
+    appearance: AppearanceSnapshot,
+    act_type: Option<OperatorActType>,
+) -> Result<(), String> {
+    let verified = act_type.is_some();
+    let edit = match destination {
+        Some(destination) => destination.storage_edit(),
+        None => next.edit_against(current)?,
+    };
+    let id = record(
+        &orch.db.local,
+        StorageSettingsEvent {
+            section: match &next {
+                StorageSection::Backend(_) => Section::Backend,
+                StorageSection::Backup(_) => Section::Backup,
+                _ => Section::Destination,
+            },
+            destination_id: destination.map(|edit| edit.id.clone()),
+            act_type,
+            raised: edit.raises,
+            from: edit.from,
+            to: edit.to,
+            actor: appearance.principal().clone(),
+            appearance,
+            installation_id: orch.anon_device_manager.device_id(),
+        },
+    )
+    .await?;
+    let written = mark_new_folder(&next, destination, verified)
+        .and_then(|()| config::update_storage_settings(&orch.config_dir, current, next));
+    let outcome = if written.is_ok() {
+        Outcome::Applied
+    } else {
+        Outcome::Aborted
+    };
+    if let Err(error) = settle(&orch.db.local, id, outcome).await {
+        log::error!("storage settings: journal row {id} stays unsettled: {error}");
+    }
+    written?;
+    notify_saved(orch).await;
+    Ok(())
+}
+
+pub async fn notify_saved(orch: &crate::internal::orchestrator::Orchestrator) {
+    let storage = config::load_saved_storage(&orch.config_dir);
+    if let Err(error) = cairn_db::storage::requests::stale_settings_drafts(
+        &orch.db.local,
+        crate::authorization::WORKSPACE_ID,
+        "cairn://settings/storage",
+        storage.digest(),
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    {
+        tracing::error!(%error, "Could not close stale Backups drafts");
+    }
+    crate::operator_requests::delivery::kick();
+    if let Err(error) = orch.services.emitter.emit(
+        "db-change",
+        serde_json::json!({"table": "storage_settings_events", "action": "insert"}),
+    ) {
+        tracing::warn!(%error, "Could not notify clients of the storage settings save");
+    }
+}
 
 /// Which half of `storage:` a save wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

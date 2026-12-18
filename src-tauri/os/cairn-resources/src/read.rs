@@ -60,7 +60,11 @@ use cairn_platform::stack::off_frame;
 use cairn_uri::{parse_uri, CairnResource};
 use std::path::Path;
 
-fn executors_format(params: &[QueryParam], resource: &str, keys: &[&str]) -> Result<bool, String> {
+fn resource_json_format(
+    params: &[QueryParam],
+    resource: &str,
+    keys: &[&str],
+) -> Result<bool, String> {
     if let Some(param) = params
         .iter()
         .find(|param| param.key != "format" && !keys.contains(&param.key.as_str()))
@@ -4496,6 +4500,10 @@ async fn render_resource_body(
                 read_action(orch, &action_id, Some(&project)).await
             }
         }).await?,
+        CairnResource::SettingsSection { section } => off_frame(|| async move {
+            let json = resource_json_format(&params, "settings section", &[])?;
+            super::settings::read_section(orch, section, json).await
+        }).await?,
         CairnResource::Settings => off_frame(|| async move {
             if let Some(error) = reject_query_params("settings", &params) {
                 Err(error)
@@ -4645,7 +4653,7 @@ async fn executors_fleet_page(
     orch: &Orchestrator,
     params: &[QueryParam],
 ) -> Result<String, String> {
-    match executors_format(params, "the executors collection", &[]) {
+    match resource_json_format(params, "the executors collection", &[]) {
         Err(error) => Err(error),
         Ok(json) => {
             let captured_at = cairn_core::internal::fleet::unix_time_ms();
@@ -4805,7 +4813,7 @@ async fn executor_page(
     name: String,
     params: &[QueryParam],
 ) -> Result<String, String> {
-    match executors_format(params, "executor resources", &["view", "request"]) {
+    match resource_json_format(params, "executor resources", &["view", "request"]) {
         Err(error) => Err(error),
         Ok(json) => {
             let view = find_query_value(params, "view");

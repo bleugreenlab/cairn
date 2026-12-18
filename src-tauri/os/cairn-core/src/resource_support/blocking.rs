@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 pub use cairn_common::blocking_append::BlockingKind;
 
 pub fn blocking_append_kind(item: &ChangeItem) -> Option<BlockingKind> {
+    if item.mode == ChangeMode::Patch
+        && cairn_common::blocking_append::waiting_settings_patch(
+            &item.target,
+            item.payload.as_ref(),
+        )
+    {
+        return Some(BlockingKind::Requests);
+    }
     cairn_common::blocking_append::blocking_append_kind(
         &item.target,
         item.mode == ChangeMode::Append,

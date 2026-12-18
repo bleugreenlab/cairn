@@ -23,8 +23,10 @@ use cairn_common::authorization::{
 /// local mutation that silently changes what every subsequent agent in this
 /// workspace can do. That is the failure mode the prompt exists to catch.
 const CAPABILITY_BEARING_SETTINGS: &[&str] = &[
+    "storage",
     // Provider credentials and the identities agents authenticate as.
     "accounts",
+    "github",
     // Which models and providers agent work is routed to — where prompts,
     // code, and credentials actually go. Installing a provider adds a
     // destination every future agent can be routed to; removing one takes a
