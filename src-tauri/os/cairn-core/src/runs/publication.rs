@@ -1,5 +1,3 @@
-//! Prepare, seal, and publish routed deltas through one branch authority.
-
 use std::path::Path;
 
 use super::batches::held;
@@ -22,26 +20,13 @@ pub(crate) struct PublishedSlotDelta {
     pub commit: String,
     pub patch: String,
     pub paths: Vec<String>,
-    /// The fix landed directly on the commit the batch ran against. False when
-    /// the branch advanced first and the delta was merged onto (or was already
-    /// carried by) a newer head: `commit` then holds code the batch never ran.
     pub landed_on_tested_base: bool,
-    /// Paths the delta changed that were left out of `commit` because the
-    /// publisher was told to withhold them. When the delta changed nothing
-    /// else, nothing landed and `commit` is the commit the batch ran on.
     pub withheld: Vec<String>,
 }
 
-/// Why a check's delta did not land, split by what offering the same delta
-/// again could do. Its text is the publisher's own account.
 #[derive(Debug)]
 pub(crate) enum CheckDeltaRefusal {
-    /// Nothing was consumed: the delta's upload is still staged, or the
-    /// repository could not be read. Offering it again may land it.
     Retryable(String),
-    /// Offering it again would meet the same refusal: its upload receipt is
-    /// spent or expired, there is nothing to install it from, or the publisher
-    /// discarded it (check output is never held; see [`DeltaFold::Exact`]).
     Spent(String),
 }
 
@@ -53,13 +38,6 @@ impl std::fmt::Display for CheckDeltaRefusal {
     }
 }
 
-/// Publish a durable check's delta, recovering a landing made before its
-/// result checkpoint. The lower bound is the request's persisted acceptance
-/// time, never a fresh timestamp chosen by a restarted driver.
-///
-/// The delta's changes to `withheld` are left out (see
-/// [`cairn_core_base::jj::withhold_delta_paths`]) and named in the result; the rest
-/// lands as one narrowed commit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_and_seal_slot_delta_replayable(
     orch: &Orchestrator,
@@ -87,7 +65,6 @@ pub(crate) async fn publish_and_seal_slot_delta_replayable(
     .await
 }
 
-/// The paths a delta changes that `admits` does not accept.
 pub(crate) fn delta_paths_outside(
     repository: &Path,
     delta: &crate::fleet::MutationDelta,
@@ -111,11 +88,7 @@ pub(crate) fn delta_paths_outside(
         .collect())
 }
 
-/// Publish a delta that may change only the paths
-/// `admits` accepts. One that changes any other is discarded unlanded, naming
-/// them: what a command was allowed to rewrite is the whole of what it may
-/// publish.
-#[allow(clippy::too_many_arguments)] // The publication's coordinates, plus its one restriction.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_and_seal_slot_delta_within(
     orch: &Orchestrator,
     store_dir: &Path,
@@ -162,10 +135,6 @@ async fn publish_and_seal_slot_delta_inner(
         store_dir: store_dir.to_path_buf(),
         branch: branch.to_string(),
     };
-    // Installed, pinned, its branch prepared, and integrated onto the prepared
-    // head before the lock (I3, I4). The barrier releases the lock before it
-    // returns: receipt finalization releases staging files and patch capture
-    // reads immutable commits, so neither needs the store.
     let mut prepared =
         match prepare_slot_publication(orch, &target, request, delta, message, author).await {
             Ok(prepared) => prepared,
@@ -178,8 +147,6 @@ async fn publish_and_seal_slot_delta_inner(
             Err(error) => return Err(CheckDeltaRefusal::Spent(error.to_string())),
         };
     prepared.prior_since_ms = prior_since_ms;
-    // Taken before the barrier consumes the slot: the upload is installed by
-    // now, so it is finalized whether the fix lands, is superseded, or fails.
     let consume_receipt = prepared.available.consume_receipt;
     let finalize_receipt = || {
         if consume_receipt {
@@ -194,10 +161,6 @@ async fn publish_and_seal_slot_delta_inner(
             }
         }
     };
-    // Withheld paths are left out before anything lands. The rest of the delta
-    // publishes as its own narrowed commit, prepared (and so pinned) before the
-    // original's slot is released; a delta that changed nothing else
-    // publishes nothing.
     let narrowed;
     let mut publishing = delta;
     let mut withheld_paths = Vec::new();
@@ -267,7 +230,6 @@ async fn publish_and_seal_slot_delta_inner(
             )),
         };
         if let Some(refused) = refused {
-            // Dropping the slot releases its pin: the delta is discarded.
             drop(prepared);
             finalize_receipt();
             return Err(CheckDeltaRefusal::Spent(refused));
@@ -293,8 +255,6 @@ async fn publish_and_seal_slot_delta_inner(
     let mut outcome = match landed {
         Ok(publication) => publication.outcome,
         Err(SlotPublicationError::Superseded) => return Ok(None),
-        // Check output that did not land is discarded, never held: its pin is
-        // released and any upload it came with was consumed above.
         Err(error) => return Err(CheckDeltaRefusal::Spent(error.to_string())),
     };
     outcome.capture_patch(&target.repository);
@@ -306,9 +266,6 @@ async fn publish_and_seal_slot_delta_inner(
             integration,
             ..
         } => {
-            // Fails closed: a fix whose commit never reached `refs/heads/*` is
-            // not published, and reporting its sha would hand the caller a
-            // commit no git consumer can see.
             export.map_err(|error| {
                 CheckDeltaRefusal::Spent(format!(
                     "delta {} was sealed locally but remains unpublished: {error}",
@@ -317,8 +274,6 @@ async fn publish_and_seal_slot_delta_inner(
             })?;
             (landed.head, patch, integration.is_none())
         }
-        // The branch head already carries this fix. There is nothing to seal,
-        // and an empty commit is not a better answer than saying so.
         SlotPublicationOutcome::AlreadyLanded { head } => {
             let on_base = head == delta.base_commit;
             (head, String::new(), on_base)
@@ -358,16 +313,8 @@ async fn publish_and_seal_slot_delta_inner(
     }))
 }
 
-/// Land check output under the barrier's reservation and store guard, and
-/// only on the exact head it was tested on.
-///
-/// Check output is valid only for the tree it ran on. Unlike an agent's edits,
-/// a formatter delta must never be integrated onto a newer head, so it is
-/// compared with `expected_head`, the head the barrier revalidated under this
-/// guard, rather than at preparation time: a commit arriving while the fold
-/// waits for the lock, or a base advance its own preparation made, supersedes
-/// it too. A landing that fails is discarded, never held, so no later drain
-/// can replay stale output onto a newer head.
+// WHY: Check output is valid only for the tested tree, even if the head moved
+// while waiting for branch preparation or the store lock.
 async fn land_prepared_check_delta(
     orch: &Orchestrator,
     own: OwnDelta<'_>,
@@ -384,8 +331,6 @@ async fn land_prepared_check_delta(
         slot,
         ..
     } = own;
-    // `available` is kept until the landing transaction has committed: its
-    // pin protects the delta's objects through the publication attempt.
     let PreparedSlot {
         available,
         plan,
@@ -492,10 +437,8 @@ pub(crate) fn validate_publication_identity(
     Ok(())
 }
 
-/// Why a routed delta's objects are not in the project store.
 struct DeltaNotInstalled {
     error: String,
-    /// See [`SlotPublicationError::NotInStore`].
     upload_staged: bool,
 }
 
@@ -539,8 +482,6 @@ fn make_delta_objects_available(
     let staged = orch.object_plane.staged_delta(receipt).ok_or_else(|| {
         DeltaNotInstalled::spent("managed delta receipt is expired or stale".to_string())
     })?;
-    // The upload stays staged through every failure below: it is consumed only
-    // after a publication attempt that installed it.
     let install = || -> Result<std::path::PathBuf, String> {
         let pack = std::fs::read(&staged.path)
             .map_err(|error| format!("read staged managed delta pack: {error}"))?;
@@ -568,8 +509,6 @@ fn make_delta_objects_available(
         };
         let installed = cairn_codec::transfer::install_pack(&objects_dir, &validated)
             .map_err(|error| format!("install managed delta pack: {error}"))?;
-        // A shallow canonical repository's history stops at its own boundary, and
-        // the walk's throwaway repository cannot see that file unless it is passed.
         let shallow = cairn_codec::transfer::shallow_commits(repository)
             .map_err(|error| format!("read canonical repository shallow boundary: {error}"))?;
         cairn_codec::transfer::verify_commit_closure(
@@ -646,12 +585,6 @@ pub struct RunnerPublicationTarget {
     pub branch: String,
 }
 
-/// A delta the runner accepted, whatever became of it.
-///
-/// `consume_receipt` sits beside the outcome rather than inside it because a
-/// managed upload has been validated and installed by the time either outcome
-/// is reached, so finalizing it is the caller's obligation on every branch.
-/// Held here, no branch can be written that forgets it.
 #[derive(Debug)]
 pub struct SlotPublication {
     pub(crate) consume_receipt: bool,
@@ -662,36 +595,21 @@ pub struct SlotPublication {
 pub(crate) enum SlotPublicationOutcome {
     Published {
         landed: cairn_vcs::LogicalHeadPublication,
-        /// The jj→git export leg of this publication. `Err` means the commit is
-        /// sealed in the store but `refs/heads/<branch>` never moved, so it must
-        /// not be reported as committed.
         export: Result<(), String>,
-        /// Empty when `patch_unavailable` says why it could not be read.
         patch: String,
-        /// Why the landed patch could not be captured. Capturing it happens
-        /// after the bookmark moved, so its failure is a missing line count,
-        /// never an unpublished commit.
         patch_unavailable: Option<String>,
-        /// Present when the branch moved while the batch ran and its changes
-        /// were merged onto the head the branch actually held.
         integration: Option<IntegrationNote>,
-        /// The head the landing transaction was expected to find.
         published_onto: String,
     },
-    /// The branch head's tree already carries this batch's content.
-    AlreadyLanded { head: String },
-    /// This very batch's delta was published earlier, by a runner process that
-    /// ended before it could say so: its landing is in the store's operation
-    /// log under the batch's publication key. `export` is the branch ref's
-    /// export, climbed again in case that process ended between the two.
+    AlreadyLanded {
+        head: String,
+    },
     PublishedEarlier {
         head: String,
         export: Result<(), String>,
     },
 }
 
-/// The key a routed batch's delta landing is recorded under, so a later runner
-/// process can tell whether it landed (see [`cairn_vcs::find_keyed_publication`]).
 pub(crate) fn publication_key(request_id: &str) -> String {
     format!("run-batch:{request_id}")
 }
@@ -699,57 +617,25 @@ pub(crate) fn publication_key(request_id: &str) -> String {
 #[derive(Debug)]
 pub(crate) struct IntegrationNote {
     pub(crate) head: String,
-    /// An amend cannot rewrite a head the batch never built on — under a
-    /// straddle that commit may be a sibling's landed work. The amend became a
-    /// child of the moved head instead.
+    // WHY: A moved head can contain a sibling's work. Preserve it by publishing a child
+    // with the head's description instead of amending a commit the batch never built on.
     pub(crate) amend_converted: bool,
 }
 
-/// Why a routed batch could not be published, classified by where its sealed
-/// delta was when publication stopped.
-///
-/// The classification is the whole point. A batch that ran and sealed a commit
-/// has done real work, and what the agent must be told depends entirely on
-/// whether this machine holds that commit: before the store has it there is
-/// nothing to retry and the edits have to be re-applied; once it has it, the
-/// commit is held and republished, and re-applying the edits would duplicate
-/// them. A blanket conversion of every error into one variant is what once told
-/// an agent a sealed commit had not been made.
 #[derive(Debug)]
 pub enum SlotPublicationError {
-    /// Publication stopped before the delta was installed and verified in the
-    /// project store (target resolution, upload receipt, pack install,
-    /// base-ancestry check). Nothing is held host-side.
     NotInStore {
         delta: String,
         error: String,
-        /// Whether the delta's upload is still staged under its receipt, so
-        /// offering the same delta again could still install it. False when
-        /// the receipt names no staged upload (an earlier attempt consumed it,
-        /// it expired, or its connection was replaced), when it does not match
-        /// the routed execution, or when the delta came with no upload at all.
         upload_staged: bool,
     },
-    /// Installed in the store, but the branch could not be advanced. The delta
-    /// is held for republication at the next commit barrier on the branch.
-    /// `consume_receipt` is the caller's obligation exactly as on a
-    /// publication: the upload was installed, so its staging copy is spent.
     Held {
         consume_receipt: bool,
         held: Box<held::HeldDelta>,
     },
-    /// The branch moved while the batch ran and its changes conflict with what
-    /// moved onto it. The delta is kept under a stranded ref.
     Straddled(String),
-    /// The branch was retired before the delta could land: its issue resolved,
-    /// or the job publishing it was archived. Nothing was sealed onto the
-    /// branch; the delta is kept under a stranded ref so the work is not lost.
     Retired(String),
-    /// Check output whose tested head is no longer the branch head. Nothing
-    /// landed, and nothing is held or stranded.
     Superseded,
-    /// Check output that could not land on its tested head. It is discarded
-    /// rather than held: see [`DeltaFold::Exact`].
     Discarded(String),
 }
 
@@ -770,55 +656,40 @@ impl std::fmt::Display for SlotPublicationError {
     }
 }
 
-/// Why publishing a delta the store already holds did not land it.
 #[derive(Debug)]
 pub(crate) enum PublishFailure {
-    /// Its changes conflict with what the branch now holds.
     Conflicted { head: String, paths: Vec<String> },
-    /// The job publishing it may no longer write to the branch. Not retryable:
-    /// unlike [`Self::Failed`], holding the delta for a later barrier would only
-    /// replay the same refusal.
     Retired(branch::BranchRetired),
-    /// Anything else. The delta is still in the store and can be retried.
     Failed(String),
 }
 
-// Sound only because every fallible step of [`publish_available_delta`] runs
-// after the delta is installed: a failure there is always retryable.
+// WHY: Every fallible step in publish_available_delta runs after installation,
+// so a bare error can hold the installed delta for retry. A failure before
+// installation needs a distinct outcome.
 impl From<String> for PublishFailure {
     fn from(error: String) -> Self {
         Self::Failed(error)
     }
 }
 
-/// A delta installed and verified in the project store, protected from
-/// pruning for as long as this value lives.
 pub struct AvailableDelta {
     consume_receipt: bool,
     _pin: cairn_core_base::jj::DeltaObjectPin,
 }
 
-/// The invoking run batch's own sealed result: the one in-flight batch a
-/// commit barrier may land under. Minted only from proof that the batch can
-/// publish nothing more (its delta installed and verified in the store, or its
-/// outcomes read back with no delta after it won its settle gate), naming the
-/// job that parked the batch and the project, store and branch it was sealed
-/// for. A child task sharing its parent's branch is named itself, never the
-/// branch's owner. The fields are private so nothing outside this module can
-/// assert one.
+// WHY: Only this module mints proof that a batch can publish nothing more:
+// its delta was installed and verified, or settlement won the gate and read
+// back no delta. The exemption names the batch's own job, not the branch owner.
 #[derive(Debug, Clone)]
 pub struct SealedPublication {
     pub(crate) job_id: String,
     pub(crate) request_id: String,
     pub(crate) project_id: String,
-    /// The store's canonical key, resolved strictly when minted.
     pub(crate) store_key: String,
     pub(crate) branch: String,
 }
 
 impl SealedPublication {
-    /// A routed delta now installed and verified in the store. `None` for a
-    /// request no job parked (a system check's fix): nothing of its own waits.
     fn delivered(
         _available: &AvailableDelta,
         target: &RunnerPublicationTarget,
@@ -833,8 +704,6 @@ impl SealedPublication {
         })
     }
 
-    /// A batch whose settlement, run only after it won its settle gate, read
-    /// its outcomes back with no delta among them.
     fn verified_empty(
         s: &RunBatchSettlement,
         resolution: &branch::BranchResolution,
@@ -857,10 +726,6 @@ impl SealedPublication {
         &self.request_id
     }
 
-    /// Whether this was sealed for exactly this target: the project by id, the
-    /// store by its strictly resolved canonical path, the branch by name. A
-    /// store that cannot be resolved now (deleted since minting, say) matches
-    /// nothing, even under the spelling it was minted with.
     pub(crate) fn is_for(&self, project_id: &str, store: &Path, branch: &str) -> bool {
         self.project_id == project_id
             && self.branch == branch
@@ -885,18 +750,12 @@ impl SealedPublication {
     }
 }
 
-/// The canonical key of a store a capability is minted for, with no fallback to
-/// its spelling: an unresolvable store mints no capability, so its publication
-/// is admitted only as an ordinary writer.
 fn strict_store_key(store: &Path) -> Option<String> {
     std::fs::canonicalize(store)
         .ok()
         .map(|path| path.to_string_lossy().into_owned())
 }
 
-/// Everything needed to publish a delta the store already holds. Deliberately
-/// free of the routed request, so a held delta can be republished long after
-/// the batch that sealed it returned.
 pub(crate) struct DeltaPublication<'a> {
     pub(crate) repository: &'a Path,
     pub(crate) store_dir: &'a Path,
@@ -906,22 +765,11 @@ pub(crate) struct DeltaPublication<'a> {
     pub(crate) delta_commit: &'a str,
     pub(crate) message: &'a str,
     pub(crate) author: Option<&'a PublicationIdentity>,
-    /// The job whose check status a landing invalidates.
     pub(crate) job_id: Option<&'a str>,
-    /// The run that sealed the delta, whose session the publication authority
-    /// checks. `None` for system publications and held rows recorded before
-    /// held rows named their run.
     pub(crate) run_id: Option<&'a str>,
-    /// The enclosing store-lock hold, whose phases this publication reports.
     pub(crate) trace: Option<&'a JjStoreOperationTrace>,
-    /// The in-flight batch this publication is the sealed result of, if any.
     pub(crate) admission: crate::orchestrator::BatchAdmission<'a>,
-    /// The key this landing is recorded under in the store's operation log.
-    /// `None` for a republished held delta, which has no batch of its own.
     pub(crate) key: Option<String>,
-    /// Look for a landing already recorded under `key` since this instant
-    /// before landing anything. Set only when a runner process re-drives a
-    /// batch an earlier process may have published before it ended.
     pub(crate) prior_since_ms: Option<i64>,
 }
 
@@ -970,9 +818,6 @@ fn resolve_runner_publication_target(
     })
 }
 
-/// Install a routed delta's objects in the project store, pin them, and verify
-/// the delta descends from its declared base. Every failure here leaves the
-/// store without the delta, so nothing can be held.
 fn make_delta_available(
     orch: &Orchestrator,
     repository: &Path,
@@ -981,8 +826,6 @@ fn make_delta_available(
 ) -> Result<AvailableDelta, DeltaNotInstalled> {
     let (consume_receipt, installed_pack) =
         make_delta_objects_available(orch, repository, request, delta)?;
-    // An installed upload is still staged here: only a publication attempt
-    // consumes it.
     let not_pinned = |error: String| DeltaNotInstalled {
         error,
         upload_staged: consume_receipt,
@@ -1001,12 +844,6 @@ fn make_delta_available(
     })
 }
 
-/// Install a routed delta's objects into its repository and pin them, the
-/// step every publication takes first, without sealing anything onto a
-/// branch: for a caller that reads what the delta changed instead of landing
-/// it. Nothing retries the import, so an upload is consumed whether or not it
-/// installed. Returns the canonical repository and the pin, which keeps the
-/// objects reachable while it is held.
 pub(crate) fn import_routed_delta(
     orch: &Orchestrator,
     request: &CellRequest,
@@ -1033,19 +870,11 @@ pub(crate) fn import_routed_delta(
         .map_err(|unavailable| unavailable.error)
 }
 
-/// A branch prepared for publication: its immutable coordinate, and the
-/// database its base relationship is revalidated against under the store lock.
 pub struct PublicationCoordinate {
     pub prepared: PreparedBranch,
     pub db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
 }
 
-/// Prepare `branch` onto its base for an owner's publication, outside the
-/// store lock.
-///
-/// `sealed` is the invoking run batch's own [`SealedPublication`], minted only
-/// from its proofs, so that batch does not hold up its own preparation. Every
-/// other in-flight batch on the branch still does.
 pub(crate) async fn prepare_publication(
     orch: &Orchestrator,
     project_id: &str,
@@ -1067,19 +896,15 @@ pub(crate) async fn prepare_publication(
     Ok(PublicationCoordinate { prepared, db })
 }
 
-/// Whose publication a commit barrier prepares its branch for.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparationKey<'a> {
     pub(crate) project_id: &'a str,
     pub(crate) branch: &'a str,
     pub(crate) owner_job_id: Option<&'a str>,
-    /// See [`prepare_publication`].
     pub(crate) sealed: Option<&'a SealedPublication>,
 }
 
 impl<'a> PreparationKey<'a> {
-    /// A routed delta's branch, prepared for its owner, with the sealed result
-    /// its installation proved.
     fn for_slot(
         target: &'a RunnerPublicationTarget,
         request: &'a CellRequest,
@@ -1117,28 +942,12 @@ fn unprepared(reason: &str) -> String {
     format!("its branch could not be prepared for publication ({reason})")
 }
 
-/// A routed delta made ready to land: installed, pinned, its branch prepared,
-/// and — when it could be — integrated against the head that preparation
-/// captured.
-///
-/// Everything here is computed without the store lock. The objects are pinned
-/// from installation until the landing transaction commits or a held ref takes
-/// over (I4), and the plan is only used under the lock if the branch is still
-/// at the head it was computed against (I3). A branch that could not be
-/// prepared is kept as the reason, so the installed delta is held with it and
-/// never reported as having missed the store.
 pub struct PreparedSlot {
     pub(crate) available: AvailableDelta,
-    /// Planned on the prepared head, never on the branch name.
     pub(crate) plan: Option<IntegrationPlan>,
     pub coordinate: Result<PublicationCoordinate, String>,
-    /// The batch's own sealed result, proven by the installation.
     pub(crate) sealed: Option<SealedPublication>,
-    /// The agent run publishing it, set by the run barrier. Carried to the
-    /// locked publication authority and into a hold, so the run's session is
-    /// judged however late the delta lands.
     pub(crate) run_id: Option<String>,
-    /// See [`DeltaPublication::prior_since_ms`].
     pub prior_since_ms: Option<i64>,
 }
 
@@ -1175,13 +984,6 @@ fn slot_delta_publication<'a>(
     }
 }
 
-/// Install, pin, prepare, and integrate a routed delta without holding the
-/// store lock.
-///
-/// Only installation can fail the publication here, and then nothing is in
-/// the store and nothing is held. A branch that cannot be prepared, or an
-/// integration that cannot be planned, is carried to the barrier, which holds
-/// the delta or plans again under the lock.
 pub async fn prepare_slot_publication(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
@@ -1211,8 +1013,6 @@ pub async fn prepare_slot_publication(
         prior_since_ms: None,
     };
     if cairn_core_base::jj::is_request_branch(&target.branch) {
-        // Nothing to prepare: a request branch is sealed exactly on the run's
-        // base, and preparation refuses the namespace by name.
         prepared.coordinate = exact_request_coordinate(orch, target, request).await;
     } else {
         prepare_slot_branch(orch, target, request, delta, message, author, &mut prepared).await;
@@ -1220,16 +1020,10 @@ pub async fn prepare_slot_publication(
     Ok(prepared)
 }
 
-/// Runs once, right after the next exact coordinate captures its target's tip,
-/// so a test can move the target inside the seal's preparation interval.
 #[cfg(any(test, feature = "test-utils"))]
 pub static AFTER_EXACT_CAPTURE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
     std::sync::Mutex::new(None);
 
-/// The exact coordinate an operator request's branch is sealed at: head and
-/// base are both the run's base, and the target is the project's default
-/// branch at its current tip. The branch does not exist yet; the publication
-/// creates it, expecting it absent, under the store lock.
 async fn exact_request_coordinate(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
@@ -1294,21 +1088,15 @@ async fn exact_request_coordinate(
     })
 }
 
-/// What [`seal_request_delta`] sealed: the one commit on the request branch,
-/// and the base that is its only parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedRequestCommit {
     pub commit: String,
     pub base: String,
 }
 
-/// Why [`seal_request_delta`] sealed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SealRefusal {
-    /// The target moved past the tip the seal captured, so the delta can no
-    /// longer be sealed exactly there. Running again on the new tip may.
     BaseMoved(String),
-    /// Anything else. Running again would meet the same refusal.
     Refused(String),
 }
 
@@ -1320,15 +1108,6 @@ impl std::fmt::Display for SealRefusal {
     }
 }
 
-/// Seal an accepted operator request's delta as exactly one commit on its own
-/// branch `branch` (`cairn_core_base::jj::REQUEST_BRANCH_PREFIX`), authored by the
-/// managed identity, whose only parent is the run's base. The branch must not
-/// exist yet: it is created expecting it absent, under the store lock.
-///
-/// The delta must change something, and only paths `admits` accepts. Anything
-/// else is refused; a branch or target that moved before the seal is
-/// [`SealRefusal::BaseMoved`]. Either way nothing is kept: an exact seal is
-/// never held, stranded or integrated.
 pub async fn seal_request_delta(
     orch: &Orchestrator,
     store_dir: &Path,
@@ -1391,8 +1170,6 @@ pub async fn seal_request_delta(
     })
 }
 
-/// Prepare (again) the branch an installed delta lands on, and plan the delta
-/// onto the head that preparation captured.
 async fn prepare_slot_branch(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
@@ -1408,7 +1185,6 @@ async fn prepare_slot_branch(
         .await;
     prepared.coordinate = coordinate;
     if let Ok(coordinate) = &prepared.coordinate {
-        // Planning only: nothing is admitted or moved here.
         let publication = slot_delta_publication(
             target,
             request,
@@ -1427,15 +1203,6 @@ async fn prepare_slot_branch(
     }
 }
 
-/// Land a prepared delta onto `expected_head` under the caller's branch
-/// reservation and store guard.
-///
-/// The caller revalidated the prepared coordinate under `guard` before its
-/// first landing, and `expected_head` is the exact head the branch holds now:
-/// the prepared head, or the one the held deltas drained ahead of this delta
-/// left under the same guard. A delta whose branch could not be prepared, or
-/// whose landing fails after installation, is held here; one that conflicts
-/// with the head is stranded.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn land_prepared_slot_delta(
     orch: &Orchestrator,
@@ -1449,8 +1216,6 @@ pub(crate) async fn land_prepared_slot_delta(
     expected_head: &str,
     prepared: PreparedSlot,
 ) -> Result<SlotPublication, SlotPublicationError> {
-    // `available` is kept to the end: its pin protects the delta's objects
-    // until the landing transaction has committed or a held ref has taken over.
     let PreparedSlot {
         available,
         plan,
@@ -1527,9 +1292,6 @@ pub(crate) async fn land_prepared_slot_delta(
     }
 }
 
-/// Hold an installed delta that could not land. Written while `available`
-/// still pins the objects, so the ref takes over protecting them before the
-/// pin is released.
 #[allow(clippy::too_many_arguments)]
 async fn hold_slot_delta(
     orch: &Orchestrator,
@@ -1573,7 +1335,6 @@ async fn hold_slot_delta(
     }
 }
 
-/// A routed delta a commit barrier lands after whatever held work it drains.
 pub struct OwnDelta<'a> {
     pub(crate) target: &'a RunnerPublicationTarget,
     pub(crate) request: &'a CellRequest,
@@ -1584,42 +1345,17 @@ pub struct OwnDelta<'a> {
     pub(crate) fold: DeltaFold,
 }
 
-/// How a barrier lands its own delta once the branch is prepared and guarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeltaFold {
-    /// An agent's edits: merged onto whatever head the branch holds, and held
-    /// when they cannot land.
     Integrate,
-    /// A check's output, valid only for the tree it ran on: it lands only on
-    /// that exact head, and is otherwise discarded, never held, so no later
-    /// drain can replay stale output onto a newer head.
     Exact,
 }
 
-/// What a prepared barrier did. Its store lock is already released.
 pub(crate) struct PreparedBarrier {
     pub(crate) drained: Vec<held::Drained>,
-    /// The own delta's landing, hold, or strand, when it was given one.
     pub(crate) own: Option<Result<SlotPublication, SlotPublicationError>>,
 }
 
-/// The one commit barrier every managed landing on a branch goes through: a
-/// run batch's own delta, the held deltas a commit_msg or a PR action drains
-/// ahead of it, and a system check's fix.
-///
-/// The branch is prepared with nothing held. Then the branch is reserved, and
-/// only then the store guard taken, so a reservation is never awaited under
-/// the guard. Under both the original capture is revalidated before anything
-/// moves; if the branch, its base, or its relationship moved in between, both
-/// are released and the branch is prepared again, at most
-/// [`PREPARATION_ATTEMPTS`] times, so preparation never runs under this
-/// barrier's own reservation. Once it holds, held deltas land oldest first and
-/// then the own delta, each revalidated against the exact head the one before
-/// it left under this same guard. The guard is released after the landings and
-/// the reservation after any hold or strand is written, so the settlement that
-/// follows (origin push, receipt) holds neither. Nothing lands on a head that
-/// was not prepared, and an installed delta that cannot land is held, never
-/// dropped.
 pub(crate) async fn prepared_barrier(
     orch: &Orchestrator,
     store: Option<&Path>,
@@ -1628,7 +1364,6 @@ pub(crate) async fn prepared_barrier(
     key: PreparationKey<'_>,
     mut own: Option<OwnDelta<'_>>,
 ) -> PreparedBarrier {
-    // A delta carries the coordinate prepared with its installation.
     let mut standalone = match own {
         Some(_) => Err(String::new()),
         None => key.prepare(orch).await,
@@ -1647,8 +1382,6 @@ pub(crate) async fn prepared_barrier(
             let reason = "the branch's store has no lock to publish under";
             return refuse_barrier(orch, key, drain, own, reason).await;
         };
-        // Held until this function returns: through the landings and any
-        // hold or strand they leave.
         let reservation = match orch
             .reserve_branches(store_path, &[key.branch], operation, STORE_LOCK_TIMEOUT)
             .await
@@ -1674,9 +1407,6 @@ pub(crate) async fn prepared_barrier(
         };
         match coordinate.prepared.revalidate(&coordinate.db, &guard).await {
             Ok(()) => {}
-            // An exact coordinate is pinned to the tip it captured, and its
-            // namespace is never prepared, so preparing again cannot help:
-            // the delta is superseded, and its caller runs again on the new tip.
             Err(PreparationRefusal::Moved { what })
                 if matches!(
                     coordinate.prepared.provenance,
@@ -1724,10 +1454,8 @@ pub(crate) async fn prepared_barrier(
                 return refuse_barrier(orch, key, drain, own, &reason).await;
             }
         }
-        // Every landing below moves the branch and mints its write permit
-        // under this guard, which refuses any in-flight run batch on the
-        // branch but this barrier's own sealed one: a batch that parked after
-        // preparation is seen there.
+        // WHY: Recheck in-flight batches under the landing guard: a batch may have parked
+        // after preparation. Only this barrier's own sealed batch is exempt.
         let mut drained = Vec::new();
         let mut head = coordinate.prepared.head_after.clone();
         if drain {
@@ -1746,8 +1474,6 @@ pub(crate) async fn prepared_barrier(
                     drained = drain.drained;
                     head = drain.head;
                 }
-                // Revalidated just above under this guard, so nothing moved
-                // and nothing was drained: a store or database failure.
                 Err(refusal) => {
                     drop(guard);
                     let reason = unprepared(&refusal.to_string());
@@ -1785,10 +1511,6 @@ pub(crate) async fn prepared_barrier(
     }
 }
 
-/// A barrier that could land nothing: its branch could not be prepared, its
-/// lock not taken, or its capture kept moving. An installed own delta is held
-/// with the reason — never dropped, never reported as missing the store — and
-/// held work on the branch stays held, and says so.
 async fn refuse_barrier(
     orch: &Orchestrator,
     key: PreparationKey<'_>,
@@ -1809,7 +1531,6 @@ async fn refuse_barrier(
         }
     }
     let own = match own {
-        // Dropping the slot releases the pin: check output is discarded.
         Some(own) if own.fold == DeltaFold::Exact => Some(Err(SlotPublicationError::Discarded(
             format!("check output discarded: {reason}"),
         ))),
@@ -1831,8 +1552,6 @@ async fn refuse_barrier(
     PreparedBarrier { drained, own }
 }
 
-/// [`prepared_barrier`] for a routed delta: what it drained, and the delta's
-/// landing, hold, or strand.
 pub async fn delta_barrier(
     orch: &Orchestrator,
     store: Option<&Path>,
@@ -1852,7 +1571,6 @@ pub async fn delta_barrier(
     (barrier.drained, landed)
 }
 
-/// A routed publication's outcome, with the successful target needed to push.
 type RoutedPublication = Result<(SlotPublication, RunnerPublicationTarget), SlotPublicationError>;
 
 fn not_in_store(delta: &crate::fleet::MutationDelta, error: String) -> SlotPublicationError {
@@ -1863,12 +1581,6 @@ fn not_in_store(delta: &crate::fleet::MutationDelta, error: String) -> SlotPubli
     }
 }
 
-/// A managed batch's commit barrier: drain the branch's held deltas, then land
-/// this batch's own, all through the prepared barrier.
-///
-/// A commit_msg drains held work whether or not this batch changed anything: a
-/// trivial batch with a commit_msg is the lever an agent is given for
-/// publishing a held commit now.
 pub(crate) async fn logical_commit_barrier(
     orch: &Orchestrator,
     s: &RunBatchSettlement,
@@ -1889,11 +1601,6 @@ pub(crate) async fn logical_commit_barrier(
         .as_ref()
         .map(|context| context.job_id.as_str());
     let Some(delta) = delta else {
-        // Settlement runs only after this batch won its settle gate, and it
-        // read the batch's outcomes back with no delta among them: its sealed
-        // result is verified empty, so it can publish nothing more and is
-        // named as sealed rather than holding up its own drain. Any other
-        // batch on the branch still does.
         let sealed =
             request.and_then(|request| SealedPublication::verified_empty(s, resolution, request));
         let key = PreparationKey {
@@ -1910,12 +1617,8 @@ pub(crate) async fn logical_commit_barrier(
             Ok(target) => {
                 match prepare_slot_publication(orch, &target, request, delta, message, author).await
                 {
-                    // The run publishing it, judged by the locked publication
-                    // authority and recorded with any hold.
                     Ok(mut slot) => {
                         slot.run_id = s.request.run_id.clone();
-                        // Set on a settlement a later runner process rebuilt:
-                        // the landing first looks for its earlier one.
                         slot.prior_since_ms = s.prior_publication_since_ms;
                         Ok((target, slot, request))
                     }
@@ -1959,9 +1662,6 @@ pub(crate) async fn logical_commit_barrier(
             (Some(routed), drained, sealed)
         }
         Err(failed) => {
-            // This batch's delta never reached the store, so its sealed result
-            // was not captured here and it is not named: the drain prepares as
-            // any other writer on the branch would.
             let key = PreparationKey {
                 project_id: &resolution.project_id,
                 branch: &resolution.rev,
@@ -1974,8 +1674,6 @@ pub(crate) async fn logical_commit_barrier(
     }
 }
 
-/// Prepare, land, and capture the patch of a routed delta in one call, through
-/// the same prepared barrier production publishes through.
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) async fn publish_visible_slot_delta(
     orch: &Orchestrator,
@@ -2008,20 +1706,8 @@ pub(crate) async fn publish_visible_slot_delta(
     Ok(publication)
 }
 
-/// The merge base for a delta whose parent is a commit its batch's execution
-/// home carried forward unpublished.
-///
-/// Once the branch carries that parent, the parent: the delta then contributes
-/// exactly what its batch did, including an undo of the parent's own lines.
-/// While the parent is a held delta still waiting on this branch, nothing: this
-/// delta is held behind it, because publishing it first would land the batch's
-/// edits of a change the branch does not have yet, and the held commit landing
-/// afterwards would then re-apply whatever the batch undid. A parent a drain
-/// already landed here is on the branch even when a later commit (a sibling's
-/// write) rewrote its lines so the head no longer reads as carrying it, so it
-/// is still the merge base. A parent the runner never received (it never
-/// reached the store) is published together with the delta, against the routed
-/// base.
+// WHY: A delta based on an unpublished parent must wait behind that parent's held
+// delta, or landing the parent later can reapply edits the child undid.
 async fn merge_base_for_carried_parent(
     orch: &Orchestrator,
     publication: &DeltaPublication<'_>,
@@ -2075,12 +1761,8 @@ pub(crate) fn git_is_ancestor(repository: &Path, ancestor: &str, descendant: &st
         .is_ok_and(|status| status.success())
 }
 
-/// What landing a delta on one particular head would publish.
-///
-/// A function of that head, the delta, and the message alone — except when the
-/// delta's parent is a carried commit, whose merge base also depends on which
-/// held deltas are waiting, which a head comparison cannot revalidate. Such a
-/// plan is never reused under the lock.
+// WHY: For carried parents, held work can change the merge base without moving
+// the head. A head comparison alone cannot revalidate a preplanned integration.
 pub(crate) struct IntegrationPlan {
     pub(crate) head: String,
     reusable: bool,
@@ -2093,8 +1775,6 @@ enum PlannedLanding {
         integrated: bool,
         mode: cairn_vcs::PublicationMode,
         amend_converted: bool,
-        /// The merged commit, its tree, and the blobs the merge wrote are
-        /// ref-less until the transaction commits.
         _pin: Option<cairn_core_base::jj::DeltaObjectPin>,
     },
     AlreadyLanded,
@@ -2103,8 +1783,6 @@ enum PlannedLanding {
     },
 }
 
-/// Integrate a delta onto `head`. Needs no exclusion: it writes only
-/// unreferenced objects, which it pins, and reads immutable commits.
 async fn plan_integration(
     orch: &Orchestrator,
     publication: &DeltaPublication<'_>,
@@ -2117,10 +1795,6 @@ async fn plan_integration(
         message,
         ..
     } = *publication;
-    // The delta's own parent is the commit its batch opened at: the routed base,
-    // or an unpublished commit the execution home carried forward. In the
-    // second case the batch's work is the diff against that parent, so that is
-    // the merge base once the branch carries it.
     let parent = git_output(
         repository,
         &["rev-parse", &format!("{delta_commit}^1")],
@@ -2132,10 +1806,6 @@ async fn plan_integration(
     } else {
         base_commit.to_string()
     };
-    // A carried parent published together with this delta lands as part of one
-    // single-parent commit. A hand-made merge among those carried commits
-    // loses its other parents there, so the commit records what they brought
-    // in, for the catch-up merge and replay to read.
     let flattened = if carried && merge_base == base_commit {
         cairn_core_base::jj::flattened_merge_parents(repository, base_commit, &parent)
             .unwrap_or_else(|error| {
@@ -2164,8 +1834,6 @@ async fn plan_integration(
         cairn_core_base::jj::Integration::Unmoved if parent == head => {
             (delta_commit.to_string(), false)
         }
-        // The branch never held the carried parent, which is published together
-        // with this delta: the delta's tree re-rooted onto the head.
         cairn_core_base::jj::Integration::Unmoved => {
             let commit =
                 cairn_core_base::jj::reparent_delta_onto_head(repository, delta_commit, &head)?;
@@ -2200,8 +1868,6 @@ async fn plan_integration(
     let mode = if flattened.is_empty() {
         mode
     } else {
-        // An amend publishes as a child carrying the head's description, so
-        // the record rides on that description the same way.
         let description = match mode {
             cairn_vcs::PublicationMode::Child { description } => description,
             cairn_vcs::PublicationMode::Amend => git_output(
@@ -2223,9 +1889,8 @@ async fn plan_integration(
     }))
 }
 
-/// Check publication authority, then recover the keyed landing under the caller's
-/// store lock. Recovery precedes stale-head rejection: that head may have moved
-/// because this exact request already published before the runner stopped.
+// WHY: Check the keyed landing before rejecting a stale head: this same request
+// may have moved the head before the previous runner stopped.
 async fn recover_prior_publication(
     orch: &Orchestrator,
     publication: &DeltaPublication<'_>,
@@ -2245,9 +1910,6 @@ async fn recover_prior_publication(
             branch::PublicationAuthority::Retired(retired) => {
                 return Err(PublishFailure::Retired(retired))
             }
-            // The commit gate refuses a frozen branch before its batch runs,
-            // so only a batch that raced the check-in arrives here; its delta
-            // stays held, as any unpublished delta is.
             branch::PublicationAuthority::Frozen(frozen) => {
                 return Err(PublishFailure::Failed(frozen.to_string()))
             }
@@ -2281,9 +1943,6 @@ async fn recover_prior_publication(
                 branch,
             )
             .await;
-            // The keyed commit proves this request landed, but later commits
-            // may now own the bookmark. Repair the projection from the current
-            // literal branch, never from the historical request's head.
             let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
             let (store, bookmark) = (store_dir.to_path_buf(), branch.to_string());
             let current = tokio::task::spawn_blocking(move || {
@@ -2327,25 +1986,8 @@ async fn recover_prior_publication(
     }
 }
 
-/// Land a delta the project store already holds onto its prepared branch.
-///
-/// Caller holds `reservation` on the branch and then `guard`, the canonical
-/// per-store lock, and keeps the delta's objects pinned for the duration. Shared by a batch's own publication and by
-/// the republication of a held delta, so both land through one funnel.
-///
-/// The branch name is never re-read to find a head to land on. `expected_head`
-/// is the head the caller established under this guard: the prepared head, or
-/// the exact head its own earlier landings left. Immediately before the
-/// transaction the prepared coordinate is revalidated against it — base,
-/// relationship, bound conflict session, and head — so a delta lands only on a
-/// head prepared onto the base it was prepared against.
-///
-/// `prepared` is an integration planned before the lock, used only when it was
-/// planned on `expected_head`; otherwise the integration is computed again here
-/// against that head, so the outcome is the same either way (I3). The
-/// transaction itself still refuses a bookmark that is no longer that head.
-/// The patch is not captured here: it is a read of two immutable commits, left
-/// to [`SlotPublicationOutcome::capture_patch`] once the lock is released.
+// WHY: The caller holds the branch reservation before the canonical store lock
+// and keeps the delta pinned through the transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_available_delta(
     orch: &Orchestrator,
@@ -2421,9 +2063,7 @@ pub(crate) async fn publish_available_delta(
             _pin,
         } => (proposed, integrated, mode, amend_converted, _pin),
     };
-    // Carried for BOTH modes: an amend re-stamps the committer even though it
-    // preserves the author, so withholding the identity here leaves the
-    // amended commit unpushable.
+    // WHY: An amend still re-stamps the committer; without an identity it may be unpushable.
     let identity = author.cloned();
     let fence_db = crate::orchestrator::base_advance::recovery_fence_db(orch, store_dir).await;
     crate::orchestrator::branch_recovery::refuse_if_fenced(
@@ -2433,8 +2073,6 @@ pub(crate) async fn publish_available_delta(
         "This commit",
     )
     .await?;
-    // An exact coordinate's branch is created here, at its head, only while
-    // it is absent; the transaction below then moves it from that head.
     let created = create_exact_branch(coordinate, store_dir, branch, &head)?;
     let published = cairn_core_base::jj::publish_logical_head_exported(
         &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
@@ -2467,8 +2105,7 @@ pub(crate) async fn publish_available_delta(
     }
     let export =
         record_accepted_branch_head(db, publication.project_id, branch, &landed.head, export).await;
-    // Nothing below may fail the publication: the bookmark has moved, and
-    // reporting a landed commit as unpublished is the one wrong answer.
+    // WHY: Once the bookmark moves, later failures cannot report an unpublished commit.
     if let Some(job_id) = job_id {
         orch.invalidate_node_check_status(job_id, "logical-head-tree-or-contract-change");
     }
@@ -2485,9 +2122,6 @@ pub(crate) async fn publish_available_delta(
     })
 }
 
-/// Create an exact coordinate's branch at `head` when it does not exist yet.
-/// `Ok(true)` when this call created it. A prepared coordinate's branch always
-/// exists, and is never created here. The caller holds the store lock.
 fn create_exact_branch(
     coordinate: &PreparedBranch,
     store_dir: &Path,
@@ -2506,8 +2140,6 @@ fn create_exact_branch(
     Ok(true)
 }
 
-/// Undo [`create_exact_branch`] after the publication onto it failed, so a
-/// failed seal keeps nothing. Only the bookmark exactly as created is removed.
 fn remove_created_exact_branch(store_dir: &Path, branch: &str, head: &str) {
     let removed =
         cairn_core_base::jj::read_local_branch_state(store_dir, branch).and_then(|state| {
@@ -2526,10 +2158,6 @@ fn remove_created_exact_branch(store_dir: &Path, branch: &str, head: &str) {
 }
 
 impl SlotPublicationOutcome {
-    /// Read the landed patch. Against the head actually published onto, never
-    /// the routed base: after an integration those differ, and diffing from the
-    /// routed base would attribute every line the advance carried to this
-    /// batch. Needs no lock: both commits are immutable.
     pub(crate) fn capture_patch(&mut self, repository: &Path) {
         let Self::Published {
             landed,
@@ -2558,10 +2186,8 @@ impl SlotPublicationOutcome {
     }
 }
 
-/// Finalize the local acceptance projection while the caller still holds the
-/// store lock. The store and LocalDb cannot share a transaction: a database
-/// failure must retain the accepted commit and report pending bookkeeping, not
-/// pretend that the bookmark did not move.
+// WHY: The object store and database cannot share a transaction. If projection fails,
+// retain the accepted commit and report pending bookkeeping.
 pub async fn record_accepted_branch_head(
     db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
@@ -2588,46 +2214,28 @@ pub async fn record_accepted_branch_head(
     }
 }
 
-/// Where a landed commit's remaining publication rungs reach.
 pub(crate) struct LandingRungs<'a> {
     pub(crate) project_id: &'a str,
     pub(crate) store_dir: &'a Path,
     pub(crate) branch: &'a str,
-    /// The job the commit is attributed to. `None` when it cannot be: the
-    /// origin push then happens unconditionally, because nothing can prove no
-    /// open PR depends on the branch.
     pub(crate) routed: Option<RoutedLanding<'a>>,
-    /// The admission the commit landed under, passed to the origin push. A run
-    /// batch's own row holds its branch until its call answers, after these
-    /// rungs, so its sealed result must be named here as at the landing.
+    // WHY: A sealed batch still holds its branch until it answers, so its own origin
+    // push must name the same admission used at landing.
     pub(crate) admission: crate::orchestrator::BatchAdmission<'a>,
 }
 
 pub(crate) struct RoutedLanding<'a> {
     pub(crate) job_id: &'a str,
     pub(crate) project_id: &'a str,
-    /// The database holding the job's pull-request state.
     pub(crate) db: &'a cairn_core_base::storage::LocalDb,
 }
 
-/// What the rungs after the logical-head transaction did.
 pub(crate) struct LandingReport {
-    /// `Err` when the commit is in the store but did not reach the branch ref,
-    /// or origin when an open PR requires it.
     pub(crate) published: Result<(), String>,
-    /// Rungs that never fail publication (live dev instance sync, the cloud
-    /// pack), each rendered as a ` — ⚠️ ...` suffix.
     pub(crate) warnings: String,
 }
 
-/// Climb the publication ladder past the logical-head transaction: the export
-/// always, the origin push when an open PR is on the branch, then the live dev
-/// instances and the cloud pack.
-///
-/// One function for a batch's own commit and a republished held one, so the two
-/// cannot drift. The push requirement is the question the write verb asks,
-/// asked the same way. Must run without the store lock held: the push is
-/// network I/O.
+// WHY: Run these rungs outside the store lock: the origin push performs network I/O.
 pub(crate) async fn climb_landing_rungs(
     orch: &Orchestrator,
     rungs: &LandingRungs<'_>,
@@ -2685,19 +2293,6 @@ pub(crate) async fn climb_landing_rungs(
     }
 }
 
-/// The publication mode a batch's `commit_msg` selects.
-///
-/// `^` means amend, which rewrites the commit the bookmark holds. That commit is
-/// the batch's own only while the bookmark has not moved. `head_description` is
-/// supplied exactly when the batch's changes had to be merged onto a head it
-/// never built on — which may be a sibling's landed commit, and rewriting that
-/// is strictly worse than the refusal the merge exists to fix. The amend becomes
-/// a child of the moved head instead, keeping its description: the same fallback
-/// the publication transaction already takes when the head carries a foreign
-/// bookmark. Refusing the amend is not an option, because it would leave the
-/// amend case with exactly the stranded work this integration removes.
-///
-/// Returns the mode and whether an amend was converted.
 pub(crate) fn publication_mode(
     message: &str,
     head_description: Option<&str>,
@@ -2724,12 +2319,6 @@ pub(crate) fn publication_mode(
     }
 }
 
-/// Give a straddled delta that could not be merged a durable name, and say how
-/// to get it into the branch by hand.
-///
-/// The delta commit exists in the working directory's object database — the
-/// batch's own seal created it — so a ref is all that stands between it and the
-/// next prune.
 fn strand_conflicted_delta(
     repository: &std::path::Path,
     request: &CellRequest,
@@ -2748,13 +2337,8 @@ fn strand_conflicted_delta(
     straddled_conflict_message(head, &delta.delta_commit, paths)
 }
 
-/// Record `delta_commit` under `reference` so a delta that will not land is not
-/// pruned, and say where it was kept.
-///
-/// This ref is the only thing standing between the agent's sealed work and the
-/// next prune, and it contends for the repository's one `packed-refs.lock` like
-/// every other ref transaction. Patience is what keeps a lost race from turning
-/// recoverable work into lost work.
+// WHY: The ref protects the sealed delta from pruning. Retry contention with other
+// writers of packed-refs rather than lose the only durable reference.
 fn keep_stranded_delta(
     repository: &std::path::Path,
     reference: &str,
@@ -2781,12 +2365,6 @@ fn keep_stranded_delta(
     }
 }
 
-/// Where a stranded delta is kept: `refs/cairn/stranded/<job>/<attempt>` when the
-/// batch names its job, so the ref-store sweep can retire it once that job's
-/// issue has been resolved for the retention window, and the bare
-/// `refs/cairn/stranded/<attempt>` otherwise, which the sweep never retires.
-///
-/// A held delta is kept under the same name: it needs the same lifecycle.
 pub(crate) fn stranded_ref_name(job_id: Option<&str>, attempt_id: &str) -> String {
     match job_id.filter(|job| !job.is_empty() && !job.contains('/')) {
         Some(job) => format!("refs/cairn/stranded/{job}/{attempt_id}"),
@@ -2794,17 +2372,8 @@ pub(crate) fn stranded_ref_name(job_id: Option<&str>, attempt_id: &str) -> Strin
     }
 }
 
-/// How an agent sees what its straddled batch changed, so it can put that work
-/// back on the branch by hand.
-///
-/// Deliberately inspection rather than replay. `git cherry-pick` is the obvious
-/// suggestion and it does not survive contact with a batch: this message only
-/// appears when there IS a conflict, so a cherry-pick inside a `commit_msg`
-/// batch would commit conflict markers, and inside a batch without one the
-/// batch undoes exactly the paths it changed. There is no batch shape in which
-/// the replay both applies and gets resolved before the commit. Ordinary
-/// editing, on the other hand, always lands. So the saved commit's job is to
-/// say what was lost, not to be replayed mechanically.
+// WHY: Offer inspection rather than replay: a committing batch settles before
+// conflicts can be resolved, and a non-committing batch restores changed paths.
 pub(crate) fn straddle_inspection_commands(head: &str, delta_commit: &str) -> [String; 2] {
     [
         format!("git show {delta_commit}"),
@@ -2812,15 +2381,6 @@ pub(crate) fn straddle_inspection_commands(head: &str, delta_commit: &str) -> [S
     ]
 }
 
-/// What an agent is told when its batch straddled a branch move it cannot be
-/// merged past.
-///
-/// Unlike a held delta, which republishes itself, this one needs the agent:
-/// real work was sealed and nothing has been lost, but it cannot land as it is.
-/// This names where the branch went, what collided,
-/// where the work is, and — the part that is easy to get wrong — that simply
-/// running again will not pick it up, because a batch commits only what it
-/// changes while it runs and those edits are already present when it starts.
 fn straddled_conflict_message(head: &str, delta_commit: &str, paths: &[String]) -> String {
     let [show, diff] = straddle_inspection_commands(head, delta_commit);
     format!(
@@ -2862,10 +2422,6 @@ mod publication_mode_tests {
         assert!(!converted);
     }
 
-    /// The commands the message hands the agent have to work in the state the
-    /// agent is actually in, which is either a clean checkout at the moved head
-    /// (the ordinary case, once the next batch realigns) or one still carrying
-    /// the batch's own edits. Run verbatim against a real repository in both.
     #[test]
     fn the_inspection_commands_work_from_either_state_a_straddle_leaves() {
         for still_dirty in [false, true] {
@@ -2925,8 +2481,6 @@ mod publication_mode_tests {
 mod delta_restriction_tests {
     use super::delta_paths_outside;
 
-    /// What a regeneration may publish is what its rule's globs admit; every
-    /// other path its delta changes is named, additions and deletions alike.
     #[test]
     fn a_delta_names_every_changed_path_its_restriction_refuses() {
         let repo = tempfile::tempdir().unwrap();
@@ -2982,12 +2536,8 @@ mod delta_restriction_tests {
 
 #[cfg(test)]
 mod barrier_lock_scope_tests {
-    /// The prepared barrier releases the store lock as soon as a routed
-    /// publication has landed, been held, or been stranded, and the settlement
-    /// arms that release staging files or push run only after it returned:
-    /// housekeeping and network I/O stay outside the lock (I6). Pinned in source
-    /// order because the barrier runs inside batch settlement, which has no
-    /// harness of its own.
+    // WHY: The source-order test covers batch settlement's lock boundary without
+    // requiring a settlement harness.
     #[test]
     fn the_barrier_releases_the_store_lock_before_any_routed_arm_finalizes() {
         let source = include_str!("publication.rs");

@@ -1,9 +1,3 @@
-//! Independent recovery of durable Codex watchdog leases.
-//!
-//! Eligibility lives here; ownership and provider-specific recovery do not. The
-//! callback owns the durable claim so worker expiry, concurrent sweeps, and
-//! startup recovery all enter the same exactly-once boundary.
-
 use async_trait::async_trait;
 
 use crate::runs::watchdog_ledger::{list_open_watchdog_leases, WatchdogLease};
@@ -76,13 +70,9 @@ pub struct ReconcileReport {
     pub recovery_failed: usize,
 }
 
-/// Reconcile one snapshot using an injected wall clock.
-///
-/// A lease is destructive-action eligible only when both its phase deadline and
-/// heartbeat grace have elapsed. On startup, leases from this boot are excluded:
-/// transport readiness can race new work into the database before startup
-/// maintenance begins. If wall time is behind any timestamp already observed on
-/// a lease, the lease is conservatively deferred until a later sweep.
+// WHY: Transport readiness can admit current-boot work before startup maintenance.
+// Startup therefore excludes current-boot leases. A backward clock defers recovery
+// until it catches up to the timestamps already recorded on the lease.
 pub async fn reconcile_watchdog_leases(
     db: &LocalDb,
     scope: ReconcileScope<'_>,
@@ -143,8 +133,7 @@ pub async fn reconcile_watchdog_leases(
                 report.recovered += 1;
             }
             Ok(RecoveryOutcome::Queued { .. }) => {
-                // The recovery claim remains durable until ordinary admission
-                // promotes the successor and records SuccessorStarted.
+                // WHY: Ordinary successor admission, not the sweep, closes the durable claim.
                 report.claimed += 1;
             }
             Err(error) => {
@@ -245,8 +234,6 @@ mod tests {
         (db, identity)
     }
 
-    /// Two reconcilers that both list one expired lease make one recovery
-    /// claim between them. Looped, from OS threads.
     #[test]
     fn concurrent_reconcilers_produce_one_recovery_claim() {
         let runtime = cairn_core_base::storage::race_runtime();
@@ -343,9 +330,6 @@ mod tests {
         assert_eq!(recovery.calls.load(Ordering::SeqCst), 0);
     }
 
-    /// Coalesced progress writes leave a progressing turn's durable deadline
-    /// ahead of every sweep, even with its heartbeat discounted entirely; once
-    /// the worker stops, the same lease is recovered.
     #[tokio::test]
     async fn coalesced_progress_keeps_a_progressing_lease_and_releases_a_stopped_one() {
         let (db, identity) = fixture("boot-a").await;
@@ -356,7 +340,6 @@ mod tests {
         let phase = WatchdogPhase::PostToolContinuation;
         let mut writer = WatchdogProgressWriter::default();
         let mut last_write = 0;
-        // A post-tool turn progressing every second, from the fixture's arming.
         for now in 100..=164 {
             let deadline = now + WATCHDOG_SHORTEST_PHASE_SECS;
             let due = writer
@@ -370,8 +353,7 @@ mod tests {
                 );
                 last_write = now;
             }
-            // Heartbeat grace 0 isolates the deadline: the sweep would act on
-            // the deadline alone.
+            // WHY: Zero heartbeat grace isolates the phase deadline.
             let report =
                 reconcile_watchdog_leases(&db, ReconcileScope::Periodic, now, 0, &recovery)
                     .await
@@ -383,11 +365,9 @@ mod tests {
                 .unwrap();
             assert!(lease.phase_deadline_at - now >= WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS);
         }
-        // The run ends with the last durable write as old as coalescing lets
-        // one get (writes at 100, 113, ..., 152; the next is due at 165).
+        // WHY: Stop one second before the next coalesced write to exercise maximum lag.
         assert_eq!(164 - last_write, WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS - 1);
 
-        // The worker stops: no progress, no heartbeat since arming at 100.
         let report = reconcile_watchdog_leases(
             &db,
             ReconcileScope::Periodic,

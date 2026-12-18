@@ -1,16 +1,9 @@
-//! The resume ledger owns turns a living host cut (cairn/9126): a process
-//! that died (`crash`) and a provider that failed the turn
-//! (`provider_failure`), beside a restart's. These pin what is new: the grace,
-//! the one relauncher, the chain bound, the outage hold, and the Claude
-//! terminal error that no longer leaves a process registered on its session.
-
 use super::restart_resume_tests::{
     host, launched_turns, ledger, seed_delegated_task_cut, seed_delivery_node_job,
     seed_idle_delivery_builder, seed_node_job, seed_turn, settlement, status, tick, BOOT_AT,
 };
 use cairn_db::turso::params;
 
-/// A ledger attempt on `turn`, as a pass records it.
 async fn attempt(
     db: &cairn_core_base::storage::LocalDb,
     job: &str,
@@ -31,7 +24,6 @@ async fn attempt(
     )
     .await
     .unwrap();
-    // Recovery folds the ledger row; the event above is its audit half.
     db.execute(
         "INSERT INTO cut_resume_ledger
             (source_event_id, turn_id, created_at, timestamp, sequence, source_rowid,
@@ -45,8 +37,6 @@ async fn attempt(
     .unwrap();
 }
 
-/// Job `job` on issue `number`, resting Pending on a crash whose provider
-/// could not be reached (the specimen's ENOTFOUND).
 async fn seed_unreachable_cut(db: &cairn_core_base::storage::LocalDb, job: &str, number: i64) {
     seed_node_job(db, job, number, "active").await;
     let turn = format!("turn-{job}");
@@ -74,14 +64,10 @@ async fn seed_unreachable_cut(db: &cairn_core_base::storage::LocalDb, job: &str,
     rest_pending(db, job).await;
 }
 
-/// Job `j` resting Pending on a cut head: its run crashed, its turns seeded
-/// by the caller.
 async fn rest_pending(db: &cairn_core_base::storage::LocalDb, job: &str) {
     rest_on_cut(db, job, "pending").await;
 }
 
-/// Job `j` resting in `status` on a cut head: its run crashed, its turns
-/// seeded by the caller. A delivery builder rests Idle on a cut.
 async fn rest_on_cut(db: &cairn_core_base::storage::LocalDb, job: &str, status: &str) {
     db.execute(
         "UPDATE runs SET status = 'crashed' WHERE job_id = ?1",
@@ -116,7 +102,6 @@ async fn head_cut(db: &cairn_core_base::storage::LocalDb, job: &str) -> bool {
     .unwrap()
 }
 
-/// The cut turns `job`'s work head rests on, as the cut notices read them.
 async fn cut_turns_at_head(
     db: &cairn_core_base::storage::LocalDb,
     job: &str,
@@ -130,11 +115,6 @@ async fn cut_turns_at_head(
     .unwrap()
 }
 
-/// A delivery builder resting Idle on a clean `complete` head is no cut: the
-/// cut notices read none, advancement reads none, and no ledger pass attempts
-/// it, past any grace. Beside it, a watchdog cut on a delivery builder is read
-/// as one, and a crash on a delivery builder resting Idle is resumed by the
-/// ledger after its grace like any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clean_idle_delivery_head_is_no_cut_while_a_cut_delivery_builder_is_resumed() {
     let (orch, db, _prompts, _backend) = host("cut-resume-idle-delivery").await;
@@ -189,9 +169,6 @@ async fn a_clean_idle_delivery_head_is_no_cut_while_a_cut_delivery_builder_is_re
     assert_eq!(status(&db, "j-clean").await, "idle");
 }
 
-/// A crash is attempted once its grace has passed, and advancement never
-/// claims the job meanwhile, behind a refused launch or not: the ledger is its
-/// one relauncher.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crashed_node_is_resumed_by_the_ledger_after_its_grace_and_never_by_advancement() {
     let (orch, db, prompts, _backend) = host("cut-resume-crash").await;
@@ -250,9 +227,6 @@ async fn a_crashed_node_is_resumed_by_the_ledger_after_its_grace_and_never_by_ad
     assert!(!head_cut(&db, "j").await, "its successor is the head now");
 }
 
-/// A chain of relaunches that each started and were cut again for the job's
-/// own cause is bounded: the third such relaunch gives the episode up, with
-/// every cut named, and nothing launches a fourth.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_cut_relaunches_give_the_episode_up_and_tell_the_operator_once() {
     let (orch, db, prompts, _backend) = host("cut-resume-chain").await;
@@ -308,10 +282,6 @@ async fn three_cut_relaunches_give_the_episode_up_and_tell_the_operator_once() {
     );
 }
 
-/// A provider the host could not reach (the specimen's ENOTFOUND, after the
-/// CLI's own retries) holds the cut on a resume hold that re-checks on the
-/// supply clock: nothing is attempted, nothing is charged, nobody is told it
-/// failed, and no later pass touches it while the hold stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_provider_holds_the_cut_without_charging_it() {
     let (orch, db, prompts, _backend) = host("cut-resume-unreachable").await;
@@ -371,9 +341,6 @@ async fn an_unreachable_provider_holds_the_cut_without_charging_it() {
     );
 }
 
-/// A refusal the task's own state makes permanent (its session closed after
-/// the cut) still answers the spawner blocked on it: the task is parked once,
-/// and a later pass parks nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_permanently_refused_task_is_parked_for_its_spawner_once() {
     let (orch, db, _prompts, _backend) = host("cut-resume-permanent-task").await;
@@ -413,8 +380,6 @@ async fn a_permanently_refused_task_is_parked_for_its_spawner_once() {
     );
 }
 
-/// The refusal bound covers the episode: refusals of an earlier cut count
-/// after a relaunch that started and was cut again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refusals_count_across_the_cuts_of_one_episode() {
     let (orch, db, prompts, _backend) = host("cut-resume-episode-refusals").await;
@@ -454,9 +419,6 @@ async fn refusals_count_across_the_cuts_of_one_episode() {
     assert!(prompts.lock().unwrap().is_empty());
 }
 
-/// The bound's clock stops while an outage owns the obligation: a refusal,
-/// then an outage far longer than the window, and the first pass after it is
-/// an attempt on the restored route, not a give-up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outage_after_a_refusal_does_not_spend_the_window() {
     let (orch, db, _prompts, _backend) = host("cut-resume-frozen-clock").await;
@@ -480,9 +442,6 @@ async fn an_outage_after_a_refusal_does_not_spend_the_window() {
     assert_eq!((pass.admitted, pass.given_up), (1, 0), "{pass:?}");
 }
 
-/// An outage hold is a probe, not a supply hold: a change to the accounts
-/// releases none, only the backend's oldest hold comes due, and every one is
-/// released once the provider has answered another turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outage_holds_release_on_the_providers_answer_not_on_an_account_change() {
     let (orch, db, prompts, _backend) = host("cut-resume-outage-probe").await;
@@ -512,7 +471,6 @@ async fn outage_holds_release_on_the_providers_answer_not_on_an_account_change()
         "only the oldest hold probes"
     );
 
-    // Another session on the same provider completes a turn: it answers.
     seed_node_job(&db, "k", 3, "active").await;
     seed_turn(
         &db,
@@ -544,8 +502,6 @@ async fn outage_holds_release_on_the_providers_answer_not_on_an_account_change()
     assert_eq!(prompts.lock().unwrap().len(), 2, "both held jobs resume");
 }
 
-/// Only an outage-shaped error is held: a connection that failed or a 5xx. A
-/// 4xx is the job's own, and a 429 belongs to the quota hold.
 #[test]
 fn only_connection_and_server_errors_are_outages() {
     use super::{provider_overloaded, provider_unreachable};
@@ -561,9 +517,6 @@ fn only_connection_and_server_errors_are_outages() {
     assert!(!provider_overloaded(Some(500)));
 }
 
-/// Only the lease the stranded-watchdog sweep owns keeps a cut from the
-/// ledger. A lease terminalized for any other reason stays on a job for life
-/// and owns nothing, so such a job is still owed its resume.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_lease_the_watchdog_sweep_owns_keeps_a_cut_from_the_ledger() {
     for (reason, owed) in [
@@ -598,11 +551,6 @@ async fn only_a_lease_the_watchdog_sweep_owns_keeps_a_cut_from_the_ledger() {
     }
 }
 
-/// The root cause: a Claude terminal error `Result` ends the provider's turn,
-/// not the CLI. The turn ends `provider_failure`, the run stays live and its
-/// process is parked warm for the next launch; a one-shot workflow run ends
-/// with its process instead. Neither leaves a process occupying the session
-/// behind a finished turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claude_terminal_error_parks_the_process_warm_or_stops_a_one_shot() {
     for workflow in [false, true] {
@@ -672,8 +620,6 @@ async fn a_claude_terminal_error_parks_the_process_warm_or_stops_a_one_shot() {
             );
             assert_eq!(run.as_deref(), Some("live"));
             assert!(orch.process_state.is_warm("r-j"), "parked warm for reuse");
-            // The parked process takes the next delivery: past the grace the
-            // ledger continues the job on it.
             let pass = tick(
                 &orch,
                 chrono::Utc::now().timestamp() + super::CUT_GRACE_SECS + 1,

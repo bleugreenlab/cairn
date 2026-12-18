@@ -1,5 +1,3 @@
-//! Attribution for orphaned work inherited from an earlier runner incarnation.
-
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
@@ -25,10 +23,8 @@ impl RunnerOutage {
     }
 }
 
-/// The process registry and boot fence establish inheritance, not inactivity.
-/// Numeric watchdog boot ids use the same seconds as the run ownership fence;
-/// the journal's millisecond incarnation is separate. A missing journal never
-/// turns an inherited watchdog deadline into provider silence.
+// WHY: Numeric watchdog boot IDs share the run ownership fence's seconds;
+// the journal records incarnation times in milliseconds.
 pub(crate) async fn inherited_outage(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -65,6 +61,8 @@ pub(crate) async fn inherited_outage(
         "SELECT occurred_at_ms FROM runner_events WHERE kind='runner_started' AND occurred_at_ms < ?1 ORDER BY occurred_at_ms DESC LIMIT 1",
         (orch.boot_at.saturating_mul(1000),), |row| row.i64(0),
     ).await?;
+    // WHY: The boot journal can be missing. An older numeric lease still proves
+    // inheritance; its deadline alone cannot establish provider silence.
     let numeric_prior_lease = lease_boot
         .as_deref()
         .and_then(|boot| boot.parse::<i64>().ok())

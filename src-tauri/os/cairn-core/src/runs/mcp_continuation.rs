@@ -1,9 +1,3 @@
-//! Durable state and atomic storage operations for external MCP continuations.
-//!
-//! The lifecycle row remains `agent_waits`; this module only owns the payload of
-//! its `mcp_continuation` condition and the explicit link from an ordinary Cairn
-//! prompt to that wait.
-
 use crate::config::mcp_servers::McpServerConfig;
 use crate::config::mcp_servers::McpServerConfigExt;
 use crate::gateway::McpCallOutcome;
@@ -108,14 +102,8 @@ pub enum PendingOperation {
 pub struct McpContinuationState {
     pub server: String,
     pub session_key: String,
-    /// The server's **authored** configuration, `${VAR}` references intact.
-    ///
-    /// This row is persisted between protocol rounds, so an expanded config
-    /// here would write the server's resolved credentials into the database and
-    /// leave them there for the life of the record. The reference is expanded
-    /// through the broker immediately before each gateway call instead, which
-    /// also means a rotated credential takes effect on the next round rather
-    /// than at the next fresh call.
+    // WHY: Persist authored references, never resolved credentials. Expansion per
+    // gateway call also picks up rotation between protocol rounds.
     pub config: McpServerConfig,
     pub tool: String,
     #[serde(default)]
@@ -140,18 +128,13 @@ pub struct McpContinuationState {
     pub next_poll_at_ms: Option<i64>,
     #[serde(default)]
     pub deadline_ms: Option<i64>,
-    /// The `Adjusted:` lines the run call's grammar wrote. This continuation
-    /// answers that call, so its final answer carries them once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 
 impl McpContinuationState {
-    /// Expand this server's `${VAR}` references for one gateway call.
-    ///
-    /// `server` is the scoped credential key, which is also what the gateway
-    /// receives, so the config is resolved against exactly the credentials the
-    /// call will authenticate with.
+    // WHY: Use the gateway's scoped server key to resolve the same credentials
+    // the gateway will authenticate with.
     async fn brokered(&self, purpose: &str) -> Result<crate::security::BrokeredMcpConfig, String> {
         self.config.brokered(&self.server, purpose).await
     }
@@ -227,9 +210,6 @@ pub(crate) async fn store(
     .await
 }
 
-/// What the scheduler reads of a continuation without opening its
-/// `condition_json`. Stored beside it by
-/// [`super::durable_suspend::ConditionColumns`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct McpSchedule {
     pub(crate) due_at_ms: Option<i64>,
@@ -237,19 +217,8 @@ pub(crate) struct McpSchedule {
     pub(crate) pending_prompt_id: Option<String>,
 }
 
-/// The earliest moment this wait's own state makes it due; a committed answer
-/// to `pending_prompt_id` is the one other trigger, read from `prompts`.
-///
-/// `deadline_ms` is the row's column, which is what expires the wait.
-///
-/// A state with work to do now is due at once: a stored completion that still
-/// needs resolving, an outbound operation to (re)dispatch, or input requests no
-/// prompt has asked yet. Otherwise it is due at its next task poll or its
-/// deadline, whichever comes first, and a wait awaiting an unanswered prompt is
-/// due only at its deadline.
 pub(crate) fn schedule(state: &McpContinuationState, deadline_ms: Option<i64>) -> McpSchedule {
-    // A serialized `Some(Null)` is absent, as the JSON predicate this rule
-    // replaced (`json_type ... NOT IN ('null')`) read it.
+    // WHY: A serialized Some(Null) means absent, matching the reference JSON predicate.
     let unasked_input = state
         .pending_input_requests
         .as_ref()
@@ -274,10 +243,6 @@ pub(crate) fn schedule(state: &McpContinuationState, deadline_ms: Option<i64>) -
     }
 }
 
-/// What an MCP tool receives for a stored question answer. The MCP input
-/// prompt has exactly one question, so its single answer is the input: as JSON
-/// when it parses as JSON, otherwise as a string. A legacy stored value is
-/// taken whole as that single answer.
 fn mcp_input_value(stored: &str) -> serde_json::Value {
     let answer = match PromptAnswers::decode_stored(stored) {
         StoredAnswer::Answers(answers) if answers.question_count() == 1 => {
@@ -286,7 +251,7 @@ fn mcp_input_value(stored: &str) -> serde_json::Value {
         StoredAnswer::Answers(answers) => {
             return serde_json::to_value(answers.answers()).unwrap_or_default()
         }
-        // Never written for an MCP-owned question, which only an answer resolves.
+        // WHY: An MCP-owned question resolves only through an answer.
         StoredAnswer::Closed(closure) => return serde_json::Value::String(closure.render()),
         StoredAnswer::Legacy(text) => text,
     };
@@ -324,8 +289,7 @@ pub(crate) async fn record_and_claim_answer_conn(
     if changed == 0 {
         return Ok(Some(AnswerClaim::AlreadyConsumed { wait_id }));
     }
-    // `answered_at` here is in milliseconds; the entry's resolution is in
-    // seconds, like every other entry's.
+    // WHY: Prompt answers use milliseconds; entry resolutions use seconds.
     let _ = cairn_db::stored_status::notifications::question_closed(
         conn,
         prompt_id,
@@ -417,8 +381,6 @@ pub(crate) enum DriveOutcome {
     Terminal(String),
 }
 
-/// Advance one durable MCP continuation by at most one persisted transition or
-/// outbound operation. Waiting is represented by `Pending`; no worker is held.
 pub(crate) async fn drive(
     orch: crate::orchestrator::Orchestrator,
     db: std::sync::Arc<LocalDb>,
@@ -445,7 +407,6 @@ pub(crate) async fn drive(
     }
 }
 
-/// `text` followed by the call's `Adjusted:` lines, one per line.
 fn with_call_notes(text: String, notes: &[String]) -> String {
     cairn_common::adjustment::with_rendered(text, notes)
 }
@@ -568,12 +529,10 @@ async fn drive_inner(
 }
 
 pub(super) const SCHEDULER_SCAN_LIMIT: usize = 64;
-/// Gives the suspended `run` response time to reach the provider before the
-/// global scheduler can drive its first continuation transition.
+// WHY: Delay the first scheduler transition so the provider can receive the suspended response.
 const INITIAL_PARK_HANDOFF_MS: i64 = 1_000;
 pub(crate) const SCHEDULER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// A pending wait by id, through the primary key.
 pub(super) const LOAD_RECORD_SQL: &str = "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at FROM agent_waits WHERE id=?1 AND state='pending'";
 
 async fn load_record(
@@ -607,18 +566,11 @@ async fn load_record(
     .map_err(|error| error.to_string())
 }
 
-/// The due MCP continuations, earliest first.
-///
-/// Everything it reads of `agent_waits` is in `idx_agent_waits_mcp_due`, which
-/// holds only pending continuations, so a tick never touches a row's
-/// `condition_json` or the table's resolved history. A wait awaiting an answer
-/// probes the one prompt it awaits by primary key: an answer to an earlier
-/// prompt the wait already consumed does not make it due again.
+// WHY: The partial due index excludes resolved history and keeps condition JSON
+// off the tick path. Probe only the currently awaited prompt to avoid
+// rescheduling on answers the continuation already consumed.
 pub(super) const DUE_SQL: &str = "SELECT id FROM agent_waits WHERE state='pending' AND kind='mcp_continuation' AND created_at<=?1-?2 AND (due_at_ms<=?1 OR (pending_prompt_id IS NOT NULL AND EXISTS (SELECT 1 FROM prompts WHERE prompts.id=agent_waits.pending_prompt_id AND prompts.mcp_wait_id=agent_waits.id AND prompts.response IS NOT NULL))) ORDER BY COALESCE(next_poll_at_ms,deadline_ms,created_at),created_at LIMIT ?3";
 
-/// The selection [`DUE_SQL`] replaced, read from `condition_json` on every
-/// row. Kept so tests can prove the two agree everywhere but the intended
-/// differences (`due_selection_differs_from_the_reference_only_where_intended`).
 #[cfg(test)]
 pub(super) const REFERENCE_DUE_SQL: &str = "SELECT id FROM agent_waits WHERE state='pending' AND created_at<=?1-?2 AND json_extract(condition_json,'$.kind')='mcp_continuation' AND (deadline_ms<=?1 OR json_type(condition_json,'$.state.pending_operation') NOT IN ('null') OR (json_type(condition_json,'$.state.pending_input_requests') NOT IN ('null') AND json_type(condition_json,'$.state.pending_prompt_id') IN ('null')) OR EXISTS (SELECT 1 FROM prompts WHERE prompts.mcp_wait_id=agent_waits.id AND prompts.response IS NOT NULL) OR (json_type(condition_json,'$.state.task') NOT IN ('null') AND COALESCE(json_extract(condition_json,'$.state.next_poll_at_ms'),0)<=?1)) ORDER BY COALESCE(json_extract(condition_json,'$.state.next_poll_at_ms'),deadline_ms,created_at),created_at LIMIT ?3";
 
@@ -626,8 +578,6 @@ pub(super) async fn due_wait_ids(db: &LocalDb, now_ms: i64) -> Result<Vec<String
     query_due(db, DUE_SQL, now_ms, SCHEDULER_SCAN_LIMIT).await
 }
 
-/// Run a due-selection statement shaped like [`DUE_SQL`]: `?1` now, `?2` the
-/// park handoff, `?3` the limit.
 pub(super) async fn query_due(
     db: &LocalDb,
     sql: &'static str,
@@ -663,11 +613,8 @@ async fn drive_and_resolve(
     }
 }
 
-/// The scheduler's single drive of one due wait.
-///
-/// Nothing else arms a drive. Every trigger, a committed prompt answer
-/// included, is durable state that [`scheduler_tick`] reads, so a trigger that
-/// lands while no host is up is seen on the next tick after one starts.
+// WHY: Only the scheduler drives the wait. Durable triggers remain visible
+// after restart, including answers committed while the driver was down.
 fn arm(orch: crate::orchestrator::Orchestrator, db: Arc<LocalDb>, wait_id: String) {
     cairn_common::task::spawn(drive_and_resolve(orch, db, wait_id));
 }
@@ -805,7 +752,6 @@ mod tests {
     use cairn_core_base::storage::{DbError, DbResult, LocalDb};
     use cairn_db::storage::TrackedConnection;
 
-    /// The row JSON the writer stores for `state`.
     fn condition_json(state: &McpContinuationState) -> String {
         ConditionColumns::of(
             &Condition::McpContinuation {
@@ -817,9 +763,6 @@ mod tests {
         .json
     }
 
-    /// The continuation's answer carries the call's notes once, after the
-    /// result; a state without notes answers exactly as it did, and an older
-    /// row without the field reads as having none.
     #[test]
     fn the_continuation_answer_carries_the_calls_notes_once() {
         let line = "Adjusted: `executor` \"linux\" \u{2192} {\"os\":\"linux\"} (r).".to_string();
@@ -855,13 +798,6 @@ mod tests {
         }
     }
 
-    /// The row that survives between protocol rounds must carry the `${VAR}`
-    /// reference, not what it resolves to.
-    ///
-    /// Multi-round MCP calls used to persist the *expanded* config here, which
-    /// wrote the server's resolved credentials into the database and left them
-    /// there for the life of the record — a durable disclosure that no amount of
-    /// output scrubbing reaches. The expansion happens per gateway call now.
     #[test]
     fn the_persisted_row_holds_the_reference_and_never_the_resolved_value() {
         crate::config::secrets::mock_keychain::install();
@@ -886,7 +822,6 @@ mod tests {
             "the durable row must not carry the resolved value"
         );
 
-        // And the reference still resolves when the call actually happens.
         let brokered = futures_util::FutureExt::now_or_never(state.brokered("test"))
             .expect("expansion without a slot completes at once")
             .unwrap();
@@ -1052,8 +987,6 @@ mod tests {
         assert!(
             matches!(first, Some(AnswerClaim::Claimed { wait_id, answer }) if wait_id == "w" && answer == serde_json::json!("yes"))
         );
-        // The stored value is the indexed form, and the MCP input read back
-        // from it is the same single answer the claim reported.
         let stored = db
             .query_opt_text("SELECT response FROM prompts WHERE id='owned'", ())
             .await
@@ -1061,7 +994,6 @@ mod tests {
             .unwrap();
         assert_eq!(stored, yes.to_stored());
         assert_eq!(mcp_input_value(&stored), serde_json::json!("yes"));
-        // The claim closes the question's entry, resolved in seconds.
         assert_eq!(
             db.query_opt_text(
                 "SELECT cause_open || ':' || resolved_at FROM operator_notifications WHERE source_id='owned'",
@@ -1150,8 +1082,6 @@ mod tests {
         assert!(value.task.is_none());
     }
 
-    // ---- The due selection against the real schema -----------------------
-
     const NOW: i64 = 10_000_000_000;
 
     const PARENT_ROWS: [&str; 8] = [
@@ -1178,13 +1108,11 @@ mod tests {
         db
     }
 
-    /// What an MCP continuation's state is doing.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Shape {
         ContinueTool,
         UpdateTask,
         InputUnasked,
-        /// Input requests serialized as JSON `null`, which reads as none.
         InputNull,
         AwaitingUnanswered,
         AwaitingAnswered,
@@ -1192,13 +1120,8 @@ mod tests {
         PollFuture,
         TaskNoPoll,
         Idle,
-        /// A stored completion not yet resolved: due at once now, where the
-        /// reference waited for the deadline.
         Complete,
-        /// An earlier answer consumed, a second-round prompt unanswered: the
-        /// reference re-selected it on every tick for the earlier answer.
         SecondRound,
-        /// An earlier answer consumed, a task polling later: likewise.
         PollFutureAfterAnswer,
     }
 
@@ -1245,7 +1168,6 @@ mod tests {
         created: i64,
         inside_handoff: bool,
         row_state: &'static str,
-        /// Prompts the wait owns: (id, answered).
         prompts: Vec<(String, bool)>,
     }
 
@@ -1332,9 +1254,7 @@ mod tests {
         (Condition::McpContinuation { state }, prompts)
     }
 
-    /// Every kind, crossed with every row state, deadline and side of the park
-    /// handoff, `reps` times over. `created_at` is unique per row, so ties in
-    /// the ordering always break the same way.
+    // WHY: Unique created_at values keep the fixture's ordering stable.
     fn matrix(kinds: &[Kind], reps: usize) -> Vec<Seed> {
         let mut seeds = Vec::new();
         let (mut inside, mut outside, mut n) = (0_i64, 0_i64, 0_i64);
@@ -1381,12 +1301,8 @@ mod tests {
         seeds
     }
 
-    /// Write each seed through the condition writer's statement, then its
-    /// prompts, then move it to its row state.
-    ///
-    /// One transaction for the whole matrix: every commit is a durable flush,
-    /// and committing each statement on its own made this fixture cost minutes
-    /// on hosts where a flush is slow.
+    // WHY: Seed in one transaction: a durable flush per statement makes the matrix
+    // prohibitively slow on hosts with high flush latency.
     async fn write_seeds(db: &LocalDb, seeds: &[Seed]) {
         let seeds = Arc::new(seeds.to_vec());
         db.write(move |conn| {
@@ -1428,18 +1344,6 @@ mod tests {
         Ok(())
     }
 
-    /// Where the new selection departs from the reference, it departs on
-    /// purpose, and nowhere else:
-    ///
-    /// - A wait that consumed an earlier answer and now awaits a second-round
-    ///   prompt, or polls a task later, is not due. The reference matched any
-    ///   answered prompt the wait ever owned, so it re-drove such a wait every
-    ///   tick for the rest of its life, each drive a no-op.
-    /// - A stored completion is due at once. The reference left it to its
-    ///   deadline, so a host lost between storing the completion and resolving
-    ///   it held the agent until then.
-    ///
-    /// Asked twice, so a wait that is not due stays not due across ticks.
     #[tokio::test]
     async fn due_selection_differs_from_the_reference_only_where_intended() {
         let db = migrated_db().await;
@@ -1484,8 +1388,6 @@ mod tests {
         }
     }
 
-    /// The migration's backfill derives, from a row an earlier host wrote, the
-    /// same columns the writer derives from the same condition.
     #[tokio::test]
     async fn the_backfill_derives_what_the_writer_derives() {
         use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
@@ -1510,12 +1412,10 @@ mod tests {
             .chain((0..3).map(Kind::Other))
             .collect();
         let seeds = matrix(&kinds, 1);
-        // A run-batch wait a transfer retired can be returned to `pending`.
         let transferred = seeds
             .iter()
             .position(|seed| seed.kind == Kind::Other(2) && seed.row_state == "resolved")
             .unwrap();
-        // Rows as an earlier host wrote them, before the columns existed.
         let rows: Arc<Vec<(Seed, Option<&'static str>)>> = Arc::new(
             seeds
                 .iter()

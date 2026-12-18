@@ -1,30 +1,15 @@
 use cairn_core_base::storage::{DbResult, LocalDb};
 use std::collections::HashSet;
 
-/// What correlating a callback with its own provider tool invocation found. The
-/// three cases are distinct outcomes, not degrees of success: only [`Claim::One`]
-/// licenses answering a call.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Claim {
-    /// Exactly one candidate invocation matched; this is its provider id.
     One(String),
-    /// No candidate matched.
     None,
-    /// Several indistinguishable candidates matched, so no id can be claimed
-    /// without risking another call's answer. Carries the count, because a
-    /// refusal nobody asked for has to explain itself in the log.
     Ambiguous(usize),
 }
 
-/// Claim the single unanswered invocation accepted by `matches`, ignoring any id
-/// in `spoken_for`. Assistant event blobs must be supplied newest first.
-///
-/// Content cannot be identity on its own. A provider may emit several `run` tool
-/// uses in one assistant event, and two of them may carry byte-identical input;
-/// picking the newest match would then answer one call with another's result and
-/// leave a call double-answered. So the candidate set is narrowed to invocations
-/// that are still unanswered and unclaimed, and a tie among those is refused
-/// rather than guessed — what makes a claim safe is exclusivity, not recency.
+// WHY: One assistant event can contain byte-identical invocations. Refuse a tie
+// rather than giving one call another call's result.
 pub fn claim_from_events<P>(
     event_data: &[String],
     spoken_for: &HashSet<String>,
@@ -71,25 +56,6 @@ where
     }
 }
 
-/// Claim the provider invocation a callback came from.
-///
-/// This is the one way a callback names its own call, and it is exclusive by
-/// construction. An earlier sibling took the newest content match instead, which
-/// is safe only for a caller that does nothing with the id — and every caller
-/// here does something: it writes a synthetic tool result to that id, or links a
-/// spawned child job by it. So the candidate set narrows to unanswered, unclaimed
-/// invocations and a tie is refused rather than guessed.
-///
-/// An already-answered invocation is excluded because it cannot be the live call:
-/// that exclusion is also what keeps the ordinary case working, where a turn runs
-/// the same command twice and only the second one is still open.
-///
-/// The brief retry covers the race between callback delivery and assistant-event
-/// persistence.
-///
-/// A transcript that cannot be read claims nothing: [`Claim::None`] is what
-/// these callers already refuse on. A caller that must tell an unreadable
-/// transcript from an empty one uses [`try_claim_tool_use_id`].
 pub async fn claim_tool_use_id<P>(db: &LocalDb, run_id: &str, turn_id: &str, matches: P) -> Claim
 where
     P: Fn(&str, &serde_json::Value) -> bool,
@@ -102,8 +68,6 @@ where
         })
 }
 
-/// [`claim_tool_use_id`], with a failed read reported rather than claiming
-/// nothing.
 pub async fn try_claim_tool_use_id<P>(
     db: &LocalDb,
     run_id: &str,
@@ -115,8 +79,7 @@ where
 {
     for _ in 0..20 {
         match try_claim_available_tool_use_id(db, run_id, turn_id, &matches).await? {
-            // Only absence is a race worth retrying: the assistant event carrying
-            // the call may not be persisted at the instant the callback fires.
+            // WHY: Callback delivery can precede persistence of the assistant event.
             Claim::None => {}
             settled => return Ok(settled),
         }
@@ -125,12 +88,8 @@ where
     Ok(Claim::None)
 }
 
-/// Inspect only the currently available transcript; a carried provider key must
-/// not wait for the assistant stream to catch up with its callback.
-///
-/// Both reads must succeed. Without the answered ids an already-answered
-/// earlier invocation with the same input looks open, and claiming it would
-/// answer this call with that one's result.
+// WHY: A carried provider key cannot wait for the assistant stream. Both reads
+// must succeed or an already-answered invocation could look open.
 pub async fn try_claim_available_tool_use_id<P>(
     db: &LocalDb,
     run_id: &str,
@@ -145,15 +104,8 @@ where
     Ok(claim_from_events(&rows, &spoken_for, matches))
 }
 
-/// Provider ids that can no longer be claimed: invocations of this run already
-/// answered, and invocations some suspension of it already bound.
-///
-/// Answered ids are gathered per RUN rather than per turn on purpose. A tool
-/// result is not guaranteed to carry a turn (2.6% of recorded ones do not), and
-/// missing an answered id here would cost a legitimate claim by making its
-/// already-finished twin look like a live rival. Widening cannot over-exclude:
-/// candidates come from this turn's assistant events, and an answered invocation
-/// is never the live call regardless of which turn recorded it.
+// WHY: Tool results can lack a turn ID. Gather exclusions across the run, then
+// match only against candidates from this turn.
 async fn spoken_for_ids(db: &LocalDb, run_id: &str) -> DbResult<HashSet<String>> {
     ids_closed_by(
         db,
@@ -163,12 +115,8 @@ async fn spoken_for_ids(db: &LocalDb, run_id: &str) -> DbResult<HashSet<String>>
     .await
 }
 
-/// Provider ids of this run a host-restart settlement must not answer: those
-/// already answered, and those an active wait still speaks for. A wait that has
-/// ended no longer owns its call, so unlike [`spoken_for_ids`] it does not count.
-///
-/// A failed read is an error rather than an empty set: answering from an empty
-/// set would write a false result over a real one.
+// WHY: Restart settlement protects active waits only. A failed exclusion read
+// must not look like an empty set and permit duplicate results.
 pub async fn answered_or_actively_owned_ids(
     db: &LocalDb,
     run_id: &str,
@@ -225,7 +173,6 @@ async fn ids_closed_by(
     .await
 }
 
-/// The newest assistant events of one turn of a run.
 async fn assistant_events(db: &LocalDb, run_id: &str, turn_id: &str) -> DbResult<Vec<String>> {
     let (run_id, turn_id) = (run_id.to_string(), turn_id.to_string());
     db.read(|conn| {
@@ -249,8 +196,6 @@ async fn assistant_events(db: &LocalDb, run_id: &str, turn_id: &str) -> DbResult
     .await
 }
 
-/// The input a turn's assistant recorded for one provider tool invocation, by
-/// its id. `None` when no assistant event of the turn carries that id.
 pub async fn recorded_input(
     db: &LocalDb,
     run_id: &str,
@@ -282,8 +227,6 @@ pub async fn recorded_input(
     input_of(&events, tool_use_id)
 }
 
-/// The recorded input of the invocation `tool_use_id` among assistant event
-/// blobs.
 fn input_of(event_data: &[String], tool_use_id: &str) -> Option<serde_json::Value> {
     event_data.iter().find_map(|data| {
         let value = serde_json::from_str::<serde_json::Value>(data).ok()?;
@@ -368,10 +311,6 @@ mod tests {
         serde_json::json!({"toolUses": tools}).to_string()
     }
 
-    /// A claim identifies a call, so it must pick the invocation whose contents
-    /// match rather than the newest one in the event. Answering by recency would
-    /// hand this batch's result to whichever sibling the model happened to emit
-    /// last.
     #[test]
     fn a_claim_picks_the_matching_invocation_not_the_newest() {
         let rows = vec![event(vec![
@@ -384,10 +323,6 @@ mod tests {
         );
     }
 
-    /// The state that makes contents-as-identity unsafe: one assistant event
-    /// carrying two byte-identical `run` calls. Neither can be claimed, because
-    /// nothing at this boundary distinguishes them and a guess would answer the
-    /// wrong call.
     #[test]
     fn indistinguishable_concurrent_invocations_are_refused_not_guessed() {
         let rows = vec![event(vec![
@@ -400,10 +335,6 @@ mod tests {
         );
     }
 
-    /// The ordinary case that exclusion must not break: a turn runs the same
-    /// command twice in sequence, the first is already answered, and only the
-    /// second is still open. Refusing here would make repeating a command in one
-    /// turn forfeit its suspension.
     #[test]
     fn an_answered_twin_leaves_the_open_invocation_claimable() {
         let rows = vec![
