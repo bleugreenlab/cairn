@@ -20,6 +20,10 @@ use super::{output_guard, Fleet, RunnerCallbackContext, RunnerContextEntry};
 use crate::orchestrator::Orchestrator;
 
 impl Fleet {
+    pub(crate) fn preview_batch_claimed(&self, identity: &(String, String)) -> bool {
+        self.queue.claimed_binding_of(identity).is_some()
+    }
+
     /// Run `batch` once as `request`. The request's peer features are taken
     /// from the batch, so a preview-mode batch is never offered to an executor
     /// that cannot confine it.

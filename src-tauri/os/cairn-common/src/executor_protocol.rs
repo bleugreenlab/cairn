@@ -12174,6 +12174,11 @@ pub struct LearnedResourceEstimate {
 /// names the slot and its git diagnostic in the existing refusal
 /// `diagnostic` string. No frame or field changes; an older runner shows the
 /// longer text as it showed the shorter one.
+///
+/// A preview's placement limit changes when the runner gives up waiting, not
+/// what a peer is asked to execute. The runner checks its own queue for a claim
+/// and reports progress locally. An older executor receives the same batch and
+/// execution timeout and responds with the same claim and outcome frames.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 #[cfg(test)]

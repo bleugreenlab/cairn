@@ -1103,3 +1103,72 @@ fn unnamed_previews_do_not_acquire_synthetic_route_evidence() {
     existing.routes.clear();
     assert!(named_routes(&[], Some(&existing)).is_empty());
 }
+
+#[test]
+fn preview_compile_has_separate_placement_and_run_limits() {
+    let repo = Path::new("/repo");
+    let context = BuildContext {
+        log_to: "preview",
+        executor_id: "colocated",
+        project_id: "project",
+        repo,
+        commit: "commit",
+        bound: None,
+        target: repo,
+        root: repo,
+        tmp: repo,
+        branch_build: false,
+    };
+    let [_, compile] = runner_build_steps(repo, repo, repo);
+    let mut spec = context.batch(compile);
+    let request = batch_request(&spec, 123, "request");
+    assert_eq!(
+        request.wait_horizon_unix_ms - request.waiting_since_unix_ms,
+        PLACEMENT_WAIT_MS
+    );
+    assert_eq!(request.timeout_ms, BUILD_TIMEOUT_MS);
+    spec.timeout_ms = 500;
+    let short = batch_request(&spec, 123, "request");
+    assert_eq!(
+        short.wait_horizon_unix_ms - short.waiting_since_unix_ms,
+        500
+    );
+}
+
+#[test]
+fn parked_preview_compile_refusal_is_actionable_and_attributed_to_cairn() {
+    let refusal = || CellOutcome::Unavailable {
+        reason: CellUnavailableReason::NoMatchingExecutor {
+            rejected: Vec::new(),
+        },
+        diagnostic: "fleet refusal".into(),
+    };
+    assert!(matches!(
+        placement_outcome(refusal(), "local", PLACEMENT_WAIT_MS, None),
+        BatchOutcome::Unavailable { .. }
+    ));
+    let outcome = placement_outcome(
+        refusal(),
+        "local",
+        PLACEMENT_WAIT_MS,
+        Some(Some("1 compile slot, 0 of 1 free".into())),
+    );
+    assert!(matches!(outcome, BatchOutcome::Unplaced { .. }));
+    let failure = process_result(outcome, Attribution::Branch, Phase::RunnerBuild).unwrap_err();
+    assert_eq!(failure.attribution, Attribution::Cairn);
+    assert!(failure
+        .summary
+        .contains("local had no room for it within 15 minutes"));
+    assert!(failure.summary.contains("1 compile slot, 0 of 1 free"));
+    assert!(failure.summary.contains("Restart the preview"));
+}
+
+#[test]
+fn preview_wait_logging_deduplicates_unchanged_reasons() {
+    let mut previous = None;
+    assert!(note_parked(&mut previous, None));
+    assert!(!note_parked(&mut previous, None));
+    assert!(note_parked(&mut previous, Some("compile slot".into())));
+    assert!(!note_parked(&mut previous, Some("compile slot".into())));
+    assert!(note_parked(&mut previous, None));
+}

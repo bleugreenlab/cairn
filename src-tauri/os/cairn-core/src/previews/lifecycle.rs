@@ -22,11 +22,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairn_common::cow::{self, CloneOptions};
 use cairn_common::executor_protocol::{
-    CellCommandClass, CellOutcome, CellRequest, CommandStop, OwnerDeathPolicy, PeerFeature,
-    PersistentCellState, PlacementMobility, PlacementWorkClass, PreviewProcessRole, PreviewSandbox,
-    ProcessBatch, ProcessBatchExecution, ProcessBatchItem, ProcessBatchItemOutcome,
-    ProcessSandboxMode, RepositoryLocator, ResidencyAcquireRequest, ResidencyFence,
-    ResidencyFootprint, ResidencyHolder, ResidencyOperation, ResidencyResult,
+    CellCommandClass, CellOutcome, CellRequest, CellUnavailableReason, CommandStop,
+    OwnerDeathPolicy, PeerFeature, PersistentCellState, PlacementMobility, PlacementWorkClass,
+    PreviewProcessRole, PreviewSandbox, ProcessBatch, ProcessBatchExecution, ProcessBatchItem,
+    ProcessBatchItemOutcome, ProcessSandboxMode, RepositoryLocator, ResidencyAcquireRequest,
+    ResidencyFence, ResidencyFootprint, ResidencyHolder, ResidencyOperation, ResidencyResult,
     ResidentProcessCwdRoot, ResidentProcessEventKind, ResidentProcessIoMode, ResidentProcessKind,
     ResidentProcessSpec, ResidentProcessStatus, ResidentStreamFraming, ResourceReservation,
     ResourceReservationSource, SandboxDenial,
@@ -69,6 +69,7 @@ const PORT_RANGE: std::ops::Range<u16> = 47_100..47_400;
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
 const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const BUILD_TIMEOUT_MS: u64 = 90 * 60 * 1000;
+const PLACEMENT_WAIT_MS: u64 = 15 * 60 * 1000;
 const INSTALL_TIMEOUT_MS: u64 = 20 * 60 * 1000;
 const LOG_TAIL: usize = 200;
 /// What makes a seed, named where a preview has none.
@@ -2161,7 +2162,18 @@ async fn shared_runner(
     let mut origins = live_shared_origins(Some(joining_id)).await;
     origins.extend(joining);
 
-    let mut shared = SERVICE.shared.lock().await;
+    let mut shared = match SERVICE.shared.try_lock() {
+        Ok(shared) => shared,
+        Err(_) => {
+            log_line(
+                joining_id,
+                "[cairn] waiting for the shared runner to finish starting for another preview"
+                    .into(),
+            )
+            .await;
+            SERVICE.shared.lock().await
+        }
+    };
     let fresh = shared.get(context.project_id).is_some_and(|runner| {
         runner.backend_key == backend_key && runner.seed_dir == context.seed_dir
     });
@@ -2184,6 +2196,7 @@ async fn shared_runner(
         let built = build_runner(
             orch,
             BuildContext {
+                log_to: joining_id,
                 executor_id: context.executor_id,
                 project_id: context.project_id,
                 repo: context.repo,
@@ -2405,6 +2418,7 @@ async fn branch_runner(
     let built = build_runner(
         orch,
         BuildContext {
+            log_to: id,
             executor_id,
             project_id,
             repo: &resolved.repo,
@@ -2452,6 +2466,7 @@ async fn branch_runner(
 }
 
 struct BuildContext<'a> {
+    log_to: &'a str,
     executor_id: &'a str,
     project_id: &'a str,
     repo: &'a Path,
@@ -2485,6 +2500,7 @@ struct BuildStep {
 impl BuildContext<'_> {
     fn batch(&self, step: BuildStep) -> BatchSpec<'_> {
         BatchSpec {
+            log_to: self.log_to,
             executor_id: self.executor_id,
             project_id: self.project_id,
             repo: self.repo,
@@ -2561,7 +2577,17 @@ fn crate_fetch_result(outcome: BatchOutcome, branch_build: bool) -> Result<(), F
 /// `cargo build -p cairn-orch` into `target`, one preview build at a time,
 /// holding the target's build lock throughout, then evicting old targets.
 async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<Built, Failure> {
-    let _one_at_a_time = SERVICE.build.lock().await;
+    let _one_at_a_time = match SERVICE.build.try_lock() {
+        Ok(build) => build,
+        Err(_) => {
+            log_line(
+                context.log_to,
+                "[cairn] waiting for another preview's runner build to finish".into(),
+            )
+            .await;
+            SERVICE.build.lock().await
+        }
+    };
     let [fetch, compile] = runner_build_steps(context.repo, context.target, context.tmp);
     let fetched = run_batch(orch, context.batch(fetch)).await;
     crate_fetch_result(fetched, context.branch_build)?;
@@ -2681,6 +2707,7 @@ async fn install_dependencies(
     let filled = run_batch(
         orch,
         BatchSpec {
+            log_to: id,
             executor_id,
             project_id,
             repo: &resolved.repo,
@@ -2700,6 +2727,7 @@ async fn install_dependencies(
     let installed = run_batch(
         orch,
         BatchSpec {
+            log_to: id,
             executor_id,
             project_id,
             repo: &resolved.repo,
@@ -2789,6 +2817,7 @@ fn clone_main_node_modules(repo: &Path, cell: &Path) -> bool {
 }
 
 struct BatchSpec<'a> {
+    log_to: &'a str,
     executor_id: &'a str,
     project_id: &'a str,
     repo: &'a Path,
@@ -2819,6 +2848,13 @@ enum BatchOutcome {
     },
     Unavailable {
         header: String,
+        diagnostic: String,
+    },
+    Unplaced {
+        header: String,
+        executor_id: String,
+        waited_ms: u64,
+        waits_for: Option<String>,
         diagnostic: String,
     },
     Undecodable {
@@ -2898,6 +2934,28 @@ fn process_result(
             header,
             diagnostic,
         ),
+        BatchOutcome::Unplaced {
+            header,
+            executor_id,
+            waited_ms,
+            waits_for,
+            diagnostic,
+        } => {
+            let duration = if waited_ms.is_multiple_of(60_000) {
+                format!("{} minutes", waited_ms / 60_000)
+            } else {
+                format!("{} seconds", waited_ms.div_ceil(1000))
+            };
+            let reason = waits_for
+                .map(|reason| format!(" (waiting for {reason})"))
+                .unwrap_or_default();
+            (
+                Attribution::Cairn,
+                format!("{failed}: {executor_id} had no room for it within {duration}{reason}. Restart the preview when {executor_id} is less busy."),
+                header,
+                diagnostic,
+            )
+        }
         BatchOutcome::Undecodable {
             output,
             has_sandbox_denial,
@@ -2931,11 +2989,9 @@ fn output_tail(output: &str) -> String {
 /// One bash item on the colocated executor, through `local`'s ordinary
 /// admission. No `-j` is passed: cairn-exec sets `CARGO_BUILD_JOBS` to the
 /// width it grants.
-async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
-    let now = now_ms();
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let request = CellRequest {
-        request_id: request_id.clone(),
+fn batch_request(spec: &BatchSpec<'_>, now: u64, request_id: &str) -> CellRequest {
+    CellRequest {
+        request_id: request_id.to_owned(),
         attempt_id: format!("{request_id}:1"),
         project_id: spec.project_id.to_string(),
         repository: RepositoryLocator::ColocatedPath {
@@ -2954,7 +3010,7 @@ async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
         cwd: String::new(),
         env: Vec::new(),
         priority: CellPriority::AgentInteractive,
-        wait_horizon_unix_ms: now.saturating_add(spec.timeout_ms),
+        wait_horizon_unix_ms: now.saturating_add(PLACEMENT_WAIT_MS.min(spec.timeout_ms)),
         waiting_since_unix_ms: now,
         timeout_ms: spec.timeout_ms,
         mutation_policy: cairn_common::executor_protocol::MutationPolicy::PureVerdict,
@@ -2973,7 +3029,16 @@ async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
         scratch_sync: None,
         pin_basis: None,
         home_affinity: None,
-    };
+    }
+}
+
+async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
+    let now = now_ms();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let request = batch_request(&spec, now, &request_id);
+    let horizon = request.wait_horizon_unix_ms;
+    let identity = (request_id.clone(), request.attempt_id.clone());
+    let executor_name = orch.fleet.executor_name_for_text(spec.executor_id);
     let batch = ProcessBatch {
         grant_widening: None,
         files: Vec::new(),
@@ -3005,7 +3070,90 @@ async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
         node_scratch: None,
         preview: spec.preview,
     };
-    batch_outcome(orch.fleet.submit_preview_batch(orch, request, batch).await)
+    let submission = orch.fleet.submit_preview_batch(orch, request, batch);
+    tokio::pin!(submission);
+    let period = Duration::from_secs(15);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut parked_reason = None;
+    let mut started = false;
+    let start_line = || format!("[cairn] {} started on {executor_name}", spec.header);
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            outcome = &mut submission => break outcome,
+            _ = ticker.tick(), if !started => {
+                let parked = orch.fleet.parked_against(spec.executor_id)
+                    .into_iter().find(|entry| entry.request_id == request_id);
+                if orch.fleet.preview_batch_claimed(&identity) {
+                    started = true;
+                    log_line(spec.log_to, start_line()).await;
+                } else if let Some(entry) = parked {
+                    if note_parked(&mut parked_reason, entry.waits_for) {
+                        let reason = parked_reason.as_ref().and_then(|reason| reason.as_deref());
+                        let wait = reason.map(|reason| format!("waiting for {executor_name}: {reason}"))
+                            .unwrap_or_else(|| format!("waiting for a machine ({executor_name})"));
+                        let seconds = now_ms().saturating_sub(now) / 1000;
+                        log_line(spec.log_to, format!("[cairn] {} is {wait} ({seconds} s so far)", spec.header)).await;
+                    }
+                }
+            }
+        }
+    };
+    if !started
+        && matches!(
+            outcome,
+            CellOutcome::Completed { .. } | CellOutcome::FailedAfterExecution { .. }
+        )
+    {
+        log_line(spec.log_to, start_line()).await;
+    }
+    let outcome = placement_outcome(
+        outcome,
+        &executor_name,
+        horizon.saturating_sub(now),
+        (!started && (parked_reason.is_some() || now_ms() >= horizon))
+            .then(|| parked_reason.flatten()),
+    );
+    let status = match &outcome {
+        BatchOutcome::Succeeded { .. } => "finished",
+        BatchOutcome::Unplaced { .. } => "could not get a machine",
+        _ => "failed",
+    };
+    log_line(spec.log_to, format!("[cairn] {} {status}", spec.header)).await;
+    outcome
+}
+
+fn note_parked(previous: &mut Option<Option<String>>, reason: Option<String>) -> bool {
+    if previous.as_ref() == Some(&reason) {
+        return false;
+    }
+    *previous = Some(reason);
+    true
+}
+
+fn placement_outcome(
+    outcome: CellOutcome,
+    executor_id: &str,
+    waited_ms: u64,
+    parked: Option<Option<String>>,
+) -> BatchOutcome {
+    match (outcome, parked) {
+        (
+            CellOutcome::Unavailable {
+                reason: CellUnavailableReason::NoMatchingExecutor { .. },
+                diagnostic,
+            },
+            Some(waits_for),
+        ) => BatchOutcome::Unplaced {
+            header: "fleet placement diagnostic".into(),
+            executor_id: executor_id.into(),
+            waited_ms,
+            waits_for,
+            diagnostic,
+        },
+        (outcome, _) => batch_outcome(outcome),
+    }
 }
 
 // Classify the executor's typed envelope, never text emitted by a process.
