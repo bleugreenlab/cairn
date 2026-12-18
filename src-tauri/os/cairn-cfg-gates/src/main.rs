@@ -1,10 +1,3 @@
-//! `cairn-cfg-gates --os <os> --root <crate root> [--format nextest-filterset|json]`
-//!
-//! Prints what a crate gates to one OS: the nextest filterset selecting its
-//! gated modules and tests (the default, empty when there are none), or every
-//! gated span as JSON. Exits 2 naming the problem on bad arguments or a module
-//! tree it cannot walk.
-
 use cairn_cfg_gates::{gated_spans, nextest_filterset, FsSource};
 
 fn main() {

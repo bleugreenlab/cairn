@@ -1,21 +1,10 @@
-//! Every binary whose dependency closure reaches `cairn-checkenv` installs the
-//! build's implementation identity. A binary that forgot would panic on its
-//! first identity read, which for a rarely used path can be long after start.
-//!
-//! And only bin-only packages depend on this crate. Its build script reruns on
-//! every Rust edit in the workspace, so whatever depends on it recompiles on
-//! every edit too; that must stay the final binaries, never a library or a test
-//! target other crates' suites pay for.
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-/// What a binary's `main` calls.
 const INSTALL: &str = "cairn_build_id::install();";
-/// What an example's `main` calls: an example takes its package's
-/// dev-dependencies, which every test target of that package takes too.
 const EXAMPLE_INSTALL: &str = "cairn_checkenv::install_checkout_identity(";
 
-// Frozen-input replay has no identity consumer and must not hash the checkout.
+// WHY: Frozen-input replay must not hash the live checkout.
 const NO_IDENTITY_EXAMPLES: [(&str, &str); 1] = [("cairn-fleet", "execution_placement")];
 
 fn workspace_metadata() -> Value {
@@ -56,8 +45,6 @@ fn every_binary_that_reaches_the_identity_installs_it() {
         .map(|node| (node["id"].as_str().unwrap(), node))
         .collect();
 
-    // Whether a target of `root` links cairn-checkenv: normal edges everywhere,
-    // plus the root's dev edges for an example, which links them.
     let reaches_checkenv = |root: &str, with_dev: bool| {
         let mut pending = vec![root];
         let mut visited = HashSet::new();
@@ -169,8 +156,6 @@ fn only_bin_only_packages_depend_on_the_build_identity() {
                 dependency["kind"].as_str().unwrap_or("non-normal")
             ));
         }
-        // The package's own integration tests pay for the rerun, but nothing
-        // another crate links does.
         let shared = package["targets"]
             .as_array()
             .unwrap()

@@ -108,7 +108,6 @@ fn windows_is_required_by_its_family_and_bare_name_but_never_by_unix_or_not() {
     assert!(!cfg_requires_os("unix", "windows"));
     assert!(!cfg_requires_os("not(windows)", "windows"));
     assert!(!cfg_requires_os("any(windows, unix)", "windows"));
-    // The bare `windows` names Windows only.
     assert!(!cfg_requires_os("windows", "macos"));
     assert!(!cfg_requires_os(r#"target_family = "unix""#, "macos"));
 }
@@ -251,18 +250,7 @@ fn an_inner_cfg_gates_its_whole_file_and_what_lies_beneath() {
     assert!(span.contains_tests);
 }
 
-// ---------------------------------------------------------------------------
-// Coverage: an audit that shares the cfg evaluator but not the module walk.
-// Every `#[cfg]`-gated `mod` and `#[test] fn` written anywhere in the crate is
-// found textually and must be selected or sit inside a selected module, and
-// every selected entry must still be such a declaration.
-// ---------------------------------------------------------------------------
-
-/// `src` with every comment replaced by spaces, newlines kept, and with the
-/// contents of every string literal that holds Rust source (attribute syntax
-/// or a line break) blanked too, so a declaration written into a test
-/// fixture is not taken for code. An attribute's own values (`"macos"`, a
-/// `#[path]`) are kept. Char literals are skipped intact.
+// WHY: Preserve line positions for the coverage comparison without scanning embedded Rust fixtures.
 fn blank_rust_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let n = bytes.len();
@@ -344,7 +332,6 @@ fn line_at(text: &str, index: usize) -> usize {
     text[..index].matches('\n').count() + 1
 }
 
-/// Where each gated declaration of `file` is written (`file:line`), and a label.
 fn gated_declarations(file: &str, source: &str, os: &str) -> Vec<(String, String)> {
     let attribute = regex::Regex::new(ATTRIBUTE).unwrap();
     let declaration = regex::Regex::new(DECLARATION).unwrap();
@@ -383,7 +370,6 @@ fn gated_declarations(file: &str, source: &str, os: &str) -> Vec<(String, String
     found
 }
 
-/// The crate's module path a file sits at by default resolution.
 fn nominal_module(file: &str) -> String {
     let stem = file
         .strip_suffix("/mod.rs")
@@ -392,8 +378,6 @@ fn nominal_module(file: &str) -> String {
     stem.replace('/', "::")
 }
 
-/// The selection's misses and stale entries over every file of `files`.
-/// `walked` is the files the walk read outside any gated span.
 fn coverage_findings(
     files: &BTreeMap<String, String>,
     os: &str,
@@ -475,7 +459,6 @@ fn the_audit_passes_the_fixtures_own_selection() {
 #[test]
 fn the_audit_names_a_missed_module_and_a_vanished_entry() {
     let mut files = crate_of(FIXTURE);
-    // A declaration inside a macro invocation is beyond the walk.
     files
         .get_mut("lib.rs")
         .unwrap()
@@ -528,7 +511,6 @@ fn cairn_cores_macos_gated_tests_are_found_and_nothing_gated_is_missed() {
     let (spans, walked) = walked_selection(&files, "macos");
     let selected = selection(&spans);
     assert!(selected.contains(&"module:rebuilds::consumer".to_string()));
-    // `rebuilds` itself also builds under `all(test, target_os = "linux")`.
     assert!(!selected.iter().any(|entry| entry == "module:rebuilds"));
     assert_eq!(
         coverage_findings(&files, "macos", &spans, &walked),
@@ -582,7 +564,6 @@ fn an_edit_inside_a_windows_item_touches_windows_only() {
 #[test]
 fn removing_a_negated_gate_touches_the_platform_it_named() {
     assert_eq!(touched("#[cfg(not(windows))]\n", "", "windows"), Ok(true));
-    // The body of a `not(windows)` item never compiles on Windows.
     assert_eq!(touched("    3\n", "    30\n", "windows"), Ok(false));
 }
 

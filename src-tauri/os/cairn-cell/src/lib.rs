@@ -3,12 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-/// Which Git-ignored paths of the source checkout are copied into a new cell.
-/// Paths no `copy` pattern matches are skipped and left to setup commands.
-///
-/// Cairn creates no symlinks inside build cells, so the retired `symlink`
-/// strategy is rejected when a config still names it rather than ignored: a
-/// silently dropped rule would leave the project believing its cells are warm.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", try_from = "PopulateConfigInput")]
 pub struct PopulateConfig {
@@ -61,8 +55,6 @@ pub trait PopulateBackend {
     fn is_symlink(&self, path: &Path) -> bool;
     fn create_dir_all(&self, path: &Path) -> Result<(), String>;
     fn copy_file(&self, source: &Path, destination: &Path) -> Result<(), String>;
-    /// Copy a directory tree, consulting `stop` before every entry so a halted
-    /// population never has to finish a multi-gigabyte directory first.
     fn copy_dir_recursive(
         &self,
         source: &Path,
@@ -71,9 +63,6 @@ pub trait PopulateBackend {
     ) -> Result<(), String>;
 }
 
-/// The error a population returns when its `stop` callback asked it to give
-/// way. What it already copied stays in the destination, so the caller owns
-/// discarding a tree it will not use.
 pub const POPULATION_HALTED: &str = "population halted before it finished";
 
 pub fn copy_dir_recursive(
@@ -93,9 +82,7 @@ pub fn copy_dir_recursive(
         if metadata.is_dir() {
             copy_dir_recursive(&source, &destination, stop)?;
         } else if metadata.file_type().is_symlink() {
-            // A link already inside a copied tree (`node_modules/.bin`) is
-            // reproduced as the same link, never followed: following could copy
-            // content from outside the tree or loop.
+            // WHY: Following links can copy outside the source tree or recurse through a cycle.
             let target = fs::read_link(&source).map_err(|e| e.to_string())?;
             symlink_path(&target, &destination).map_err(|e| e.to_string())?;
         } else {
@@ -132,7 +119,6 @@ fn build_glob_set(patterns: &[String]) -> Result<GlobSet, String> {
         .map_err(|error| format!("Failed to build glob set: {error}"))
 }
 
-/// Populate a destination checkout from ignored paths discovered in a source checkout.
 pub fn populate<B: PopulateBackend>(
     backend: &B,
     source_root: &Path,
@@ -142,11 +128,6 @@ pub fn populate<B: PopulateBackend>(
     populate_until(backend, source_root, destination_root, config, &|| false)
 }
 
-/// [`populate`] that gives way when `stop` answers true, checked before every
-/// ignored path and every file inside a copied directory. A halt returns
-/// [`POPULATION_HALTED`] rather than a partial result: a partly populated
-/// tree must not be mistaken for a populated one, because a later population
-/// skips any destination that already exists.
 pub fn populate_until<B: PopulateBackend>(
     backend: &B,
     source_root: &Path,
@@ -334,8 +315,6 @@ mod tests {
             ..Default::default()
         };
         fake.existing.extend([source("one"), source("two")]);
-        // The stop is raised once the first path has been reached, so the
-        // second is never copied and no partial result is reported.
         let consulted = std::cell::Cell::new(0);
         let error = populate_until(
             &fake,

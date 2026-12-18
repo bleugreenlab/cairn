@@ -1,16 +1,9 @@
-//! The check-semantics identity hashes a named set of sources
-//! (`cairn_checkenv::source_identity::CHECK_SEMANTICS_ROOTS`). Verdict reuse
-//! trusts that set to cover everything that decides what a verdict means, so
-//! these tests hold it to the real tree: every runtime submodule of an included
-//! file is included, the test-name rule hides nothing that compiles outside
-//! tests, and every check-shaped module beside the runner is classified.
 use cairn_checkenv::source_identity::{
     check_semantics_inputs, is_check_semantics_test_file, CHECK_SEMANTICS_ROOTS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Check-shaped modules that deliberately stay outside the set, and why.
 const NOT_CHECK_SEMANTICS: &[(&str, &str)] = &[
     (
         "os/cairn-core/src/execution/cache.rs",
@@ -79,15 +72,11 @@ fn relative(workspace: &Path, path: &Path) -> String {
         .join("/")
 }
 
-/// One `mod name;` declaration: the file it resolves to and whether it is
-/// compiled only for tests.
 struct Declaration {
     child: PathBuf,
     test_only: bool,
 }
 
-/// `path` with `.` and `..` components resolved lexically, so a `#[path]`
-/// that climbs out of its directory compares equal to the walked file.
 fn normalized(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -102,11 +91,7 @@ fn normalized(path: &Path) -> PathBuf {
     out
 }
 
-/// The out-of-line module declarations in `file`, resolved as rustc resolves
-/// them. Line-based: rustfmt puts each attribute and declaration on its own
-/// line. An indented declaration (inside an inline module) resolves against
-/// that module's path, which this does not model: `strict` refuses one, and
-/// otherwise it is skipped.
+// WHY: This line scanner relies on rustfmt keeping attributes and declarations on separate lines.
 fn declarations(file: &Path, strict: bool) -> Vec<Declaration> {
     let source = std::fs::read_to_string(file).unwrap();
     let lines: Vec<&str> = source.lines().collect();
@@ -191,8 +176,6 @@ fn rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every `.rs` file of each crate that owns a root (its `src/` tree), where
-/// any declaration of a file inside the roots must come from.
 fn every_file_of_the_owning_crates(workspace: &Path) -> Vec<PathBuf> {
     let crates: BTreeSet<String> = CHECK_SEMANTICS_ROOTS
         .iter()
@@ -210,9 +193,6 @@ fn every_file_of_the_owning_crates(workspace: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Each file in `test_named` (left out of the hash by name) that some file in
-/// `sources` declares outside `#[cfg(test)]`, other than a test-named file
-/// declaring it (which is itself held to this rule).
 fn test_named_files_compiled_at_runtime(
     workspace: &Path,
     test_named: &[PathBuf],
@@ -244,8 +224,6 @@ fn test_named_files_compiled_at_runtime(
     runtime
 }
 
-/// Every `.rs` file beneath the directory roots and every file root, test
-/// files included.
 fn every_file_under_the_roots(workspace: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for root in CHECK_SEMANTICS_ROOTS {
@@ -279,8 +257,6 @@ fn every_root_exists() {
     );
 }
 
-/// A runtime submodule of an included file is included, so a new module split
-/// out of the runner cannot fall outside the identity.
 #[test]
 fn the_set_is_closed_under_runtime_submodules() {
     let workspace = workspace();
@@ -307,8 +283,6 @@ fn the_set_is_closed_under_runtime_submodules() {
     );
 }
 
-/// The test-name rule only ever leaves out code compiled for tests alone,
-/// wherever in its crate the declaration lives.
 #[test]
 fn files_left_out_as_tests_compile_only_for_tests() {
     let workspace = workspace();
@@ -328,9 +302,6 @@ fn files_left_out_as_tests_compile_only_for_tests() {
     );
 }
 
-/// A runtime module declared from outside the roots, by `#[path]`, at a file
-/// the test-name rule leaves out is caught; the same declaration under
-/// `#[cfg(test)]` is not.
 #[test]
 fn a_runtime_path_declaration_from_outside_the_roots_is_caught() {
     let temp = tempfile::tempdir().unwrap();
@@ -364,9 +335,6 @@ fn a_runtime_path_declaration_from_outside_the_roots_is_caught() {
     );
 }
 
-/// Every check-shaped module beside the runner is either in the set or listed
-/// in [`NOT_CHECK_SEMANTICS`] with its reason, so a new `checks_*.rs` sibling
-/// fails here until someone decides which it is.
 #[test]
 fn every_check_shaped_module_is_classified() {
     let workspace = workspace();

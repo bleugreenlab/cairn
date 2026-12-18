@@ -1,4 +1,3 @@
-//! Exercise Cargo's actual directory-watching behavior, not a mock of it.
 use cairn_checkenv::source_identity::CHECK_SEMANTICS_ROOTS;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -33,7 +32,6 @@ impl Workspace {
              pub const SEMANTICS: &str = env!(\"CAIRN_CHECK_SEMANTICS_ID\");\n",
         );
         write(&root.join("os/probe/build.rs"), include_str!("../build.rs"));
-        // Every check-semantics root must exist, or the build refuses.
         for check_root in CHECK_SEMANTICS_ROOTS {
             match check_root.strip_suffix('/') {
                 Some(directory) => write(&root.join(directory).join("stub.rs"), "// stub\n"),
@@ -52,8 +50,7 @@ impl Workspace {
         let output = Command::new(env!("CARGO"))
             .args(["build", "--offline", "--message-format=json"])
             .current_dir(&self.root)
-            // The fixture is a standalone, dependency-free workspace. It must
-            // not borrow the enclosing build's target directory or wrapper.
+            // WHY: The fixture must exercise Cargo's own watches, not the enclosing build's target or wrappers.
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTC_WRAPPER")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
@@ -163,9 +160,6 @@ fn identical_checkouts_share_identity_but_manifest_changes_do_not() {
     assert_ne!(identity, second.build().identity);
 }
 
-/// A version bump, an unrelated crate and a test-only file inside the runner
-/// modules each rebuild with a new implementation identity and the same
-/// check-semantics identity, so stored verdicts stay reusable across them.
 #[test]
 fn edits_outside_check_semantics_move_only_the_implementation_identity() {
     let workspace = Workspace::new();
@@ -204,8 +198,6 @@ fn edits_outside_check_semantics_move_only_the_implementation_identity() {
     }
 }
 
-/// An edit to any check-semantics root, or a new runtime file beneath a
-/// directory root, moves both identities.
 #[test]
 fn edits_to_check_semantics_move_both_identities() {
     let workspace = Workspace::new();
