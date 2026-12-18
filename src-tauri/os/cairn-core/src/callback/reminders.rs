@@ -1,17 +1,7 @@
-//! Model-facing reminder claims shared by callback dispatch and batch settlement.
-
 use super::delivery::{current_delivery, ReplyOwner};
 use super::dispatch_types::{ReminderBudget, ReminderFit};
 use super::types::McpCallbackRequest;
 
-/// One model-facing call's final delivery: the declared limit its final text
-/// is held to ([`crate::backends::tool_result_delivery_bytes_for_run`]) and
-/// the reminders claimed for it. The final text is ordered mandatory
-/// structure, then reminders, then water-filled content: a composer claims the
-/// reminders once, just before it composes, naming the structure its result
-/// cannot do without, and composes under what they leave
-/// ([`claimed_final_framing`]). A call whose handler composed nothing claims
-/// them after it, beside the content it returned.
 pub struct FinalDelivery {
     limit: usize,
     request: McpCallbackRequest,
@@ -46,9 +36,6 @@ impl FinalDelivery {
         }
     }
 
-    /// Claim this call's reminders, once: those waiting at this tool boundary
-    /// in delivery order while they fit beside `structure_bytes`, then the poll
-    /// nudges the same way. Returns the bytes they add to the final text.
     pub async fn claim(
         &self,
         orch: &crate::orchestrator::Orchestrator,
@@ -56,10 +43,6 @@ impl FinalDelivery {
     ) -> usize {
         use std::sync::atomic::Ordering;
         let mut slot = self.reminders.lock().await;
-        // A call whose transport already answered without it (its deadline
-        // passed, its connection closed) has no result left to carry
-        // reminders: claiming them now would mark them delivered and lose
-        // them. They wait for the next boundary instead.
         let answered_elsewhere = current_delivery()
             .is_some_and(|delivery| delivery.reply_owner() != ReplyOwner::Pending);
         if slot.is_none() && answered_elsewhere {
@@ -69,9 +52,6 @@ impl FinalDelivery {
             let mut budget = ReminderBudget {
                 available: self.limit.saturating_sub(structure_bytes),
                 limit: self.limit,
-                // Only a reminder that cannot fit the limit even alone goes by
-                // reference; one this call's structure crowds out waits for a
-                // lighter boundary or the turn end.
                 inline_ceiling: self.limit,
             };
             let mut reminders = Vec::new();
@@ -100,11 +80,6 @@ impl FinalDelivery {
     }
 }
 
-/// Claim the reminders of the model-facing call this task serves, reserving
-/// `structure_bytes` for what its result cannot do without, and return the
-/// bytes they add to its final text. Idempotent: a later call returns the
-/// first claim's framing. Outside a model-facing call there is nothing to
-/// claim and this returns 0.
 pub async fn claim_final_reminders(
     orch: &crate::orchestrator::Orchestrator,
     structure_bytes: usize,
@@ -115,63 +90,34 @@ pub async fn claim_final_reminders(
     slot.claim(orch, structure_bytes).await
 }
 
-/// The bytes the reminders already claimed for this task's call add to its
-/// final text: what a composer keeps under the declared limit for them.
 pub(crate) fn claimed_final_framing() -> usize {
     FINAL_DELIVERY
         .try_with(|slot| slot.framing.load(std::sync::atomic::Ordering::Acquire))
         .unwrap_or(0)
 }
 
-/// Reads of the same terminal within one turn before nudging the agent to set a
-/// wake instead of polling. Re-fires every multiple thereafter (the 3rd, 6th,
-/// 9th… read). Conservative to start; tune from the `terminal_poll_nudge`
-/// telemetry.
 const TERMINAL_POLL_NUDGE_COUNT: u32 = 3;
 
-/// Nudge an agent that is busy-polling a still-moving resource -- a running
-/// terminal, or a node's unsettled check lanes -- toward waiting on it instead.
-///
-/// Busy-poll detection uses a content-independent call count per target and
-/// turn, tracked via [`crate::agent_process::process::ProcessState::record_repeat`].
-///
-/// A poll loop is a single turn (an agent that reads a still-running terminal and
-/// *ends* its turn goes idle, and with no wake nothing resumes it), so the
-/// per-turn grain is exactly right. The nudge rides [`DispatchOutput::reminders`](super::dispatch_types::DispatchOutput::reminders)
-/// as a `<system-reminder>`, leaving the structured read envelope untouched, and
-/// never blocks the read: the agent always gets the live terminal output plus the
-/// reminder, so a single confirming read is never penalized.
 async fn augment_with_poll_nudge(
     orch: &crate::orchestrator::Orchestrator,
     request: &McpCallbackRequest,
     reminders: &mut Vec<String>,
 ) {
-    // Advice for the model doing the polling: a program's read neither earns a
-    // nudge nor counts toward the model's.
     if !request.is_model_facing() {
         return;
     }
     let Some(run_id) = request.run_id.as_deref() else {
         return;
     };
-    // Collect targets from the read-batch (`paths`) and single-read
-    // (`uri`/`path`) payload shapes; a call naming neither kind costs two
-    // prefix scans and nothing else.
     let targets = collect_terminal_targets(&request.payload);
     augment_with_checks_poll_nudge(orch, run_id, &request.payload, reminders).await;
 
     for (identity, slug) in targets {
-        // Content-independent: key on the query-stripped identity so `?new=true`
-        // and a plain read of the same terminal count as one target.
         let fingerprint = format!("terminal_poll\u{1}{identity}");
         let count = orch.process_state.record_repeat(run_id, &fingerprint);
-        // Fire on the Nth read and every multiple thereafter (3rd, 6th, 9th…),
-        // not on every read past the threshold.
         if count < TERMINAL_POLL_NUDGE_COUNT || !count.is_multiple_of(TERMINAL_POLL_NUDGE_COUNT) {
             continue;
         }
-        // The agent that already subscribed a wake on this terminal is doing the
-        // right thing (a single confirming read) -> do not nudge.
         if terminal_wake_active(orch, run_id, &slug).await {
             continue;
         }
@@ -180,10 +126,6 @@ async fn augment_with_poll_nudge(
     }
 }
 
-/// Nudge an agent that is busy-polling a node's check lanes toward waiting on
-/// them instead.
-///
-/// Uses the same per-target, per-turn call count as the terminal nudge.
 async fn augment_with_checks_poll_nudge(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
@@ -213,14 +155,9 @@ async fn augment_with_checks_poll_nudge(
         else {
             continue;
         };
-        // Already waiting on this node the right way -> a confirming read is
-        // not a poll loop.
         if checks_wake_active(orch, &job_id, &coords.canonical).await {
             continue;
         }
-        // A node reading its OWN lanes can wait on them inline only while a
-        // wave is in flight; with none, the next wave is armed by its turn
-        // ENDING, and the wake is the shape that serves it.
         let own = home
             .as_deref()
             .is_some_and(|home| coords.canonical == format!("{home}/checks"));
@@ -236,9 +173,6 @@ async fn augment_with_checks_poll_nudge(
     }
 }
 
-/// Whether the agent's job already holds an active settled-checks subscription
-/// on this node. Fail-open, like [`terminal_wake_active`]: the only failure
-/// direction is a nudge that fires when it need not have.
 async fn checks_wake_active(
     orch: &crate::orchestrator::Orchestrator,
     job_id: &str,
@@ -266,9 +200,6 @@ async fn checks_wake_active(
         .unwrap_or(false)
 }
 
-/// Build the checks-poll nudge: name the node and the poll count, then give the
-/// copy-pasteable call that actually waits. `waitable` is false only for a
-/// node's own lanes with no wave in flight, whose next wave its turn's end arms.
 fn build_checks_poll_nudge(checks_uri: &str, waitable: bool, count: u32) -> String {
     let head = format!(
         "You've read `{checks_uri}` {count} times this turn and its lanes haven't settled. Polling spends the current turn waiting."
@@ -284,8 +215,6 @@ fn build_checks_poll_nudge(checks_uri: &str, waitable: bool, count: u32) -> Stri
     )
 }
 
-/// Every read target named by a tool payload, across the read-batch (`paths`)
-/// and single-read (`uri`/`path`) shapes.
 pub fn read_targets(payload: &serde_json::Value) -> Vec<String> {
     let mut raw: Vec<String> = Vec::new();
     if let Some(paths) = payload.get("paths").and_then(|value| value.as_array()) {
@@ -303,10 +232,6 @@ pub fn read_targets(payload: &serde_json::Value) -> Vec<String> {
     raw
 }
 
-/// Collect distinct checks read targets from a tool payload, query-stripped.
-///
-/// Deliberately syntactic: the coordinates are only resolved once a target has
-/// actually crossed the poll threshold, so the hot path costs a prefix test.
 fn collect_checks_targets(payload: &serde_json::Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for target in read_targets(payload) {
@@ -326,13 +251,10 @@ fn collect_checks_targets(payload: &serde_json::Value) -> Vec<String> {
     out
 }
 
-/// Collect distinct terminal read targets from a tool payload as
-/// `(query-stripped identity, slug)` pairs. Any non-terminal target is skipped.
 fn collect_terminal_targets(payload: &serde_json::Value) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for target in read_targets(payload) {
         if let Some((identity, slug)) = terminal_identity_and_slug(&target) {
-            // The same terminal listed twice in one call is one read of it.
             if !out.iter().any(|(existing, _)| existing == &identity) {
                 out.push((identity, slug));
             }
@@ -341,25 +263,17 @@ fn collect_terminal_targets(payload: &serde_json::Value) -> Vec<(String, String)
     out
 }
 
-/// Resolve a read target to its `(query-stripped identity, terminal slug)` when
-/// it names a terminal, else `None`.
-///
-/// Handles both the agent-facing home-relative `cairn:~/terminal/<slug>` form —
-/// which `parse_uri` does **not** resolve, yet is exactly what agents type — and
-/// a canonical `.../terminal/<slug>` URI (node, task, or project terminal).
 fn terminal_identity_and_slug(target: &str) -> Option<(String, String)> {
     let identity = target.split('?').next().unwrap_or(target).trim();
     if identity.is_empty() {
         return None;
     }
-    // Home-relative `cairn:~/terminal/<slug>` (exactly one trailing segment).
     if let Some(rest) = identity.strip_prefix("cairn:~/terminal/") {
         if rest.is_empty() || rest.contains('/') {
             return None;
         }
         return Some((identity.to_string(), rest.to_string()));
     }
-    // Canonical node/task/project terminal URIs.
     match cairn_uri::parse_uri(identity) {
         Some(
             cairn_uri::CairnResource::NodeTerminal { slug, .. }
@@ -370,12 +284,6 @@ fn terminal_identity_and_slug(target: &str) -> Option<(String, String)> {
     }
 }
 
-/// Whether the agent's job already holds an active wake subscription on this
-/// terminal. A best-effort, fail-open check: a slug-suffix match against the
-/// `process`-kind subscriptions avoids re-deriving the full canonical URI while
-/// staying specific (subscriptions store the canonical `.../terminal/<slug>` URI
-/// as `source_ref`). Any query error or unresolved job returns `false` so the
-/// nudge still fires rather than being silently swallowed.
 async fn terminal_wake_active(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
@@ -385,13 +293,7 @@ async fn terminal_wake_active(
     else {
         return false;
     };
-    // Escape LIKE metacharacters in the slug so a slug containing `_` or `%`
-    // (e.g. `my_dev`) matches literally rather than as a wildcard — a raw slug
-    // here could otherwise suppress the nudge for a *different* terminal whose
-    // slug differs only at that position. (Two same-slug terminals across nodes
-    // in one job still cross-suppress via this suffix match; that is acceptable:
-    // the only failure direction is a missed nudge, never a wrong one, and it
-    // avoids re-deriving the full canonical URI here.)
+    // WHY: A wildcard in a terminal slug could suppress advice for a different terminal; match the suffix literally.
     let escaped = slug
         .replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -420,20 +322,12 @@ async fn terminal_wake_active(
         .unwrap_or(false)
 }
 
-/// Build the terminal-poll nudge: name the terminal and the poll count, then give
-/// copy-pasteable subscribe calls for both the finishing-command (exit) and
-/// never-exiting-process (output phrase) cases. Repeats the ref exactly as the
-/// agent read it: a terminal ref resolves only in the scope it names, so
-/// rewriting a project terminal's URI as `cairn:~/terminal/<slug>` would point
-/// the suggested wait at the agent's own same-slug terminal.
 fn build_terminal_poll_nudge(reference: &str, count: u32) -> String {
     format!(
         "You've read `{reference}` {count} times this turn and it hasn't finished. Polling spends the current turn waiting.\n\nWait for exit:\n  run({{commands:[{{waitFor:{{kind:\"terminal\",ref:\"{reference}\",on:\"exit\"}}}}]}})\n\nWait for readiness output:\n  run({{commands:[{{waitFor:{{kind:\"terminal\",ref:\"{reference}\",on:\"output\",phrase:\"<ready line>\"}}}}]}})\n\nUse `cairn:~/wakes` only if your turn is otherwise complete and you want a later notification. Do not keep reading the terminal."
     )
 }
 
-/// Where this run's transcript events are addressed, `{home}/chat/{run_seq}/`,
-/// looked up once and only when an oversized reminder needs a reference.
 struct EventHome<'a> {
     orch: &'a crate::orchestrator::Orchestrator,
     run_id: &'a str,
@@ -454,8 +348,6 @@ impl EventHome<'_> {
         self.prefix.as_ref().and_then(|prefix| prefix.as_deref())
     }
 
-    /// For an oversized `body`, the longest address an event of this run could
-    /// have, which sizes its reference before the event exists.
     async fn reference_bound(&mut self, budget: &ReminderBudget, body: &str) -> Option<String> {
         if !budget.is_oversized(body) {
             return None;
@@ -470,9 +362,6 @@ impl EventHome<'_> {
     }
 }
 
-/// The reminder for an item claimed with `fit` whose delivery was recorded as
-/// `event`, spent from `budget`. `None` when it goes by reference and there is
-/// no recorded event to point to.
 fn claimed_reminder(
     budget: &mut ReminderBudget,
     home: &EventHome<'_>,
@@ -488,22 +377,12 @@ fn claimed_reminder(
     Some(reminder)
 }
 
-/// Deliver what waits for this agent into a tool result: the user's `steer`
-/// follow-ups, child side-channel notices, and live attention pushes, one
-/// reminder body per item, claimed only while they fit `budget`. Each pushed
-/// entry is the inner reminder text; the CLI wraps it in the
-/// `<system-reminder>` envelope.
 async fn augment_with_queued_dms(
     orch: &crate::orchestrator::Orchestrator,
     request: &McpCallbackRequest,
     reminders: &mut Vec<String>,
     budget: &mut ReminderBudget,
 ) {
-    // Claiming stamps an item delivered, and only a model-facing call hands its
-    // reminders to a model. A program's call under the same run (the SDK,
-    // inline code, a service, the CLI) would claim and then drop them, so it
-    // leaves them pending for the enclosing turn's next model-facing boundary
-    // or for the turn end.
     if !request.is_model_facing() {
         return;
     }
@@ -521,9 +400,6 @@ async fn augment_with_queued_dms(
     reminders.extend(deliver_at_tool_boundary(orch, run_id, &job_id, budget));
 }
 
-/// Whether anything waits for `job_id` at a tool boundary. Usually nothing
-/// does, and finding that out costs three reads and no lock. A read that fails
-/// answers yes, so the delivery itself runs and reports the failure.
 async fn tool_boundary_has_pending(orch: &crate::orchestrator::Orchestrator, job_id: &str) -> bool {
     let db = &orch.db.local;
     let steers = crate::messages::queued::peek_tool_boundary_pending_async(db, job_id).await;
@@ -540,24 +416,7 @@ async fn tool_boundary_has_pending(orch: &crate::orchestrator::Orchestrator, job
         || !pushes.is_ok_and(|pushes| pushes.is_empty())
 }
 
-/// Deliver at a tool boundary of `run_id`, fenced against the job's launch.
-///
-/// Claiming stamps an item delivered, so it must reach a live turn of this run
-/// or not be claimed at all. Two things hold for the whole claim-and-record:
-///
-/// - The job's launch lock. A launch claims every pending item for the turn it
-///   starts, and an operator Compact holds the lock from its first teardown
-///   step through its successor's launch. When either holds it, nothing is
-///   claimed here and the items stay pending for that launch.
-/// - A running turn on `run_id`. A Compact settles every turn of the session it
-///   tears down, so a tool call that outlives the Compact (its boundary
-///   arriving after the lock is released) finds no running turn and claims
-///   nothing.
-///
-/// Neither fence drops anything: a deferred item is delivered at a later
-/// boundary or turn end. Nor does `budget`: what does not fit stays pending
-/// the same way. The lock is a std mutex, so the guarded work runs to
-/// completion on a database runtime rather than across an `.await`.
+// WHY: Compact holds the launch lock through teardown and successor launch; after it releases, a late callback from the old run must still fail the running-turn check before stamping reminders delivered.
 pub fn deliver_at_tool_boundary(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
@@ -600,13 +459,6 @@ async fn run_has_running_turn(
     .map_err(|error| error.to_string())
 }
 
-/// Claim, record, and render what is pending at this boundary, in delivery
-/// order (the user's follow-ups, then side-channel notices, then attention
-/// pushes) and only as far as each fits `budget`. The first item that does not
-/// fit, and everything after it, stays pending with no stamp and no transcript
-/// event. Each item is peeked and rendered, then claimed by id, atomically, so
-/// the Claude hook path can't double-deliver it; an item another claim took
-/// first is skipped.
 async fn drain_tool_boundary(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
@@ -615,9 +467,6 @@ async fn drain_tool_boundary(
 ) -> Vec<String> {
     let short_job = &job_id[..job_id.len().min(8)];
     let db = &orch.db.local;
-    // CAIRN-1309: the user's `steer` follow-ups are delivered at the tool
-    // boundary, mid-turn. `queue` rows are intentionally left pending for the
-    // turn-end/resume sweep in `continue_job_impl`.
     let steers = crate::messages::queued::peek_tool_boundary_for_job_async(db, job_id)
         .await
         .unwrap_or_else(|e| {
@@ -631,12 +480,6 @@ async fn drain_tool_boundary(
                 log::warn!("Failed to read pending side-channel notices for job {short_job}: {e}");
                 Vec::new()
             });
-    // Every live push for this busy agent rides the event boundary, regardless
-    // of wake level. The running job is the recipient. Wake level governs whether
-    // an *idle* agent is roused, not whether an active one sees a push: `passive`
-    // pushes never *woke* this agent (it is already running), but they ride along
-    // at the next tool-call return just like rousing pushes. Lazy-resolved so a
-    // push whose referent already resolved is skipped.
     let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
         db,
         job_id,
@@ -653,10 +496,6 @@ async fn drain_tool_boundary(
         return reminders;
     }
 
-    // Each claimed item records the same transcript event the Claude hook
-    // writes when it claims, so cross-agent communication shows up in the
-    // transcript view whichever boundary delivered it. The CLI wraps each
-    // reminder body in a `<system-reminder>` envelope.
     let session_id =
         crate::messages::transcript::run_session_for_event(&orch.db.local, run_id).await;
     let mut home = EventHome {
@@ -690,7 +529,6 @@ async fn drain_tool_boundary(
             )
             .await;
             let Some(reminder) = claimed_reminder(budget, &home, fit, body, event.as_ref()) else {
-                // Unrecorded, a reference would point at nothing: hand it back.
                 if let Err(e) = crate::messages::queued::restore_claimed_async(
                     db,
                     std::slice::from_ref(&msg.id),
@@ -766,15 +604,6 @@ async fn drain_tool_boundary(
     reminders
 }
 
-/// Claim the leading `pushes` that fit `budget` under one carrying event that
-/// holds only them, stamped delivered by it atomically (CAIRN-1881).
-///
-/// CAIRN-1891: the reminder carries the push's referent content resolved inline
-/// (the PR summary/diff, plan, question, or permission) so the agent acts
-/// without a round-trip read, and the carrying event keeps that same resolved
-/// text beside the lean card for the detail modal, which is also what a
-/// by-reference reminder points at. Each push is resolved once, in order, and
-/// only until one does not fit.
 #[allow(clippy::too_many_arguments)]
 async fn claim_pushes(
     orch: &crate::orchestrator::Orchestrator,
@@ -839,11 +668,6 @@ async fn claim_pushes(
                 }
                 return;
             }
-            // Nothing was written: another delivery stamped one of them first,
-            // or one was superseded in place after it was rendered. Carry the
-            // ones still pending at the generation rendered here; a superseded
-            // push drops out of this claim, and its newer content rides the
-            // next drain.
             PushCarry::Lost | PushCarry::Superseded => {
                 let Ok(still) = crate::orchestrator::attention_push::pending_deliverable_live(
                     &orch.db.local,
@@ -873,8 +697,6 @@ async fn claim_pushes(
 pub mod testing {
     use super::McpCallbackRequest;
 
-    /// Build an orchestrator over a fresh migrated db with one tracked process
-    /// serving `turn_id`, the minimal state the nudge augmentation reads.
     pub async fn orch_with_tracked_turn(
         run_id: &str,
         turn_id: &str,
@@ -932,12 +754,10 @@ pub(crate) mod tests {
 
     #[test]
     fn terminal_identity_and_slug_handles_home_relative_and_canonical() {
-        // Query is stripped from the identity; slug preserved.
         assert_eq!(
             terminal_identity_and_slug("cairn:~/terminal/dev?new=true"),
             Some(("cairn:~/terminal/dev".to_string(), "dev".to_string()))
         );
-        // Canonical node terminal URI.
         assert_eq!(
             terminal_identity_and_slug("cairn://p/cairn/1/1/builder/terminal/build"),
             Some((
@@ -945,7 +765,6 @@ pub(crate) mod tests {
                 "build".to_string()
             ))
         );
-        // Non-terminal targets and deeper home-relative shapes are rejected.
         assert_eq!(terminal_identity_and_slug("cairn:~/terminal/a/b"), None);
         assert_eq!(terminal_identity_and_slug("cairn:~/todos"), None);
     }
@@ -972,7 +791,6 @@ pub(crate) mod tests {
         for _ in 0..3 {
             assert!(nudge_for(&orch, &code).await.is_empty());
         }
-        // The model's own count starts from its own reads.
         assert!(nudge_for(&orch, &model).await.is_empty(), "model read 1");
         assert!(nudge_for(&orch, &model).await.is_empty(), "model read 2");
         assert_eq!(nudge_for(&orch, &model).await.len(), 1, "model read 3");
@@ -1021,16 +839,12 @@ pub(crate) mod tests {
         for _ in 1..=6 {
             fired.push(!nudge_for(&orch, &req).await.is_empty());
         }
-        // Fires on the 3rd and 6th read, not on 1, 2, 4, or 5.
         assert_eq!(fired, vec![false, false, true, false, false, true]);
     }
 
     #[tokio::test]
     async fn active_subscription_suppresses_terminal_poll_nudge() {
         let orch = orch_with_tracked_turn("run-1", "turn-1").await;
-        // job_id_for_run reads the `runs` table; seed the parent chain plus a run
-        // mapping run-1 -> job j, then an active terminal-exit subscription whose
-        // canonical source_ref ends with /terminal/dev.
         orch.db
             .local
             .execute_script(
@@ -1064,9 +878,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn underscore_slug_does_not_cross_match_via_like_wildcard() {
-        // A subscription on terminal `axb` must NOT suppress the nudge for a
-        // *different* terminal `a_b`: the `_` is a LIKE wildcard and would match
-        // `axb` unless it is escaped. Regression test for the suppression query.
         let orch = orch_with_tracked_turn("run-1", "turn-1").await;
         orch.db
             .local
@@ -1079,7 +890,6 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        // Active subscription is on `axb`, not `a_b`.
         crate::orchestrator::wakes::subscribe_one_shot(
             &orch.db.local,
             "j",
@@ -1094,7 +904,6 @@ pub(crate) mod tests {
         let req = terminal_read_request("run-1", serde_json::json!(["cairn:~/terminal/a_b"]));
         assert!(nudge_for(&orch, &req).await.is_empty(), "read 1");
         assert!(nudge_for(&orch, &req).await.is_empty(), "read 2");
-        // The `axb` subscription must not match `a_b`, so the nudge still fires.
         assert_eq!(
             nudge_for(&orch, &req).await.len(),
             1,

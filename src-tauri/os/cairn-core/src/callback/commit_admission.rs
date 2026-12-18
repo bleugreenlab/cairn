@@ -1,5 +1,3 @@
-//! Commit posture checks for authenticated run requests.
-
 use crate::runs::branch;
 use cairn_common::protocol::CallbackRequest;
 use cairn_core_base::run_context::{lookup_run_routed, required_run_id};
@@ -14,25 +12,6 @@ fn unresolvable_identity_refusal(error: &str) -> String {
     )
 }
 
-/// The commit-posture gate both commit verbs take before they act on a
-/// `commit_msg` (CAIRN-3874).
-///
-/// One boundary asked by `write` and by `run`, because it protects one thing: a
-/// thread owns no branch, so a batch of its that carries a `commit_msg` seals
-/// onto the project's DEFAULT branch, with no pull request and no review
-/// surface. `jobs.thread_id` is the authoritative owner signal and
-/// [`crate::threads::commit_refusal_for_job`] is the one predicate that reads
-/// it; nothing here adds a second notion of what a thread is.
-///
-/// Fail-closed on IDENTITY, fail-open on ownership. A request carrying no run id
-/// is a user's own — the desktop app and an operator's `cairn write` carry no
-/// `CAIRN_RUN_ID` — so there is no agent posture to enforce and it passes
-/// untouched. A request that does claim a run identity has one that must
-/// resolve: while an unresolvable run was treated as ordinary, a job whose run
-/// row had gone missing was indistinguishable from an issue-owned one, and the
-/// refusal simply did not fire. A posture that cannot be established is not an
-/// allowance. Ownership itself keeps the safe direction it has always had: a
-/// resolvable job that is not thread-owned commits.
 pub async fn commit_posture_refusal(
     dbs: &cairn_core_base::db::DbState,
     request: &CallbackRequest,
@@ -47,10 +26,6 @@ pub async fn commit_posture_refusal(
     if let Some(refusal) = crate::threads::commit_refusal_for_job(&db, &context.job_id).await {
         return Some(refusal);
     }
-    // A job with no branch of its own writes to its base branch, which is the
-    // project default for most work. Only an execution filed with `branch:
-    // base` declares that target; any other branchless job is refused here,
-    // before anything is written (cairn/7323). An unreadable posture refuses.
     match crate::execution::jobs::branch_posture(&db, &context.job_id).await {
         Ok(Some(posture)) => {
             let node = crate::messages::delivery::node_uri_for_job(&db, &context.job_id)
@@ -70,11 +45,7 @@ pub async fn commit_posture_refusal(
             ))
         }
     }
-    // Early feedback only: a committing batch whose branch is already retired
-    // is told so before it resolves a coordinate that cleanup may have removed
-    // (which would otherwise answer as a lost or unresolvable branch). The
-    // authoritative check still runs under the store lock before any seal; an
-    // unreadable lifecycle is left to it.
+    // WHY: Reject a retired branch before coordinate cleanup can disguise retirement as a missing branch; the under-lock seal check remains authoritative.
     match branch::publication_authority_in(&db, &context.job_id, Some(&context.run_id), None).await
     {
         branch::PublicationAuthority::Retired(retired) => Some(retired.to_string()),
@@ -207,9 +178,6 @@ mod tests {
     #[tokio::test]
     async fn workflow_child_run_gets_a_node_shaped_home() {
         let dbs = local_dbs().await;
-        // A caller node `builder` and a workflow that is a CHILD of it but is
-        // addressable as a node. Its home must be node-shaped so the harness's
-        // `cairn:~/calls` resolves as a NodeCalls collection.
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
@@ -246,8 +214,6 @@ mod tests {
         }
     }
 
-    /// A caller outside any run who writes `cairn:~/` is told where `~`
-    /// resolves and what to address instead, not that a run ID is missing.
     #[tokio::test]
     async fn a_deictic_target_outside_a_run_names_the_canonical_form() {
         let dbs = local_dbs().await;
@@ -268,12 +234,6 @@ mod tests {
         assert_eq!(home, "cairn://p/prj/7/1/builder");
     }
 
-    /// The commit fence, at the predicate both verbs share.
-    ///
-    /// Ownership decides: the thread-owned run is refused with the posture and
-    /// with where the work belongs, and the ordinary issue run beside it in the
-    /// same database still commits. Asserting both directions is what keeps this
-    /// a fence rather than a blanket.
     #[tokio::test]
     async fn a_thread_owned_run_is_refused_a_commit_and_an_issue_run_is_not() {
         let dbs = local_dbs().await;
@@ -298,9 +258,6 @@ mod tests {
         );
     }
 
-    /// cairn/7323: a node given a turn before its start has no branch, so its
-    /// commit would seal onto the base. Both verbs' gate refuses it by name; the
-    /// same job under a `branch: base` execution commits, by declaration.
     #[tokio::test]
     async fn a_run_whose_job_has_no_branch_is_refused_unless_its_execution_declared_base() {
         let dbs = local_dbs().await;
@@ -332,8 +289,6 @@ mod tests {
         );
     }
 
-    /// A committing batch on a retired branch hears so at the gate, before it
-    /// resolves a coordinate that cleanup may already have removed.
     #[tokio::test]
     async fn a_run_on_a_resolved_issue_is_told_its_branch_retired_before_resolution() {
         let dbs = local_dbs().await;
@@ -347,9 +302,6 @@ mod tests {
             .expect("a merged issue's branch takes no commits");
     }
 
-    /// A request with no run identity is a user's own and is not gated: the
-    /// desktop app and an operator shell carry no `CAIRN_RUN_ID`, and there is no
-    /// agent posture to enforce on them.
     #[tokio::test]
     async fn a_request_with_no_run_identity_is_not_gated() {
         let dbs = local_dbs().await;
@@ -368,12 +320,6 @@ mod tests {
         }
     }
 
-    /// An identity that does not resolve is an unknown posture, and an unknown
-    /// posture may not commit.
-    ///
-    /// This is the direction that matters: while it returned "allow", a job whose
-    /// run row had gone missing was indistinguishable from an issue-owned one, so
-    /// the fence simply did not fire (CAIRN-3874).
     #[tokio::test]
     async fn an_authenticated_request_whose_run_cannot_be_resolved_is_refused() {
         let dbs = local_dbs().await;

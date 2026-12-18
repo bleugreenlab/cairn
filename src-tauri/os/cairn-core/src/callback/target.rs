@@ -11,7 +11,6 @@ pub fn invalid_target_error(target: &str) -> String {
 }
 
 pub fn target_family(target: &str) -> Result<TargetFamily, String> {
-    // One classification rule, shared with the validator in cairn-common.
     use cairn_common::change_validation::{classify_target, TargetKind};
     match classify_target(target) {
         TargetKind::Resource => Ok(TargetFamily::Resource),
@@ -26,8 +25,6 @@ pub fn target_is_rebase(target: &str) -> bool {
         .is_some_and(|resource| matches!(resource, cairn_uri::CairnResource::NodeRebase { .. }))
 }
 
-/// [`target_is_rebase`] for a target as a transcript recorded it, which may still
-/// be home-relative. Only the address's shape is read, so any node home answers.
 pub(crate) fn recorded_target_is_rebase(target: &str) -> bool {
     match crate::resource_support::home::resolve_home_relative_against(
         "cairn://p/any/1/1/any",

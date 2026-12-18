@@ -1,45 +1,3 @@
-//! Per-run bearer tokens: the credential every agent process this runner
-//! spawns presents to its MCP callback.
-//!
-//! # Why a bearer per run
-//!
-//! The credential itself has to say which run is calling, because whatever a
-//! request body claims is chosen by whoever holds the credential. A run bearer
-//! does: it identifies exactly one run, the endpoint attributes every call to
-//! that run from the token alone ([`bind_request_to_run`]), and it stops
-//! working when the run finalizes. Both attachments carry one: the stdio shim
-//! (`cairn-cmd mcp`, which posts to the runner's loopback `/api/mcp`) and the
-//! streamable-HTTP endpoint. The machine's MCP secret speaks for no run at all.
-//!
-//! # The one bearer that spans runs
-//!
-//! A pooled Codex app-server hosts many runs' ephemeral calls behind one
-//! `cairn-cmd`, so no single run's bearer can be its credential. Its bearer is
-//! scoped to that one server instead ([`BearerScope::CodexPool`]): a request
-//! must name a thread that is a live call on that server, and is attributed to
-//! that call's run ([`bind_request_to_pool_thread`]). It is revoked when the
-//! server closes. This is the only credential whose authority covers more than
-//! one run, and it is bounded by the server's own calls: a call stops counting
-//! the moment its run finalizes, though the bearer lives on for its neighbours.
-//!
-//! # Why the book is process-local
-//!
-//! Bearers are leases (see [`crate::security::lease`]) and share the lease
-//! book's rule: they are never persisted. A restart therefore drops every
-//! bearer, which is exactly the host-affinity rule the stdio path enforces by
-//! other means: a tool call is served only by the process that spawned its run,
-//! because a successor process has no transcript reader for it. A bearer from a
-//! predecessor, or from another orchestrator entirely, is simply unknown here.
-//!
-//! # What the book holds
-//!
-//! The SHA-256 digest of each token, never the token. The token's plaintext
-//! lives only inside its lease, from which it is presented into the process that
-//! carries it (an agent's or a project service's environment, or a service
-//! call's frame) and compared in constant time on each request.
-//! A revoked bearer leaves a non-secret tombstone for a day so a later
-//! presentation can be told *why* it is refused rather than just that it is.
-
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,9 +16,6 @@ use crate::security::lease::{
     leases, CredentialLease, LeaseAudience, LeaseDenied, LeaseId, LeaseTerms, Presented,
 };
 
-/// A bearer for `run_id`, bound to the destination `attachment` reaches: the
-/// public endpoint's host for HTTP, this machine's loopback for the stdio
-/// shim.
 pub fn bearer_for_attachment(
     orch: &Orchestrator,
     attachment: &McpServer,
@@ -72,8 +27,6 @@ pub fn bearer_for_attachment(
         .map_err(|refusal| refusal.to_string())
 }
 
-/// A bearer for the pooled Codex server `server_id`, bound to the destination
-/// `attachment` reaches. See the module docs on why it alone spans runs.
 pub fn bearer_for_pool(
     orch: &Orchestrator,
     attachment: &McpServer,
@@ -84,22 +37,14 @@ pub fn bearer_for_pool(
         .mint_pool(server_id, attachment_audience(attachment)?))
 }
 
-/// The variable `cairn-cmd` reads its callback credential from on Windows,
-/// where no lineage socket exists. The name predates per-run bearers; what it
-/// carries is always a bearer.
 #[cfg(windows)]
 pub const STDIO_CREDENTIAL_ENV: &str = "CAIRN_MCP_SECRET";
 
-/// Where this runner's lineage callback socket listens, for the runner whose
-/// home is `config_dir`. A process this runner spawned, and its descendants,
-/// call it with no credential (see [`cairn_common::lineage`]).
 #[cfg(unix)]
 pub fn callback_socket_path(config_dir: &std::path::Path) -> std::path::PathBuf {
     cairn_common::lineage::socket_path(config_dir, "runner")
 }
 
-/// Where `attachment`'s agent sends the bearer it presents: the HTTP
-/// endpoint, or the loopback callback the stdio shim posts to.
 fn attachment_destination(attachment: &McpServer) -> Result<&str, String> {
     match &attachment.transport {
         McpTransport::Http { url, .. } => Ok(url),
@@ -114,13 +59,6 @@ fn attachment_audience(attachment: &McpServer) -> Result<LeaseAudience, String> 
     audience_for_url(attachment_destination(attachment)?)
 }
 
-/// The environment variable, and its value, that an agent process's `cairn-cmd`
-/// shim authenticates with. `None` on macOS and Linux, where the shim carries
-/// no credential: it reaches the runner's lineage socket, where the kernel says
-/// who it is. On Windows the shim still reads a bearer from its environment.
-///
-/// Cairn attaches the agents it spawns over stdio only, so an HTTP attachment
-/// here is refused rather than given a credential variable.
 pub fn mcp_credential_env(
     attachment: &McpServer,
     bearer: &RunBearer,
@@ -136,8 +74,6 @@ pub fn mcp_credential_env(
         }
         #[cfg(windows)]
         McpTransport::Stdio { .. } => {
-            // Presented to the shim that will carry it to the attachment's
-            // loopback callback, so the audience is derived from there.
             let presented = bearer
                 .present(&attachment_audience(attachment)?)
                 .map_err(|denied| format!("run bearer not presentable: {denied}"))?;
@@ -146,16 +82,6 @@ pub fn mcp_credential_env(
     }
 }
 
-/// The value a project service process presents to `audience`, where it
-/// carries its callbacks: its standing run's bearer, set in its environment at
-/// launch, or a call's delegated bearer, written into that call's frame on its
-/// stdin.
-///
-/// The service counterpart of [`mcp_credential_env`]. The supervisor holds each
-/// bearer as a lease and calls this as it builds what it writes to the
-/// process, so the value is materialised for that write and no earlier. The
-/// audience is this runner's loopback for a service on its machine, or
-/// [`relay_audience`] of the executor a service elsewhere is relayed through.
 pub fn service_credential(bearer: &RunBearer, audience: &LeaseAudience) -> Result<String, String> {
     let presented = bearer
         .present(audience)
@@ -163,25 +89,11 @@ pub fn service_credential(bearer: &RunBearer, audience: &LeaseAudience) -> Resul
     Ok(presented.expose().to_string())
 }
 
-/// The audience of a bearer a project service on executor `executor_id`
-/// presents at that executor's resident relay.
-///
-/// A role of its own, never the loopback role: the relay's URL is loopback on
-/// the executor's machine, and a bearer bound to the runner's loopback would
-/// otherwise be presentable at every relay, and a relay's at the runner.
 pub fn relay_audience(executor_id: &str) -> LeaseAudience {
     LeaseAudience::process(format!("executor-relay:{executor_id}"))
 }
 
-/// Hold a callback request to the one run its credential speaks for: a run it
-/// names must be this one, and an absent run is filled with it. A thread it names
-/// is dropped, not refused. Codex stamps `_meta.threadId` on every tool call,
-/// pooled or not, so a per-run session always sends one, and left in place it
-/// would re-attribute the request to whichever run holds that thread.
-///
-/// The rule every per-run credential gets, whether it arrived as a bearer at
-/// `/api/mcp` or through an executor's resident relay. [`bind_request`]
-/// applies it, or the pool rule, by the bearer's scope.
+// WHY: Codex stamps a thread even on non-pooled calls; discard it so that it cannot reattribute the authenticated run.
 pub fn bind_request_to_run(
     request: &mut crate::callback::types::McpCallbackRequest,
     run_id: &str,
@@ -202,20 +114,8 @@ pub fn bind_request_to_run(
     }
 }
 
-/// The `CAIRN_RUN_ID` a pooled Codex server's `cairn-cmd` carries. It names no
-/// run: every pooled call is attributed by its thread.
 pub const POOLED_CODEX_RUN_SENTINEL: &str = "codex-pooled-app-server";
 
-/// Hold a pooled Codex server's callback to one of that server's own calls.
-///
-/// The request must name a thread that is a live call on server `server_id`;
-/// it is attributed to that call's run. A run it names besides the sentinel
-/// must be that run. A thread on another server, a closed server, or no
-/// thread at all is refused.
-///
-/// So is a thread whose run has been revoked. Finalization also removes the
-/// binding, but a call that registers while its run finalizes can land after
-/// that removal, and the book is what says the run is over.
 pub fn bind_request_to_pool_thread(
     pools: &crate::backends::codex::pool::CodexAppServerPool,
     bearers: &RunBearerBook,
@@ -259,7 +159,6 @@ pub fn bind_request_to_pool_thread(
     }
 }
 
-/// Hold a request to what its verified bearer speaks for.
 pub fn bind_request(
     orch: &Orchestrator,
     request: &mut crate::callback::types::McpCallbackRequest,
@@ -273,12 +172,6 @@ pub fn bind_request(
     }
 }
 
-/// The callback tools a request that speaks for no run may call. Every other
-/// tool needs a credential that names a run, and these read `cairn://` resources
-/// alone (`handlers::read::batch` refuses such a request any host file or web
-/// target). Adding a tool widens what a local process can do with no run to
-/// answer for it, so `the_run_less_allowlist_is_pinned` makes that a reviewed
-/// change.
 pub(crate) const RUN_LESS_TOOLS: &[&str] = &[
     "read_batch",
     "read_resource",
@@ -287,9 +180,6 @@ pub(crate) const RUN_LESS_TOOLS: &[&str] = &[
     "process_info",
 ];
 
-/// `request`, when it is one `write` of one append and nothing else: no commit
-/// message, branch or other batch option. A typed client serializes its unset
-/// options as null (or `false`), so those count as absent.
 fn lone_append(
     request: &crate::callback::types::McpCallbackRequest,
 ) -> Option<(cairn_uri::CairnResource, &serde_json::Value)> {
@@ -299,7 +189,6 @@ fn lone_append(
     let batch = request.payload.as_object()?;
     let unset = |key: &str, value: &serde_json::Value| {
         key == "changes"
-            // The CLI's stamp of what kind of caller it is. It grants nothing.
             || key == cairn_common::protocol::CALLBACK_ORIGIN_KEY
             || value.is_null()
             || (key != "commit_msg" && *value == serde_json::Value::Bool(false))
@@ -322,7 +211,6 @@ fn lone_append(
     Some((target, change.get("payload")?))
 }
 
-/// `request`'s target, when it is one append of `{content}` and nothing else.
 pub(crate) fn lone_content_append(
     request: &crate::callback::types::McpCallbackRequest,
 ) -> Option<cairn_uri::CairnResource> {
@@ -331,8 +219,6 @@ pub(crate) fn lone_content_append(
     (payload.len() == 1 && payload.get("content").is_some_and(|c| c.is_string())).then_some(target)
 }
 
-/// A thread's, an issue's, a node's or a task's `/messages` collection. Exact, so
-/// a table a thread's database happens to name `messages` is not one.
 pub fn is_message_collection(target: &cairn_uri::CairnResource) -> bool {
     use cairn_uri::CairnResource as R;
     match target {
@@ -348,17 +234,11 @@ pub fn is_message_collection(target: &cairn_uri::CairnResource) -> bool {
     }
 }
 
-/// Hold a request that speaks for no run to the run-less allowlist, and mark it
-/// as such. It may claim no run. It reaches [`RUN_LESS_TOOLS`] and a message to
-/// a `/messages` collection, because a local agent outside Cairn has
-/// no other way in. That message is labelled as unverified wherever it is stored
-/// or shown, since nothing proves who sent it.
 fn hold_run_less(
     request: &mut crate::callback::types::McpCallbackRequest,
     holder: &str,
     also_admits: impl Fn(&crate::callback::types::McpCallbackRequest) -> bool,
 ) -> Result<(), String> {
-    // Codex stamps a thread on every call, and only a pool credential resolves one.
     request.thread_id = None;
     if let Some(claimed) = request
         .run_id
@@ -385,17 +265,12 @@ fn hold_run_less(
     Ok(())
 }
 
-/// Hold a callback request to what the machine credential may do.
 pub fn hold_to_machine_credential(
     request: &mut crate::callback::types::McpCallbackRequest,
 ) -> Result<(), String> {
     hold_run_less(request, "the machine credential", |_| false)
 }
 
-/// Hold a call from a resident process started for no run, such as a project
-/// terminal, to the same allowlist. A process Cairn started may also ask for a
-/// dev-instance launch ticket, which is how `bun dev:instance` launches from a
-/// project terminal; the machine credential has no use for one.
 pub fn hold_to_run_less_process(
     request: &mut crate::callback::types::McpCallbackRequest,
 ) -> Result<(), String> {
@@ -409,30 +284,19 @@ pub fn hold_to_run_less_process(
     })
 }
 
-/// The consumer role a bearer is bound to when the endpoint is reached over
-/// loopback, where there is no hostname to bind it to.
 const AGENT_MCP_ROLE: &str = "agent-mcp";
 
-/// How long a bearer stays presentable without its run finalizing. Finalization
-/// is the real end of a bearer; this only bounds one whose run never reaches it.
 const BEARER_LIFETIME_SECS: i64 = 30 * 24 * 60 * 60;
 
-/// How long a revoked or expired bearer's tombstone is kept for refusal text.
 const TOMBSTONE_RETENTION_SECS: i64 = 24 * 60 * 60;
 
-/// Distinguishes every bearer minted in this process, so each registers its own
-/// scrubbing identity. Process-global rather than per book: two orchestrators in
-/// one process must still never register two values under one identity, which
-/// would stop the first value being scrubbed.
+// WHY: The scrub registry is process-wide, so independent books must never reuse a registration identity.
 static BEARER_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// The audience a bearer presented at `host` (a `Host` header value, with or
-/// without a port) is checked against. Loopback has no name to bind to and maps
-/// to the local agent role; any other host is an HTTPS destination.
 pub fn audience_for_host(host: &str) -> LeaseAudience {
     let host = strip_port(host.trim());
     let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
@@ -447,10 +311,6 @@ pub fn audience_for_host(host: &str) -> LeaseAudience {
     }
 }
 
-/// The audience a bearer for the endpoint at `public_url` is minted for: the
-/// same derivation [`audience_for_host`] applies to the requests that arrive
-/// there, so a bearer is presentable only through the address it was issued
-/// for.
 pub fn audience_for_url(public_url: &str) -> Result<LeaseAudience, String> {
     let parsed = url::Url::parse(public_url)
         .map_err(|error| format!("MCP public URL {public_url:?} is not a URL: {error}"))?;
@@ -462,12 +322,9 @@ pub fn audience_for_url(public_url: &str) -> Result<LeaseAudience, String> {
 
 fn strip_port(host: &str) -> &str {
     if let Some(rest) = host.strip_prefix('[') {
-        // `[::1]:3849` — the address is everything inside the brackets.
         return rest.split(']').next().unwrap_or(rest);
     }
     match host.rsplit_once(':') {
-        // Exactly one colon followed by digits is a port; more colons is a bare
-        // IPv6 address, which has no port without brackets.
         Some((name, port))
             if !name.contains(':')
                 && !port.is_empty()
@@ -499,17 +356,13 @@ fn format_time(at: i64) -> String {
         .unwrap_or_else(|| at.to_string())
 }
 
-/// What a bearer speaks for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BearerScope {
-    /// Exactly one run.
     Run(String),
-    /// The calls on one pooled Codex server, by server id.
     CodexPool(String),
 }
 
 impl BearerScope {
-    /// The run, for a per-run bearer.
     pub fn run_id(&self) -> Option<&str> {
         match self {
             Self::Run(run_id) => Some(run_id),
@@ -517,7 +370,6 @@ impl BearerScope {
         }
     }
 
-    /// What the scope is called in logs and refusals. Never a value.
     pub fn label(&self) -> String {
         match self {
             Self::Run(run_id) => format!("run {run_id}"),
@@ -526,17 +378,12 @@ impl BearerScope {
     }
 }
 
-/// A minted bearer: what it speaks for and the lease holding its value.
-///
-/// Deliberately without `Debug`: the only way to its value is
-/// [`Self::present`], which names where the value is going.
 #[derive(Clone)]
 pub struct RunBearer {
     scope: BearerScope,
     lease: CredentialLease,
 }
 
-/// Names the scope and the lease, never the value.
 impl std::fmt::Debug for RunBearer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunBearer")
@@ -555,20 +402,15 @@ impl RunBearer {
         self.lease.id()
     }
 
-    /// The destination this bearer was minted for.
     pub fn audience(&self) -> &LeaseAudience {
         self.lease.audience()
     }
 
-    /// The token, for the places it is handed out: the agent or project service
-    /// process that will present it to `audience` ([`mcp_credential_env`],
-    /// [`service_credential`]).
     pub fn present(&self, audience: &LeaseAudience) -> Result<Presented<'_>, LeaseDenied> {
         self.lease.present(audience)
     }
 }
 
-/// A request's bearer, verified: what the request speaks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedBearer {
     pub scope: BearerScope,
@@ -576,16 +418,11 @@ pub struct VerifiedBearer {
 }
 
 impl VerifiedBearer {
-    /// The run, for a per-run bearer.
     pub fn run_id(&self) -> Option<&str> {
         self.scope.run_id()
     }
 }
 
-/// Why the endpoint refused a request's bearer.
-///
-/// Every message names runs, places, and times, never a value, because these
-/// reach logs and the agent's MCP client.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BearerRefusal {
     #[error(
@@ -603,7 +440,6 @@ pub enum BearerRefusal {
     Unknown,
     #[error("{holder} {reason}{}; its bearer is revoked", at.map(|at| format!(" at {}", format_time(at))).unwrap_or_default())]
     Revoked {
-        /// What the bearer spoke for ([`BearerScope::label`]).
         holder: String,
         at: Option<i64>,
         reason: String,
@@ -630,46 +466,28 @@ struct Revocation {
 
 #[derive(Default)]
 struct BookState {
-    /// Bearers (live and tombstoned), keyed by token digest.
     entries: HashMap<[u8; 32], Entry>,
-    /// Runs whose bearers have been revoked, including runs that had none yet.
-    /// Minting consults this under the same lock revocation takes, so a mint
-    /// racing finalization either lands first and is revoked with the rest, or
-    /// lands after and is refused.
     revoked_runs: HashMap<String, Revocation>,
-    /// The lineage roots each scope's processes were recorded under. Held here
-    /// so revocation drops them under the same lock it publishes the
-    /// tombstone with, roots first: no connection is admitted between the two.
     #[cfg(unix)]
     roots: HashMap<BearerScope, Vec<cairn_common::lineage::RootGuard<BearerScope>>>,
 }
 
-/// This orchestrator's run bearers, and the lineage roots that speak for the
-/// same runs and pooled servers on its callback socket.
 #[derive(Default)]
 pub struct RunBearerBook {
     state: Mutex<BookState>,
     #[cfg(unix)]
     lineage: cairn_common::lineage::LineageRoots<BearerScope>,
-    /// Set once this runner's lineage callback socket is bound and served.
     callback_socket_live: std::sync::atomic::AtomicBool,
-    /// Seconds this book's clock runs ahead of the wall clock, so a test can
-    /// reach a bearer's expiry without waiting for it.
     #[cfg(test)]
     clock_ahead: std::sync::atomic::AtomicI64,
 }
 
-/// A lineage root opened before an agent process spawns, recorded once its
-/// pid is known ([`RunBearerBook::record_root`]). Dropped unrecorded on any
-/// failure path, which closes it. Empty where nothing attests by lineage: on
-/// Windows, and for an agent attached over HTTP.
 pub struct RootRegistration {
     #[cfg(unix)]
     pending: Option<(cairn_common::lineage::PendingRoot<BearerScope>, BearerScope)>,
 }
 
 impl RootRegistration {
-    /// A registration that records nothing.
     pub fn none() -> Self {
         Self {
             #[cfg(unix)]
@@ -679,7 +497,6 @@ impl RootRegistration {
 }
 
 impl RunBearerBook {
-    /// The time every expiry and revocation in this book is judged at.
     fn now(&self) -> i64 {
         #[cfg(test)]
         return now() + self.clock_ahead.load(Ordering::Relaxed);
@@ -687,18 +504,12 @@ impl RunBearerBook {
         now()
     }
 
-    /// Move this book's clock `by` into the future.
     #[cfg(test)]
     pub(crate) fn advance_clock(&self, by: std::time::Duration) {
         self.clock_ahead
             .fetch_add(by.as_secs() as i64, Ordering::Relaxed);
     }
 
-    /// Mint a bearer for `run_id`, presentable only to `audience`. Refused once
-    /// the run's bearers have been revoked.
-    ///
-    /// `node_uri` is the run's home node. It is recorded as the lease's scope,
-    /// so `cairn://grants?view=leases` says which node a live bearer acts as.
     pub fn mint(
         &self,
         run_id: &str,
@@ -717,9 +528,6 @@ impl RunBearerBook {
         )
     }
 
-    /// [`Self::mint`] with a shorter life, for a bearer whose run is bounded:
-    /// a project service's per-call credential. Its run's revocation is its
-    /// real end; the lifetime only bounds one whose revocation never runs.
     pub fn mint_expiring(
         &self,
         run_id: &str,
@@ -734,8 +542,6 @@ impl RunBearerBook {
         self.mint_token(run_id, node_uri, audience, self.now() + lifetime, token)
     }
 
-    /// Mint the bearer for pooled Codex server `server_id`, presentable only to
-    /// `audience`. Ended by [`Self::revoke_pool`] when the server closes.
     pub fn mint_pool(&self, server_id: &str, audience: LeaseAudience) -> RunBearer {
         let mut bytes = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -781,8 +587,6 @@ impl RunBearerBook {
         token: String,
     ) -> Result<RunBearer, BearerRefusal> {
         let at = self.now();
-        // Held from the revocation check through the insert, so revocation
-        // cannot slip between them.
         let mut state = self.state.lock().expect("run bearer book poisoned");
         if let Some(revocation) = state.revoked_runs.get(run_id) {
             return Err(BearerRefusal::Revoked {
@@ -797,7 +601,6 @@ impl RunBearerBook {
             node_uri: node_uri.to_string(),
             serial: BEARER_SERIAL.fetch_add(1, Ordering::Relaxed),
         };
-        // Issuing registers the value for scrubbing before the lease exists.
         let lease = leases().issue(
             LeaseTerms {
                 source: &source,
@@ -835,9 +638,6 @@ impl RunBearerBook {
         })
     }
 
-    /// Open a lineage root for the process about to spawn with `attachment`,
-    /// to speak for `scope`. Only the stdio shim reaches the callback socket;
-    /// an HTTP attachment presents its bearer instead.
     pub fn pending_root(&self, attachment: &McpServer, scope: BearerScope) -> RootRegistration {
         #[cfg(unix)]
         {
@@ -853,16 +653,11 @@ impl RunBearerBook {
         }
     }
 
-    /// Record that this runner's lineage callback socket is bound and served.
     pub fn mark_callback_socket_live(&self) {
         self.callback_socket_live
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Whether a process this runner spawns can reach it by lineage alone: the
-    /// callback socket is served, so a recorded root, a pooled Codex server's
-    /// included, is answered without any credential in its environment. Always
-    /// false on Windows.
     pub fn serves_lineage_roots(&self) -> bool {
         cfg!(unix)
             && self
@@ -870,10 +665,6 @@ impl RunBearerBook {
                 .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Record `pid`, the process `registration` was opened for, as a lineage
-    /// root. A scope already revoked is refused, and so is a pid that is not a
-    /// live child of this process. A refusal leaves the process unable to call
-    /// back, never able to call for anything else.
     pub fn record_root(&self, registration: RootRegistration, pid: Option<u32>) {
         #[cfg(unix)]
         {
@@ -903,8 +694,6 @@ impl RunBearerBook {
                 .run_id()
                 .is_some_and(|run_id| state.revoked_runs.contains_key(run_id))
             {
-                // Dropped here, under the lock: the run finalized while its
-                // process spawned.
                 drop(guard);
                 return;
             }
@@ -917,9 +706,6 @@ impl RunBearerBook {
         }
     }
 
-    /// What the process at the other end of a callback-socket connection speaks
-    /// for: the scope of the root it descends from, while that scope is live.
-    /// Blocking; see [`cairn_common::lineage::LineageRoots::attest`].
     #[cfg(unix)]
     pub fn attest(&self, peer: &cairn_common::lineage::Peer) -> Result<BearerScope, String> {
         let scope = self
@@ -934,14 +720,12 @@ impl RunBearerBook {
         Ok(scope)
     }
 
-    /// Drop `scope`'s lineage roots. Called under the book's lock, before the
-    /// tombstone is published.
+    // WHY: Drop lineage roots under the book lock before publishing revocation so a new connection cannot be admitted in between.
     #[cfg(unix)]
     fn drop_roots(state: &mut BookState, scope: &BearerScope) {
         drop(state.roots.remove(scope));
     }
 
-    /// Whether `run_id`'s bearers have been revoked.
     pub fn run_is_revoked(&self, run_id: &str) -> bool {
         self.state
             .lock()
@@ -950,10 +734,6 @@ impl RunBearerBook {
             .contains_key(run_id)
     }
 
-    /// Verify a presented token for a request that arrived at `presented_to`.
-    ///
-    /// Revocation is judged before expiry: a bearer is good while its run is
-    /// live, and its expiry only bounds a run whose revocation never came.
     pub fn verify(
         &self,
         token: &str,
@@ -987,8 +767,6 @@ impl RunBearerBook {
                 holder: entry.scope.label(),
                 at: expired_at,
             }),
-            // Revoked through the lease book rather than by finalization, as a
-            // disclosure response does.
             Err(LeaseDenied::Revoked { .. }) => Err(BearerRefusal::Revoked {
                 holder: entry.scope.label(),
                 at: None,
@@ -998,9 +776,6 @@ impl RunBearerBook {
         verdict
     }
 
-    /// Revoke every bearer for `run_id`, leaving tombstones that name `reason`,
-    /// and refuse any later mint for it. Idempotent. Returns how many bearers
-    /// this call revoked.
     pub fn revoke_run(&self, run_id: &str, reason: &str) -> usize {
         let at = self.now();
         let mut state = self.state.lock().expect("run bearer book poisoned");
@@ -1021,8 +796,6 @@ impl RunBearerBook {
         )
     }
 
-    /// Revoke pooled Codex server `server_id`'s bearers, leaving tombstones
-    /// that name `reason`. Idempotent. Returns how many this call revoked.
     pub fn revoke_pool(&self, server_id: &str, reason: &str) -> usize {
         let mut state = self.state.lock().expect("run bearer book poisoned");
         let scope = BearerScope::CodexPool(server_id.to_string());
@@ -1093,9 +866,6 @@ mod tests {
         );
     }
 
-    /// A remote service's bearers are bound to its executor's relay. They are
-    /// refused at this runner's loopback, where the HTTP callback verifies, and
-    /// at any other executor's relay; a loopback bearer is refused at a relay.
     #[test]
     fn a_relay_bearer_and_a_loopback_bearer_are_each_refused_at_the_other() {
         let book = RunBearerBook::default();
@@ -1137,8 +907,6 @@ mod tests {
             ..Default::default()
         };
         assert!(bind_request_to_run(&mut claimed, "run-a").is_err());
-        // Codex stamps a thread on every call: the run stays the credential's own,
-        // with nothing left for dispatch to re-attribute.
         let mut threaded = crate::callback::types::McpCallbackRequest {
             thread_id: Some("t".into()),
             ..Default::default()
@@ -1191,10 +959,6 @@ mod tests {
         assert!(book.verify(&token_of(&other), &local()).is_ok());
     }
 
-    /// Finalization can win the race with a mint that already checked the run
-    /// was live (the export path does exactly that check, then awaits a lookup,
-    /// then mints). The mint must lose, whether or not the run had any bearer
-    /// when it was revoked.
     #[test]
     fn a_run_revoked_before_a_mint_refuses_it() {
         let book = RunBearerBook::default();
@@ -1266,9 +1030,6 @@ mod tests {
         );
     }
 
-    /// A pool bearer verifies as its pooled server, never as a run; revoking
-    /// the pool ends it and leaves run bearers alone, and finalizing a run
-    /// does not end the pool's.
     #[test]
     fn a_pool_bearer_speaks_for_its_server_and_dies_with_it() {
         let book = RunBearerBook::default();
@@ -1365,7 +1126,6 @@ mod tests {
             "a run-less caller borrows no thread"
         );
 
-        // An empty claim is how a run-less client serializes "no run".
         let mut empty = machine_request("read_batch");
         empty.run_id = Some(String::new());
         hold_to_machine_credential(&mut empty).unwrap();
@@ -1383,8 +1143,6 @@ mod tests {
         request
     }
 
-    /// The machine credential writes only a message to a `/messages` collection,
-    /// with `content` only. Similar-looking ledger writes remain refused.
     #[test]
     fn the_machine_credential_writes_only_a_message() {
         let content = || serde_json::json!({"content": "hello"});
@@ -1426,8 +1184,6 @@ mod tests {
         assert!(hold_to_machine_credential(&mut committing).is_err());
     }
 
-    /// A resident process started for no run is held to the same list, plus the
-    /// launch ticket `bun dev:instance` asks for from a project terminal.
     #[test]
     fn a_run_less_process_may_also_ask_for_a_launch_ticket() {
         let ticket = || write_request("cairn://dev/launch-ticket", serde_json::json!({}));
@@ -1441,8 +1197,6 @@ mod tests {
         assert!(hold_to_run_less_process(&mut machine_request("run")).is_err());
     }
 
-    /// A pool bearer naming no thread, or a thread no server of its id holds,
-    /// is refused.
     #[test]
     fn a_pool_request_must_name_one_of_its_own_threads() {
         let pools = crate::backends::codex::pool::CodexAppServerPool::default();
@@ -1459,7 +1213,6 @@ mod tests {
         bind_request_to_pool_thread(&pools, &book, &mut foreign, "codex-pool-x").unwrap_err();
     }
 
-    /// A pool with one live server, which lives while the returned sender does.
     fn live_pooled_server() -> (
         std::sync::Arc<crate::backends::codex::pool::CodexAppServerPool>,
         std::sync::Arc<crate::backends::codex::pool::PooledAppServer>,
@@ -1479,8 +1232,6 @@ mod tests {
         }
     }
 
-    /// A live call on the server is admitted and attributed to its run, and a
-    /// claim to any other run is refused.
     #[test]
     fn a_pool_request_is_attributed_to_its_thread_s_run() {
         let (pools, server, _stream) = live_pooled_server();
@@ -1503,10 +1254,6 @@ mod tests {
         );
     }
 
-    /// The pool's bearer outlives every run it serves, so the run's end is what
-    /// has to stop it. A thread whose run is revoked is refused even with its
-    /// binding still in place, which is what a call registering during
-    /// finalization leaves behind; the run's neighbour is unaffected.
     #[test]
     fn a_pool_request_for_a_finalized_run_is_refused() {
         let (pools, server, _stream) = live_pooled_server();
@@ -1530,8 +1277,6 @@ mod tests {
         assert_eq!(neighbour.run_id.as_deref(), Some("run-other"));
     }
 
-    /// A thread let go of stops speaking for its run at once, not when Codex
-    /// later unloads it, though the shim that served it may still be alive.
     #[test]
     fn a_pool_request_for_a_released_thread_is_refused() {
         let (pools, server, _stream) = live_pooled_server();
@@ -1566,9 +1311,6 @@ mod tests {
         assert!(active.scope.contains("4804"), "{}", active.scope);
 
         book.revoke_run("run-inventory", "finalized (exited)");
-        // The process-wide book sweeps dead leases whenever any lease is issued,
-        // which a concurrently running test can do at any moment, so a revoked
-        // lease is listed as revoked or already gone. Never as active.
         let after = leases()
             .inventory()
             .into_iter()

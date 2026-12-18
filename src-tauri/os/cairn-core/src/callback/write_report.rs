@@ -13,9 +13,6 @@ pub struct ChangeReport {
     pub blocking: Option<BlockingResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<ChangeFailure>,
-    /// Items a stopped or interrupted write left without an outcome: never
-    /// started, prepared but not applied, or unconfirmed. None of them failed,
-    /// so none is listed under `failures`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsettled: Vec<UnsettledChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,30 +27,16 @@ pub struct ChangeReport {
     pub event_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_uri: Option<String>,
-    /// Set on a successful preview that has no `apply_uri`: explains why and
-    /// how to retry the preview or apply directly. The preview itself succeeded,
-    /// so its items are still in `applied` rather than `failures`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_hashes: Vec<TargetHash>,
-    /// Set only on a report returned for a re-delivered `write` call, naming it
-    /// as such. A replay applies nothing, so the agent is told the report it is
-    /// reading came from the first delivery rather than from this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replayed: Option<String>,
-    /// What this write's commit barrier did with commits earlier batches on
-    /// the branch sealed but could not publish. They are republished ahead of
-    /// this write's own changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_publications: Vec<String>,
-    /// The base advance this write's preparation deferred: the commit landed
-    /// on the branch's own head, and this says what is still owed and how to
-    /// run it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advance_pending: Option<String>,
-    /// `Adjusted:` lines for changes to the call that belong to no item the
-    /// report lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adjustments: Vec<String>,
 }
@@ -65,9 +48,6 @@ pub struct AppliedChange {
     pub mode: String,
     pub kind: String,
     pub summary: String,
-    /// Structured echo of the post-mutation state for UI renderers (e.g. the
-    /// todos snapshot). Omitted on the wire when absent, so non-todos results
-    /// are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }
@@ -81,8 +61,6 @@ pub struct ChangeFailure {
     pub error: String,
 }
 
-/// An item of a report's `unsettled` list: its effect state (never `applied`
-/// or `failed`) and a note saying what to do about it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnsettledChange {
     pub index: usize,
@@ -209,7 +187,6 @@ pub fn mode_name(mode: ChangeMode) -> &'static str {
     }
 }
 
-/// Internal resource carriers retain the caller's identity for receipts.
 pub fn resource_origin(item: &ChangeItem) -> Option<(&str, &str)> {
     let payload = item.payload.as_ref()?;
     payload.get("_resource_effects")?;
@@ -245,10 +222,6 @@ pub fn build_failure(
     })
 }
 
-/// List every item of `changes` that is in neither `applied` nor `failures` as
-/// a failure carrying `reason`. A write reports each of its items as applied or
-/// failed, so a caller that stops early names what happened to the rest; it is
-/// called only where those items are known not to have applied.
 pub fn report_unreported_items(
     changes: &[crate::callback::types::ChangeItem],
     applied: &[AppliedChange],
@@ -266,8 +239,6 @@ pub fn report_unreported_items(
     failures.sort_by_key(|failure| failure.index);
 }
 
-/// The report of a delivery refused before anything it could apply ran: every
-/// item fails with `message`.
 pub fn refused_delivery(changes: &[crate::callback::types::ChangeItem], message: &str) -> String {
     let mut failures = Vec::new();
     report_unreported_items(changes, &[], &mut failures, message);

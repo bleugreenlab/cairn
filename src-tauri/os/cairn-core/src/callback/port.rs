@@ -1,5 +1,3 @@
-//! The engine's entry points into the callback host.
-
 use futures_util::future::BoxFuture;
 
 use super::dispatch_types::DispatchOutput;
@@ -16,9 +14,6 @@ pub trait CallbackPort: Send + Sync {
         request: &'a McpCallbackRequest,
     ) -> BoxFuture<'a, ObservedSafe<DispatchOutput>>;
 
-    /// Re-drive a stored callback after the engine recorded its approval.
-    /// The handler may fence on subsequent targets; initial ingress must not
-    /// run again or claim the response intended for the suspended callback.
     fn replay_approved_callback<'a>(
         &'a self,
         orch: &'a Orchestrator,
@@ -26,14 +21,12 @@ pub trait CallbackPort: Send + Sync {
         request: &'a McpCallbackRequest,
     ) -> BoxFuture<'a, String>;
 
-    /// Read through the page's runless, whole-body surface.
     fn read_for_page_owner<'a>(
         &'a self,
         orch: &'a Orchestrator,
         request: &'a McpCallbackRequest,
     ) -> BoxFuture<'a, String>;
 
-    /// Write rows already gated and bound to a page or database browser owner.
     fn write_gated_rows<'a>(
         &'a self,
         orch: &'a Orchestrator,

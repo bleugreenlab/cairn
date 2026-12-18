@@ -1,5 +1,3 @@
-//! Engine-owned callback protocol and caller context.
-
 pub mod answer_timeline;
 pub mod api_client;
 pub mod auth;

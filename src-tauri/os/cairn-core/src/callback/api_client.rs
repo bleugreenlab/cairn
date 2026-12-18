@@ -1,27 +1,3 @@
-//! Enrolled outside agents at Cairn's MCP surface.
-//!
-//! An outside agent (Claude Code or Codex on a laptop, a script with the SDK)
-//! is enrolled as a served-API client: a `served_api_clients` row whose
-//! `cak-` key it presents at `/mcp` or `/api/mcp`. The endpoint authenticates
-//! the key on every call and attaches the client as the request's
-//! [`DispatchOrigin::ApiClient`]; nothing in a request body can set it.
-//!
-//! What a client may do is the correspondent profile, and nothing widens it:
-//! read rendered `cairn://` resources, `watch`, and append `{content}` to an
-//! issue's, node's, task's or thread's `/messages`. Its standing grants
-//! (`workspace/default:read`, `workspace/default/messages:write`) decide which
-//! of those it holds. It never runs anything, never commits, never reads
-//! storage (`cairn://db`, a thread's database) or the host, and never speaks
-//! for a run. To get work done it messages the thread that owns it, and that
-//! thread decides.
-//!
-//! The whole call is judged in [`refuse_call`], at the top of dispatch, so
-//! both endpoints share it. A `write` is judged item by item
-//! (`handlers::write::serve_client_write`), and a read target by target
-//! ([`read_target_refusal`]), so one refused item or target leaves the rest of
-//! the batch standing. Every refusal is a tool result, never an HTTP 401: only
-//! a key that is not live is ([`KEY_NOT_LIVE`]).
-
 use cairn_common::authorization::{
     AuthorityDecision, AuthorityGrant, AuthorityReason, AuthorityScope,
 };
@@ -32,10 +8,6 @@ use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::served_api::clients;
 use crate::orchestrator::Orchestrator;
 
-/// The tools a client may call. `run` is not one, `waitFor` included: an
-/// outside agent waits with `read …?since=` or `watch`. Adding a tool widens
-/// every enrolled client at once, which `the_client_profile_is_pinned` makes
-/// a reviewed change.
 pub const CLIENT_TOOLS: &[&str] = &[
     "read_batch",
     "read_resource",
@@ -44,34 +16,24 @@ pub const CLIENT_TOOLS: &[&str] = &[
     "write",
 ];
 
-/// Why a presented client key is refused (HTTP 401).
 pub const KEY_NOT_LIVE: &str = "this client key is not live: it was revoked, or this Cairn never issued it. The operator mints and revokes client keys at Settings → Grants → API clients.";
 
-/// Why a read of a database projection is refused.
 pub const DB_READ_REFUSAL: &str = "Refused: cairn://db is outside a client's read grant; read the resource that renders what you need.";
 
-/// Why the machine credential is refused at `/mcp`.
 pub const MACHINE_SECRET_AT_MCP: &str =
     "the machine credential is not accepted at /mcp; outside agents use a client key";
 
-/// How a whole-call refusal ends.
 pub const NOTHING_RAN: &str = "Nothing ran.";
-/// How a per-item refusal ends.
 pub const ITEM_NOT_APPLIED: &str = "This item did not apply.";
 
-/// What a refused write item is called in [`outside_profile`].
 pub const WRITE_ITEM_ACT: &str = "write item (only an append of {content} to an issue, node, task or thread /messages collection is)";
 
-/// The keys of a message append that a client's grant does not include.
 pub const FORBIDDEN_MESSAGE_KEYS: &[&str] = &["cc", "escalate", "urgency"];
 
-/// Whether `token` is a served-API client key rather than the machine
-/// credential or a run bearer.
 pub fn is_client_key(token: &str) -> bool {
     token.trim().starts_with(clients::KEY_PREFIX)
 }
 
-/// `client` as the origin of one request arriving now.
 pub fn origin(client: &ServedApiClient) -> Result<ApiClientOrigin, String> {
     Ok(ApiClientOrigin {
         client_id: client.id.clone(),
@@ -84,8 +46,6 @@ pub fn origin(client: &ServedApiClient) -> Result<ApiClientOrigin, String> {
     })
 }
 
-/// The live client `token` authenticates, as the origin of a request.
-/// `Err` carries [`KEY_NOT_LIVE`] for a key that is revoked or unknown.
 pub async fn authenticate(orch: &Orchestrator, token: &str) -> Result<ApiClientOrigin, String> {
     match clients::authenticate(&orch.db.local, token).await {
         Ok(Some(client)) => origin(&client),
@@ -97,20 +57,15 @@ pub async fn authenticate(orch: &Orchestrator, token: &str) -> Result<ApiClientO
     }
 }
 
-/// Attach `origin` to `request`. A thread a client names is dropped, as it is
-/// for every credential but a pool's. A run it claims is left for
-/// [`refuse_call`] to refuse in words.
 pub fn bind(request: &mut McpCallbackRequest, origin: ApiClientOrigin) {
     request.thread_id = None;
     request.origin = Some(DispatchOrigin::ApiClient(Box::new(origin)));
 }
 
-/// The client's address, `cairn://models/clients/<id>`.
 pub fn uri(origin: &ApiClientOrigin) -> String {
     cairn_attention::message_render::client_uri(&origin.client_id)
 }
 
-/// Text 1: an act outside the profile.
 pub fn outside_profile(origin: &ApiClientOrigin, held: &str, act: &str, tail: &str) -> String {
     format!(
         "Refused: client {label} ({uri}) is an enrolled outside agent. Its grants ({held}) let \
@@ -123,7 +78,6 @@ pub fn outside_profile(origin: &ApiClientOrigin, held: &str, act: &str, tail: &s
     )
 }
 
-/// Text 2: a message key outside a client's grant.
 pub fn forbidden_key(key: &str) -> String {
     let remedy = if key == "cc" {
         "send one message per recipient"
@@ -135,7 +89,6 @@ pub fn forbidden_key(key: &str) -> String {
     )
 }
 
-/// Text 3: a request that claims a run.
 pub fn run_claim(origin: &ApiClientOrigin, claimed: &str) -> String {
     format!(
         "Refused: client {} speaks for no run, and the request claims run {claimed}. \
@@ -144,14 +97,11 @@ pub fn run_claim(origin: &ApiClientOrigin, claimed: &str) -> String {
     )
 }
 
-/// Whether `address` is deictic: relative to a home node or project a client
-/// does not have.
 pub fn is_deictic(address: &str) -> bool {
     let address = address.trim();
     address.starts_with("cairn:~") || address.starts_with("cairn:@")
 }
 
-/// Text 4: a deictic address. `item` ends it for a write item.
 pub fn deictic(origin: &ApiClientOrigin, written: &str, item: bool) -> String {
     let form = if written.trim().starts_with("cairn:@") {
         "cairn:@/…"
@@ -170,8 +120,6 @@ pub fn deictic(origin: &ApiClientOrigin, written: &str, item: bool) -> String {
     )
 }
 
-/// Text 5: a grant the client does not hold. `scope` is
-/// [`clients::read_scope`] or [`clients::messages_scope`].
 pub fn grant_missing(origin: &ApiClientOrigin, scope: &AuthorityScope, tail: &str) -> String {
     let cannot = if *scope == clients::read_scope() {
         "cannot read or watch"
@@ -188,9 +136,6 @@ pub fn grant_missing(origin: &ApiClientOrigin, scope: &AuthorityScope, tail: &st
     )
 }
 
-/// Whether `target` reads a database projection: the application's
-/// (`cairn://db`), a dev instance's, or a thread's. A client's read grant
-/// covers rendered resources, not storage.
 pub fn is_database_read(target: &str) -> bool {
     use cairn_uri::CairnResource as R;
     let base = target.trim().split('?').next().unwrap_or_default();
@@ -208,24 +153,17 @@ pub fn is_database_read(target: &str) -> bool {
             | R::ThreadDbTable { .. }
             | R::ThreadDbRow { .. },
         ) => true,
-        // The parser hands everything beneath a thread to the thread
-        // resolver, so a thread's database arrives here as its `db` path.
         Some(R::Thread { path, .. }) => path.first().is_some_and(|segment| segment == "db"),
         _ => false,
     }
 }
 
-/// Apply the client's read rule to a callback request, if it has a client origin.
 pub fn read_target_refusal(request: &McpCallbackRequest, target: &str) -> Option<String> {
     request
         .api_client()
         .and_then(|origin| origin_read_target_refusal(origin, target))
 }
 
-/// Why a client may not read `target`, judged before it is resolved, at every
-/// read entry point a client reaches: a deictic address, a database
-/// projection, or anything a run-less request may not read (a host file, the
-/// web, a web search, an MCP server).
 pub(crate) fn origin_read_target_refusal(origin: &ApiClientOrigin, target: &str) -> Option<String> {
     use crate::callback::read_policy::{is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL};
     if is_deictic(target) {
@@ -237,10 +175,6 @@ pub(crate) fn origin_read_target_refusal(origin: &ApiClientOrigin, target: &str)
     (!is_run_less_readable(target)).then(|| RUN_LESS_HOST_READ_REFUSAL.to_string())
 }
 
-/// Why a client's message payload is refused: a `cc` naming a deictic
-/// address, or any of `cc`, `escalate` and `urgency`, which its grant does not
-/// include. Judged on the keys as written and again on the keys delivery
-/// reads, after every correction, so no spelling of one reaches delivery.
 pub fn message_key_refusal(
     origin: &ApiClientOrigin,
     payload: &serde_json::Value,
@@ -270,7 +204,6 @@ fn actor(orch: &Orchestrator, origin: &ApiClientOrigin) -> crate::authorization:
     )
 }
 
-/// Whether the client holds a live standing grant for `scope`.
 pub async fn holds(orch: &Orchestrator, origin: &ApiClientOrigin, scope: &AuthorityScope) -> bool {
     crate::authorization::client_grant(
         &actor(orch, origin),
@@ -281,7 +214,6 @@ pub async fn holds(orch: &Orchestrator, origin: &ApiClientOrigin, scope: &Author
     .is_ok_and(|decision| decision.is_allowed())
 }
 
-/// The correspondent grants the client holds, as a refusal lists them.
 pub async fn held_text(orch: &Orchestrator, origin: &ApiClientOrigin) -> String {
     let grants: Vec<AuthorityGrant> = match clients::find(&orch.db.local, &origin.client_id).await {
         Ok(Some(client)) => clients::correspondence_grants(&orch.db.local, &client)
@@ -292,18 +224,13 @@ pub async fn held_text(orch: &Orchestrator, origin: &ApiClientOrigin) -> String 
     if grants.is_empty() {
         "none".to_string()
     } else {
-        // Grants issued in the same second tie on the store's created_at
-        // ordering and come back in arbitrary order; sort so an agent reading
-        // the same refusal twice reads the same text.
+        // WHY: Grants created in the same second can tie in storage order; sort them for stable refusal text.
         let mut held: Vec<String> = grants.iter().map(|grant| grant.scope.shorthand()).collect();
         held.sort();
         held.join(", ")
     }
 }
 
-/// Journal one refusal with the client's appearance: an authenticated
-/// principal is not erased because what it asked for was refused.
-/// `missing_grant` says the operator could grant it; otherwise no grant can.
 pub async fn journal_refusal(
     orch: &Orchestrator,
     origin: &ApiClientOrigin,
@@ -327,15 +254,12 @@ pub async fn journal_refusal(
     .await;
 }
 
-/// The single address a single-target client tool names.
 fn single_target(request: &McpCallbackRequest) -> Option<&str> {
     ["uri", "issue_uri", "path"]
         .into_iter()
         .find_map(|key| request.payload.get(key).and_then(serde_json::Value::as_str))
 }
 
-/// Why a client's call is refused whole, or `None` when it may go on to be
-/// judged item by item. `None` for every request that is not a client's.
 pub async fn refuse_call(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
     let origin = request.api_client()?;
     let summary = |what: &str| format!("client {} ({}): {what}", origin.label, uri(origin));
@@ -405,8 +329,6 @@ mod tests {
         origin(&client).unwrap()
     }
 
-    /// The client profile is a reviewed surface: adding a tool or letting a
-    /// storage read through widens every enrolled client at once.
     #[test]
     fn the_client_profile_is_pinned() {
         assert_eq!(
@@ -435,9 +357,6 @@ mod tests {
         }
     }
 
-    /// The tools a request that speaks for no run may call. Pinned beside the
-    /// client profile, which differs from it by `write` (judged item by item)
-    /// and by leaving out `process_info`.
     #[test]
     fn the_run_less_allowlist_is_pinned() {
         assert_eq!(
