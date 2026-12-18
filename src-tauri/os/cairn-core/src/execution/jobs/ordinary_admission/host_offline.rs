@@ -1,21 +1,3 @@
-//! An admitted start cut off by this machine's lost network route (cairn/8733).
-//!
-//! A start whose handshake timed out before any of its input reached the
-//! provider, whose process is provably gone, and whose handshake overlapped a
-//! confirmed outage of this machine's route is neither the provider's failure
-//! nor the job's. In one write its run ends `host_offline`, its turn stays
-//! pending (its attention delivery still stamped to it), and one successor is
-//! owed in `host_offline_relaunches`. The successor replays the predecessor's
-//! exact prepared launch on a new run: the same prompt, the same turn, and the
-//! same session start, so a failed New opens a new conversation again and a
-//! failed Resume resumes the conversation id Cairn persisted from an earlier
-//! completed handshake. It enters ordinary admission like any launch, which
-//! routes its account afresh and holds it while the outage lasts, so it starts
-//! when the route returns, or at once when it already has.
-//!
-//! Nothing here touches provider state: no hold is armed, no usage window or
-//! account health is written, and no launch or refusal budget is charged.
-
 use super::*;
 use crate::backends::start_attempt::StartAttempt;
 use cairn_core_base::services::host_network::LOCAL_HOST;
@@ -23,9 +5,6 @@ use cairn_core_base::storage::PreparedOrdinaryLaunch;
 
 pub(super) const HOST_OFFLINE_EXIT_REASON: &str = "host_offline";
 
-/// The outage `attempt`'s failure is this machine's: the id of a confirmed
-/// episode of its route that overlaps the handshake, when the attempt is one
-/// a successor may replay at all.
 pub(super) fn attributable_outage(orch: &Orchestrator, attempt: &StartAttempt) -> Option<String> {
     let since = attempt.replayable_handshake_since()?;
     let failed_at = chrono::Utc::now().timestamp();
@@ -48,9 +27,6 @@ pub(super) fn attributable_outage(orch: &Orchestrator, attempt: &StartAttempt) -
     }
 }
 
-/// End `launch`'s run `host_offline`, keep its turn pending, and owe its
-/// successor, in one write. Answers false, having written nothing, when the
-/// run or its turn was already settled by someone else.
 pub(super) fn owe_successor(
     orch: &Orchestrator,
     launch: &PreparedOrdinaryLaunch,
@@ -115,7 +91,6 @@ pub(super) fn owe_successor(
                     cairn_db::turso::params![turn_id.as_str(), run_id.as_str(), now],
                 )
                 .await?;
-                // The turn stays pending, so its job's head still reads running.
                 let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                     conn,
                     &turn_id,
@@ -176,11 +151,6 @@ fn emit_changes(orch: &Orchestrator, run_id: &str, turn_id: &str) {
     }
 }
 
-/// Launch every successor still owed. The promoter's sweep of every private
-/// lane calls this on each process-sweep tick, at startup readiness and on
-/// the route's return, so a debt a restart left, or one whose launch failed
-/// for a passing reason, is launched on the next pass. With nothing owed it
-/// is one read of the partial `owed` index.
 pub(in crate::execution::jobs) fn launch_owed_successors(orch: &Orchestrator) {
     let db = orch.db.local.clone();
     let owed = run_db(async move {
@@ -202,23 +172,15 @@ pub(in crate::execution::jobs) fn launch_owed_successors(orch: &Orchestrator) {
     }
 }
 
-/// Launch the successor `predecessor_run_id` is owed, once: claiming the
-/// debt is what makes a second call, a restart's recovery, or a duplicate wake
-/// find nothing to do.
 pub(super) fn launch_owed_successor(orch: &Orchestrator, predecessor_run_id: &str) {
     if let Err(error) = try_launch_owed_successor(orch, predecessor_run_id) {
         log::warn!("the successor owed to run {predecessor_run_id} did not launch: {error}");
     }
 }
 
-/// How claiming an owed successor settled.
 enum Claim {
-    /// Another caller launched it, or it was never owed.
     Gone,
-    /// The turn was settled some other way first (a stop, say): nothing to
-    /// launch.
     Abandoned,
-    /// The successor's run exists and holds the turn.
     Launched { project_id: String },
 }
 
@@ -239,8 +201,6 @@ fn try_launch_owed_successor(orch: &Orchestrator, predecessor_run_id: &str) -> R
     let Some((job_id, session_id, turn_id, launch_json)) = owed else {
         return Ok(());
     };
-    // Everything that can fail to restore is restored before anything is
-    // written, so no successor run exists for a launch that cannot start.
     let restored = serde_json::from_str::<PreparedOrdinaryLaunch>(&launch_json)
         .map_err(|error| format!("the owed launch no longer restores: {error}"))
         .and_then(Restored::of);
@@ -375,8 +335,7 @@ fn try_launch_owed_successor(orch: &Orchestrator, predecessor_run_id: &str) -> R
         }
         Claim::Launched { project_id } => project_id,
     };
-    // The claim covers the successor's run until its admission row is
-    // durable, as preparation's does for any launch.
+    // WHY: Keep the successor owned for reconciliation between unlocking and durable admission.
     let launch_claim = orch.claim_job_launch(&launch.job_id, &successor_run_id);
     drop(launch_guard);
     emit_changes(orch, &successor_run_id, &launch.turn_id);
@@ -417,7 +376,6 @@ fn try_launch_owed_successor(orch: &Orchestrator, predecessor_run_id: &str) -> R
     Ok(())
 }
 
-/// An owed launch with every part that can fail to restore already restored.
 struct Restored {
     launch: PreparedOrdinaryLaunch,
     agent_config: Option<AgentConfig>,
@@ -445,8 +403,6 @@ impl Restored {
         })
     }
 
-    /// The predecessor's prepared launch, on the successor's run. Its account
-    /// is not carried: admission routes the successor's afresh.
     fn into_successor(
         self,
         run_id: String,
@@ -475,11 +431,6 @@ impl Restored {
     }
 }
 
-/// Settle a debt whose stored launch no longer restores, and fail its turn as
-/// an ordinary failed start's is, with the restore error: nothing could ever
-/// launch it, and a turn left pending would read as work in progress for good.
-/// The turn goes back to the predecessor's run for that, which has exited, so
-/// only the turn and the job are settled.
 fn fail_unrestorable(
     orch: &Orchestrator,
     predecessor_run_id: &str,
@@ -515,7 +466,6 @@ fn fail_unrestorable(
                         cairn_db::turso::params![predecessor.as_str(), turn_id.as_str(), now],
                     )
                     .await?;
-                    // Still pending until the failure below settles it.
                     let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                         conn,
                         &turn_id,
