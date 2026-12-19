@@ -295,7 +295,7 @@ pub async fn withdraw(
     let abort_reason = format!("withdrawn:{}", reason.as_str());
     let aborted = match orch.merge_queue_ports().execution() {
         Some(execution) => execution
-            .abort(orch, batch_id, &abort_reason)
+            .drain(orch, batch_id, &abort_reason)
             .await
             .map(drop),
         None => Err("the execution port is not installed".to_string()),

@@ -304,14 +304,26 @@ impl Fleet {
                 request_id,
                 attempt_id,
                 outcome,
-            } => self.runtime.receive_execution_result(
-                self,
-                executor_id,
-                generation,
-                request_id,
-                attempt_id,
-                outcome,
-            ),
+            } => {
+                if cairn_fleet::execution_lifetime::outcome_matches(
+                    &outcome,
+                    &request_id,
+                    &attempt_id,
+                ) {
+                    self.confirm_merge_queue_attempt(
+                        &(request_id.clone(), attempt_id.clone()),
+                        Some(executor_id),
+                    );
+                }
+                self.runtime.receive_execution_result(
+                    self,
+                    executor_id,
+                    generation,
+                    request_id,
+                    attempt_id,
+                    outcome,
+                )
+            }
             // A machine takes responsibility for an entry it was offered. This
             // is the moment work binds; the placement pass waiting on the entry
             // sees the transition and sends the grant.
@@ -1200,7 +1212,13 @@ impl Fleet {
         check_status_board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
         seat: super::seat::CheckSeat,
     ) -> CoalescedDelivery {
-        let purpose = seat.purpose().cloned();
+        let queue_lane = seat
+            .merge_queue_cell()
+            .and(item.manual_request_id.as_deref());
+        let purpose = queue_lane
+            .map(super::purpose::merge_queue_lane_purpose)
+            .or_else(|| seat.purpose().cloned());
+        let queue_lane = queue_lane.is_some();
         if request.mutation_policy != MutationPolicy::PureVerdict {
             return Err(CoalescedWaitError::refused(executor_unavailable(
                 "a check verdict requires the pure-verdict mutation policy".into(),
@@ -1292,7 +1310,11 @@ impl Fleet {
         let wait_horizon_unix_ms = request.wait_horizon_unix_ms;
         let mut manual_publications = Vec::new();
         let mut keys = Vec::new();
-        let demand = PlacementDemand::of(&request);
+        let demand = if queue_lane {
+            PlacementDemand::of_merge_queue_attempt(&request)
+        } else {
+            PlacementDemand::of(&request)
+        };
         let subscriber = check_subscriber(&request);
         let check_name = item.result_identity.check_name.clone();
         let (tx, rx) = oneshot::channel();
@@ -2121,13 +2143,16 @@ impl Fleet {
             },
             || self.protected_check_claims(executor_id),
             |key| {
+                self.confirm_merge_queue_attempt(key, Some(executor_id));
                 self.operator_witnessed_absence(executor_id, key);
                 self.account_witnessed_check_absence(executor_id, generation, key);
             },
             |protected, absent| {
-                let settled = self.purposes.lock().unwrap().settle_on_machine(executor_id, |key, placement| {
+                let mut registry = self.purposes.lock().unwrap();
+                let merge_queue = registry.merge_queue_attempts();
+                let settled = registry.settle_on_machine(executor_id, |key, placement| {
                     placement.generation == generation && !placement.awaiting_post_boot_account
-                        && absent.contains(key) && !protected.contains(key)
+                        && absent.contains(key) && (!protected.contains(key) || merge_queue.contains(key))
                 });
                 self.note_purpose_settlements(&settled, "the machine's ordered same-generation report no longer lists its witnessed grant");
             },
@@ -2333,6 +2358,7 @@ impl CommandGrantObserver for Fleet {
     }
 
     fn grant_not_delivered(&self, key: &RequestIdentity) {
+        self.confirm_merge_queue_attempt(key, None);
         self.settle_check_claim(
             key,
             "cancelled",
@@ -2361,6 +2387,15 @@ impl CommandGrantObserver for Fleet {
 }
 
 impl CommandExecutionObserver for Fleet {
+    fn record_merge_queue_grant<'a>(
+        &'a self,
+        key: &'a RequestIdentity,
+        selected: &'a super::SelectedExecutor,
+        at: u64,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(Fleet::record_merge_queue_grant(self, key, selected, at))
+    }
+
     fn claim_check_at_grant<'a>(
         &'a self,
         key: &'a RequestIdentity,
@@ -2370,6 +2405,7 @@ impl CommandExecutionObserver for Fleet {
         Box::pin(Fleet::claim_check_at_grant(self, key, selected, at))
     }
     fn grant_retired(&self, key: &RequestIdentity) {
+        self.confirm_merge_queue_attempt(key, None);
         self.settle_check_claim(
             key,
             "cancelled",

@@ -12392,6 +12392,10 @@ pub struct LearnedResourceEstimate {
 /// in the receiving item's environment. An older executor silently ignores
 /// the field, so placement does not send it batches that carry item files.
 /// Older executors: gated by [`PeerFeature::ItemFiles`].
+///
+/// The runner waits for retired merge-queue lanes to stop before dropping
+/// their candidate pins. It uses the existing attempt identities, cancellation
+/// messages, and terminal outcomes; older executors already handle them.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 211;
 
 #[cfg(test)]

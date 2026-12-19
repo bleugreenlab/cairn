@@ -326,7 +326,18 @@ async fn two_heads_land_as_one_batch_with_follow_ups_in_phase_order() {
     settle(&fx, &scripted, &batch, &[]).await;
     let second = tick(&fx, 2_000).await;
     let candidate = batch.candidate_sha.clone().unwrap();
+    assert_eq!(base(&fx), candidate);
+    assert_eq!(
+        git_stdout(fx._proj.path(), &["rev-parse", "refs/heads/main"]),
+        candidate
+    );
     assert_eq!(origin_main(&fx), candidate);
+    let pin = format!("refs/cairn/merge-queue/{}", batch.id);
+    assert!(git_stdout(
+        fx._proj.path(),
+        &["for-each-ref", "--format=%(refname)", &pin]
+    )
+    .is_empty());
     assert!(second.effects.contains(&Effect::Landed {
         batch_id: batch.id.clone(),
         landed_sha: candidate.clone(),

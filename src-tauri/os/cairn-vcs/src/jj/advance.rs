@@ -1875,6 +1875,182 @@ pub fn create_bookmark_at_commit(store: &Path, branch: &str, commit: &str) -> Re
     })
 }
 
+fn candidate_registration_path(store: &Path, candidate: &CommitId) -> PathBuf {
+    store
+        .join(".jj")
+        .join("cairn-merge-queue")
+        .join(candidate.hex())
+}
+
+fn candidate_is_visible(repo: &ReadonlyRepo, candidate: &CommitId) -> Result<bool, String> {
+    if !repo
+        .index()
+        .has_id(candidate)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(false);
+    }
+    for head in repo.view().heads() {
+        if repo
+            .index()
+            .checked_is_ancestor(candidate, head)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn register_merge_queue_head(store: &Path, candidate: &str) -> Result<(), String> {
+    let id = CommitId::try_from_hex(candidate).ok_or("invalid merge-queue candidate ID")?;
+    futures::executor::block_on(async {
+        let repo = crate::load_repo_at_head(store)
+            .await
+            .map_err(|error| error.to_string())?;
+        let commit = repo
+            .store()
+            .get_commit(&id)
+            .map_err(|error| error.to_string())?;
+        if !candidate_is_visible(&repo, &id)? {
+            let marker = candidate_registration_path(store, &id);
+            let directory = marker.parent().expect("candidate marker has a directory");
+            std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+            let mut file =
+                tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+            let mut tx = repo.start_transaction();
+            tx.repo_mut()
+                .add_head(&commit)
+                .await
+                .map_err(|error| error.to_string())?;
+            let operation = tx
+                .write("register merge-queue candidate")
+                .await
+                .map_err(|error| error.to_string())?;
+            let recorded = (|| -> std::io::Result<()> {
+                use std::io::Write as _;
+
+                file.write_all(operation.operation().id().hex().as_bytes())?;
+                file.as_file().sync_all()?;
+                file.persist(&marker)?;
+                Ok(())
+            })();
+            if let Err(error) = recorded {
+                operation.leave_unpublished();
+                return Err(format!(
+                    "record candidate ownership in {}: {error}",
+                    marker.display()
+                ));
+            }
+            operation
+                .publish()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let reopened = crate::load_repo_at_head(store)
+            .await
+            .map_err(|error| error.to_string())?;
+        let resolved =
+            crate::resolve_symbol_at(&reopened, candidate).map_err(|error| error.to_string())?;
+        if resolved != id || !candidate_is_visible(&reopened, &id)? {
+            return Err(format!(
+                "coordinate store did not resolve visible candidate {candidate}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn candidate_is_anchored(repo: &ReadonlyRepo, id: &CommitId) -> bool {
+    let view = repo.view();
+    let contains = |target: &RefTarget| target.added_ids().any(|added| added == id);
+    view.local_bookmarks().any(|(_, target)| contains(target))
+        || view
+            .all_remote_bookmarks()
+            .any(|(_, remote)| contains(&remote.target))
+        || view.local_tags().any(|(_, target)| contains(target))
+        || view
+            .all_remote_tags()
+            .any(|(_, remote)| contains(&remote.target))
+        || view.git_refs().values().any(contains)
+        || contains(view.git_head())
+        || view.wc_commit_ids().values().any(|commit| commit == id)
+}
+
+pub fn retire_merge_queue_head(store: &Path, candidate: &str) -> Result<(), String> {
+    let id = CommitId::try_from_hex(candidate).ok_or("invalid merge-queue candidate ID")?;
+    let marker = candidate_registration_path(store, &id);
+    let registration = match std::fs::read_to_string(&marker) {
+        Ok(registration) => registration,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "read candidate ownership in {}: {error}",
+                marker.display()
+            ))
+        }
+    };
+    futures::executor::block_on(async {
+        let repo = crate::load_repo_at_head(store)
+            .await
+            .map_err(|error| error.to_string())?;
+        if repo.view().heads().contains(&id) && !candidate_is_anchored(&repo, &id) {
+            let operations =
+                jj_lib::op_walk::walk_ancestors(std::slice::from_ref(repo.operation()));
+            let mut operations = std::pin::pin!(operations);
+            while let Some(operation) = operations.next().await {
+                let operation = match operation {
+                    Ok(operation) => operation,
+                    Err(jj_lib::op_store::OpStoreError::ObjectNotFound { .. }) => break,
+                    Err(error) => return Err(error.to_string()),
+                };
+                if !operation
+                    .view()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .heads()
+                    .contains(&id)
+                {
+                    break;
+                }
+                if operation.id().hex() == registration {
+                    let mut tx = repo.start_transaction();
+                    tx.repo_mut().remove_head(&id);
+                    for parent in operation
+                        .parents()
+                        .await
+                        .map_err(|error| error.to_string())?
+                    {
+                        let before = parent.view().await.map_err(|error| error.to_string())?;
+                        for head in before.heads() {
+                            if repo
+                                .index()
+                                .checked_is_ancestor(head, &id)
+                                .map_err(|error| error.to_string())?
+                            {
+                                let commit = repo
+                                    .store()
+                                    .get_commit(head)
+                                    .map_err(|error| error.to_string())?;
+                                tx.repo_mut()
+                                    .add_head(&commit)
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                            }
+                        }
+                    }
+                    tx.commit("retire merge-queue candidate")
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    break;
+                }
+            }
+        }
+        std::fs::remove_file(&marker)
+            .map_err(|error| format!("clear candidate ownership in {}: {error}", marker.display()))
+    })
+}
+
 pub fn install_default_landing(store: &Path, moves: &[(&str, &str, &str)]) -> Result<(), String> {
     futures::executor::block_on(async {
         let repo = crate::load_repo_at_head(store)
@@ -4730,6 +4906,35 @@ mod tests {
                     _ => unreachable!(),
                 }
             }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn merge_queue_retirement_preserves_an_independent_unanchored_head() {
+        let Some(fixture) = ReplayFixture::new(false) else {
+            return;
+        };
+        let id = futures::executor::block_on(async {
+            let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
+            let base = repo
+                .store()
+                .get_commit(&normal_target(&repo, "main").unwrap())
+                .unwrap();
+            let mut tx = repo.start_transaction();
+            let head = fixture_commit(tx.repo_mut(), &base, "independent", "head\n").await;
+            tx.repo_mut().add_head(&head).await.unwrap();
+            tx.commit("add independent head").await.unwrap();
+            head.id().clone()
+        });
+
+        register_merge_queue_head(&fixture.store, &id.hex()).unwrap();
+        retire_merge_queue_head(&fixture.store, &id.hex()).unwrap();
+
+        futures::executor::block_on(async {
+            let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
+            assert!(repo.view().heads().contains(&id));
+            assert!(!candidate_is_anchored(&repo, &id));
         });
     }
 

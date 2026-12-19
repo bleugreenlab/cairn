@@ -102,13 +102,13 @@ impl MergeQueueExecution for Execution {
         Box::pin(async { Ok(BTreeMap::new()) })
     }
 
-    fn abort<'a>(
+    fn drain<'a>(
         &'a self,
         _: &'a Orchestrator,
         _: &'a str,
         _: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<String>, String>> {
-        Box::pin(async { Ok(Vec::new()) })
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
     }
 
     fn reconcile<'a>(

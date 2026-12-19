@@ -57,6 +57,13 @@ pub struct PlacementDemand {
 }
 
 impl PlacementDemand {
+    pub fn of_merge_queue_attempt(request: &CellRequest) -> Self {
+        Self {
+            merge_queue_lane: Some(request.request_id.clone()),
+            ..Self::of(request)
+        }
+    }
+
     pub fn of(request: &CellRequest) -> Self {
         Self {
             verdict_platforms: request

@@ -84,7 +84,7 @@ use std::sync::Arc;
 use super::{check_adoptions, RequestIdentity};
 use super::{
     lock_through_poison, Detachment, ExecutorMessage, Fleet, FleetConfig, FleetSnapshot,
-    PURPOSE_OWES_DEATH, RETIREMENT_CONFIRMATION_BUDGET,
+    SelectedExecutor, PURPOSE_OWES_DEATH, RETIREMENT_CONFIRMATION_BUDGET,
 };
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_fleet::execution_lifetime::CancelCause;
@@ -414,6 +414,12 @@ pub(crate) struct PurposeRegistry {
     lost_before_reload: Option<HashSet<String>>,
 }
 
+const MERGE_QUEUE_LANE_PURPOSE_PREFIX: &str = "merge-queue-lane:";
+
+pub(super) fn merge_queue_lane_purpose(lane_id: &str) -> PurposeKey {
+    PurposeKey::from_persisted(format!("{MERGE_QUEUE_LANE_PURPOSE_PREFIX}{lane_id}"))
+}
+
 impl PurposeRegistry {
     /// Note that journaled rows are about to be read back, so machines lost
     /// before they arrive are remembered against them.
@@ -427,7 +433,8 @@ impl PurposeRegistry {
         if let Some(lost) = self.lost_before_reload.as_mut() {
             lost.insert(executor_id.to_string());
         }
-        self.settle_on_machine(executor_id, |_, _| true)
+        let merge_queue = self.merge_queue_attempts();
+        self.settle_on_machine(executor_id, |key, _| !merge_queue.contains(key))
     }
 
     /// Install the durable sink. Every later change to an item that reached a
@@ -851,6 +858,52 @@ impl PurposeRegistry {
     /// displaced item clears its own debt here, which is what releases whichever
     /// successor is waiting on it.
     pub(crate) fn finish(&mut self, request: &RequestIdentity) -> bool {
+        if self.merge_queue_placement(request).is_some() {
+            return self.end_unconfirmed(
+                request,
+                UnconfirmedReason::LeaderVanished,
+                unix_time_ms(),
+            );
+        }
+        self.finish_confirmed(request)
+    }
+
+    pub(super) fn merge_queue_attempts(&self) -> HashSet<RequestIdentity> {
+        self.items
+            .iter()
+            .filter(|(key, _)| key.as_str().starts_with(MERGE_QUEUE_LANE_PURPOSE_PREFIX))
+            .flat_map(|(_, state)| {
+                state
+                    .live
+                    .iter()
+                    .map(|item| item.request.clone())
+                    .chain(state.retiring.iter().map(|item| item.request.clone()))
+            })
+            .collect()
+    }
+
+    fn merge_queue_placement(&self, request: &RequestIdentity) -> Option<&DebtPlacement> {
+        self.items
+            .iter()
+            .filter(|(key, _)| key.as_str().starts_with(MERGE_QUEUE_LANE_PURPOSE_PREFIX))
+            .find_map(|(_, state)| {
+                state
+                    .live
+                    .iter()
+                    .map(|item| (&item.request, item.placement.as_ref()))
+                    .chain(
+                        state
+                            .retiring
+                            .iter()
+                            .map(|item| (&item.request, item.placement.as_ref())),
+                    )
+                    .find_map(|(active, placement)| {
+                        (active == request).then_some(placement).flatten()
+                    })
+            })
+    }
+
+    fn finish_confirmed(&mut self, request: &RequestIdentity) -> bool {
         let was_placed = self.placed(request);
         let mut cleared_keys = Vec::new();
         for (key, state) in &mut self.items {
@@ -1096,6 +1149,7 @@ impl PurposeRegistry {
                 .placement
                 .as_ref()
                 .is_some_and(|placement| lost.contains(&placement.executor_id))
+                && !key.as_str().starts_with(MERGE_QUEUE_LANE_PURPOSE_PREFIX)
             {
                 self.journal_removed(&key, &item.request);
                 settled.push(item.view(&key));
@@ -1462,6 +1516,120 @@ impl Fleet {
     }
 
     /// Resolves once debts journaled by a previous runner process are back.
+    pub(super) async fn record_merge_queue_grant(
+        &self,
+        request: &RequestIdentity,
+        selected: &SelectedExecutor,
+        at: u64,
+    ) -> Result<(), String> {
+        let key = {
+            let registry = self.purposes.lock().unwrap();
+            registry
+                .live_key_of(request)
+                .cloned()
+                .or_else(|| {
+                    registry
+                        .debts()
+                        .into_iter()
+                        .find(|debt| &debt.request == request)
+                        .map(|debt| debt.key)
+                })
+                .filter(|key| key.as_str().starts_with(MERGE_QUEUE_LANE_PURPOSE_PREFIX))
+        };
+        let Some(key) = key else {
+            return Ok(());
+        };
+        let db = self
+            .check_adoptions
+            .lock()
+            .unwrap()
+            .db
+            .clone()
+            .ok_or("merge-queue grant has no durable fleet journal")?;
+        // WHY: A runner can die after the executor starts fetching but before it journals the send.
+        apply_changes(
+            &db,
+            vec![DebtChange::Upsert(PurposeDebtRow {
+                key,
+                request: request.clone(),
+                state: DebtRowState::Live,
+                phase: ItemPhase::Dispatched,
+                placement: DebtPlacement {
+                    executor_id: selected.executor_id.clone(),
+                    generation: selected.generation,
+                    dispatched_at_unix_ms: at,
+                    awaiting_post_boot_account: false,
+                },
+                cause: None,
+                confirmation: None,
+                retired_at_unix_ms: None,
+            })],
+            at,
+        )
+        .await?;
+        if !self.purposes.lock().unwrap().dispatched(
+            request,
+            &selected.executor_id,
+            selected.generation,
+            at,
+        ) {
+            return Err("merge-queue lane lost fleet ownership before grant".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirm_merge_queue_attempt(
+        &self,
+        request: &RequestIdentity,
+        executor_id: Option<&str>,
+    ) {
+        let mut registry = self.purposes.lock().unwrap();
+        if registry
+            .merge_queue_placement(request)
+            .is_some_and(|placement| {
+                executor_id.is_none_or(|executor_id| executor_id == placement.executor_id)
+            })
+        {
+            registry.finish_confirmed(request);
+            self.purpose_quiesced.notify_waiters();
+        }
+    }
+
+    pub(crate) fn cancel_and_check_merge_queue_lane(&self, lane_id: &str) -> Result<bool, String> {
+        if let Some(error) = self.purpose_debt_journal_error() {
+            return Err(error);
+        }
+        let key = merge_queue_lane_purpose(lane_id);
+        let (live, debts) = {
+            let registry = self.purposes.lock().unwrap();
+            let live = registry
+                .items
+                .get(&key)
+                .and_then(|state| state.live.as_ref())
+                .map(|item| item.request.clone());
+            (live, registry.debts_for(&key))
+        };
+        if let Some(request) = &live {
+            self.retire_item(request, CancelCause::OperatorRetracted);
+        }
+        for debt in &debts {
+            let Some(placement) = &debt.placement else {
+                continue;
+            };
+            if let Some(generation) = self.link_generation(&placement.executor_id) {
+                let _ = self.send_to(
+                    &placement.executor_id,
+                    generation,
+                    ExecutorMessage::Cancel {
+                        request_id: debt.request.0.clone(),
+                        attempt_id: debt.request.1.clone(),
+                    },
+                );
+            }
+        }
+        Ok(live.is_none() && debts.is_empty())
+    }
+
     pub(super) async fn await_purpose_debts_loaded(&self) {
         let mut loaded = self.purpose_debts_loaded.0.subscribe();
         let _ = loaded.wait_for(|loaded| *loaded).await;
@@ -1725,10 +1893,11 @@ impl Fleet {
         let settled = if protected.is_empty() {
             self.purposes.lock().unwrap().machine_lost(executor_id)
         } else {
-            self.purposes
-                .lock()
-                .unwrap()
-                .settle_on_machine(executor_id, |key, _| !protected.contains(key))
+            let mut registry = self.purposes.lock().unwrap();
+            let merge_queue = registry.merge_queue_attempts();
+            registry.settle_on_machine(executor_id, |key, _| {
+                !protected.contains(key) && !merge_queue.contains(key)
+            })
         };
         self.note_purpose_settlements(&settled, evidence);
     }
@@ -1781,9 +1950,11 @@ impl Fleet {
             &listed,
             &snapshot.recent_completions,
         );
-        let protected_checks = self.protected_check_claims(executor_id);
+        let mut protected_checks = self.protected_check_claims(executor_id);
         let (post_boot, completions, superseded) = {
             let mut registry = self.purposes.lock().unwrap();
+            let merge_queue = registry.merge_queue_attempts();
+            protected_checks.retain(|request| !merge_queue.contains(request));
             let post_boot = registry.post_boot_account(executor_id, generation, |request| {
                 protected_checks.contains(request)
                     || (listed.contains(request) && !completed.contains(request))
@@ -2035,6 +2206,9 @@ impl Fleet {
         executor_id: Option<&str>,
         operator: &str,
     ) -> Result<PurposeDebtView, String> {
+        if key.as_str().starts_with(MERGE_QUEUE_LANE_PURPOSE_PREFIX) {
+            return Err("merge-queue candidate cleanup requires executor evidence".into());
+        }
         if self.adoption_owner(request).is_some() {
             let debt = self
                 .purposes
@@ -2081,6 +2255,32 @@ mod tests {
 
     fn request(id: &str) -> RequestIdentity {
         (id.to_string(), format!("{id}-attempt"))
+    }
+
+    #[test]
+    fn merge_queue_drain_requires_machine_evidence_after_cancel_and_restart() {
+        let lane = "mq:batch:lane";
+        let key = merge_queue_lane_purpose(lane);
+        let attempt = request("physical");
+        let (mut registry, mut journal) = journaled();
+        registry.admit(key, attempt.clone(), 10);
+        registry.dispatched(&attempt, "machine", 3, 11);
+
+        let fleet = Fleet::default();
+        let placed = rows_of(drain(&mut journal));
+        *fleet.purposes.lock().unwrap() = registry;
+        assert!(!fleet.cancel_and_check_merge_queue_lane(lane).unwrap());
+        fleet.settle_leader_purpose(&attempt, None);
+        fleet.settle_purpose_debts_for_lost_machine("machine", "link removed");
+        assert!(!fleet.cancel_and_check_merge_queue_lane(lane).unwrap());
+
+        let restarted = Fleet::default();
+        restarted.reload_purpose_debts_for_test(placed, 20);
+        assert!(!restarted.cancel_and_check_merge_queue_lane(lane).unwrap());
+        restarted.confirm_merge_queue_attempt(&attempt, Some("wrong-machine"));
+        assert!(!restarted.cancel_and_check_merge_queue_lane(lane).unwrap());
+        restarted.confirm_merge_queue_attempt(&attempt, Some("machine"));
+        assert!(restarted.cancel_and_check_merge_queue_lane(lane).unwrap());
     }
 
     /// Replacement is not a property of how far the old item got. Whatever phase

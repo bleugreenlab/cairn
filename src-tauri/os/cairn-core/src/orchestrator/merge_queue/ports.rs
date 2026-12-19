@@ -55,13 +55,12 @@ pub trait MergeQueueExecution: Send + Sync {
         submission: MergeQueueBatchSubmission,
     ) -> BoxFuture<'a, Result<BTreeMap<String, String>, String>>;
 
-    /// Cancel every open lane of a batch. Idempotent.
-    fn abort<'a>(
+    fn drain<'a>(
         &'a self,
         orch: &'a Orchestrator,
         batch_id: &'a str,
         reason: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<String>, String>>;
+    ) -> BoxFuture<'a, Result<bool, String>>;
 
     /// Where each lane of a batch stands, by lane key.
     fn reconcile<'a>(

@@ -49,13 +49,15 @@ impl MergeQueueExecution for ExecutionAdapter {
         Box::pin(requests::submit_merge_queue_batch(orch, submission))
     }
 
-    fn abort<'a>(
+    fn drain<'a>(
         &'a self,
         orch: &'a Orchestrator,
         batch_id: &'a str,
         reason: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<String>, String>> {
-        Box::pin(requests::abort_merge_queue_batch(orch, batch_id, reason))
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(requests::merge_queue_batch_lanes_drained(
+            orch, batch_id, reason,
+        ))
     }
 
     fn reconcile<'a>(

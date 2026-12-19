@@ -1819,23 +1819,32 @@ pub(super) fn purpose_rows(state: &Arc<Mutex<CheckAdoptions>>) -> Vec<purpose::P
                 .get(key)
                 .into_iter()
                 .flatten()
-                .filter(|w| w.is_cadence_adopter())
-                .map(move |waiter| purpose::PurposeDebtRow {
-                    key: cairn_fleet::purpose::PurposeKey::from_persisted(
-                        waiter.consumer_ref.clone(),
-                    ),
-                    request: key.clone(),
-                    state: purpose::DebtRowState::Live,
-                    phase: purpose::ItemPhase::Dispatched,
-                    placement: purpose::DebtPlacement {
-                        executor_id: claim.executor_id.clone(),
-                        generation: 0,
-                        dispatched_at_unix_ms: claim.granted_at_ms as u64,
-                        awaiting_post_boot_account: true,
-                    },
-                    cause: None,
-                    confirmation: None,
-                    retired_at_unix_ms: None,
+                .filter_map(move |waiter| {
+                    let purpose_key =
+                        if waiter.is_request_adopter() && waiter.consumer_ref.starts_with("mq:") {
+                            purpose::merge_queue_lane_purpose(&waiter.consumer_ref)
+                        } else if waiter.is_cadence_adopter() {
+                            cairn_fleet::purpose::PurposeKey::from_persisted(
+                                waiter.consumer_ref.clone(),
+                            )
+                        } else {
+                            return None;
+                        };
+                    Some(purpose::PurposeDebtRow {
+                        key: purpose_key,
+                        request: key.clone(),
+                        state: purpose::DebtRowState::Live,
+                        phase: purpose::ItemPhase::Dispatched,
+                        placement: purpose::DebtPlacement {
+                            executor_id: claim.executor_id.clone(),
+                            generation: 0,
+                            dispatched_at_unix_ms: claim.granted_at_ms as u64,
+                            awaiting_post_boot_account: true,
+                        },
+                        cause: None,
+                        confirmation: None,
+                        retired_at_unix_ms: None,
+                    })
                 })
         })
         .collect()

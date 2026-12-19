@@ -167,18 +167,17 @@ impl MergeQueueExecution for Port {
         })
     }
 
-    fn abort<'a>(
+    fn drain<'a>(
         &'a self,
         _: &'a Orchestrator,
         batch_id: &'a str,
         reason: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<String>, String>> {
+    ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
             self.0.with(|script| {
                 script
                     .aborted
                     .push((batch_id.to_string(), reason.to_string()));
-                let mut cancelled = Vec::new();
                 for status in script
                     .lanes
                     .entry(batch_id.to_string())
@@ -187,10 +186,9 @@ impl MergeQueueExecution for Port {
                 {
                     if status.observation_id.is_none() && status.state == "running" {
                         status.state = "cancelled".into();
-                        cancelled.push(status.request_id.clone());
                     }
                 }
-                Ok(cancelled)
+                Ok(true)
             })
         })
     }

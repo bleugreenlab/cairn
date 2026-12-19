@@ -229,10 +229,18 @@ async fn a_candidate_sealed_in_the_store_is_accepted_by_execution_with_its_seale
     let fx = fixture(&bin).await;
     let (batch, sealed) = sealed_batch(&fx, TWO).await;
     assert_eq!(sealed.members.len(), 2);
-    pin_merge_queue_candidate(&repo(&fx), &batch.id, &sealed.candidate_sha).unwrap();
-    pin_merge_queue_candidate(&repo(&fx), &batch.id, &sealed.candidate_sha)
+    let path = repo(&fx);
+    pin_merge_queue_candidate(&fx.orch, &path, &batch.id, &sealed.candidate_sha)
+        .await
+        .unwrap();
+    pin_merge_queue_candidate(&fx.orch, &path, &batch.id, &sealed.candidate_sha)
+        .await
         .expect("pinning the same candidate again is a no-op");
-    assert!(pin_merge_queue_candidate(&repo(&fx), &batch.id, &base(&fx)).is_err());
+    assert!(
+        pin_merge_queue_candidate(&fx.orch, &path, &batch.id, &base(&fx))
+            .await
+            .is_err()
+    );
     assert_eq!(
         cairn_core_base::jj::logical_tree_hash(&fx.jj, &fx.store, &sealed.candidate_sha).unwrap(),
         sealed.tree_oid

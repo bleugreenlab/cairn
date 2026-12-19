@@ -332,7 +332,9 @@ pub async fn tick(
     now_ms: i64,
 ) -> Result<TickReport, String> {
     let mut driver = Driver::open(orch, project_id, now_ms).await?;
-    driver.tick().await?;
+    let result = driver.tick().await;
+    driver.retire_terminal_pins().await;
+    result?;
     Ok(driver.report)
 }
 
@@ -742,13 +744,59 @@ impl<'a> Driver<'a> {
         self.enqueue(item).await
     }
 
-    fn release_pin(&self, batch_id: &str) {
-        if let Err(error) = landing::release_merge_queue_pin(&self.repo_path, batch_id) {
-            log::warn!(
-                "merge queue {}: batch {batch_id}'s pin was not released: {error}",
-                self.project_id
-            );
+    async fn retire_terminal_pins(&mut self) {
+        let batches = match landing::pending_merge_queue_pins(self.orch, &self.repo_path).await {
+            Ok(batches) => batches,
+            Err(error) => {
+                log::warn!("merge queue {}: {error}", self.project_id);
+                self.report.wake_at(self.now_ms + 5_000);
+                return;
+            }
+        };
+        for id in batches {
+            match self.retire_terminal_pin(&id).await {
+                Ok(true) => {}
+                Ok(false) => self.report.wake_at(self.now_ms + 5_000),
+                Err(error) => {
+                    log::warn!(
+                        "merge queue {}: batch {id}'s pin was not released: {error}",
+                        self.project_id
+                    );
+                    self.report.wake_at(self.now_ms + 5_000);
+                }
+            }
         }
+    }
+
+    async fn retire_terminal_pin(&self, id: &str) -> Result<bool, String> {
+        let Some(batch) = store::get_batch(&self.db, id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(true);
+        };
+        if batch.project_id != self.project_id || !batch.state.is_terminal() {
+            return Ok(true);
+        }
+        if !self
+            .execution()?
+            .drain(
+                self.orch,
+                id,
+                batch.state_reason.as_deref().unwrap_or("terminal"),
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        landing::retire_merge_queue_pin(
+            self.orch,
+            &self.repo_path,
+            id,
+            batch.candidate_sha.as_deref(),
+        )
+        .await?;
+        Ok(true)
     }
 
     /// End `batch` aborted with `reason`, requeueing every entry it holds
@@ -786,25 +834,11 @@ impl<'a> Driver<'a> {
                 self.set_wait(&entry.id, wait, None).await?;
             }
         }
-        self.release_pin(&batch.id);
         self.effect(Effect::Aborted {
             batch_id: batch.id.clone(),
             reason: reason.to_string(),
         });
         Ok(held)
-    }
-
-    async fn abort_lanes(&self, batch_id: &str, reason: &str) {
-        let aborted = match self.execution() {
-            Ok(execution) => execution.abort(self.orch, batch_id, reason).await.map(drop),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = aborted {
-            log::info!(
-                "merge queue {}: batch {batch_id}'s lanes were not aborted: {error}",
-                self.project_id
-            );
-        }
     }
 
     // ─── 1b. Publication settlement ──────────────────────────────────────────────────────────────────
@@ -947,7 +981,6 @@ impl<'a> Driver<'a> {
             )
             .await?;
         if applied {
-            self.release_pin(&batch.id);
             self.effect(Effect::Landed {
                 batch_id: batch.id.clone(),
                 landed_sha: landed_sha.to_string(),
@@ -999,7 +1032,6 @@ impl<'a> Driver<'a> {
         stale.sort_by_key(|batch| Reverse((batch.created_at_ms, batch.id.clone())));
         let stale_notify = self.settings.stale_notify.max(1) as usize;
         for batch in stale {
-            self.abort_lanes(&batch.id, "stale").await;
             let Some(batch) = store::get_batch(&self.db, &batch.id)
                 .await
                 .map_err(|error| error.to_string())?
@@ -1104,7 +1136,6 @@ impl<'a> Driver<'a> {
                     })
                     .await?;
                 if applied {
-                    self.release_pin(&batch.id);
                     self.effect(Effect::Recovery {
                         batch_id: batch.id.clone(),
                         action: reason.into(),
@@ -1113,7 +1144,6 @@ impl<'a> Driver<'a> {
                 continue;
             }
             if let Some(reason) = settled.infrastructure() {
-                self.abort_lanes(&batch.id, "infrastructure").await;
                 self.abort_requeue(
                     &batch,
                     &format!("infrastructure:{reason}"),
@@ -1771,6 +1801,7 @@ impl<'a> Driver<'a> {
         admitted: CandidateScope,
         probe_lanes: Option<Vec<LaneRef>>,
     ) -> Result<(), String> {
+        let batch = self.batch(batch_id).await?;
         let regenerator = self
             .orch
             .merge_queue_ports()
@@ -1791,12 +1822,21 @@ impl<'a> Driver<'a> {
                 .map_err(|error| format!("seal: {error}"))?
             }
         };
-        let batch = self.batch(batch_id).await?;
+        let current = self.batch(batch_id).await?;
+        if current.claim_generation != batch.claim_generation || current.state.is_terminal() {
+            return Ok(());
+        }
         let sealed = match sealed {
             Ok(sealed) => sealed,
             Err(refusal) => return self.seal_refused(&batch, refusal).await,
         };
-        landing::pin_merge_queue_candidate(&self.repo_path, batch_id, &sealed.candidate_sha)?;
+        landing::pin_merge_queue_candidate(
+            self.orch,
+            &self.repo_path,
+            batch_id,
+            &sealed.candidate_sha,
+        )
+        .await?;
         let fenced = store::seal_candidate(
             &self.db,
             batch_id,
@@ -1827,7 +1867,19 @@ impl<'a> Driver<'a> {
         sealed: &SealedCandidate,
         probe_lanes: Option<Vec<LaneRef>>,
     ) -> Result<(), String> {
-        landing::pin_merge_queue_candidate(&self.repo_path, batch_id, &sealed.candidate_sha)?;
+        let batch = self.batch(batch_id).await?;
+        if batch.state.is_terminal()
+            || batch.candidate_sha.as_deref() != Some(sealed.candidate_sha.as_str())
+        {
+            return Ok(());
+        }
+        landing::pin_merge_queue_candidate(
+            self.orch,
+            &self.repo_path,
+            batch_id,
+            &sealed.candidate_sha,
+        )
+        .await?;
         let lanes: Vec<SealedLane> = match &probe_lanes {
             None => ports::sealed_lanes(&sealed.scope),
             Some(refs) => sealed
@@ -1841,7 +1893,10 @@ impl<'a> Driver<'a> {
                 })
                 .collect(),
         };
-        let batch = self.batch(batch_id).await?;
+        let current = self.batch(batch_id).await?;
+        if current.claim_generation != batch.claim_generation || current.state.is_terminal() {
+            return Ok(());
+        }
         if !lanes.is_empty() {
             let submission = MergeQueueBatchSubmission {
                 batch_id: batch_id.to_string(),
@@ -2696,11 +2751,9 @@ impl<'a> Driver<'a> {
                     .await?;
             }
         }
-        self.release_pin(&batch.id);
         // A probe still running proves nothing once its parent settled.
         for child in children {
             if child.purpose == BatchPurpose::RecoveryProbe && !child.state.is_terminal() {
-                self.abort_lanes(&child.id, "recovery").await;
                 let child = self.batch(&child.id).await?;
                 self.abort_requeue(&child, "recovery", None).await?;
             }
@@ -2885,7 +2938,7 @@ impl<'a> Driver<'a> {
                     reason: "abort".into(),
                 });
                 self.execution()?
-                    .abort(self.orch, &item.subject_id, &p.reason)
+                    .drain(self.orch, &item.subject_id, &p.reason)
                     .await
                     .map(drop)
             }

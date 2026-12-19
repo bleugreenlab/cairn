@@ -618,6 +618,23 @@ pub async fn abort_merge_queue_batch(
     Ok(cancelled)
 }
 
+pub(crate) async fn merge_queue_batch_lanes_drained(
+    orch: &Orchestrator,
+    batch_id: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    orch.fleet.await_restart_adoptions_loaded().await;
+    abort_merge_queue_batch(orch, batch_id, reason).await?;
+    let rows = batch_rows(orch, batch_id).await?;
+    let mut drained = true;
+    for (_, row) in rows {
+        let driver_drained = !driving(&row.id);
+        let fleet_drained = orch.fleet.cancel_and_check_merge_queue_lane(&row.id)?;
+        drained &= !row.is_open() && driver_drained && fleet_drained;
+    }
+    Ok(drained)
+}
+
 pub(super) async fn drive(orch: &Orchestrator, db: Arc<LocalDb>, id: &str) {
     let Some(row) = load_for_drive(&db, id).await else {
         return;
@@ -672,6 +689,12 @@ pub(super) async fn drive(orch: &Orchestrator, db: Arc<LocalDb>, id: &str) {
         return;
     }
     note_at_resolution(orch, &db, id).await;
+    if !load_for_drive(&db, id)
+        .await
+        .is_some_and(|row| row.is_open() && row.cancel_requested_by.is_none())
+    {
+        return;
+    }
     let producer = lane_producer(orch, &db, &row.project_id, id, &lane).await;
     let (progress, writer) = progress_writer(orch, db.clone(), id.to_string());
     let result = crate::execution::checks::execute_check_contract(
@@ -691,4 +714,272 @@ pub(super) async fn drive(orch: &Orchestrator, db: Arc<LocalDb>, id: &str) {
         Err(error) => failed(error),
     };
     conclude(orch, &db, id, row, answer).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::selection::CheckScope;
+    use crate::orchestrator::landing::transaction::{
+        merge_queue_pin_ref, pin_merge_queue_candidate, retire_merge_queue_pin,
+    };
+    use crate::orchestrator::merge_queue::{
+        scope::{classify, GitTree, ScopeConfig},
+        screen::{screen, CandidateIdentity, ScreenMember},
+        seal::{seal, CandidateRegenerator, RegeneratedPaths},
+    };
+    use cairn_core_base::{
+        db::DbState, jj, services::testing::TestServicesBuilder, storage::SearchIndex,
+    };
+    use std::path::Path;
+
+    const CONFIG: &str = r#"checks:
+  rust-lint:
+    mergeQueue: { lane: heavy, selection: full }
+    command: bun run check:rust
+    fullCommand: CAIRN_CHECK_RAW=1 bun run check:rust
+    impact: ["src/**"]
+  rust-tests:
+    mergeQueue: { lane: heavy }
+    command: bun run test:rust {changedFiles}
+    fullCommand: bun run test:rust:full
+    impact: ["src/**"]
+  source-audits:
+    mergeQueue: { lane: fast }
+    command: bun run check:source-audits
+    impact: ["src/**"]
+"#;
+
+    struct NoRegeneration;
+
+    impl CandidateRegenerator for NoRegeneration {
+        fn regenerate(
+            &self,
+            _: &crate::config::project_settings::LandingRegenerateRule,
+            _: &str,
+        ) -> Result<RegeneratedPaths, String> {
+            panic!("fixture has no regeneration rules")
+        }
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = crate::env::git()
+            .current_dir(repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@cairn.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[tokio::test]
+    async fn matching_git_pin_retry_restores_sealed_lane_planning() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let config_dir = temp.path().join("config");
+        std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir(&config_dir).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join(".cairn/config.yaml"), CONFIG).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub const VALUE: u32 = 1;\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-qb", "member"]);
+        std::fs::write(repo.join("src/lib.rs"), "pub const VALUE: u32 = 2;\n").unwrap();
+        git(&repo, &["commit", "-qam", "member"]);
+        let member = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "main"]);
+
+        let db = Arc::new(
+            LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
+                .await
+                .unwrap(),
+        );
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);".to_owned(),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
+             VALUES('p','w','P','proj',?1,'main',1,1)",
+            (repo.to_str().unwrap(),),
+        ).await.unwrap();
+        crate::projects::library_trust::trust_for_test(&db, "p").await;
+        let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(db.clone(), search)),
+            Arc::new(TestServicesBuilder::new().build()),
+            config_dir.clone(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        let jj = jj::environment(&orch.jj_binary_path, &config_dir);
+        let store = jj::coordinate_repository(&jj, &config_dir, &repo).unwrap();
+        let git_dir = repo.join(".git");
+        let identity = CandidateIdentity {
+            name: "Cairn merge queue".into(),
+            email: "queue@cairn.invalid".into(),
+            timestamp: 1_765_000_000,
+        };
+        let screened = screen(
+            &git_dir,
+            &base,
+            &[ScreenMember {
+                entry_id: "member".into(),
+                head_sha: member.clone(),
+            }],
+            &identity,
+        )
+        .unwrap();
+        assert_eq!(screened.included().count(), 1);
+        let config = ScopeConfig::in_tree(&GitTree::read(&git_dir, &base).unwrap()).unwrap();
+        let admitted =
+            classify(&git_dir, &base, &screened.tip, Some(&config), Some(&config)).unwrap();
+        let sealed = seal(&git_dir, &screened, &identity, &admitted, &NoRegeneration).unwrap();
+        let sha = sealed.candidate_sha.as_str();
+        assert_ne!(sha, member);
+        assert_ne!(sha, base);
+        let refs_before = git(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                "refs/tags",
+            ],
+        );
+        let batch = "sealed-batch";
+        let pin = merge_queue_pin_ref(batch);
+        git(&repo, &["update-ref", &pin, sha, ""]);
+        assert_eq!(git(&repo, &["rev-parse", &pin]), sha);
+        assert!(cairn_vcs::merge_base(&store, sha, &base).await.is_err());
+        let project = project_facts(&db, "p").await.unwrap();
+        let lanes = crate::orchestrator::merge_queue::ports::sealed_lanes(&sealed.scope);
+        assert_eq!(lanes.len(), 3);
+        let contract = |suite| {
+            let lane = lanes.iter().find(|lane| lane.suite == suite).unwrap();
+            assert!(lane.executor.is_none());
+            lane_contract(
+                &orch,
+                db.clone(),
+                "p",
+                project.clone(),
+                sha,
+                &lane.suite,
+                None,
+                lane.selection,
+            )
+        };
+        assert!(lanes.iter().any(|lane| {
+            lane.suite == "rust-lint" && lane.selection == RequestedSelection::Full
+        }));
+        let error = contract("rust-lint").await.unwrap_err();
+        assert!(
+            error.contains("the fork point of") && error.contains(sha),
+            "{error}"
+        );
+
+        pin_merge_queue_candidate(&orch, &project.repo_path, batch, sha)
+            .await
+            .unwrap();
+        assert_eq!(
+            cairn_vcs::merge_base(&store, sha, &base)
+                .await
+                .unwrap()
+                .base,
+            base
+        );
+        for (suite, command) in [
+            ("rust-lint", "CAIRN_CHECK_RAW=1 bun run check:rust"),
+            ("rust-tests", "bun run test:rust:full"),
+            ("source-audits", "bun run check:source-audits"),
+        ] {
+            let snapshot = contract(suite)
+                .await
+                .unwrap_or_else(|error| panic!("{suite}: {error}"));
+            assert_eq!(snapshot.context.commit_sha, sha);
+            assert!(!snapshot.context.input_hash.is_empty(), "{suite}");
+            assert_eq!(snapshot.plan.name, suite);
+            assert_eq!(snapshot.plan.scope, CheckScope::Full);
+            assert_eq!(snapshot.plan.command, command);
+            assert_eq!(snapshot.change.repository, store);
+            assert_eq!(snapshot.change.head, sha);
+            assert_eq!(snapshot.change.target, sha);
+            assert_eq!(snapshot.change.base, sha);
+            assert!(snapshot.change.changed.is_empty());
+        }
+
+        let duplicate = "duplicate-batch";
+        pin_merge_queue_candidate(&orch, &project.repo_path, duplicate, sha)
+            .await
+            .unwrap();
+        assert!(
+            retire_merge_queue_pin(&orch, &project.repo_path, batch, Some(&base))
+                .await
+                .is_err()
+        );
+        retire_merge_queue_pin(&orch, &project.repo_path, batch, Some(sha))
+            .await
+            .unwrap();
+        assert!(git(&repo, &["for-each-ref", &pin]).is_empty());
+        assert_eq!(
+            git(&repo, &["rev-parse", &merge_queue_pin_ref(duplicate)]),
+            sha
+        );
+        assert!(cairn_vcs::merge_base(&store, sha, &base).await.is_ok());
+
+        git(
+            &repo,
+            &["update-ref", "-d", &merge_queue_pin_ref(duplicate), sha],
+        );
+        for _ in 0..2 {
+            retire_merge_queue_pin(&orch, &project.repo_path, duplicate, Some(sha))
+                .await
+                .unwrap();
+            let visible = jj
+                .run(
+                    &store,
+                    &[
+                        "--ignore-working-copy",
+                        "log",
+                        "--no-graph",
+                        "-r",
+                        "all()",
+                        "-T",
+                        r#"commit_id ++ "\n""#,
+                    ],
+                    "list visible commits after pin retirement",
+                )
+                .unwrap();
+            assert!(!visible.lines().any(|id| id == sha));
+        }
+        assert!(git(&repo, &["for-each-ref", "refs/cairn/merge-queue"]).is_empty());
+        assert_eq!(
+            git(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/heads",
+                    "refs/tags"
+                ]
+            ),
+            refs_before,
+        );
+    }
 }

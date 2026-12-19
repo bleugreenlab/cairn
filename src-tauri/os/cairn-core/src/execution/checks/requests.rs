@@ -22,6 +22,7 @@ pub(crate) use answered::{note_at_resolution, observation_recorded, NOT_PLACED_B
 pub(crate) use delivery::Unplaced;
 pub(crate) use delivery::REQUESTED_CADENCE;
 pub use delivery::{request_at, watch_request, AddressedRequest, RequestWatch};
+pub(crate) use merge_queue::merge_queue_batch_lanes_drained;
 pub use merge_queue::{
     abort_merge_queue_batch, cell_key as merge_queue_cell_key, file_merge_queue_exact_base,
     lane_request_id, merge_queue_pool_ready, reconcile_merge_queue_batch, submit_merge_queue_batch,
@@ -1993,6 +1994,16 @@ async fn cancel_row(
         return Ok(format!(
             "Check request {} was already withdrawn: {reason}.",
             current.number
+        ));
+    }
+    if current.merge_queue.is_some() {
+        if let Some(request_id) = &current.request_id {
+            withdraw_lane(orch, request_id);
+        }
+        settle(orch, db, &current, cancelled_answer(&current, by)).await;
+        return Ok(format!(
+            "Cancellation recorded for merge-queue lane {}.",
+            current.id
         ));
     }
     if current.request_id.is_none() {

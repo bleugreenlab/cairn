@@ -4937,6 +4937,12 @@ impl<'runtime, const START_OPEN: bool, H> EntryDropGuard<'runtime, START_OPEN, H
 use cairn_common::executor_protocol::ProcessBatch;
 
 pub trait CommandExecutionObserver: CommandGrantObserver + WithdrawalHost {
+    fn record_merge_queue_grant<'a>(
+        &'a self,
+        key: &'a RequestIdentity,
+        selected: &'a SelectedExecutor,
+        at: u64,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>>;
     fn claim_check_at_grant<'a>(
         &'a self,
         key: &'a RequestIdentity,
@@ -5102,6 +5108,13 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         let setup_identity = request.project_requirements.setup_identity.clone();
         let runs_in_home = request.pinned_executor_id.is_some();
         let granted_at_unix_ms = unix_time_ms();
+        if let Err(error) = observer
+            .record_merge_queue_grant(&key, &selected, granted_at_unix_ms)
+            .await
+        {
+            observer.grant_not_delivered(&key);
+            return executor_unavailable(error).into();
+        }
         observer
             .claim_check_at_grant(&key, &selected, granted_at_unix_ms)
             .await;

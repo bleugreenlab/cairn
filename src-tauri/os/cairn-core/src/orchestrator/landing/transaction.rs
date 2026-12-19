@@ -649,11 +649,61 @@ pub fn merge_queue_pin_ref(batch_id: &str) -> String {
     format!("refs/cairn/merge-queue/{batch_id}")
 }
 
-pub fn pin_merge_queue_candidate(
+pub async fn pin_merge_queue_candidate(
+    orch: &Orchestrator,
     repo_path: &str,
     batch_id: &str,
     candidate: &str,
 ) -> Result<(), String> {
+    let project = PathBuf::from(repo_path);
+    let config = orch.config_dir.clone();
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &config);
+    let store = cairn_core_base::jj::project_store_dir(&config, &project);
+    let guard = orch
+        .acquire_jj_store_lock(
+            &store,
+            crate::orchestrator::StoreLockClass::Foreground,
+            format!("pin merge queue batch {batch_id}"),
+        )
+        .await;
+    let (repo_path, batch_id, candidate) = (
+        repo_path.to_owned(),
+        batch_id.to_owned(),
+        candidate.to_owned(),
+    );
+    tokio::task::spawn_blocking(move || {
+        guard.blocking_phase("pin sealed candidate", || {
+            let store = cairn_core_base::jj::coordinate_repository(&jj, &config, &project)?;
+            pin_merge_queue_candidate_locked(&store, &repo_path, &batch_id, &candidate)
+        })
+    })
+    .await
+    .map_err(|error| format!("pin sealed candidate: {error}"))?
+}
+
+fn pin_merge_queue_candidate_locked(
+    store: &std::path::Path,
+    repo_path: &str,
+    batch_id: &str,
+    candidate: &str,
+) -> Result<(), String> {
+    let record = merge_queue_pin_record(store, batch_id)?;
+    let recorded = read_merge_queue_pin_record(&record)?;
+    if let Some(recorded) = &recorded {
+        if recorded != candidate {
+            return Err(format!(
+                "batch {batch_id} already records candidate {recorded}, not {candidate}"
+            ));
+        }
+    }
+    pin_merge_queue_git_ref(repo_path, batch_id, candidate)?;
+    if recorded.is_none() {
+        write_merge_queue_pin_record(&record, candidate)?;
+    }
+    cairn_core_base::jj::register_merge_queue_head(store, candidate)
+}
+
+fn pin_merge_queue_git_ref(repo_path: &str, batch_id: &str, candidate: &str) -> Result<(), String> {
     let pin = merge_queue_pin_ref(batch_id);
     let created = crate::env::git()
         .args(["update-ref", &pin, candidate, ""])
@@ -682,28 +732,192 @@ pub fn pin_merge_queue_candidate(
     ))
 }
 
-pub fn release_merge_queue_pin(repo_path: &str, batch_id: &str) -> Result<(), String> {
-    let pin = merge_queue_pin_ref(batch_id);
+fn merge_queue_git_pins(project: &std::path::Path) -> Result<Vec<(String, String)>, String> {
+    let prefix = merge_queue_pin_ref("");
     let output = crate::env::git()
-        .args(["update-ref", "-d", &pin])
-        .current_dir(repo_path)
+        .args(["for-each-ref", "--format=%(refname) %(objectname)", &prefix])
+        .current_dir(project)
         .output()
-        .map_err(|error| format!("release {pin}: {error}"))?;
-    if output.status.success() {
-        return Ok(());
+        .map_err(|error| format!("read merge-queue pins: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "read merge-queue pins: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    let held = crate::env::git()
-        .args(["rev-parse", "--verify", "--quiet", &pin])
-        .current_dir(repo_path)
-        .output()
-        .map_err(|error| format!("read {pin}: {error}"))?;
-    if !held.status.success() {
-        return Ok(());
+    let refs = std::str::from_utf8(&output.stdout)
+        .map_err(|error| format!("read merge-queue pins: {error}"))?;
+    refs.lines()
+        .map(|line| {
+            let (name, sha) = line
+                .split_once(' ')
+                .ok_or("malformed merge-queue ref row")?;
+            let id = name
+                .strip_prefix(&prefix)
+                .ok_or("unexpected merge-queue ref name")?;
+            Ok((id.to_string(), sha.to_string()))
+        })
+        .collect()
+}
+
+fn merge_queue_pin_directory(store: &std::path::Path) -> PathBuf {
+    store.join(".jj").join("cairn-merge-queue-pins")
+}
+
+fn merge_queue_pin_record(store: &std::path::Path, batch_id: &str) -> Result<PathBuf, String> {
+    if batch_id.is_empty()
+        || !batch_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid merge-queue batch ID {batch_id:?}"));
     }
-    Err(format!(
-        "release {pin}: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
+    Ok(merge_queue_pin_directory(store).join(batch_id))
+}
+
+fn read_merge_queue_pin_record(record: &std::path::Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(record) {
+        Ok(candidate) => Ok(Some(candidate)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read pin record {}: {error}", record.display())),
+    }
+}
+
+fn write_merge_queue_pin_record(record: &std::path::Path, candidate: &str) -> Result<(), String> {
+    use std::io::Write as _;
+
+    (|| -> std::io::Result<()> {
+        let directory = record.parent().expect("pin record has a directory");
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(candidate.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(record)?;
+        Ok(())
+    })()
+    .map_err(|error| format!("write pin record {}: {error}", record.display()))
+}
+
+fn merge_queue_pin_record_ids(store: &std::path::Path) -> Result<Vec<String>, String> {
+    let directory = merge_queue_pin_directory(store);
+    let records = match std::fs::read_dir(&directory) {
+        Ok(records) => records,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "list pin records in {}: {error}",
+                directory.display()
+            ))
+        }
+    };
+    let mut ids = Vec::new();
+    for record in records {
+        let record = record.map_err(|error| error.to_string())?;
+        if let Ok(id) = record.file_name().into_string() {
+            if merge_queue_pin_record(store, &id).is_ok() {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+pub async fn pending_merge_queue_pins(
+    orch: &Orchestrator,
+    repo_path: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let project = PathBuf::from(repo_path);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project);
+    tokio::task::spawn_blocking(move || {
+        Ok(merge_queue_git_pins(&project)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .chain(merge_queue_pin_record_ids(&store)?)
+            .collect())
+    })
+    .await
+    .map_err(|error| format!("list merge-queue pins: {error}"))?
+}
+
+pub async fn retire_merge_queue_pin(
+    orch: &Orchestrator,
+    repo_path: &str,
+    batch_id: &str,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    let project = PathBuf::from(repo_path);
+    let config = orch.config_dir.clone();
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &config);
+    let store = cairn_core_base::jj::project_store_dir(&config, &project);
+    let guard = orch
+        .acquire_jj_store_lock(
+            &store,
+            crate::orchestrator::StoreLockClass::Foreground,
+            format!("retire merge queue batch {batch_id}"),
+        )
+        .await;
+    let batch_id = batch_id.to_owned();
+    let expected = expected.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        guard.blocking_phase("retire sealed candidate", || {
+            let pin = merge_queue_pin_ref(&batch_id);
+            let refs = merge_queue_git_pins(&project)?;
+            let held = refs
+                .iter()
+                .find_map(|(id, sha)| (id == &batch_id).then_some(sha.as_str()));
+            let record = merge_queue_pin_record(&store, &batch_id)?;
+            let recorded = read_merge_queue_pin_record(&record)?;
+            let Some(candidate) = expected.as_deref().or(recorded.as_deref()).or(held) else {
+                return Ok(());
+            };
+            for current in [held, recorded.as_deref()].into_iter().flatten() {
+                if current != candidate {
+                    return Err(format!(
+                        "refuse to retire {pin}: expected {candidate}, found {current}"
+                    ));
+                }
+            }
+            let mut shared = refs
+                .iter()
+                .any(|(id, sha)| id != &batch_id && sha == candidate);
+            if !shared {
+                for id in merge_queue_pin_record_ids(&store)? {
+                    if id != batch_id
+                        && read_merge_queue_pin_record(&merge_queue_pin_record(&store, &id)?)?
+                            .as_deref()
+                            == Some(candidate)
+                    {
+                        shared = true;
+                        break;
+                    }
+                }
+            }
+            if !shared {
+                let store = cairn_core_base::jj::coordinate_repository(&jj, &config, &project)?;
+                cairn_core_base::jj::retire_merge_queue_head(&store, candidate)?;
+            }
+            if held.is_some() {
+                let output = crate::env::git()
+                    .args(["update-ref", "-d", &pin, candidate])
+                    .current_dir(&project)
+                    .output()
+                    .map_err(|error| format!("release {pin}: {error}"))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "release {pin}: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+            }
+            if recorded.is_some() {
+                std::fs::remove_file(&record)
+                    .map_err(|error| format!("clear pin record {}: {error}", record.display()))?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|error| format!("retire sealed candidate: {error}"))?
 }
 
 pub fn advance_landing_bookmarks(
@@ -1263,8 +1477,20 @@ pub async fn land_merge_queue_batch(
     };
     let admitted_as = publication_id.clone();
     let outcome: Result<BatchPublication, String> = async {
-        pin_merge_queue_candidate(&repo_path, &batch.id, &sealed.candidate_sha)?;
-        pin_landing(&repo_path, &publication_id, &sealed.candidate_sha)?;
+        let coordinates = store.path.clone();
+        let repo = repo_path.clone();
+        let batch_id = batch.id.clone();
+        let attempt = publication_id.clone();
+        let candidate = sealed.candidate_sha.clone();
+        let guard = tokio::task::spawn_blocking(move || {
+            guard.blocking_phase("pin merge queue publication", || {
+                pin_merge_queue_candidate_locked(&coordinates, &repo, &batch_id, &candidate)?;
+                pin_landing(&repo, &attempt, &candidate)
+            })?;
+            Ok::<_, String>(guard)
+        })
+        .await
+        .map_err(|error| format!("pin merge queue publication: {error}"))??;
         let journal = MergeAttemptJournal {
             attempt_id: &publication_id,
             project_id,
