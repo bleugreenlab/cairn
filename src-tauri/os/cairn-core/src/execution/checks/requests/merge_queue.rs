@@ -469,9 +469,7 @@ pub async fn merge_queue_pool_ready(
     else {
         return Ok(false);
     };
-    orch.fleet
-        .merge_queue_ready_for(orch, wires, isolation == MergeQueueIsolation::Batch)
-        .await
+    orch.fleet.merge_queue_ready_for(orch, wires).await
 }
 
 pub(super) async fn merge_queue_lane_wires(

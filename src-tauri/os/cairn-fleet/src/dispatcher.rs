@@ -1741,6 +1741,28 @@ impl Dispatcher {
                 })
     }
 
+    fn compile_contest(&self, executor_id: &str) -> bool {
+        self.pinned_contest(executor_id)
+            || self
+                .eligible
+                .get(executor_id)
+                .into_iter()
+                .flatten()
+                .any(|id| {
+                    let entry = &self.entries[id];
+                    matches!(entry.waiting.seat, Seat::MergeQueue { .. })
+                        && entry
+                            .waiting
+                            .candidates
+                            .get(executor_id)
+                            .is_some_and(|candidate| {
+                                !candidate.away
+                                    && candidate.need.compile
+                                    && candidate.need.exclusive
+                            })
+                })
+    }
+
     fn yields_to(&self, entry: &Entry, other: &Entry, executor_id: &str, now: u64) -> bool {
         let seat = entry.waiting.seat;
         let other_seat = other.waiting.seat;
@@ -1765,7 +1787,7 @@ impl Dispatcher {
             && self.rank_on(entry, executor_id, now).0 < self.rank_on(other, executor_id, now).0
             && (self.pinned_compile_on(other, executor_id)
                 || (matches!(other_seat, Seat::MergeQueue { .. })
-                    && self.pinned_contest(executor_id)))
+                    && (candidate.need.exclusive || self.pinned_contest(executor_id))))
         {
             let Some((machine, announced)) = self
                 .machines
@@ -1806,7 +1828,7 @@ impl Dispatcher {
             .candidates
             .get(executor_id)
             .is_some_and(|c| !c.away && c.need.compile)
-            || !self.pinned_contest(executor_id)
+            || !self.compile_contest(executor_id)
         {
             return false;
         }
@@ -1860,7 +1882,7 @@ impl Dispatcher {
     }
 
     fn hold_yields_on(&self, entry: &Entry, executor_id: &str, now_unix_ms: u64) -> bool {
-        if !entry.waiting.seat.yields(now_unix_ms) && !self.pinned_contest(executor_id) {
+        if !entry.waiting.seat.yields(now_unix_ms) && !self.compile_contest(executor_id) {
             return false;
         }
         self.eligible
@@ -1878,7 +1900,7 @@ impl Dispatcher {
         now: u64,
         admit: &mut impl FnMut(&str, &str) -> bool,
     ) -> Effects {
-        if !self.pinned_contest(executor_id) {
+        if !self.compile_contest(executor_id) {
             return Effects::default();
         }
         let contenders: Vec<_> = self
@@ -1934,7 +1956,7 @@ impl Dispatcher {
                     && (other.waiting.seat.yields(now_unix_ms)
                         || matches!(entry.waiting.seat, Seat::MergeQueue { .. }))
                     && self.yields_to(other, entry, executor_id, now_unix_ms)
-                    && (!self.pinned_contest(executor_id) || admit(entry_id, executor_id))
+                    && (!self.compile_contest(executor_id) || admit(entry_id, executor_id))
                 {
                     yielded.push((other_id.clone(), executor_id.clone()));
                 }
@@ -4878,6 +4900,104 @@ mod tests {
         }
         let freed = d.set_room("a", 1, 2, room(32, 64), now, &mut yes());
         assert_eq!(offered(&freed), ["e2"]);
+    }
+
+    #[test]
+    fn batch_claims_the_first_vacancy_before_outside_compile_work() {
+        let now = 60_000;
+        let outside = Need {
+            compile: true,
+            unclassified: false,
+            ..need(8, 40)
+        };
+        let batch = Need {
+            exclusive: true,
+            stated: true,
+            companion_group: Some(7),
+            ..outside.clone()
+        };
+        for outside_alone in [false, true] {
+            let mut d = Dispatcher::default();
+            d.attach("a", 1);
+            let mut idle = room(32, 64);
+            idle.slots = CompileSlots { slots: 4, width: 8 };
+            let mut full = idle.clone();
+            full.compiling = 4;
+            full.cores.committed = 32;
+            if outside_alone {
+                full = idle.admitting(&Need {
+                    companion_group: None,
+                    ..batch.clone()
+                });
+            }
+            d.set_room("a", 1, 1, full.clone(), now, &mut yes());
+
+            let mut cadence = waiting(1, &["a"], &outside);
+            cadence.seat = Seat::cadence(0);
+            cadence.reserve_from_unix_ms = 0;
+            let hold = d.enqueue(cadence, now, &mut yes());
+            assert_eq!(offered(&hold), ["e1"]);
+            assert!(hold.assigned[0].reserve);
+            d.decline("e1", "a", 1, now, &mut yes());
+            d.set_room("a", 1, 2, holding(full, 1, &outside), now, &mut yes());
+            let mut agent = waiting(0, &["a"], &outside);
+            agent.priority = CellPriority::AgentInteractive;
+            d.enqueue(agent, now, &mut yes());
+
+            let mut merge = waiting(2, &["a"], &batch);
+            merge.seat = Seat::MergeQueue { recovery: false };
+            merge.reserve_from_unix_ms = 0;
+            let joined = d.enqueue(merge, now, &mut yes());
+            assert_eq!(joined.released, [("e1".into(), "a".into(), 1)]);
+            assert_eq!(offered(&joined), ["e2"]);
+            assert!(joined.assigned[0].reserve);
+            d.decline("e2", "a", 2, now, &mut yes());
+
+            let mut vacancy = idle.clone();
+            if !outside_alone {
+                vacancy.compiling = 3;
+                vacancy.cores.committed = 24;
+            }
+            let first = d.set_room(
+                "a",
+                1,
+                3,
+                holding(vacancy.clone(), 2, &batch),
+                now,
+                &mut yes(),
+            );
+            assert_eq!(offered(&first), ["e2"]);
+            assert!(!first.assigned[0].reserve);
+            assert!(offered(&d.claimed("e2", "a", now, &mut yes())).is_empty());
+
+            let claimed = vacancy.admitting(&batch);
+            let draining = idle.admitting(&batch);
+            for (seq, occupied) in [(4, claimed), (5, draining)] {
+                assert!(fits(&occupied, &outside).is_err());
+                let effects = d.set_room("a", 1, seq, occupied, now, &mut yes());
+                for assignment in effects.assigned {
+                    assert!(
+                        assignment.reserve,
+                        "outside work cannot refill the batch host"
+                    );
+                    d.decline(&assignment.entry_id, "a", seq, now, &mut yes());
+                }
+            }
+
+            let mut companion = waiting(
+                3,
+                &["a"],
+                &Need {
+                    memory_bytes: 8 * GIB,
+                    budget_memory_bytes: 8 * GIB,
+                    ..batch.clone()
+                },
+            );
+            companion.seat = Seat::MergeQueue { recovery: false };
+            assert_eq!(offered(&d.enqueue(companion, now, &mut yes())), ["e3"]);
+            assert!(offered(&d.claimed("e3", "a", now, &mut yes())).is_empty());
+            assert!(d.offered_on("a").is_empty());
+        }
     }
 
     /// Yielding never strands idle room: a lone one-off run is offered at

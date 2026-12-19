@@ -38,11 +38,10 @@ impl MergeQueueRoomChanges {
 
 /// One machine a probe may count: its room once its running work ends, the
 /// need placement prices each demand at there (`None` where placement would
-/// not offer it), and whether it runs compile work outside the batch.
+/// not offer it).
 pub(crate) struct ProbeHost {
     pub(crate) room: AnnouncedRoom,
     pub(crate) needs: Vec<Option<Need>>,
-    pub(crate) compiling_now: bool,
 }
 
 const MAX_SEARCH_NODES: usize = 100_000;
@@ -284,8 +283,8 @@ impl<'a> PoolSearch<'a> {
                     .cores
                     .committed
                     .saturating_sub(u64::from(room.test_cores));
-                supply_cores =
-                    supply_cores.saturating_add(room.cores.limit.saturating_sub(effective_committed));
+                supply_cores = supply_cores
+                    .saturating_add(room.cores.limit.saturating_sub(effective_committed));
                 supply_compile_slots =
                     supply_compile_slots.saturating_add(u64::from(room.free_slots()));
                 match &room.alone {
@@ -315,8 +314,8 @@ impl<'a> PoolSearch<'a> {
                 let count = u64::from(remaining[summary.group]);
                 if summary.bounded {
                     req_mem = req_mem.saturating_add(summary.min_mem.saturating_mul(count));
-                    req_mem_budget = req_mem_budget
-                        .saturating_add(summary.min_mem_budget.saturating_mul(count));
+                    req_mem_budget =
+                        req_mem_budget.saturating_add(summary.min_mem_budget.saturating_mul(count));
                     req_disk_budget = req_disk_budget
                         .saturating_add(summary.min_disk_budget.saturating_mul(count));
                     req_cores = req_cores.saturating_add(summary.min_cores.saturating_mul(count));
@@ -420,7 +419,12 @@ impl<'a> PoolSearch<'a> {
         true
     }
 
-    fn state_key(&self, rooms: &[AnnouncedRoom], remaining: &[u16], min_host: &[usize]) -> StateKey {
+    fn state_key(
+        &self,
+        rooms: &[AnnouncedRoom],
+        remaining: &[u16],
+        min_host: &[usize],
+    ) -> StateKey {
         let groups = remaining
             .iter()
             .enumerate()
@@ -528,16 +532,11 @@ impl<'a> PoolSearch<'a> {
 
 /// Whether all `demands` fit at once: several on one machine, each judged
 /// against the room the ones before it left, or spread across machines.
-/// With `batch_isolation`, a machine already compiling other work does not
-/// count, since a batch-isolated lane would wait for it.
-pub(crate) fn pool_fits(hosts: &[ProbeHost], demands: usize, batch_isolation: bool) -> bool {
+pub(crate) fn pool_fits(hosts: &[ProbeHost], demands: usize) -> bool {
     if demands == 0 {
         return true;
     }
-    let active: Vec<&ProbeHost> = hosts
-        .iter()
-        .filter(|host| !(batch_isolation && host.compiling_now))
-        .collect();
+    let active: Vec<&ProbeHost> = hosts.iter().collect();
     if active.is_empty() {
         return false;
     }
@@ -639,7 +638,6 @@ impl Fleet {
         &self,
         orch: &Orchestrator,
         lanes: Vec<CheckBatchWire>,
-        batch_isolation: bool,
     ) -> Result<bool, String> {
         let demands = lanes.len();
         let priced = self.merge_queue_lane_needs(orch, lanes).await?;
@@ -648,32 +646,27 @@ impl Fleet {
         executors.dedup();
         // WHY: Transport ingest takes `ConnectionTable` then `PlacementState`;
         // drop `placing` before packing so readiness search never blocks transport.
-        let host_rooms: Vec<(&String, AnnouncedRoom, bool)> = {
+        let host_rooms: Vec<(&String, AnnouncedRoom)> = {
             let placing = self.lock_placing();
             executors
                 .into_iter()
                 .filter_map(|executor_id| {
                     let (_, room, _) = placing.core.room(executor_id)?;
-                    Some((
-                        executor_id,
-                        room.capacity(),
-                        room.compiling > 0 || room.alone.is_some(),
-                    ))
+                    Some((executor_id, room.capacity()))
                 })
                 .collect()
         };
         let hosts: Vec<ProbeHost> = host_rooms
             .into_iter()
-            .map(|(executor_id, room, compiling_now)| ProbeHost {
+            .map(|(executor_id, room)| ProbeHost {
                 room,
-                compiling_now,
                 needs: priced
                     .iter()
                     .map(|needs| needs.get(executor_id).cloned())
                     .collect(),
             })
             .collect();
-        Ok(pool_fits(&hosts, demands, batch_isolation))
+        Ok(pool_fits(&hosts, demands))
     }
 }
 
@@ -708,6 +701,24 @@ impl Fleet {
                 .unwrap()
                 .contains(project_id),
         )
+    }
+
+    pub(crate) fn announce_readiness_occupancy_for_test(
+        &self,
+        id: &str,
+        compiling: u32,
+        alone: Option<cairn_common::executor_protocol::AloneRoom>,
+    ) -> AnnouncedRoom {
+        let generation = self.lock_connections().get(id).unwrap().generation;
+        let (seq, mut room) = {
+            let placing = self.lock_placing();
+            let (seq, room, _) = placing.core.room(id).unwrap();
+            (seq, room.clone())
+        };
+        room.compiling = compiling;
+        room.alone = alone;
+        self.record_room(id, generation, seq + 1, room);
+        self.lock_placing().core.room(id).unwrap().1.clone()
     }
 
     /// Teach placement, with confidence, that `identity` peaks at
@@ -794,7 +805,7 @@ mod tests {
 
     /// A machine of `memory_gib` that placement offers each of `needs` where
     /// `takes` says so.
-    fn host(memory_gib: u64, needs: &[Need], takes: &[bool], compiling_now: bool) -> ProbeHost {
+    fn host(memory_gib: u64, needs: &[Need], takes: &[bool]) -> ProbeHost {
         ProbeHost {
             room: room(memory_gib, 64),
             needs: needs
@@ -802,7 +813,6 @@ mod tests {
                 .zip(takes)
                 .map(|(need, takes)| takes.then(|| need.clone()))
                 .collect(),
-            compiling_now,
         }
     }
 
@@ -813,16 +823,12 @@ mod tests {
     fn both_suites_fit_on_one_host_or_across_two() {
         let needs = [need(21, None), need(14, None)];
         let both = [true, true];
-        assert!(pool_fits(&[host(105, &needs, &both, false)], 2, false));
+        assert!(pool_fits(&[host(105, &needs, &both)], 2));
         assert!(pool_fits(
-            &[
-                host(24, &needs, &both, false),
-                host(24, &needs, &both, false)
-            ],
-            2,
-            false
+            &[host(24, &needs, &both), host(24, &needs, &both)],
+            2
         ));
-        assert!(!pool_fits(&[host(30, &needs, &both, false)], 2, false));
+        assert!(!pool_fits(&[host(30, &needs, &both)], 2));
     }
 
     /// A demand counts only machines placement would offer it: with no
@@ -831,9 +837,9 @@ mod tests {
     #[test]
     fn a_demand_counts_only_machines_placement_offers_it() {
         let needs = [need(21, None), need(14, None), need(8, None)];
-        let linux = host(105, &needs, &[true, true, false], false);
-        assert!(!pool_fits(std::slice::from_ref(&linux), 3, false));
-        assert!(pool_fits(&[linux], 2, false));
+        let linux = host(105, &needs, &[true, true, false]);
+        assert!(!pool_fits(std::slice::from_ref(&linux), 3));
+        assert!(pool_fits(&[linux], 2));
     }
 
     /// A machine prices the same suite at its own need: where placement's
@@ -843,47 +849,25 @@ mod tests {
     fn the_need_placement_prices_on_a_machine_decides_it() {
         let learned = [need(60, None), need(14, None)];
         let default = [need(21, None), need(14, None)];
-        assert!(pool_fits(
-            &[host(50, &default, &[true, true], false)],
-            2,
-            false
-        ));
-        assert!(!pool_fits(
-            &[host(50, &learned, &[true, true], false)],
-            2,
-            false
-        ));
+        assert!(pool_fits(&[host(50, &default, &[true, true])], 2));
+        assert!(!pool_fits(&[host(50, &learned, &[true, true])], 2));
     }
 
-    /// A batch-isolated batch counts only machines running no outside
-    /// compile, and its own lanes share a machine as one group.
     #[test]
-    fn batch_isolation_skips_busy_hosts_and_packs_its_own_group() {
+    fn exclusive_lanes_share_capacity_only_with_companions() {
         let grouped = [need(21, Some(7)), need(14, Some(7))];
         let both = [true, true];
-        assert!(pool_fits(&[host(105, &grouped, &both, false)], 2, true));
-        assert!(!pool_fits(&[host(105, &grouped, &both, true)], 2, true));
-        assert!(pool_fits(
-            &[
-                host(105, &grouped, &both, true),
-                host(105, &grouped, &both, false)
-            ],
-            2,
-            true
-        ));
+        assert!(pool_fits(&[host(105, &grouped, &both)], 2));
+        assert!(!pool_fits(&[host(30, &grouped, &both)], 2));
         let strangers = [need(21, Some(7)), need(14, Some(8))];
-        assert!(
-            !pool_fits(&[host(105, &strangers, &both, false)], 2, true),
-            "two batches' groups never share a machine"
-        );
+        assert!(!pool_fits(&[host(105, &strangers, &both)], 2));
+        assert!(pool_fits(
+            &[host(24, &strangers, &both), host(24, &strangers, &both)],
+            2
+        ));
     }
 
-    fn custom_need(
-        memory_gib: u64,
-        charged_cores: u32,
-        compile: bool,
-        group: Option<u64>,
-    ) -> Need {
+    fn custom_need(memory_gib: u64, charged_cores: u32, compile: bool, group: Option<u64>) -> Need {
         let reservation = ResourceReservation {
             memory_bytes: memory_gib * GIB,
             concurrency_units: charged_cores,
@@ -897,7 +881,7 @@ mod tests {
         let class = if compile {
             cairn_common::executor_protocol::CellCommandClass::CargoTest
         } else {
-            cairn_common::executor_protocol::CellCommandClass::BunTest
+            cairn_common::executor_protocol::CellCommandClass::Vitest
         };
         Need::of(
             &reservation,
@@ -911,13 +895,7 @@ mod tests {
         )
     }
 
-    fn host_with_cores(
-        memory_gib: u64,
-        cores: u64,
-        needs: &[Need],
-        takes: &[bool],
-        compiling_now: bool,
-    ) -> ProbeHost {
+    fn host_with_cores(memory_gib: u64, cores: u64, needs: &[Need], takes: &[bool]) -> ProbeHost {
         ProbeHost {
             room: room(memory_gib, cores),
             needs: needs
@@ -925,45 +903,42 @@ mod tests {
                 .zip(takes)
                 .map(|(need, takes)| takes.then(|| need.clone()))
                 .collect(),
-            compiling_now,
         }
     }
 
     #[test]
     fn large_multi_host_pools_decide_without_exponential_search() {
-        let mut needs: Vec<Need> = (0..16)
-            .map(|_| custom_need(2, 2, false, None))
-            .collect();
+        let mut needs: Vec<Need> = (0..16).map(|_| custom_need(2, 2, false, None)).collect();
         needs.push(custom_need(20, 8, true, None));
         let all_takes = vec![true; 17];
         let mut linux_only = vec![true; 17];
         linux_only[16] = false;
 
         let unplaceable_tail: Vec<ProbeHost> = (0..5)
-            .map(|_| host_with_cores(64, 32, &needs, &linux_only, false))
+            .map(|_| host_with_cores(64, 32, &needs, &linux_only))
             .collect();
-        assert!(!pool_fits(&unplaceable_tail, 17, false));
+        assert!(!pool_fits(&unplaceable_tail, 17));
 
         let memory_short: Vec<ProbeHost> = (0..5)
-            .map(|_| host_with_cores(10, 32, &needs, &all_takes, false))
+            .map(|_| host_with_cores(10, 32, &needs, &all_takes))
             .collect();
-        assert!(!pool_fits(&memory_short, 17, false));
+        assert!(!pool_fits(&memory_short, 17));
 
         let fits_tight: Vec<ProbeHost> = vec![
-            host_with_cores(24, 16, &needs, &all_takes, false),
-            host_with_cores(8, 16, &needs, &linux_only, false),
-            host_with_cores(8, 16, &needs, &linux_only, false),
-            host_with_cores(8, 16, &needs, &linux_only, false),
-            host_with_cores(8, 16, &needs, &linux_only, false),
+            host_with_cores(24, 16, &needs, &all_takes),
+            host_with_cores(8, 16, &needs, &linux_only),
+            host_with_cores(8, 16, &needs, &linux_only),
+            host_with_cores(8, 16, &needs, &linux_only),
+            host_with_cores(8, 16, &needs, &linux_only),
         ];
-        assert!(pool_fits(&fits_tight, 17, false));
+        assert!(pool_fits(&fits_tight, 17));
 
         let subset_short: Vec<ProbeHost> = vec![
-            host_with_cores(128, 64, &needs, &linux_only, false),
-            host_with_cores(128, 64, &needs, &linux_only, false),
-            host_with_cores(16, 16, &needs, &all_takes, false),
+            host_with_cores(128, 64, &needs, &linux_only),
+            host_with_cores(128, 64, &needs, &linux_only),
+            host_with_cores(16, 16, &needs, &all_takes),
         ];
-        assert!(!pool_fits(&subset_short, 17, false));
+        assert!(!pool_fits(&subset_short, 17));
     }
 
     #[test]
@@ -973,14 +948,12 @@ mod tests {
             custom_need(4, 4, true, None),
         ];
         assert!(pool_fits(
-            &[host_with_cores(32, 14, &slack_needs, &[true, true], false)],
-            2,
-            false
+            &[host_with_cores(32, 14, &slack_needs, &[true, true])],
+            2
         ));
         assert!(!pool_fits(
-            &[host_with_cores(32, 11, &slack_needs, &[true, true], false)],
-            2,
-            false
+            &[host_with_cores(32, 11, &slack_needs, &[true, true])],
+            2
         ));
 
         let packing_needs = [
@@ -993,11 +966,10 @@ mod tests {
         let all = [true; 5];
         assert!(pool_fits(
             &[
-                host_with_cores(30, 32, &packing_needs, &all, false),
-                host_with_cores(30, 32, &packing_needs, &all, false),
+                host_with_cores(30, 32, &packing_needs, &all),
+                host_with_cores(30, 32, &packing_needs, &all),
             ],
-            5,
-            false
+            5
         ));
         let impossible_packing = [
             custom_need(16, 4, false, None),
@@ -1006,11 +978,10 @@ mod tests {
         ];
         assert!(!pool_fits(
             &[
-                host_with_cores(25, 32, &impossible_packing, &[true; 3], false),
-                host_with_cores(25, 32, &impossible_packing, &[true; 3], false),
+                host_with_cores(25, 32, &impossible_packing, &[true; 3]),
+                host_with_cores(25, 32, &impossible_packing, &[true; 3]),
             ],
-            3,
-            false
+            3
         ));
     }
 }

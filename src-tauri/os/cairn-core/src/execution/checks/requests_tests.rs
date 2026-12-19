@@ -1711,10 +1711,17 @@ async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
     };
     let fixture = readiness_fixture(&bin).await;
     let orch = &fixture.orch;
-    let _alpha = orch.fleet.attach_reported_remote_for_test("alpha", "p");
-    orch.fleet.announce_memory_for_test("alpha", 48);
     let lanes = sealed(&[("tests", "tests", None)]);
     let batch = MergeQueueIsolation::Batch;
+    let ready = || async {
+        merge_queue_pool_ready(orch, "p", &fixture.main, batch, &lanes)
+            .await
+            .unwrap()
+    };
+    assert!(!ready().await, "no eligible host is attached");
+
+    let _alpha = orch.fleet.attach_reported_remote_for_test("alpha", "p");
+    orch.fleet.announce_memory_for_test("alpha", 48);
     let needs = || async {
         let wires =
             super::merge_queue::merge_queue_lane_wires(orch, "p", &fixture.main, batch, &lanes)
@@ -1740,12 +1747,35 @@ async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
     let group = Some(super::merge_queue::companion_group("p", "readiness"));
     assert!(prior.exclusive && prior.companion_group == group);
     assert!(prior.memory_bytes < 48 * GIB);
-    let ready = || async {
-        merge_queue_pool_ready(orch, "p", &fixture.main, batch, &lanes)
-            .await
-            .unwrap()
-    };
     assert!(ready().await);
+
+    let ordinary = orch
+        .fleet
+        .announce_readiness_occupancy_for_test("alpha", 1, None);
+    assert_eq!(ordinary.compiling, 1);
+    assert!(ordinary.alone.is_none());
+    assert!(
+        ready().await,
+        "ordinary compile work does not prevent sealing"
+    );
+
+    use cairn_common::executor_protocol::{AloneHold, AloneReason, AloneRoom};
+    let outside = AloneRoom {
+        hold: AloneHold {
+            request_id: "outside".into(),
+            reason: AloneReason::CallerStated,
+            group: None,
+        },
+        charge_bytes: 8 * GIB,
+    };
+    let exclusive =
+        orch.fleet
+            .announce_readiness_occupancy_for_test("alpha", 0, Some(outside.clone()));
+    assert_eq!(exclusive.alone, Some(outside));
+    assert!(
+        ready().await,
+        "an outside alone hold does not prevent sealing"
+    );
 
     orch.fleet
         .seed_learned_peak_for_test(orch.db.local.clone(), "alpha", &identity, 64 * GIB)

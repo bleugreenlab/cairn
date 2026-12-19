@@ -131,7 +131,7 @@ fn blocked_on(
 }
 
 /// The next batch for `pool` from `candidates`. `cap` is at least one;
-/// `ready` answers whether a platform lane has a host that can run it now;
+/// `ready` answers whether an eligible host has capacity for the platform lane;
 /// `busy_identifier_rules` are the rules live sealed batches bind.
 pub fn plan_next(
     pool: Pool,

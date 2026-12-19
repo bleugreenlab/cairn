@@ -12397,6 +12397,10 @@ pub struct LearnedResourceEstimate {
 /// their candidate pins. It uses the existing attempt identities, cancellation
 /// messages, and terminal outcomes; older executors already handle them.
 ///
+/// Exclusive merge-queue lanes use the existing hold release and offer flow.
+/// Older executors already honor the release and decide each claim against
+/// their own room; companion-group fields and claim rules are unchanged.
+///
 /// The runner closes a link when its ingest task fails. It does not change
 /// any message or reattach handshake; older executors use the same reconnect
 /// and snapshot reconciliation they already use after a link loss.
