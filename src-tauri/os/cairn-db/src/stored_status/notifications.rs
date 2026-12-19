@@ -85,8 +85,10 @@ async fn insert(
                         project_id: cause.project_id,
                         job_id,
                         turn_id: cause.turn_id,
-                        child_thread_id: &child_thread_id,
-                        parent_thread_id: &parent_thread_id,
+                        child_thread_id: Some(&child_thread_id),
+                        parent_thread_id: Some(&parent_thread_id),
+                        parent_issue_id: None,
+                        parent_job_id: None,
                         at: cause.at,
                         background,
                         detail_json,
@@ -1072,6 +1074,44 @@ pub async fn launch_refused(
     reason: &str,
     at: i64,
 ) -> DbResult<StatusWritten> {
+    record_launch_failure(conn, job_id, None, reason, at).await
+}
+
+pub async fn launch_turn_failed(
+    conn: &TrackedConnection,
+    turn_id: &str,
+    reason: &str,
+    at: i64,
+) -> DbResult<StatusWritten> {
+    let written = turn_cancelled(conn, turn_id, false).await?;
+    let mut rows = conn
+        .query(
+            "SELECT j.id FROM turns t JOIN jobs j ON j.id = t.job_id
+              WHERE t.id = ?1
+                AND (j.current_session_id IS NULL OR j.current_session_id = t.session_id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM turns successor
+                     WHERE successor.session_id = t.session_id AND successor.sequence > t.sequence
+                       AND (successor.id = j.current_turn_id OR successor.state IN ('pending','running'))
+                )",
+            params![turn_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(written);
+    };
+    let job_id = row.text(0)?;
+    drop(rows);
+    Ok(written.merge(record_launch_failure(conn, &job_id, Some(turn_id), reason, at).await?))
+}
+
+async fn record_launch_failure(
+    conn: &TrackedConnection,
+    job_id: &str,
+    turn_id: Option<&str>,
+    reason: &str,
+    at: i64,
+) -> DbResult<StatusWritten> {
     let Some(job) = job_facts(conn, job_id).await? else {
         return Ok(StatusWritten::UNCHANGED);
     };
@@ -1085,13 +1125,37 @@ pub async fn launch_refused(
     })
     .to_string();
     let cause = Cause {
-        source_id: &source_id,
+        source_id: turn_id.unwrap_or(&source_id),
         project_id: &job.project_id,
         job_id: Some(job_id),
-        turn_id: None,
+        turn_id,
         issue_id: job.issue_id.as_deref(),
         at,
     };
+    if let Some(issue_id) = cause.issue_id {
+        if let Some(parent) = crate::lineage::issue_reporting_line_conn(conn, issue_id).await? {
+            let thread = parent.thread_id.as_deref();
+            return super::parent_wakes::owe(
+                conn,
+                &super::parent_wakes::Owed {
+                    kind: KIND_FAILURE,
+                    source_id: cause.source_id,
+                    project_id: cause.project_id,
+                    job_id,
+                    turn_id,
+                    child_thread_id: None,
+                    parent_thread_id: thread,
+                    parent_issue_id: parent.issue_id.as_deref().filter(|_| thread.is_none()),
+                    parent_job_id: parent.job_id.as_deref().filter(|_| thread.is_none()),
+                    at,
+                    background: false,
+                    detail_json: &detail,
+                    due_at: at,
+                },
+            )
+            .await;
+        }
+    }
     let written = insert(
         conn,
         KIND_FAILURE,
@@ -1103,7 +1167,7 @@ pub async fn launch_refused(
         None,
     )
     .await?;
-    if written.changed {
+    if written.changed || turn_id.is_some() {
         return Ok(written);
     }
     announce_returned(
@@ -1329,8 +1393,10 @@ pub async fn question_handed_over(
                     project_id: &job.project_id,
                     job_id: &job_id,
                     turn_id: turn_id.as_deref(),
-                    child_thread_id: &child_thread_id,
-                    parent_thread_id: &parent_thread_id,
+                    child_thread_id: Some(&child_thread_id),
+                    parent_thread_id: Some(&parent_thread_id),
+                    parent_issue_id: None,
+                    parent_job_id: None,
                     at,
                     background,
                     detail_json: "{}",

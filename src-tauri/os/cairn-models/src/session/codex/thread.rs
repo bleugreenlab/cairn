@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::codex::app_server::AppServerClient;
-use crate::interface::session::{InterruptCause, SessionStart};
+use crate::interface::session::{CodexResumeLaunch, InterruptCause, SessionStart};
 use crate::session::mcp::McpServers;
 use crate::wire::codex_app_server::goal::{
     parse_response, GoalClearResponse, GoalResponse, GoalStatus,
@@ -408,12 +408,104 @@ pub fn resume_with_goal_paused(
     Ok((resumed, active))
 }
 
+pub(super) fn resume_ordinary_thread(
+    client: &AppServerClient,
+    backend_id: &str,
+    resume_params: serde_json::Value,
+    clear_native_goal: bool,
+    launch: Option<&CodexResumeLaunch>,
+) -> Result<serde_json::Value, String> {
+    let deadline = launch.map_or_else(|| client.request_deadline(), |launch| launch.deadline);
+    let still_wanted = launch.map(|launch| launch.still_wanted.as_ref());
+    if still_wanted.is_some_and(|wanted| !wanted()) {
+        return Err("Codex resume launch is no longer wanted".into());
+    }
+    prepare_resume(client, backend_id, clear_native_goal)?;
+    let started = Instant::now();
+    retry_resume(
+        client,
+        backend_id,
+        resume_params,
+        started,
+        deadline,
+        still_wanted,
+    )
+}
+
+fn retry_resume(
+    client: &AppServerClient,
+    backend_id: &str,
+    params: serde_json::Value,
+    started: Instant,
+    deadline: Instant,
+    still_wanted: Option<&(dyn Fn() -> bool + Send)>,
+) -> Result<serde_json::Value, String> {
+    let message = format!("thread {backend_id} already has an active writer");
+    let mut backoff = Duration::from_millis(50);
+    let mut contention = None;
+    loop {
+        let limit = contention.as_ref().map_or(deadline, |(until, _)| *until);
+        if Instant::now() >= limit {
+            return Err(match contention {
+                Some((_, conflict)) => format!(
+                    "{conflict}; Codex resume still contended after {:.2?}",
+                    started.elapsed()
+                ),
+                None => "Codex resume start budget exhausted".into(),
+            });
+        }
+        let reply = match client.request_reply_until(
+            "thread/resume",
+            params.clone(),
+            limit,
+            still_wanted,
+        ) {
+            Err(error) if crate::codex::app_server::is_request_timeout(&error) => {
+                return Err(match contention {
+                    Some((_, conflict)) => format!(
+                        "{conflict}; Codex resume went unanswered after {:.2?}: {error}",
+                        started.elapsed()
+                    ),
+                    None => error,
+                });
+            }
+            other => other?,
+        };
+        let Some(error) = reply.get("error") else {
+            return Ok(reply["result"].clone());
+        };
+        if error["code"].as_i64() != Some(-32600)
+            || error["message"].as_str() != Some(message.as_str())
+        {
+            return Err(error.to_string());
+        }
+        let (until, last) = contention.get_or_insert_with(|| {
+            (
+                deadline.min(Instant::now() + Duration::from_secs(30)),
+                String::new(),
+            )
+        });
+        *last = error.to_string();
+        std::thread::sleep(backoff.min(until.saturating_duration_since(Instant::now())));
+        backoff = (backoff * 2).min(Duration::from_millis(500));
+    }
+}
+
 pub fn resume_thread(
     client: &AppServerClient,
     backend_id: &str,
     resume_params: serde_json::Value,
     clear_native_goal: bool,
 ) -> Result<serde_json::Value, String> {
+    prepare_resume(client, backend_id, clear_native_goal)?;
+    client.send_request("thread/resume", resume_params)
+}
+
+fn prepare_resume(
+    client: &AppServerClient,
+    backend_id: &str,
+    clear_native_goal: bool,
+) -> Result<(), String> {
     if clear_native_goal {
         match reconcile_goal(client, backend_id, None, true) {
             Ok(()) => {}
@@ -421,7 +513,7 @@ pub fn resume_thread(
             Err(error) => return Err(error),
         }
     }
-    client.send_request("thread/resume", resume_params)
+    Ok(())
 }
 
 pub fn mcp_status(
@@ -821,6 +913,63 @@ mod tests {
             request_methods(&requests),
             ["thread/goal/get", "thread/goal/clear", "thread/resume"]
         );
+    }
+
+    fn writer_conflict(code: i32, thread: &str) -> serde_json::Value {
+        json!({"error": {
+            "code": code,
+            "message": format!("thread {thread} already has an active writer"),
+        }})
+    }
+
+    #[test]
+    fn ordinary_resume_retries_only_the_matching_rpc_refusal() {
+        let conflict = writer_conflict(-32600, "t");
+        let success = json!({"result": {"thread": {"id": "t"}}});
+        for (first, retry) in [
+            (Ok(conflict.clone()), true),
+            (Ok(writer_conflict(-32600, "other")), false),
+            (Ok(writer_conflict(-32601, "t")), false),
+            (Err(conflict["error"].to_string()), false),
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let client = AppServerClient::for_test_scripted(
+                vec![first, Ok(success.clone())],
+                requests.clone(),
+            );
+            let result =
+                resume_ordinary_thread(&client, "t", json!({"threadId": "t"}), false, None);
+            assert_eq!(result.is_ok(), retry);
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), if retry { 2 } else { 1 });
+            assert!(requests.iter().all(|r| r["method"] == "thread/resume"));
+            assert!(requests.iter().all(|r| r["params"]["threadId"] == "t"));
+        }
+    }
+
+    #[test]
+    fn ordinary_resume_reports_the_conflict_when_the_budget_expires() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let client = AppServerClient::for_test_responding(
+            |_| Ok(writer_conflict(-32600, "t")),
+            requests.clone(),
+        );
+        let started = Instant::now();
+        let error = retry_resume(
+            &client,
+            "t",
+            json!({"threadId": "t"}),
+            started,
+            started + Duration::from_millis(140),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("thread t already has an active writer"),
+            "{error}"
+        );
+        assert!(error.contains("contended after"), "{error}");
+        assert!(requests.lock().unwrap().len() >= 2);
     }
 
     #[test]

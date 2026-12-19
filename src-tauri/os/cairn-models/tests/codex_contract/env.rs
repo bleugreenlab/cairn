@@ -866,6 +866,7 @@ impl ContractEnv {
                 native_goal: open.goal,
                 native_tools: CodexNativeTools::None,
                 tool_scope: open.scope,
+                resume_launch: None,
                 resume_fallback: Some(Box::new(|| Some("contract transcript".to_string()))),
             }),
         };

@@ -15,9 +15,9 @@ use crate::orchestrator::Orchestrator;
 use cairn_models::codex::token_requests::renew_for_launch;
 use cairn_models::codex::tokens::{find_codex_oauth_account_id, CodexAuthState};
 use cairn_models::interface::session::{
-    Cli, CodexModels, CodexNativeTools, CodexServer, CodexSpec, CodexToolScope, NativeGoal,
-    ProviderSpec, Secret, SecretEnv, ServerLaunch, SessionError, SessionEvents, SessionHost,
-    SessionSpec, SessionStart,
+    Cli, CodexModels, CodexNativeTools, CodexResumeLaunch, CodexServer, CodexSpec, CodexToolScope,
+    NativeGoal, ProviderSpec, Secret, SecretEnv, ServerLaunch, SessionError, SessionEvents,
+    SessionHost, SessionSpec, SessionStart,
 };
 use cairn_models::managed::codex::CODEX;
 use cairn_models::managed::ManagedToolStatus;
@@ -62,6 +62,18 @@ use super::super::{
 use cairn_models::types::catalog::{
     DiscoveredModel, OptionChoice, OptionKind, ProviderOptionDescriptor, ProviderOptionKey,
 };
+
+fn resume_guard(orch: &Orchestrator, run_id: &str) -> Box<dyn Fn() -> bool + Send> {
+    let orch = orch.clone();
+    let run_id = run_id.to_owned();
+    let claim = orch
+        .process_state
+        .admission_claim(&run_id)
+        .map(|claim| (claim.request_id, claim.generation));
+    Box::new(move || {
+        crate::orchestrator::lifecycle::launch_still_wanted(&orch, &run_id, claim.as_ref())
+    })
+}
 
 fn resolve_codex_cli(
     orch: &Orchestrator,
@@ -290,6 +302,7 @@ impl AgentBackend for CodexBackend {
             return start_pooled_thread(config, orch, super::pool::AttachmentKind::Session, ticket);
         }
 
+        let still_wanted = resume_guard(orch, &config.run_id);
         let start_time = std::time::Instant::now();
         let session_id = Some(config.session_start.session_id().to_string());
 
@@ -404,6 +417,7 @@ impl AgentBackend for CodexBackend {
             None,
         );
         let (router, events) = reader_host.own_server(client.clone());
+        let resume_deadline = client.request_deadline();
         let unclaimed = UnclaimedServer(Some(client));
 
         let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
@@ -441,6 +455,10 @@ impl AgentBackend for CodexBackend {
                 native_goal: native_goal(&config),
                 native_tools: CodexNativeTools::None,
                 tool_scope: tool_scope(&config),
+                resume_launch: Some(CodexResumeLaunch {
+                    deadline: resume_deadline,
+                    still_wanted,
+                }),
                 resume_fallback: Some(resume_fallback),
             }),
         };
@@ -636,6 +654,7 @@ impl AgentBackend for CodexBackend {
                     native_goal: NativeGoal::Leave,
                     native_tools: CodexNativeTools::None,
                     tool_scope: CodexToolScope::Ordinary,
+                    resume_launch: None,
                     resume_fallback: None,
                 }),
             };
@@ -1206,6 +1225,7 @@ pub(crate) fn start_pooled_thread(
     ticket: Option<super::pool::SlotTicket>,
 ) -> Result<(), String> {
     let session_kind = kind == super::pool::AttachmentKind::Session;
+    let still_wanted = resume_guard(orch, &config.run_id);
     let start_time = std::time::Instant::now();
     let session_id = Some(config.session_start.session_id().to_string());
     let run_db = resolve_run_db(CODEX_BACKEND_NAME, orch, &config.run_id)?;
@@ -1271,7 +1291,17 @@ pub(crate) fn start_pooled_thread(
         SessionStart::Rewind { rewind, .. } => Some(rewind.conversation_id().to_string()),
         SessionStart::Fork { .. } | SessionStart::New { .. } => None,
     };
+    let deadline = server.router().client().request_deadline();
     let (mut reservation, mut ticket) = match known_thread.as_deref() {
+        Some(thread) if matches!(&start, SessionStart::Resume { .. }) => (
+            Some(server.reserve_until(
+                thread,
+                ticket,
+                deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+                still_wanted.as_ref(),
+            )?),
+            None,
+        ),
         Some(thread) => (
             Some(
                 server
@@ -1304,6 +1334,10 @@ pub(crate) fn start_pooled_thread(
             native_goal: native.clone(),
             native_tools: CodexNativeTools::None,
             tool_scope: tool_scope(&config),
+            resume_launch: Some(CodexResumeLaunch {
+                deadline,
+                still_wanted,
+            }),
             resume_fallback,
         }),
     };
@@ -1636,6 +1670,10 @@ mod tests {
         unique_threads: Arc<std::sync::atomic::AtomicBool>,
         threads: Arc<std::sync::atomic::AtomicUsize>,
         missing_threads: Arc<Mutex<std::collections::HashSet<String>>>,
+        writer_held: Arc<std::sync::atomic::AtomicBool>,
+        writer_refused: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        first_client: Mutex<Option<Arc<AppServerClient>>>,
+        first_client_has_child: std::sync::atomic::AtomicBool,
     }
 
     impl ScriptedAppServer {
@@ -1649,6 +1687,10 @@ mod tests {
                 unique_threads: Arc::default(),
                 threads: Arc::default(),
                 missing_threads: Arc::default(),
+                writer_held: Arc::default(),
+                writer_refused: Arc::default(),
+                first_client: Mutex::default(),
+                first_client_has_child: Default::default(),
             }
         }
 
@@ -1763,11 +1805,22 @@ mod tests {
             let sent = self.sent.clone();
             let (unique, threads) = (self.unique_threads.clone(), self.threads.clone());
             let missing_threads = self.missing_threads.clone();
+            let writer_held = self.writer_held.clone();
+            let writer_refused = self.writer_refused.clone();
             let (client, stream) = AppServerClient::for_test_with_notifications(
                 move |request| {
                     sent.lock().unwrap().push((ordinal, request.clone()));
                     if request["method"] == "thread/resume" {
                         if let Some(id) = request["params"]["threadId"].as_str() {
+                            if writer_held.load(std::sync::atomic::Ordering::Acquire) {
+                                if let Some(refused) = writer_refused.lock().unwrap().take() {
+                                    let _ = refused.send(());
+                                }
+                                return Ok(serde_json::json!({"error": {
+                                    "code": -32600,
+                                    "message": format!("thread {id} already has an active writer"),
+                                }}));
+                            }
                             if missing_threads.lock().unwrap().contains(id) {
                                 return Err(format!("no rollout found for thread id {id}"));
                             }
@@ -1786,7 +1839,19 @@ mod tests {
                 self.requests.clone(),
             );
             self.streams.lock().unwrap().push(Box::new(stream));
-            Ok(Arc::new(client))
+            let client = Arc::new(client);
+            if ordinal == 0
+                && self
+                    .first_client_has_child
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                use cairn_platform::services::process::MockChildProcess;
+                *client.child_handle().lock().unwrap() = Some(Box::new(
+                    MockChildProcess::with_stdout(i32::MAX as u32, Vec::new()),
+                ));
+                *self.first_client.lock().unwrap() = Some(client.clone());
+            }
+            Ok(client)
         }
     }
 
@@ -2032,6 +2097,231 @@ mod tests {
             .any(|request| request["method"] == "thread/unsubscribe")));
         assert!(orch.codex_pool.binding_for_thread("thread-fresh").is_none());
         drop(scripted);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_suspended_codex_session_restarts_on_account_and_model_changes() {
+        use crate::runs::durable_suspend::{self, Condition, Record};
+        use std::time::Duration;
+
+        for change_account in [true, false] {
+            let (orch, requests, scripted) = pooled_fixture().await;
+            let db = &orch.db.local;
+            scripted
+                .first_client_has_child
+                .store(!change_account, std::sync::atomic::Ordering::Release);
+            db.execute_script(
+                "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
+                    VALUES ('exec-pool', 'recipe', 'issue-pool', 'project-pool', 'running', 1, 1);
+                 UPDATE jobs SET execution_id = 'exec-pool', model = 'gpt-5.4' WHERE id = 'job-pool';",
+            )
+            .await
+            .unwrap();
+            let mut config = crate::orchestrator::launch_coverage_tests::config(
+                "run-pool",
+                "session-pool",
+                "gpt-5.4",
+                false,
+            );
+            config.account_id = pinned_account(&orch).await;
+            let host = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                if change_account {
+                    start_pooled_thread(
+                        config,
+                        &host,
+                        super::super::pool::AttachmentKind::Session,
+                        None,
+                    )
+                } else {
+                    crate::backends::launch::start_session(
+                        &host,
+                        "codex",
+                        crate::backends::backend_for_name(Some("codex")).as_ref(),
+                        config,
+                    )
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                orch.process_state.pooled_attachment("run-pool").is_some(),
+                change_account
+            );
+
+            let now = chrono::Utc::now().timestamp_millis();
+            let wait = Record {
+                id: "writer-wait".into(),
+                job_id: "job-pool".into(),
+                run_id: "run-pool".into(),
+                session_id: "session-pool".into(),
+                turn_id: "turn-pool".into(),
+                tool_use_id: "wait-tool".into(),
+                condition: Condition::Duration,
+                deadline: Some(now),
+                created: now,
+            };
+            assert!(durable_suspend::park_for_test(db, &wait).await.unwrap());
+            assert!(orch.process_state.transition_to_warm("run-pool"));
+            if change_account {
+                let account = orch
+                    .add_account(
+                        crate::credentials::ApiProvider::OpenAI,
+                        "Successor account".into(),
+                        crate::credentials::ProviderAuth::OAuthToken {
+                            value: live_subscription().replace("chatgpt-pool", "chatgpt-successor"),
+                        },
+                        None,
+                    )
+                    .unwrap();
+                db.execute(
+                    "UPDATE sessions SET account_id = ?1 WHERE id = 'session-pool'",
+                    (account.id,),
+                )
+                .await
+                .unwrap();
+                orch.run_bearers.mark_callback_socket_live();
+            } else {
+                db.execute(
+                    "UPDATE jobs SET model = 'gpt-5.6-sol' WHERE id = 'job-pool'",
+                    (),
+                )
+                .await
+                .unwrap();
+            }
+
+            let pending_input = "pending-writer-input";
+            if change_account {
+                orch.resolution_responses
+                    .lock()
+                    .unwrap()
+                    .insert("run-pool".into(), None);
+                let error = durable_suspend::resolve(&orch, db, &wait, pending_input, false)
+                    .await
+                    .unwrap_err();
+                assert!(error.starts_with("Resume deferred:"), "{error}");
+                assert_eq!(orch.process_state.has_process("run-pool"), Some(true));
+                assert_eq!(scripted.servers_started(), 1);
+                assert_eq!(
+                    db.query_opt_text(
+                        "SELECT t.state FROM agent_waits w JOIN turns t ON t.id = w.successor_turn_id
+                         WHERE w.id = 'writer-wait' AND w.state = 'resolving'",
+                        (),
+                    ).await.unwrap().as_deref(),
+                    Some("pending")
+                );
+                orch.resolution_responses.lock().unwrap().remove("run-pool");
+            }
+            let (refused, observed) = tokio::sync::oneshot::channel();
+            *scripted.writer_refused.lock().unwrap() = Some(refused);
+            scripted
+                .writer_held
+                .store(true, std::sync::atomic::Ordering::Release);
+            let host = orch.clone();
+            let resolved = cairn_common::task::spawn(async move {
+                durable_suspend::resolve(
+                    &host,
+                    &host.db.local,
+                    &wait,
+                    pending_input,
+                    change_account,
+                )
+                .await
+            });
+            match tokio::time::timeout(Duration::from_secs(10), observed).await {
+                Ok(observed) => observed.unwrap(),
+                Err(_) if resolved.is_finished() => {
+                    panic!(
+                        "wait settled before the writer refusal: {:?}",
+                        resolved.await
+                    );
+                }
+                Err(_) => panic!("replacement should attempt to resume"),
+            }
+            if let Some(client) = scripted.first_client.lock().unwrap().as_ref() {
+                assert!(client
+                    .child_handle()
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_some());
+            }
+            scripted
+                .writer_held
+                .store(false, std::sync::atomic::Ordering::Release);
+            resolved.await.unwrap().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let running = db
+                    .query_opt_i64(
+                        "SELECT 1 FROM jobs j JOIN turns t ON t.id = j.current_turn_id
+                         WHERE j.id = 'job-pool' AND t.state = 'running'
+                           AND t.session_id = 'session-pool' AND t.run_id != 'run-pool'",
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                if running == Some(1) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "replacement should start one turn"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(orch.process_state.has_process("run-pool"), Some(false));
+            let sent = requests.lock().unwrap().clone();
+            assert!(
+                sent.iter()
+                    .filter(|r| r["method"] == "thread/resume")
+                    .count()
+                    >= 2
+            );
+            assert!(sent
+                .iter()
+                .filter(|r| r["method"] == "thread/resume")
+                .all(|r| r["params"]["threadId"] == "thread-fresh"));
+            assert_eq!(
+                sent.iter()
+                    .filter(|r| r["method"] == "thread/start")
+                    .count(),
+                1
+            );
+            let mut turns = sent.iter().filter(|r| r["method"] == "turn/start");
+            turns.next().unwrap();
+            let turn = turns.next().unwrap();
+            assert!(turns.next().is_none());
+            assert_eq!(turn["params"]["threadId"], "thread-fresh");
+            assert!(turn["params"]["input"]
+                .to_string()
+                .contains("pending-writer-input"));
+            assert_eq!(
+                db.query_opt_text("SELECT status FROM jobs WHERE id = 'job-pool'", ())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("running")
+            );
+            assert_eq!(db.query_opt_i64("SELECT count(*) FROM operator_notifications WHERE job_id = 'job-pool' AND kind = 'agent_failed'", ()).await.unwrap(), Some(0));
+            assert_eq!(
+                db.query_opt_i64(
+                    "SELECT count(*) FROM parent_wakes WHERE job_id = 'job-pool'",
+                    ()
+                )
+                .await
+                .unwrap(),
+                Some(0)
+            );
+            assert_eq!(
+                sent.iter().any(|r| r["method"] == "thread/unsubscribe"),
+                change_account
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

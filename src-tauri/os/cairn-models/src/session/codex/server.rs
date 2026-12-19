@@ -8,8 +8,8 @@ use super::params::{
     codex_approval_policy, codex_sandbox_mode, scoped_thread_params,
 };
 use super::thread::{
-    apply_thread_revert, ensure_mcp_attached, reconcile_goal, resume_thread,
-    verify_resumed_thread_binding,
+    apply_thread_revert, ensure_mcp_attached, reconcile_goal, resume_ordinary_thread,
+    resume_thread, verify_resumed_thread_binding,
 };
 use crate::codex::app_server::AppServerClient;
 use crate::interface::rewind::CodexHistoryMode;
@@ -205,7 +205,13 @@ impl SessionProvider for CodexAppServer {
                     ),
                     tool_scope,
                 );
-                match resume_thread(&client, backend_id, resume_params, clear_native_goal) {
+                match resume_ordinary_thread(
+                    &client,
+                    backend_id,
+                    resume_params,
+                    clear_native_goal,
+                    codex.resume_launch.as_ref(),
+                ) {
                     Ok(response) => {
                         log::info!(
                             "Codex session start dispatched thread/resume for cairn_session_id={} source_backend_id={}",
@@ -384,7 +390,8 @@ impl SessionProvider for CodexAppServer {
             NativeGoal::Objective(objective) => Some(objective.as_str()),
             NativeGoal::Leave | NativeGoal::Clear => None,
         };
-        reconcile_goal(&client, &thread_id, expected_objective, clear_native_goal)
+        let clear_after_open = clear_native_goal && !matches!(start, SessionStart::Resume { .. });
+        reconcile_goal(&client, &thread_id, expected_objective, clear_after_open)
             .map_err(SessionError::Protocol)?;
 
         let current_turn = Arc::new(Mutex::new(None));
@@ -704,6 +711,7 @@ mod tests {
                 native_goal: goal,
                 native_tools: CodexNativeTools::None,
                 tool_scope: CodexToolScope::Ordinary,
+                resume_launch: None,
                 resume_fallback: Some(Box::new(|| Some("TRANSCRIPT + latest".to_string()))),
             }),
         }

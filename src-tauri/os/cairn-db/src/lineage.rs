@@ -102,6 +102,36 @@ pub async fn reporting_line_conn(
     })
 }
 
+pub(crate) struct IssueReportingLine {
+    pub thread_id: Option<String>,
+    pub issue_id: Option<String>,
+    pub job_id: Option<String>,
+}
+
+pub(crate) async fn issue_reporting_line_conn(
+    conn: &crate::storage::TrackedConnection,
+    issue_id: &str,
+) -> Result<Option<IssueReportingLine>, DbError> {
+    let mut rows = conn
+        .query(
+            "SELECT parent_thread_id, parent_issue_id, parent_job_id FROM issues WHERE id = ?1",
+            crate::turso::params![issue_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let parent = IssueReportingLine {
+        thread_id: row.opt_text(0)?,
+        issue_id: row.opt_text(1)?,
+        job_id: row.opt_text(2)?,
+    };
+    Ok(
+        (parent.thread_id.is_some() || parent.issue_id.is_some() || parent.job_id.is_some())
+            .then_some(parent),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwningThread {
     pub thread_id: String,
@@ -456,7 +486,7 @@ pub async fn issue_uri_conn(
 ) -> Result<String, DbError> {
     let mut rows = conn.query(
         "SELECT p.key, i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
-        params![issue_id],
+        crate::turso::params![issue_id],
     ).await?;
     let row = rows
         .next()

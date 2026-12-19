@@ -320,6 +320,49 @@ impl AppServerClient {
         }
     }
 
+    pub fn request_deadline(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.timeouts.give_up
+    }
+
+    pub(crate) fn request_reply_until(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: std::time::Instant,
+        still_wanted: Option<&(dyn Fn() -> bool + Send)>,
+    ) -> Result<Value, String> {
+        let check = || {
+            if still_wanted.is_some_and(|wanted| !wanted()) {
+                Err(format!("Codex launch no longer wanted: {method}"))
+            } else if std::time::Instant::now() >= deadline {
+                Err(format!("{REQUEST_TIMED_OUT}{method}"))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let (id, rx) = self.dispatch(method, params)?;
+        let result = loop {
+            if let Err(error) = check() {
+                break Err(error);
+            }
+            let wait = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(wait.min(Duration::from_millis(250))) {
+                Ok(result) => break check().and(result),
+                Err(RecvTimeoutError::Disconnected) => {
+                    break Err(format!(
+                        "codex app-server closed before answering: {method}"
+                    ));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&id);
+        }
+        result
+    }
+
     fn result_of(message: Value) -> Result<Value, String> {
         match message.get("error") {
             Some(error) => Err(error.to_string()),

@@ -333,6 +333,7 @@ impl Worker {
                 native_goal: NativeGoal::Leave,
                 native_tools: CodexNativeTools::ImageGeneration,
                 tool_scope: Default::default(),
+                resume_launch: None,
                 resume_fallback: None,
             }),
         };

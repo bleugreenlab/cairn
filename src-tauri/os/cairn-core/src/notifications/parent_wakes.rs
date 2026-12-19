@@ -88,29 +88,22 @@ async fn deliver(orch: &Orchestrator, db: &LocalDb, wake: &DueWake, now: i64) {
             })
             .await;
         match fell_back {
-            Ok(_) if dropped => log::warn!(
-                "{} {} on child thread {} was not delivered to parent thread {} within {}s ({} attempts); dropped",
-                wake.kind,
-                wake.source_id,
-                wake.child_thread_id,
-                wake.parent_thread_id,
-                parent_wakes::FALLBACK_AFTER_SECS,
-                wake.attempts,
-            ),
             Ok(_) => log::warn!(
-                "{} {} of child thread {} was not delivered to parent thread {} within {}s ({} attempts); the operator was notified instead",
+                "{} {} from job {} was not delivered to its parent after {} attempts; {}",
                 wake.kind,
                 wake.source_id,
-                wake.child_thread_id,
-                wake.parent_thread_id,
-                parent_wakes::FALLBACK_AFTER_SECS,
+                wake.job_id,
                 wake.attempts,
+                if dropped {
+                    "dropped"
+                } else {
+                    "the operator was notified instead"
+                },
             ),
             Err(error) => log::error!(
-                "{} {} owed to parent thread {}: could not fall back to the operator: {error}",
+                "{} {}: could not fall back to the operator: {error}",
                 wake.kind,
-                wake.source_id,
-                wake.parent_thread_id
+                wake.source_id
             ),
         }
         return;
@@ -137,10 +130,9 @@ async fn deliver(orch: &Orchestrator, db: &LocalDb, wake: &DueWake, now: i64) {
         }
         Err(error) => {
             log::warn!(
-                "{} {} owed to parent thread {}: delivery failed, will retry: {error}",
+                "{} {} owed to a parent: delivery failed, will retry: {error}",
                 wake.kind,
-                wake.source_id,
-                wake.parent_thread_id
+                wake.source_id
             );
             db.write(move |conn| {
                 let (kind, source, error) = (kind.clone(), source.clone(), error.clone());
@@ -153,10 +145,9 @@ async fn deliver(orch: &Orchestrator, db: &LocalDb, wake: &DueWake, now: i64) {
     };
     if let Err(error) = recorded {
         log::error!(
-            "{} {} owed to parent thread {}: could not record the attempt: {error}",
+            "{} {} owed to a parent: could not record the attempt: {error}",
             wake.kind,
-            wake.source_id,
-            wake.parent_thread_id
+            wake.source_id
         );
     }
 }
@@ -180,7 +171,23 @@ impl Message {
 }
 
 async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String> {
-    let child_id = wake.child_thread_id.clone();
+    let Some(child_id) = wake.child_thread_id.clone() else {
+        let home = crate::messages::delivery::node_uri_for_job(db, &wake.job_id)
+            .await
+            .ok_or_else(|| format!("launch failure job {} has no address", wake.job_id))?;
+        let detail =
+            serde_json::from_str::<serde_json::Value>(&wake.detail_json).unwrap_or_default();
+        let reason = detail
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown reason");
+        let content = format!("Node {home} could not launch: {reason}");
+        return Ok(Some(Message::reported(
+            content,
+            home,
+            crate::messages::reporters::CHILD_THREADS.urgency,
+        )));
+    };
     let (project, home, parent_now) = db
         .read(move |conn| {
             let child_id = child_id.clone();
@@ -205,14 +212,19 @@ async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String
         })
         .await
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("child thread {} no longer exists", wake.child_thread_id))?;
+        .ok_or_else(|| {
+            format!(
+                "child thread {} no longer exists",
+                wake.child_thread_id.as_deref().unwrap_or_default()
+            )
+        })?;
     let child = cairn_uri::build_thread_uri(&project, &home);
     let child_path = home.path();
     let urgency = crate::messages::reporters::CHILD_THREADS.urgency;
     match wake.kind.as_str() {
         KIND_QUESTION => question_message(db, wake, &child, child_path).await,
         kind if parent_wakes::is_operator_act(kind)
-            && parent_now.as_deref() != Some(wake.parent_thread_id.as_str()) =>
+            && parent_now.as_deref() != wake.parent_thread_id.as_deref() =>
         {
             Ok(None)
         }
@@ -416,6 +428,70 @@ async fn send(
 ) -> Result<(), String> {
     use crate::messages::delivery::{append_thread_message, ThreadSender};
     use crate::messages::reporters::CHILD_THREADS;
+    let Some(thread_id) = wake.parent_thread_id.as_deref() else {
+        let source_job = wake.job_id.clone();
+        let parent_job = wake.parent_job_id.clone();
+        let parent_issue = wake.parent_issue_id.clone();
+        let recipient = db
+            .read(move |conn| {
+                let (source_job, parent_job, parent_issue) =
+                    (source_job.clone(), parent_job.clone(), parent_issue.clone());
+                Box::pin(async move {
+                    if parent_issue.is_none() {
+                        let Some(job) = parent_job else {
+                            return Ok(None);
+                        };
+                        return Ok(stored::job_facts(conn, &job)
+                            .await?
+                            .filter(|facts| !facts.ended())
+                            .map(|_| cairn_attention::wakes::GateOwner::Job(job)));
+                    }
+                    let Some(issue_id) = stored::job_facts(conn, &source_job)
+                        .await?
+                        .and_then(|facts| facts.issue_id)
+                    else {
+                        return Ok(None);
+                    };
+                    let owner =
+                        crate::orchestrator::wakes::gate_owner_for_child_conn(conn, &issue_id)
+                            .await?;
+                    Ok(Some(owner))
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        match recipient {
+            Some(cairn_attention::wakes::GateOwner::Job(job)) => {
+                let key = format!("parent-launch-failure:{}", wake.source_id);
+                let orch = orch.clone();
+                let content = message.content.clone();
+                let urgency = message.urgency;
+                return tokio::task::spawn_blocking(move || {
+                    crate::messages::delivery::queue_system_direct_once_to_job(
+                        &orch, &job, &content, urgency, &key,
+                    )
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+            Some(cairn_attention::wakes::GateOwner::Thread(thread)) => {
+                return append_thread_message(
+                    orch,
+                    db,
+                    &thread,
+                    ThreadSender::System {
+                        name: CHILD_THREADS.name,
+                        uri: CHILD_THREADS.uri,
+                    },
+                    &message.content,
+                    message.urgency,
+                )
+                .await
+                .map(|_| ());
+            }
+            _ => return Err("no reachable parent for the failed launch".to_string()),
+        }
+    };
     let sender = match message.asker_run.as_deref() {
         Some(run_id) => ThreadSender::Peer {
             run_id,
@@ -429,7 +505,7 @@ async fn send(
     append_thread_message(
         orch,
         db,
-        &wake.parent_thread_id,
+        thread_id,
         sender,
         &message.content,
         message.urgency,
