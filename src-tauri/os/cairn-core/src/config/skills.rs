@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cairn_config::library::{
@@ -43,8 +42,6 @@ pub struct SkillMetaUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct FileSkill {
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
     pub name: String,
     pub description: String,
     pub prompt: String,
@@ -78,7 +75,6 @@ impl LibraryItem for FileSkill {
     fn authority(&self) -> Map<String, Value> {
         let FileSkill {
             id: _,
-            parent: _,
             name: _,
             description: _,
             prompt: _,
@@ -205,141 +201,6 @@ pub fn list_skills(roots: &LibraryRoots) -> Result<Vec<ConfigResult<FileSkill>>,
     Ok(library::active(list_skill_rows(roots)?))
 }
 
-pub struct SkillGroups {
-    skills: BTreeMap<String, FileSkill>,
-    parents: BTreeMap<String, String>,
-    children: BTreeMap<String, Vec<String>>,
-}
-
-impl SkillGroups {
-    pub fn top_level(&self) -> impl Iterator<Item = &FileSkill> {
-        self.skills
-            .values()
-            .filter(|skill| !self.parents.contains_key(&skill.id))
-    }
-
-    pub fn children(&self, id: &str) -> impl ExactSizeIterator<Item = &FileSkill> {
-        self.children
-            .get(id)
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .map(|id| &self.skills[id])
-    }
-}
-
-pub fn contextual_skill_groups(
-    roots: &LibraryRoots,
-    policy: &super::contextual_packages::ContextualPackagesConfig,
-) -> Result<SkillGroups, String> {
-    use super::contextual_packages::ContextualPackageKind;
-
-    let mut skills = BTreeMap::new();
-    for result in list_skills(roots)? {
-        if let ConfigResult::Ok(skill) = result {
-            skills.entry(skill.id.clone()).or_insert(skill);
-        }
-    }
-    skills.retain(|id, skill| policy.is_selected(ContextualPackageKind::Skill, id, &skill.bundles));
-
-    let mut parents = BTreeMap::new();
-    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (id, skill) in &skills {
-        if let Some(parent) = &skill.parent {
-            if skills
-                .get(parent)
-                .is_some_and(|parent| parent.parent.is_none())
-            {
-                parents.insert(id.clone(), parent.clone());
-                children.entry(parent.clone()).or_default().push(id.clone());
-            }
-        }
-    }
-    Ok(SkillGroups {
-        skills,
-        parents,
-        children,
-    })
-}
-
-pub fn validate_prospective_skill(
-    roots: &LibraryRoots,
-    target: &Origin,
-    id: &str,
-    parent: Option<&str>,
-    bundles: &[String],
-) -> Result<(), String> {
-    use super::contextual_packages::{ContextualPackageKind, ContextualPackagesConfig};
-
-    crate::skills::validate_skill_parent(id, parent)?;
-    if target.is_project()
-        && !roots
-            .project
-            .as_ref()
-            .is_some_and(|project| project.trust.is_trusted())
-    {
-        return Ok(());
-    }
-    let policy: ContextualPackagesConfig = roots
-        .project
-        .as_ref()
-        .and_then(|project| {
-            std::fs::read_to_string(project.definitions_root.join("config.yaml")).ok()
-        })
-        .and_then(|text| cairn_config::project_settings::parse_project_settings(&text).ok())
-        .and_then(|(settings, _)| settings.contextual_packages)
-        .unwrap_or_default();
-    let policy = policy.with_pack_ownership();
-    let rows = list_skill_rows(roots)?;
-    if target.is_workspace()
-        && rows
-            .iter()
-            .any(|row| row.name == id && row.status.is_active() && row.origin.is_project())
-    {
-        return Ok(());
-    }
-    if !policy.is_selected(ContextualPackageKind::Skill, id, bundles) {
-        return Ok(());
-    }
-    let winners: BTreeMap<_, _> = library::active(rows)
-        .into_iter()
-        .filter_map(|entry| match entry {
-            ConfigResult::Ok(skill)
-                if skill.id != id
-                    && policy.is_selected(
-                        ContextualPackageKind::Skill,
-                        &skill.id,
-                        &skill.bundles,
-                    ) =>
-            {
-                Some((skill.id, skill.parent))
-            }
-            _ => None,
-        })
-        .collect();
-    validate_group_relationship(&winners, id, parent)
-}
-
-pub fn validate_group_relationship(
-    winners: &BTreeMap<String, Option<String>>,
-    id: &str,
-    parent: Option<&str>,
-) -> Result<(), String> {
-    if let Some(parent) = parent {
-        if winners.get(parent).is_some_and(Option::is_some) {
-            return Err(format!("Skill `{id}` cannot use `{parent}` as a parent because `{parent}` declares a parent of its own"));
-        }
-        if let Some((child, _)) = winners
-            .iter()
-            .find(|(_, declared)| declared.as_deref() == Some(id))
-        {
-            return Err(format!(
-                "Skill `{id}` cannot declare a parent while `{child}` names it as its parent"
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn resolve_with(
     resolve: impl FnOnce(
         &dyn Fn(&Path, &str, &Origin) -> Option<ConfigResult<FileSkill>>,
@@ -393,7 +254,6 @@ pub fn save_skill(
     layer: Option<&Origin>,
     meta_update: Option<SkillMetaUpdate>,
 ) -> Result<PathBuf, String> {
-    crate::skills::validate_skill_parent(&skill.id, skill.parent.as_deref())?;
     let target = layer.unwrap_or(&skill.origin);
     if let Origin::Pack { id: pack } = target {
         return Err(library::pack_edit_refusal(
@@ -410,13 +270,6 @@ pub fn save_skill(
             .ok_or("Project path required for project-scoped skill")?
             .join(&skill.id)
     };
-    validate_prospective_skill(
-        roots,
-        target,
-        &skill.id,
-        skill.parent.as_deref(),
-        &skill.bundles,
-    )?;
     std::fs::create_dir_all(&skill_dir)
         .map_err(|e| format!("Failed to create skill directory: {}", e))?;
     if skill.origin.pack_id().is_some() && skill.dir_path.is_dir() && skill.dir_path != skill_dir {
@@ -425,7 +278,6 @@ pub fn save_skill(
 
     let markdown = skill_to_markdown_spec(SkillExportDataSpec {
         slug: &skill.id,
-        parent: skill.parent.as_deref(),
         display_name: &skill.name,
         description: &skill.description,
         allowed_tools: skill.allowed_tools.as_deref(),
@@ -556,14 +408,12 @@ fn migrate_legacy_skill(skills_dir: &Path, id: &str) -> Result<(), String> {
     let parsed =
         parse_skill_markdown(&content).map_err(|e| format!("Parse error for {}: {}", id, e))?;
 
-    crate::skills::validate_skill_parent(id, parsed.parent.as_deref())?;
     let skill_dir = skills_dir.join(id);
     std::fs::create_dir_all(&skill_dir)
         .map_err(|e| format!("Failed to create skill directory: {}", e))?;
 
     let markdown = skill_to_markdown_spec(SkillExportDataSpec {
         slug: id,
-        parent: parsed.parent.as_deref(),
         display_name: &parsed.name,
         description: &parsed.description,
         allowed_tools: parsed.allowed_tools.as_deref(),
@@ -619,14 +469,10 @@ fn load_skill_file(
         }
     };
 
-    match parse_skill_markdown(&content).and_then(|parsed| {
-        crate::skills::validate_skill_parent(&id, parsed.parent.as_deref())?;
-        Ok(parsed)
-    }) {
+    match parse_skill_markdown(&content) {
         Ok(parsed) => ConfigResult::Ok(FileSkill {
             id,
             name: parsed.name,
-            parent: parsed.parent,
             description: parsed.description,
             prompt: parsed.prompt,
             allowed_tools: parsed.allowed_tools,
@@ -658,126 +504,6 @@ mod tests {
     #[allow(unused_imports)]
     use cairn_config::library::{LibraryRoots, Origin};
     use tempfile::tempdir;
-
-    #[test]
-    fn grouping_uses_only_trusted_selected_winners_across_layers() {
-        use cairn_config::library::{PackLayer, ProjectLayer, ProjectTrust};
-
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        let project = temp.path().join("project");
-        let pack = temp.path().join("pack");
-        write_skill_md(
-            &pack.join("skills/guide"),
-            "---\nname: guide\ndescription: Pack parent\n---\n\nBody",
-        );
-        write_skill_md(
-            &pack.join("skills/topic"),
-            "---\nname: topic\ndescription: Pack child\nmetadata:\n  parent: guide\n---\n\nBody",
-        );
-        write_skill_md(
-            &workspace.join("skills/topic"),
-            "---\nname: topic\ndescription: Workspace child\nmetadata:\n  parent: guide\n---\n\nBody",
-        );
-        write_skill_md(
-            &project.join("skills/topic"),
-            "---\nname: topic\ndescription: Project child\nmetadata:\n  parent: guide\n---\n\nBody",
-        );
-        let mut roots = LibraryRoots::workspace(&workspace).with_project(ProjectLayer {
-            key: "test".into(),
-            path: project.clone(),
-            definitions_root: project.clone(),
-            trust: ProjectTrust::Untrusted,
-            pinned: false,
-        });
-        roots.packs = vec![PackLayer {
-            id: "fixture".into(),
-            root: pack,
-            removed: Default::default(),
-        }];
-
-        let render =
-            |roots: &LibraryRoots,
-             policy: &super::super::contextual_packages::ContextualPackagesConfig| {
-                contextual_skill_groups(roots, policy).unwrap()
-            };
-        let policy = Default::default();
-        let groups = render(&roots, &policy);
-        assert_eq!(
-            groups.children("guide").next().unwrap().description,
-            "Workspace child"
-        );
-        roots.project.as_mut().unwrap().trust = ProjectTrust::Trusted;
-        let groups = render(&roots, &policy);
-        assert_eq!(
-            groups.children("guide").next().unwrap().description,
-            "Project child"
-        );
-        let excluded = serde_yaml::from_str("disabled: [{kind: skill, id: guide}]").unwrap();
-        let groups = render(&roots, &excluded);
-        assert_eq!(groups.top_level().next().unwrap().id, "topic");
-        assert_eq!(groups.children("guide").len(), 0);
-
-        write_skill_md(
-            &project.join("skills/guide"),
-            "---\nname: guide\ndescription: Shadowing parent\nmetadata:\n  parent: absent\n---\n\nBody",
-        );
-        let groups = render(&roots, &policy);
-        assert_eq!(groups.children("guide").len(), 0);
-        assert_eq!(groups.top_level().count(), 2);
-        std::fs::remove_file(project.join("skills/guide/SKILL.md")).unwrap();
-        roots.packs.clear();
-        let groups = render(&roots, &policy);
-        assert_eq!(groups.top_level().next().unwrap().id, "topic");
-    }
-
-    #[test]
-    fn saves_reject_known_nested_relationships_and_live_groups_fall_back() {
-        let temp = tempfile::tempdir().unwrap();
-        let roots = LibraryRoots::workspace(temp.path());
-        let write = |id, parent: Option<&str>| {
-            let metadata = parent.map_or(String::new(), |parent| {
-                format!("metadata:\n  parent: {parent}\n")
-            });
-            write_skill_md(
-                &temp.path().join("skills").join(id),
-                &format!("---\nname: {id}\ndescription: {id} instructions\n{metadata}---\n\nBody"),
-            );
-        };
-        write("guide", None);
-        write("topic", Some("guide"));
-        write("detail", None);
-        let mut detail = get_skill(&roots, "detail").unwrap().unwrap();
-        detail.parent = Some("topic".into());
-        assert!(save_skill(&roots, &detail, None, None).is_err());
-        let mut guide = get_skill(&roots, "guide").unwrap().unwrap();
-        guide.parent = Some("absent".into());
-        assert!(save_skill(&roots, &guide, None, None).is_err());
-        let policy = super::super::contextual_packages::ContextualPackagesConfig::default();
-        let groups = contextual_skill_groups(&roots, &policy).unwrap();
-        assert_eq!(
-            groups
-                .children("guide")
-                .map(|skill| skill.id.as_str())
-                .collect::<Vec<_>>(),
-            ["topic"]
-        );
-
-        write("guide", Some("topic"));
-        write("detail", Some("topic"));
-        let groups = contextual_skill_groups(&roots, &policy).unwrap();
-        assert_eq!(
-            groups
-                .top_level()
-                .map(|skill| skill.id.as_str())
-                .collect::<Vec<_>>(),
-            ["detail", "guide", "topic"]
-        );
-
-        write("topic", None);
-        let groups = contextual_skill_groups(&roots, &policy).unwrap();
-        assert_eq!(groups.children("topic").len(), 2);
-    }
 
     fn write_skill_md(dir: &std::path::Path, markdown: &str) {
         std::fs::create_dir_all(dir).unwrap();
@@ -868,7 +594,6 @@ mod tests {
 
         let skill = FileSkill {
             id: "testing".into(),
-            parent: None,
             name: "Testing".into(),
             description: "A test skill".into(),
             prompt: "Do things.".into(),
@@ -921,7 +646,6 @@ mod tests {
 
         let skill = FileSkill {
             id: "testing".into(),
-            parent: None,
             name: "Testing".into(),
             description: "Updated".into(),
             prompt: "Updated.".into(),

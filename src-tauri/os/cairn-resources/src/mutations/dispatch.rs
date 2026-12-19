@@ -642,19 +642,7 @@ pub async fn dispatch_resource_change_under_store(
     let mut deferred_pr_sync = None;
     let mut resume_gate = None;
 
-    let summary = if let CairnResource::ExecutionOutput { owner } = &resource {
-        let data = crate::execution_output::patch_pins(
-            orch,
-            request,
-            owner,
-            item.payload.clone().unwrap_or_default(),
-            dry_run,
-        )
-        .await
-        .map_err(|error| build_failure(index, item, error))?;
-        applied_data = Some(data);
-        "Updated chart pins".to_owned()
-    } else if let Some(summary) =
+    let summary = if let Some(summary) =
         off_frame(|| notices::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary

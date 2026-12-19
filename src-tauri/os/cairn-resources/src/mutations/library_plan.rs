@@ -340,14 +340,6 @@ pub(crate) async fn plan(
                 .unwrap()
                 .strip_suffix("SKILL.md")
                 .expect("skill primary");
-            let candidate = primary
-                .payload
-                .as_ref()
-                .and_then(|payload| payload.get("new_string").or_else(|| payload.get("content")))
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| fail(index, "Missing staged skill markdown".into()))?;
-            definitions::validate_skill_group(&orch.config_dir, &files, path, candidate)
-                .map_err(|e| fail(index, e))?;
             let meta_path = format!("{path}.meta.json");
             let old = files.get(&meta_path).map(String::as_str);
             let source_issue = super::payload_str(payload, "sourceIssue", &[])

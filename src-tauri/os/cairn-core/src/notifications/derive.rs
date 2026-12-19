@@ -450,15 +450,10 @@ pub(super) fn failure_entry(
         (Some("liveness_unknown"), _) => "; whether its provider is alive is unknown".to_string(),
         (Some(cairn_db::stored_status::notifications::CAUSE_PARENT_UNREACHABLE), reason) => {
             format!(
-                "{}; its {} could not be told",
+                "{}; its parent thread could not be told",
                 reason
                     .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default(),
-                if ending == "launch_refused" {
-                    "parent"
-                } else {
-                    "parent thread"
-                }
+                    .unwrap_or_default()
             )
         }
         (_, Some(reason)) => format!(": {reason}"),

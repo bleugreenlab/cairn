@@ -656,43 +656,6 @@ impl PooledAppServer {
         thread_id: &str,
         mut ticket: SlotTicket,
     ) -> Result<ThreadReservation, AttachRefused> {
-        self.reserve_ticket(thread_id, &mut ticket)
-    }
-
-    pub fn reserve_until(
-        self: &Arc<Self>,
-        thread_id: &str,
-        mut ticket: SlotTicket,
-        deadline: Instant,
-        still_wanted: &dyn Fn() -> bool,
-    ) -> Result<ThreadReservation, String> {
-        let mut delay = Duration::from_millis(50);
-        loop {
-            if !still_wanted() {
-                return Err(format!(
-                    "Codex launch for thread {thread_id} is no longer wanted"
-                ));
-            }
-            match self.reserve_ticket(thread_id, &mut ticket) {
-                Ok(reservation) => return Ok(reservation),
-                Err(error @ AttachRefused::ReleasePending { .. }) if Instant::now() < deadline => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    std::thread::sleep(delay.min(remaining));
-                    if Instant::now() >= deadline {
-                        return Err(error.to_string());
-                    }
-                    delay = (delay * 2).min(Duration::from_millis(500));
-                }
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-    }
-
-    fn reserve_ticket(
-        self: &Arc<Self>,
-        thread_id: &str,
-        ticket: &mut SlotTicket,
-    ) -> Result<ThreadReservation, AttachRefused> {
         if self.is_lost() || self.is_closed() || ticket.server_id != self.id {
             return Err(AttachRefused::ServerGone);
         }

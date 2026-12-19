@@ -17,7 +17,6 @@
 //! file a crate's module tree gates whole); a detector that cannot answer
 //! counts as triggered.
 
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
@@ -88,8 +87,6 @@ pub struct CandidateScope {
     /// The `landing.identifiers` rules the diff touches.
     pub identifier_rules: BTreeSet<String>,
     pub proof: LaneProof,
-    #[serde(default)]
-    pub protected_risk: bool,
 }
 
 impl CandidateScope {
@@ -485,6 +482,25 @@ impl ScopeSide<'_> {
             .map_err(|_| format!("`{path}` is not UTF-8"))
     }
 
+    /// Every `.rs` file under `dir/`, read in one pass.
+    fn rust_sources_under(&self, dir: &str) -> Result<HashMap<String, String>, String> {
+        let prefix = format!("{dir}/");
+        let files: Vec<&(String, String)> = self
+            .entries
+            .iter()
+            .filter(|(path, _)| path.starts_with(&prefix) && path.ends_with(".rs"))
+            .collect();
+        let ids: Vec<&str> = files.iter().map(|(_, blob)| blob.as_str()).collect();
+        let read = self.blobs.read(&ids)?;
+        Ok(files
+            .into_iter()
+            .filter_map(|(path, blob)| {
+                let text = String::from_utf8(read.get(blob)?.clone()).ok()?;
+                Some((path.clone(), text))
+            })
+            .collect())
+    }
+
     /// The crate roots of the package holding `path`: its nearest ancestor
     /// directory with a `Cargo.toml`.
     fn crate_of(&self, path: &str) -> Option<(String, Vec<String>)> {
@@ -520,94 +536,24 @@ impl ScopeSide<'_> {
     }
 }
 
-type ModuleSource = Result<Option<String>, String>;
-
-#[derive(Default)]
-struct ModuleSources {
-    preloaded: RefCell<HashMap<String, Result<(), String>>>,
-    files: RefCell<HashMap<String, ModuleSource>>,
-}
-
-impl ModuleSources {
-    fn text(&self, side: &ScopeSide<'_>, path: &str) -> ModuleSource {
-        if path.contains(['\\', ':', '\0'])
-            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-        {
-            return Err(format!("invalid repository module path: `{path}`"));
-        }
-        self.files
-            .borrow_mut()
-            .entry(path.to_string())
-            .or_insert_with(|| side.text(path))
-            .clone()
-    }
-
-    fn preload(&self, side: &ScopeSide<'_>, dir: String) -> Result<(), String> {
-        self.preloaded
-            .borrow_mut()
-            .entry(dir)
-            .or_insert_with_key(|dir| self.load_crate(side, dir))
-            .clone()
-    }
-
-    fn load_crate(&self, side: &ScopeSide<'_>, dir: &str) -> Result<(), String> {
-        let prefix = format!("{dir}/");
-        let mut cache = self.files.borrow_mut();
-        let files: Vec<_> = side
-            .entries
-            .iter()
-            .filter(|(path, _)| {
-                path.starts_with(&prefix) && path.ends_with(".rs") && !cache.contains_key(path)
-            })
-            .collect();
-        if files.is_empty() {
-            return Ok(());
-        }
-        let ids: Vec<_> = files.iter().map(|(_, blob)| blob.as_str()).collect();
-        let read = side.blobs.read(&ids);
-        for (path, blob) in files {
-            let source = match &read {
-                Ok(blobs) => blobs
-                    .get(blob)
-                    .ok_or_else(|| format!("`{path}`'s blob {blob} is missing"))
-                    .and_then(|bytes| {
-                        String::from_utf8(bytes.clone())
-                            .map(Some)
-                            .map_err(|_| format!("`{path}` is not UTF-8"))
-                    }),
-                Err(error) => Err(error.clone()),
-            };
-            cache.insert(path.clone(), source);
-        }
-        read.map(|_| ())
-    }
-}
-
 /// Whether some crate's module tree gates the whole of `path` to `os`.
 fn gated_whole(
     side: &ScopeSide<'_>,
     path: &str,
     os: &str,
-    sources: &ModuleSources,
+    sources: &mut HashMap<String, HashMap<String, String>>,
 ) -> Result<bool, String> {
     let Some((dir, roots)) = side.crate_of(path) else {
         return Ok(false);
     };
-    sources.preload(side, dir)?;
+    if !sources.contains_key(&dir) {
+        let read = side.rust_sources_under(&dir)?;
+        sources.insert(dir.clone(), read);
+    }
+    let files = &sources[&dir];
+    let read = |file: &str| files.get(file).cloned();
     for root in roots {
-        let error = Cell::new(None);
-        let read = |file: &str| match sources.text(side, file) {
-            Ok(text) => text,
-            Err(reason) => {
-                error.set(Some(reason));
-                None
-            }
-        };
-        let spans = cairn_cfg_gates::gated_spans(&root, os, &read);
-        if let Some(error) = error.into_inner() {
-            return Err(error);
-        }
-        let spans = spans?;
+        let spans = cairn_cfg_gates::gated_spans(&root, os, &read)?;
         if spans
             .iter()
             .any(|span| span.files.iter().any(|file| file == path))
@@ -625,7 +571,6 @@ fn platform_triggered(
     changes: &[GraphFileChange],
     base: &ScopeSide<'_>,
     candidate: &ScopeSide<'_>,
-    sources: &[ModuleSources; 2],
 ) -> bool {
     let paths_of = |change: &GraphFileChange| -> Vec<String> {
         std::iter::once(change.path.clone())
@@ -643,6 +588,7 @@ fn platform_triggered(
         return false;
     }
     let os = trigger.os.as_str();
+    let mut sources = [HashMap::new(), HashMap::new()];
     for change in changes {
         let paths = paths_of(change);
         if !paths
@@ -655,12 +601,12 @@ fn platform_triggered(
         let old = if change.status == "added" {
             Ok(None)
         } else {
-            sources[0].text(base, old_path)
+            base.text(old_path)
         };
         let new = if change.status == "deleted" {
             Ok(None)
         } else {
-            sources[1].text(candidate, &change.path)
+            candidate.text(&change.path)
         };
         let (Ok(old), Ok(new)) = (old, new) else {
             return true;
@@ -675,7 +621,7 @@ fn platform_triggered(
             (0, base, old_path, old.is_some()),
             (1, candidate, change.path.as_str(), new.is_some()),
         ] {
-            if present && !matches!(gated_whole(side, path, os, &sources[index]), Ok(false)) {
+            if present && !matches!(gated_whole(side, path, os, &mut sources[index]), Ok(false)) {
                 return true;
             }
         }
@@ -698,7 +644,6 @@ pub(crate) fn classify_sides(
         })
         .collect();
 
-    let sources = [ModuleSources::default(), ModuleSources::default()];
     for (label, side) in [("base", base), ("candidate", candidate)] {
         let Some(config) = side.config else {
             reasons.push(format!("the {label} config did not read"));
@@ -735,9 +680,7 @@ pub(crate) fn classify_sides(
             // A platform lane's declared paths trigger it on their own, inside
             // its inputs or not; its cfg trigger reads only files inside them.
             let needed = match &declared.platform {
-                Some(trigger) => {
-                    platform_triggered(trigger, selector, changes, base, candidate, &sources)
-                }
+                Some(trigger) => platform_triggered(trigger, selector, changes, base, candidate),
                 None => plan.applies,
             };
             if !needed {
@@ -792,11 +735,6 @@ pub(crate) fn classify_sides(
         (Some(Pool::H), LaneProof::Proven)
     };
     CandidateScope {
-        protected_risk: changed.iter().any(|path| {
-            *path == "src-tauri/verification-specs"
-                || path.starts_with("src-tauri/verification-specs/")
-                || *path == "spec-manifest.toml"
-        }),
         pool,
         all_scope_barrier,
         lanes,

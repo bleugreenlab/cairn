@@ -21,7 +21,7 @@ use cairn_db::storage::check_in_risk::{OutcomeTarget, OutcomeWitnessKind};
 use cairn_db::storage::merge_queue::{
     self as store, BatchAssembly, BatchPurpose, BatchState, BatchTransition, BatchWait,
     EntryDisposition, EntryPrecondition, EntryState, EntryWait, Fenced, NewBatch, NewOutboxItem,
-    OutboxItem, Pool, QueueBatch, QueueEntry, RiskTier,
+    OutboxItem, Pool, QueueBatch, QueueEntry,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -99,7 +99,7 @@ impl OutboxKind {
         match self {
             Self::AcceptedReceipt => "accepted_receipt",
             Self::ConfirmedEjection => store::CONFIRMED_EJECTION,
-            Self::Escalation => store::ESCALATION,
+            Self::Escalation => "escalation",
             Self::RiskOutcome => "risk_outcome",
             Self::Promote => "promote",
             Self::FollowBaseAdvance => "follow_base_advance",
@@ -188,8 +188,6 @@ pub struct EjectionPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EscalationPayload {
-    #[serde(default)]
-    pub terminal: bool,
     pub entry_id: String,
     pub incident_ref: Option<String>,
     pub reason: String,
@@ -541,6 +539,12 @@ impl Settled {
             })
             .collect()
     }
+
+    fn strict(&self) -> bool {
+        self.verdicts
+            .values()
+            .all(|(_, verdict)| *verdict == LaneVerdict::StrictGreen)
+    }
 }
 
 fn infrastructure_backoff_ms(consecutive: usize) -> i64 {
@@ -559,14 +563,6 @@ fn redelivery_ms(attempts: i64) -> i64 {
 
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
-}
-
-fn planning_entry(mut entry: QueueEntry, scope: CandidateScope) -> (QueueEntry, EntryScope) {
-    if scope.protected_risk && entry.risk_tier == RiskTier::Ordinary {
-        entry.risk_tier = RiskTier::High;
-        entry.risk_reason = Some(store::PROTECTED_RISK_REASON.into());
-    }
-    (entry, scope.entry_scope())
 }
 
 struct Driver<'a> {
@@ -677,15 +673,7 @@ impl<'a> Driver<'a> {
     }
 
     async fn transition(&mut self, transition: BatchTransition) -> Result<bool, String> {
-        self.transition_with_cap(transition, None).await
-    }
-
-    async fn transition_with_cap(
-        &mut self,
-        transition: BatchTransition,
-        cap: Option<i64>,
-    ) -> Result<bool, String> {
-        match store::transition_batch_with_cap(&self.db, &transition, cap)
+        match store::transition_batch(&self.db, &transition)
             .await
             .map_err(|error| error.to_string())?
         {
@@ -842,24 +830,18 @@ impl<'a> Driver<'a> {
         let mut outbox = Vec::new();
         let tree_oid = batch.tree_oid.clone().unwrap_or_default();
         let mut suites = Vec::new();
-        let mut strict = true;
         for (lane, _, observation) in store::batch_lanes(&self.db, &batch.id)
             .await
             .map_err(|error| error.to_string())?
         {
             let Some(observation) = observation else {
-                strict = false;
                 continue;
             };
             // A tolerated red (a P0 unblock's inherited failure) is never
             // promoted as main's verdict.
-            let verdict = lane_verdict(&self.db, Some(&observation)).await?;
-            strict &= verdict == LaneVerdict::StrictGreen;
-            if !matches!(
-                verdict,
-                LaneVerdict::StrictGreen | LaneVerdict::FlakyGreen { .. }
-            ) {
-                continue;
+            match lane_verdict(&self.db, Some(&observation)).await? {
+                LaneVerdict::StrictGreen | LaneVerdict::FlakyGreen { .. } => {}
+                _ => continue,
             }
             if let Some(read) = read_observation(&self.db, &observation).await? {
                 suites.push(read.suite.clone());
@@ -922,29 +904,21 @@ impl<'a> Driver<'a> {
                 },
             ));
         }
-        let cap = if batch.purpose == BatchPurpose::Ordinary && strict {
-            Some(self.next_cap(SizingSignal::CleanGreen).await?)
-        } else {
-            None
-        };
         let applied = self
-            .transition_with_cap(
-                BatchTransition {
-                    batch_id: batch.id.clone(),
-                    expected_generation: batch.claim_generation,
-                    to: BatchState::Landed,
-                    wait: None,
-                    reason: Some("landed".into()),
-                    entries: held
-                        .iter()
-                        .map(|entry| (entry.id.clone(), EntryDisposition::Landed))
-                        .collect(),
-                    outbox,
-                    incident: None,
-                    now_ms: self.now_ms,
-                },
-                cap,
-            )
+            .transition(BatchTransition {
+                batch_id: batch.id.clone(),
+                expected_generation: batch.claim_generation,
+                to: BatchState::Landed,
+                wait: None,
+                reason: Some("landed".into()),
+                entries: held
+                    .iter()
+                    .map(|entry| (entry.id.clone(), EntryDisposition::Landed))
+                    .collect(),
+                outbox,
+                incident: None,
+                now_ms: self.now_ms,
+            })
             .await?;
         if applied {
             self.release_pin(&batch.id);
@@ -1123,6 +1097,9 @@ impl<'a> Driver<'a> {
                 continue;
             }
             if settled.red().is_empty() {
+                if batch.purpose == BatchPurpose::Ordinary && settled.strict() {
+                    self.size(SizingSignal::CleanGreen).await?;
+                }
                 self.publish(&batch).await?;
                 continue;
             }
@@ -1150,17 +1127,13 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    async fn next_cap(&self, signal: SizingSignal) -> Result<i64, String> {
+    async fn size(&mut self, signal: SizingSignal) -> Result<(), String> {
         let persisted = store::batch_cap(&self.db, self.project_id)
             .await
             .map_err(|error| error.to_string())?;
         let sizing = self.settings.sizing;
-        Ok(i64::from(sizing.next(sizing.current(persisted), signal)))
-    }
-
-    async fn size(&mut self, signal: SizingSignal) -> Result<(), String> {
-        let next = self.next_cap(signal).await?;
-        store::set_batch_cap(&self.db, self.project_id, next, self.now_ms)
+        let next = sizing.next(sizing.current(persisted), signal);
+        store::set_batch_cap(&self.db, self.project_id, i64::from(next), self.now_ms)
             .await
             .map_err(|error| error.to_string())
     }
@@ -1264,18 +1237,15 @@ impl<'a> Driver<'a> {
 
     /// The scope each entry's head classifies to, classifying any not yet
     /// classified against the tip.
-    async fn scopes(
-        &mut self,
-        entries: &[QueueEntry],
-    ) -> Result<Vec<Option<CandidateScope>>, String> {
+    async fn scopes(&mut self, entries: &[QueueEntry]) -> Result<Vec<Option<EntryScope>>, String> {
         let mut scopes = Vec::with_capacity(entries.len());
         for entry in entries {
-            if let Some(scope) = entry.scope_json.as_deref().and_then(|json| {
-                let value: serde_json::Value = serde_json::from_str(json).ok()?;
-                value.get("protectedRisk")?;
-                serde_json::from_value::<CandidateScope>(value).ok()
-            }) {
-                scopes.push(Some(scope));
+            if let Some(scope) = entry
+                .scope_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<CandidateScope>(json).ok())
+            {
+                scopes.push(Some(scope.entry_scope()));
                 continue;
             }
             let (git_dir, tip, head) = (
@@ -1301,16 +1271,10 @@ impl<'a> Driver<'a> {
             match classified {
                 Ok(scope) => {
                     let json = serde_json::to_string(&scope).map_err(|error| error.to_string())?;
-                    store::set_entry_scope(
-                        &self.db,
-                        &entry.id,
-                        &json,
-                        scope.protected_risk,
-                        self.now_ms,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                    scopes.push(Some(scope));
+                    store::set_entry_scope(&self.db, &entry.id, &json, self.now_ms)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    scopes.push(Some(scope.entry_scope()));
                 }
                 Err(error) => {
                     log::info!(
@@ -1348,7 +1312,7 @@ impl<'a> Driver<'a> {
         let scoped: Vec<(QueueEntry, EntryScope)> = queued
             .into_iter()
             .zip(scopes)
-            .filter_map(|(entry, scope)| scope.map(|scope| planning_entry(entry, scope)))
+            .filter_map(|(entry, scope)| scope.map(|scope| (entry, scope)))
             .collect();
         let mut busy = BTreeSet::new();
         for batch in self.live().await? {
@@ -1936,9 +1900,10 @@ impl<'a> Driver<'a> {
             .abort_requeue(batch, &format!("seal:{kind}"), wait)
             .await?;
         match refusal {
-            SealRefusal::ScopeChanged { .. } => {
+            SealRefusal::ScopeChanged { scope } => {
+                let json = serde_json::to_string(&*scope).map_err(|error| error.to_string())?;
                 for entry in &requeued {
-                    store::set_entry_scope(&self.db, &entry.id, "{}", false, self.now_ms)
+                    store::set_entry_scope(&self.db, &entry.id, &json, self.now_ms)
                         .await
                         .map_err(|error| error.to_string())?;
                 }
@@ -2517,31 +2482,7 @@ impl<'a> Driver<'a> {
             })
             .and_then(|child| child.candidate_sha.clone())
             .unwrap_or_else(|| batch.base_sha.clone());
-        let unresolved =
-            settlement.unresolved_interaction && batch.purpose == BatchPurpose::Ordinary;
-        let mut cap = None;
-        let mut floor_reason = None;
-        if unresolved {
-            let persisted = store::batch_cap(&self.db, self.project_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let sizing = self.settings.sizing;
-            let failed = u32::try_from(view.members.len()).unwrap_or(u32::MAX);
-            let next = sizing.next(
-                sizing.current(persisted).min(failed),
-                SizingSignal::DeterministicRed,
-            );
-            if next < failed {
-                cap = Some(i64::from(next));
-            } else {
-                floor_reason = Some(format!(
-                    "recovery could not attribute the red interaction in a batch of {failed}; the configured batch floor ({}) prevents a smaller retry",
-                    sizing.floor
-                ));
-            }
-        }
-        let reason = floor_reason.as_ref().unwrap_or(&settlement.reason);
-        let mut ejected: BTreeSet<&str> = settlement
+        let ejected: BTreeSet<&str> = settlement
             .ejected
             .iter()
             .map(|ejection| ejection.entry_id.as_str())
@@ -2573,7 +2514,6 @@ impl<'a> Driver<'a> {
                     keys::escalated(&entry.id, &incident.id),
                     &entry.id,
                     &EscalationPayload {
-                        terminal: false,
                         entry_id: entry.id.clone(),
                         incident_ref: Some(incident.id.clone()),
                         reason,
@@ -2596,30 +2536,19 @@ impl<'a> Driver<'a> {
                 ));
             }
         }
-        if floor_reason.is_some() {
-            ejected.extend(held.iter().map(|entry| entry.id.as_str()));
-        }
         for (reason, history, breaker) in escalations {
             if *breaker {
                 continue;
             }
-            let terminal = floor_reason.is_some();
             for entry in &held {
-                let key = keys::escalated(&entry.id, &incident.id);
-                let key = if terminal {
-                    format!("{key}:terminal")
-                } else {
-                    key
-                };
                 outbox.push(outbox_item(
                     OutboxKind::Escalation,
-                    key,
+                    keys::escalated(&entry.id, &incident.id),
                     &entry.id,
                     &EscalationPayload {
-                        terminal,
                         entry_id: entry.id.clone(),
                         incident_ref: Some(incident.id.clone()),
-                        reason: floor_reason.as_ref().unwrap_or(reason).clone(),
+                        reason: reason.clone(),
                         history: history.clone(),
                     },
                 ));
@@ -2637,41 +2566,36 @@ impl<'a> Driver<'a> {
             incident_id: incident.id.clone(),
             rounds: breaker.rounds,
             window_ms: self.breaker_window_ms(),
-            escalate: breaker.escalate || floor_reason.is_some(),
+            escalate: breaker.escalate,
             attach: ejected_ids.clone(),
         };
-        let to = if ejected.is_empty() || floor_reason.is_some() {
+        let to = if ejected.is_empty() {
             BatchState::Aborted
         } else {
             BatchState::Ejected
         };
         let applied = self
-            .transition_with_cap(
-                BatchTransition {
-                    batch_id: batch.id.clone(),
-                    expected_generation: batch.claim_generation,
-                    to,
-                    wait: None,
-                    reason: Some(reason.clone()),
-                    entries: held
-                        .iter()
-                        .map(|entry| {
-                            let disposition = if floor_reason.is_some() {
-                                EntryDisposition::Escalated
-                            } else if ejected.contains(entry.id.as_str()) {
-                                EntryDisposition::Ejected
-                            } else {
-                                EntryDisposition::Requeued
-                            };
-                            (entry.id.clone(), disposition)
-                        })
-                        .collect(),
-                    outbox,
-                    incident: Some(incident_update),
-                    now_ms: self.now_ms,
-                },
-                cap,
-            )
+            .transition(BatchTransition {
+                batch_id: batch.id.clone(),
+                expected_generation: batch.claim_generation,
+                to,
+                wait: None,
+                reason: Some(settlement.reason.clone()),
+                entries: held
+                    .iter()
+                    .map(|entry| {
+                        let disposition = if ejected.contains(entry.id.as_str()) {
+                            EntryDisposition::Ejected
+                        } else {
+                            EntryDisposition::Requeued
+                        };
+                        (entry.id.clone(), disposition)
+                    })
+                    .collect(),
+                outbox,
+                incident: Some(incident_update),
+                now_ms: self.now_ms,
+            })
             .await?;
         if !applied {
             return Ok(());
@@ -2680,10 +2604,10 @@ impl<'a> Driver<'a> {
             for entry_id in &ejected_ids {
                 self.effect(Effect::Ejected {
                     entry_id: entry_id.clone(),
-                    reason: reason.clone(),
+                    reason: settlement.reason.clone(),
                 });
             }
-            if batch.purpose == BatchPurpose::Ordinary && !unresolved {
+            if batch.purpose == BatchPurpose::Ordinary {
                 self.size(SizingSignal::DeterministicRed).await?;
             }
         }
@@ -2815,7 +2739,6 @@ impl<'a> Driver<'a> {
             OutboxKind::Escalation => {
                 let p: EscalationPayload = payload(item)?;
                 let outcome = QueueOutcome::Escalation {
-                    terminal: p.terminal,
                     incident_ref: p.incident_ref,
                     reason: p.reason,
                     history: p.history,

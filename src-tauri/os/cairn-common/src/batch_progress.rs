@@ -196,36 +196,15 @@ pub fn parse_progress_tail(bytes: &[u8]) -> Option<ProgressFields> {
     })
 }
 
-fn metric_key(key: &str) -> Option<&str> {
-    let key = key.trim();
-    (!key.is_empty()
-        && !key.chars().any(char::is_control)
-        && key.chars().count() <= MAX_METRIC_KEY_CHARS)
-        .then_some(key)
-}
-
-pub fn validate_pinned_metrics(keys: &[String]) -> Result<Vec<String>, String> {
-    let mut pins = Vec::new();
-    for key in keys {
-        let key = metric_key(key).ok_or_else(|| format!("invalid metric key {key:?}"))?;
-        if pins.iter().any(|pin| pin == key) {
-            return Err(format!("duplicate metric key {key:?}"));
-        }
-        pins.push(key.to_owned());
-    }
-    if pins.len() > MAX_METRICS {
-        return Err(format!("at most {MAX_METRICS} metric keys can be pinned"));
-    }
-    Ok(pins)
-}
-
 fn bound_metrics(metrics: impl IntoIterator<Item = (String, f64)>) -> BTreeMap<String, f64> {
     let mut kept = BTreeMap::new();
     for (key, value) in metrics {
-        let Some(key) = metric_key(&key) else {
-            continue;
-        };
-        if !value.is_finite() {
+        let key = key.trim();
+        if key.is_empty()
+            || key.chars().any(char::is_control)
+            || key.chars().count() > MAX_METRIC_KEY_CHARS
+            || !value.is_finite()
+        {
             continue;
         }
         kept.entry(key.to_owned())

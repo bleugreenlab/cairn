@@ -18,7 +18,7 @@ use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::RenderedResource;
 use cairn_uri::OutputOwner;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// The most text a `tail=true` read carries, in bytes and in lines.
 pub(crate) const TAIL_BYTES: usize = 64 * 1024;
@@ -434,174 +434,25 @@ fn live_item_progress(owner: &OutputOwner) -> Option<cairn_common::batch_progres
         .map(|held| held.view(now_ms))
 }
 
-type ItemSeries = cairn_core::internal::runs::batches::progress::SeriesView;
-
-async fn item_chart_snapshot(
+async fn item_series(
     orch: &Orchestrator,
-    request_id: &str,
-    item: u32,
-) -> (Option<ItemSeries>, Option<Vec<String>>) {
+    owner: &OutputOwner,
+) -> Option<cairn_core::internal::runs::batches::progress::SeriesView> {
     use cairn_core_base::storage::RowExt;
-    let (progress, pins) = orch
+    let (request_id, item) = batch_item(owner)?;
+    let stored = orch
         .db
         .local
         .query_opt(
-            "SELECT progress_json, pinned_metrics_json FROM run_batch_requests WHERE request_id=?1",
+            "SELECT progress_json FROM run_batch_requests WHERE request_id=?1",
             (request_id.to_owned(),),
-            |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+            |row| row.opt_text(0),
         )
         .await
         .ok()
         .flatten()
-        .unwrap_or_default();
-    let pins = pins
-        .and_then(|json| {
-            serde_json::from_str::<std::collections::BTreeMap<u32, Vec<String>>>(&json).ok()
-        })
-        .and_then(|mut items| items.remove(&item));
-    let series = cairn_core::internal::runs::batches::progress::item_series(
-        request_id,
-        item,
-        progress.as_deref(),
-    );
-    (series, pins)
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
-enum PinEdit {
-    Toggle { key: String },
-    Replace { slot: usize, key: String },
-}
-
-pub async fn patch_pins_as_operator(
-    orch: &Orchestrator,
-    uri: &str,
-    payload: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
-    let Some(cairn_uri::CairnResource::ExecutionOutput { .. }) = cairn_uri::parse_uri(uri) else {
-        return Err("Expected an execution output URI".into());
-    };
-    let change = ChangeItem {
-        target: uri.to_owned(),
-        mode: ChangeMode::Patch,
-        payload: Some(payload),
-    };
-    let result = crate::mutations::dispatch_resource_change(
-        orch,
-        &McpCallbackRequest::default(),
-        0,
-        &change,
-        false,
-    )
-    .await
-    .map_err(|failure| failure.error)?;
-    result
-        .data
-        .ok_or_else(|| "Missing chart pin readback".into())
-}
-
-pub(crate) async fn patch_pins(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    owner: &OutputOwner,
-    payload: serde_json::Value,
-    dry_run: bool,
-) -> Result<serde_json::Value, String> {
-    use cairn_common::batch_progress::validate_pinned_metrics;
-    use cairn_core_base::storage::RowExt;
-    use std::collections::BTreeMap;
-
-    authorize(orch, request, owner).await?;
-    let (request_id, item) = batch_item(owner).ok_or("Only batch items have chart pins")?;
-    if cairn_core_base::execution_outputs::read_owner(orch.output_access(), owner, Some(0))
-        .await
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
-        return Err("No execution output is registered for this item".into());
-    }
-    let edit: PinEdit = serde_json::from_value(payload).map_err(|error| error.to_string())?;
-    let (key, slot) = match edit {
-        PinEdit::Toggle { key } => (key, None),
-        PinEdit::Replace { slot, key } => (key, Some(slot)),
-    };
-    let key = validate_pinned_metrics(&[key])?.remove(0);
-    let db = &orch.db.local;
-    for _ in 0..8 {
-        let (progress, before) = db
-            .query_opt(
-                "SELECT progress_json, pinned_metrics_json FROM run_batch_requests WHERE request_id=?1",
-                (request_id.to_owned(),),
-                |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
-            )
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or("The batch receipt is no longer available")?;
-        let series = cairn_core::internal::runs::batches::progress::item_series(
-            request_id,
-            item,
-            progress.as_deref(),
-        );
-        let mut items: BTreeMap<u32, Vec<String>> = before
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
-        let mut pins = items.remove(&item).unwrap_or_else(|| {
-            series
-                .iter()
-                .flat_map(|series| series.metrics.keys())
-                .take(2)
-                .cloned()
-                .collect()
-        });
-        let reported = series
-            .as_ref()
-            .is_some_and(|series| series.metrics.contains_key(&key));
-        let existing = pins.iter().position(|pin| pin == &key);
-        if let Some(slot) = slot {
-            if !reported || existing.is_some() {
-                return Err("Choose a reported metric that is not already pinned".into());
-            }
-            *pins
-                .get_mut(slot)
-                .ok_or("The chart pin slot no longer exists")? = key.clone();
-        } else if let Some(index) = existing {
-            pins.remove(index);
-        } else {
-            if !reported {
-                return Err("Only reported metrics can be pinned from Output".into());
-            }
-            pins.push(key.clone());
-            validate_pinned_metrics(&pins)?;
-        }
-        let uri = owner.uri();
-        if dry_run {
-            return Ok(serde_json::json!({ "uri": uri, "series": series, "pinnedMetrics": pins }));
-        }
-        items.insert(item, pins);
-        let after = serde_json::to_string(&items).map_err(|error| error.to_string())?;
-        let changed = db
-            .execute(
-                "UPDATE run_batch_requests SET pinned_metrics_json=?1 \
-                 WHERE request_id=?2 AND pinned_metrics_json IS ?3",
-                (after, request_id.to_owned(), before),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        if changed != 0 {
-            let _ = orch.services.emitter.emit(
-                "execution-output-pins-changed",
-                serde_json::json!({ "uri": uri }),
-            );
-            let (series, pins) = item_chart_snapshot(orch, request_id, item).await;
-            return Ok(serde_json::json!({ "uri": uri, "series": series, "pinnedMetrics": pins }));
-        }
-    }
-    Err("Chart pins changed concurrently; try again".into())
+        .flatten();
+    cairn_core::internal::runs::batches::progress::item_series(request_id, item, stored.as_deref())
 }
 
 pub(crate) fn with_field(body: String, key: &str, value: Option<impl Serialize>) -> String {
@@ -796,13 +647,7 @@ pub(crate) async fn produce(
             .flatten();
         let mut body = with_field(body, "progress", progress);
         if asked.series {
-            if let Some((request_id, item)) = batch_item(owner) {
-                let (series, pins) = item_chart_snapshot(orch, request_id, item).await;
-                body = with_field(body, "series", series);
-                body = with_field(body, "pinnedMetrics", Some(pins));
-            } else {
-                body = with_field(body, "series", None::<ItemSeries>);
-            }
+            body = with_field(body, "series", item_series(orch, owner).await);
         }
         return RenderedResource::line(BodyFormat::Text, body, None, None, None);
     }

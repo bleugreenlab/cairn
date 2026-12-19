@@ -4193,7 +4193,11 @@ fn continue_job_launch_locked_inner(
                 &found_run_id[..found_run_id.len().min(8)],
                 &job_id[..job_id.len().min(8)]
             );
-            retire_process_before_resume(orch, job_id, &found_run_id)?;
+            if !crate::orchestrator::lifecycle::release_and_stop_process(orch, &found_run_id) {
+                return Err(format!(
+                    "{CLOSED_RUN_PROCESS_NOT_STOPPED}: run {found_run_id} for job {job_id}; the lifetime sweep will retry"
+                ));
+            }
             None
         }
         found => found,
@@ -4227,7 +4231,7 @@ fn continue_job_launch_locked_inner(
                         &found_run_id[..found_run_id.len().min(8)]
                     );
                     restarted_for_model_change = true;
-                    retire_process_before_resume(orch, job_id, &found_run_id)?;
+                    crate::orchestrator::lifecycle::release_and_stop_process(orch, &found_run_id);
                     None
                 }
             }
@@ -6722,20 +6726,8 @@ pub enum ReuseDecision {
     Restart,
 }
 
-fn retire_process_before_resume(
-    orch: &Orchestrator,
-    job_id: &str,
-    run_id: &str,
-) -> Result<(), String> {
-    if crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id)
-        || orch.process_state.has_process(run_id) == Some(false)
-    {
-        return Ok(());
-    }
-    Err(format!(
-        "Resume deferred: run {run_id} for job {job_id} is still registered and could not be stopped"
-    ))
-}
+pub(crate) const CLOSED_RUN_PROCESS_NOT_STOPPED: &str =
+    "a process is still registered under a closed run and could not be stopped";
 
 fn run_row_is_closed(db: &Arc<LocalDb>, run_id: &str) -> Result<bool, String> {
     let status = run_db({

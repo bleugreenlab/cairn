@@ -90,8 +90,6 @@ pub struct RunPatch {
 /// identical process/env/fence/timeout/commit machinery as any other item.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned_metrics: Option<Vec<String>>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]

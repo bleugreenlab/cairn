@@ -1313,14 +1313,10 @@ fn start_leased_on(
             } else {
                 "failed"
             };
-            match finish(orch, &lease, state, Some(error)) {
-                Ok(false) if registration.is_none() => return result,
-                Ok(_) => {}
-                Err(finish_error) => {
-                    return Err(format!(
+            if let Err(finish_error) = finish(orch, &lease, state, Some(error)) {
+                return Err(format!(
                     "{error}; additionally failed to terminalize admission lease: {finish_error}"
-                ))
-                }
+                ));
             }
             if let Some(identity) = registration.as_ref() {
                 orch.process_state.stop_failed_launch(identity, &turn_id);
@@ -1420,11 +1416,7 @@ pub(super) async fn fail_launch_turn(
     }
 
     use cairn_db::stored_status::notifications as stored;
-    if cold_start {
-        let _ = stored::launch_turn_failed(conn, turn_id, reason, now).await?;
-    } else {
-        let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator).await?;
-    }
+    let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator).await?;
     let _ = cairn_db::stored_status::jobs::set_head_turn_at(
         conn,
         turn_id,
@@ -1455,12 +1447,6 @@ fn terminalize_failed_start(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     return_undelivered_attention(orch, run_id, turn_id, delivery);
-    if orch
-        .claimed_launch_run(job_id)
-        .is_some_and(|claimed| claimed != run_id)
-    {
-        return;
-    }
     let preserve_run = orch.process_state.has_process(run_id) != Some(false);
     let event = crate::orchestrator::session::turn_error_event(
         run_id,
@@ -1947,7 +1933,7 @@ fn withdraw_unlaunched(
         TurnDelivery::Unknown,
     );
     let withdrawn = settle_unlaunched_run(orch, &snapshot.run_id, &snapshot.turn_id, detail)?;
-    let _ = finish(orch, lease, "cancelled", Some(detail))?;
+    finish(orch, lease, "cancelled", Some(detail))?;
     // WHY: Re-derivation can relaunch the job, and the launch lock is not reentrant.
     drop(launch_guard);
     if withdrawn != Withdrawn::NotOurs {
@@ -2227,7 +2213,7 @@ fn finish(
     lease: &OrdinaryLease,
     state: &str,
     detail: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let db = orch.db.local.clone();
     let key = lease.launch_key().to_string();
     let owner = lease.owner()?;
@@ -2246,6 +2232,7 @@ fn finish(
             chrono::Utc::now().timestamp(),
         )
         .await
+        .map(|_| ())
         .map_err(|e| e.to_string())
     })
 }
@@ -2875,10 +2862,6 @@ mod tests {
         super::super::lifecycle::testing::assert_exact_delivery_refusal(&orch, "cold", "t", reason)
             .await;
         assert_eq!(started(&receipt_reads), 0);
-        assert_eq!(
-            text(&orch, "SELECT json_extract(detail_json, '$.reason') FROM operator_notifications WHERE kind='agent_failed' AND source_id='t'").await,
-            reason,
-        );
 
         assert!(
             orch.process_state.find_process_by_session("s").is_none(),
@@ -3040,7 +3023,6 @@ mod tests {
                 assert!(projections.load(std::sync::atomic::Ordering::SeqCst) > 0);
             }
             if replacement {
-                assert_eq!(text(&orch, "SELECT CAST(COUNT(*) AS TEXT) FROM operator_notifications WHERE kind='agent_failed'").await, "0");
                 assert_eq!(
                     orch.process_state.get_current_turn_id("cold").as_deref(),
                     Some("successor")
@@ -3908,9 +3890,7 @@ mod tests {
     async fn a_refused_start_a_hold_owns_is_recorded_held_not_failed() {
         let error =
             "Queued: not paced, the work runs on agy, which has no subscription account to pace";
-        for armed in [true, false] {
-            refused_start_leaves_a_replacement_alone(error, armed).await;
-        }
+        held_refusal_leaves_a_replacement_alone(error).await;
         for armed in [true, false] {
             let (orch, _, _) =
                 lifecycle_fixture(&format!("ordinary-held-refusal-{armed}.db")).await;
@@ -3957,7 +3937,6 @@ mod tests {
             )
             .await;
             if armed {
-                assert_eq!(text(&orch, "SELECT CAST(COUNT(*) AS TEXT) FROM operator_notifications WHERE kind='agent_failed'").await, "0");
                 assert_eq!(errors, "0");
                 assert_eq!(turn, "cancelled:launch_refused");
                 assert_eq!(run, "crashed:supply_held");
@@ -3973,20 +3952,17 @@ mod tests {
         }
     }
 
-    async fn refused_start_leaves_a_replacement_alone(error: &str, armed: bool) {
-        let (orch, _, _) =
-            lifecycle_fixture(&format!("ordinary-refusal-replaced-{armed}.db")).await;
-        if armed {
-            crate::orchestrator::wakes::arm_queue_hold(
-                &orch.db.local,
-                "j",
-                crate::orchestrator::wakes::HoldKind::Launch,
-                None,
-                1,
-            )
-            .await
-            .unwrap();
-        }
+    async fn held_refusal_leaves_a_replacement_alone(error: &str) {
+        let (orch, _, _) = lifecycle_fixture("ordinary-held-refusal-replaced.db").await;
+        crate::orchestrator::wakes::arm_queue_hold(
+            &orch.db.local,
+            "j",
+            crate::orchestrator::wakes::HoldKind::Launch,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
         orch.db.local.execute_script(
             "INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,start_mode,created_at,updated_at)
                VALUES('newer','p','i','j','s','starting','resume',5,5);
@@ -4008,7 +3984,7 @@ mod tests {
         assert_eq!(
             text(&orch, "SELECT status FROM runs WHERE id='newer'").await,
             "starting",
-            "the obsolete refusal does not settle the replacement's run"
+            "the replacement's run is not marked held"
         );
         assert_eq!(
             text(&orch, "SELECT state FROM turns WHERE id='t'").await,
@@ -4021,24 +3997,8 @@ mod tests {
                 "SELECT status || ':' || COALESCE(exit_reason, '') FROM runs WHERE id='cold'"
             )
             .await,
-            if armed {
-                "crashed:supply_held"
-            } else {
-                "crashed:session_start_failed"
-            },
-            "only the obsolete run is retired"
-        );
-        assert_eq!(
-            text(
-                &orch,
-                "SELECT CAST(COUNT(*) AS TEXT) FROM operator_notifications WHERE kind='agent_failed'"
-            )
-            .await,
-            "0"
-        );
-        assert_eq!(
-            text(&orch, "SELECT CAST(COUNT(*) AS TEXT) FROM parent_wakes").await,
-            "0"
+            "crashed:supply_held",
+            "the refused run, which owns no turn now, is"
         );
         assert_eq!(
             text(
@@ -4048,121 +4008,6 @@ mod tests {
             .await,
             "0"
         );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_terminal_admission_wakes_the_owner_once_with_the_node_and_original_error() {
-        let reason = "provider refused to start";
-        for parent in ["thread", "issue", "operator", "task"] {
-            let (orch, request, snapshot) =
-                lifecycle_fixture(&format!("ordinary-terminal-{parent}.db")).await;
-            let db = &orch.db.local;
-            db.execute_script(if parent == "thread" {
-                "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at) VALUES('parent','p','design','active','none',1,1);
-                 UPDATE issues SET parent_thread_id='parent' WHERE id='i';"
-            } else if parent == "issue" {
-                "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
-                    VALUES('parent','p',2,'Parent','active','active','none',1,1);
-                 INSERT INTO jobs(id,issue_id,project_id,uri_segment,status,created_at,updated_at)
-                    VALUES('owner','parent','p','coordinator','idle',1,1);
-                 INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at) VALUES('owner-session','owner','claude','open',1,1,1);
-                 UPDATE jobs SET current_session_id='owner-session' WHERE id='owner';
-                 UPDATE issues SET parent_issue_id='parent',parent_job_id='owner' WHERE id='i';"
-            } else if parent == "task" {
-                "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at) VALUES('parent','p','design','active','none',1,1);
-                 UPDATE issues SET parent_thread_id='parent' WHERE id='i';
-                 INSERT INTO jobs(id,issue_id,project_id,uri_segment,status,created_at,updated_at)
-                     VALUES('owner','i','p','builder','running',1,1);
-                 UPDATE jobs SET parent_job_id='owner' WHERE id='j';"
-            } else {
-                "SELECT 1;"
-            }).await.unwrap();
-            let receipt_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            crate::orchestrator::session::install_test_session_backend(Box::new(
-                RegisterThenFailBackend {
-                    reason,
-                    receipt_reads: receipt_reads.clone(),
-                },
-            ));
-            let error =
-                super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot)
-                    .unwrap_err();
-            assert_eq!(error, reason);
-            assert_eq!(started(&receipt_reads), 0);
-            super::terminalize_failed_start(
-                &orch,
-                "cold",
-                "s",
-                "j",
-                "t",
-                reason,
-                crate::orchestrator::attention_push::TurnDelivery::NeverSent,
-                None,
-                None,
-            );
-            let now = chrono::Utc::now().timestamp();
-            crate::notifications::parent_wakes::deliver_due_in(&orch, db, now + 1).await;
-            crate::notifications::parent_wakes::deliver_due_in(&orch, db, now + 2).await;
-            let messages = db
-                .query_all(
-                    "SELECT content FROM messages WHERE instr(content, ?1) > 0",
-                    (reason,),
-                    |row| row.text(0),
-                )
-                .await
-                .unwrap();
-            if parent == "task" {
-                assert!(messages.is_empty(), "{messages:?}");
-                assert_eq!(
-                    db.query_opt_i64("SELECT count(*) FROM parent_wakes WHERE source_id='t'", ())
-                        .await
-                        .unwrap(),
-                    Some(0)
-                );
-                assert_eq!(
-                    db.query_opt_i64(
-                        "SELECT count(*) FROM operator_notifications WHERE kind='agent_failed'",
-                        ()
-                    )
-                    .await
-                    .unwrap(),
-                    Some(0)
-                );
-                continue;
-            }
-            let uri = crate::messages::delivery::node_uri_for_job(db, "j")
-                .await
-                .unwrap();
-            if parent == "operator" {
-                assert!(messages.is_empty(), "{messages:?}");
-                let entries = crate::notifications::read_project(
-                    db,
-                    db,
-                    &crate::notifications::HoldRegistry::default(),
-                    "p",
-                    crate::notifications::NotificationView::All,
-                    now + 2,
-                    &Default::default(),
-                )
-                .await
-                .unwrap();
-                let failures: Vec<_> = entries
-                    .iter()
-                    .filter(|entry| entry.key == "agent_failed:t")
-                    .collect();
-                assert_eq!(failures.len(), 1, "{entries:?}");
-                assert_eq!(failures[0].source_uri, uri);
-                assert!(failures[0].summary.ends_with(reason), "{failures:?}");
-                continue;
-            }
-            assert_eq!(messages.len(), 1, "{parent}: {messages:?}");
-            assert!(messages[0].contains(&uri), "{messages:?}");
-            assert_eq!(
-                text(&orch, "SELECT state FROM parent_wakes WHERE source_id='t'").await,
-                "delivered"
-            );
-            assert_eq!(text(&orch, "SELECT CAST(COUNT(*) AS TEXT) FROM operator_notifications WHERE kind='agent_failed'").await, "0");
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -1373,39 +1373,6 @@ async fn a_refused_launch_opens_until_the_jobs_next_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unreachable_issue_parent_hands_the_original_launch_error_to_the_operator() {
-    let (db, orch) = seeded("stored-issue-launch-fallback").await;
-    db.execute_script(
-        "UPDATE issues SET parent_thread_id='t-design' WHERE id='i';
-         UPDATE threads SET status='closed' WHERE id='t-design';",
-    )
-    .await
-    .unwrap();
-    let now = chrono::Utc::now().timestamp();
-    let reason = "the launch account is unavailable";
-    let written = db
-        .write(|conn| Box::pin(async move { stored::launch_refused(conn, "j", reason, now).await }))
-        .await
-        .unwrap();
-    assert!(written.changed);
-    super::parent_wakes::deliver_due_in(&orch, &db, now + 1).await;
-    assert!(open_failures(&db).await.is_empty());
-    super::parent_wakes::deliver_due_in(
-        &orch,
-        &db,
-        now + cairn_db::stored_status::parent_wakes::FALLBACK_AFTER_SECS,
-    )
-    .await;
-    let failures = open_failures(&db).await;
-    assert_eq!(failures.len(), 1);
-    assert!(failures[0].2.contains(reason), "{failures:?}");
-    assert!(
-        failures[0].2.ends_with("its parent could not be told"),
-        "{failures:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_liveness_report_opens_with_its_cause() {
     let (db, orch) = seeded("stored-owed-unknown").await;
     let ended = crash_t1(&orch).await;

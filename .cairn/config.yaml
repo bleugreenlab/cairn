@@ -1436,7 +1436,7 @@ checks:
   # is an undeclared jj-unavailable skip.
   rust-tests:
     command: bun run test:rust {changedFiles}
-    fullCommand: CAIRN_PROPTEST_CASES=4096 bun run test:rust:full
+    fullCommand: bun run test:rust:full
     executor:
       requiredToolchains:
       - bun
@@ -1446,7 +1446,6 @@ checks:
     - linux
     - macos
     verdictEnvironment:
-    - CAIRN_PROPTEST_CASES
     - CAIRN_SYNC_TESTS_OPTIONAL
     - CAIRN_TEST_SYNC_URL
     when: review
@@ -1721,7 +1720,6 @@ checks:
     - "**/*.tsx"
     - src-tauri/**/Cargo.toml
     - src-tauri/source-audits/Cargo.lock
-    - src-tauri/verification-specs/**
     - src/lib/tauri/**
     - src/**/*.css
     - src/**/*.json
@@ -1894,10 +1892,6 @@ checks:
 # import.meta paths) and fails while one is undeclared; a read it cannot see
 # (a manifest list built in code, a build script's walk) is declared by hand.
 extraInputs:
-  rust:verification-specs:
-  - src-tauri/verification-specs/tests/**
-  - src-tauri/os/cairn-common/**
-  - src-tauri/os/cairn-uri/**
   # Fixture and contract generators compile API source outside the Bun workspace graph.
   ts:scripts:
   # Publication conflict grace and the Rust actor share one heartbeat interval.
@@ -1962,7 +1956,6 @@ extraInputs:
   - fixtures/run-admission/call.json
   ts:@cairn/ui:
   - fixtures/substrate-health-snapshot.json
-  - src-tauri/packs/core/skills/chat-views/SKILL.md
   # models.test.ts imports the golden file cairn-core's catalog test writes.
   - src-tauri/os/cairn-core/src/orchestrator/fixtures/catalog_listing.json
   rust:cairn-config:

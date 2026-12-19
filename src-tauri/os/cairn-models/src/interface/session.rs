@@ -201,13 +201,7 @@ pub struct CodexSpec {
     pub native_goal: NativeGoal,
     pub native_tools: CodexNativeTools,
     pub tool_scope: CodexToolScope,
-    pub resume_launch: Option<CodexResumeLaunch>,
     pub resume_fallback: Option<Box<dyn FnMut() -> Option<String> + Send>>,
-}
-
-pub struct CodexResumeLaunch {
-    pub deadline: std::time::Instant,
-    pub still_wanted: Box<dyn Fn() -> bool + Send>,
 }
 
 impl fmt::Debug for CodexSpec {

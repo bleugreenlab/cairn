@@ -410,18 +410,7 @@ fn path_attribute(attrs: &[Vec<Token>]) -> Option<String> {
 }
 
 fn join(dir: &str, rel: &str) -> String {
-    let windows_rooted = |path: &str| {
-        path.starts_with('\\')
-            || matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
-    };
-    if windows_rooted(rel) {
-        return rel.to_string();
-    }
-    let dir = if rel.starts_with('/') { "" } else { dir };
-    if windows_rooted(dir) {
-        return format!("{dir}/{rel}");
-    }
-    let absolute = dir.starts_with('/') || rel.starts_with('/');
+    let absolute = dir.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in dir.split('/').chain(rel.split('/')) {
         match part {

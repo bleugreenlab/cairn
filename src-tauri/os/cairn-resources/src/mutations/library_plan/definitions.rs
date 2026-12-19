@@ -309,69 +309,6 @@ fn string_array(payload: &Value, key: &str) -> Result<Option<Vec<String>>, Strin
     }
 }
 
-pub(super) fn validate_skill_group(
-    config_dir: &std::path::Path,
-    files: &BTreeMap<String, String>,
-    directory: &str,
-    candidate: &str,
-) -> Result<(), String> {
-    use cairn_core::config::{contextual_packages::*, skills, ConfigResult};
-
-    let prefix = cairn_config::project_source::tree_rel("skills/");
-    let Some(id) = directory
-        .strip_prefix(&prefix)
-        .and_then(|path| path.strip_suffix('/'))
-    else {
-        return Err("Staged skill must be in the project skills directory".into());
-    };
-    let proposed = parse_skill_markdown(candidate)?;
-    if proposed.parent.is_none() {
-        return Ok(());
-    }
-    let policy = files
-        .get(&cairn_config::project_source::tree_rel("config.yaml"))
-        .and_then(|text| cairn_config::project_settings::parse_project_settings(text).ok())
-        .and_then(|(settings, _)| settings.contextual_packages)
-        .unwrap_or_default()
-        .with_pack_ownership();
-    let selected = |id: &str, bundles: &[String]| {
-        policy.is_selected(ContextualPackageKind::Skill, id, bundles)
-    };
-    if !selected(id, &proposed.bundles) {
-        return Ok(());
-    }
-
-    let roots = cairn_config::library::LibraryRoots::workspace(config_dir);
-    let mut winners: BTreeMap<_, _> = skills::list_skills(&roots)?
-        .into_iter()
-        .filter_map(|entry| match entry {
-            ConfigResult::Ok(skill) if selected(&skill.id, &skill.bundles) => {
-                Some((skill.id, skill.parent))
-            }
-            _ => None,
-        })
-        .collect();
-    for (path, text) in files {
-        let Some(slug) = path
-            .strip_prefix(&prefix)
-            .and_then(|path| path.strip_suffix("/SKILL.md"))
-        else {
-            continue;
-        };
-        if validate_skill_name(slug).is_err() {
-            continue;
-        }
-        winners.remove(slug);
-        if let Ok(skill) = parse_skill_markdown(text) {
-            if selected(slug, &skill.bundles) {
-                winners.insert(slug.to_owned(), skill.parent);
-            }
-        }
-    }
-    winners.remove(id);
-    skills::validate_group_relationship(&winners, id, proposed.parent.as_deref())
-}
-
 fn skill(id: &str, source: Option<&str>, payload: &Value) -> Result<String, String> {
     let mut parsed = if let Some(source) = source {
         parse_skill_markdown(source)?
@@ -385,7 +322,6 @@ fn skill(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
         cairn_core::skills::ParsedSkill {
             id: id.to_string(),
             id_generated: false,
-            parent: None,
             name: cairn_core::skills::titlecase_slug(id),
             description: description.to_string(),
             prompt: payload_str(payload, "prompt", &[])
@@ -437,7 +373,6 @@ fn skill(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
         cairn_core::skills::skill_to_markdown_spec(cairn_core::skills::SkillExportDataSpec {
             slug: id,
             display_name: &parsed.name,
-            parent: parsed.parent.as_deref(),
             description: &parsed.description,
             allowed_tools: parsed.allowed_tools.as_deref(),
             bundles: &parsed.bundles,

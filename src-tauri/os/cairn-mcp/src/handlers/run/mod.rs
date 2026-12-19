@@ -1727,39 +1727,11 @@ fn reply_envelope(reply: String) -> cairn_common::read::RunBatchEnvelope {
     })
 }
 
-#[cfg(test)]
-#[tokio::test]
-async fn run_handler_refuses_pins_before_dispatching_progressless_items() {
-    use serde_json::json;
-
-    let orch = cairn_core::internal::runs::batches::testing::env().await;
-    for item in [
-        json!({"waitFor":{"duration":"1s"},"pinned_metrics":[]}),
-        json!({"code":"1","interpreter":"python","repl":"test","pinnedMetrics":[]}),
-        json!({"target":"cairn://mcp/example/tool","pinned_metrics":[]}),
-        json!({"target":"cairn://workflows/example","pinned_metrics":[]}),
-        json!({"target":"cairn://responses/example","pinned_metrics":[]}),
-        json!({"command":"true","pinned_metrics":["loss"," loss "]}),
-    ] {
-        let request = McpCallbackRequest {
-            payload: json!({"commands":[item]}),
-            ..Default::default()
-        };
-        let reply = handle_run(&orch, &request).await;
-        assert!(reply.contains("commands[0].pinned_metrics"), "{reply}");
-    }
-}
-
 fn wait_item(payload: &RunPayload) -> Option<Result<&types::WaitFor, &'static str>> {
     let item = payload
         .commands
         .iter()
         .find(|item| item.wait_for.is_some())?;
-    if item.pinned_metrics.is_some() {
-        return Some(Err(
-            "commands[0].pinned_metrics: waitFor does not report batch progress",
-        ));
-    }
     if payload.commands.len() != 1 {
         return Some(Err(
             "A waitFor item must be the only item in its run batch (it suspends the caller).",
@@ -2105,7 +2077,7 @@ async fn handle_normalized_run(
         Err(error) => return run_input_refusal(error),
     };
     let rerun::Expanded {
-        mut payload,
+        payload,
         rerun,
         adjustments: expansion,
     } = match rerun::expand(orch, request, payload).await {
@@ -2113,20 +2085,6 @@ async fn handle_normalized_run(
         Err(refusal) => return run_input_refusal(refusal),
     };
     adjustments.extend(expansion);
-    for (i, item) in payload.commands.iter_mut().enumerate() {
-        match cairn_common::run_contract::validate_run_pins(
-            item.pinned_metrics.as_deref(),
-            item.wait_for.is_some(),
-            item.repl.is_some(),
-            item.command.is_some() || item.code.is_some(),
-            item.target.as_deref(),
-        )
-        .map_err(|error| format!("commands[{i}].pinned_metrics: {error}"))
-        {
-            Ok(pins) => item.pinned_metrics = pins,
-            Err(error) => return run_input_refusal(error),
-        }
-    }
 
     if payload.commands.is_empty() {
         return run_input_refusal(
@@ -2153,19 +2111,6 @@ async fn handle_normalized_run(
         }
         None => (None, false),
     };
-
-    if page_call {
-        if let Some((i, _)) = payload
-            .commands
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.pinned_metrics.is_some())
-        {
-            return run_input_refusal(format!(
-                "commands[{i}].pinned_metrics: page calls do not report batch progress"
-            ));
-        }
-    }
 
     // WHY: asked before the waitFor and workflow arms, which durably suspend the caller; the gate
     // is `commit_posture_refusal`, shared with the write verb.

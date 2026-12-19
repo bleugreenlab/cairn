@@ -32,7 +32,7 @@ pub struct SkillFrontmatter {
     compatibility: Option<String>,
     /// Spec: metadata map for extensions (display-name, etc.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    metadata: Option<SkillMetadata>,
+    metadata: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bundles: Vec<String>,
     // Legacy fields (read but not written in spec mode):
@@ -153,7 +153,6 @@ where
 #[derive(Debug, Clone)]
 pub struct ParsedSkill {
     pub id: String,
-    pub parent: Option<String>,
     pub id_generated: bool,
     pub name: String,
     pub description: String,
@@ -185,57 +184,6 @@ pub fn validate_skill_name(name: &str) -> Result<(), String> {
         return Err(
             "Skill name must contain only lowercase letters, digits, and hyphens".to_string(),
         );
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-struct SkillMetadata {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parent: Option<serde_yaml::Value>,
-    #[serde(flatten)]
-    other: HashMap<String, String>,
-}
-
-impl<'de> Deserialize<'de> for SkillMetadata {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::{Error, MapAccess, Visitor};
-
-        struct MetadataVisitor;
-
-        impl<'de> Visitor<'de> for MetadataVisitor {
-            type Value = SkillMetadata;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a skill metadata map")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut metadata = SkillMetadata::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "parent" {
-                        if metadata.parent.is_some() {
-                            return Err(A::Error::duplicate_field("parent"));
-                        }
-                        metadata.parent = Some(map.next_value()?);
-                    } else {
-                        metadata.other.insert(key, map.next_value()?);
-                    }
-                }
-                Ok(metadata)
-            }
-        }
-
-        deserializer.deserialize_map(MetadataVisitor)
-    }
-}
-
-pub fn validate_skill_parent(id: &str, parent: Option<&str>) -> Result<(), String> {
-    if let Some(parent) = parent {
-        validate_skill_name(parent).map_err(|error| format!("Invalid metadata.parent: {error}"))?;
-        if parent == id {
-            return Err(format!("Skill {id} cannot be its own parent"));
-        }
     }
     Ok(())
 }
@@ -288,27 +236,14 @@ pub fn parse_skill_markdown(content: &str) -> Result<ParsedSkill, String> {
     };
 
     // Resolve display name: metadata.display-name > frontmatter.name (if it looks like a display name)
-    let parent = frontmatter
-        .metadata
-        .as_ref()
-        .and_then(|m| m.parent.as_ref())
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or("metadata.parent must be a string")
-                .map(str::to_owned)
-        })
-        .transpose()?;
-    validate_skill_parent(&id, parent.as_deref())?;
     let display_name = frontmatter
         .metadata
         .as_ref()
-        .and_then(|m| m.other.get("display-name").cloned())
+        .and_then(|m| m.get("display-name").cloned())
         .unwrap_or(frontmatter.name);
 
     Ok(ParsedSkill {
         id,
-        parent,
         id_generated,
         name: display_name,
         description: frontmatter.description,
@@ -364,7 +299,6 @@ pub fn skill_to_markdown(data: SkillExportData) -> String {
 
 /// Parameters for spec-compliant export with slug ID separate from display name.
 pub struct SkillExportDataSpec<'a> {
-    pub parent: Option<&'a str>,
     /// Lowercase slug (directory/id name)
     pub slug: &'a str,
     /// Display name
@@ -378,7 +312,6 @@ pub struct SkillExportDataSpec<'a> {
 /// Convert skill to spec-compliant markdown with explicit slug.
 pub fn skill_to_markdown_spec(data: SkillExportDataSpec) -> String {
     let SkillExportDataSpec {
-        parent,
         slug,
         display_name,
         description,
@@ -401,13 +334,10 @@ pub fn skill_to_markdown_spec(data: SkillExportDataSpec) -> String {
 
     let needs_display_name = display_name != slug && titlecase(slug) != display_name;
 
-    if needs_display_name || parent.is_some() {
+    if needs_display_name {
         frontmatter.push_str("metadata:\n");
         if needs_display_name {
             frontmatter.push_str(&format!("  display-name: {}\n", display_name));
-        }
-        if let Some(parent) = parent {
-            frontmatter.push_str(&format!("  parent: '{parent}'\n"));
         }
     }
 
@@ -504,35 +434,6 @@ pub fn replace_section_in_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn skill_parent_metadata_round_trips_and_requires_a_distinct_string_slug() {
-        let prefix = "---\nname: child\ndescription: A child\n";
-        let plain = parse_skill_markdown(&format!("{prefix}---\n\nBody")).unwrap();
-        assert_eq!(plain.parent, None);
-        let scalars = format!(
-            "{prefix}metadata:\n  version: 1.0\n  internal: true\n  display-name: 2.0\n  parent: guide\n---\n\nBody"
-        );
-        let parsed = parse_skill_markdown(&scalars).unwrap();
-        assert_eq!(parsed.name, "2.0");
-        assert_eq!(parsed.parent.as_deref(), Some("guide"));
-        let markdown = skill_to_markdown_spec(SkillExportDataSpec {
-            slug: "child",
-            display_name: "Child Tools",
-            parent: Some("123"),
-            description: "A child",
-            allowed_tools: None,
-            bundles: &[],
-            prompt: "Body",
-        });
-        let parsed = parse_skill_markdown(&markdown).unwrap();
-        assert_eq!(parsed.parent.as_deref(), Some("123"));
-        assert_eq!(parsed.name, "Child Tools");
-        for invalid in ["123", "null", "[parent]", "Bad-Parent", "child"] {
-            let content = format!("{prefix}metadata:\n  parent: {invalid}\n---\n\nBody");
-            assert!(parse_skill_markdown(&content).is_err(), "{invalid}");
-        }
-    }
 
     #[test]
     fn test_parse_skill_markdown_legacy() {
@@ -659,7 +560,6 @@ Do something simple.
     fn test_export_spec_compliant() {
         let tools = vec!["Read".to_string(), "Grep".to_string()];
         let markdown = skill_to_markdown_spec(SkillExportDataSpec {
-            parent: None,
             slug: "testing",
             display_name: "Testing",
             description: "A test skill",
@@ -678,7 +578,6 @@ Do something simple.
     #[test]
     fn test_export_with_display_name() {
         let markdown = skill_to_markdown_spec(SkillExportDataSpec {
-            parent: None,
             slug: "code-review",
             display_name: "Code Review Pro",
             description: "Reviews code",
@@ -798,7 +697,7 @@ Do something simple.
     #[test]
     fn every_core_pack_skill_parses_under_its_directory_name() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/core/skills");
-        let mut parsed = std::collections::BTreeMap::new();
+        let mut parsed = 0;
         for entry in std::fs::read_dir(&root).unwrap() {
             let dir = entry.unwrap().path();
             let file = dir.join("SKILL.md");
@@ -813,12 +712,8 @@ Do something simple.
                 "{}",
                 file.display()
             );
-            parsed.insert(skill.id, skill.parent);
+            parsed += 1;
         }
-        assert!(!parsed.is_empty());
-        for (id, parent) in &parsed {
-            crate::config::skills::validate_group_relationship(&parsed, id, parent.as_deref())
-                .unwrap();
-        }
+        assert!(parsed > 0);
     }
 }

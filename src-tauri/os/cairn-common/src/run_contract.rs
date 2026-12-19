@@ -252,36 +252,9 @@ impl ModelDoor {
     }
 }
 
-pub fn validate_run_pins(
-    pins: Option<&[String]>,
-    wait: bool,
-    repl: bool,
-    process: bool,
-    target: Option<&str>,
-) -> Result<Option<Vec<String>>, String> {
-    let Some(pins) = pins else {
-        return Ok(None);
-    };
-    if wait {
-        return Err("waitFor does not report batch progress".into());
-    }
-    if repl {
-        return Err("REPL items do not report batch progress".into());
-    }
-    let skill_script = match target.and_then(parse_uri) {
-        Some(CairnResource::Skill { path, .. } | CairnResource::ProjectSkill { path, .. }) => {
-            path.len() >= 2 && path[0] == "scripts"
-        }
-        _ => false,
-    };
-    if !(skill_script || process && target.is_none()) {
-        return Err(
-            "only shell commands, inline processes and skill scripts report batch progress".into(),
-        );
-    }
-    crate::batch_progress::validate_pinned_metrics(pins).map(Some)
-}
-
+/// True for an item that runs on the host and cannot suspend past the grace
+/// window: a REPL send, or a model door that keeps the host-item cap
+/// ([`ModelDoor::outlives_grace`]).
 pub fn is_host_clamped_item(repl: bool, target: Option<&str>) -> bool {
     repl || target
         .and_then(parse_uri)

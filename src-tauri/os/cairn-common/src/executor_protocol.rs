@@ -12380,10 +12380,6 @@ pub struct LearnedResourceEstimate {
 /// interactive holds. Older executors decline to hold for authorized pinned
 /// interactive compiles; the runner records the missing hold as lost and
 /// still ranks the pinned compile on freed room. Both use the existing fields.
-///
-/// The runner resolves recorded thread and task requesters to job IDs before
-/// lease placement. It fills the existing owner job field; older executors
-/// already carry that field back unchanged in executing-cell reports.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 210;
 
 #[cfg(test)]

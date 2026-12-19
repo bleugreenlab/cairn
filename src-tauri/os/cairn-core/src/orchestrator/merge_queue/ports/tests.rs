@@ -22,7 +22,6 @@ fn lane(suite: &str, selection: Option<MergeQueueSelection>, platform: Option<&s
 #[test]
 fn sealed_lanes_carry_selection_and_platform_exactly() {
     let scope = CandidateScope {
-        protected_risk: false,
         pool: Some(Pool::H),
         all_scope_barrier: false,
         lanes: vec![

@@ -123,10 +123,8 @@ pub async fn operator_messaged(
             project_id: &project_id,
             job_id,
             turn_id: None,
-            child_thread_id: Some(&child_thread_id),
-            parent_thread_id: Some(&parent_thread_id),
-            parent_issue_id: None,
-            parent_job_id: None,
+            child_thread_id: &child_thread_id,
+            parent_thread_id: &parent_thread_id,
             at,
             background: false,
             detail_json: &Sitting {
@@ -174,10 +172,8 @@ pub async fn operator_stopped(
             project_id: &project,
             job_id,
             turn_id: Some(&turn),
-            child_thread_id: Some(&child),
-            parent_thread_id: Some(&parent),
-            parent_issue_id: None,
-            parent_job_id: None,
+            child_thread_id: &child,
+            parent_thread_id: &parent,
             at,
             background: false,
             detail_json: "{}",
@@ -220,10 +216,8 @@ pub async fn operator_closed(
             project_id: &project,
             job_id: &job,
             turn_id: None,
-            child_thread_id: Some(thread_id),
-            parent_thread_id: Some(&parent),
-            parent_issue_id: None,
-            parent_job_id: None,
+            child_thread_id: thread_id,
+            parent_thread_id: &parent,
             at,
             background: false,
             detail_json: "{}",
@@ -262,10 +256,8 @@ pub(super) struct Owed<'a> {
     pub project_id: &'a str,
     pub job_id: &'a str,
     pub turn_id: Option<&'a str>,
-    pub child_thread_id: Option<&'a str>,
-    pub parent_thread_id: Option<&'a str>,
-    pub parent_issue_id: Option<&'a str>,
-    pub parent_job_id: Option<&'a str>,
+    pub child_thread_id: &'a str,
+    pub parent_thread_id: &'a str,
     pub at: i64,
     pub background: bool,
     pub detail_json: &'a str,
@@ -277,14 +269,11 @@ pub(super) async fn owe(conn: &TrackedConnection, owed: &Owed<'_>) -> DbResult<S
         .execute(
             "INSERT INTO parent_wakes(
                 kind, source_id, project_id, job_id, turn_id, child_thread_id,
-                parent_thread_id, at, background, detail_json, state, due_at, next_attempt_at,
-                parent_issue_id, parent_job_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'owed', ?11, ?11, ?12, ?13)
+                parent_thread_id, at, background, detail_json, state, due_at, next_attempt_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'owed', ?11, ?11)
              ON CONFLICT(kind, source_id) DO UPDATE SET
                 state = 'owed', due_at = excluded.due_at, next_attempt_at = excluded.due_at,
-                detail_json = excluded.detail_json, child_thread_id = excluded.child_thread_id,
-                parent_thread_id = excluded.parent_thread_id, parent_issue_id = excluded.parent_issue_id,
-                parent_job_id = excluded.parent_job_id, attempts = 0, last_error = NULL,
+                detail_json = excluded.detail_json, attempts = 0, last_error = NULL,
                 finished_at = NULL
               WHERE parent_wakes.state = 'settled'
                  OR (parent_wakes.state = 'owed' AND parent_wakes.due_at > excluded.due_at)",
@@ -299,9 +288,7 @@ pub(super) async fn owe(conn: &TrackedConnection, owed: &Owed<'_>) -> DbResult<S
                 owed.at,
                 i64::from(owed.background),
                 owed.detail_json,
-                owed.due_at,
-                owed.parent_issue_id,
-                owed.parent_job_id,
+                owed.due_at
             ],
         )
         .await?;
@@ -316,9 +303,8 @@ pub(super) async fn handed_to(conn: &TrackedConnection, owed: &Owed<'_>) -> DbRe
     conn.execute(
         "INSERT INTO parent_wakes(
             kind, source_id, project_id, job_id, turn_id, child_thread_id,
-            parent_thread_id, at, background, detail_json, state, due_at, next_attempt_at,
-                parent_issue_id, parent_job_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'owed', ?11, ?11, ?12, ?13)
+            parent_thread_id, at, background, detail_json, state, due_at, next_attempt_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'owed', ?11, ?11)
          ON CONFLICT(kind, source_id) DO UPDATE SET
             child_thread_id = excluded.child_thread_id,
             parent_thread_id = excluded.parent_thread_id,
@@ -335,9 +321,7 @@ pub(super) async fn handed_to(conn: &TrackedConnection, owed: &Owed<'_>) -> DbRe
             owed.at,
             i64::from(owed.background),
             owed.detail_json,
-            owed.due_at,
-            owed.parent_issue_id,
-            owed.parent_job_id,
+            owed.due_at
         ],
     )
     .await?;
@@ -416,10 +400,8 @@ pub struct DueWake {
     pub project_id: String,
     pub job_id: String,
     pub turn_id: Option<String>,
-    pub child_thread_id: Option<String>,
-    pub parent_thread_id: Option<String>,
-    pub parent_issue_id: Option<String>,
-    pub parent_job_id: Option<String>,
+    pub child_thread_id: String,
+    pub parent_thread_id: String,
     pub detail_json: String,
     pub due_at: i64,
     pub attempts: i64,
@@ -447,7 +429,7 @@ pub async fn claim_due(conn: &TrackedConnection, now: i64) -> DbResult<Vec<DueWa
             "UPDATE parent_wakes SET next_attempt_at = ?1 + ?2
               WHERE state = 'owed' AND next_attempt_at <= ?1
              RETURNING kind, source_id, project_id, job_id, turn_id, child_thread_id,
-                       parent_thread_id, detail_json, due_at, attempts, parent_issue_id, parent_job_id",
+                       parent_thread_id, detail_json, due_at, attempts",
             params![now, CLAIM_SECS],
         )
         .await?;
@@ -459,10 +441,8 @@ pub async fn claim_due(conn: &TrackedConnection, now: i64) -> DbResult<Vec<DueWa
             project_id: row.text(2)?,
             job_id: row.text(3)?,
             turn_id: row.opt_text(4)?,
-            child_thread_id: row.opt_text(5)?,
-            parent_thread_id: row.opt_text(6)?,
-            parent_issue_id: row.opt_text(10)?,
-            parent_job_id: row.opt_text(11)?,
+            child_thread_id: row.text(5)?,
+            parent_thread_id: row.text(6)?,
             detail_json: row.text(7)?,
             due_at: row.i64(8)?,
             attempts: row.i64(9)?,

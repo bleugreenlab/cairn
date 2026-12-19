@@ -107,7 +107,6 @@ pub(super) async fn apply_skill_create(
     }
 
     let skill = FileSkill {
-        parent: None,
         id: name.to_string(),
         name: cairn_core::skills::titlecase_slug(name),
         description: description.to_string(),

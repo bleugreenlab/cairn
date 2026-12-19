@@ -73,6 +73,8 @@ pub struct VerifiedPrecondition {
 }
 
 text_enum!(
+    /// The rule-based risk tier recorded at check-in. A high-risk head runs
+    /// alone. Model scores are judgment's ledger, never this column.
     RiskTier {
         Ordinary => "ordinary",
         High => "high",
@@ -223,7 +225,6 @@ text_enum!(
     EntryDisposition {
         Landed => "landed",
         Ejected => "ejected",
-        Escalated => "escalated",
         /// Back to the queue with its priority and check-in time unchanged.
         Requeued => "queued",
     }
@@ -233,7 +234,7 @@ impl EntryDisposition {
     fn state(self) -> EntryState {
         match self {
             Self::Landed => EntryState::Landed,
-            Self::Ejected | Self::Escalated => EntryState::Ejected,
+            Self::Ejected => EntryState::Ejected,
             Self::Requeued => EntryState::Queued,
         }
     }
@@ -464,7 +465,6 @@ fn map_batch(row: &turso::Row) -> DbResult<QueueBatch> {
 /// The outbox kind that tells the harness an entry's ejection is confirmed and
 /// opens its fix. A transition may owe one only for an entry it ejects.
 pub const CONFIRMED_EJECTION: &str = "confirmed_ejection";
-pub const ESCALATION: &str = "escalation";
 
 /// The outbox kind that owes the cancellation of a batch's open lanes.
 pub const ABORT_BATCH: &str = "abort_batch";
@@ -1341,14 +1341,6 @@ pub async fn create_batch(db: &LocalDb, batch: &NewBatch) -> DbResult<BatchAssem
 /// Apply a fenced transition, with its member dispositions, event and outbox
 /// items, in one transaction.
 pub async fn transition_batch(db: &LocalDb, transition: &BatchTransition) -> DbResult<Fenced> {
-    transition_batch_with_cap(db, transition, None).await
-}
-
-pub async fn transition_batch_with_cap(
-    db: &LocalDb,
-    transition: &BatchTransition,
-    batch_cap: Option<i64>,
-) -> DbResult<Fenced> {
     let transition = transition.clone();
     db.write(move |conn| {
         let t = transition.clone();
@@ -1414,22 +1406,6 @@ pub async fn transition_batch_with_cap(
                 settling.push((entry, *disposition));
             }
             for (entry, disposition) in &settling {
-                if *disposition == EntryDisposition::Escalated
-                    && (batch.purpose != BatchPurpose::Ordinary
-                        || t.to != BatchState::Aborted
-                        || !t.incident.as_ref().is_some_and(|update| {
-                            update.escalate && update.attach.contains(&entry.id)
-                        })
-                        || !t
-                            .outbox
-                            .iter()
-                            .any(|item| item.kind == ESCALATION && item.subject_id == entry.id))
-                {
-                    return Ok(Fenced::Refused(format!(
-                        "{} needs an aborted ordinary batch, an escalated incident and a notice",
-                        entry.id
-                    )));
-                }
                 if *disposition != EntryDisposition::Ejected {
                     continue;
                 }
@@ -1546,9 +1522,6 @@ pub async fn transition_batch_with_cap(
                     t.now_ms,
                 )
                 .await?;
-            }
-            if let Some(cap) = batch_cap {
-                set_batch_cap_conn(conn, &batch.project_id, cap, t.now_ms).await?;
             }
             for item in &t.outbox {
                 enqueue_outbox_conn(conn, &batch.project_id, item, t.now_ms).await?;
@@ -1931,21 +1904,7 @@ pub async fn batch_cap(db: &LocalDb, project_id: &str) -> DbResult<Option<i64>> 
 }
 
 pub async fn set_batch_cap(db: &LocalDb, project_id: &str, cap: i64, now_ms: i64) -> DbResult<()> {
-    let project_id = project_id.to_owned();
-    db.write(move |conn| {
-        let project_id = project_id.clone();
-        Box::pin(async move { set_batch_cap_conn(conn, &project_id, cap, now_ms).await })
-    })
-    .await
-}
-
-async fn set_batch_cap_conn(
-    conn: &TrackedConnection,
-    project_id: &str,
-    cap: i64,
-    now_ms: i64,
-) -> DbResult<()> {
-    conn.execute(
+    db.execute(
         "INSERT INTO merge_queue_project_state (project_id, batch_cap, updated_ms) \
          VALUES (?1, ?2, ?3) ON CONFLICT(project_id) DO UPDATE SET \
          batch_cap = excluded.batch_cap, updated_ms = excluded.updated_ms",
@@ -2120,22 +2079,19 @@ pub async fn eject_queued(
     .await
 }
 
-pub const PROTECTED_RISK_REASON: &str = "protected verification boundary";
-
+/// Record the scope a queued entry's head classified to (a
+/// `CandidateScope`'s JSON). False when the entry is unknown or not queued.
 pub async fn set_entry_scope(
     db: &LocalDb,
     entry_id: &str,
     scope_json: &str,
-    protected_risk: bool,
     now_ms: i64,
 ) -> DbResult<bool> {
     let changed = db
         .execute(
-            "UPDATE merge_queue_entries SET scope_json = ?1, updated_ms = ?2, \
-             risk_reason = CASE WHEN ?4 = 1 AND risk_tier = 'ordinary' THEN ?5 ELSE risk_reason END, \
-             risk_tier = CASE WHEN ?4 = 1 THEN 'high' ELSE risk_tier END \
+            "UPDATE merge_queue_entries SET scope_json = ?1, updated_ms = ?2 \
              WHERE id = ?3 AND state = 'queued'",
-            vec![text(scope_json), Value::Integer(now_ms), text(entry_id), Value::Integer(i64::from(protected_risk)), text(PROTECTED_RISK_REASON)],
+            vec![text(scope_json), Value::Integer(now_ms), text(entry_id)],
         )
         .await?;
     Ok(changed == 1)
@@ -2523,32 +2479,6 @@ mod tests {
             incident: None,
             now_ms: 20,
         }
-    }
-
-    #[tokio::test]
-    async fn scope_risk_is_persisted_without_lowering_existing_risk() {
-        let db = db().await;
-        let id = inserted(&db, entry("i1", "h1", 1)).await;
-        assert!(
-            set_entry_scope(&db, &id, "{\"protectedRisk\":true}", true, 2)
-                .await
-                .unwrap()
-        );
-        let updated = get_entry(&db, &id).await.unwrap().unwrap();
-        assert_eq!(updated.risk_tier, RiskTier::High);
-        assert_eq!(updated.risk_reason.as_deref(), Some(PROTECTED_RISK_REASON));
-        assert_eq!(
-            updated.scope_json.as_deref(),
-            Some("{\"protectedRisk\":true}")
-        );
-        assert!(
-            set_entry_scope(&db, &id, "{\"protectedRisk\":false}", false, 3)
-                .await
-                .unwrap()
-        );
-        let retained = get_entry(&db, &id).await.unwrap().unwrap();
-        assert_eq!(retained.risk_tier, RiskTier::High);
-        assert_eq!(retained.risk_reason.as_deref(), Some(PROTECTED_RISK_REASON));
     }
 
     #[tokio::test]
@@ -3652,29 +3582,6 @@ mod tests {
             get_entry(&db, &a).await.unwrap().unwrap().incident_ref,
             Some(incident)
         );
-    }
-
-    #[tokio::test]
-    async fn cap_changes_only_when_the_requeue_wins_its_fence() {
-        let db = db().await;
-        let a = inserted(&db, entry("a", "ha", 1)).await;
-        let batch = created(&db, ordinary(vec![a.clone()])).await;
-        let generation = run(&db, &batch).await;
-        set_batch_cap(&db, "project", 3, 0).await.unwrap();
-        let mut abort = transition(&batch, generation - 1, BatchState::Aborted);
-        abort.entries = vec![(a, EntryDisposition::Requeued)];
-        let lost = transition_batch_with_cap(&db, &abort, Some(1))
-            .await
-            .unwrap();
-        assert!(matches!(lost, Fenced::Lost { .. }));
-        assert_eq!(batch_cap(&db, "project").await.unwrap(), Some(3));
-
-        abort.expected_generation = generation;
-        let applied = transition_batch_with_cap(&db, &abort, Some(1))
-            .await
-            .unwrap();
-        assert!(matches!(applied, Fenced::Applied { .. }));
-        assert_eq!(batch_cap(&db, "project").await.unwrap(), Some(1));
     }
 
     #[tokio::test]

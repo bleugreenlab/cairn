@@ -304,8 +304,9 @@ async fn execute_js_binding(
                     }
                 } else {
                     ProgramReadLimits {
-                        total_bytes: ProgramReadLimits::DEFAULT.target_bytes,
-                        ..ProgramReadLimits::DEFAULT
+                        max_targets: 64,
+                        target_bytes: 512 * 1024,
+                        total_bytes: 512 * 1024,
                     }
                 },
             )
@@ -368,7 +369,7 @@ async fn execute_js_binding(
         }
         Binding::Db => {
             use cairn_core::internal::resource_support::sql_values::{
-                sql_value_to_js_json, SqlRowsCut, TypedSqlRead, JS_SQL_ROW_OBJECT_BYTES,
+                sql_value_to_js_json, TypedSqlRead,
             };
             let [djs_embed::Data::String(sql)] = args.as_slice() else {
                 return Err("cairn.db(sql) requires one SQL string.".into());
@@ -384,7 +385,7 @@ async fn execute_js_binding(
                 sql: sql.clone(),
                 offset: 0,
                 limit: None,
-                max_bytes: None,
+                max_bytes: Some(512 * 1024),
             };
             let rows = orch
                 .resources()
@@ -392,18 +393,14 @@ async fn execute_js_binding(
                 .await
                 .map_err(|error| js_safe_text(error.to_string()))?;
             if let Some(cut) = rows.cut {
-                let ceiling = match cut {
-                    SqlRowsCut::RowLimit => format!("{} rows", rows.window.limit),
-                    SqlRowsCut::ByteBudget => format!("{} value bytes", rows.window.max_bytes),
-                };
-                return Err(format!("cairn.db exceeded its {ceiling} ceiling ({}); use SQL LIMIT and OFFSET to read a smaller page.", cut.as_str()));
+                return Err(format!("SQL result exceeded its {} limit; use SQL LIMIT and OFFSET to read a smaller page.", cut.as_str()));
             }
             let columns = rows.columns;
             let key_bytes = columns.iter().fold(0usize, |total, key| {
                 total.saturating_add(key.len()).saturating_add(8)
             });
-            if key_bytes.saturating_mul(rows.rows.len()) > JS_SQL_ROW_OBJECT_BYTES {
-                return Err(format!("cairn.db exceeded its {JS_SQL_ROW_OBJECT_BYTES}-byte row-object key and field ceiling; use shorter aliases or fewer rows."));
+            if key_bytes.saturating_mul(rows.rows.len()) > 256 * 1024 {
+                return Err("SQL column names exceed the cell's row-object budget; use shorter aliases or fewer rows.".into());
             }
             let distinct = columns.iter().collect::<std::collections::HashSet<_>>();
             if distinct.len() != columns.len() {
