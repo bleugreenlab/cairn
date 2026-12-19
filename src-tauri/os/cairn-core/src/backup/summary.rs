@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use cairn_config::storage::{BackupSettings, DestinationTarget, DEFAULT_DESTINATION_ID};
-use cairn_db::storage::backups::{self as records, BackupOutcome, BackupRun};
+use cairn_db::storage::backups::{self as records, BackupOutcome, BackupRun, BackupStream};
 use serde::Serialize;
 
 use super::scheduler::{next_due_ms, schedule_state};
@@ -53,6 +55,7 @@ impl From<&BackupRun> for RunSummary {
 pub struct SubjectSummary {
     pub stream: &'static str,
     pub subject: String,
+    pub label: Option<String>,
     pub last_ok: Option<RunSummary>,
     pub last: Option<RunSummary>,
     pub next_due_at: Option<i64>,
@@ -101,10 +104,19 @@ async fn subject_summaries(
     db: &cairn_core_base::storage::LocalDb,
     destination: &str,
     schedule: &BackupSettings,
-    recorded: &[(String, cairn_db::storage::backups::BackupStream, String)],
+    recorded: &[(String, BackupStream, String)],
+    jj_labels: &HashMap<String, String>,
 ) -> Result<Vec<SubjectSummary>, String> {
     let mut subjects = Vec::new();
     for (_, stream, subject) in recorded.iter().filter(|(id, _, _)| *id == destination) {
+        let label = if *stream == BackupStream::Jj {
+            let Some(label) = jj_labels.get(subject) else {
+                continue;
+            };
+            Some(label.clone())
+        } else {
+            None
+        };
         let Some(job) = jobs().into_iter().find(|job| job.stream() == *stream) else {
             continue;
         };
@@ -131,6 +143,7 @@ async fn subject_summaries(
         subjects.push(SubjectSummary {
             stream: stream.as_str(),
             subject: subject.clone(),
+            label,
             last_ok: last_ok.as_ref().map(RunSummary::from),
             last: last.as_ref().map(RunSummary::from),
             next_due_at: next_due_ms(
@@ -215,10 +228,21 @@ pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
     let recorded = records::subjects(&db)
         .await
         .map_err(|error| error.to_string())?;
+    let jj_labels = super::jj_job::project_subjects(&db, &orch.config_dir)
+        .await?
+        .into_iter()
+        .map(|subject| (subject.id, subject.label))
+        .collect();
     let mut destinations = Vec::new();
     for destination in &configured {
-        let subjects =
-            subject_summaries(&db, &destination.id, &destination.schedule, &recorded).await?;
+        let subjects = subject_summaries(
+            &db,
+            &destination.id,
+            &destination.schedule,
+            &recorded,
+            &jj_labels,
+        )
+        .await?;
         let problem = if allowed {
             problem(&subjects)
         } else {
@@ -241,7 +265,7 @@ pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
             .map(|summary| summary.subjects.clone())
             .unwrap_or_default(),
         (None, Some(id)) => {
-            subject_summaries(&db, id, &BackupSettings::default(), &recorded).await?
+            subject_summaries(&db, id, &BackupSettings::default(), &recorded, &jj_labels).await?
         }
         (None, None) => Vec::new(),
     };

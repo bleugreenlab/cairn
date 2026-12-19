@@ -423,20 +423,21 @@ pub(crate) async fn project_subjects(
 ) -> Result<Vec<Subject>, String> {
     let rows = db
         .query_all(
-            "SELECT id, key, repo_path FROM projects WHERE repo_path != '' ORDER BY key",
+            "SELECT id, key, repo_path, hidden FROM projects WHERE repo_path != '' ORDER BY key",
             (),
-            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)? != 0)),
         )
         .await
         .map_err(|error| error.to_string())?;
     Ok(rows
         .into_iter()
-        .filter(|(_, _, repo)| {
-            cairn_core_base::jj::project_store_dir(home, Path::new(repo))
-                .join(".jj")
-                .is_dir()
+        .filter(|(_, _, repo, hidden)| {
+            let repo = Path::new(repo);
+            let store = cairn_core_base::jj::project_store_dir(home, repo);
+            store.join(".jj").is_dir()
+                && (!hidden || (repo.is_dir() && StoreLayout::resolve(&store).is_ok()))
         })
-        .map(|(id, key, _)| Subject { id, label: key })
+        .map(|(id, key, _, _)| Subject { id, label: key })
         .collect())
 }
 
@@ -456,6 +457,12 @@ impl JjJob {
             Ok(layout) => layout,
             Err(error) => return failed("store", error),
         };
+        if !repo.is_dir() {
+            return failed(
+                "project",
+                format!("repository directory is missing: {}", repo.display()),
+            );
+        }
         let layout_for = layout.clone();
         let generation = tokio::task::spawn_blocking(move || generation(&layout_for))
             .await

@@ -1123,6 +1123,157 @@ async fn a_retargeted_destination_never_skips_onto_a_target_without_its_snapshot
 }
 
 #[tokio::test]
+async fn retired_jj_failures_stay_in_history_but_not_active_health() {
+    use cairn_db::storage::backups as runs;
+
+    let (orch, root) = booted_orchestrator().await;
+    let folder = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let default = folder_destination("default", folder.path());
+    let retired_only = folder_destination("retired-only", other.path());
+    destination::write_marker(&folder_path(&default), &default.id).unwrap();
+    let destinations = vec![default.clone(), retired_only];
+    save_destinations(&root, destinations.clone());
+    let db = &orch.db.local;
+    for (id, key, hidden, repo_exists, target_exists) in [
+        ("p1", "retired", 1_i64, true, false),
+        ("p2", "active", 0, true, false),
+        ("p3", "hidden-healthy", 1, true, true),
+        ("p4", "hidden-missing", 1, false, true),
+        ("p5", "visible-missing", 0, false, true),
+    ] {
+        let repo = root.join(key);
+        if repo_exists {
+            std::fs::create_dir(&repo).unwrap();
+        }
+        let store = cairn_core_base::jj::project_store_dir(&root, &repo).join(".jj/repo/store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("git_target"), "git").unwrap();
+        if target_exists {
+            std::fs::create_dir(store.join("git")).unwrap();
+        }
+        db.execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, hidden, created_at, updated_at)
+             VALUES (?1, 'default', ?2, ?2, ?3, ?4, 1, 1)",
+            (id, key, repo.to_string_lossy().into_owned(), hidden),
+        )
+        .await
+        .unwrap();
+    }
+    let subjects = jj_job::project_subjects(db, &root).await.unwrap();
+    let ids: Vec<_> = subjects.iter().map(|subject| subject.id.as_str()).collect();
+    assert_eq!(ids, ["p2", "p3", "p5"]);
+
+    let ctx = Arc::new(
+        JobContext::for_destination(
+            &orch,
+            &default,
+            &destinations,
+            orch.backups.cancel(),
+            StorageUsePurpose::BackupPass,
+            test_cause(),
+        )
+        .await
+        .unwrap(),
+    );
+    let missing = JjJob.run(&ctx, &subjects[2], None).await;
+    assert_eq!(missing.outcome, BackupOutcome::Failed);
+    assert!(missing
+        .detail
+        .unwrap()
+        .starts_with("project: repository directory is missing:"));
+
+    let db_run = runs::start_run(
+        db,
+        "default",
+        BackupStream::Db,
+        DB_SUBJECT,
+        BackupTrigger::Schedule,
+        1,
+    )
+    .await
+    .unwrap();
+    runs::finish_run(db, db_run, &runs::RunFinish::new(BackupOutcome::Ok), 2)
+        .await
+        .unwrap();
+    let active = run_pass(
+        &ctx,
+        Arc::new(JjJob),
+        subjects[0].clone(),
+        BackupTrigger::Schedule,
+        None,
+    )
+    .await;
+    assert_eq!(active.outcome, BackupOutcome::Failed);
+    assert!(active
+        .detail
+        .as_deref()
+        .unwrap()
+        .starts_with("store: resolve the store's git directory:"));
+
+    let mut retired = runs::RunFinish::new(BackupOutcome::Failed);
+    retired.detail = Some("retired failure".into());
+    let newer = now_ms() + 1_000;
+    let mut retired_ids = Vec::new();
+    for destination in ["default", "retired-only"] {
+        let id = runs::start_run(
+            db,
+            destination,
+            BackupStream::Jj,
+            "p1",
+            BackupTrigger::Schedule,
+            newer,
+        )
+        .await
+        .unwrap();
+        runs::finish_run(db, id, &retired, newer).await.unwrap();
+        retired_ids.push(id);
+    }
+
+    let health = summary(&orch).await.unwrap();
+    assert_eq!(health.subjects.len(), 2);
+    let visible = health
+        .subjects
+        .iter()
+        .find(|subject| subject.subject == "p2")
+        .unwrap();
+    assert_eq!(visible.label.as_deref(), Some("active"));
+    assert_eq!(visible.last.as_ref().unwrap().detail, active.detail);
+    let database = health
+        .subjects
+        .iter()
+        .find(|subject| subject.subject == DB_SUBJECT)
+        .unwrap();
+    assert_eq!(database.label, None);
+
+    let destination = health
+        .destinations
+        .iter()
+        .find(|row| row.id == "default")
+        .unwrap();
+    assert_eq!(destination.subjects, health.subjects);
+    assert_eq!(destination.problem, active.detail);
+    let destination = health
+        .destinations
+        .iter()
+        .find(|row| row.id == "retired-only")
+        .unwrap();
+    assert!(destination.subjects.is_empty());
+    assert_eq!(destination.problem, None);
+    assert!(health.recent.iter().any(|run| run.id == retired_ids[0]));
+    for id in retired_ids {
+        let run = runs::get_run(db, id).await.unwrap().unwrap();
+        assert_eq!(run.subject, "p1");
+        assert_eq!(run.detail, retired.detail);
+    }
+
+    save_destinations(&root, vec![]);
+    let compatibility = summary(&orch).await.unwrap();
+    assert!(compatibility.destinations.is_empty());
+    assert_eq!(compatibility.subjects, health.subjects);
+}
+
+#[tokio::test]
 async fn the_compatibility_fields_describe_one_destination() {
     let (orch, root) = booted_orchestrator().await;
     let mut default = folder_destination("default", &tempfile::tempdir().unwrap().keep());
