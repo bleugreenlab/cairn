@@ -51,7 +51,8 @@ async fn fixture_with(bin: &str, config: &str) -> (MergeFixture, Arc<Scripted>) 
             "INSERT INTO issues (id, project_id, number, title, status, progress, attention, created_at, updated_at)
                VALUES ('issue-a', 'proj-1', 11, 'A', 'active', 'idle', 'none', 1, 1),
                       ('issue-b', 'proj-1', 12, 'B', 'active', 'idle', 'none', 1, 1),
-                      ('issue-c', 'proj-1', 13, 'C', 'active', 'idle', 'none', 1, 1);",
+                      ('issue-c', 'proj-1', 13, 'C', 'active', 'idle', 'none', 1, 1),
+                      ('issue-d', 'proj-1', 14, 'D', 'active', 'idle', 'none', 1, 1);",
         )
         .await
         .unwrap();
@@ -761,6 +762,274 @@ async fn red_pair(
         std::slice::from_ref(&a)
     );
     (a, b, parent, survivor, probe)
+}
+
+async fn triple_fixture(floor: u32) -> (MergeFixture, Arc<Scripted>, Vec<String>) {
+    let bin = jj_bin().expect("the live merge queue tests require jj");
+    let config = CONFIG.replace(
+        "  enabled: true\n",
+        &format!("  enabled: true\n  sizing: {{ initial: 3, floor: {floor} }}\n"),
+    );
+    let (fx, scripted) = fixture_with(&bin, &config).await;
+    let tip = base(&fx);
+    let mut members = Vec::new();
+    for (i, (issue, file)) in [
+        ("issue-a", "a.rs"),
+        ("issue-b", "b.rs"),
+        ("issue-c", "c.rs"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        members.push(check_in_on(&fx, issue, &tip, &[(file, "witness\n")], i as i64 + 1).await);
+    }
+    scripted.with(|script| {
+        script.exact_base.insert(
+            (tip.clone(), "lint".into(), "linux".into()),
+            ExactBaseEvidence::Strict {
+                observation_id: "base".into(),
+                failures: Default::default(),
+            },
+        );
+    });
+    queue::set_batch_cap(db(&fx), PROJECT, 3, 0).await.unwrap();
+    (fx, scripted, members)
+}
+
+fn triple_edits(fx: &MergeFixture, sha: &str) -> usize {
+    git_stdout(
+        fx._proj.path(),
+        &["ls-tree", "--name-only", sha, "--", "a.rs", "b.rs", "c.rs"],
+    )
+    .lines()
+    .count()
+}
+
+async fn settle_triple_candidates(fx: &MergeFixture, scripted: &Scripted) {
+    for batch in live(fx).await {
+        if batch.state != queue::BatchState::Running {
+            continue;
+        }
+        assert!(triple_edits(fx, &batch.base_sha) < 3);
+        scripted.with(|script| {
+            script.exact_base.insert(
+                (batch.base_sha.clone(), "lint".into(), "linux".into()),
+                ExactBaseEvidence::Strict {
+                    observation_id: format!("base-{}", batch.base_sha),
+                    failures: Default::default(),
+                },
+            );
+        });
+        let candidate = batch.candidate_sha.as_deref().unwrap();
+        let failed: &[&str] = if triple_edits(fx, candidate) == 3 {
+            &["triple::fails"]
+        } else {
+            &[]
+        };
+        settle(fx, scripted, &batch, failed).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn unresolved_triple_retries_with_fewer_members() {
+    let (fx, scripted, members) = triple_fixture(1).await;
+    let tip = base(&fx);
+    assert_eq!(assembled(&tick(&fx, 1_000).await), vec![members.clone()]);
+    let [parent] = live(&fx).await.try_into().unwrap();
+    let mut unresolved = false;
+    for step in 2..=16 {
+        settle_triple_candidates(&fx, &scripted).await;
+        let report = tick(&fx, step * 1_000).await;
+        assert_eq!(
+            origin_main(&fx),
+            tip,
+            "only a landing candidate may move main"
+        );
+        if report.effects.contains(&Effect::Recovery {
+            batch_id: parent.id.clone(),
+            action: "recovery:unresolved".into(),
+        }) {
+            unresolved = true;
+            let probes = queue::child_batches(db(&fx), &parent.id).await.unwrap();
+            assert_eq!(probes.len(), 4, "{probes:?}");
+            assert!(probes.iter().all(|probe| {
+                probe.purpose == queue::BatchPurpose::RecoveryProbe
+                    && probe.state_reason.as_deref() == Some("probe:green")
+            }));
+        }
+        for effect in report.effects {
+            if let Effect::Assembled {
+                batch_id,
+                members: retry,
+            } = effect
+            {
+                assert!(unresolved);
+                let cap = queue::batch_cap(db(&fx), PROJECT).await.unwrap().unwrap();
+                assert!(
+                    retry.len() < members.len(),
+                    "parent {} retried as {batch_id} with {retry:?} at cap {cap}",
+                    parent.id,
+                );
+                assert_eq!(cap, 1);
+                drain_split_triple(&fx, &scripted, &members, &batch_id, step).await;
+                return;
+            }
+        }
+    }
+    panic!("no retry after unresolved recovery: {unresolved}");
+}
+
+async fn drain_split_triple(
+    fx: &MergeFixture,
+    scripted: &Scripted,
+    members: &[String],
+    first_retry: &str,
+    step: i64,
+) {
+    let original_tip = origin_main(fx);
+    let mut main = original_tip.clone();
+    let mut landed_retry = false;
+    let mut red_after_landing = false;
+    for step in step + 1..=step + 20 {
+        settle_triple_candidates(fx, scripted).await;
+        for effect in tick(fx, step * 1_000).await.effects {
+            match effect {
+                Effect::Landed {
+                    batch_id,
+                    landed_sha,
+                } => {
+                    let batch = queue::get_batch(db(fx), &batch_id).await.unwrap().unwrap();
+                    assert_ne!(batch.purpose, queue::BatchPurpose::RecoveryProbe);
+                    assert_eq!(batch.base_sha, main);
+                    assert_eq!(batch.candidate_sha.as_deref(), Some(landed_sha.as_str()));
+                    assert!(triple_edits(fx, &landed_sha) < 3);
+                    landed_retry |= batch_id == first_retry;
+                    main = landed_sha;
+                }
+                Effect::Red { batch_id } => {
+                    let batch = queue::get_batch(db(fx), &batch_id).await.unwrap().unwrap();
+                    assert_ne!(batch.base_sha, original_tip);
+                    assert_eq!(triple_edits(fx, batch.candidate_sha.as_deref().unwrap()), 3);
+                    red_after_landing = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(origin_main(fx), main);
+        let mut finished = 0;
+        for id in members {
+            match entry(fx, id).await.state {
+                queue::EntryState::Landed => finished += 1,
+                queue::EntryState::Ejected => {
+                    assert!(red_after_landing);
+                    let witness = ejected_at(scripted, id).expect("a confirmed code failure");
+                    assert_eq!(triple_edits(fx, &witness), 2);
+                    finished += 1;
+                }
+                _ => {}
+            }
+        }
+        if finished == members.len() {
+            assert!(landed_retry, "the smaller retry never landed");
+            assert!(live(fx).await.is_empty());
+            return;
+        }
+    }
+    panic!("the split triple did not leave the queue");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn unresolved_triple_at_the_floor_escalates_without_readmission() {
+    let (fx, scripted, members) = triple_fixture(3).await;
+    let tip = base(&fx);
+    let extra = check_in_on(&fx, "issue-d", &tip, &[("d.rs", "extra\n")], 4).await;
+    queue::set_batch_cap(db(&fx), PROJECT, 4, 0).await.unwrap();
+    let mut initial = members.clone();
+    initial.push(extra.clone());
+    assert_eq!(assembled(&tick(&fx, 1_000).await), vec![initial]);
+    let mut retried = false;
+    for step in 2..=24 {
+        for batch in live(&fx).await {
+            if batch.state == queue::BatchState::Running
+                && queue::batch_members(db(&fx), &batch.id).await.unwrap() != [extra.clone()]
+            {
+                let candidate = batch.candidate_sha.as_deref().unwrap();
+                let failed: &[&str] = if triple_edits(&fx, candidate) == 3 {
+                    &["triple::fails"]
+                } else {
+                    &[]
+                };
+                settle(&fx, &scripted, &batch, failed).await;
+            }
+        }
+        let report = tick(&fx, step * 1_000).await;
+        for retry in assembled(&report) {
+            if retry == members && !retried {
+                retried = true;
+                assert_eq!(queue::batch_cap(db(&fx), PROJECT).await.unwrap(), Some(3));
+            } else {
+                assert_eq!(retry, vec![extra.clone()], "the failed triple retried");
+            }
+        }
+        assert_eq!(origin_main(&fx), tip);
+    }
+    assert!(retried);
+    let outcomes = scripted.outcomes();
+    for id in members {
+        assert!(outcomes.iter().any(|(subject, outcome)| {
+            subject == &id
+                && matches!(
+                    outcome,
+                    QueueOutcome::Escalation {
+                        terminal: false,
+                        ..
+                    }
+                )
+        }));
+        let row = entry(&fx, &id).await;
+        assert_eq!(row.state, queue::EntryState::Ejected);
+        assert!(row.incident_ref.is_some());
+        assert!(outcomes.iter().any(|(subject, outcome)| {
+            subject == &id
+                && matches!(
+                    outcome,
+                    QueueOutcome::Escalation { terminal: true, incident_ref, reason, history }
+                        if incident_ref == &row.incident_ref
+                            && reason.contains("floor")
+                            && reason.contains('3')
+                            && !history.is_empty()
+                )
+        }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn refused_green_publication_does_not_grow_the_cap() {
+    let bin = jj_bin().expect("the live merge queue tests require jj");
+    let (fx, scripted) = fixture(&bin).await;
+    let tip = base(&fx);
+    let id = check_in(&fx, "issue-a", &[("a.rs", "a\n")]).await;
+    queue::set_batch_cap(db(&fx), PROJECT, 1, 0).await.unwrap();
+    tick(&fx, 1_000).await;
+    let [batch] = live(&fx).await.try_into().unwrap();
+    settle(&fx, &scripted, &batch, &[]).await;
+    let changed = head_on(&fx, &tip, &[("a.rs", "changed\n")]);
+    db(&fx)
+        .execute(
+            "UPDATE merge_queue_entries SET head_sha = ?1 WHERE id = ?2",
+            params![changed, id],
+        )
+        .await
+        .unwrap();
+    assert!(tick(&fx, 2_000).await.effects.contains(&Effect::Published {
+        batch_id: batch.id,
+        outcome: "refused".into(),
+    }));
+    assert_eq!(origin_main(&fx), tip);
+    assert_eq!(queue::batch_cap(db(&fx), PROJECT).await.unwrap(), Some(1));
 }
 
 fn ejected_at(scripted: &Scripted, entry_id: &str) -> Option<String> {

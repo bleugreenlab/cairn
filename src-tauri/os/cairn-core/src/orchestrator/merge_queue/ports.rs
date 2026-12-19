@@ -153,6 +153,7 @@ pub enum QueueOutcome {
     /// The queue stopped repairing and asks a person.
     #[serde(rename_all = "camelCase")]
     Escalation {
+        terminal: bool,
         incident_ref: Option<String>,
         reason: String,
         history: Vec<String>,
@@ -170,8 +171,17 @@ impl QueueOutcome {
                 landed_sha,
                 ..
             } => format!("ejected:{}:{landed_sha}", ejection.as_str()),
-            Self::Escalation { incident_ref, .. } => {
-                format!("escalated:{}", incident_ref.as_deref().unwrap_or("-"))
+            Self::Escalation {
+                incident_ref,
+                terminal,
+                ..
+            } => {
+                let incident = incident_ref.as_deref().unwrap_or("-");
+                if *terminal {
+                    format!("escalated:{incident}:terminal")
+                } else {
+                    format!("escalated:{incident}")
+                }
             }
         }
     }

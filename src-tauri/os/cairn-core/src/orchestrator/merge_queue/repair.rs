@@ -480,6 +480,7 @@ pub async fn on_queue_escalation(
     incident_ref: Option<&str>,
     why: &str,
     history: &[String],
+    terminal: bool,
 ) -> Result<(), String> {
     let (db, entry) = locate_entry(orch, entry_id).await?;
     // Only this entry's own repair is this escalation's: a replay arriving
@@ -487,9 +488,13 @@ pub async fn on_queue_escalation(
     // repair. The notice is keyed by this entry whatever happened, so a
     // replay, and the harness's own escalation of the same repair, tell the
     // filer once.
-    let fix = fixes::get(&db, entry_id)
-        .await
-        .map_err(|error| error.to_string())?;
+    let fix = if terminal {
+        None
+    } else {
+        fixes::get(&db, entry_id)
+            .await
+            .map_err(|error| error.to_string())?
+    };
     let owed = match fix {
         Some(fix) if fix.state == FixState::Open => fixes::settle(
             &db,
@@ -506,6 +511,12 @@ pub async fn on_queue_escalation(
     if let Some(fix) = owed {
         return finish_escalation(orch, &db, &fix, why, history).await;
     }
+    let key = notice_key(entry_id);
+    let key = if terminal {
+        format!("{key}:terminal")
+    } else {
+        key
+    };
     notify_filer(
         orch,
         &db,
@@ -517,7 +528,7 @@ pub async fn on_queue_escalation(
             fix: None,
             ejection: None,
         },
-        &notice_key(entry_id),
+        &key,
     )
     .await
 }

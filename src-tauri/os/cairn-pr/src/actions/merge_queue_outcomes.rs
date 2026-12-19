@@ -47,6 +47,7 @@ impl MergeQueueOutcomeSink for HarnessQueueOutcomeSink {
                     .await
                 }
                 QueueOutcome::Escalation {
+                    terminal,
                     incident_ref,
                     reason,
                     history,
@@ -57,6 +58,7 @@ impl MergeQueueOutcomeSink for HarnessQueueOutcomeSink {
                         incident_ref.as_deref(),
                         &reason,
                         &history,
+                        terminal,
                     )
                     .await
                 }
@@ -462,6 +464,7 @@ mod tests {
                 &orch,
                 &entry,
                 QueueOutcome::Escalation {
+                    terminal: false,
                     incident_ref: Some("inc".into()),
                     reason: "the breaker tripped".into(),
                     history: vec!["round 1 ejected".into()],

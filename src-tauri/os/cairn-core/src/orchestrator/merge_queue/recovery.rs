@@ -180,6 +180,7 @@ pub struct Ejection {
 /// holds requeued into `wait`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settlement {
+    pub unresolved_interaction: bool,
     pub ejected: Vec<Ejection>,
     pub wait: Option<EntryWait>,
     /// The base a `base_red` wait holds the requeued entries off.
@@ -300,6 +301,7 @@ impl<'a> Judge<'a> {
             self.risk(entry, RiskVerdict::NonTraining(why));
         }
         self.out.push(RecoveryAction::Settle(Settlement {
+            unresolved_interaction: false,
             ejected: Vec::new(),
             wait,
             wait_base: None,
@@ -368,6 +370,7 @@ impl<'a> Judge<'a> {
             });
         }
         self.out.push(RecoveryAction::Settle(Settlement {
+            unresolved_interaction: false,
             ejected,
             wait: None,
             wait_base: None,
@@ -570,12 +573,20 @@ impl<'a> Judge<'a> {
             history,
             breaker: false,
         });
-        self.release(
-            &all,
-            "recovery:unresolved",
-            None,
-            NonTrainingReason::Unattributed,
-        )
+        for entry in &all {
+            self.risk(
+                entry,
+                RiskVerdict::NonTraining(NonTrainingReason::Unattributed),
+            );
+        }
+        self.out.push(RecoveryAction::Settle(Settlement {
+            unresolved_interaction: true,
+            ejected: Vec::new(),
+            wait: None,
+            wait_base: None,
+            reason: "recovery:unresolved".into(),
+        }));
+        self.out
     }
 
     /// A red pair: each member alone decides whether one is the culprit or
@@ -866,6 +877,7 @@ pub fn step(view: &RecoveryView, policy: &RecoveryPolicy) -> Vec<RecoveryAction>
             );
         }
         judge.out.push(RecoveryAction::Settle(Settlement {
+            unresolved_interaction: false,
             ejected: Vec::new(),
             wait: Some(EntryWait::BaseRed),
             wait_base: Some(view.base_sha.clone()),
