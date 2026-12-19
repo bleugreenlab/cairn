@@ -1006,6 +1006,7 @@ pub(crate) fn config(
         account_id: None,
         output_schema: None,
         prompt_profile: Default::default(),
+        prepared_turn: None,
         is_ephemeral_call: ephemeral,
         held_at_gate: false,
     }

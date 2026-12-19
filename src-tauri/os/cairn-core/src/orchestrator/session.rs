@@ -3231,13 +3231,13 @@ pub(crate) fn cleanup_prompt_file(residence: &Path, run_id: &str) {
 /// Callers are responsible for creating run/job/chat/event records with the correct
 /// session_id BEFORE calling this function.
 #[allow(clippy::too_many_arguments)]
-pub fn start_agent_session(
+pub(crate) fn start_agent_session(
     orch: &Orchestrator,
     run_id: &str,
     prompt: &str,
     session_start: SessionStart,
     model: Option<Model>,
-    _initial_user_message: Option<&str>,
+    prepared_turn: Option<crate::backends::PreparedTurnReceiver>,
     agent_config: Option<&crate::models::AgentConfig>,
     _output_schema: Option<&crate::models::OutputSchemaInfo>,
     // When true, the session's output is constrained to `_output_schema`'s
@@ -3975,6 +3975,7 @@ pub fn start_agent_session(
 
     let session_config = SessionConfig {
         run_id: run_id.to_string(),
+        prepared_turn,
         working_dir: process_residence,
         project_id,
         project_key,

@@ -346,6 +346,7 @@ fn config_with(
         account_id: None,
         output_schema,
         prompt_profile: Default::default(),
+        prepared_turn: None,
         is_ephemeral_call: false,
         held_at_gate: false,
     }

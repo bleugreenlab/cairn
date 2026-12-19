@@ -1,0 +1,17 @@
+[package]
+name = "cairn-export-project"
+version.workspace = true
+edition = "2021"
+license = "BUSL-1.1"
+description = "Offline Cairn project history exporter"
+
+[[bin]]
+name = "export_project"
+path = "src/main.rs"
+
+[dependencies]
+cairn-build-id = { path = "../cairn-build-id" }
+cairn-core-base = { path = "../cairn-core-base" }
+cairn-mcp = { path = "../cairn-mcp" }
+log = "0.4"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

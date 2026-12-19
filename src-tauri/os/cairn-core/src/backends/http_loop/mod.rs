@@ -18,12 +18,14 @@ use persist::{
 use tools::execute_tool_call;
 
 use crate::agent_process::completion::OwnedTurnOutcome;
-use crate::agent_process::process::{RunHandle, SessionControl};
+use crate::agent_process::process::{
+    AgentProcessState, ProcessIdentity, RunHandle, SessionControl,
+};
 use crate::agent_process::stream::TokenCounts;
 use crate::backends::run_state::{
     resolve_run_db, run_backend_db, run_job_id, set_session_backend_id, transition_run_to_live,
 };
-use crate::backends::{SessionConfig, SessionStart};
+use crate::backends::{PreparedTurnReceiver, SessionConfig, SessionStart};
 use crate::callback::dispatch_types::DispatchOutput;
 use crate::models::{ContextTokenEventSnapshot, ContextTokenState};
 use crate::orchestrator::lifecycle::apply_owned_turn_outcome;
@@ -163,7 +165,7 @@ impl SessionControl for HttpTurnControl {
 }
 
 pub(in crate::backends) fn start_session<A>(
-    config: SessionConfig,
+    mut config: SessionConfig,
     orch: &Orchestrator,
     adapter: A,
 ) -> Result<(), String>
@@ -238,18 +240,37 @@ where
             model: handle.model.clone(),
         });
         handle.owns_turn_loop = true;
-        if let Err(error) = orch
-            .process_state
-            .register_process(config.run_id.clone(), handle)
-        {
-            log::warn!("Failed to register {backend_name} run handle: {error}");
-        }
+        orch.process_state
+            .register_process(config.run_id.clone(), handle)?;
     }
 
+    let identity = orch
+        .process_state
+        .capture_process_identity(&config.run_id)
+        .ok_or_else(|| format!("{backend_name} run handle disappeared before startup"))?;
+    let prepared_turn = config.prepared_turn.take();
     let orch_clone = orch.clone();
     let run_id = config.run_id.clone();
     let error_session_id = session_id.clone();
     std::thread::spawn(move || {
+        // WHY: Admission owns failure cleanup until it publishes the anchored turn.
+        let turn_id = match prepared_turn {
+            Some(prepared_turn) => {
+                let Some(turn_id) =
+                    await_prepared_turn(&orch_clone.process_state, &identity, prepared_turn)
+                else {
+                    return;
+                };
+                Some(turn_id)
+            }
+            None if orch_clone
+                .process_state
+                .is_process_identity_current(&identity) =>
+            {
+                None
+            }
+            None => return,
+        };
         drive_http_turn(
             &orch_clone,
             &run_id,
@@ -262,7 +283,7 @@ where
                     config,
                     connection,
                     session_id,
-                    None,
+                    turn_id,
                     cancel,
                     system_prompt,
                     adapter,
@@ -272,6 +293,16 @@ where
     });
 
     Ok(())
+}
+
+fn await_prepared_turn(
+    state: &AgentProcessState,
+    identity: &ProcessIdentity,
+    prepared_turn: PreparedTurnReceiver,
+) -> Option<String> {
+    let owner = prepared_turn.recv().ok()?;
+    (owner.process_identity() == identity && state.is_turn_owner_current(&owner))
+        .then(|| owner.turn_id().to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -286,6 +317,9 @@ fn run_http_turn<A: WireAdapter>(
     system_prompt: String,
     mut adapter: A,
 ) -> Result<TurnExit, String> {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(TurnExit::Cancelled);
+    }
     if let Err(error) = adapter.prepare_turn(orch, &config, &session_id, &cancel) {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(TurnExit::Cancelled);

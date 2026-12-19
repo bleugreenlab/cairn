@@ -1520,6 +1520,7 @@ mod tests {
             account_id: None,
             output_schema: None,
             prompt_profile: crate::system_prompt::PromptProfile::Authoring,
+            prepared_turn: None,
             is_ephemeral_call: false,
             held_at_gate: false,
         };
@@ -1889,6 +1890,7 @@ mod tests {
             account_id: None,
             output_schema: None,
             prompt_profile: crate::system_prompt::PromptProfile::Authoring,
+            prepared_turn: None,
             is_ephemeral_call: false,
             held_at_gate: false,
         };

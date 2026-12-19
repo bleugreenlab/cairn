@@ -126,6 +126,7 @@ fn every_binary_that_reaches_the_identity_installs_it() {
         "cairn-orch cairn-orch",
         "cairn-server cairn-server",
         "cairn-exec-bin cairn-exec",
+        "cairn-export-project export_project",
     ] {
         assert!(
             checked.iter().any(|name| name == expected),

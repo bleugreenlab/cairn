@@ -634,3 +634,51 @@ fn live_context_occupancy_counts_every_prompt_part() {
     );
     assert_eq!(state.used_tokens, 40 + 128 + 64 + 25);
 }
+
+#[test]
+fn prepared_http_dispatch_requires_the_published_turn_owner() {
+    use crate::agent_process::process::{AgentProcessState, RunHandle};
+    use std::sync::Mutex;
+
+    let state = AgentProcessState::default();
+    let register = || {
+        state
+            .register_process(
+                "run".into(),
+                RunHandle::new(
+                    Arc::new(Mutex::new(None)),
+                    Arc::new(Mutex::new(None)),
+                    None,
+                    None,
+                ),
+            )
+            .unwrap();
+        state.capture_process_identity("run").unwrap()
+    };
+
+    let identity = register();
+    let (publish, receive) = crossbeam_channel::bounded(1);
+    drop(publish);
+    assert_eq!(super::await_prepared_turn(&state, &identity, receive), None);
+
+    let owner = state.begin_turn_if_identity(&identity, "turn").unwrap();
+    let (publish, receive) = crossbeam_channel::bounded(1);
+    publish.send(owner.clone()).unwrap();
+    assert_eq!(
+        super::await_prepared_turn(&state, &identity, receive).as_deref(),
+        Some("turn")
+    );
+
+    state
+        .begin_turn_if_identity(&identity, "successor")
+        .unwrap();
+    let (publish, receive) = crossbeam_channel::bounded(1);
+    publish.send(owner).unwrap();
+    assert_eq!(super::await_prepared_turn(&state, &identity, receive), None);
+
+    let replacement = register();
+    let owner = state.begin_turn_if_identity(&replacement, "turn").unwrap();
+    let (publish, receive) = crossbeam_channel::bounded(1);
+    publish.send(owner).unwrap();
+    assert_eq!(super::await_prepared_turn(&state, &identity, receive), None);
+}

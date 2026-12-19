@@ -118,9 +118,13 @@ use cairn_models::interface::SelectedOffer;
 use cairn_models::types::catalog::{DiscoveredModel, ProviderOptionDescriptor, ServedVerb};
 pub use cairn_session::config::*;
 
+pub(crate) type PreparedTurnReceiver =
+    crossbeam_channel::Receiver<crate::agent_process::process::ProcessTurnOwner>;
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub(crate) run_id: String,
+    pub(crate) prepared_turn: Option<PreparedTurnReceiver>,
     pub(crate) working_dir: String,
     pub(crate) project_id: String,
     pub(crate) project_key: String,

@@ -436,7 +436,7 @@ pub(super) fn enqueue_or_start(
             defer_stateless_start(orch, prepared, identity_override, needs_network);
             return Ok(false);
         }
-        return start_stateless_now(orch, prepared, identity_override, &mut None);
+        return start_stateless_now(orch, prepared, identity_override);
     }
 
     let request_id = format!("ordinary-admission:{}", prepared.run_id);
@@ -636,7 +636,6 @@ fn start_stateless_now(
     orch: &Orchestrator,
     prepared: &mut PreparedJob,
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
-    registration: &mut Option<crate::agent_process::process::ProcessIdentity>,
 ) -> Result<bool, String> {
     // WHY: Cold continuation drops its guard before handing off here.
     let launch_lock = orch.job_launch_lock(&prepared.job_id);
@@ -700,20 +699,34 @@ fn start_stateless_now(
         relaunch_kept_replacement(orch, &prepared.job_id, withdrawn);
         return Ok(false);
     }
-    let started = super::start_ordinary_session_now(orch, prepared, identity_override);
-    *registration = orch
+    let (publish_turn, prepared_turn) = crossbeam_channel::bounded(1);
+    let started =
+        super::start_ordinary_session_now(orch, prepared, identity_override, prepared_turn);
+    let registration = orch
         .process_state
         .capture_process_identity(&prepared.run_id);
-    started?;
-    super::start_prepared_turn_and_publish(
-        orch,
-        &prepared.turn_id,
-        &prepared.run_id,
-        registration.as_ref().ok_or_else(|| {
-            "stateless process disappeared before prepared turn attachment".to_string()
-        })?,
-    )?;
+    let attached = started.and_then(|()| {
+        super::start_prepared_turn_and_publish(
+            orch,
+            &prepared.turn_id,
+            &prepared.run_id,
+            registration.as_ref().ok_or_else(|| {
+                "stateless process disappeared before prepared turn attachment".to_string()
+            })?,
+        )
+    });
+    let owner = match attached {
+        Ok(owner) => owner,
+        Err(error) => {
+            if let Some(identity) = registration.as_ref() {
+                orch.process_state
+                    .stop_failed_launch(identity, &prepared.turn_id);
+            }
+            return Err(error);
+        }
+    };
     super::stale_plan::confirm_delivered(orch, &prepared.turn_id, &prepared.run_id);
+    let _ = publish_turn.send(owner);
     Ok(true)
 }
 
@@ -768,14 +781,8 @@ fn defer_stateless_start(
             }
             return;
         }
-        let mut registration = None;
-        if let Err(error) =
-            start_stateless_now(&orch, &mut deferred, identity_override, &mut registration)
-        {
+        if let Err(error) = start_stateless_now(&orch, &mut deferred, identity_override) {
             log::warn!("deferred stateless launch of run {run_id} failed to start: {error}");
-            if let Some(identity) = registration.as_ref() {
-                orch.process_state.stop_failed_launch(identity, &turn_id);
-            }
             terminalize_failed_start(
                 &orch,
                 &run_id,
@@ -1837,6 +1844,7 @@ fn start_leased_inner(
         });
     let claim = orch.claim_job_launch(&snapshot.job_id, &snapshot.run_id);
     let _admitted_slot = slot.map(|slot| orch.codex_pool.admit(&snapshot.run_id, slot));
+    let (publish_turn, prepared_turn) = crossbeam_channel::bounded(1);
     let result = start_ordinary_session(
         orch,
         &snapshot.run_id,
@@ -1849,6 +1857,7 @@ fn start_leased_inner(
         identity_override,
         super::lifecycle::prepared_launch_author(snapshot.origin, snapshot.resume_json.as_deref()),
         snapshot.launch_branch.as_ref(),
+        prepared_turn,
     );
     *registration = orch
         .process_state
@@ -1862,7 +1871,7 @@ fn start_leased_inner(
                 &snapshot.turn_id,
             );
             *delivery = TurnDelivery::NeverSent;
-            super::start_prepared_turn_and_publish(
+            let owner = super::start_prepared_turn_and_publish(
                 orch,
                 &snapshot.turn_id,
                 &snapshot.run_id,
@@ -1879,6 +1888,7 @@ fn start_leased_inner(
                 &snapshot.turn_id,
             );
             transition(orch, lease, "starting", "active")?;
+            let _ = publish_turn.send(owner);
             Ok(true)
         }
         Err(error) => Err(error),

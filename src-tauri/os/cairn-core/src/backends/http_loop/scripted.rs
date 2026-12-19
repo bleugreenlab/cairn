@@ -160,6 +160,7 @@ pub(in crate::backends) fn session_config(model: &str) -> SessionConfig {
         account_id: None,
         output_schema: None,
         prompt_profile: Default::default(),
+        prepared_turn: None,
         is_ephemeral_call: false,
         held_at_gate: false,
     }

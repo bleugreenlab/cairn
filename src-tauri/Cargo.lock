@@ -1382,6 +1382,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-export-project"
+version = "0.14.6"
+dependencies = [
+ "cairn-build-id",
+ "cairn-core-base",
+ "cairn-mcp",
+ "log",
+ "tokio",
+]
+
+[[package]]
 name = "cairn-fleet"
 version = "0.14.6"
 dependencies = [

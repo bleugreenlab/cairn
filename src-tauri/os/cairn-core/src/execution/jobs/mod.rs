@@ -486,6 +486,7 @@ fn start_ordinary_session(
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
     opening_author: cairn_models::interface::session::InputAuthor,
     launch_branch: Option<&cairn_core_base::storage::PreparedLaunchBranch>,
+    prepared_turn: crate::backends::PreparedTurnReceiver,
 ) -> Result<(), String> {
     crate::orchestrator::session::start_agent_session(
         orch,
@@ -493,7 +494,7 @@ fn start_ordinary_session(
         prompt,
         session_start,
         job_model,
-        None,
+        Some(prepared_turn),
         agent_config,
         artifact_schema_info,
         false,
@@ -526,6 +527,7 @@ fn start_ordinary_session_now(
     orch: &Orchestrator,
     prepared: &PreparedJob,
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    prepared_turn: crate::backends::PreparedTurnReceiver,
 ) -> Result<(), String> {
     start_ordinary_session(
         orch,
@@ -539,6 +541,7 @@ fn start_ordinary_session_now(
         identity_override,
         lifecycle::prepared_launch_author(prepared.origin, prepared.resume_json.as_deref()),
         prepared.launch_branch.as_ref(),
+        prepared_turn,
     )
 }
 
