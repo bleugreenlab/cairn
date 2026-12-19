@@ -1664,37 +1664,118 @@ mod tests {
         );
     }
 
+    async fn workspace_project_row(db: &LocalDb) -> serde_json::Value {
+        let row = db
+            .query_opt_text(
+                "SELECT json_object(
+                    'id', id, 'key', key, 'name', name, 'repo', repo_path,
+                    'repository', repository_id, 'created', created_at, 'updated', updated_at,
+                    'hidden', hidden, 'branch', default_branch
+                 ) FROM projects WHERE is_workspace = 1",
+                (),
+            )
+            .await
+            .unwrap()
+            .expect("workspace project");
+        serde_json::from_str(&row).unwrap()
+    }
+
     #[tokio::test]
     async fn seed_workspace_project_is_visible_and_idempotent() {
         let db = migrated_db().await;
         seed_workspace_project_db(&db, &FixedClock, Path::new("/tmp/cairn-home"))
             .await
             .unwrap();
+        let original = workspace_project_row(&db).await;
+        assert_eq!(
+            original,
+            serde_json::json!({
+                "id": "workspace", "key": "ws", "name": "Workspace", "repo": "/tmp/cairn-home",
+                "repository": "workspace", "created": 1234, "updated": 1234,
+                "hidden": 0, "branch": "main"
+            })
+        );
         seed_workspace_project_db(&db, &FixedClock, Path::new("/tmp/other"))
             .await
             .unwrap();
+        assert_eq!(workspace_project_row(&db).await, original);
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM projects WHERE is_workspace = 1", ())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+    }
 
-        let (count, repo_path, hidden, is_workspace, default_branch) = db
-            .read(|conn| {
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT COUNT(*), repo_path, hidden, is_workspace, default_branch FROM projects WHERE id = 'workspace'",
-                            (),
-                        )
-                        .await?;
-                    let row = rows.next().await?.expect("workspace row");
-                    Ok((row.i64(0)?, row.text(1)?, row.i64(2)?, row.i64(3)?, row.text(4)?))
-                })
-            })
+    async fn insert_legacy_workspace_project(db: &LocalDb) {
+        db.execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, repository_id,
+                                   default_branch, created_at, updated_at, hidden, is_workspace)
+             VALUES ('workspace', 'default', 'Original Workspace', 'WS', '/tmp/original',
+                     'workspace', 'trunk', 10, 20, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn seed_workspace_project_repairs_only_the_legacy_key() {
+        let db = migrated_db().await;
+        insert_legacy_workspace_project(&db).await;
+        let mut expected = workspace_project_row(&db).await;
+        expected["key"] = serde_json::json!("ws");
+
+        for root in ["/tmp/new", "/tmp/other"] {
+            seed_workspace_project_db(&db, &FixedClock, Path::new(root))
+                .await
+                .unwrap();
+            assert_eq!(workspace_project_row(&db).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_workspace_project_refuses_a_key_owned_by_another_project() {
+        let db = migrated_db().await;
+        db.execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('other', 'default', 'Other', 'ws', '/tmp/other', 30, 40)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            seed_workspace_project_db(&db, &FixedClock, Path::new("/tmp/home"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM projects", ())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+
+        insert_legacy_workspace_project(&db).await;
+        let legacy = workspace_project_row(&db).await;
+        assert!(
+            seed_workspace_project_db(&db, &FixedClock, Path::new("/tmp/home"))
+                .await
+                .is_err()
+        );
+        assert_eq!(workspace_project_row(&db).await, legacy);
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM projects WHERE id = 'other' AND key = 'ws'
+                 AND name = 'Other' AND repo_path = '/tmp/other' AND is_workspace = 0
+                 AND created_at = 30 AND updated_at = 40",
+                (),
+            )
             .await
-            .unwrap();
-
-        assert_eq!(count, 1);
-        assert_eq!(repo_path, "/tmp/cairn-home");
-        assert_eq!(hidden, 0);
-        assert_eq!(is_workspace, 1);
-        assert_eq!(default_branch, "main");
+            .unwrap(),
+            Some(1)
+        );
     }
 
     #[tokio::test]

@@ -104,21 +104,22 @@ mod tests {
 
     async fn seeded(name: &str) -> (Arc<LocalDb>, Orchestrator) {
         let db = Arc::new(migrated_test_db(name).await);
-        db.execute(
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at, is_workspace)
-             VALUES ('workspace', 'default', 'Workspace', 'WS', '/tmp/ws', 1, 1, 1)",
-            (),
+        let root = tempfile::tempdir().unwrap().keep();
+        let services = Arc::new(TestServicesBuilder::new().build());
+        cairn_core_base::projects::crud::seed_workspace_project_db(
+            &db,
+            services.clock.as_ref(),
+            &root,
         )
         .await
         .unwrap();
-        let root = tempfile::tempdir().unwrap().keep();
         let state = Arc::new(DbState::new(
             db.clone(),
             Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
         let orch = Orchestrator::builder(
             state,
-            Arc::new(TestServicesBuilder::new().build()),
+            services,
             root,
             crate::surface_testing::surface_ports(),
         )

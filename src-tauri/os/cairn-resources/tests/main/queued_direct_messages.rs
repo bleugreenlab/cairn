@@ -190,6 +190,83 @@ async fn node_messages_append_routes_like_bare_node() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn workspace_general_accepts_a_cross_project_append_after_boot() {
+    use cairn_core_base::projects::crud::seed_workspace_project_db;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::RowExt;
+
+    for legacy in [false, true] {
+        let (temp, orch) = common::test_orchestrator().await;
+        let db = &orch.db.local;
+        if legacy {
+            db.execute(
+                "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at, is_workspace)
+                 VALUES ('workspace', 'default', 'Workspace', 'WS', ?1, 1, 1, 1)",
+                (temp.path().to_str().unwrap(),),
+            )
+            .await
+            .unwrap();
+        }
+        let services = TestServicesBuilder::new().build();
+        seed_workspace_project_db(db, services.clock.as_ref(), temp.path())
+            .await
+            .unwrap();
+        db.execute(
+            "INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
+             VALUES ('workspace-general', 'workspace', 'general', 'active', 'none', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        let sender_project = common::insert_project_with_repo(db, "proj", temp.path()).await;
+        common::seed_authenticated_thread_run(db, &sender_project, "sender", "sender-run").await;
+        let mut request = callback_request("write", Some("sender-run"));
+        request.payload = serde_json::json!({
+            "changes": [{
+                "target": "cairn://p/ws/general/messages",
+                "mode": "append",
+                "payload": {"content": "hello workspace"}
+            }]
+        });
+        let result = handle_write(&orch, &request).await;
+        let report: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert!(
+            report["applied"][0].is_object(),
+            "legacy={legacy}: {result}"
+        );
+
+        let message = db
+            .read(|conn| {
+                Box::pin(async move {
+                    let mut rows = conn
+                        .query(
+                            "SELECT m.content, m.sender_run_id, m.sender_name
+                             FROM messages m
+                             JOIN message_recipients r ON r.message_id = m.id
+                             JOIN jobs j ON j.id = r.recipient_job_id
+                             WHERE m.channel_type = 'direct' AND j.thread_id = 'workspace-general'",
+                            (),
+                        )
+                        .await?;
+                    let row = rows.next().await?.expect("message on workspace general");
+                    Ok((row.text(0)?, row.text(1)?, row.text(2)?))
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            message,
+            (
+                "hello workspace".to_string(),
+                "sender-run".to_string(),
+                "cairn://p/proj/sender".to_string(),
+            ),
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn node_messages_read_returns_directs() {
     let (_temp, orch) = common::test_orchestrator().await;
     insert_dm_recipient(&orch.db.local, "proj", "running").await;

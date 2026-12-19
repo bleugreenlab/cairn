@@ -261,13 +261,22 @@ pub async fn seed_workspace_project_db(
         let repo_path = repo_path.clone();
         Box::pin(async move {
             conn.execute(
-                "INSERT OR IGNORE INTO projects(
+                "UPDATE projects SET key = 'ws'
+                 WHERE id = 'workspace' AND is_workspace = 1 AND key = 'WS'",
+                (),
+            )
+            .await?;
+            conn.execute(
+                "INSERT INTO projects(
                     id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
                     default_branch, next_issue_number, created_at, updated_at,
                     hidden, is_workspace, config_source
                  )
-                 VALUES ('workspace', 'default', 'Workspace', 'WS', ?1, 'workspace', '', 1,
-                         'main', 1, ?2, ?3, 0, 1, 'in_tree')",
+                 SELECT 'workspace', 'default', 'Workspace', 'ws', ?1, 'workspace', '', 1,
+                        'main', 1, ?2, ?3, 0, 1, 'in_tree'
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM projects WHERE id = 'workspace' AND is_workspace = 1 AND key = 'ws'
+                 )",
                 (repo_path.as_str(), now, now),
             )
             .await?;
