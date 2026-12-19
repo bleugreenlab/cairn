@@ -158,11 +158,16 @@ impl<'a> PoolSearch<'a> {
             let mut max_mem = 0u64;
             let mut max_cores = 0u32;
 
-            for host_idx in min_host[group]..self.active.len() {
+            for (host_idx, room) in rooms
+                .iter()
+                .enumerate()
+                .take(self.active.len())
+                .skip(min_host[group])
+            {
                 let Some(need) = host_need(self.active[host_idx], rep) else {
                     continue;
                 };
-                if fits(&rooms[host_idx], need).is_err() {
+                if fits(room, need).is_err() {
                     continue;
                 }
                 eligible_hosts.push(host_idx);
@@ -328,15 +333,14 @@ impl<'a> PoolSearch<'a> {
                         Some(None) => {
                             needed_alone_hosts = needed_alone_hosts.saturating_add(count);
                         }
-                        Some(Some(cg)) => {
+                        Some(Some(cg))
                             if !present_alone_groups.contains(&cg)
-                                && !new_companion_groups.contains(&cg)
-                            {
-                                new_companion_groups.push(cg);
-                                needed_alone_hosts = needed_alone_hosts.saturating_add(1);
-                            }
+                                && !new_companion_groups.contains(&cg) =>
+                        {
+                            new_companion_groups.push(cg);
+                            needed_alone_hosts = needed_alone_hosts.saturating_add(1);
                         }
-                        None => {}
+                        Some(Some(_)) | None => {}
                     }
                 }
             }

@@ -146,6 +146,7 @@ pub use attention::{AttentionEvent, AttentionFact, AttentionFactKey};
 pub use cairn_core_base::account::AnonDeviceManager;
 
 type CallSettlementLocks = HashMap<(String, String), Arc<Mutex<()>>>;
+type MergeQueueBranchGates = HashMap<(String, String), Arc<TokioMutex<()>>>;
 
 /// Get or create `key`'s lock in a map of per-key locks, first dropping every
 /// entry nobody else references.
@@ -2069,7 +2070,7 @@ pub struct Orchestrator {
     /// Per-execution locks to serialize read-modify-write operations on snapshots.
     /// Prevents concurrent `persist_task_packet` calls from losing packets.
     execution_locks: Arc<Mutex<HashMap<String, Arc<TokioMutex<()>>>>>,
-    merge_queue_branch_gates: Arc<Mutex<HashMap<(String, String), Arc<TokioMutex<()>>>>>,
+    merge_queue_branch_gates: Arc<Mutex<MergeQueueBranchGates>>,
 
     /// Per-job locks serializing the decide-to-resume-and-launch critical
     /// section. Deciding a job is idle, inserting its run, allocating its turn,
