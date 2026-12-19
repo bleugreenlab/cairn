@@ -4320,6 +4320,10 @@ async fn render_resource_body(
             )
             .await
         }).await?,
+        resource @ (CairnResource::ThreadTools { .. } | CairnResource::ThreadTool { .. }
+        | CairnResource::NodeTools { .. } | CairnResource::NodeTool { .. }) => {
+            off_frame(|| crate::tools::read(orch, request, resource)).await?
+        }
         CairnResource::ThreadServices { project, home } => off_frame(|| async move {
             if let Some(error) = reject_query_params("thread services", &params) {
                 Err(error)

@@ -138,8 +138,9 @@ pub(crate) async fn compose_thread_seed_with_policy(
         ),
         None => String::new(),
     };
+    let tools = thread_tools_section(db, thread_id.as_deref()).await;
     let store = format!(
-        "{place}{}{}",
+        "{place}{tools}{}{}",
         thread_store_census(thread_id, now).await,
         open_questions_census(db, job_id, &coordinates.base_uri, now).await
     );
@@ -572,7 +573,8 @@ pub(crate) async fn compose_replacement_thread_seed(
     if seed_tokens(&census) + seed_tokens(&era_text) > budget / 2 {
         census = collapsed_census(&children, &coordinates.base_uri, budget / 4);
     }
-    let framing = format!("{census}{era_text}");
+    let tools = thread_tools_section(db, thread_id.as_deref()).await;
+    let framing = format!("{census}{tools}{era_text}");
     let body = if conversation_is_empty(&prefix) {
         format!("{framing}{REPLACEMENT_EMPTY_PREFIX_NOTICE}")
     } else {
@@ -1182,6 +1184,44 @@ fn degrade_to_budget(
         body,
         selected: recent.selected,
     }
+}
+
+async fn thread_tools_section(db: &LocalDb, thread_id: Option<&str>) -> String {
+    use cairn_core::tools::definition::ToolDefinition;
+    use cairn_db::scoped_tools::{self, ToolOwner};
+
+    let Some(id) = thread_id else {
+        return String::new();
+    };
+    let rows = match scoped_tools::list(db, &ToolOwner::Thread(id.to_owned())).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "Could not list tools for a thread seed");
+            return String::new();
+        }
+    };
+    let mut lines = rows.into_iter().filter_map(|row| {
+        let tool: ToolDefinition = serde_json::from_value(row.definition).ok()?;
+        let params = tool.params.keys().cloned().collect::<Vec<_>>().join(", ");
+        let executor = tool.defaults.executor.map_or_else(
+            || "automatic".to_string(),
+            |selector| one_line(&serde_json::to_string(&selector).unwrap_or_default()),
+        );
+        Some(format!(
+            "- {}({}): {}; executor: {}\n",
+            row.name,
+            one_line(&params),
+            one_line(&tool.description),
+            executor
+        ))
+    });
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    format!(
+        "## Scoped tools\n\nRead `cairn:~/tools` for definitions and invocation examples.\n\n{first}{}\n",
+        lines.collect::<String>()
+    )
 }
 
 async fn thread_store_census(thread_id: Option<String>, now: i64) -> String {
@@ -4115,6 +4155,37 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn thread_seed_discovers_current_tools_without_bodies_or_parameter_defaults() {
+        use cairn_db::scoped_tools::{self, ToolOwner};
+
+        let db = thread_fixture("thread-seed-tools.db").await;
+        let owner = ToolOwner::Thread(db.thread_id.clone());
+        let empty = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        assert!(!empty.content.contains("## Scoped tools"));
+
+        scoped_tools::create(
+            &db,
+            &owner,
+            "summarize",
+            serde_json::json!({
+                "description": "Summarize\nthe input",
+                "command": "hidden-command-body",
+                "params": {"text": {"type": "string", "default": "hidden-param-default"}},
+                "defaults": {"executor": {"name": "local-dev"}}
+            }),
+        )
+        .await
+        .unwrap();
+        let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        assert!(seed.content.contains("## Scoped tools"));
+        assert!(seed.content.contains(
+            "- summarize(text): Summarize the input; executor: {\"name\":\"local-dev\"}"
+        ));
+        assert!(!seed.content.contains("hidden-command-body"));
+        assert!(!seed.content.contains("hidden-param-default"));
     }
 
     #[tokio::test]

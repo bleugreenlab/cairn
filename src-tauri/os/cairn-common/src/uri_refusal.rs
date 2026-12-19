@@ -24,7 +24,7 @@ pub fn runner_identity() -> &'static str {
 
 /// The refusal text for `uri`, which the grammar refused for `refusal`.
 pub fn refusal_message(uri: &str, refusal: &UriRefusal) -> String {
-    message_as(uri, refusal, runner_identity())
+    cairn_uri::task_home_refusal(uri).unwrap_or_else(|| message_as(uri, refusal, runner_identity()))
 }
 
 fn message_as(uri: &str, refusal: &UriRefusal, runner: &str) -> String {
@@ -88,6 +88,13 @@ pub fn refusal_data(refusal: &UriRefusal) -> serde_json::Value {
 mod tests {
     use super::*;
     use cairn_uri::classify_uri;
+
+    #[test]
+    fn a_task_owned_tool_address_points_to_the_node_catalog() {
+        let uri = "cairn://p/cairn/42/1/builder/task/probe/tools/check";
+        let refusal = classify_uri(uri).unwrap_err();
+        assert!(refusal_message(uri, &refusal).contains("cairn://p/cairn/42/1/builder/tools/check"));
+    }
 
     #[test]
     fn the_typed_data_tells_skew_from_a_garbled_address() {

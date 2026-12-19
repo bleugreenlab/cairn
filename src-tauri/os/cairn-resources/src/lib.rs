@@ -139,6 +139,7 @@ pub(crate) mod symbols;
 pub(crate) mod tenets;
 pub(crate) mod thread_seed;
 mod threads;
+mod tools;
 mod transcript;
 pub(crate) mod usage_capacity;
 mod vcs;

@@ -3254,6 +3254,7 @@ mod tests {
                 input_hash: "original-input".into(),
             },
             process: ProcessBatchItem {
+                files: Vec::new(),
                 stop_grace_ms: None,
                 stated_admission: None,
                 header: "rust-tests".into(),

@@ -352,6 +352,7 @@ mod tests {
 
     fn item(command: &str) -> ProcessBatchItem {
         ProcessBatchItem {
+            files: Vec::new(),
             stop_grace_ms: None,
             stated_admission: None,
             header: "item".into(),

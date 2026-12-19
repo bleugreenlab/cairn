@@ -5,7 +5,7 @@ use cairn_common::authorization::{
     AuthorityAction, AuthorityAudience, AuthorityConstraint, AuthorityConstraintSet,
     AuthorityGrant, AuthorityLifetime, AuthorityPrincipal, AuthorityProvenance, AuthorityScope,
 };
-use cairn_common::executor_protocol::{ExecutorInspection, PeerFeature, PeerProtocol};
+use cairn_common::executor_protocol::ExecutorInspection;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::*;
 use cairn_common::standing_grant::{
@@ -101,7 +101,6 @@ pub(crate) struct LiveExecutor {
     pub executor_id: String,
     pub device_id: String,
     pub name: String,
-    pub peer: Option<PeerProtocol>,
     pub containment: Option<cairn_common::executor_protocol::ContainmentObservations>,
 }
 
@@ -112,21 +111,7 @@ impl LiveExecutor {
             executor_id: health.identity.executor_id.clone(),
             device_id: health.identity.device_id.clone(),
             name: inspection.name,
-            peer: inspection.protocol_version.and_then(PeerProtocol::accept),
             containment: health.advertisement.capabilities.containment,
-        }
-    }
-
-    pub(crate) fn carries_grants(&self) -> Result<(), String> {
-        match self.peer {
-            Some(peer) if peer.supports(PeerFeature::StandingGrants) => Ok(()),
-            Some(peer) => Err(format!(
-                "{}'s executor speaks protocol {peer}, which predates {} (v{}), so it would run a cited batch without the grant. It can hold grants once it updates",
-                self.name,
-                PeerFeature::StandingGrants.describe(),
-                PeerFeature::StandingGrants.since()
-            )),
-            None => Ok(()),
         }
     }
 
@@ -209,7 +194,6 @@ pub(crate) async fn freeze(
         None => crate::fleet::desktop_executor().to_string(),
     };
     let live = live_executor(orch, &executor_id)?;
-    live.carries_grants()?;
     if matches!(
         crate::authorization::fence::resolve_fence_policy(orch, Some(&agent.run_id)).await,
         Some(crate::models::Fence::Allow)
@@ -383,7 +367,6 @@ fn recheck_against(act: &GrantAct, live: &LiveExecutor, runner_device: &str) -> 
             live.name
         ));
     }
-    live.carries_grants()?;
     for reach in act
         .reach
         .iter()
@@ -688,12 +671,11 @@ mod tests {
     use super::*;
     use cairn_common::executor_protocol::{ContainmentObservations, SignedInAccount};
 
-    fn live(peer: u32, account: Result<&str, &str>) -> LiveExecutor {
+    fn live(account: Result<&str, &str>) -> LiveExecutor {
         LiveExecutor {
             executor_id: "local".into(),
             device_id: "device".into(),
             name: "local".into(),
-            peer: PeerProtocol::accept(peer),
             containment: Some(ContainmentObservations {
                 executor_build_id: "b".into(),
                 boot_generation: "g".into(),
@@ -709,10 +691,6 @@ mod tests {
         }
     }
 
-    fn current() -> u32 {
-        cairn_common::executor_protocol::EXECUTOR_PROTOCOL_VERSION
-    }
-
     fn executor() -> GrantExecutor {
         GrantExecutor {
             runner_device_id: "runner".into(),
@@ -722,7 +700,7 @@ mod tests {
     }
 
     fn github_act(account: &str) -> GrantAct {
-        let live = live(current(), Ok(account));
+        let live = live(Ok(account));
         let reach = resolve_reach(
             &live,
             &executor(),
@@ -748,7 +726,7 @@ mod tests {
 
     #[test]
     fn a_claimed_account_that_differs_from_the_observed_login_is_refused() {
-        let live = live(current(), Ok("bleugreen"));
+        let live = live(Ok("bleugreen"));
         let ask = |account: &str| ReachAsk::Tool {
             tool: "gh".into(),
             account: Some(account.into()),
@@ -773,9 +751,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unobservable_account_and_a_pre_feature_executor_are_refused() {
+    fn an_unobservable_account_is_refused() {
         let overridden = live(
-            current(),
             Err("the environment variable GH_TOKEN carries a token that overrides gh's own configuration"),
         );
         let refused = resolve_reach(
@@ -788,9 +765,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(refused.contains("GH_TOKEN"), "{refused}");
-        let older = live(PeerFeature::StandingGrants.since() - 1, Ok("bleugreen"));
-        assert!(older.carries_grants().unwrap_err().contains("predates"));
-        let mut unmeasured = live(current(), Ok("bleugreen"));
+        let mut unmeasured = live(Ok("bleugreen"));
         unmeasured.containment = None;
         assert!(unmeasured.observed_account("github").is_err());
     }
@@ -798,13 +773,13 @@ mod tests {
     #[test]
     fn the_signed_resolution_is_what_gets_minted_or_nothing_is() {
         let act = github_act("bleugreen");
-        let moved = recheck_against(&act, &live(current(), Ok("other")), "runner").unwrap_err();
+        let moved = recheck_against(&act, &live(Ok("other")), "runner").unwrap_err();
         assert!(
             moved.contains("bleugreen") && moved.contains("other"),
             "{moved}"
         );
-        assert!(recheck_against(&act, &live(current(), Ok("bleugreen")), "elsewhere").is_err());
-        recheck_against(&act, &live(current(), Ok("bleugreen")), "runner").unwrap();
+        assert!(recheck_against(&act, &live(Ok("bleugreen")), "elsewhere").is_err());
+        recheck_against(&act, &live(Ok("bleugreen")), "runner").unwrap();
 
         let (principal, appearance) = super::super::create_thread::testing::operator();
         let rows = rows_for(

@@ -531,6 +531,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("thread_moves", "threads"),
     owned("parent_headline_cursors", "threads"),
     owned("thread_services", "threads"),
+    owned("thread_tools", "threads"),
+    owned("node_tools", "jobs"),
     owned("thread_db_grants", "threads").budget(16),
     owned("service_schedules", "projects"),
     owned("buckets", "threads").budget(16),

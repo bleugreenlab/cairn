@@ -244,6 +244,15 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
                 pk: decode_db_segment("primary key", pk)?,
             });
         }
+        ["tools"] => return Ok(CairnResource::ThreadTools { project, home }),
+        ["tools", tool] => {
+            return Ok(CairnResource::ThreadTool {
+                project,
+                home,
+                tool: crate::parse::decode_tool_name(tool)?,
+            });
+        }
+        ["tools", _, _, ..] => return Err("Unknown tool address; use tools/<name>".into()),
         ["services"] | ["task", _, "services"] => {
             return Ok(CairnResource::ThreadServices { project, home });
         }

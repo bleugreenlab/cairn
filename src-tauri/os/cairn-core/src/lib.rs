@@ -64,6 +64,7 @@ pub mod tenets;
 pub mod threads;
 pub mod todos;
 pub mod token_meters;
+pub mod tools;
 pub mod turns;
 pub mod updates;
 pub mod web_providers;

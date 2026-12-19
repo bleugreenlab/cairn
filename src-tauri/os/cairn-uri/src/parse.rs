@@ -70,6 +70,24 @@ pub(crate) fn parse_item_index(segment: &str) -> Option<u32> {
     segment.parse().ok()
 }
 
+pub fn validate_tool_name(name: &str) -> Result<(), String> {
+    if (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        Ok(())
+    } else {
+        Err("Tool names must contain 1–63 lowercase ASCII letters, digits, or hyphens".into())
+    }
+}
+
+pub(crate) fn decode_tool_name(segment: &str) -> Result<String, String> {
+    let tool = crate::decode_path_segment(segment)?;
+    validate_tool_name(&tool)?;
+    Ok(tool)
+}
+
 pub fn parse_uri(uri: &str) -> Option<CairnResource> {
     let uri = uri.strip_prefix("cairn://")?;
 
@@ -1067,6 +1085,23 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 exec_seq: parse_positive_i32(exec_seq)?,
                 node_id: (*node_id).to_string(),
                 write_id: (*write_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "tools"] => {
+            Some(CairnResource::NodeTools {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "tools", tool] => {
+            Some(CairnResource::NodeTool {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                tool: decode_tool_name(tool).ok()?,
             })
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "questions"] => {

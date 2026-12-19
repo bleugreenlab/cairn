@@ -57,6 +57,7 @@ mod read_equivalent;
 mod redact;
 mod rerun;
 mod resolve;
+mod tools;
 use cairn_core::internal::runs::batches::process_env::placed_process_env;
 mod selector;
 mod tip;
@@ -1690,7 +1691,19 @@ fn normalize_run_payload(
         raw,
         cairn_common::executor_shorthand::ShorthandScope::Fleet(&names),
     )?;
-    drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
+    let scoped = payload
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|item| {
+            item.get("target")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(cairn_common::run_admission::is_scoped_tool_target)
+        });
+    if !scoped {
+        drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
+    }
     Ok((payload, adjustments))
 }
 
@@ -2113,6 +2126,19 @@ async fn handle_normalized_run(
         Err(refusal) => return run_input_refusal(refusal),
     };
     adjustments.extend(expansion);
+    if let Err(error) = tools::expand(orch, request, &mut payload, rerun.is_some()).await {
+        return run_input_refusal(error);
+    }
+    if payload
+        .commands
+        .iter()
+        .any(|item| item.scoped_tool.is_some())
+    {
+        let mut effective = serde_json::to_value(&payload).expect("run payload serializes");
+        drop_classes_that_do_not_raise(&mut effective, adjustments);
+        payload =
+            serde_json::from_value(effective).expect("admission preserves the run payload shape");
+    }
     for (i, item) in payload.commands.iter_mut().enumerate() {
         match cairn_common::run_contract::validate_run_pins(
             item.pinned_metrics.as_deref(),
@@ -2218,8 +2244,20 @@ async fn handle_normalized_run(
     };
     let inferred_tool_use = correlated.is_some();
     let request = correlated.as_ref().unwrap_or(request);
-    let expanded = rerun.as_ref().map(|_| {
-        let mut runs = serde_json::to_value(&payload).expect("run payload serializes");
+    let scoped = payload
+        .commands
+        .iter()
+        .any(|item| item.scoped_tool.is_some());
+    let expanded = (rerun.is_some() || scoped).then(|| {
+        let mut projected = payload.clone();
+        for item in &mut projected.commands {
+            if let Some(snapshot) = item.scoped_tool.take() {
+                item.command = None;
+                item.code = None;
+                item.target = Some(snapshot.uri);
+            }
+        }
+        let mut runs = serde_json::to_value(&projected).expect("run payload serializes");
         if let (Some(origin), Some(fields)) = (
             request
                 .payload
@@ -2692,7 +2730,12 @@ async fn prepare_and_run_batch(
     // agent's item, so it is not read here.
     apply_run_item_timeouts(&mut resolved);
 
-    let machine_notes: Vec<(usize, String)> = if page_call {
+    let machine_notes: Vec<(usize, String)> = if page_call
+        || payload
+            .commands
+            .iter()
+            .any(|item| item.scoped_tool.is_some())
+    {
         Vec::new()
     } else {
         let deadline =
@@ -2778,7 +2821,7 @@ async fn prepare_and_run_batch(
             control.request_id,
             resolved.len(),
             payload.sequential.unwrap_or(false),
-            &redacted[..redacted.len().min(100)],
+            redacted.chars().take(100).collect::<String>(),
             cwd
         );
     }
@@ -3158,6 +3201,11 @@ async fn prepare_and_run_batch(
             };
             let item_count = resolved.len();
             let batch = ResolvedRunBatch {
+                scoped_tools: payload
+                    .commands
+                    .iter()
+                    .map(|item| item.scoped_tool.clone())
+                    .collect(),
                 request: request.clone(),
                 run_context: run_context.clone(),
                 output_owners,
@@ -9914,6 +9962,7 @@ pub(crate) mod host_batch_tests {
             batch_of(orch, ("true".into(), shell(None).1.unwrap()), true).await;
         settlement.commit_msg = Some("verify".into());
         let batch = ResolvedRunBatch {
+            scoped_tools: Vec::new(),
             output_owners: Vec::new(),
             request: settlement.request.clone(),
             run_context: settlement.run_context.clone(),

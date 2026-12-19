@@ -408,6 +408,8 @@ impl CairnResource {
             | Self::ThreadDbSchema { .. }
             | Self::ThreadDbTable { .. }
             | Self::ThreadDbRow { .. }
+            | Self::ThreadTools { .. }
+            | Self::ThreadTool { .. }
             | Self::ThreadServices { .. }
             | Self::ThreadMetrics { .. }
             | Self::ThreadService { .. }
@@ -594,7 +596,9 @@ impl CairnResource {
                     task: task_name.clone(),
                 },
             },
-            Self::NodeQuestions { .. }
+            Self::NodeTools { .. }
+            | Self::NodeTool { .. }
+            | Self::NodeQuestions { .. }
             | Self::NodeQuestion { .. }
             | Self::NodePermissions { .. }
             | Self::NodePermission { .. }

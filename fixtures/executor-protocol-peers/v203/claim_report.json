@@ -1,0 +1,7 @@
+{
+  "description": "Derived from the v202 frame: v203 adds standing-grant widening on runner frames and reportable signed-in accounts to containment observations. This executor advertises no containment observations.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v203"
+  }
+}

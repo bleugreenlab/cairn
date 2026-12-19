@@ -3468,6 +3468,8 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ThreadDbTable => "cairn://p/cairn/harness/db/attempts",
         K::ThreadDbRow => "cairn://p/cairn/harness/db/attempts/1",
         K::ThreadService => "cairn://p/cairn/harness/services/tutor",
+        K::ThreadTool => "cairn://p/cairn/harness/tools/probe",
+        K::NodeTool => "cairn://p/cairn/1/1/builder/tools/probe",
         K::ThreadQuestions => "cairn://p/cairn/harness/questions",
         K::ThreadQuestion => "cairn://p/cairn/harness/questions/q-1",
         K::ThreadBuckets => "cairn://p/cairn/harness/buckets",

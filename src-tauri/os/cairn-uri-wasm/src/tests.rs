@@ -220,6 +220,8 @@ fn homes_in(resource: &CairnResource) -> Vec<cairn_uri::ThreadHome> {
         | CairnResource::ThreadDbSchema { home, .. }
         | CairnResource::ThreadDbTable { home, .. }
         | CairnResource::ThreadDbRow { home, .. }
+        | CairnResource::ThreadTools { home, .. }
+        | CairnResource::ThreadTool { home, .. }
         | CairnResource::ThreadServices { home, .. }
         | CairnResource::ThreadService { home, .. }
         | CairnResource::ThreadServiceStatus { home, .. }

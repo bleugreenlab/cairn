@@ -73,6 +73,7 @@ pub(super) async fn expand(
         }
         StoredPayload::Absent => return Err(absent_payload(&db, &source.request_id, &from).await),
     };
+    super::tools::authorize_replay(orch, request, &stored).await?;
     let grants_given = request.payload.get("grants").is_some();
     let (expanded, adjustments) = rebuild(stored, &payload, grants_given, &from)?;
     let mut probe = request.clone();

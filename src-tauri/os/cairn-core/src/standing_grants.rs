@@ -143,7 +143,6 @@ pub async fn cite(orch: &Orchestrator, run_id: &str, labels: &[String]) -> Resul
             live.name
         ));
     }
-    live.carries_grants()?;
     let mut expected_accounts = std::collections::BTreeMap::new();
     let mut observed: std::collections::BTreeMap<String, String> = Default::default();
     for row in rows

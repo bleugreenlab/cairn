@@ -37,6 +37,7 @@ mod services;
 mod specs;
 mod tasks;
 mod tenets;
+mod tools;
 mod types;
 mod vcs;
 mod workspace;
@@ -315,6 +316,10 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     publish::PROJECT_PUBLICATION_CONTRACT,
     publish::PROJECT_PUBLICATION_LEG_LOG_CONTRACT,
     services::THREAD_SERVICES_CONTRACT,
+    tools::THREAD_TOOLS_CONTRACT,
+    tools::THREAD_TOOL_CONTRACT,
+    tools::NODE_TOOLS_CONTRACT,
+    tools::NODE_TOOL_CONTRACT,
     services::THREAD_SERVICE_CONTRACT,
     services::THREAD_SERVICE_STATUS_CONTRACT,
     services::THREAD_SERVICE_LOG_CONTRACT,

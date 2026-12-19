@@ -48,7 +48,7 @@ pub async fn resolve_home_relative_resource_uri(
 
 pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] = &["diff", "rebase", "symbols", "preview"];
 
-pub const OWNER_SCOPED_HOME_SUFFIXES: &[&str] = &["buckets"];
+pub const OWNER_SCOPED_HOME_SUFFIXES: &[&str] = &["buckets", "tools"];
 
 pub const SCOPE_ANCHORED_HOME_SUFFIXES: &[&str] = &["attachments"];
 
@@ -97,4 +97,42 @@ pub fn is_home_relative_target(target: &str) -> bool {
 
 pub fn resolve_change_target_against_home(home_uri: &str, target: &str) -> Option<String> {
     crate::resource_support::home::resolve_home_relative_against(home_uri, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_home_relative_against;
+    use cairn_uri::{delegate_thread_descendant, parse_uri, ResourceKind};
+
+    #[test]
+    fn scoped_tools_resolve_against_the_task_owner() {
+        for (owner, collection, item) in [
+            (
+                "cairn://p/cairn/harness",
+                ResourceKind::ThreadTools,
+                ResourceKind::ThreadTool,
+            ),
+            (
+                "cairn://p/cairn/harness/refusals",
+                ResourceKind::ThreadTools,
+                ResourceKind::ThreadTool,
+            ),
+            (
+                "cairn://p/cairn/42/1/builder",
+                ResourceKind::NodeTools,
+                ResourceKind::NodeTool,
+            ),
+        ] {
+            for home in [owner.to_string(), format!("{owner}/task/probe/task/inner")] {
+                for (suffix, kind) in [("tools", collection), ("tools/probe", item)] {
+                    let resolved =
+                        resolve_home_relative_against(&home, &format!("cairn:~/{suffix}")).unwrap();
+                    assert_eq!(resolved, format!("{owner}/{suffix}"));
+                    let resource =
+                        delegate_thread_descendant(parse_uri(&resolved).unwrap()).unwrap();
+                    assert_eq!(resource.kind(), kind);
+                }
+            }
+        }
+    }
 }

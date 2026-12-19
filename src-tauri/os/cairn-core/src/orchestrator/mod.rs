@@ -925,6 +925,7 @@ impl OrchestratorBuilder {
             supply_changed,
             embed_gate: Arc::new(EmbedGate::default()),
             embed_caches: Arc::new(embed::EmbedCaches::default()),
+            inference_availability: Arc::default(),
             embed_space: Arc::new(SpaceState::default()),
             semantic_search: std::sync::OnceLock::new(),
             search_records: Arc::default(),
@@ -1925,6 +1926,7 @@ pub struct Orchestrator {
     embed_gate: Arc<EmbedGate>,
     /// The selected embedding offer and search query route, kept between calls.
     embed_caches: Arc<embed::EmbedCaches>,
+    inference_availability: Arc<std::sync::Mutex<crate::backends::inference::AvailabilitySnapshot>>,
     /// What keeps the stored vectors in the selected model's space: one
     /// reconcile at a time, the switch counter, the resource sweep's count.
     /// See `embeddings::space`.
@@ -5071,6 +5073,19 @@ impl Orchestrator {
         cairn_models::types::catalog::context_window(backend, model, discovered)
     }
 
+    pub(crate) fn raw_inference_models(
+        &self,
+    ) -> Result<Vec<cairn_models::types::catalog::DiscoveredModel>, String> {
+        let catalog = self
+            .model_catalog
+            .read()
+            .map_err(|error| error.to_string())?;
+        Ok(catalog
+            .get(crate::backends::inference::INFERENCE_BACKEND_KEY)
+            .map(|entry| entry.models.clone())
+            .unwrap_or_default())
+    }
+
     fn refresh_provider_model_catalog_blocking(&self, backend_name: &str) -> ProviderModelCatalog {
         let backend = backend_for_name(Some(backend_name));
         let (mut models, error) = if let Some(account_id) =
@@ -5153,12 +5168,18 @@ impl Orchestrator {
             refreshed_at,
             error,
         };
-        if let Ok(mut catalog) = self.model_catalog.write() {
+        let published = if let Ok(mut catalog) = self.model_catalog.write() {
             catalog.insert(backend_name.to_string(), entry.clone());
-        }
+            true
+        } else {
+            false
+        };
         // The meter registry's offer index caches this catalog; this is the
         // one place a provider's catalog is stored, so it is fed here.
         crate::token_meters::set_offer_tokenizers(backend_name, &entry.models);
+        if published {
+            self.retry_workspace_embedding_for(backend_name);
+        }
         entry
     }
 
@@ -5217,7 +5238,6 @@ impl Orchestrator {
             if name == crate::backends::inference::INFERENCE_BACKEND_KEY {
                 crate::backends::inference::live_catalog(&orch, &mut catalog);
             }
-            orch.retry_workspace_embedding_for(&name);
             catalog
         })
         .await
@@ -5248,7 +5268,6 @@ impl Orchestrator {
         std::thread::spawn(move || {
             for backend in &backends {
                 orch.refresh_provider_model_catalog_blocking(backend);
-                orch.retry_workspace_embedding_for(backend);
             }
             let _ = orch.services.emitter.emit(
                 "config-changed",

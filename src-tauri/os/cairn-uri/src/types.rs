@@ -40,6 +40,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "automations",
     "pages",
     "services",
+    "tools",
     "buckets",
 ];
 
@@ -662,6 +663,15 @@ pub enum CairnResource {
         table: String,
         pk: String,
     },
+    ThreadTools {
+        project: String,
+        home: ThreadHome,
+    },
+    ThreadTool {
+        project: String,
+        home: ThreadHome,
+        tool: String,
+    },
     /// The services a thread owns: processes the runner supervises from
     /// packages the thread wrote, rather than from the repository.
     ThreadServices {
@@ -1038,6 +1048,19 @@ pub enum CairnResource {
         exec_seq: i32,
         node_id: String,
         task_name: String,
+    },
+    NodeTools {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+    },
+    NodeTool {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        tool: String,
     },
     /// User questions asked by a node job (collection).
     NodeQuestions {
@@ -1867,6 +1890,8 @@ impl CairnResource {
             Self::ThreadService { .. } => ResourceKind::ThreadService,
             Self::ThreadServiceStatus { .. } => ResourceKind::ThreadServiceStatus,
             Self::ThreadServiceLog { .. } => ResourceKind::ThreadServiceLog,
+            Self::ThreadTools { .. } => ResourceKind::ThreadTools,
+            Self::ThreadTool { .. } => ResourceKind::ThreadTool,
             Self::ThreadQuestions { .. } => ResourceKind::ThreadQuestions,
             Self::ThreadQuestion { .. } => ResourceKind::ThreadQuestion,
             Self::ThreadBuckets { .. } => ResourceKind::ThreadBuckets,
@@ -1918,6 +1943,8 @@ impl CairnResource {
             Self::TaskWrite { .. } => ResourceKind::TaskWrite,
             Self::TaskChecks { .. } => ResourceKind::TaskChecks,
             Self::TaskCheckRequests { .. } => ResourceKind::TaskCheckRequests,
+            Self::NodeTools { .. } => ResourceKind::NodeTools,
+            Self::NodeTool { .. } => ResourceKind::NodeTool,
             Self::NodeQuestions { .. } => ResourceKind::NodeQuestions,
             Self::NodeQuestion { .. } => ResourceKind::NodeQuestion,
             Self::NodePermissions { .. } => ResourceKind::NodePermissions,

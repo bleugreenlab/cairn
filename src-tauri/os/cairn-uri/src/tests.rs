@@ -2751,3 +2751,67 @@ fn settings_section_addresses_reject_non_sections() {
         assert!(crate::parse_uri(uri).is_none(), "{uri}");
     }
 }
+
+#[test]
+fn scoped_tools_round_trip_at_their_owner() {
+    for (home, collection, item) in [
+        (
+            "cairn://p/cairn/harness",
+            ResourceKind::ThreadTools,
+            ResourceKind::ThreadTool,
+        ),
+        (
+            "cairn://p/cairn/harness/refusals",
+            ResourceKind::ThreadTools,
+            ResourceKind::ThreadTool,
+        ),
+        (
+            "cairn://p/cairn/42/1/builder",
+            ResourceKind::NodeTools,
+            ResourceKind::NodeTool,
+        ),
+    ] {
+        let resolve = |suffix: &str| {
+            parse_uri(&format!("{home}/{suffix}"))
+                .and_then(|resource| delegate_thread_descendant(resource).ok())
+        };
+        for (suffix, kind, canonical, label) in [
+            ("tools", collection, "tools", " / tools"),
+            (
+                "tools/%70robe-9",
+                item,
+                "tools/probe-9",
+                " / tools / probe-9",
+            ),
+        ] {
+            let resource = resolve(suffix).unwrap();
+            assert_eq!(resource.kind(), kind);
+            let uri = format!("{home}/{canonical}");
+            assert_eq!(resource.to_uri(), uri);
+            assert_eq!(resolve(canonical).unwrap(), resource);
+            assert_eq!(resource.surface(), Surface::Read { uri });
+            assert!(resource.label(&LabelContext::default()).ends_with(label));
+        }
+
+        for invalid in ["Probe", "a_b", "%2F", "%00", "%", "é", "probe/extra", ""] {
+            assert!(
+                resolve(&format!("tools/{invalid}")).is_none(),
+                "{home}: {invalid}"
+            );
+        }
+
+        for tail in ["tools", "tools/probe"] {
+            let task_uri = format!("{home}/task/check/{tail}");
+            let refusal = if collection == ResourceKind::ThreadTools {
+                delegate_thread_descendant(parse_uri(&task_uri).unwrap()).unwrap_err()
+            } else {
+                assert!(parse_uri(&task_uri).is_none());
+                task_home_refusal(&task_uri).unwrap()
+            };
+            assert!(refusal.contains(&format!("{home}/{tail}")), "{refusal}");
+        }
+    }
+
+    assert!(validate_tool_name(&"a".repeat(63)).is_ok());
+    assert!(validate_tool_name(&"a".repeat(64)).is_err());
+}

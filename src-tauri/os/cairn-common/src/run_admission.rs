@@ -337,7 +337,27 @@ fn is_process_item(item: &Map<String, Value>) -> bool {
         || item
             .get("target")
             .and_then(Value::as_str)
-            .is_some_and(|target| target.starts_with("cairn://skills/"))
+            .is_some_and(|target| {
+                target.starts_with("cairn://skills/") || is_scoped_tool_target(target)
+            })
+}
+
+pub fn is_scoped_tool_target(target: &str) -> bool {
+    use cairn_uri::{delegate_thread_descendant, parse_uri, CairnResource};
+    let relative;
+    let target = if let Some(suffix) = cairn_uri::home_relative_suffix(target) {
+        relative = format!("cairn://p/example/1/1/node/{suffix}");
+        &relative
+    } else if let Some(suffix) = cairn_uri::project_relative_suffix(target) {
+        relative = format!("cairn://p/example/{suffix}");
+        &relative
+    } else {
+        target
+    };
+    matches!(
+        parse_uri(target).and_then(|resource| delegate_thread_descendant(resource).ok()),
+        Some(CairnResource::ThreadTool { .. } | CairnResource::NodeTool { .. })
+    )
 }
 
 /// The wire name of the class `value` names, with the spelling it arrived in.

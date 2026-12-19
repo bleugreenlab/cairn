@@ -800,6 +800,24 @@ pub fn build_task_check_requests_uri(
     )
 }
 
+pub fn build_node_tools_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
+    build_node_subresource_uri(project, number, exec_seq, node_id, "tools")
+}
+
+pub fn build_node_tool_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    tool: &str,
+) -> String {
+    format!(
+        "{}/{}",
+        build_node_tools_uri(project, number, exec_seq, node_id),
+        crate::percent::encode_component(tool)
+    )
+}
+
 fn build_node_questions_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
     build_node_subresource_uri(project, number, exec_seq, node_id, "questions")
 }
@@ -1167,6 +1185,18 @@ pub fn build_project_publication_leg_log_uri(
     )
 }
 
+pub fn build_thread_tools_uri(project: &str, home: &ThreadHome) -> String {
+    format!("{}/tools", build_thread_uri(project, home))
+}
+
+pub fn build_thread_tool_uri(project: &str, home: &ThreadHome, tool: &str) -> String {
+    format!(
+        "{}/{}",
+        build_thread_tools_uri(project, home),
+        crate::percent::encode_component(tool)
+    )
+}
+
 pub fn build_thread_services_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/services", build_thread_uri(project, home))
 }
@@ -1428,6 +1458,12 @@ impl CairnResource {
                 table,
                 pk,
             ),
+            Self::ThreadTools { project, home } => build_thread_tools_uri(project, home),
+            Self::ThreadTool {
+                project,
+                home,
+                tool,
+            } => build_thread_tool_uri(project, home, tool),
             Self::ThreadServices { project, home } => build_thread_services_uri(project, home),
             Self::ThreadMetrics { project, home } => build_thread_metrics_uri(project, home),
             Self::ThreadQuestions { project, home } => build_thread_questions_uri(project, home),
@@ -1749,6 +1785,19 @@ impl CairnResource {
                 node_id,
                 task_name,
             } => build_task_check_requests_uri(project, *number, *exec_seq, node_id, task_name),
+            Self::NodeTools {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => build_node_tools_uri(project, *number, *exec_seq, node_id),
+            Self::NodeTool {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                tool,
+            } => build_node_tool_uri(project, *number, *exec_seq, node_id, tool),
             Self::NodeQuestions {
                 project,
                 number,

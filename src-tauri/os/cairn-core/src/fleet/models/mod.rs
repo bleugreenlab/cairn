@@ -903,6 +903,12 @@ pub async fn pass(db: &LocalDb, host: &dyn Host, now: Ms) -> Result<(), String> 
     pass_locked(db, host, &mut book, now).await
 }
 
+pub(crate) async fn pass_for_orchestrator(orch: &Orchestrator, now: Ms) -> Result<(), String> {
+    pass(&orch.db.local, orch.fleet.as_ref(), now).await?;
+    crate::orchestrator::inference_catalog::observe_placement(orch).await;
+    Ok(())
+}
+
 /// Run the pass for the life of the process: whenever something wakes it (a
 /// request, a pin, a deployment report, a room refusal) and every
 /// [`PASS_INTERVAL`] otherwise.
@@ -928,7 +934,7 @@ pub fn spawn(orch: Orchestrator) {
                 _ = orch.fleet.models.wake.notified() => {}
                 _ = ticks.tick() => {}
             }
-            if let Err(error) = pass(&orch.db.local, orch.fleet.as_ref(), now_ms()).await {
+            if let Err(error) = pass_for_orchestrator(&orch, now_ms()).await {
                 log::warn!("models: a placement pass failed: {error}");
             }
         }

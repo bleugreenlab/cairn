@@ -1,8 +1,8 @@
 {
-  "description": "Derived from the v201 frame: v202 adds a preview temp directory the runner sends, so the frames an executor sends are unchanged.",
+  "description": "Derived from the v202 frame: v203 adds standing-grant widening on runner frames and reportable signed-in accounts to containment observations. This executor advertises no containment observations.",
   "frame": {
     "type": "hello",
-    "protocol_version": 202,
+    "protocol_version": 203,
     "advertisement": {
       "identity": {
         "deviceId": "d",

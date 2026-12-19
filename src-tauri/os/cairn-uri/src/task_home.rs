@@ -2,6 +2,7 @@ use crate::types::{fold_task_path, PROJECT_SCOPE, TASK_PATH_SEPARATOR};
 
 pub const TASK_ABSENT_SEGMENTS: &[&str] = &[
     "wakes", "calls", "progress", "eras", "pages", "repl", "symbols", "diff", "rebase", "preview",
+    "tools",
 ];
 
 pub fn task_absent_refusal(owner: &str, task: &str, segment: &str, rest: &str) -> Option<String> {
@@ -24,6 +25,9 @@ pub fn task_absent_refusal(owner: &str, task: &str, segment: &str, rest: &str) -
         "eras" => format!(
             "Eras summarize a thread session's compacted history, and a sub-agent task has none. \
              Your own transcript is at {task}/chat."
+        ),
+        "tools" => format!(
+            "A sub-agent task owns no tools. Use {owner}/tools{rest} (cairn:~/tools already resolves there)."
         ),
         "pages" => format!(
             "Pages belong to a thread or, as drafts, to an issue node; a sub-agent task owns none. \

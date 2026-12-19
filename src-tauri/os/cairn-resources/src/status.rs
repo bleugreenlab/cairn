@@ -123,6 +123,10 @@ fn status_source(kind: K) -> StatusSource {
         | K::ThreadQueue
         | K::ThreadDbTable
         | K::ThreadServices
+        | K::ThreadTools
+        | K::ThreadTool
+        | K::NodeTools
+        | K::NodeTool
         | K::ThreadMetrics
         | K::ThreadQuestions
         | K::ThreadBuckets

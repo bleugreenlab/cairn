@@ -1,7 +1,0 @@
-{
-  "description": "Derived from the v201 frame: v202 adds a preview temp directory the runner sends, so the frames an executor sends are unchanged.",
-  "frame": {
-    "type": "claim",
-    "entry_id": "entry-v202"
-  }
-}

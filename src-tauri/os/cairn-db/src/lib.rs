@@ -19,6 +19,7 @@ pub mod lineage;
 pub mod operator_deliveries;
 pub mod push_keys;
 pub mod relations;
+pub mod scoped_tools;
 pub mod sql;
 pub mod stored_status;
 pub mod watchdog_handover;

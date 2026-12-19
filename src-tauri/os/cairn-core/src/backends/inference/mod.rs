@@ -254,6 +254,33 @@ pub(crate) fn live_catalog(
     }
 }
 
+pub(crate) type AvailabilitySnapshot = std::collections::BTreeMap<
+    String,
+    std::collections::BTreeMap<VerbKind, cairn_models::types::catalog::ModelAvailability>,
+>;
+
+pub(crate) async fn availability_snapshot(
+    orch: &Orchestrator,
+) -> Result<AvailabilitySnapshot, String> {
+    let view = crate::fleet::models::view(orch).await?;
+    let mut models = orch.raw_inference_models()?;
+    attach_availability(&mut models, &view);
+    Ok(models
+        .into_iter()
+        .map(|mut model| {
+            for availability in model.availability_by_verb.values_mut() {
+                if let cairn_models::types::catalog::ModelAvailability::Loading {
+                    elapsed_ms, ..
+                } = availability
+                {
+                    *elapsed_ms = 0;
+                }
+            }
+            (model.id, model.availability_by_verb)
+        })
+        .collect())
+}
+
 fn attach_availability(models: &mut Vec<DiscoveredModel>, view: &crate::fleet::models::ModelsView) {
     models.retain_mut(|model| {
         model.availability_by_verb = model

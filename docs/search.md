@@ -222,6 +222,7 @@ address given.
 | Thread eras and compaction overviews | `.../NODE/eras/SEQ` | Later: an `era` kind (about 3k rows). |
 | Threads | `cairn://p/P/THREAD`, `cairn://p/P/threads` | Later: a `thread` kind for name and jurisdiction, the text that finds an owner. |
 | Buckets | `cairn://db?sql=` | Later: a `bucket` kind for bucket names. |
+| Scoped tool definitions (`thread_tools`, `node_tools`) | `cairn:~/tools` | Never indexed. Owner-scoped executable definitions can contain sensitive commands and defaults. |
 | Thread records in the application database | `cairn://db?sql=` | Never indexed separately. The file-backed thread databases are the source for thread-row search. The shared starter tables, object registry and `thread_obj_` runtime table family belong to the application database's coverage catalog. |
 | Operator run requests | `cairn://requests/ID` | Later: the report is JSON and needs a rendering. |
 | Permission asks and decisions | `.../NODE/permissions/SEG` | Later, with chat tool inputs: both are tool-input JSON. |

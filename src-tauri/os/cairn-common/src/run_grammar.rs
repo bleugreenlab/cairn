@@ -156,12 +156,21 @@ pub fn normalize_run_input_in(
             .collect();
         crate::run_admission::gather_admission(item, &prefix, &mut adjustments, &mut findings);
         normalize_keys(item, &item_keys, &prefix, &mut adjustments, &mut findings);
+        let scoped_tool = item
+            .get("target")
+            .and_then(Value::as_str)
+            .is_some_and(crate::run_admission::is_scoped_tool_target);
+        let had_admission = item.contains_key("admission");
         crate::run_admission::normalize_item_admission(
             item,
             index,
             &mut adjustments,
             &mut findings,
         );
+        if scoped_tool && had_admission {
+            item.entry("admission")
+                .or_insert_with(|| Value::Object(Map::new()));
+        }
         if item.contains_key("commands") {
             findings.push(format!("`commands[{index}].commands` cannot name a nested batch; split it into a separate run call"));
         }
@@ -202,7 +211,7 @@ pub fn normalize_run_input_in(
             );
             // An MCP tool's named arguments are the one free-form map a run
             // carries, so a quoted key there means the key it quotes.
-            if let Some(args) = payload.get_mut("args_json") {
+            if let Some(args) = payload.get_mut("args_json").filter(|_| !scoped_tool) {
                 let location = format!("{prefix}payload.args_json");
                 findings.extend(crate::adjustment::quoted_key_collisions(args, &location));
                 adjustments.extend(crate::adjustment::unquote_keys(args, &location));
@@ -230,6 +239,12 @@ pub fn normalize_run_input_in(
         }
     }
 
+    let scoped_batch = items.iter().any(|item| {
+        item.get("target")
+            .and_then(Value::as_str)
+            .is_some_and(crate::run_admission::is_scoped_tool_target)
+    });
+    let had_admission = call.contains_key("admission");
     crate::run_admission::normalize_call_admission(
         call,
         &items,
@@ -237,6 +252,11 @@ pub fn normalize_run_input_in(
         &mut adjustments,
         &mut findings,
     );
+
+    if scoped_batch && had_admission {
+        call.entry("admission")
+            .or_insert_with(|| Value::Object(Map::new()));
+    }
 
     for key in RUN_CALL_KEYS
         .iter()
@@ -248,6 +268,18 @@ pub fn normalize_run_input_in(
             .filter_map(|(i, item)| item.get(*key).cloned().map(|v| (i, v)))
             .collect();
         if values.is_empty() {
+            continue;
+        }
+        if scoped_batch && matches!(*key, "executor" | "grants") {
+            if let Some(explicit) = call.get(*key) {
+                for (index, value) in &values {
+                    if value != explicit {
+                        findings.push(format!(
+                            "commands[{index}].{key} conflicts with batch-level {key}; specify one value or split the call."
+                        ));
+                    }
+                }
+            }
             continue;
         }
         let value = &values[0].1;
@@ -579,6 +611,43 @@ mod tests {
 
         let in_payload = json!({"commands": [{"target": "cairn://mcp/s/t", "payload": {"_cairn_origin": "model"}}]});
         assert!(normalize_run_input(&in_payload).is_err());
+    }
+
+    #[test]
+    fn scoped_tool_options_and_named_arguments_survive_normalization() {
+        let call = json!({
+            "grants": [],
+            "admission": {"exclusive": false},
+            "commands": [
+                {
+                    "target": "cairn:~/tools/probe",
+                    "executor": {"name": "local"},
+                    "grants": [],
+                    "payload": {"args_json": {"nested": {"'quoted'": 7}}}
+                },
+                {"target": "cairn://p/test/harness/refusals/tools/other"}
+            ]
+        });
+        let (normalized, _) = normalize_run_input(&call).unwrap();
+        assert_eq!(normalized["grants"], json!([]));
+        assert_eq!(normalized["admission"], json!({}));
+        assert_eq!(normalized["commands"], call["commands"]);
+        assert!(normalized.get("executor").is_none());
+
+        for (key, call_value, item_value) in [
+            (
+                "executor",
+                json!({"name": "local"}),
+                json!({"name": "other"}),
+            ),
+            ("grants", json!([]), json!(["item-grant"])),
+        ] {
+            let mut conflict = call.clone();
+            conflict[key] = call_value;
+            conflict["commands"][0][key] = item_value;
+            let refusal = normalize_run_input(&conflict).unwrap_err();
+            assert!(refusal.contains(&format!("commands[0].{key} conflicts")));
+        }
     }
 
     #[test]

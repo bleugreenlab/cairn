@@ -196,11 +196,13 @@ struct Receipt {
 /// The most serialized payload `run_batch_payloads` keeps. A larger batch
 /// records its size and nothing else, and cannot be re-run by handle.
 pub const PAYLOAD_CAP_BYTES: usize = 256 * 1024;
+pub const SCOPED_PAYLOAD_CAP_BYTES: usize = 2 * 1024 * 1024;
 
 /// What receipt records of the batch itself: what it runs, for a later
 /// `run({from})`, and where it came from.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Recorded {
+    pub scoped_tool: bool,
     /// The resolved batch, `None` when it was over [`PAYLOAD_CAP_BYTES`].
     pub payload_json: Option<String>,
     /// The serialized size of the resolved batch.
@@ -237,8 +239,18 @@ impl Recorded {
         stored.timeout = None;
         let json = serde_json::to_string(&stored).unwrap_or_default();
         let payload_bytes = i64::try_from(json.len()).unwrap_or(i64::MAX);
+        let scoped_tool = payload
+            .commands
+            .iter()
+            .any(|item| item.scoped_tool.is_some());
+        let cap = if scoped_tool {
+            SCOPED_PAYLOAD_CAP_BYTES
+        } else {
+            PAYLOAD_CAP_BYTES
+        };
         Self {
-            payload_json: (!json.is_empty() && json.len() <= PAYLOAD_CAP_BYTES).then_some(json),
+            scoped_tool,
+            payload_json: (!json.is_empty() && json.len() <= cap).then_some(json),
             payload_bytes,
             pinned_metrics_json: (!pins.is_empty())
                 .then(|| serde_json::to_string(&pins).expect("metric pins serialize")),
@@ -857,8 +869,8 @@ async fn insert(
     db.execute(
         "INSERT OR IGNORE INTO run_batch_requests \
          (request_id, tool_use_id, job_id, run_id, session_id, turn_id, project_id, commits, received_ms, incarnation, \
-          replayed_from, input_bytes, pinned_metrics_json) \
-         VALUES (?1, ?2, ?3, ?4, (SELECT session_id FROM runs WHERE id=?4), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+          replayed_from, input_bytes, pinned_metrics_json, scoped_tool) \
+         VALUES (?1, ?2, ?3, ?4, (SELECT session_id FROM runs WHERE id=?4), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             receipt.request_id.as_str(),
             receipt.tool_use_id.as_deref(),
@@ -872,6 +884,7 @@ async fn insert(
             recorded.replayed_from.as_deref(),
             recorded.input_bytes,
             recorded.pinned_metrics_json.as_deref(),
+            i64::from(recorded.scoped_tool),
         ],
     )
     .await

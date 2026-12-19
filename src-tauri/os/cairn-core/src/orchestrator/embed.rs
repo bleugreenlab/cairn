@@ -146,21 +146,30 @@ pub(crate) struct QueryRoute {
 pub(crate) struct EmbedCaches {
     active: Mutex<Option<WorkspaceOffer>>,
     activation_error: Mutex<Option<(u64, String)>>,
-    probes: Mutex<std::collections::HashSet<u64>>,
+    probes: Mutex<std::collections::HashMap<u64, bool>>,
     query_route: Resolved<QueryRoute>,
 }
 
 struct PendingWorkspaceProbe<'a> {
-    revisions: &'a Mutex<std::collections::HashSet<u64>>,
-    revision: u64,
+    revisions: &'a Mutex<std::collections::HashMap<u64, bool>>,
+    revision: Option<u64>,
+}
+
+impl PendingWorkspaceProbe<'_> {
+    fn take_retry(&mut self) -> bool {
+        self.revision.take().is_some_and(|revision| {
+            self.revisions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&revision)
+                .unwrap_or_default()
+        })
+    }
 }
 
 impl Drop for PendingWorkspaceProbe<'_> {
     fn drop(&mut self) {
-        self.revisions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.revision);
+        self.take_retry();
     }
 }
 
@@ -479,9 +488,10 @@ impl Orchestrator {
             return;
         }
         let orch = self.clone();
+        let provider = provider.to_owned();
         self.spawn_detached(async move {
             if let Err(error) = orch
-                .activate_requested_embedding(Trigger::SettingsChange)
+                .activate_embedding(Trigger::SettingsChange, Some(&provider))
                 .await
             {
                 log::debug!("embedding setup after provider refresh: {error}");
@@ -493,75 +503,108 @@ impl Orchestrator {
         &self,
         trigger: Trigger,
     ) -> Result<(), String> {
-        let (selection, revision, _probe) = {
-            let _transition = self.embed_space.lock.lock().await;
-            let Some(selection) = self.embedding_selection() else {
-                return Ok(());
+        self.activate_embedding(trigger, None).await
+    }
+
+    async fn activate_embedding(
+        &self,
+        trigger: Trigger,
+        provider: Option<&str>,
+    ) -> Result<(), String> {
+        let mut expected_revision = None;
+        loop {
+            let (selection, revision, mut probe) = {
+                let _transition = self.embed_space.lock.lock().await;
+                let Some(selection) = self.embedding_selection() else {
+                    return Ok(());
+                };
+                if self.active_workspace_offer().is_some() {
+                    return Ok(());
+                }
+                let revision = cairn_config::settings::embedding_intent_revision(&self.config_dir)?;
+                if expected_revision.is_some_and(|expected| revision != expected)
+                    || provider
+                        .is_some_and(|provider| !selection.starts_with(&format!("{provider}/")))
+                {
+                    return Ok(());
+                }
+                let revisions = &self.embed_caches.probes;
+                {
+                    use std::collections::hash_map::Entry;
+                    let mut pending = revisions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match pending.entry(revision) {
+                        Entry::Occupied(mut slot) => {
+                            if provider.is_some() {
+                                *slot.get_mut() = true;
+                            }
+                            return Ok(());
+                        }
+                        Entry::Vacant(slot) => {
+                            slot.insert(false);
+                        }
+                    }
+                }
+                (
+                    selection,
+                    revision,
+                    PendingWorkspaceProbe {
+                        revisions,
+                        revision: Some(revision),
+                    },
+                )
             };
-            if self.active_workspace_offer().is_some() {
-                return Ok(());
+            let verified = async {
+                let recorded = crate::embeddings::space::recorded_space(&self.db.local)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let orch = self.clone();
+                // A legacy bare model ID that already has a recorded provider
+                // must not resolve to another provider if the original disappeared.
+                let requested = recorded
+                    .as_ref()
+                    .filter(|space| space.model == selection)
+                    .map_or_else(
+                        || selection.clone(),
+                        |space| format!("{}/{}", space.provider, space.model),
+                    );
+                tokio::task::spawn_blocking(move || {
+                    orch.verify_workspace_offer(&requested, recorded.as_ref())
+                })
+                .await
+                .map_err(|error| error.to_string())?
             }
-            let revision = cairn_config::settings::embedding_intent_revision(&self.config_dir)?;
-            let revisions = &self.embed_caches.probes;
-            if !revisions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(revision)
+            .await;
+            let _transition = self.embed_space.lock.lock().await;
+            if cairn_config::settings::embedding_intent_revision(&self.config_dir)? != revision
+                || self.embedding_selection().as_deref() != Some(selection.as_str())
             {
                 return Ok(());
             }
-            (
-                selection,
-                revision,
-                PendingWorkspaceProbe {
-                    revisions,
-                    revision,
-                },
-            )
-        };
-        let verified = async {
-            let recorded = crate::embeddings::space::recorded_space(&self.db.local)
-                .await
-                .map_err(|error| error.to_string())?;
-            let orch = self.clone();
-            // A legacy bare model ID that already has a recorded provider
-            // must not resolve to another provider if the original disappeared.
-            let requested = recorded
-                .as_ref()
-                .filter(|space| space.model == selection)
-                .map_or_else(
-                    || selection.clone(),
-                    |space| format!("{}/{}", space.provider, space.model),
-                );
-            tokio::task::spawn_blocking(move || {
-                orch.verify_workspace_offer(&requested, recorded.as_ref())
-            })
-            .await
-            .map_err(|error| error.to_string())?
-        }
-        .await;
-        let _transition = self.embed_space.lock.lock().await;
-        if cairn_config::settings::embedding_intent_revision(&self.config_dir)? != revision
-            || self.embedding_selection().as_deref() != Some(selection.as_str())
-        {
-            return Ok(());
-        }
-        let outcome = match verified {
-            Ok(mut active) => {
-                active.requested = selection;
-                self.publish_workspace_offer(active, trigger).await
+            let outcome = match verified {
+                Ok(mut active) => {
+                    active.requested = selection;
+                    self.publish_workspace_offer(active, trigger).await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = &outcome {
+                *self
+                    .embed_caches
+                    .activation_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((revision, error.clone()));
             }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = &outcome {
-            *self
-                .embed_caches
-                .activation_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((revision, error.clone()));
+            let retry = probe.take_retry();
+            drop(probe);
+            drop(_transition);
+            if outcome.is_ok() || !retry {
+                return outcome;
+            }
+            expected_revision = Some(revision);
         }
-        outcome
     }
 
     /// Complete one durable managed setup operation. The callback compares the
@@ -1333,13 +1376,19 @@ pub mod testing {
         assert_eq!(*resolved.lock().unwrap(), 4);
     }
 
+    #[cfg(test)]
+    type HeldReply = (
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+
     /// An embeddings server that answers from a script and records requests.
     #[derive(Default)]
     pub struct Scripted {
         replies: Mutex<VecDeque<Value>>,
         pub(super) requests: Mutex<Vec<(&'static str, Value)>>,
         #[cfg(test)]
-        next_reply: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        next_reply: Mutex<Option<HeldReply>>,
     }
 
     impl Scripted {
@@ -1352,10 +1401,16 @@ pub mod testing {
         }
 
         #[cfg(test)]
-        pub(super) fn hold_next_reply(&self) -> std::sync::mpsc::Sender<()> {
+        pub(super) fn hold_next_reply(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
             let (release, held) = std::sync::mpsc::channel();
-            *self.next_reply.lock().unwrap() = Some(held);
-            release
+            let (started, observed) = tokio::sync::oneshot::channel();
+            *self.next_reply.lock().unwrap() = Some((started, held));
+            (observed, release)
         }
 
         /// Every request body, in order.
@@ -1397,7 +1452,8 @@ pub mod testing {
             #[cfg(test)]
             {
                 let held = self.next_reply.lock().unwrap().take();
-                if let Some(held) = held {
+                if let Some((started, held)) = held {
+                    let _ = started.send(());
                     let _ = held.recv_timeout(Duration::from_secs(10));
                 }
             }
@@ -2166,7 +2222,7 @@ pub(crate) mod tests {
         use crate::embeddings::space::recorded_space;
         use crate::models::UpdateSettings;
         let (orch, server, key) = workspace_with_hub(vec![hub_reply(1)]).await;
-        let release = server.hold_next_reply();
+        let (started, release) = server.hold_next_reply();
         let revision = cairn_config::settings::embedding_intent_revision(&orch.config_dir).unwrap();
         let candidate = format!("{key}/{HUB_MODEL}");
         let managed = {
@@ -2178,13 +2234,10 @@ pub(crate) mod tests {
                 .await
             })
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while server.bodies().is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
 
         orch.update_settings(UpdateSettings {
             embedding_model: Some(None),
@@ -2196,6 +2249,52 @@ pub(crate) mod tests {
         assert_eq!(recorded_space(&orch.db.local).await.unwrap(), None);
         assert_eq!(orch.embedding_selection(), None);
         assert_eq!(orch.embedder().space(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn readiness_during_startup_coalesces_and_does_not_replay_superseded_intent() {
+        use crate::embeddings::space::recorded_space;
+        use crate::models::UpdateSettings;
+
+        for supersede in [false, true] {
+            let (orch, server, key) = workspace_with_hub(vec![hub_reply(0), hub_reply(1)]).await;
+            orch.store_settings_unchecked_for_test(UpdateSettings {
+                embedding_model: Some(Some(format!("{key}/{HUB_MODEL}"))),
+                ..Default::default()
+            });
+            let (started, release) = server.hold_next_reply();
+            let startup = cairn_common::task::spawn({
+                let orch = orch.clone();
+                async move {
+                    orch.activate_requested_embedding(super::Trigger::Startup)
+                        .await
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), started)
+                .await
+                .unwrap()
+                .unwrap();
+
+            for _ in 0..2 {
+                orch.activate_embedding(super::Trigger::SettingsChange, Some(&key))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(server.bodies().len(), 1);
+            if supersede {
+                orch.update_settings(UpdateSettings {
+                    embedding_model: Some(None),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            release.send(()).unwrap();
+            startup.await.unwrap().unwrap();
+            assert_eq!(server.bodies().len(), if supersede { 1 } else { 2 });
+            let active = orch.embedder().space();
+            assert_eq!(active.is_some(), !supersede);
+            assert_eq!(recorded_space(&orch.db.local).await.unwrap(), active);
+        }
     }
 
     /// Migration labels existing vectors; it does not select their provider.

@@ -194,6 +194,7 @@ fn a_thread_addresses_every_resource_a_node_does() {
             let expected = match (segment, level) {
                 ("metrics", _) => crate::ResourceKind::ThreadMetrics,
                 ("questions", "node") => crate::ResourceKind::ThreadQuestions,
+                ("tools", "node") => crate::ResourceKind::ThreadTools,
                 _ => node.kind(),
             };
             assert_eq!(

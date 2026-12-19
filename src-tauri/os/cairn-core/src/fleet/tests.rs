@@ -2444,6 +2444,7 @@ pub(super) async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
 
 fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     ProcessBatchItem {
+        files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
         header: "item".into(),
@@ -2522,6 +2523,7 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
     let serialize = |declared| {
         serialize_process_batch(
             ResolvedRunBatch {
+                scoped_tools: Vec::new(),
                 output_owners: Vec::new(),
                 grant_widening: None,
                 request: Default::default(),
@@ -2615,6 +2617,7 @@ fn a_carried_call_admission_is_the_emitted_batch_statement() {
                 .collect();
             serialize_process_batch(
                 ResolvedRunBatch {
+                    scoped_tools: Vec::new(),
                     output_owners: Vec::new(),
                     grant_widening: None,
                     request: Default::default(),
@@ -2710,6 +2713,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     let serialize = |mode| {
         serialize_process_batch(
             ResolvedRunBatch {
+                scoped_tools: Vec::new(),
                 output_owners: Vec::new(),
                 grant_widening: None,
                 request: Default::default(),
@@ -2742,7 +2746,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     entry.peer_protocol = oldest;
     let mut connections = HashMap::from([(id.clone(), entry)]);
 
-    let batch = serialize(ProcessSandboxMode::Confined);
+    let mut batch = serialize(ProcessSandboxMode::Confined);
     assert!(batch.items.iter().any(|item| item.sandbox_mode.is_some()));
     // Its one item runs as the check cadences run it, so it needs no fence of
     // the machine whatever the batch's mode says.
@@ -2752,9 +2756,16 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     assert!(fenced.required_peer_features.is_empty());
     assert!(place(&connections, &fenced).unwrap().selected.is_some());
 
-    let gate = BATCH_GATE;
+    batch.items[0]
+        .files
+        .push(cairn_common::executor_protocol::ProcessBatchFile {
+            env: "CAIRN_TOOL_PARAMS".into(),
+            contents: "{}".into(),
+        });
+    let gate = cairn_common::executor_protocol::PeerFeature::ItemFiles;
     let mut agent = targeted_request("linux");
-    agent.required_peer_features = vec![gate];
+    agent.required_peer_features = batch.required_peer_features();
+    assert_eq!(agent.required_peer_features, [gate]);
     connections.get_mut(&id).unwrap().peer_protocol =
         PeerProtocol::accept(gate.since() - 1).unwrap();
     let draft = place(&connections, &agent).expect("the batch waits rather than being refused");
@@ -2824,6 +2835,7 @@ fn an_operator_act_needs_no_gate_for_the_login_shell() {
 fn a_placed_shell_batch_preserves_procedure_arguments() {
     let batch = serialize_process_batch(
         ResolvedRunBatch {
+            scoped_tools: Vec::new(),
             output_owners: Vec::new(),
             grant_widening: None,
             request: Default::default(),
@@ -2860,6 +2872,7 @@ fn a_placed_shell_batch_preserves_procedure_arguments() {
 #[test]
 fn the_sdk_travels_with_javascript_batches_by_either_route() {
     let item = |execution, program: &str, args: Vec<&str>| ProcessBatchItem {
+        files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
         header: "item".into(),
@@ -6473,6 +6486,7 @@ fn resolved_process_batch(
     stop_on_error: bool,
 ) -> ResolvedRunBatch {
     ResolvedRunBatch {
+        scoped_tools: Vec::new(),
         output_owners: Vec::new(),
         grant_widening: None,
         execution_residency: None,
@@ -8299,6 +8313,7 @@ fn batch_confinement_follows_the_fence_dial_on_every_repository_shape() {
 #[test]
 fn check_batches_materialize_content_environment() {
     let item = ProcessBatchItem {
+        files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
         header: "protocol".into(),
@@ -8343,6 +8358,7 @@ fn check_batches_materialize_content_environment() {
 
 fn env_only_check_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     ProcessBatchItem {
+        files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
         header: "compile".into(),
@@ -8398,6 +8414,7 @@ fn check_process_batch_preserves_an_explicit_cargo_incremental() {
 #[test]
 fn check_batches_discard_declared_duration_kill_budgets() {
     let item = |header: &str, timeout_ms| ProcessBatchItem {
+        files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
         header: header.into(),
@@ -8950,10 +8967,11 @@ impl Fleet {
         &self,
         name: &str,
         host: cairn_common::executor_protocol::HostHealth,
-    ) {
+    ) -> String {
         let (id, mut connection) = fleet_entry(name, "linux", 0, &[]);
         Arc::make_mut(&mut connection.health).host = host;
-        self.lock_connections().insert(id, connection);
+        self.lock_connections().insert(id.clone(), connection);
+        id
     }
 }
 

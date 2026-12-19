@@ -204,6 +204,7 @@ async fn claim_to_commit(
         placement.residence = BatchResidence::Detached;
         placement.hermetic_pin = Some(MACHINE.into());
         let resolved = ResolvedRunBatch {
+            scoped_tools: Vec::new(),
             output_owners: Vec::new(),
             grant_widening: None,
             request: call.clone(),

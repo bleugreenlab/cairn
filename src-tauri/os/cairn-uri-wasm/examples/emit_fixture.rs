@@ -1,4 +1,5 @@
 use cairn_uri::samples::{every_resource_variant, execution_output_variants};
+use cairn_uri::{CairnResource, ThreadHome};
 use cairn_uri_wasm::{
     canonical, home, label_with, parse, parse_query_with, resolve, surface, thread_uri_with,
 };
@@ -8,6 +9,9 @@ const UNRESOLVED: &[&str] = &[
     "cairn://p/cairn/design-review/procedures",
     "cairn://p/cairn/design-review/task/probe/automations",
     "cairn://p/cairn/design-review/diff",
+    "cairn://p/cairn/design-review/task/probe/tools",
+    "cairn://p/cairn/design-review/child-x/task/probe/tools/probe",
+    "cairn://p/cairn/42/2/builder/task/probe/tools/probe",
     "cairn://p/cairn/t/design-review",
     "cairn://nope",
     "https://example.com",
@@ -20,16 +24,28 @@ fn main() {
     let samples: Vec<_> = every_resource_variant()
         .into_iter()
         .chain(execution_output_variants())
-        .map(|sample| {
-            let uri = sample.resource.to_uri();
+        .map(|sample| sample.resource)
+        .chain([
+            CairnResource::ThreadTools {
+                project: "cairn".into(),
+                home: ThreadHome::nested("design-review", "child-x"),
+            },
+            CairnResource::ThreadTool {
+                project: "cairn".into(),
+                home: ThreadHome::nested("design-review", "child-x"),
+                tool: "probe".into(),
+            },
+        ])
+        .map(|resource| {
+            let uri = resource.to_uri();
             assert_eq!(
                 resolve(&uri).as_ref(),
-                Some(&sample.resource),
+                Some(&resource),
                 "{uri} must resolve natively before the wasm build is held to it"
             );
             json!({
                 "uri": uri,
-                "kind": sample.resource.kind().slug(),
+                "kind": resource.kind().slug(),
                 "parse": parse(&uri).expect("resolved above"),
                 "label": label_with(&uri, None).unwrap().expect("resolved above"),
                 "namedLabel": label_with(&uri, Some(NAMED)).unwrap().expect("resolved above"),

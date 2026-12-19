@@ -299,22 +299,22 @@ fn resolve_code_spec(item: &RunItem) -> (String, Result<RunSpec, String>) {
         }
     };
 
-    let (program, args, stdin) = match interpreter.trim().to_ascii_lowercase().as_str() {
-        "typescript" | "ts" | "javascript" | "js" => (
+    let (program, args, stdin) = match cairn_common::run_contract::canonical_inline_interpreter(interpreter) {
+        Some("typescript" | "javascript") => (
             "bun".to_string(),
             vec!["-e".to_string(), code.to_string()],
             None,
         ),
-        "python" | "py" => resolve_python_spec(code, uv_on_agent_path()),
-        "matlab" => match resolve_matlab_spec(code, discover_matlab_binary()) {
+        Some("python") => resolve_python_spec(code, uv_on_agent_path()),
+        Some("matlab") => match resolve_matlab_spec(code, discover_matlab_binary()) {
             Ok(spec) => spec,
             Err(error) => return (header, Err(error)),
         },
-        other => {
+        _ => {
             return (
                 header,
                 Err(format!(
-                    "Run item has an unknown `interpreter` '{other}'; accepted values: typescript (ts), javascript (js), python (py), matlab"
+                    "Run item has an unknown `interpreter` '{interpreter}'; accepted values: typescript (ts), javascript (js), python (py), matlab"
                 )),
             )
         }
@@ -704,6 +704,7 @@ mod tests {
 
     fn code_item(code: &str, interpreter: Option<&str>) -> RunItem {
         RunItem {
+            scoped_tool: None,
             pinned_metrics: None,
             admission: None,
             command: None,

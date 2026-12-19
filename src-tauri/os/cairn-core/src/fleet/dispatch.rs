@@ -2223,7 +2223,7 @@ pub(super) fn serialize_process_batch(
             };
         Ok((header, command))
     });
-    cairn_fleet::preparation::native_process_batch(
+    let mut process = cairn_fleet::preparation::native_process_batch(
         cairn_fleet::preparation::NativeBatch {
             commands,
             tool_use_id: &batch.tool_use_id,
@@ -2238,7 +2238,31 @@ pub(super) fn serialize_process_batch(
             execution_residency: batch.execution_residency,
         },
         crate::runtime::sdk_packages,
-    )
+    )?;
+    if !batch.scoped_tools.is_empty() && batch.scoped_tools.len() != process.items.len() {
+        return Err("Scoped tool inputs do not align with process items".into());
+    }
+    for (index, item) in process.items.iter_mut().enumerate() {
+        item.env
+            .retain(|(key, _)| !cairn_common::run_contract::is_tool_parameter_env(key));
+        if let Some(Some(snapshot)) = batch.scoped_tools.get(index) {
+            if sandbox_mode == ProcessSandboxMode::PageCall {
+                return Err(
+                    "Page calls cannot invoke scoped tools with process input files".into(),
+                );
+            }
+            let contents = serde_json::to_string(&snapshot.arguments)
+                .map_err(|_| "Cannot serialize scoped tool arguments")?;
+            item.files
+                .push(cairn_common::executor_protocol::ProcessBatchFile {
+                    env: cairn_common::run_contract::TOOL_PARAMS_ENV.into(),
+                    contents,
+                });
+            item.env
+                .extend(crate::tools::params::scalar_env(&snapshot.arguments));
+        }
+    }
+    Ok(process)
 }
 
 #[cfg(test)]

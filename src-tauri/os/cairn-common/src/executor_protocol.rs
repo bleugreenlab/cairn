@@ -12014,7 +12014,9 @@ pub struct LearnedResourceEstimate {
 /// a cited batch narrower than its grant with no word why, and reports no
 /// account, so the runner places no cited work there and observes no account
 /// on it.
-/// Older executors: gated by [`PeerFeature::StandingGrants`].
+/// Older executors: raises the minimum to this version, because per-item files
+/// would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/9353 does not move the number. The runner checks the executor ID,
 /// device ID and connection generation on telemetry, not its own enrolled
@@ -12384,7 +12386,13 @@ pub struct LearnedResourceEstimate {
 /// The runner resolves recorded thread and task requesters to job IDs before
 /// lease placement. It fills the existing owner job field; older executors
 /// already carry that field back unchanged in executing-cell reports.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 210;
+///
+/// Version 211 (cairn/10113) adds [`ProcessBatchItem::files`]. The executor
+/// materializes those files under its own input root and sets each path only
+/// in the receiving item's environment. An older executor silently ignores
+/// the field, so placement does not send it batches that carry item files.
+/// Older executors: gated by [`PeerFeature::ItemFiles`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 211;
 
 #[cfg(test)]
 #[test]
@@ -12499,11 +12507,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// A cited standing grant's widening ([`GrantWidening`]) and the
-    /// signed-in accounts the containment evidence reports. An older peer
-    /// drops the widening and reports no account, so no cited work is placed
-    /// there.
-    StandingGrants,
     /// A batch can refuse to start unless its accepted scratch head is available.
     HeldScratchInput,
     /// Merge-queue batch lanes: the [`PlacementWorkClass::MergeQueue`] class,
@@ -12524,11 +12527,11 @@ pub enum PeerFeature {
     KernelFloor,
     ExactScratchContention,
     AdapterStaging,
+    ItemFiles,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::StandingGrants,
         Self::HeldScratchInput,
         Self::MergeQueueLanes,
         Self::IdleMemoryFallback,
@@ -12536,6 +12539,7 @@ impl PeerFeature {
         Self::KernelFloor,
         Self::ExactScratchContention,
         Self::AdapterStaging,
+        Self::ItemFiles,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12546,7 +12550,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::StandingGrants => "StandingGrants",
             Self::HeldScratchInput => "HeldScratchInput",
             Self::MergeQueueLanes => "MergeQueueLanes",
             Self::IdleMemoryFallback => "IdleMemoryFallback",
@@ -12554,13 +12557,13 @@ impl PeerFeature {
             Self::KernelFloor => "KernelFloor",
             Self::ExactScratchContention => "ExactScratchContention",
             Self::AdapterStaging => "AdapterStaging",
+            Self::ItemFiles => "ItemFiles",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::StandingGrants => "a cited standing grant's widening",
             Self::HeldScratchInput => {
                 "verification of an accepted scratch head before starting work"
             }
@@ -12574,6 +12577,7 @@ impl PeerFeature {
             }
             Self::ExactScratchContention => "exact scratch contention checks",
             Self::AdapterStaging => "bucket adapter staging",
+            Self::ItemFiles => "per-item input files",
         }
     }
 }
@@ -12692,9 +12696,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v202 executor sends, as v202's serializer writes
-    /// them (its wire shape is v184's recording with v202's number), read by
-    /// today's decoder. A field this build added to a frame
+    /// The frames a deployed v203 executor sends without a containment
+    /// observation, read by today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
     #[test]
@@ -12704,32 +12707,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v202/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v203/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v202/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v203/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v202/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v203/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v202 Hello decodes as a Hello");
+            panic!("a v203 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v202"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v203"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v202 batch Result decodes as a completed outcome");
+            panic!("a v203 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -32232,8 +32235,7 @@ pub struct ProcessBatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<PreviewSandbox>,
     /// What a cited standing grant adds to each fenced item's policy
-    /// ([`GrantWidening`]). Placed only on a peer that supports
-    /// [`PeerFeature::StandingGrants`].
+    /// ([`GrantWidening`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_widening: Option<GrantWidening>,
 }
@@ -32268,10 +32270,8 @@ impl ProcessBatch {
     /// serializer that set it cannot drift.
     pub fn required_peer_features(&self) -> Vec<PeerFeature> {
         let mut features = Vec::new();
-        // An older executor would drop the widening and run the cited batch
-        // narrower with no word why.
-        if self.grant_widening.is_some() {
-            features.push(PeerFeature::StandingGrants);
+        if self.items.iter().any(|item| !item.files.is_empty()) {
+            features.push(PeerFeature::ItemFiles);
         }
         if self
             .node_scratch
@@ -32757,6 +32757,8 @@ impl ProcessEnvironment {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessBatchItem {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ProcessBatchFile>,
     pub header: String,
     pub stream_id: String,
     #[serde(default)]

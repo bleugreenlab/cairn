@@ -252,6 +252,7 @@ pub(crate) fn build_check_batch_wire(
                 &item.input_hash,
             ),
             process: ProcessBatchItem {
+                files: Vec::new(),
                 stop_grace_ms: None,
                 stated_admission,
                 header: item.name.clone(),

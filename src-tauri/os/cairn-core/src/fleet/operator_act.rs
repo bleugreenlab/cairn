@@ -104,6 +104,7 @@ fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBa
             .then(credential_floor_envelope),
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            files: Vec::new(),
             // Every stop Cairn makes of the act, its own shutdown included,
             // leaves the command's exit handlers this long to run.
             stop_grace_ms: Some(OPERATOR_ACT_STOP_GRACE_MS),

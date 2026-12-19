@@ -171,10 +171,8 @@ pub struct BatchControl {
     pub arrived_ms: i64,
     /// The request's durable lifecycle row ([`ledger`]).
     pub ledger: ledger::Ledger,
-    /// The batch as it runs, when that differs from the call that asked for
-    /// it: a re-run's call names a recorded batch with `from`, and this is
-    /// what that expanded to. Its label and declared bound are read from here;
-    /// its identity stays the call's own ([`Self::runs`]).
+    /// The effective label and deadline input after expansion, without scoped
+    /// tool arguments or executable bodies. The call keeps its own identity.
     pub expanded: std::sync::OnceLock<serde_json::Value>,
     /// The payload of the call that asked for a re-run, as it was sent. The
     /// batch's own request carries [`Self::expanded`], so this is what every

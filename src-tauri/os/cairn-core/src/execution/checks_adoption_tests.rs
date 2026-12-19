@@ -1391,6 +1391,7 @@ pub(super) fn batch_item(
         manual_request_id: None,
         result_identity: cairn_domain::CheckResultIdentity::new("p", name, input),
         process: ProcessBatchItem {
+            files: Vec::new(),
             stop_grace_ms: None,
             stated_admission: None,
             header: name.into(),

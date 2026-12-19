@@ -732,6 +732,12 @@ pub async fn dispatch_resource_change_under_store(
         off_frame(|| terminals::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
+    } else if let Some(address) =
+        cairn_core::tools::store::ToolAddress::from_resource(resource.clone())
+    {
+        off_frame(|| crate::tools::mutate(orch, request, item, dry_run, address))
+            .await
+            .map_err(|error| build_failure(index, item, error))?
     } else if let Some(summary) =
         off_frame(|| services::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {

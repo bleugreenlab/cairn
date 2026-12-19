@@ -79,6 +79,8 @@ mod repeat_reads;
 mod run_fence_suspend_resume;
 mod run_fence_suspend_resume_fixtures;
 mod run_ownership_fence;
+mod scoped_tool_resources;
+mod scoped_tool_runs;
 mod secret_crossings;
 #[path = "../../../cairn-core/tests/main/secret_crossings_fixtures.rs"]
 mod secret_crossings_fixtures;

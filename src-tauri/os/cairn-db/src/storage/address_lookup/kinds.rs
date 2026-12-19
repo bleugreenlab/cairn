@@ -140,6 +140,8 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ThreadChildren
         | K::ThreadQueue
         | K::ThreadDbTable
+        | K::ThreadTools
+        | K::NodeTools
         | K::ThreadServices
         | K::ThreadMetrics
         | K::ThreadQuestions
@@ -287,6 +289,9 @@ pub fn lookup(kind: K) -> Lookup {
         }
         K::ProjectRequest => Lookup::Computed(
             "a request's lifecycle gathered by its correlation id across the project, local and checks stores; each store is probed by its own key",
+        ),
+        K::ThreadTool | K::NodeTool => Lookup::Computed(
+            "the scoped tool definition by durable owner identity and tool name",
         ),
         K::ThreadBucket => Lookup::Computed(
             "the thread's live bucket by name (`buckets`, one live name per thread), then the head of the path's binding chain (`bucket_objects`, one head per path), or the live paths beneath it when nothing is bound there",

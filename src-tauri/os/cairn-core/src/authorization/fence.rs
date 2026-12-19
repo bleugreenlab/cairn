@@ -838,6 +838,13 @@ pub(crate) fn fenced_item_selection(
     };
     let item = items.get(index)?.clone();
     let parsed: crate::runs::batches::types::RunItem = serde_json::from_value(item.clone()).ok()?;
+    if parsed
+        .target
+        .as_deref()
+        .is_some_and(cairn_common::run_admission::is_scoped_tool_target)
+    {
+        return None;
+    }
     if [parsed.command, parsed.code, parsed.target]
         .iter()
         .filter(|source| source.is_some())
@@ -937,8 +944,14 @@ fn a_fenced_replay_selects_by_stream_not_command_and_withholds_batch_publication
     original.payload["commands"] = serde_json::json!([denied]);
     let legacy = fenced_item_selection(&original, None).unwrap();
     assert_eq!(legacy.request.payload, original.payload);
-    original.payload["commands"] = serde_json::json!([{}]);
-    assert!(fenced_item_selection(&original, None).is_none());
+    for item in [
+        serde_json::json!({}),
+        serde_json::json!({"target": "cairn:~/tools/probe"}),
+        serde_json::json!({"target": "cairn://p/test/harness/refusals/tools/probe"}),
+    ] {
+        original.payload["commands"] = serde_json::json!([item]);
+        assert!(fenced_item_selection(&original, None).is_none());
+    }
 }
 
 /// Resolve the effective worktree-fence policy for a run.

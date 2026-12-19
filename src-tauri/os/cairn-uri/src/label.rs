@@ -482,6 +482,14 @@ impl CairnResource {
             | Self::ThreadServiceLog { project, home, .. }
             | Self::ThreadChildren { project, home }
             | Self::ThreadQueue { project, home } => thread(project, home, &self.to_uri()),
+            Self::ThreadTools { project, home } => {
+                format!("{}/{} / tools", key(project), home.path())
+            }
+            Self::ThreadTool {
+                project,
+                home,
+                tool,
+            } => format!("{}/{} / tools / {tool}", key(project), home.path()),
             Self::ThreadBuckets { project, home } => {
                 format!("{}/{} / buckets", key(project), home.path())
             }
@@ -691,6 +699,26 @@ impl CairnResource {
                 ctx,
                 Job::node(project, *number, *exec_seq, node_id),
                 Some(format!("write {}", handle_label(write_id))),
+            ),
+            Self::NodeTools {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "tools"),
+            Self::NodeTool {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                tool,
+            } => self.node_leaf(
+                ctx,
+                project,
+                *number,
+                *exec_seq,
+                node_id,
+                &format!("tools / {tool}"),
             ),
             Self::NodeQuestions {
                 project,

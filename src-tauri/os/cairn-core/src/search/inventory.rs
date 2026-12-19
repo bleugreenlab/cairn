@@ -134,6 +134,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::ThreadDb
         | ResourceKind::ThreadDbTable
         | ResourceKind::ThreadServices
+        | ResourceKind::ThreadTools
+        | ResourceKind::NodeTools
         | ResourceKind::ThreadMetrics
         | ResourceKind::ThreadQuestions
         | ResourceKind::IssueExecutions
@@ -186,6 +188,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::ProjectPreviews
         | ResourceKind::ThreadQueue
         | ResourceKind::ThreadService
+        | ResourceKind::ThreadTool
+        | ResourceKind::NodeTool
         | ResourceKind::ThreadServiceStatus
         | ResourceKind::IssueExecution
         | ResourceKind::IssuePreview

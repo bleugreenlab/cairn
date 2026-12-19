@@ -40,6 +40,26 @@ pub const RUN_BATCH_CEILING_MS: u32 = 6 * 60 * 60 * 1_000;
 /// and the enforced one cannot drift apart.
 pub const RUN_BATCH_CEILING_HOURS: u32 = RUN_BATCH_CEILING_MS / (60 * 60 * 1_000);
 
+pub const TOOL_PARAMS_ENV: &str = "CAIRN_TOOL_PARAMS";
+pub const TOOL_PARAM_ENV_PREFIX: &str = "CAIRN_PARAM_";
+
+pub fn is_tool_parameter_env(key: &str) -> bool {
+    key.eq_ignore_ascii_case(TOOL_PARAMS_ENV)
+        || key
+            .get(..TOOL_PARAM_ENV_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TOOL_PARAM_ENV_PREFIX))
+}
+
+pub fn canonical_inline_interpreter(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "typescript" | "ts" => Some("typescript"),
+        "javascript" | "js" => Some("javascript"),
+        "python" | "py" => Some("python"),
+        "matlab" => Some("matlab"),
+        _ => None,
+    }
+}
+
 pub fn run_item_stream_id(tool_use_id: &str, index: usize) -> String {
     format!("{tool_use_id}:{index}")
 }
@@ -274,9 +294,11 @@ pub fn validate_run_pins(
         }
         _ => false,
     };
-    if !(skill_script || process && target.is_none()) {
+    let scoped_tool = target.is_some_and(crate::run_admission::is_scoped_tool_target);
+    if !(skill_script || scoped_tool || process && target.is_none()) {
         return Err(
-            "only shell commands, inline processes and skill scripts report batch progress".into(),
+            "only shell commands, inline processes, skill scripts and scoped tools report batch progress"
+                .into(),
         );
     }
     crate::batch_progress::validate_pinned_metrics(pins).map(Some)

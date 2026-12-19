@@ -91,6 +91,8 @@ pub struct RunPatch {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_tool: Option<ScopedToolSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_metrics: Option<Vec<String>>,
     #[serde(default)]
     pub command: Option<String>,
@@ -266,6 +268,22 @@ pub struct RunItemPayload {
     pub args: Vec<String>,
     #[serde(default)]
     pub args_json: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ScopedToolSnapshot {
+    pub owner: cairn_db::scoped_tools::ToolOwner,
+    pub uri: String,
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for ScopedToolSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScopedToolSnapshot")
+            .field("uri", &self.uri)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A resolved, ready-to-execute run item.
@@ -705,6 +723,7 @@ mod tests {
 
 #[derive(Clone)]
 pub struct ResolvedRunBatch {
+    pub scoped_tools: Vec<Option<ScopedToolSnapshot>>,
     /// Preregistered output owners, aligned with `resolved`; the owner retains the original item index.
     pub output_owners: Vec<Option<cairn_uri::OutputOwner>>,
     pub request: crate::callback::types::McpCallbackRequest,

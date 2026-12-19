@@ -404,6 +404,8 @@ const OPERATIONAL: &[&str] = &[
     "suppressed_wakes",
     "execution_outputs",
     "thread_services",
+    "thread_tools",
+    "node_tools",
     "token_forecast_calibrations",
     "token_forecast_labels",
     "token_forecast_spend",
