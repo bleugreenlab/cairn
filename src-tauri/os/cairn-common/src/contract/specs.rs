@@ -82,7 +82,9 @@ pub(crate) const PROGRESS_TEXT: KeySpec = KeySpec::new(
     "phase name (kind=phase) or log message (kind=log)",
 );
 pub(crate) const EXECUTOR_MACHINE_SERVICES: KeySpec = KeySpec::with_aliases(
-    "machineServices", &["machine_services"], KeyType::Object,
+    "machineServices",
+    &["machine_services"],
+    KeyType::Object,
     "{\"<pack>/<service>\": {} | {override:{command:\"/abs/path\"}} | null}: select the pack's artifact, an absolute override outside agent-writable directories, or unselect; send it on its own patch",
 );
 pub(crate) const EXECUTOR_REPAIRED: KeySpec = KeySpec::new(
@@ -426,7 +428,8 @@ pub(crate) const REBASE_SOURCE_COMMIT: KeySpec = KeySpec::new(
     "rebuild only: full ID of the branch's last clean source commit",
 );
 pub(crate) const REBASE_SOURCE_BASE: KeySpec = KeySpec::new(
-    "source_base", KeyType::Str,
+    "source_base",
+    KeyType::Str,
     "rebuild only: full ID of the original branch cut, attesting source_base..source_commit as this branch's own delta",
 );
 pub(crate) const REBASE_SOURCE_BASE_REASON: KeySpec = KeySpec::new(
@@ -583,7 +586,11 @@ pub(crate) const TASK_DESCRIPTION: KeySpec = KeySpec::new(
     KeyType::Str,
     "short title for what this task is",
 );
-pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array(&KeyType::Object), "canonical nested form; a single flat question string with options, multiSelect, header and action is also accepted; string options become {label} with Adjusted. A question may carry `action` instead of options, which the user answers by doing it in the app with one button: {kind:\"add_project\"} opens Add Project and answers `Added project <display name> (cairn://p/<key>)`, {kind:\"choose_folder\"} answers `Chose folder <absolute path>`, {kind:\"connect_github\"} answers `GitHub connected as <login>`, {kind:\"sign_in\", provider:\"claude\"|\"codex\"} installs that provider if needed and answers `Signed in to <provider> as <account>`");
+pub(crate) const QUESTIONS: KeySpec = KeySpec::new(
+    "questions",
+    KeyType::Array(&KeyType::Object),
+    "canonical nested form; a single flat question string with options, multiSelect, header and action is also accepted; string options become {label} with Adjusted. A question may carry `action` instead of options, which the user answers by doing it in the app with one button: {kind:\"add_project\"} opens Add Project and answers `Added project <display name> (cairn://p/<key>)`, {kind:\"choose_folder\"} answers `Chose folder <absolute path>`, {kind:\"connect_github\"} answers `GitHub connected as <login>`, {kind:\"sign_in\", provider:\"claude\"|\"codex\"} installs that provider if needed and answers `Signed in to <provider> as <account>`",
+);
 pub(crate) const ANSWER: KeySpec = KeySpec::new(
     "answer",
     KeyType::Any,
@@ -609,8 +616,11 @@ pub(crate) const QUESTION_WITHDRAW: KeySpec = KeySpec::new(
     KeyType::Bool,
     "true: the asker takes its own question back; only a run of the asking job may",
 );
-pub(crate) const PERMISSION_DECISION: KeySpec =
-    KeySpec::new("decision", KeyType::Str, "deny; allow requires the operator or an authorized ancestor delegating a crossing within its own effective grants");
+pub(crate) const PERMISSION_DECISION: KeySpec = KeySpec::new(
+    "decision",
+    KeyType::Str,
+    "deny; allow requires the operator or an authorized ancestor delegating a crossing within its own effective grants",
+);
 pub(crate) const PERMISSION_SCOPE: KeySpec =
     KeySpec::new("scope", KeyType::Str, "once|session (default once)");
 pub(crate) const PERMISSION_LIFETIME: KeySpec = KeySpec::new(
@@ -633,11 +643,9 @@ pub(crate) const ANSWERS: KeySpec = KeySpec::new(
     KeyType::Array(&KeyType::Any),
     "indexed answers for one or more questions; each item is {index(int), selection(str option label) | selections(array of labels, for multiSelect), text?(str rationale)} or {index, text(str free-form/'Other')}; text beside a choice is its rationale, delivered after the choice with structured selections retained; a bare string item is shorthand for {index:<position>, text:<string>}",
 );
-pub(crate) const BUG_CATEGORY: KeySpec = KeySpec::new(
-    "category",
-    KeyType::Str,
-    "tool_bug|prompt_issue|harness_friction|suggestion",
-);
+pub const BUG_CATEGORY_VALUES: &str = "tool_bug|prompt_issue|harness_friction|suggestion";
+pub(crate) const BUG_CATEGORY: KeySpec =
+    KeySpec::new("category", KeyType::Str, BUG_CATEGORY_VALUES);
 pub(crate) const RECIPE_CONTENT: KeySpec = KeySpec::new(
     "content",
     KeyType::Str,
@@ -877,7 +885,8 @@ pub(crate) const EXECUTOR_WEIGHT_ROOTS: KeySpec = KeySpec::new(
     "absolute directories inference starts search for pinned model files before downloading; replaces the list, [] clears it",
 );
 pub(crate) const EXECUTOR_MEMORY_DIAGNOSTIC: KeySpec = KeySpec::new(
-    "memoryDiagnostic", KeyType::Object,
+    "memoryDiagnostic",
+    KeyType::Object,
     "development local executor only: {runId, durationMs 1..=60000} attaches one memory comparison, null detaches; requires expectedGeneration, combines with no other configuration",
 );
 pub(crate) const EXECUTOR_EXPECTED_GENERATION: KeySpec = KeySpec::with_aliases(

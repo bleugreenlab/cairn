@@ -44,7 +44,7 @@ mod workspace;
 
 pub use nodes::ARTIFACT_PATCH_LABEL;
 pub use search::{AuthoredSearch, SEARCH_KIND_VALUES};
-pub use specs::BROWSER_ACTIONS;
+pub use specs::{BROWSER_ACTIONS, BUG_CATEGORY_VALUES};
 pub use types::*;
 
 use cairn_uri::ResourceKind;
@@ -570,12 +570,12 @@ mod tests {
                 for example in spec.example.split(" | ") {
                     for key in example_payload_keys(example) {
                         assert!(
-                        spec.accepts_key(&key),
-                        "{:?} {} example advertises `{key}`, which the mutation does not accept: {}",
-                        contract.kind,
-                        spec.label,
-                        spec.example
-                    );
+                            spec.accepts_key(&key),
+                            "{:?} {} example advertises `{key}`, which the mutation does not accept: {}",
+                            contract.kind,
+                            spec.label,
+                            spec.example
+                        );
                     }
                 }
             }
