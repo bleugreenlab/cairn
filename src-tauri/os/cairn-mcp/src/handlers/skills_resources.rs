@@ -231,11 +231,8 @@ pub async fn read_skill(
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
     let source = scope_source(orch, request, explicit_project).await?;
-    let skill = match resolve_skill_for_scope(
-        &library_roots::roots(&orch.config_dir, source.as_ref()),
-        skill_id,
-        explicit_project.is_some(),
-    ) {
+    let roots = library_roots::roots(&orch.config_dir, source.as_ref());
+    let skill = match resolve_skill_for_scope(&roots, skill_id, explicit_project.is_some()) {
         Ok(Some(skill)) => skill,
         Ok(None) => {
             return Err(match explicit_project {
@@ -272,7 +269,22 @@ pub async fn read_skill(
     };
 
     if path.is_empty() {
-        return Ok(render_skill(&skill, Some(&scope)));
+        let mut rendered = render_skill(&skill, Some(&scope));
+        if explicit_project.is_none() && skill.parent.is_none() {
+            let groups = config_skills::contextual_skill_groups(&roots, &policy)?;
+            let children = groups.children(&skill.id);
+            if children.len() > 0 {
+                rendered.push_str("\n## Related skills\n\n");
+                for child in children {
+                    let uri = build_skill_uri(&child.id, &[]);
+                    rendered.push_str(&format!(
+                        "- [{}]({uri}): {}\n",
+                        child.name, child.description
+                    ));
+                }
+            }
+        }
+        return Ok(rendered);
     }
 
     if path.len() == 1 && path[0].eq_ignore_ascii_case("SKILL.md") {

@@ -235,3 +235,38 @@ async fn project_scoped_skill_create_while_untrusted_says_not_in_force() {
     let body = std::fs::read_to_string(&skill_md).unwrap();
     assert!(body.contains("Updated."), "body: {body}");
 }
+
+#[tokio::test]
+async fn bare_parent_reads_show_live_child_descriptions_without_inlining_children() {
+    let (temp, _db, orch) = resource_orchestrator_fixture().await;
+    let cfg = config_dir(&temp);
+    write_workspace_skill(
+        &cfg,
+        "guide",
+        "Parent guide",
+        "Authored parent instructions.",
+    );
+    let child = cfg.join("skills/topic/SKILL.md");
+    std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+    let write_child = |description| {
+        std::fs::write(
+            &child,
+            format!("---\nname: topic\ndescription: {description}\nmetadata:\n  parent: guide\n---\n\nAuthored child instructions.\n"),
+        )
+        .unwrap();
+    };
+    write_child("Original child description");
+    let before = read(&orch, "cairn://skills/guide").await;
+    assert!(before.contains("[topic](cairn://skills/topic): Original child description"));
+    assert!(!before.contains("Authored child instructions."));
+    write_child("Changed child description");
+    let after = read(&orch, "cairn://skills/guide").await;
+    assert!(after.contains("(cairn://skills/topic): Changed child description"));
+    assert!(!after.contains("Original child description"));
+    let direct = read(&orch, "cairn://skills/topic").await;
+    assert!(direct.contains("Authored child instructions."));
+    assert!(!direct.contains("Related skills"));
+    assert!(read(&orch, "cairn://skills")
+        .await
+        .contains("cairn://skills/topic"));
+}

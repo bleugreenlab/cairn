@@ -3395,7 +3395,7 @@ pub fn start_agent_session(
         reasoning_effort,
         service_tier,
     ) = {
-        use crate::config::{skills as config_skills, ConfigResult};
+        use crate::config::skills as config_skills;
         let run_issue_id = db_context.run_issue_id.clone();
         let project_key = db_context.project_key.clone();
         let project_path_for_prompt = db_context.project_path.clone();
@@ -3435,28 +3435,27 @@ pub fn start_agent_session(
             result
         };
 
-        // Get list of available skills from files
-        let available_skills_for_prompt: Vec<(String, String, String)> = {
-            let skills = config_skills::list_skills(&session_library).unwrap_or_default();
-            let mut by_id = std::collections::BTreeMap::new();
-            for result in skills {
-                if let ConfigResult::Ok(skill) = result {
-                    // Shadow first, then evaluate the winning package metadata.
-                    by_id.entry(skill.id.clone()).or_insert(skill);
-                }
-            }
-            by_id.retain(|id, skill| {
-                contextual_policy.is_selected(
-                    crate::config::contextual_packages::ContextualPackageKind::Skill,
-                    id,
-                    &skill.bundles,
-                )
-            });
-            let mut result: Vec<(String, String, String)> = by_id
-                .into_iter()
-                .map(|(id, skill)| (id, skill.name, skill.description))
-                .collect();
-            result.sort_by(|a, b| a.1.cmp(&b.1));
+        let available_skills_for_prompt = {
+            let mut result: Vec<_> =
+                config_skills::contextual_skill_groups(&session_library, &contextual_policy)
+                    .map(|groups| {
+                        groups
+                            .top_level()
+                            .map(|skill| {
+                                (
+                                    skill.id.clone(),
+                                    skill.name.clone(),
+                                    skill.description.clone(),
+                                    groups
+                                        .children(&skill.id)
+                                        .map(|child| child.id.clone())
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            result.sort_by(|a: &(String, String, String, Vec<String>), b| a.1.cmp(&b.1));
             result
         };
 
@@ -3572,10 +3571,13 @@ pub fn start_agent_session(
                 }
                 content.push_str("## Skills\n\n");
                 content.push_str(
-                    "Skills are readable resources. Read `cairn://skills` for the full list, or read a specific skill with `cairn://skills/<id>`:\n\n",
+                    "Read `cairn://skills/<id>` for any listed skill. Read a parent for descriptions of its indented skills, or `cairn://skills` for the full inventory:\n\n",
                 );
-                for (id, name, description) in &available_skills_for_prompt {
-                    content.push_str(&format!("- **{}** (`{}`): {}\n", name, id, description));
+                for (id, name, description, children) in &available_skills_for_prompt {
+                    content.push_str(&format!("- **{name}** (`{id}`): {description}\n"));
+                    for child in children {
+                        content.push_str(&format!("  - `{child}`\n"));
+                    }
                 }
             }
 
@@ -5968,8 +5970,32 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{run_id} reaches the capturing backend: {error}"));
                 prompts.lock().unwrap().pop().unwrap()
             };
+        for (id, description, metadata) in [
+            ("catalog-guide", "Parent guide", ""),
+            (
+                "catalog-topic",
+                "Child topic description",
+                "metadata:\n  parent: catalog-guide\n",
+            ),
+            (
+                "catalog-orphan",
+                "Discoverable fallback",
+                "metadata:\n  parent: catalog-missing\n",
+            ),
+        ] {
+            let dir = orch.config_dir.join("skills").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {id}\ndescription: {description}\n{metadata}---\n\nBody"),
+            )
+            .unwrap();
+        }
         let thread = prompt_for("r-thread", "s-thread", "thread", None);
         let builder = prompt_for("r-builder", "s-builder", "build", None);
+        assert!(builder.contains("(`catalog-guide`): Parent guide\n  - `catalog-topic`\n"));
+        assert!(builder.contains("(`catalog-orphan`): Discoverable fallback"));
+        assert!(!builder.contains("Child topic description"));
         let build_task = prompt_for("r-task", "s-task", "build", None);
         let task_output = crate::models::OutputSchemaInfo {
             schema: crate::models::OutputSchema::Preset("return".to_string()),

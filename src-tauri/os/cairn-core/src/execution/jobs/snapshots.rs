@@ -1146,6 +1146,51 @@ mod host_snapshot_tests {
     use cairn_core_base::storage::{migrated_test_db, SearchIndex};
     use std::sync::Arc;
 
+    #[test]
+    fn named_parent_snapshot_keeps_only_authored_instructions_after_child_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = LibraryRoots::workspace(temp.path());
+        let write = |id, markdown| {
+            let dir = temp.path().join("skills").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), markdown).unwrap();
+        };
+        write(
+            "guide",
+            "---\nname: guide\ndescription: Parent\n---\n\nAuthored parent instructions.",
+        );
+        write(
+            "topic",
+            "---\nname: topic\ndescription: Original\nmetadata:\n  parent: guide\n---\n\nChild instructions.",
+        );
+        let agent = serde_json::from_value(serde_json::json!({
+            "id": "builder", "name": "Builder", "description": "",
+            "prompt": "Build", "skills": ["guide"]
+        }))
+        .unwrap();
+        let pinned = host_skill_snapshots(&roots, &agent);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(
+            pinned["guide"].prompt,
+            crate::models::SkillPrompt::inline("Authored parent instructions.")
+        );
+
+        write(
+            "topic",
+            "---\nname: topic\ndescription: Changed\nmetadata:\n  parent: guide\n---\n\nUpdated child instructions.",
+        );
+        let policy = crate::config::contextual_packages::ContextualPackagesConfig::default();
+        let live = crate::config::skills::contextual_skill_groups(&roots, &policy).unwrap();
+        assert_eq!(
+            live.children("guide").next().unwrap().description,
+            "Changed"
+        );
+        assert_eq!(
+            serde_json::to_vec(&pinned["guide"]).unwrap(),
+            serde_json::to_vec(&host_skill_snapshots(&roots, &agent)["guide"]).unwrap()
+        );
+    }
+
     fn thread_agent(prompt: &str) -> String {
         format!(
             "---\nname: Thread\ndescription: Holds an ongoing topic\ntools: mcp__cairn__read, mcp__cairn__run\nmodels: [lg]\nfence: allow\n---\n\n{prompt}\n"

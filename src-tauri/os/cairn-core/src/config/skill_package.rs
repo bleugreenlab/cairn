@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 
 use crate::skills::parse_skill_markdown;
 
@@ -55,15 +57,14 @@ pub(crate) fn build_fetched_skill(
 
 pub(crate) fn install_fetched_skill(
     skill: &FetchedSkill,
-    config_dir: &Path,
-    project_path: Option<&Path>,
+    roots: &LibraryRoots,
 ) -> Result<PathBuf, String> {
-    let skills_dir = if let Some(proj) = project_path {
-        cairn_config::project_source::library_kind_dir(proj, "skills")
-    } else {
-        config_dir.join("skills")
-    };
+    let target = roots.project_origin().unwrap_or(Origin::Workspace);
+    let skills_dir = roots
+        .layer_dir(LibraryKind::Skill, &target)
+        .ok_or("Missing skill install directory")?;
 
+    crate::skills::validate_skill_name(&skill.skill_id)?;
     let mut final_id = skill.skill_id.clone();
     let mut counter = 1;
     while skills_dir.join(&final_id).join("SKILL.md").exists() {
@@ -75,6 +76,38 @@ pub(crate) fn install_fetched_skill(
         super::skill_archive::validate_portable_relative_path(&file.relative_path)?;
     }
 
+    crate::skills::validate_skill_name(&final_id)?;
+    let markdown = skill
+        .files
+        .iter()
+        .find(|file| file.relative_path == "SKILL.md")
+        .ok_or("No SKILL.md found in the package")?;
+    let source =
+        std::str::from_utf8(&markdown.content).map_err(|_| "SKILL.md is not valid UTF-8")?;
+    let parsed = parse_skill_markdown(source)?;
+    super::skills::validate_prospective_skill(
+        roots,
+        &target,
+        &final_id,
+        parsed.parent.as_deref(),
+        &parsed.bundles,
+    )?;
+    let renamed = if final_id == parsed.id {
+        None
+    } else {
+        let (frontmatter, prompt) = crate::markdown_frontmatter::split_yaml_frontmatter(source)?;
+        let mut fields: serde_yaml::Mapping =
+            serde_yaml::from_str(frontmatter).map_err(|e| e.to_string())?;
+        fields.remove(serde_yaml::Value::from("id"));
+        fields.insert("name".into(), final_id.as_str().into());
+        let frontmatter = serde_yaml::to_string(&fields).map_err(|e| e.to_string())?;
+        let markdown = format!("---\n{frontmatter}---\n\n{prompt}\n");
+        let rewritten = parse_skill_markdown(&markdown)?;
+        if rewritten.id != final_id {
+            return Err(format!("Renamed skill does not resolve as `{final_id}`"));
+        }
+        Some(markdown)
+    };
     let target_dir = skills_dir.join(&final_id);
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Failed to create skill directory: {}", e))?;
@@ -85,7 +118,14 @@ pub(crate) fn install_fetched_skill(
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create directory: {}", e))?;
         }
-        std::fs::write(&dest, &file.content)
+        let content = if file.relative_path == "SKILL.md" {
+            renamed
+                .as_deref()
+                .map_or(file.content.as_slice(), str::as_bytes)
+        } else {
+            &file.content
+        };
+        std::fs::write(&dest, content)
             .map_err(|e| format!("Failed to write {}: {}", file.relative_path, e))?;
     }
 
@@ -172,7 +212,7 @@ mod tests {
             ],
         );
 
-        let result = install_fetched_skill(&skill, config_dir, None).unwrap();
+        let result = install_fetched_skill(&skill, &LibraryRoots::workspace(config_dir)).unwrap();
         assert!(result.join("SKILL.md").exists());
         assert!(result.join("scripts/run.py").exists());
         assert!(result.join("references/guide.md").exists());
@@ -193,10 +233,35 @@ mod tests {
                 "---\nname: my-skill\ndescription: Existing\n---\n\nOld.",
             );
         }
-        let result =
-            install_fetched_skill(&markdown_skill("my-skill", "New"), config_dir, None).unwrap();
+        let result = install_fetched_skill(
+            &markdown_skill("my-skill", "New"),
+            &LibraryRoots::workspace(config_dir),
+        )
+        .unwrap();
         assert!(result.ends_with("my-skill-2"));
         assert!(config_dir.join("skills/my-skill/SKILL.md").exists());
+    }
+
+    #[test]
+    fn renamed_import_exports_a_readable_archive_with_its_parent() {
+        use super::super::skill_archive::{build_skill_archive, parse_skill_archive};
+
+        let temp = tempfile::tempdir().unwrap();
+        let roots = LibraryRoots::workspace(temp.path());
+        let source = tempfile::tempdir().unwrap();
+        write_skill_md(source.path(), "---\nname: child\ndescription: A child\nmetadata:\n  parent: guide\n---\n\nAuthored instructions.");
+        let archive = build_skill_archive("child", source.path()).unwrap();
+        let fetched = parse_skill_archive(&archive, "child.skill").unwrap();
+        install_fetched_skill(&fetched, &roots).unwrap();
+        let renamed = install_fetched_skill(&fetched, &roots).unwrap();
+        let exported = build_skill_archive("child-1", &renamed).unwrap();
+        let imported = parse_skill_archive(&exported, "child-1.skill").unwrap();
+        assert_eq!(imported.skill_id, "child-1");
+        assert_eq!(imported.prompt, "Authored instructions.");
+        let skill = super::super::skills::get_skill(&roots, "child-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(skill.parent.as_deref(), Some("guide"));
     }
 
     #[test]
@@ -206,8 +271,7 @@ mod tests {
         let project_path = temp.path().join("project");
         let result = install_fetched_skill(
             &markdown_skill("test-skill", "Test"),
-            &config_dir,
-            Some(&project_path),
+            &LibraryRoots::at(&config_dir, Some(&project_path)),
         )
         .unwrap();
         assert!(result.starts_with(project_path.join(".cairn/skills")));

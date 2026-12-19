@@ -12,10 +12,6 @@
 //! carry onto the new HEAD unless that edit changed one of them too, which is
 //! refused naming the file; a refusal, an invalid path or a failed commit
 //! leaves the store's HEAD where it was.
-//!
-//! The staging directory is laid out like a checkout: its `.cairn` directory
-//! holds the store root's contents. Helpers that still take a project path and
-//! append `.cairn` (skill package installs) therefore land in staging too.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,10 +35,7 @@ pub(crate) enum ProjectWrite {
     /// The checkout's `.cairn` during the operator's own Settings save:
     /// written into the save's staged copy, which the save then lands or
     /// commits (`crate::config::operator_save`).
-    Operator {
-        roots: LibraryRoots,
-        staged_checkout: PathBuf,
-    },
+    Operator { roots: LibraryRoots },
 }
 
 impl ProjectWrite {
@@ -70,18 +63,6 @@ impl ProjectWrite {
     pub(crate) fn is_operator_save(&self) -> bool {
         matches!(self, Self::Operator { .. })
     }
-
-    /// A checkout-shaped path for helpers that still append `.cairn` to a
-    /// project path: the checkout in tree, the staging copy for a store.
-    pub(crate) fn project_path(&self) -> Option<&Path> {
-        match self {
-            Self::InTree(roots) => roots.project.as_ref().map(|project| project.path.as_path()),
-            Self::Store(staging) => Some(staging.project_path()),
-            Self::Operator {
-                staged_checkout, ..
-            } => Some(staged_checkout.as_path()),
-        }
-    }
 }
 
 impl Orchestrator {
@@ -100,10 +81,7 @@ impl Orchestrator {
         let roots = library_roots::roots(&self.config_dir, Some(&ctx));
         Ok(
             match crate::config::operator_save::staged_roots(&ctx, roots.clone())? {
-                Some((roots, staged_checkout)) => ProjectWrite::Operator {
-                    roots,
-                    staged_checkout,
-                },
+                Some((roots, _)) => ProjectWrite::Operator { roots },
                 None => ProjectWrite::InTree(roots),
             },
         )
@@ -175,11 +153,6 @@ impl StoreStaging {
     /// and packs, with the project layer at the staging copy.
     pub(crate) fn roots(&self) -> &LibraryRoots {
         &self.roots
-    }
-
-    /// A checkout-shaped path whose `.cairn` is the staging copy.
-    pub(crate) fn project_path(&self) -> &Path {
-        self.dir.path()
     }
 
     fn definitions_root(&self) -> PathBuf {

@@ -101,15 +101,19 @@ pub fn normalize_bundles(values: &mut Vec<String>) -> Result<(), String> {
 pub fn load_contextual_packages(
     source: Option<&crate::project_source::ProjectConfigSource<'_>>,
 ) -> ContextualPackagesConfig {
-    let mut config: ContextualPackagesConfig = source
+    let config = source
         .map(super::project_settings::load_project_settings_read_only)
         .and_then(|settings| settings.contextual_packages)
         .unwrap_or_default();
-    config.owning_packs = pack_ownership_index(&cairn_common::paths::cairn_home());
-    config
+    config.with_pack_ownership()
 }
 
 impl ContextualPackagesConfig {
+    pub fn with_pack_ownership(mut self) -> Self {
+        self.owning_packs = pack_ownership_index(&cairn_common::paths::cairn_home());
+        self
+    }
+
     pub fn normalize(&mut self) -> Result<(), String> {
         if let Some(bundles) = &mut self.bundles {
             normalize_bundles(bundles)?;

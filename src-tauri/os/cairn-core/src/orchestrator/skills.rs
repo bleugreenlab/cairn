@@ -118,6 +118,7 @@ impl ConfigResource for SkillResource {
         config_skills::FileSkill {
             id,
             name: input.name,
+            parent: None,
             description: input.description,
             prompt: input.prompt,
             allowed_tools: input.allowed_tools,
@@ -160,6 +161,7 @@ impl ConfigResource for SkillResource {
         config_skills::FileSkill {
             id: id.to_string(),
             name: input.name.unwrap_or_else(|| existing.name.clone()),
+            parent: existing.parent.clone(),
             description: input
                 .description
                 .unwrap_or_else(|| existing.description.clone()),
@@ -220,6 +222,7 @@ impl ConfigResource for SkillResource {
         config_skills::FileSkill {
             id: id.to_string(),
             name: source.name.clone(),
+            parent: source.parent.clone(),
             description: source.description.clone(),
             prompt: source.prompt.clone(),
             allowed_tools: source.allowed_tools.clone(),
@@ -418,11 +421,11 @@ impl Orchestrator {
             project.as_ref().and_then(ProjectWrite::reviewed_checkout),
         )?;
 
-        let installed_dir = crate::config::skill_package::install_fetched_skill(
-            &fetched,
-            &self.config_dir,
-            project.as_ref().and_then(ProjectWrite::project_path),
-        )?;
+        let workspace_roots = LibraryRoots::workspace(&self.config_dir);
+        let roots = project
+            .as_ref()
+            .map_or(&workspace_roots, ProjectWrite::roots);
+        let installed_dir = crate::config::skill_package::install_fetched_skill(&fetched, roots)?;
 
         // Derive the final skill ID from the installed directory name
         let final_id = installed_dir
