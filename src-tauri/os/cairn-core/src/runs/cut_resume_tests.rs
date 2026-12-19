@@ -639,3 +639,53 @@ async fn a_claude_terminal_error_parks_the_process_warm_or_stops_a_one_shot() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unowned_active_runs_block_cut_resume_selection_and_locked_recheck() {
+    let (orch, db, prompts, _backend) = host("cut-unowned-active-run").await;
+    seed_node_job(&db, "j", 1, "active").await;
+    seed_turn(
+        &db,
+        "cut",
+        "j",
+        Some("r-j"),
+        1,
+        "interrupted",
+        "initial",
+        Some("provider_failure"),
+    )
+    .await;
+    rest_on_cut(&db, "j", "running").await;
+
+    let select = || {
+        let orch = orch.clone();
+        tokio::task::spawn_blocking(move || super::select_owed_resumes(&orch).unwrap())
+    };
+    let selected = select().await.unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].head_turn_id, "cut");
+    assert!(orch.process_state.find_process_by_session("s-j").is_none());
+
+    for active in ["starting", "live"] {
+        db.execute(
+            "UPDATE runs SET status = ?1 WHERE id = 'r-j'",
+            params![active],
+        )
+        .await
+        .unwrap();
+        assert!(select().await.unwrap().is_empty(), "{active}");
+        assert_eq!(tick(&orch, BOOT_AT).await.admitted, 0, "{active}");
+
+        let (orch, owed) = (orch.clone(), selected[0].clone());
+        assert!(matches!(
+            tokio::task::spawn_blocking(move || super::attend_owed_resume(&orch, &owed, BOOT_AT))
+                .await
+                .unwrap()
+                .unwrap(),
+            super::Attended::Skipped
+        ));
+        assert!(ledger(&db, "cut").await.is_empty(), "{active}");
+    }
+    assert!(launched_turns(&db, "j").await.is_empty());
+    assert!(prompts.lock().unwrap().is_empty());
+}

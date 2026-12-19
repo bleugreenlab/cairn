@@ -2847,6 +2847,68 @@ async fn a_shutdown_cut_off_before_rederiving_its_jobs_still_resumes_every_one()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_cut_resumes_while_detached_batch_keeps_job_running() {
+    use cairn_core_base::storage::RowExt as _;
+
+    let (orch, db, prompts, _backend) = host("shutdown-cut-detached-batch").await;
+    seed_shutdown_cut(&db, "j", 1, false).await;
+    db.execute(
+        "INSERT INTO run_batch_detached (request_id, job_id, run_id, state, reason, created_ms)
+         VALUES ('batch', 'j', 'r-j', 'running', 'test', 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+
+    reconcile(&orch).await;
+    assert_eq!(status(&db, "j").await, "running");
+    let batch_state = || {
+        db.query_opt(
+            "SELECT state FROM run_batch_detached WHERE request_id = 'batch'",
+            (),
+            |row| row.text(0),
+        )
+    };
+    assert_eq!(batch_state().await.unwrap().as_deref(), Some("running"));
+    let active = db
+        .query_opt(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE job_id = 'j' AND status IN ('starting', 'live')),
+                    EXISTS (SELECT 1 FROM turns WHERE job_id = 'j' AND state IN ('pending', 'running', 'yielded')),
+                    EXISTS (SELECT 1 FROM agent_waits WHERE job_id = 'j' AND state IN ('pending', 'resolving'))",
+            (),
+            |row| Ok((row.i64(0)?, row.i64(1)?, row.i64(2)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(active, Some((0, 0, 0)));
+    assert!(orch.process_state.find_process_by_session("s-j").is_none());
+    assert_eq!(
+        owed_resumes(&orch).await,
+        [("j".to_string(), "turn-j".to_string())]
+    );
+
+    assert_eq!(resume(&orch).await.admitted, 1);
+    let turns = launched_turns(&db, "j").await;
+    assert_eq!(turns.len(), 1);
+    let predecessor = db
+        .query_opt(
+            "SELECT predecessor_id FROM turns WHERE id = ?1",
+            (turns[0].0.clone(),),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(predecessor.as_deref(), Some("turn-j"));
+    assert_eq!(ledger(&db, "turn-j").await, ["attempt:1/admitted"]);
+    await_prompts(&prompts, 1).await;
+    assert_eq!(tick(&orch, BOOT_AT + RETRY_SECS).await.admitted, 0);
+    assert_eq!(launched_turns(&db, "j").await, turns);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+    assert_eq!(batch_state().await.unwrap().as_deref(), Some("running"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrected_rollout_marker_leaves_only_the_eligible_head_owed() {
     let (orch, db, prompts, _backend) = host("restart-rollout-correction").await;
     for (number, job) in [(1, "fresh"), (2, "succeeded"), (3, "legacy")] {

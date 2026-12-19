@@ -398,23 +398,28 @@ pub(crate) static WATCHDOG_STRANDED_JOB_SQL: std::sync::LazyLock<String> =
         )
     });
 
-const OWED_RESTING_SQL: &str = "(
-       (j.status IN ('pending', 'idle')
-        AND NOT EXISTS (SELECT 1 FROM runs r
-                         WHERE r.job_id = j.id AND r.status IN ('starting', 'live')))
+const ACTIVE_AGENT_RUN_SQL: &str = "EXISTS (SELECT 1 FROM runs r
+    WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))";
+
+static OWED_RESTING_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "(
+       (j.status IN ('pending', 'idle') AND NOT {ACTIVE_AGENT_RUN_SQL})
     OR (j.status = 'running'
         AND NOT EXISTS (SELECT 1 FROM turns live
                          WHERE live.job_id = j.id
                            AND live.state IN ('pending', 'running', 'yielded'))
         AND NOT EXISTS (SELECT 1 FROM agent_waits w
-                         WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving'))))";
+                         WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving'))))"
+    )
+});
 
 fn warm_or_resting(
     orch: &crate::orchestrator::Orchestrator,
-    status: &str,
+    has_active_run: bool,
     session_id: Option<&str>,
 ) -> bool {
-    status != "running"
+    !has_active_run
         || session_id.is_some_and(|session| {
             orch.process_state.find_warm_by_session(session).is_some()
                 || orch
@@ -451,13 +456,15 @@ fn select_owed_resumes(
     use cairn_core_base::storage::RowExt as _;
     let db = orch.db.local.clone();
     let sql = format!(
-        "SELECT j.id, ht.id, ht.end_reason, ht.predecessor_id, j.status, j.current_session_id
+        "SELECT j.id, ht.id, ht.end_reason, ht.predecessor_id,
+                {ACTIVE_AGENT_RUN_SQL}, j.current_session_id
          FROM jobs j {JOB_HEAD_JOIN_SQL}
          WHERE (ht.end_reason = 'launch_refused' OR {cut})
-           AND {OWED_RESTING_SQL}
+           AND {resting}
            AND NOT {stranded}
          ORDER BY j.created_at, j.id",
         cut = cut_turn_sql("ht"),
+        resting = OWED_RESTING_SQL.as_str(),
         stranded = WATCHDOG_STRANDED_JOB_SQL.as_str(),
     );
     let heads = cairn_core_base::storage::run_db_blocking({
@@ -469,7 +476,7 @@ fn select_owed_resumes(
                     row.text(1)?,
                     row.text(2)?,
                     row.opt_text(3)?,
-                    row.text(4)?,
+                    row.i64(4)? != 0,
                     row.opt_text(5)?,
                 ))
             })
@@ -481,7 +488,9 @@ fn select_owed_resumes(
     let heads: Vec<_> = heads
         .into_iter()
         .filter(|(job_id, ..)| !tailing.contains(job_id))
-        .filter(|(_, _, _, _, status, session)| warm_or_resting(orch, status, session.as_deref()))
+        .filter(|(_, _, _, _, has_active_run, session)| {
+            warm_or_resting(orch, *has_active_run, session.as_deref())
+        })
         .map(|(job_id, head, reason, predecessor, _, _)| (job_id, head, reason, predecessor))
         .collect();
     cairn_core_base::storage::run_db_blocking(move || async move {
@@ -1543,17 +1552,20 @@ fn restart_head_still_matches(
     let job_id = job_id.to_string();
     let turn_id = turn_id.to_string();
     let sql = format!(
-        "SELECT j.status, j.current_session_id FROM jobs j {JOB_HEAD_JOIN_SQL}
-         WHERE j.id = ?1 AND {OWED_RESTING_SQL} AND ht.id = ?2"
+        "SELECT {ACTIVE_AGENT_RUN_SQL}, j.current_session_id FROM jobs j {JOB_HEAD_JOIN_SQL}
+         WHERE j.id = ?1 AND {resting} AND ht.id = ?2",
+        resting = OWED_RESTING_SQL.as_str(),
     );
     let resting = cairn_core_base::storage::run_db_blocking(move || async move {
         db.query_opt(&sql, (job_id, turn_id), |row| {
-            Ok((row.text(0)?, row.opt_text(1)?))
+            Ok((row.i64(0)? != 0, row.opt_text(1)?))
         })
         .await
         .map_err(|error| error.to_string())
     })?;
-    Ok(resting.is_some_and(|(status, session)| warm_or_resting(orch, &status, session.as_deref())))
+    Ok(resting.is_some_and(|(has_active_run, session)| {
+        warm_or_resting(orch, has_active_run, session.as_deref())
+    }))
 }
 
 pub(crate) static RUNNING_WITH_NOTHING_BEHIND_SQL: std::sync::LazyLock<String> =
