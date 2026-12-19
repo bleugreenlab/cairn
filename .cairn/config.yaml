@@ -1898,12 +1898,13 @@ extraInputs:
   - src-tauri/verification-specs/tests/**
   - src-tauri/os/cairn-common/**
   - src-tauri/os/cairn-uri/**
-  # Fixture and contract generators compile API source outside the Bun workspace graph.
   ts:scripts:
+  - src-tauri/os/cairn-inference/engine-pins.json
   # Publication conflict grace and the Rust actor share one heartbeat interval.
   - src-tauri/os/cairn-core/src/publications/heartbeat.json
   # The fleet wire inventory pin checks the protocol lane's impact coverage.
   - .cairn/config.yaml
+  # Fixture and contract generators compile API source outside the Bun workspace graph.
   - api/**
   # Cross-language pin test reads the backend synthetic-workspace import list.
   - src-tauri/os/cairn-core/src/execution/inputs.rs
