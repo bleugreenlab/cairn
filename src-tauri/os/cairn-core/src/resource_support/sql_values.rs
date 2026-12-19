@@ -129,6 +129,9 @@ pub async fn read_sql_rows_window(
 
 pub const TYPED_SQL_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+pub const JS_SQL_ROW_LIMIT: usize = 10_000;
+pub const JS_SQL_ROW_OBJECT_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedSqlRead {
     pub target: String,
@@ -142,10 +145,7 @@ impl TypedSqlRead {
     pub fn window(&self) -> SqlRowsWindow {
         SqlRowsWindow {
             offset: self.offset,
-            limit: self
-                .limit
-                .unwrap_or(DB_SQL_DEFAULT_LIMIT)
-                .min(DB_SQL_MAX_LIMIT),
+            limit: self.limit.unwrap_or(JS_SQL_ROW_LIMIT).min(JS_SQL_ROW_LIMIT),
             max_bytes: self
                 .max_bytes
                 .unwrap_or(TYPED_SQL_MAX_BYTES)

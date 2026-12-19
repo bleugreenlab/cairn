@@ -1479,6 +1479,19 @@ mod callback_surface {
             ..agent_snapshot()
         };
         let (temp, db, orch, cwd) = setup_with_agent(run_id, false, planner).await;
+        let title = format!("replyfixture {}", "sample ".repeat(18));
+        let excerpt = format!("replyfixture {}", "description ".repeat(12));
+        db.execute(
+            "INSERT INTO issues (id, project_id, number, title, description, created_at, updated_at)
+             WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 2500)
+             SELECT 'reply-fixture-' || n, runs.project_id, 1000 + n, ?1, ?2, 1, 1
+             FROM seq CROSS JOIN runs WHERE runs.id = ?3",
+            params![title, excerpt, run_id],
+        )
+        .await
+        .unwrap();
+        let index = orch.db.search_index();
+        while index.apply_pending(&db).await.unwrap() > 0 {}
         let path = temp.path().join("javascript-input.log");
         let mut body = (0..20_000)
             .map(|i| format!("record {i}\n"))
@@ -1490,11 +1503,13 @@ mod callback_surface {
             const uri: string = INPUT;
             const [file, search, rows, mixed] = await Promise.all([
                 cairn.read(uri),
-                cairn.search("javascript", {limit: 1}),
+                cairn.search("replyfixture", {kind: "issue", limit: 2500, local: true}),
                 cairn.db("SELECT NULL AS missing, 9007199254740993 AS exact"),
                 cairn.readMany(["cairn://" + "mcp/axon", uri, "cairn:~/" + "browser"]),
             ]);
             if (file.error || search.error) throw new Error(JSON.stringify({file: file.error, search: search.error}));
+            if (search.body.length <= 524288 || search.shownUnits !== 2500)
+                throw new Error("search incomplete: " + search.body.length + " bytes, " + search.shownUnits + " hits");
             let denied = false;
             try { await cairn["write"]([]); } catch (error) { denied = String(error).includes("run({js})"); }
             const summary = {
@@ -1614,7 +1629,7 @@ mod callback_surface {
         std::fs::write(&oversized, "x".repeat((1 << 20) + 1)).unwrap();
         let oversized = format!("file:{}", oversized.display());
 
-        for (count, kib) in [(16, 96), (32, 288)] {
+        for (count, kib) in [(16, 96), (32, 288), (1, 640)] {
             let bytes = kib * 1024;
             let mut paths = Vec::new();
             for index in 0..count {
@@ -1634,6 +1649,17 @@ mod callback_surface {
                 const paths = PATHS;
                 const records = await cairn.readMany(paths);
                 if (records.length !== paths.length) throw new Error("record count");
+                if (paths.length === 1) {
+                    const single = await cairn.read(paths[0]);
+                    if (single.error || single.body !== records[0].body)
+                        throw new Error("read differs from readMany");
+                    const rows = await cairn.db(
+                        "WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 3500) SELECT n AS numbered_value_for_the_middle_row_of_a_multi_thousand_row_javascript_database_reply FROM seq"
+                    );
+                    if (rows.length !== 3500 ||
+                        rows[1749].numbered_value_for_the_middle_row_of_a_multi_thousand_row_javascript_database_reply !== 1750)
+                        throw new Error("database rows missing");
+                }
                 let good = 0;
                 for (let i = 0; i < records.length; i++) {
                     const record = records[i];
@@ -1682,7 +1708,9 @@ mod callback_surface {
                 let cell = dispatch("read_batch", &parallel).await;
                 assert!(cell.js_failed);
                 assert!(
-                    cell.text.contains("JavaScript host value budget exceeded"),
+                    cell.text.contains(
+                        "cairn.readMany exceeded the 16777216-byte aggregate host crossing ceiling"
+                    ),
                     "{}",
                     cell.text
                 );
@@ -1728,6 +1756,82 @@ mod callback_surface {
             .unwrap(),
             Some(0)
         );
+    }
+
+    #[tokio::test]
+    async fn javascript_run_keeps_numbered_output_whole_and_reports_capture_overflow() {
+        use cairn_common::js_call::CellEnvelope;
+        use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+
+        let run_id = "run-javascript-whole-output";
+        let (_temp, _db, orch, cwd) = setup(run_id).await;
+        let numbered = r#"awk 'BEGIN { for (i=1; i<=100000; i++) printf "row-%06d: data\n", i }'; printf 'test-stderr\n' >&2; exit 7"#;
+        let overflow = r#"awk 'BEGIN { for (i=1; i<=600000; i++) printf "row-%06d: data\n", i }'"#;
+        let callback = |mut payload: Value| {
+            stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+            let request = request(&cwd, Some(run_id), payload);
+            let orch = &orch;
+            async move { cairn_mcp::dispatch::dispatch_tool(orch, &request).await }
+        };
+
+        let source = r#"
+            const child = await cairn.run([{command: NUMBERED}]);
+            if (!child.settled || child.succeeded || child.items[0].exitCode !== 7)
+                throw new Error("nested run lost its exit status");
+            const start = child.text.indexOf("row-000001: data\n");
+            const last = "row-100000: data\n";
+            const end = child.text.indexOf(last) + last.length;
+            const bytes = end - start;
+            if (start < 0 || bytes !== 1700000
+                || child.text.slice(start + 49999 * 17, start + 50000 * 17) !== "row-050000: data\n"
+                || !child.text.includes("stderr:\ntest-stderr"))
+                throw new Error("nested output was incomplete: " + bytes);
+            const oversized = await cairn.run([{command: OVERFLOW}]);
+            if (!oversized.settled || oversized.succeeded || oversized.items[0].exitCode !== 0
+                || oversized.overCeiling?.ceiling_bytes !== 8388608
+                || !oversized.handle?.includes("/batches/"))
+                throw new Error("overflow was not recoverable: " + JSON.stringify(oversized));
+            return bytes;
+        "#
+        .replace("NUMBERED", &json!(numbered).to_string())
+        .replace("OVERFLOW", &json!(overflow).to_string());
+        let answer = callback(json!({"js": source})).await;
+        assert!(answer.refusal.is_none(), "{}", answer.content);
+        let cell: CellEnvelope = serde_json::from_str(&answer.content).unwrap();
+        assert!(!cell.js_failed, "{}", cell.text);
+        assert_eq!(cell.text, "1700000");
+
+        let top = callback(one_command(numbered)).await;
+        assert!(top.refusal.is_none(), "{}", top.content);
+        let text = run_text(&top.content);
+        assert!(text.contains("row-000001: data"), "{text}");
+        assert!(text.contains("row-100000: data"), "{text}");
+        assert!(text.contains("test-stderr"), "{text}");
+        assert!(text.contains("tail kept below"), "{text}");
+        assert!(!text.contains("row-050000: data"), "{text}");
+
+        let command = r#"head -c 7340032 /dev/zero | tr '\000' x"#;
+        let source = format!(
+            "const r = await cairn.run([{{command: {command}}}, {{command: {command}}}]); \
+             return {{settled: r.settled, succeeded: r.succeeded, handle: r.handle, \
+             overCeiling: r.overCeiling, items: r.items}};",
+            command = json!(command),
+        );
+        let answer = callback(json!({"js": source})).await;
+        assert!(answer.refusal.is_none(), "{}", answer.content);
+        let cell: CellEnvelope = serde_json::from_str(&answer.content).unwrap();
+        assert!(!cell.js_failed, "{}", cell.text);
+        let result: Value = serde_json::from_str(&cell.text).unwrap();
+        assert_eq!(result["settled"], true, "{result}");
+        assert_eq!(result["succeeded"], false, "{result}");
+        assert_eq!(
+            result["overCeiling"]["batch_ceiling_bytes"], 12582912,
+            "{result}"
+        );
+        assert_eq!(result["overCeiling"]["items"][0]["index"], 1, "{result}");
+        assert_eq!(result["items"][0]["exitCode"], 0, "{result}");
+        assert_eq!(result["items"][1]["exitCode"], 0, "{result}");
+        assert!(result["handle"].as_str().unwrap().contains("/batches/"));
     }
 
     #[tokio::test]

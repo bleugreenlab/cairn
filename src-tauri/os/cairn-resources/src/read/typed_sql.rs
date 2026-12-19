@@ -111,7 +111,7 @@ pub(crate) async fn read_typed_sql(
 mod tests {
     use super::*;
     use cairn_core::internal::resource_support::sql_values::{
-        SqlRowsCut, DB_SQL_MAX_LIMIT, TYPED_SQL_MAX_BYTES,
+        SqlRowsCut, JS_SQL_ROW_LIMIT, TYPED_SQL_MAX_BYTES,
     };
     use cairn_db::turso::Value;
 
@@ -182,10 +182,11 @@ mod tests {
             "cairn://db",
             "SELECT label FROM db_projection_rows ORDER BY id",
         );
+        assert_eq!(query.window().limit, JS_SQL_ROW_LIMIT);
         query.limit = Some(usize::MAX);
         query.max_bytes = Some(usize::MAX);
         let all = read_typed_sql(&orch, &request(), &query).await.unwrap();
-        assert_eq!(all.window.limit, DB_SQL_MAX_LIMIT);
+        assert_eq!(all.window.limit, JS_SQL_ROW_LIMIT);
         assert_eq!(all.window.max_bytes, TYPED_SQL_MAX_BYTES);
         assert_eq!(all.rows.len(), 3);
 

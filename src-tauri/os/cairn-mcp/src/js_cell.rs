@@ -103,7 +103,7 @@ pub(super) async fn prepare(
 const HOST_CALL_LIMIT: usize = 64;
 const HOST_IN_FLIGHT_LIMIT: usize = 8;
 const VALUE_BYTES: usize = 1024 * 1024;
-const READ_MANY_REPLY_BYTES: usize = 12 * VALUE_BYTES;
+const DATA_REPLY_BYTES: usize = 12 * VALUE_BYTES;
 const TOTAL_CROSSING_BYTES: usize = 16 * VALUE_BYTES;
 const ARGUMENT_LIMIT: usize = 8;
 const END_DRAIN: Duration = Duration::from_secs(2);
@@ -166,14 +166,41 @@ impl Driver {
                     self.vm.resolve(id, Err(reason))?;
                 }
                 HostReply::Value(value) => {
-                    let wire = value.to_wire();
-                    drop(value);
-                    let limit = if function == Binding::ReadMany as u32 {
-                        READ_MANY_REPLY_BYTES
-                    } else {
-                        VALUE_BYTES
+                    let run_handle = match &value {
+                        djs_embed::Data::Object(fields) if function == Binding::Run as u32 => {
+                            fields.iter().find_map(|(key, value)| {
+                                (key == "handle").then(|| value.as_str()).flatten()
+                            })
+                        }
+                        _ => None,
                     };
-                    self.charge(wire.len(), limit)?;
+                    let wire = value.to_wire();
+                    let binding = [
+                        Binding::Read,
+                        Binding::ReadMany,
+                        Binding::Search,
+                        Binding::Db,
+                        Binding::Run,
+                    ]
+                    .into_iter()
+                    .find(|binding| *binding as u32 == function);
+                    if let Some(binding) = binding {
+                        let (limit, scope) = if wire.len() > DATA_REPLY_BYTES {
+                            (DATA_REPLY_BYTES, "encoded reply")
+                        } else {
+                            (TOTAL_CROSSING_BYTES, "aggregate host crossing")
+                        };
+                        self.charge(wire.len(), DATA_REPLY_BYTES).map_err(|_| {
+                            let recovery = run_handle
+                                .map(|handle| format!("; recover the batch at {handle}"))
+                                .unwrap_or_default();
+                            Error::Data(format!(
+                                "cairn.{binding} exceeded the {limit}-byte {scope} ceiling{recovery}"
+                            ))
+                        })?;
+                    } else {
+                        self.charge(wire.len(), VALUE_BYTES)?;
+                    }
                     self.vm.resolve(id, Ok(Value::Wire(&wire)))?;
                 }
             }
@@ -359,6 +386,19 @@ pub(super) enum Binding {
     Run,
     WaitFor,
     Ask,
+}
+
+impl std::fmt::Display for Binding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Read => "read",
+            Self::ReadMany => "readMany",
+            Self::Search => "search",
+            Self::Db => "db",
+            Self::Run => "run",
+            _ => return write!(f, "{self:?}"),
+        })
+    }
 }
 
 impl Binding {
@@ -906,13 +946,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_read_many_allowance_is_directional_and_shared() {
+    async fn data_reply_allowance_is_directional_and_shared() {
         for source in [
             "await other();",
+            "await oversizedRun();",
             "await readMany(['x'.repeat(1048577)]);",
             "await Promise.all([readMany(['a']), readMany(['b']), readMany(['pending'])]);",
         ] {
             let concurrent = source.contains("Promise.all");
+            let oversized = source.contains("oversized");
             let deadline = Instant::now() + CELL_TIME;
             let (image, permit) = prepare(
                 source,
@@ -920,7 +962,8 @@ mod tests {
                 Arc::new(Semaphore::new(1)),
                 vec![
                     HostFn::asynchronous(Binding::ReadMany as u32, "readMany"),
-                    HostFn::asynchronous(Binding::Read as u32, "other"),
+                    HostFn::asynchronous(Binding::Load as u32, "other"),
+                    HostFn::asynchronous(Binding::Run as u32, "oversizedRun"),
                 ],
             )
             .await
@@ -939,7 +982,8 @@ mod tests {
                     let mut interrupted = interrupted.clone();
                     let settled = &settled;
                     async move {
-                        let value = Data::String("x".repeat(9 * VALUE_BYTES));
+                        let size = if oversized { 13 } else { 9 };
+                        let value = Data::String("x".repeat(size * VALUE_BYTES));
                         if concurrent {
                             barrier.wait().await;
                             if call.args[0].as_array().unwrap()[0].as_str() == Some("pending") {
@@ -947,15 +991,28 @@ mod tests {
                                 settled.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
-                        HostReply::Value(value)
+                        if oversized {
+                            HostReply::Value(Data::Object(vec![
+                                ("text".into(), value),
+                                ("handle".into(), Data::String("cairn:~/batches/7".into())),
+                            ]))
+                        } else {
+                            HostReply::Value(value)
+                        }
                     }
                 },
                 || interrupt.send(true).unwrap(),
             )
             .await;
+            let expected = if oversized {
+                "cairn.run exceeded the 12582912-byte encoded reply ceiling; recover the batch at cairn:~/batches/7"
+            } else if concurrent {
+                "cairn.readMany exceeded the 16777216-byte aggregate host crossing ceiling"
+            } else {
+                "JavaScript host value budget exceeded"
+            };
             assert!(
-                matches!(result, Err(Error::Data(ref message))
-                if message == "JavaScript host value budget exceeded"),
+                matches!(result, Err(Error::Data(ref message)) if message == expected),
                 "{source}: {result:?}"
             );
             assert_eq!(
@@ -963,7 +1020,7 @@ mod tests {
                 if concurrent {
                     3
                 } else {
-                    usize::from(source.contains("other"))
+                    usize::from(oversized || source.contains("other"))
                 }
             );
             assert_eq!(
