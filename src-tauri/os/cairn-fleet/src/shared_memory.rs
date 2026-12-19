@@ -457,10 +457,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     /// Durable exits must be acknowledged even while standing is warming or a
     /// process census has a gap; acknowledgment does not open admission.
     fn observe_shared_settlements(&self, entry: &ExecutorConnectionState, now: u64) {
-        let id = &entry.identity.executor_id;
-        if !self.tracks_shared_memory_executor(id) {
-            return;
-        }
         let Some(sample) = &entry.health.host.shared_memory else {
             return;
         };
@@ -482,6 +478,10 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 .as_ref()
                 .is_none_or(|id| id.is_empty() || id.len() > 128)
         {
+            return;
+        }
+        let id = &entry.identity.executor_id;
+        if !self.tracks_shared_memory_executor(id) {
             return;
         }
         if let Err(error) = self.process_shared_settlement_prefix(

@@ -182,7 +182,8 @@ const SLOW_CONNECTION_LOCK: Duration = Duration::from_millis(100);
 /// The connection table, held. Logs on release if it was held past
 /// [`SLOW_CONNECTION_LOCK`].
 pub struct ConnectionsGuard<'a> {
-    guard: MutexGuard<'a, HashMap<String, ExecutorConnectionState>>,
+    guard: Option<MutexGuard<'a, HashMap<String, ExecutorConnectionState>>>,
+    wait: Duration,
     acquired: std::time::Instant,
     caller: &'static std::panic::Location<'static>,
 }
@@ -190,23 +191,23 @@ pub struct ConnectionsGuard<'a> {
 impl std::ops::Deref for ConnectionsGuard<'_> {
     type Target = HashMap<String, ExecutorConnectionState>;
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        self.guard.as_ref().expect("guard present until drop")
     }
 }
 
 impl std::ops::DerefMut for ConnectionsGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
+        self.guard.as_mut().expect("guard present until drop")
     }
 }
 
 impl Drop for ConnectionsGuard<'_> {
     fn drop(&mut self) {
-        note_slow_section(
-            "lock_connections hold",
-            self.caller,
-            self.acquired.elapsed(),
-        );
+        let held = self.acquired.elapsed();
+        // WHY: Drop the mutex before logging so slow-section scrubbing never extends the hold.
+        drop(self.guard.take());
+        note_slow_section("lock_connections wait", self.caller, self.wait);
+        note_slow_section("lock_connections hold", self.caller, held);
     }
 }
 
@@ -272,9 +273,9 @@ impl ConnectionTable {
             poisoned.into_inner()
         });
         let acquired = std::time::Instant::now();
-        note_slow_section("lock_connections wait", caller, acquired - waiting);
         ConnectionsGuard {
-            guard,
+            guard: Some(guard),
+            wait: acquired - waiting,
             acquired,
             caller,
         }
