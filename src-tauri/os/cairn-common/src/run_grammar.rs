@@ -48,6 +48,7 @@ pub const RUN_ITEM_KEYS: &[&str] = &[
     "repl",
     "background",
     "waitFor",
+    "pinned_metrics",
     crate::run_admission::ADMISSION_KEY,
 ];
 

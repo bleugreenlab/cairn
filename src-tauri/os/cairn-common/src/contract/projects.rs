@@ -616,12 +616,22 @@ pub(crate) const EXECUTION_OUTPUT_CONTRACT: ResourceContract = ResourceContract 
         },
         ProjectionSpec {
             key: "series",
-            values: "true (format=json only, batch items): add series {axis (step|elapsed), unit?, decimated, stride, seq, originUnixMs, x, metrics {key: [value|null]}, latest {x, values}}, the item's downsampled metric history from its progress file, in any state; absent when the item reported no metrics",
+            values: "true (format=json only, batch items): add series {axis (step|elapsed), unit?, decimated, stride, seq, originUnixMs, x, metrics {key: [value|null]}, latest {x, values}}, the item's downsampled metric history from its progress file, in any state; also add pinnedMetrics (null for automatic, [] for hidden, or ordered keys)",
         },
     ],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[
+            KeySpec::new("action", KeyType::Str, "toggle or replace"),
+            KeySpec::new("key", KeyType::Str, "Metric key"),
+        ],
+        optional: &[KeySpec::new("slot", KeyType::Int, "Zero-based pin slot; required for replace only")],
+        authority: Authority::Anyone,
+        label: "edit a batch item's chat chart pins",
+        example: "write({changes:[{target:\"cairn:~/batches/1/items/0/output\",mode:\"patch\",payload:{action:\"toggle\",key:\"loss\"}}]})",
+    }],
 };
 
 pub(crate) const PROJECT_TERMINAL_CONTRACT: ResourceContract =

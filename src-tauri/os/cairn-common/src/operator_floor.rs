@@ -723,6 +723,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Records the operator's lifecycle decision for a job",
     ),
     fixed(
+        "patch_execution_output_pins",
+        OperatorCredential,
+        Evidence::Any,
+        "Changes an execution output item's chat chart pins",
+    ),
+    fixed(
         "write_db_rows",
         OperatorCredential,
         Evidence::Any,

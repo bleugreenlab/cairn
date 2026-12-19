@@ -161,6 +161,16 @@ fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
     if input.commands.is_empty() {
         return Err("`commands` must contain at least one item, or `from` must name a recorded batch to re-run".to_string());
     }
+    for (i, item) in input.commands.iter().enumerate() {
+        cairn_common::run_contract::validate_run_pins(
+            item.pinned_metrics.as_deref(),
+            item.wait_for.is_some(),
+            item.repl.is_some(),
+            item.command.is_some() || item.code.is_some(),
+            item.target.as_deref(),
+        )
+        .map_err(|error| format!("commands[{i}].pinned_metrics: {error}"))?;
+    }
     if input.commands.iter().any(|item| item.wait_for.is_some()) {
         if input.commands.len() != 1 {
             return Err("a waitFor item must be the only item in its run batch".to_string());
@@ -445,6 +455,11 @@ pub struct RunExecutorSelectorInput {
 /// `interpreter`), or `target` (skill script / MCP tool URI).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunItemInput {
+    /// Chat charts the first one or two reported metric keys when omitted.
+    /// Set `[]` to hide chat charts or, for example, `["loss", "rate"]` to
+    /// choose keys in order. All reported metrics remain chartable in Output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_metrics: Option<Vec<String>>,
     /// Shell command to execute. Mutually exclusive with `code` and `target`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -932,6 +947,32 @@ mod tests {
                 .unwrap_err()
                 .contains("never both")
         );
+    }
+
+    #[test]
+    fn preflight_enforces_metric_pin_names_and_progress_capability() {
+        use serde_json::json;
+
+        for item in [
+            json!({"command":"true","pinned_metrics":[]}),
+            json!({"command":"true","pinnedMetrics":[" future ","loss"]}),
+            json!({"target":"cairn://skills/example/scripts/demo","pinned_metrics":["loss"]}),
+        ] {
+            assert!(validate_raw_run_input(&json!({"commands":[item]})).is_ok());
+        }
+        for item in [
+            json!({"command":"true","pinned_metrics":["loss"," loss "]}),
+            json!({"command":"true","pinned_metrics":[""]}),
+            json!({"command":"true","pinned_metrics":["a","b","c","d","e","f","g","h","i"]}),
+            json!({"waitFor":{"duration":"3m"},"pinned_metrics":[]}),
+            json!({"code":"1","interpreter":"python","repl":"x","pinned_metrics":[]}),
+            json!({"target":"cairn://mcp/example/tool","pinned_metrics":[]}),
+            json!({"target":"cairn://workflows/example","pinned_metrics":[]}),
+            json!({"target":"cairn://responses/example","pinned_metrics":[]}),
+        ] {
+            let error = validate_raw_run_input(&json!({"commands":[item]})).unwrap_err();
+            assert!(error.contains("commands[0].pinned_metrics"), "{error}");
+        }
     }
 
     #[test]

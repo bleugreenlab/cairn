@@ -352,6 +352,7 @@ fn compacted_text_says_where_it_begins() {
 /// Through the dispatcher and the real store: a capture of item 0 of batch 7
 /// on node `builder`, issue 1, of project `prj`, whose live run is `run-1`.
 mod through_the_store {
+    use super::super::{patch_pins, patch_pins_as_operator};
     use crate::read::produce_cairn_resource;
     use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core::internal::orchestrator::Orchestrator;
@@ -373,7 +374,14 @@ mod through_the_store {
     }
 
     async fn live_capture() -> Orchestrator {
-        let orch = cairn_core::internal::runs::batches::testing::env().await;
+        capture_with_events().await.0
+    }
+
+    async fn capture_with_events() -> (
+        Orchestrator,
+        std::sync::Arc<cairn_core_base::services::testing::CapturingEmitter>,
+    ) {
+        let (orch, emitter) = cairn_core::internal::runs::batches::testing::env_capturing().await;
         let owner = owner("prj", 0);
         assert_eq!(owner.uri(), ITEM);
         let registration = store::BatchCapture::prepare(
@@ -404,7 +412,7 @@ mod through_the_store {
         store::append_batch(orch.output_access(), &owner, "a1", BYTES)
             .await
             .unwrap();
-        orch
+        (orch, emitter)
     }
 
     fn desktop() -> McpCallbackRequest {
@@ -557,7 +565,7 @@ mod through_the_store {
     #[tokio::test]
     async fn a_series_read_carries_the_live_series_then_the_stored_one() {
         use cairn_core::internal::runs::batches::{ledger::testing as seed, testing};
-        let orch = live_capture().await;
+        let (orch, emitter) = capture_with_events().await;
         let json = |query: &'static str| {
             let orch = orch.clone();
             async move {
@@ -567,11 +575,11 @@ mod through_the_store {
                 serde_json::from_str::<serde_json::Value>(&rendered.content).unwrap()
             }
         };
-        assert!(json("format=json&series=true")
-            .await
-            .get("series")
-            .is_none());
+        let before = json("format=json&series=true").await;
+        assert!(before.get("series").is_none());
+        assert_eq!(before.get("pinnedMetrics"), Some(&serde_json::Value::Null));
 
+        seed::seed(&orch.db.local, "7", "tool", "job-1", "run-1", "p", 100).await;
         testing::publish_progress_for_test("7", metered_progress(true));
         let live = json("format=json&series=true").await;
         assert_eq!(live["series"]["axis"], "step");
@@ -586,7 +594,20 @@ mod through_the_store {
         assert!(plain.get("series").is_none(), "{plain}");
         assert!(plain.get("progress").is_some(), "{plain}");
 
-        seed::seed(&orch.db.local, "7", "tool", "job-1", "run-1", "p", 100).await;
+        let edit = serde_json::json!({"action":"toggle", "key":"loss"});
+        let readback = patch_pins_as_operator(&orch, ITEM, edit.clone())
+            .await
+            .unwrap();
+        assert_eq!(readback["pinnedMetrics"], serde_json::json!([]));
+        assert_eq!(
+            emitter.events_named("execution-output-pins-changed"),
+            vec![serde_json::json!({ "uri": ITEM })]
+        );
+        assert_eq!(
+            json("format=json&series=true").await["pinnedMetrics"],
+            readback["pinnedMetrics"]
+        );
+
         orch.db
             .local
             .execute(
@@ -612,6 +633,33 @@ mod through_the_store {
         assert_eq!(settled["state"], "settled");
         assert!(settled.get("progress").is_none());
         assert_eq!(settled["series"]["x"], serde_json::json!([1, 2]));
+        assert_eq!(settled["pinnedMetrics"], serde_json::json!([]));
+        let readback = patch_pins_as_operator(&orch, ITEM, edit).await.unwrap();
+        assert_eq!(readback["pinnedMetrics"], serde_json::json!(["loss"]));
+
+        let mut stored = serde_json::to_value(metered_progress(false)).unwrap();
+        stored[0]["series"]["y"]["rate"] = serde_json::json!([1.0, 2.0]);
+        orch.db
+            .local
+            .execute(
+                "UPDATE run_batch_requests SET progress_json=?1, pinned_metrics_json=?2 WHERE request_id='7'",
+                (stored.to_string(), r#"{"0":["loss","future"],"1":["sibling"]}"#),
+            )
+            .await
+            .unwrap();
+        let replaced = patch_pins_as_operator(
+            &orch,
+            ITEM,
+            serde_json::json!({"action":"replace","slot":0,"key":"rate"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            replaced["pinnedMetrics"],
+            serde_json::json!(["rate", "future"])
+        );
+        let (_, sibling) = super::super::item_chart_snapshot(&orch, "7", 1).await;
+        assert_eq!(sibling, Some(vec!["sibling".into()]));
     }
 
     #[tokio::test]
@@ -639,6 +687,16 @@ mod through_the_store {
         };
         let own = produce_cairn_resource(&orch, &run, ITEM).await;
         assert!(!own.failed, "{}", own.content);
+        let refused = patch_pins(
+            &orch,
+            &run,
+            &owner("elsewhere", 0),
+            serde_json::json!({"action":"toggle","key":"loss"}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("does not belong"), "{refused}");
         let foreign = produce_cairn_resource(&orch, &run, &owner("elsewhere", 0).uri()).await;
         assert!(foreign.failed);
         assert!(

@@ -211,6 +211,7 @@ pub struct Recorded {
     pub replayed_from: Option<String>,
     /// The size of the call's own normalized input.
     pub input_bytes: Option<i64>,
+    pub pinned_metrics_json: Option<String>,
 }
 
 impl Recorded {
@@ -222,6 +223,12 @@ impl Recorded {
         input: &serde_json::Value,
         rerun: Option<(&str, &[super::types::RunPatch])>,
     ) -> Self {
+        let pins: std::collections::BTreeMap<_, _> = payload
+            .commands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| item.pinned_metrics.as_ref().map(|pins| (i, pins)))
+            .collect();
         let mut stored = payload.clone();
         stored.commit_msg = None;
         stored.conflict_markers_reason = None;
@@ -233,6 +240,8 @@ impl Recorded {
         Self {
             payload_json: (!json.is_empty() && json.len() <= PAYLOAD_CAP_BYTES).then_some(json),
             payload_bytes,
+            pinned_metrics_json: (!pins.is_empty())
+                .then(|| serde_json::to_string(&pins).expect("metric pins serialize")),
             patches_json: rerun
                 .filter(|(_, patches)| !patches.is_empty())
                 .and_then(|(_, patches)| serde_json::to_string(patches).ok()),
@@ -848,8 +857,8 @@ async fn insert(
     db.execute(
         "INSERT OR IGNORE INTO run_batch_requests \
          (request_id, tool_use_id, job_id, run_id, session_id, turn_id, project_id, commits, received_ms, incarnation, \
-          replayed_from, input_bytes) \
-         VALUES (?1, ?2, ?3, ?4, (SELECT session_id FROM runs WHERE id=?4), ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+          replayed_from, input_bytes, pinned_metrics_json) \
+         VALUES (?1, ?2, ?3, ?4, (SELECT session_id FROM runs WHERE id=?4), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             receipt.request_id.as_str(),
             receipt.tool_use_id.as_deref(),
@@ -862,6 +871,7 @@ async fn insert(
             receipt.incarnation.as_deref(),
             recorded.replayed_from.as_deref(),
             recorded.input_bytes,
+            recorded.pinned_metrics_json.as_deref(),
         ],
     )
     .await
@@ -1172,8 +1182,8 @@ pub(crate) mod tests {
             {"item":1,"live":false,"receivedAtMs":50,"snapshot":{"phase":"done","writtenAtUnixMs":1,"sampledAtUnixMs":2}}
         ]);
         db.execute(
-            "UPDATE run_batch_requests SET progress_json=?2 WHERE request_id=?1",
-            params!["survivor", stored_row.to_string()],
+            "UPDATE run_batch_requests SET progress_json=?2, pinned_metrics_json=?3 WHERE request_id=?1",
+            params!["survivor", stored_row.to_string(), r#"{"0":["loss"],"1":[]}"#],
         )
         .await
         .unwrap();
@@ -1247,6 +1257,15 @@ pub(crate) mod tests {
         );
         assert_eq!(series.metrics["loss"], [Some(0.9), Some(0.8), Some(0.7)]);
         assert!(ProgressClaim::take("survivor").is_none());
+        let pins = db
+            .query_one(
+                "SELECT pinned_metrics_json FROM run_batch_requests WHERE request_id='survivor'",
+                (),
+                |row| row.opt_text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pins.as_deref(), Some(r#"{"0":["loss"],"1":[]}"#));
     }
 
     #[tokio::test]
@@ -1472,6 +1491,47 @@ pub(crate) mod tests {
                 false
             )
         );
+    }
+
+    #[tokio::test]
+    async fn chart_pins_are_filed_by_item_and_survive_progress_flush() {
+        let orch = crate::runs::batches::testing::env().await;
+        let db = &orch.db.local;
+        let input = serde_json::json!({
+            "commands": [
+                {"command": "true"},
+                {"command": "true", "pinned_metrics": []},
+                {"command": "true", "pinned_metrics": ["rate", "loss"]}
+            ]
+        });
+        let payload = serde_json::from_value(input.clone()).unwrap();
+        testing::seed(db, "legacy", "old", "job-1", "run-1", "p", 100).await;
+        testing::seed_recorded(
+            db,
+            "pins",
+            "new",
+            "job-1",
+            "run-1",
+            "p",
+            100,
+            Recorded::of(&payload, &input, None),
+        )
+        .await;
+        for (id, expected) in [
+            ("legacy", None),
+            ("pins", Some(r#"{"1":[],"2":["rate","loss"]}"#)),
+        ] {
+            record_progress(db, id, "[]").await.unwrap();
+            let pins = db
+                .query_one(
+                    "SELECT pinned_metrics_json FROM run_batch_requests WHERE request_id=?1",
+                    (id.to_owned(),),
+                    |row| row.opt_text(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pins.as_deref(), expected);
+        }
     }
 
     /// Receipt keeps what the batch runs, never what it commits with, and the

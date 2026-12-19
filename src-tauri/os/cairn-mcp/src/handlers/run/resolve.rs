@@ -704,6 +704,7 @@ mod tests {
 
     fn code_item(code: &str, interpreter: Option<&str>) -> RunItem {
         RunItem {
+            pinned_metrics: None,
             admission: None,
             command: None,
             description: None,
