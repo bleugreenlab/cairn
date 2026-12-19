@@ -1956,6 +1956,7 @@ extraInputs:
   - fixtures/run-admission/call.json
   ts:@cairn/ui:
   - fixtures/substrate-health-snapshot.json
+  - src-tauri/packs/core/skills/chat-views/SKILL.md
   # models.test.ts imports the golden file cairn-core's catalog test writes.
   - src-tauri/os/cairn-core/src/orchestrator/fixtures/catalog_listing.json
   rust:cairn-config:
