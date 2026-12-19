@@ -546,7 +546,7 @@ pub(crate) mod tests {
         let (tx, rx) = EmbedSender::channel();
         (
             SpaceKeeper::new(db, embedder, Arc::new(Mutex::new(Some(tx)))),
-            rx,
+            rx.jobs,
         )
     }
 

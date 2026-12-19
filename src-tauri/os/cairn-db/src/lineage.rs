@@ -132,6 +132,41 @@ pub(crate) async fn issue_reporting_line_conn(
     )
 }
 
+pub struct QuestionParent {
+    pub child_thread_id: Option<String>,
+    pub parent_thread_id: Option<String>,
+    pub parent_issue_id: Option<String>,
+    pub parent_job_id: Option<String>,
+}
+
+pub async fn question_parent_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> Result<Option<QuestionParent>, DbError> {
+    if let Some(issue_id) = issue_for_job_conn(conn, job_id).await? {
+        return Ok(issue_reporting_line_conn(conn, &issue_id)
+            .await?
+            .map(|parent| QuestionParent {
+                child_thread_id: None,
+                parent_thread_id: parent.thread_id,
+                parent_issue_id: parent.issue_id,
+                parent_job_id: parent.job_id,
+            }));
+    }
+    Ok(match reporting_line_conn(conn, job_id).await? {
+        ReportingLine::Operator => None,
+        ReportingLine::Parent {
+            child_thread_id,
+            parent_thread_id,
+        } => Some(QuestionParent {
+            child_thread_id: Some(child_thread_id),
+            parent_thread_id: Some(parent_thread_id),
+            parent_issue_id: None,
+            parent_job_id: None,
+        }),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwningThread {
     pub thread_id: String,
@@ -566,7 +601,7 @@ pub async fn home_uri_for_job_conn(
     let mut rows = conn
         .query(
             &format!(
-                "SELECT p.key, i.number, COALESCE(e.seq, 1), j.uri_segment,
+                "SELECT p.key, i.number, e.seq, j.uri_segment,
                         parent.uri_segment, j.agent_config_id, t.name,
                         (j.thread_id IS NOT NULL AND {session}) AS is_thread_session,
                         j.service_thread_id, st.name AS service_thread_name,
@@ -612,7 +647,7 @@ pub async fn home_uri_for_job_conn(
     };
     let is_session = row.opt_i64(7)?.unwrap_or_default() != 0;
     let issue_number = row.opt_i64(1)?;
-    let seq = row.i64(2)? as i32;
+    let seq = row.opt_i64(2)?.map(|seq| seq as i32);
     let is_workflow = row.opt_text(5)?.as_deref() == Some("workflow");
     let parent_job_id = row.opt_text(10)?;
     drop(rows);
@@ -645,14 +680,28 @@ pub async fn home_uri_for_job_conn(
             cairn_uri::build_thread_task_uri(&key, &home, &task_path)
         }));
     }
-    let Some(number) = issue_number else {
-        return Ok(None);
+    let number = match issue_number {
+        Some(number) => number,
+        None if ancestry.is_some() => {
+            let Some(issue_id) = issue_for_job_conn(conn, job_id).await? else {
+                return Ok(None);
+            };
+            let mut rows = conn
+                .query("SELECT number FROM issues WHERE id = ?1", params![issue_id])
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            row.i64(0)?
+        }
+        None => return Ok(None),
     };
+    let seq = seq.or_else(|| ancestry.as_ref().and_then(|root| root.execution_seq));
     let root_segment = ancestry.map(|ancestry| ancestry.root_segment);
     Ok(Some(cairn_uri::build_job_base_uri(
         &key,
         number as i32,
-        seq,
+        seq.unwrap_or(1),
         &task_path,
         root_segment.as_deref(),
     )))
@@ -660,6 +709,7 @@ pub async fn home_uri_for_job_conn(
 
 struct TaskAncestry {
     root_segment: String,
+    execution_seq: Option<i32>,
     generations: Vec<String>,
 }
 
@@ -675,7 +725,9 @@ async fn task_ancestry_conn(
     for _ in 0..MAX_TASK_DEPTH {
         let mut rows = conn
             .query(
-                "SELECT parent_job_id, uri_segment, agent_config_id FROM jobs WHERE id = ?1",
+                "SELECT j.parent_job_id, j.uri_segment, j.agent_config_id, e.seq
+                   FROM jobs j LEFT JOIN executions e ON e.id = j.execution_id
+                  WHERE j.id = ?1",
                 params![current.as_str()],
             )
             .await?;
@@ -695,6 +747,7 @@ async fn task_ancestry_conn(
             _ => {
                 return Ok(Some(TaskAncestry {
                     root_segment: segment,
+                    execution_seq: row.opt_i64(3)?.map(|seq| seq as i32),
                     generations,
                 }))
             }

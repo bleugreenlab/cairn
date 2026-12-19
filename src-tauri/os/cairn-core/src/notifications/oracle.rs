@@ -442,7 +442,7 @@ async fn agent_failures(
         .collect())
 }
 
-async fn operators(
+pub(super) async fn operators(
     db: &LocalDb,
     kind: &'static str,
     source_id: &str,
@@ -455,9 +455,15 @@ async fn operators(
     db.read(move |conn| {
         let (source, job) = (source.clone(), job.clone());
         Box::pin(async move {
-            if cairn_db::lineage::reporting_line_conn(conn, &job).await?
-                == cairn_db::lineage::ReportingLine::Operator
-            {
+            let operator = if kind == "question" {
+                cairn_db::lineage::question_parent_conn(conn, &job)
+                    .await?
+                    .is_none()
+            } else {
+                cairn_db::lineage::reporting_line_conn(conn, &job).await?
+                    == cairn_db::lineage::ReportingLine::Operator
+            };
+            if operator {
                 return Ok(true);
             }
             let mut rows = conn

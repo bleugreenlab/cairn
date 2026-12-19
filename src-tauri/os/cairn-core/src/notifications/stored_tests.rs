@@ -145,41 +145,46 @@ async fn assert_stored_is_derived(db: &LocalDb, step: &str) {
             .filter(|(a, b)| a != b)
             .map(|(a, b)| format!("stored {a:?}\n derived {b:?}"))
             .collect();
-        panic!("after {step}:\n differing {differing:#?}\n stored  {read:#?}\n derived {derived:#?}\n rows {rows:#?}\n issue {issue:?}");
+        panic!(
+            "after {step}:\n differing {differing:#?}\n stored  {read:#?}\n derived {derived:#?}\n rows {rows:#?}\n issue {issue:?}"
+        );
     }
     let counters = db
         .query_all(
-            concat!("SELECT j.id, j.open_questions, j.open_permissions,
-                    (SELECT COUNT(*) FROM operator_notifications n
-                      WHERE n.job_id = j.id AND n.kind = 'question'
-                        AND n.cause_open = 1 AND n.on_current_turn = 1),
+            concat!(
+                "SELECT j.id, j.open_questions, j.open_permissions,
+                    (SELECT COUNT(*) FROM prompts p WHERE p.turn_id = j.current_turn_id
+                        AND p.response IS NULL AND p.withdrawn_at IS NULL),
                     (SELECT COUNT(*) FROM operator_notifications n
                       JOIN permission_requests pr ON pr.id=n.source_id
                       WHERE n.job_id = j.id AND n.kind = 'permission' AND n.cause_open = 1
-                        AND ", cairn_db::permission_owns_wait_sql!(), "),
-                    (SELECT COUNT(*) FROM prompts p WHERE p.job_id = j.id AND p.turn_id = j.current_turn_id
-                        AND p.response IS NULL AND p.withdrawn_at IS NULL),
+                        AND ",
+                cairn_db::permission_owns_wait_sql!(),
+                "),
                     (SELECT COUNT(*) FROM permission_requests pr JOIN runs r ON r.id = pr.run_id
-                      WHERE COALESCE(pr.job_id, r.job_id) = j.id AND ", cairn_db::pending_permission_sql!(), ")
-               FROM jobs j"),
+                      WHERE COALESCE(pr.job_id, r.job_id) = j.id AND ",
+                cairn_db::pending_permission_sql!(),
+                ")
+               FROM jobs j"
+            ),
             (),
             |row| {
                 Ok((
                     row.text(0)?,
-                    [row.i64(1)?, row.i64(2)?, row.i64(3)?, row.i64(4)?, row.i64(5)?, row.i64(6)?],
+                    [
+                        row.i64(1)?,
+                        row.i64(2)?,
+                        row.i64(3)?,
+                        row.i64(4)?,
+                        row.i64(5)?,
+                    ],
                 ))
             },
         )
         .await
         .unwrap();
-    for (job, [questions, permissions, question_rows, permission_rows, prompts, requests]) in
-        counters
-    {
+    for (job, [questions, permissions, prompts, permission_rows, requests]) in counters {
         assert!(questions >= 0 && permissions >= 0, "{job} after {step}");
-        assert_eq!(
-            questions, question_rows,
-            "{job} open_questions after {step}"
-        );
         assert_eq!(
             questions, prompts,
             "{job} open_questions vs prompts after {step}"
@@ -1370,6 +1375,190 @@ async fn a_refused_launch_opens_until_the_jobs_next_turn() {
         "a later refusal reopens it"
     );
     assert_eq!(open_failures(&db).await.len(), 1);
+}
+
+#[tokio::test]
+async fn upgrade_reconciles_owned_question_history_without_changing_its_sources() {
+    use cairn_db::storage::{MigrationRunner, TURSO_MIGRATIONS};
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = LocalDb::open_unsynced_for_test(temp.path().join("owned-questions.turso.db"))
+        .await
+        .unwrap();
+    let cut = TURSO_MIGRATIONS
+        .iter()
+        .position(|migration| migration.name() == "owned_question_wakes")
+        .unwrap();
+    MigrationRunner::new(TURSO_MIGRATIONS[..cut].to_vec())
+        .run(&db)
+        .await
+        .unwrap();
+    db.execute_script(SEED).await.unwrap();
+    let now = chrono::Utc::now().timestamp();
+    db.execute_script(format!(
+        "UPDATE issues SET parent_thread_id='t-design' WHERE id='i';
+         INSERT INTO jobs (id, project_id, thread_id, status, created_at, updated_at, uri_segment)
+           VALUES ('thread-job','p','t-design','running',1,1,'thread');
+         INSERT INTO runs (id, job_id, project_id, status, created_at, updated_at)
+           VALUES ('thread-run','thread-job','p','live',1,1);
+         INSERT INTO prompts (id, run_id, job_id, questions, created_at, turn_id, uri_segment, background)
+           VALUES ('pending','r','j','[]',{now},'t1','q-1',0),
+                  ('resolved','r','j','[]',{now},'t1','q-2',0),
+                  ('fallback','r','j','[]',{now},'t1','q-3',0),
+                  ('unowned','thread-run','thread-job','[]',{now},NULL,'q-1',1);
+         UPDATE prompts SET answered_at={now}, response='[]' WHERE id='resolved';
+         INSERT INTO operator_notifications
+           (kind,source_id,project_id,job_id,issue_id,turn_id,at,cause_open,on_current_turn,background,resolved_at)
+           VALUES ('question','pending','p','j','i','t1',{now},1,1,0,NULL),
+                  ('question','resolved','p','j','i','t1',{now},0,1,0,{now}),
+                  ('question','fallback','p','j','i','t1',{now},1,1,0,NULL),
+                  ('question','unowned','p','thread-job',NULL,NULL,{now},1,0,1,NULL);
+         UPDATE jobs SET open_questions=2 WHERE id='j';
+         INSERT INTO parent_wakes
+           (kind,source_id,project_id,job_id,turn_id,parent_thread_id,child_thread_id,at,state,due_at,next_attempt_at)
+           VALUES ('question','fallback','p','j','t1','t-design','legacy-child',{now},'fell_back',{now},{now});"
+    )).await.unwrap();
+
+    for _ in 0..2 {
+        MigrationRunner::new(TURSO_MIGRATIONS[cut..].to_vec())
+            .run(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            wake(&db, "question", "pending").await,
+            Some(("owed".into(), 0))
+        );
+        assert_eq!(wake(&db, "question", "resolved").await, None);
+        assert_eq!(
+            wake(&db, "question", "fallback").await,
+            Some(("fell_back".into(), 0))
+        );
+        assert_eq!(wake(&db, "question", "unowned").await, None);
+        assert_eq!(operator_rows_for(&db, "j").await, 1);
+        assert_eq!(operator_rows_for(&db, "thread-job").await, 1);
+        assert_eq!(
+            db.query_opt_text("SELECT response FROM prompts WHERE id='resolved'", ())
+                .await
+                .unwrap(),
+            Some("[]".into())
+        );
+        assert_stored_is_derived(&db, "owned question upgrade").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_issue_questions_reach_the_parent_or_fall_back_if_unreachable() {
+    use cairn_db::stored_status::parent_wakes::FALLBACK_AFTER_SECS;
+
+    let (db, orch) = seeded("stored-owned-issue-question").await;
+    db.execute(
+        "UPDATE issues SET parent_thread_id='t-design' WHERE id='i'",
+        (),
+    )
+    .await
+    .unwrap();
+    let delivered = ask_background(&orch).await;
+    assert_eq!(
+        wake(&db, "question", &delivered).await,
+        Some(("delivered".into(), 0))
+    );
+    assert_eq!(operator_rows_for(&db, "j").await, 0);
+    assert!(parent_messages(&db).await.iter().any(|message| {
+        message.contains("Child issue node") && message.contains("/questions/")
+    }));
+    assert_stored_is_derived(&db, "owned delivery").await;
+
+    db.execute("UPDATE threads SET status='closed' WHERE id='t-design'", ())
+        .await
+        .unwrap();
+    let withdrawn = ask_background(&orch).await;
+    assert_eq!(
+        wake(&db, "question", &withdrawn).await,
+        Some(("owed".into(), 1))
+    );
+    withdraw(&db, &withdrawn).await;
+    assert_stored_is_derived(&db, "withdrawn owned question").await;
+    let unreachable = ask_background(&orch).await;
+    assert_eq!(
+        wake(&db, "question", &unreachable).await,
+        Some(("owed".into(), 1))
+    );
+    assert_eq!(operator_rows_for(&db, "j").await, 0);
+    let late = chrono::Utc::now().timestamp() + FALLBACK_AFTER_SECS + 30;
+    super::parent_wakes::deliver_due_in(&orch, &db, late).await;
+    super::parent_wakes::deliver_due_in(&orch, &db, late + 1).await;
+    assert_eq!(
+        wake(&db, "question", &unreachable).await,
+        Some(("fell_back".into(), 1))
+    );
+    assert_eq!(
+        wake(&db, "question", &withdrawn).await,
+        Some(("settled".into(), 1))
+    );
+    assert_eq!(operator_rows_for(&db, "j").await, 1);
+    assert_stored_is_derived(&db, "owned fallback").await;
+    answer(&orch, &unreachable).await;
+    assert_stored_is_derived(&db, "closed owned fallback").await;
+
+    db.execute_script(
+        "INSERT INTO issues (id,project_id,number,title,status,created_at,updated_at)
+           VALUES ('parent','p',8,'Parent','active',1,1);
+         INSERT INTO jobs (id,project_id,issue_id,status,uri_segment,current_session_id,created_at,updated_at)
+           VALUES ('owner','p','parent','running','owner','owner-session',1,1);
+         INSERT INTO sessions (id,job_id,backend,status,sequence,created_at,updated_at)
+           VALUES ('owner-session','owner','claude','open',1,1,1);
+         INSERT INTO runs (id,job_id,project_id,issue_id,session_id,status,created_at,updated_at)
+           VALUES ('owner-run','owner','p','parent','owner-session','live',1,1);
+         INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+           VALUES ('owner-turn','owner-session','owner-run','owner',1,'running','initial',1,1);
+         UPDATE jobs SET current_turn_id='owner-turn' WHERE id='owner';
+         UPDATE executions SET seq=2 WHERE id='e';
+         INSERT INTO jobs (id,project_id,parent_job_id,status,uri_segment,created_at,updated_at)
+           VALUES ('nested','p','j','running','nested',1,1);
+         INSERT INTO runs (id,job_id,project_id,status,created_at,updated_at)
+           VALUES ('nested-run','nested','p','live',1,1);
+         UPDATE issues SET parent_thread_id=NULL,parent_issue_id='parent' WHERE id='i';",
+    )
+    .await
+    .unwrap();
+    for (index, asked) in ["Parent issue asks?", "Parent job asks?"]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 1 {
+            db.execute(
+                "UPDATE issues SET parent_issue_id=NULL,parent_job_id='owner' WHERE id='i'",
+                (),
+            )
+            .await
+            .unwrap();
+        }
+        let _ = crate::authorization::prompts::ask_questions(
+            &orch,
+            &request_for("nested-run"),
+            payload(asked),
+            true,
+            None,
+        )
+        .await;
+        let prompt = newest_prompt(&db, true).await;
+        assert_eq!(
+            wake(&db, "question", &prompt).await,
+            Some(("delivered".into(), 0))
+        );
+        assert_eq!(operator_rows_for(&db, "nested").await, 0);
+        let messages = db
+            .query_all(
+                "SELECT m.content FROM messages m JOIN message_recipients r ON r.message_id=m.id
+                  WHERE r.recipient_job_id='owner' AND m.content LIKE ?1",
+                (format!("%{asked}%"),),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("/7/2/builder/task/nested/questions/"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

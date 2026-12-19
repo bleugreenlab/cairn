@@ -52,6 +52,8 @@ pub struct EventInsert {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EmbedEventPayload {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub event_id: String,
     pub data_json: String,
 }
@@ -633,6 +635,12 @@ pub fn finalize_stream(
                     }
 
                     let embed_payload = serde_json::to_string(&EmbedEventPayload {
+                        session_id: Some(
+                            stream
+                                .session_id
+                                .clone()
+                                .unwrap_or_else(|| stream.run_id.clone()),
+                        ),
                         event_id: event_id.clone(),
                         data_json: data_json.clone(),
                     })

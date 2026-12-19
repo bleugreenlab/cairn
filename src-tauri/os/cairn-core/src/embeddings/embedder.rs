@@ -122,6 +122,31 @@ pub struct EmbedHealth {
 
 #[async_trait]
 pub trait Embed: Send + Sync {
+    async fn admit_document(&self, _lane: Lane) -> Option<LaneSlot> {
+        None
+    }
+
+    fn document_prefix_len(&self, texts: &[String]) -> usize {
+        texts.len()
+    }
+
+    async fn embed_document_range(
+        &self,
+        generation: u64,
+        lane: Lane,
+        _slot: Option<LaneSlot>,
+        texts: Vec<String>,
+    ) -> Result<Embedded, EmbedFailure> {
+        self.embed_at(
+            generation,
+            lane,
+            Corpus::Resources,
+            Purpose::Document,
+            texts,
+        )
+        .await
+    }
+
     async fn embed(
         &self,
         lane: Lane,
@@ -589,6 +614,21 @@ impl FacetEmbedder {
         texts: Vec<String>,
     ) -> Result<Embedded, EmbedFailure> {
         let slot = self.gate.admit(lane).await;
+        self.send_with_slot(selected, slot, corpus, purpose, texts)
+            .await
+    }
+
+    async fn send_with_slot(
+        &self,
+        selected: &RoutedSelection,
+        slot: LaneSlot,
+        corpus: Corpus,
+        purpose: Purpose,
+        texts: Vec<String>,
+    ) -> Result<Embedded, EmbedFailure> {
+        if !self.source.configured() {
+            return Err(EmbedFailure::Unconfigured);
+        }
         selected.check()?;
         if let Some(retry_at) = self.gate.closed_until(SystemTime::now()) {
             return Err(EmbedFailure::Paused { retry_at });
@@ -639,6 +679,49 @@ fn settle_once(
 
 #[async_trait]
 impl Embed for FacetEmbedder {
+    async fn admit_document(&self, lane: Lane) -> Option<LaneSlot> {
+        Some(self.gate.admit(lane).await)
+    }
+
+    fn document_prefix_len(&self, texts: &[String]) -> usize {
+        let Some(offer) = self.source.offer() else {
+            return texts.len().min(1);
+        };
+        let budget = text_budget(Some(&offer.capabilities), Purpose::Document);
+        let trimmed = texts
+            .iter()
+            .map(|text| super::truncate_chars(text, budget).to_owned())
+            .collect::<Vec<_>>();
+        cairn_models::embed::request_ranges(&trimmed, Purpose::Document, &offer.capabilities)
+            .ok()
+            .and_then(|ranges| ranges.first().map(|range| range.end))
+            .unwrap_or_else(|| texts.len().min(1))
+    }
+
+    async fn embed_document_range(
+        &self,
+        generation: u64,
+        lane: Lane,
+        slot: Option<LaneSlot>,
+        texts: Vec<String>,
+    ) -> Result<Embedded, EmbedFailure> {
+        let slot = match slot {
+            Some(slot) => slot,
+            None => self.gate.admit(lane).await,
+        };
+        let selected = self.routed_selection(generation, Corpus::Resources)?;
+        let offer = self.source.offer();
+        let texts = capped(
+            texts,
+            text_budget(
+                offer.as_ref().map(|offer| &offer.capabilities),
+                Purpose::Document,
+            ),
+        )?;
+        self.send_with_slot(&selected, slot, Corpus::Resources, Purpose::Document, texts)
+            .await
+    }
+
     async fn embed_query(
         &self,
         corpus: Corpus,
@@ -867,6 +950,7 @@ pub(crate) mod stub {
         selection: String,
         pub configured: AtomicBool,
         held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        pub(crate) held_entered: tokio::sync::Notify,
         pub capabilities: Mutex<EmbeddingCapabilities>,
         replies: Mutex<VecDeque<Result<(), EmbedError>>>,
         sent: Mutex<Vec<EmbedRequest>>,
@@ -878,6 +962,7 @@ pub(crate) mod stub {
                 selection: selection.to_string(),
                 configured: AtomicBool::new(true),
                 held: Mutex::new(None),
+                held_entered: Default::default(),
                 capabilities: Mutex::new(EmbeddingCapabilities::cairn_gateway()),
                 replies: Mutex::new(VecDeque::new()),
                 sent: Mutex::new(Vec::new()),
@@ -926,6 +1011,7 @@ pub(crate) mod stub {
             self.sent.lock().unwrap().push(request.clone());
             let held = self.held.lock().unwrap().take();
             if let Some(held) = held {
+                self.held_entered.notify_one();
                 let _ = held.recv();
             }
             self.replies
@@ -1505,6 +1591,38 @@ mod tests {
         walk.await.unwrap().unwrap();
         until(|| *gate.lanes.borrow() == Lanes::default()).await;
         assert_eq!(gate.closed_until(SystemTime::now()), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_reaches_provider_while_an_interactive_document_is_held() {
+        let source = Scripted::new("visible-document-and-search");
+        let release = source.hold();
+        source.answer(vec![Ok(()), Ok(())]);
+        let (embedder, gate) = gated(&source);
+        let embedder = Arc::new(embedder);
+        let document = {
+            let embedder = embedder.clone();
+            let slot = gate.admit(Lane::Interactive).await;
+            cairn_common::task::spawn(async move {
+                embedder
+                    .embed_document_range(0, Lane::Interactive, Some(slot), vec!["document".into()])
+                    .await
+            })
+        };
+        let entered =
+            tokio::time::timeout(Duration::from_secs(5), source.held_entered.notified()).await;
+        let query = embedder
+            .embed_query(Corpus::Turns, "query".into(), Duration::from_secs(5))
+            .await;
+        let during = source.sent();
+        let _ = release.send(());
+        entered.unwrap();
+        query.unwrap();
+        document.await.unwrap().unwrap();
+        assert_eq!(during.len(), 2);
+        assert_eq!(during[0].purpose, Purpose::Document);
+        assert_eq!(during[1].purpose, Purpose::Query);
+        assert_eq!(*gate.lanes.borrow(), Lanes::default());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -72,11 +72,23 @@ async fn insert(
 ) -> DbResult<StatusWritten> {
     if kind == KIND_QUESTION || kind == KIND_FAILURE {
         if let Some(job_id) = cause.job_id {
-            if let crate::lineage::ReportingLine::Parent {
-                child_thread_id,
-                parent_thread_id,
-            } = crate::lineage::reporting_line_conn(conn, job_id).await?
-            {
+            let parent = if kind == KIND_QUESTION {
+                crate::lineage::question_parent_conn(conn, job_id).await?
+            } else {
+                match crate::lineage::reporting_line_conn(conn, job_id).await? {
+                    crate::lineage::ReportingLine::Operator => None,
+                    crate::lineage::ReportingLine::Parent {
+                        child_thread_id,
+                        parent_thread_id,
+                    } => Some(crate::lineage::QuestionParent {
+                        child_thread_id: Some(child_thread_id),
+                        parent_thread_id: Some(parent_thread_id),
+                        parent_issue_id: None,
+                        parent_job_id: None,
+                    }),
+                }
+            };
+            if let Some(parent) = parent {
                 let _ = super::parent_wakes::owe(
                     conn,
                     &super::parent_wakes::Owed {
@@ -85,10 +97,10 @@ async fn insert(
                         project_id: cause.project_id,
                         job_id,
                         turn_id: cause.turn_id,
-                        child_thread_id: Some(&child_thread_id),
-                        parent_thread_id: Some(&parent_thread_id),
-                        parent_issue_id: None,
-                        parent_job_id: None,
+                        child_thread_id: parent.child_thread_id.as_deref(),
+                        parent_thread_id: parent.parent_thread_id.as_deref(),
+                        parent_issue_id: parent.parent_issue_id.as_deref(),
+                        parent_job_id: parent.parent_job_id.as_deref(),
                         at: cause.at,
                         background,
                         detail_json,
@@ -202,9 +214,8 @@ async fn close(
     Ok(closed)
 }
 
-async fn move_counter(
+async fn move_permission_counter(
     conn: &TrackedConnection,
-    column: &'static str,
     job_id: &str,
     project_id: &str,
     delta: i64,
@@ -212,10 +223,9 @@ async fn move_counter(
     if delta == 0 {
         return Ok(());
     }
-    debug_assert!(matches!(column, "open_questions" | "open_permissions"));
     let mut rows = conn
         .query(
-            &format!("UPDATE jobs SET {column} = {column} + ?2 WHERE id = ?1 RETURNING thread_id"),
+            "UPDATE jobs SET open_permissions = open_permissions + ?2 WHERE id = ?1 RETURNING thread_id",
             params![job_id, delta],
         )
         .await?;
@@ -224,14 +234,41 @@ async fn move_counter(
         None => None,
     };
     drop(rows);
-    announce_job_inputs(conn, project_id);
-    if let Some(thread_id) = thread_id {
-        let _ = super::threads::write_thread_attention(
-            conn,
-            &thread_id,
-            chrono::Utc::now().timestamp(),
+    publish_job_inputs(conn, project_id, thread_id.as_deref()).await
+}
+
+async fn refresh_open_questions(conn: &TrackedConnection, job_id: &str) -> DbResult<StatusWritten> {
+    let mut rows = conn
+        .query(
+            "UPDATE jobs SET open_questions = (
+                 SELECT COUNT(*) FROM prompts p WHERE p.turn_id = jobs.current_turn_id
+                    AND p.response IS NULL AND p.withdrawn_at IS NULL)
+              WHERE id = ?1 AND open_questions <> (
+                 SELECT COUNT(*) FROM prompts p WHERE p.turn_id = jobs.current_turn_id
+                    AND p.response IS NULL AND p.withdrawn_at IS NULL)
+              RETURNING project_id, thread_id",
+            params![job_id],
         )
         .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(StatusWritten::UNCHANGED);
+    };
+    let (project_id, thread_id) = (row.text(0)?, row.opt_text(1)?);
+    drop(rows);
+    publish_job_inputs(conn, &project_id, thread_id.as_deref()).await?;
+    Ok(StatusWritten { changed: true })
+}
+
+async fn publish_job_inputs(
+    conn: &TrackedConnection,
+    project_id: &str,
+    thread_id: Option<&str>,
+) -> DbResult<()> {
+    announce_job_inputs(conn, project_id);
+    if let Some(thread_id) = thread_id {
+        let _ =
+            super::threads::write_thread_attention(conn, thread_id, chrono::Utc::now().timestamp())
+                .await?;
     }
     Ok(())
 }
@@ -358,10 +395,8 @@ pub async fn question_asked(
         None,
     )
     .await?;
-    if written.changed && on_current_turn {
-        if let Some(job_id) = cause.job_id {
-            move_counter(conn, "open_questions", job_id, cause.project_id, 1).await?;
-        }
+    if let Some(job_id) = cause.job_id.filter(|_| on_current_turn) {
+        return Ok(written.merge(refresh_open_questions(conn, job_id).await?));
     }
     Ok(written)
 }
@@ -372,17 +407,27 @@ pub async fn question_closed(
     at: i64,
 ) -> DbResult<StatusWritten> {
     let owed = super::parent_wakes::question_settled(conn, prompt_id, at).await?;
-    let Some((job_id, project_id, on_current_turn)) =
-        close(conn, KIND_QUESTION, prompt_id, at).await?
-    else {
-        return Ok(owed);
+    let closed = close(conn, KIND_QUESTION, prompt_id, at).await?.is_some();
+    let mut rows = conn
+        .query(
+            "SELECT j.id FROM prompts p JOIN turns t ON t.id = p.turn_id
+               JOIN jobs j ON j.id = t.job_id AND j.current_turn_id = t.id
+              WHERE p.id = ?1",
+            params![prompt_id],
+        )
+        .await?;
+    let job_id = match rows.next().await? {
+        Some(row) => Some(row.text(0)?),
+        None => None,
     };
-    if on_current_turn {
-        if let Some(job_id) = job_id {
-            move_counter(conn, "open_questions", &job_id, &project_id, -1).await?;
-        }
-    }
-    Ok(StatusWritten { changed: true })
+    drop(rows);
+    let refreshed = match job_id {
+        Some(job_id) => refresh_open_questions(conn, &job_id).await?,
+        None => StatusWritten::UNCHANGED,
+    };
+    Ok(owed
+        .merge(StatusWritten { changed: closed })
+        .merge(refreshed))
 }
 
 pub async fn current_turn_moved(
@@ -396,25 +441,22 @@ pub async fn current_turn_moved(
                 SET on_current_turn = CASE WHEN turn_id IS NOT NULL AND turn_id = ?2 THEN 1 ELSE 0 END
               WHERE job_id = ?1 AND kind = 'question'
                 AND on_current_turn <> CASE WHEN turn_id IS NOT NULL AND turn_id = ?2 THEN 1 ELSE 0 END
-             RETURNING project_id, cause_open, on_current_turn",
+             RETURNING project_id",
             params![job_id, turn_id],
         )
         .await?;
-    let mut project = None;
-    let mut delta = 0;
-    while let Some(row) = rows.next().await? {
-        project = Some(row.text(0)?);
-        if row.i64(1)? != 0 {
-            delta += if row.i64(2)? != 0 { 1 } else { -1 };
-        }
-    }
-    drop(rows);
-    let Some(project_id) = project else {
-        return Ok(StatusWritten::UNCHANGED);
+    let project_id = match rows.next().await? {
+        Some(row) => Some(row.text(0)?),
+        None => None,
     };
-    announce(conn, &project_id);
-    move_counter(conn, "open_questions", job_id, &project_id, delta).await?;
-    Ok(StatusWritten { changed: true })
+    drop(rows);
+    if let Some(project_id) = &project_id {
+        announce(conn, project_id);
+    }
+    Ok(StatusWritten {
+        changed: project_id.is_some(),
+    }
+    .merge(refresh_open_questions(conn, job_id).await?))
 }
 
 pub async fn turn_cancelled(
@@ -492,7 +534,7 @@ pub async fn permission_requested(
     let written = insert(conn, KIND_PERMISSION, cause, false, false, None, "{}", None).await?;
     if written.changed && permission_owns_wait(conn, cause.source_id).await? {
         if let Some(job_id) = cause.job_id {
-            move_counter(conn, "open_permissions", job_id, cause.project_id, 1).await?;
+            move_permission_counter(conn, job_id, cause.project_id, 1).await?;
         }
     }
     Ok(written)
@@ -534,7 +576,7 @@ pub async fn permission_closed(
     };
     if let Some(job_id) = job_id {
         if permission_owns_wait(conn, request_id).await? {
-            move_counter(conn, "open_permissions", &job_id, &project_id, -1).await?;
+            move_permission_counter(conn, &job_id, &project_id, -1).await?;
         }
     }
     Ok(StatusWritten { changed: true })
@@ -1220,12 +1262,40 @@ async fn owed_failures_handed_back(
     ))
 }
 
+pub async fn owned_question_wake_eligible(
+    conn: &TrackedConnection,
+    source_id: &str,
+) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            concat!(
+                "SELECT 1 FROM parent_wakes w JOIN prompts p ON p.id = w.source_id
+                 JOIN jobs j ON j.id = w.job_id
+                 LEFT JOIN turns pt ON pt.id = p.turn_id
+                 WHERE w.kind = 'question' AND w.source_id = ?1 AND w.state = 'owed'
+                   AND (w.child_thread_id IS NOT NULL OR ",
+                crate::pending_question_sql!(),
+                " OR (p.response IS NULL AND p.withdrawn_at IS NULL
+                       AND j.status NOT IN ('complete', 'failed', 'cancelled')
+                       AND EXISTS (SELECT 1 FROM agent_waits a
+                                    WHERE a.id = p.mcp_wait_id
+                                      AND a.state IN ('pending', 'resolving'))))"
+            ),
+            params![source_id],
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
+}
+
 pub async fn parent_wake_fell_back(
     conn: &TrackedConnection,
     kind: &str,
     source_id: &str,
     now: i64,
 ) -> DbResult<StatusWritten> {
+    if kind == KIND_QUESTION && !owned_question_wake_eligible(conn, source_id).await? {
+        return super::parent_wakes::question_settled(conn, source_id, now).await;
+    }
     let Some(wake) = super::parent_wakes::fall_back(conn, kind, source_id, now).await? else {
         return Ok(StatusWritten::UNCHANGED);
     };
@@ -1235,12 +1305,17 @@ pub async fn parent_wake_fell_back(
     let Some(job) = job_facts(conn, &wake.job_id).await? else {
         return Ok(StatusWritten { changed: true });
     };
+    let issue_id = if kind == KIND_QUESTION {
+        crate::lineage::issue_for_job_conn(conn, &wake.job_id).await?
+    } else {
+        job.issue_id.clone()
+    };
     let cause = Cause {
         source_id,
         project_id: &wake.project_id,
         job_id: Some(&wake.job_id),
         turn_id: wake.turn_id.as_deref(),
-        issue_id: job.issue_id.as_deref(),
+        issue_id: issue_id.as_deref(),
         at: wake.at,
     };
     if kind == KIND_QUESTION {
@@ -1257,9 +1332,6 @@ pub async fn parent_wake_fell_back(
             None,
         )
         .await?;
-        if written.changed && on_current_turn {
-            move_counter(conn, "open_questions", &wake.job_id, &wake.project_id, 1).await?;
-        }
         let ended = if job.ended() {
             job_liveness(conn, &wake.job_id, false).await?
         } else {
@@ -1342,8 +1414,8 @@ pub async fn question_handed_over(
         issue_id: job.issue_id.as_deref(),
         at,
     };
-    match crate::lineage::reporting_line_conn(conn, &job_id).await? {
-        crate::lineage::ReportingLine::Operator => {
+    match crate::lineage::question_parent_conn(conn, &job_id).await? {
+        None => {
             super::parent_wakes::handed_to_operator(conn, KIND_QUESTION, prompt_id, now).await?;
             conn.execute(
                 "DELETE FROM operator_notifications
@@ -1353,7 +1425,7 @@ pub async fn question_handed_over(
             .await?;
             let on_current_turn =
                 turn_id.is_some() && job.current_turn_id.as_deref() == turn_id.as_deref();
-            let written = insert_row(
+            let _ = insert_row(
                 conn,
                 KIND_QUESTION,
                 &cause,
@@ -1364,22 +1436,12 @@ pub async fn question_handed_over(
                 None,
             )
             .await?;
-            if written.changed && on_current_turn {
-                move_counter(conn, "open_questions", &job_id, &job.project_id, 1).await?;
-            }
             if job.ended() {
                 let _ = job_liveness(conn, &job_id, false).await?;
             }
         }
-        crate::lineage::ReportingLine::Parent {
-            child_thread_id,
-            parent_thread_id,
-        } => {
-            if let Some((Some(job), project_id, true)) =
-                close(conn, KIND_QUESTION, prompt_id, now).await?
-            {
-                move_counter(conn, "open_questions", &job, &project_id, -1).await?;
-            }
+        Some(parent) => {
+            let _ = close(conn, KIND_QUESTION, prompt_id, now).await?;
             conn.execute(
                 "DELETE FROM operator_notifications WHERE kind = ?1 AND source_id = ?2",
                 params![KIND_QUESTION, prompt_id],
@@ -1393,10 +1455,10 @@ pub async fn question_handed_over(
                     project_id: &job.project_id,
                     job_id: &job_id,
                     turn_id: turn_id.as_deref(),
-                    child_thread_id: Some(&child_thread_id),
-                    parent_thread_id: Some(&parent_thread_id),
-                    parent_issue_id: None,
-                    parent_job_id: None,
+                    child_thread_id: parent.child_thread_id.as_deref(),
+                    parent_thread_id: parent.parent_thread_id.as_deref(),
+                    parent_issue_id: parent.parent_issue_id.as_deref(),
+                    parent_job_id: parent.parent_job_id.as_deref(),
                     at,
                     background,
                     detail_json: "{}",

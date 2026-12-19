@@ -153,7 +153,8 @@ fn process_embed_event(orch: &Orchestrator, entry: &OutboxEntry) -> Result<(), S
     let payload: EmbedEventPayload =
         serde_json::from_str(&entry.payload_json).map_err(|e| e.to_string())?;
     if let Some(text) = crate::embeddings::extract_embeddable_text(&payload.data_json) {
-        orch.enqueue_event_embed(&payload.event_id, text);
+        let session_id = payload.session_id.as_deref().unwrap_or(&payload.event_id);
+        orch.enqueue_event_embed(session_id, &payload.event_id, text);
     }
     outbox::mark_done(orch.db.local.clone(), &entry.id);
     Ok(())

@@ -192,19 +192,21 @@ async fn check_forward_conn(
     Ok(Ok(()))
 }
 
-/// `asked_recipient_kind` for a question `job_id` asks now: `thread` when its
-/// reporting line is a parent thread, `operator` otherwise. Stamped once, for
-/// measurement; routing reads the reporting line itself.
+// WHY: The persisted two-value stamp uses "thread" for the parent-directed
+// route. Its historical values are not rewritten when ownership changes.
 async fn asked_recipient_kind_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: Option<&str>,
 ) -> DbResult<&'static str> {
     Ok(match job_id {
-        Some(job_id) => match cairn_db::lineage::reporting_line_conn(conn, job_id).await? {
-            cairn_db::lineage::ReportingLine::Parent { .. } => "thread",
-            cairn_db::lineage::ReportingLine::Operator => "operator",
-        },
-        None => "operator",
+        Some(job_id)
+            if cairn_db::lineage::question_parent_conn(conn, job_id)
+                .await?
+                .is_some() =>
+        {
+            "thread"
+        }
+        _ => "operator",
     })
 }
 
@@ -585,12 +587,21 @@ async fn ask_questions_owned(
                         }
                     }
 
-                    Ok(Ok((yielded_turn, uri_segment, question_uri)))
+                    let question_issue_id = match job_id.as_deref() {
+                        Some(job_id) => cairn_db::lineage::issue_for_job_conn(conn, job_id).await?,
+                        None => issue_id,
+                    };
+                    Ok(Ok((
+                        yielded_turn,
+                        uri_segment,
+                        question_uri,
+                        question_issue_id,
+                    )))
                 })
             })
             .await;
 
-        let (yielded_turn, uri_segment, question_uri) = match insert_result {
+        let (yielded_turn, uri_segment, question_uri, question_issue_id) = match insert_result {
             Ok(Ok(tuple)) => tuple,
             Ok(Err(refusal)) => return refusal.into(),
             Err(e) => {
@@ -625,7 +636,8 @@ async fn ask_questions_owned(
         // with the full question payload inline so the watch long-poll returns
         // it without a follow-up read. The detail URI is the question's own,
         // so a sub-agent task's points at its nested, resolvable address.
-        if let (Some(issue_id), Some(detail_uri)) = (ctx.issue_id.as_deref(), question_uri.clone())
+        if let (Some(issue_id), Some(detail_uri)) =
+            (question_issue_id.as_deref(), question_uri.clone())
         {
             if let Ok(issue_ctx) =
                 crate::orchestrator::attention::read_issue_for_attention(&owning_db, issue_id).await
@@ -633,8 +645,7 @@ async fn ask_questions_owned(
                 // Push the question to the issue's watchers (CAIRN-1887): a
                 // `wake` + `event` push keyed `question:{issue}`, ref'd to the
                 // prompt, excluding the asking node (it is self-suspended on its
-                // own question). The legacy emit below still drives `cairn watch`
-                // and the desktop toast.
+                // own question). The typed event below also reaches `cairn watch`.
                 let issue_uri = issue_ctx.issue_uri();
                 match crate::orchestrator::attention_delivery::push_to_issue_watchers(
                     &owning_db,
@@ -681,7 +692,7 @@ async fn ask_questions_owned(
                     route_provenance: None,
                 });
             }
-        } else if let Some(issue_id) = ctx.issue_id.as_deref() {
+        } else if let Some(issue_id) = question_issue_id.as_deref() {
             // Fallback for the rare path where URI components are missing.
             orch.wake_for_issue(issue_id).await;
         }
@@ -984,6 +995,7 @@ async fn record_question_asked_conn(
     let Some(job) = stored::job_facts(conn, job_id).await? else {
         return Ok(());
     };
+    let issue_id = cairn_db::lineage::issue_for_job_conn(conn, job_id).await?;
     let on_current_turn = turn_id.is_some() && turn_id == job.current_turn_id.as_deref();
     let _ = stored::question_asked(
         conn,
@@ -992,7 +1004,7 @@ async fn record_question_asked_conn(
             project_id: &job.project_id,
             job_id: Some(job_id),
             turn_id,
-            issue_id: job.issue_id.as_deref(),
+            issue_id: issue_id.as_deref(),
             at,
         },
         on_current_turn,

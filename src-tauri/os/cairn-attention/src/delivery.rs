@@ -411,6 +411,47 @@ pub async fn push_to_issue_watchers(
     let mut audience = crate::wakes::FactAudience::new(fact_kind, wake, wake);
     audience.source = Some(crate::wakes::SourceRef::issue(issue_uri));
     audience.exclude.jobs = exclude_job.map(str::to_owned).into_iter().collect();
+    if let Some(asker) = exclude_job.filter(|_| fact_kind == "question") {
+        let asker = asker.to_owned();
+        let recipient_host = host.clone();
+        let parent = db
+            .read(move |conn| {
+                let asker = asker.clone();
+                let host = recipient_host.clone();
+                Box::pin(async move {
+                    use crate::wakes::{GateOwner, StableRecipient};
+                    let Some(parent) =
+                        cairn_db::lineage::question_parent_conn(conn, &asker).await?
+                    else {
+                        return Ok(None);
+                    };
+                    let owner = if let Some(thread) = parent.parent_thread_id {
+                        GateOwner::Thread(thread)
+                    } else if parent.parent_issue_id.is_some() {
+                        let Some(issue) =
+                            cairn_db::lineage::issue_for_job_conn(conn, &asker).await?
+                        else {
+                            return Ok(None);
+                        };
+                        crate::wakes::gate_owner_for_child_conn(host, conn, &issue).await?
+                    } else {
+                        parent
+                            .parent_job_id
+                            .map_or(GateOwner::Operator, GateOwner::Job)
+                    };
+                    Ok(match owner {
+                        GateOwner::Thread(thread) => Some(StableRecipient::Thread(thread)),
+                        GateOwner::Job(job) => {
+                            Some(crate::wakes::stable_recipient_for_job_conn(conn, &job).await?)
+                        }
+                        GateOwner::Operator => None,
+                    })
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        audience.exclude.recipients.extend(parent);
+    }
     let push = AudiencePush {
         fact_key: key.to_string(),
         content: PushContent::Fixed(content_ref.to_string()),

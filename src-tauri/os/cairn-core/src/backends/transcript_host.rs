@@ -88,9 +88,8 @@ impl TranscriptHost for SessionTranscriptHost {
         event_counts: TokenCounts,
     ) {
         let orch = &self.orch;
-        let session_id = self.session_id.clone();
         {
-            if let Some(session) = session_id.as_deref() {
+            if let Some(session) = self.session_id.as_deref() {
                 match event_type {
                     "assistant" => {
                         if let Some(text) = crate::embeddings::extract_embeddable_text(data) {
@@ -127,7 +126,7 @@ impl TranscriptHost for SessionTranscriptHost {
                 }
             } else if event_type == "assistant" {
                 if let Some(text) = crate::embeddings::extract_embeddable_text(data) {
-                    orch.enqueue_event_embed(event_id, text);
+                    orch.enqueue_event_embed(&self.run_id, event_id, text);
                 }
             }
         }

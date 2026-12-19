@@ -920,6 +920,8 @@ impl OrchestratorBuilder {
             attached_ui: Arc::new(Mutex::new(AttachedUi::default())),
             vibe_state: self.vibe_state,
             embed_tx: Arc::new(Mutex::new(None)),
+            session_visibility: Default::default(),
+            embed_join: Default::default(),
             era_summary_tx: crate::threads::era_worker::sender_slot(),
             tenet_evidence_hint: Arc::new(tokio::sync::Notify::new()),
             supply_changed,
@@ -1908,6 +1910,8 @@ pub struct Orchestrator {
     attached_ui: Arc<Mutex<AttachedUi>>,
     /// Vibe state for embedding-based color assignment (None if centroids unavailable)
     vibe_state: Option<Arc<VibeState>>,
+    session_visibility: crate::embeddings::visibility::SessionVisibility,
+    embed_join: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Sender into the async event-embed worker. None until the worker is started.
     embed_tx: Arc<std::sync::Mutex<Option<crate::embeddings::worker::EmbedSender>>>,
     /// Bounded ingress for fallback-era summary upgrades. None only before startup wiring.
@@ -3234,18 +3238,41 @@ impl Orchestrator {
             .start(self.process_state.clone(), self.services.emitter.clone());
     }
 
+    pub fn session_visibility(&self) -> &crate::embeddings::visibility::SessionVisibility {
+        &self.session_visibility
+    }
+
+    pub async fn stop_embed_worker(&self) {
+        if let Some(sender) = self.embed_tx.lock().unwrap().take() {
+            sender.close();
+        }
+        let worker = self.embed_join.lock().unwrap().take();
+        if let Some(worker) = worker {
+            if let Err(error) = worker.await {
+                log::warn!("Embedding worker stopped before its final flush: {error}");
+            }
+        }
+    }
+
     pub fn start_embed_worker(&self) {
+        let mut running = self.embed_join.lock().unwrap();
+        if running.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            return;
+        }
         let (tx, rx) = crate::embeddings::worker::EmbedSender::channel();
-        spawn_embed_worker(
+        let worker = spawn_embed_worker(
             rx,
             self.embedder(),
             self.db.clone(),
             self.vibe_state.clone(),
             self.services.emitter.clone(),
+            self.session_visibility(),
         );
-        if let Ok(mut guard) = self.embed_tx.lock() {
-            *guard = Some(tx);
+        if let Some(previous) = self.embed_tx.lock().unwrap().replace(tx) {
+            previous.close();
         }
+        *running = Some(worker);
+        drop(running);
 
         // Validate a saved choice before publishing the committed vector space.
         let orch = self.clone();
@@ -4491,8 +4518,9 @@ impl Orchestrator {
     /// (no session position). Used by the outbox replay/recovery path, where
     /// re-folding would double-count. Non-blocking; a no-op if the worker
     /// hasn't been started.
-    pub(crate) fn enqueue_event_embed(&self, event_id: &str, text: String) {
+    pub(crate) fn enqueue_event_embed(&self, session_id: &str, event_id: &str, text: String) {
         self.send_embed_job(EmbedJob::Event {
+            session_id: session_id.to_owned(),
             event_id: event_id.to_string(),
             text,
             position: None,
@@ -4514,6 +4542,7 @@ impl Orchestrator {
     ) {
         let weight = PositionConfig::default().weight_for(kind, tokens, &text);
         self.send_embed_job(EmbedJob::Event {
+            session_id: session_id.to_owned(),
             event_id: event_id.to_string(),
             text,
             position: Some(PositionMeta::new(session_id, kind, weight)),

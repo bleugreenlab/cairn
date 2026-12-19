@@ -806,3 +806,77 @@ async fn a_forward_answered_before_the_withdrawal_stays_answered() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("Drive p95."), "{told:?}");
 }
+
+#[tokio::test]
+async fn an_issue_question_reaches_its_parent_thread_and_is_answerable_there() {
+    let tree = tree().await;
+    let orch = &tree.orch;
+    let number = int(
+        orch,
+        "SELECT i.number FROM issues i JOIN jobs j ON j.issue_id=i.id WHERE j.id='job-stop'".into(),
+    )
+    .await
+    .unwrap();
+    let node = format!("cairn://p/cairn/{number}/1/builder");
+    let unowned = asked_uri(&ask(orch, "run-stop", &node, question("Unowned?", None)).await);
+    let unowned_segment = unowned.rsplit('/').next().unwrap();
+    let unowned_prompt = prompt_of(orch, "job-stop", unowned_segment).await;
+    assert_eq!(operator_lists(orch, &unowned_prompt).await, 1);
+
+    exec_sql(
+        orch,
+        format!(
+            "UPDATE issues SET parent_thread_id='{}' WHERE id=(SELECT issue_id FROM jobs WHERE id='job-stop')",
+            tree.parent_id
+        ),
+    )
+    .await;
+    let owned = asked_uri(&ask(orch, "run-stop", &node, question("Owned?", None)).await);
+    let owned_segment = owned.rsplit('/').next().unwrap();
+    let owned_prompt = prompt_of(orch, "job-stop", owned_segment).await;
+    assert_eq!(operator_lists(orch, &owned_prompt).await, 0);
+    let delivered = orch
+        .db
+        .local
+        .query_all(
+            "SELECT content FROM messages WHERE channel_id = ?1 AND content LIKE ?2",
+            (tree.parent_id.clone(), format!("%{owned}%")),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert!(delivered[0].contains("Owned?"));
+
+    apply_as_run(
+        orch,
+        &change_item(
+            &owned,
+            ChangeMode::Patch,
+            Some(serde_json::json!({"answer": "Proceed."})),
+        ),
+        &tree.parent_run,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        int(
+            orch,
+            format!(
+                "SELECT COUNT(*) FROM prompts WHERE id='{owned_prompt}' AND response IS NOT NULL"
+            )
+        )
+        .await,
+        Some(1)
+    );
+    assert_eq!(
+        text(
+            orch,
+            format!("SELECT state FROM parent_wakes WHERE kind='question' AND source_id='{owned_prompt}'")
+        )
+        .await
+        .as_deref(),
+        Some("delivered")
+    );
+    assert_eq!(operator_lists(orch, &owned_prompt).await, 0);
+}

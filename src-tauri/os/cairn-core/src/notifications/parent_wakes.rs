@@ -171,6 +171,9 @@ impl Message {
 }
 
 async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String> {
+    if wake.kind == KIND_QUESTION && wake.child_thread_id.is_none() {
+        return question_message(db, wake, None).await;
+    }
     let Some(child_id) = wake.child_thread_id.clone() else {
         let home = crate::messages::delivery::node_uri_for_job(db, &wake.job_id)
             .await
@@ -222,7 +225,7 @@ async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String
     let child_path = home.path();
     let urgency = crate::messages::reporters::CHILD_THREADS.urgency;
     match wake.kind.as_str() {
-        KIND_QUESTION => question_message(db, wake, &child, child_path).await,
+        KIND_QUESTION => question_message(db, wake, Some((&child, child_path))).await,
         kind if parent_wakes::is_operator_act(kind)
             && parent_now.as_deref() != wake.parent_thread_id.as_deref() =>
         {
@@ -323,8 +326,7 @@ fn close_content(child: &str) -> String {
 async fn question_message(
     db: &LocalDb,
     wake: &DueWake,
-    child: &str,
-    child_path: String,
+    child_thread: Option<(&str, String)>,
 ) -> Result<Option<Message>, String> {
     let (prompt_id, job_id) = (wake.source_id.clone(), wake.job_id.clone());
     let read = db
@@ -349,6 +351,9 @@ async fn question_message(
                     row.i64(3)? != 0,
                 );
                 drop(rows);
+                if !stored::owned_question_wake_eligible(conn, &prompt_id).await? {
+                    return Ok(None);
+                }
                 let home = cairn_db::lineage::home_uri_for_job_conn(conn, &job_id).await?;
                 Ok(Some((prompt, home)))
             })
@@ -362,11 +367,21 @@ async fn question_message(
         return Ok(None);
     }
     let question_uri = home
+        .as_deref()
         .zip(segment)
         .and_then(|(home, segment)| {
-            crate::authorization::prompts::question_uri_under_home(&home, &segment)
+            crate::authorization::prompts::question_uri_under_home(home, &segment)
         })
         .ok_or_else(|| format!("question {} has no address", wake.source_id))?;
+    let Some((child, child_path)) = child_thread else {
+        let node = home.as_deref().unwrap_or(&question_uri);
+        let asked = first_question(&questions);
+        return Ok(Some(Message::reported(
+            format!("Child issue node {node} asks you: {asked}\nAnswer at {question_uri} (patch it with {{answer:\"...\"}})."),
+            node.to_string(),
+            crate::messages::reporters::CHILD_THREADS.urgency,
+        )));
+    };
     let content = format!(
         "Child thread {child} asks you, not the operator: {asked}\nAnswer at {question_uri} (patch it with {{answer:\"...\"}}). If it needs the operator, ask your own question in your own words with source:\"{question_uri}\": his answer then reaches you and the child's question waits for yours, and if he answers the child directly your question closes as moot.",
         asked = first_question(&questions)
@@ -432,6 +447,7 @@ async fn send(
         let source_job = wake.job_id.clone();
         let parent_job = wake.parent_job_id.clone();
         let parent_issue = wake.parent_issue_id.clone();
+        let question = wake.kind == KIND_QUESTION;
         let recipient = db
             .read(move |conn| {
                 let (source_job, parent_job, parent_issue) =
@@ -446,15 +462,28 @@ async fn send(
                             .filter(|facts| !facts.ended())
                             .map(|_| cairn_attention::wakes::GateOwner::Job(job)));
                     }
-                    let Some(issue_id) = stored::job_facts(conn, &source_job)
-                        .await?
-                        .and_then(|facts| facts.issue_id)
-                    else {
+                    let issue_id = if question {
+                        cairn_db::lineage::issue_for_job_conn(conn, &source_job).await?
+                    } else {
+                        stored::job_facts(conn, &source_job)
+                            .await?
+                            .and_then(|facts| facts.issue_id)
+                    };
+                    let Some(issue_id) = issue_id else {
                         return Ok(None);
                     };
                     let owner =
                         crate::orchestrator::wakes::gate_owner_for_child_conn(conn, &issue_id)
                             .await?;
+                    if let (true, cairn_attention::wakes::GateOwner::Job(job)) = (question, &owner)
+                    {
+                        if !stored::job_facts(conn, job)
+                            .await?
+                            .is_some_and(|facts| !facts.ended())
+                        {
+                            return Ok(None);
+                        }
+                    }
                     Ok(Some(owner))
                 })
             })
@@ -462,7 +491,11 @@ async fn send(
             .map_err(|error| error.to_string())?;
         match recipient {
             Some(cairn_attention::wakes::GateOwner::Job(job)) => {
-                let key = format!("parent-launch-failure:{}", wake.source_id);
+                let key = if wake.kind == KIND_QUESTION {
+                    format!("parent-question:{}", wake.source_id)
+                } else {
+                    format!("parent-launch-failure:{}", wake.source_id)
+                };
                 let orch = orch.clone();
                 let content = message.content.clone();
                 let urgency = message.urgency;
@@ -489,7 +522,7 @@ async fn send(
                 .await
                 .map(|_| ());
             }
-            _ => return Err("no reachable parent for the failed launch".to_string()),
+            _ => return Err("no reachable parent for the wake".to_string()),
         }
     };
     let sender = match message.asker_run.as_deref() {

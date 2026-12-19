@@ -1489,7 +1489,7 @@ mod tests {
         let emitter: Arc<dyn cairn_core_base::services::EventEmitter> =
             Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
         let (sender, rx) = EmbedSender::channel();
-        spawn_embed_worker(rx, held.clone(), dbs, None, emitter);
+        let _worker = spawn_embed_worker(rx, held.clone(), dbs, None, emitter, &Default::default());
         let target = ResourceTarget {
             uri: "cairn://p/prj/1".into(),
             text: issue_embed_text("One", Some("one")),

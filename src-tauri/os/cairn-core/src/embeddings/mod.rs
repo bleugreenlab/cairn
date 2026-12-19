@@ -11,6 +11,7 @@ pub mod vector;
 pub mod vibe_axes;
 pub mod vibe_recompute;
 pub mod vibes;
+pub mod visibility;
 pub(crate) mod worker;
 
 #[cfg(feature = "internal-api")]

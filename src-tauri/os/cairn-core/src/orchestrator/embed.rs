@@ -795,12 +795,13 @@ impl Orchestrator {
     pub(crate) fn start_test_embed_worker(&self, embedder: Arc<dyn Embed>) {
         let (tx, rx) = crate::embeddings::worker::EmbedSender::channel();
         *self.embed_tx.lock().unwrap() = Some(tx);
-        crate::embeddings::spawn_embed_worker(
+        let _worker = crate::embeddings::spawn_embed_worker(
             rx,
             embedder,
             self.db.clone(),
             None,
             self.services.emitter.clone(),
+            self.session_visibility(),
         );
     }
 
