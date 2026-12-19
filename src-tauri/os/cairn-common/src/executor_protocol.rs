@@ -12396,6 +12396,10 @@ pub struct LearnedResourceEstimate {
 /// The runner waits for retired merge-queue lanes to stop before dropping
 /// their candidate pins. It uses the existing attempt identities, cancellation
 /// messages, and terminal outcomes; older executors already handle them.
+///
+/// The runner closes a link when its ingest task fails. It does not change
+/// any message or reattach handshake; older executors use the same reconnect
+/// and snapshot reconciliation they already use after a link loss.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 211;
 
 #[cfg(test)]

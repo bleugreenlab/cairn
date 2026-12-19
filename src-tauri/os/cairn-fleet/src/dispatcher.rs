@@ -876,22 +876,14 @@ impl Dispatcher {
         if !waiting.may_spill {
             return None;
         }
-        let here = waiting.candidates.get(executor_id)?.key;
-        let disfavoured = here.disfavoured();
+        let here = waiting.candidates.get(executor_id)?;
+        let disfavoured = here.key.disfavoured();
         let early = now_unix_ms < waiting.reserve_from_unix_ms;
         let fits_here = self
             .machines
             .get(executor_id)
             .and_then(|m| m.room.as_ref())
-            .is_some_and(|a| {
-                self.fits_left(
-                    entry,
-                    executor_id,
-                    &a.left,
-                    &waiting.candidates[executor_id].need,
-                    now_unix_ms,
-                )
-            });
+            .is_some_and(|a| self.fits_left(entry, executor_id, &a.left, &here.need, now_unix_ms));
         // WHY: The opening-frame grace is fixed; later frames or refusals cannot renew it.
         if fits_here && now_unix_ms >= entry.prefer_until_unix_ms {
             return None;
@@ -900,7 +892,7 @@ impl Dispatcher {
             .candidates
             .iter()
             .filter(|(id, better)| {
-                better.key.order() < here.order()
+                better.key.order() < here.key.order()
                     && self
                         .machines
                         .get(*id)
@@ -943,7 +935,6 @@ impl Dispatcher {
                 if now_unix_ms >= entry.prefer_until_unix_ms {
                     return None;
                 }
-                let here = &waiting.candidates[executor_id];
                 waiting
                     .candidates
                     .iter()
@@ -1015,11 +1006,16 @@ impl Dispatcher {
             .into_iter()
             .flatten()
             .all(|id| {
-                let other = &self.entries[id];
-                other.standing != Standing::Waiting
-                    || other.waiting.candidates[executor_id].away
-                    || self.rank_on(other, executor_id, now)
-                        <= self.rank_on(entry, executor_id, now)
+                self.entries.get(id).is_none_or(|other| {
+                    other.standing != Standing::Waiting
+                        || other
+                            .waiting
+                            .candidates
+                            .get(executor_id)
+                            .is_none_or(|c| c.away)
+                        || self.rank_on(other, executor_id, now)
+                            <= self.rank_on(entry, executor_id, now)
+                })
             })
     }
 
@@ -1756,14 +1752,28 @@ impl Dispatcher {
         else {
             return false;
         };
-        if entry.waiting.candidates[executor_id].need.compile
+        let Some(own) = entry
+            .waiting
+            .candidates
+            .get(executor_id)
+            .filter(|c| !c.away)
+        else {
+            return false;
+        };
+        if own.need.compile
             && candidate.need.compile
             && self.rank_on(entry, executor_id, now).0 < self.rank_on(other, executor_id, now).0
             && (self.pinned_compile_on(other, executor_id)
                 || (matches!(other_seat, Seat::MergeQueue { .. })
                     && self.pinned_contest(executor_id)))
         {
-            let announced = self.machines[executor_id].room.as_ref().unwrap();
+            let Some((machine, announced)) = self
+                .machines
+                .get(executor_id)
+                .and_then(|machine| machine.room.as_ref().map(|room| (machine, room)))
+            else {
+                return false;
+            };
             return (other.standing == Standing::Waiting || other.reserved_here(executor_id))
                 && !Self::release_only(other, executor_id)
                 && !other.refused_under(executor_id, announced.figures_seq)
@@ -1774,7 +1784,7 @@ impl Dispatcher {
                 && self.shared_memory.can_offer(
                     &other.waiting.entry_id,
                     executor_id,
-                    self.machines[executor_id].generation,
+                    machine.generation,
                     candidate.need.budget_memory_bytes,
                     candidate.need.memory_bytes,
                     false,
@@ -1791,41 +1801,62 @@ impl Dispatcher {
         now: u64,
         admit: &mut impl FnMut(&str, &str) -> bool,
     ) -> bool {
-        if !entry.waiting.candidates[executor_id].need.compile || !self.pinned_contest(executor_id)
+        if !entry
+            .waiting
+            .candidates
+            .get(executor_id)
+            .is_some_and(|c| !c.away && c.need.compile)
+            || !self.pinned_contest(executor_id)
         {
             return false;
         }
-        let announced = self.machines[executor_id].room.as_ref().unwrap();
-        self.eligible[executor_id].iter().any(|id| {
-            let other = &self.entries[id];
-            if !self.yields_to(entry, other, executor_id, now) {
-                return false;
-            }
-            let need = &other.waiting.candidates[executor_id].need;
-            let releasing_hold = matches!(other.waiting.seat, Seat::MergeQueue { .. })
-                && announced.left.holds.iter().any(|hold| {
-                    hold.protected
-                        && self.entries.get(&hold.entry_id).is_some_and(|holder| {
-                            holder
-                                .waiting
-                                .candidates
-                                .get(executor_id)
-                                .is_some_and(|held| {
-                                    self.yields_to(holder, other, executor_id, now)
-                                        && fits_offer(
-                                            &announced.left,
-                                            need,
-                                            Precedence::Passes(&held.need),
-                                        )
-                                        .is_ok()
-                                })
-                        })
-                });
-            (releasing_hold
-                || (other.standing == Standing::Waiting
-                    && self.fits_left(other, executor_id, &announced.left, need, now)))
-                && admit(id, executor_id)
-        })
+        let Some(announced) = self.machines.get(executor_id).and_then(|m| m.room.as_ref()) else {
+            return false;
+        };
+        self.eligible
+            .get(executor_id)
+            .into_iter()
+            .flatten()
+            .any(|id| {
+                let Some(other) = self.entries.get(id) else {
+                    return false;
+                };
+                let Some(candidate) = other
+                    .waiting
+                    .candidates
+                    .get(executor_id)
+                    .filter(|c| !c.away)
+                else {
+                    return false;
+                };
+                if !self.yields_to(entry, other, executor_id, now) {
+                    return false;
+                }
+                let need = &candidate.need;
+                let releasing_hold = matches!(other.waiting.seat, Seat::MergeQueue { .. })
+                    && announced.left.holds.iter().any(|hold| {
+                        hold.protected
+                            && self.entries.get(&hold.entry_id).is_some_and(|holder| {
+                                holder
+                                    .waiting
+                                    .candidates
+                                    .get(executor_id)
+                                    .is_some_and(|held| {
+                                        self.yields_to(holder, other, executor_id, now)
+                                            && fits_offer(
+                                                &announced.left,
+                                                need,
+                                                Precedence::Passes(&held.need),
+                                            )
+                                            .is_ok()
+                                    })
+                            })
+                    });
+                (releasing_hold
+                    || (other.standing == Standing::Waiting
+                        && self.fits_left(other, executor_id, &announced.left, need, now)))
+                    && admit(id, executor_id)
+            })
     }
 
     fn hold_yields_on(&self, entry: &Entry, executor_id: &str, now_unix_ms: u64) -> bool {
@@ -1850,9 +1881,21 @@ impl Dispatcher {
         if !self.pinned_contest(executor_id) {
             return Effects::default();
         }
-        let contenders: Vec<_> = self.eligible[executor_id]
-            .iter()
-            .filter(|id| matches!(self.entries[*id].waiting.seat, Seat::MergeQueue { .. }))
+        let contenders: Vec<_> = self
+            .eligible
+            .get(executor_id)
+            .into_iter()
+            .flatten()
+            .filter(|id| {
+                self.entries.get(*id).is_some_and(|entry| {
+                    matches!(entry.waiting.seat, Seat::MergeQueue { .. })
+                        && entry
+                            .waiting
+                            .candidates
+                            .get(executor_id)
+                            .is_some_and(|c| !c.away)
+                })
+            })
             .cloned()
             .collect();
         let mut effects = Effects::default();
@@ -2428,7 +2471,6 @@ impl Dispatcher {
         let Some(announced) = machine.room.as_ref() else {
             return Effects::default();
         };
-        let (generation, seq) = (machine.generation, announced.seq);
         let mut fitting = Vec::new();
         // Entries only an idle-memory fallback here would take: a room that
         // just became idle places them, and placing them tries every
@@ -2477,9 +2519,34 @@ impl Dispatcher {
         let mut turned = Vec::new();
         for (_, entry_id) in fitting {
             self.work.fit_evaluations += 1;
-            let entry = &self.entries[&entry_id];
-            let need = entry.waiting.candidates[executor_id].need.clone();
-            let left = &self.machines[executor_id].room.as_ref().unwrap().left;
+            let Some(entry) = self
+                .entries
+                .get(&entry_id)
+                .filter(|entry| entry.standing == Standing::Waiting)
+            else {
+                continue;
+            };
+            let Some(candidate) = entry
+                .waiting
+                .candidates
+                .get(executor_id)
+                .filter(|candidate| !candidate.away)
+            else {
+                continue;
+            };
+            let Some((generation, announced)) = self
+                .machines
+                .get(executor_id)
+                .and_then(|machine| machine.room.as_ref().map(|room| (machine.generation, room)))
+            else {
+                continue;
+            };
+            if entry.refused_under(executor_id, announced.figures_seq) {
+                continue;
+            }
+            let seq = announced.seq;
+            let need = candidate.need.clone();
+            let left = &announced.left;
             if !self.fits_left(entry, executor_id, left, &need, now_unix_ms)
                 || self.precedence_waits(entry, executor_id, now_unix_ms, admit)
             {
@@ -2488,7 +2555,7 @@ impl Dispatcher {
             // Only entries touched by this machine's walk are considered.
             // Use the same fitting-room ranking as join, including after
             // opening grace ends; announcement order must not erase it.
-            let here = &entry.waiting.candidates[executor_id];
+            let here = candidate;
             // A warmth-pinned entry fitting another machine is placed whole:
             // its home comes first, and this room only ever releases it.
             if Self::release_only(entry, executor_id)
@@ -4483,6 +4550,60 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_compile_contest_cannot_release_a_protected_hold() {
+        let now = HOUR;
+        let mut each = need(8, 16);
+        each.compile = true;
+        let mut d = Dispatcher::default();
+        d.attach("m", 1);
+        d.set_room("m", 1, 1, single_slot_busy(), now, &mut yes());
+        d.enqueue(pinned_preview(now, &each), now, &mut yes());
+        d.decline("e9", "m", 1, now, &mut yes());
+        d.set_room(
+            "m",
+            1,
+            2,
+            holding(single_slot_busy(), 9, &each),
+            now + 1,
+            &mut yes(),
+        );
+
+        let mut merge = waiting(1, &["m"], &each);
+        merge.seat = Seat::MergeQueue { recovery: false };
+        d.enqueue(merge, now + 1, &mut |_, _| false);
+        d.entries
+            .get_mut("e1")
+            .unwrap()
+            .waiting
+            .candidates
+            .remove("m");
+        let index = d.eligible.get_mut("m").unwrap();
+        index.insert("missing".into());
+        index.insert("e1".into());
+
+        for step in 0..4 {
+            match step {
+                1 => {
+                    d.eligible.remove("m");
+                }
+                2 => {
+                    d.machines.get_mut("m").unwrap().room = None;
+                }
+                3 => {
+                    d.machines.remove("m");
+                }
+                _ => {}
+            }
+            let preview = &d.entries["e9"];
+            assert!(!d.yields_to(preview, &d.entries["e1"], "m", now + 2));
+            assert!(!d.precedence_waits(preview, "m", now + 2, &mut yes()));
+            let effects = d.reconsider_compile_holds("m", now + 2, &mut yes());
+            assert!(effects.assigned.is_empty());
+            assert!(effects.released.is_empty());
+        }
+    }
+
+    #[test]
     fn a_stale_preview_hold_cannot_jump_the_merge_lane() {
         let now = HOUR;
         let mut each = need(8, 16);
@@ -5244,6 +5365,19 @@ mod tests {
             CLAMPED,
         );
         assert_eq!(assigned_to(&d.enqueue(entry, 0, &mut yes())), [("e0", "a")]);
+    }
+
+    #[test]
+    fn warmth_release_can_remove_the_next_ranked_entry_in_a_nested_walk() {
+        let mut d = homes(room(8, 4), room(8, 4));
+        let mut first = warm(0, &["a", "b"], &need(1, 40), "a");
+        first.pinned_interactive_compile = Some("b".into());
+        d.enqueue(first, 0, &mut yes());
+        d.enqueue(warm(1, &["a", "b"], &need(1, 40), "a"), 0, &mut yes());
+        let effects = d.set_room("b", 1, 2, room(8, 64), 1, &mut yes());
+        assert_eq!(released_to(&effects), [("e1", "b"), ("e0", "b")]);
+        assert!(effects.assigned.is_empty());
+        assert!(!d.contains("e0") && !d.contains("e1"));
     }
 
     #[test]
