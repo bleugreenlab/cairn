@@ -262,10 +262,14 @@ pub async fn asker_of_run(db: &LocalDb, run_id: &str) -> Result<Holder, String> 
     holder_of_job(db, &job_id).await
 }
 
-/// The job named by a node or task URI, if any.
 pub async fn job_for_node_uri(db: &LocalDb, uri: &str) -> Option<String> {
     use cairn_uri::CairnResource;
-    let (project, number, exec_seq, node_id, task) = match cairn_uri::parse_uri(uri)? {
+    let resource = cairn_uri::delegate_thread_descendant(cairn_uri::parse_uri(uri)?).ok()?;
+    let (project, number, exec_seq, node_id, task) = match resource {
+        thread @ CairnResource::Thread { .. } => {
+            let (project, home) = cairn_uri::thread_root(&thread)?;
+            (project, 0, 0, home.session_coordinate(), None)
+        }
         CairnResource::Node {
             project,
             number,
@@ -773,4 +777,73 @@ pub async fn acquire(
         .active_lease(&request.executor_id)
         .ok_or_else(|| "the lease was released as it was acquired".to_string())?;
     Ok(Acquired::New(view))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::job_for_node_uri;
+
+    #[tokio::test]
+    async fn lease_requester_resolves_only_the_addressed_job() {
+        let db = cairn_core_base::storage::migrated_test_db("lease-requester.db").await;
+        db.execute_script(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','default','P','proj','/tmp/p',1,1);
+             INSERT INTO threads(id,project_id,name,parent_thread_id,created_at,updated_at)
+               VALUES('top','p','roadmap',NULL,1,1), ('child','p','probe','top',1,1),
+                     ('idle','p','unstarted',NULL,1,1);
+             INSERT INTO jobs(id,thread_id,project_id,parent_job_id,status,uri_segment,node_name,created_at,updated_at)
+               VALUES('top-job','top','p',NULL,'idle','thread','thread',1,1),
+                     ('child-job','child','p',NULL,'idle','thread','thread',1,1),
+                     ('top-task','top','p','top-job','idle','scan','scan',1,1),
+                     ('child-task','child','p','child-job','idle','scan','scan',1,1),
+                     ('top-nested','top','p','top-task','idle','deep','deep',1,1),
+                     ('child-nested','child','p','child-task','idle','deep','deep',1,1);
+             UPDATE threads SET session_job_id = 'top-job' WHERE id = 'top';
+             UPDATE threads SET session_job_id = 'child-job' WHERE id = 'child';
+             INSERT INTO issues(id,project_id,number,title,created_at,updated_at)
+               VALUES('i','p',7,'Issue',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,lifecycle)
+               VALUES('e','r','i','p','complete',1,1,'canonical');
+             INSERT INTO jobs(id,execution_id,issue_id,project_id,parent_job_id,status,uri_segment,node_name,created_at,updated_at)
+               VALUES('issue-job','e','i','p',NULL,'complete','builder','builder',1,1),
+                     ('issue-task','e','i','p','issue-job','complete','scan','scan',1,1);",
+        )
+        .await
+        .unwrap();
+
+        for (path, expected) in [
+            ("7/1/builder", Some("issue-job")),
+            ("7/1/builder/task/scan", Some("issue-task")),
+            ("roadmap", Some("top-job")),
+            ("roadmap/task/scan", Some("top-task")),
+            ("roadmap/task/scan/task/deep", Some("top-nested")),
+            ("roadmap/probe", Some("child-job")),
+            ("roadmap/probe/task/scan", Some("child-task")),
+            ("roadmap/probe/task/scan/task/deep", Some("child-nested")),
+            ("roadmap/chat", None),
+            ("roadmap/probe/task/scan/chat", None),
+            ("7/1/builder/task/scan/chat", None),
+            ("roadmap/probe/task/scan/task/missing", None),
+            ("missing", None),
+            ("unstarted", None),
+            ("issues", None),
+        ] {
+            let uri = format!("cairn://p/PROJ/{path}");
+            assert_eq!(
+                job_for_node_uri(&db, &uri).await.as_deref(),
+                expected,
+                "{uri}"
+            );
+        }
+        assert_eq!(job_for_node_uri(&db, "not a URI").await, None);
+        let jobs = db
+            .query_all("SELECT id FROM jobs WHERE thread_id = 'idle'", (), |row| {
+                use cairn_db::storage::RowExt;
+                row.text(0)
+            })
+            .await
+            .unwrap();
+        assert!(jobs.is_empty());
+    }
 }
