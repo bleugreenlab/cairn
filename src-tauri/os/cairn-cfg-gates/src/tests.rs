@@ -627,3 +627,24 @@ fn deleting_or_adding_a_file_with_gated_code_touches_its_platform() {
 fn an_unbalanced_side_is_an_error() {
     assert!(touched("    1\n}\n", "    1\n", "windows").is_err());
 }
+
+#[test]
+fn explicit_module_paths_keep_repository_escapes_and_roots() {
+    let root = "os/first/tests/boundary.rs";
+    for (target, expected) in [
+        ("../../other/tests/helper.rs", "os/other/tests/helper.rs"),
+        ("../../../../helper.rs", "../helper.rs"),
+        ("/helper.rs", "/helper.rs"),
+        (r"\helper.rs", r"\helper.rs"),
+        ("C:/helper.rs", "C:/helper.rs"),
+        ("C:helper.rs", "C:helper.rs"),
+    ] {
+        let source = format!("#[path = r\"{target}\"]\nmod helper;");
+        let read = |path: &str| match path {
+            path if path == root => Some(source.clone()),
+            path if path == expected => Some(String::new()),
+            _ => panic!("unexpected module request: {path}"),
+        };
+        gated_spans(root, "windows", &read).unwrap();
+    }
+}
