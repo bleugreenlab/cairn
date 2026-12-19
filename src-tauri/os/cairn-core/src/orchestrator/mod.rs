@@ -964,6 +964,7 @@ impl OrchestratorBuilder {
             write_stops: Arc::default(),
             context_token_snapshots: self.context_token_snapshots,
             execution_locks: Arc::new(Mutex::new(HashMap::new())),
+            merge_queue_branch_gates: Arc::default(),
             job_launch_locks: Arc::new(Mutex::new(HashMap::new())),
             call_settlement_locks: Arc::new(Mutex::new(HashMap::new())),
             terminal_completion_claims: Arc::new(Mutex::new(HashMap::new())),
@@ -2068,6 +2069,7 @@ pub struct Orchestrator {
     /// Per-execution locks to serialize read-modify-write operations on snapshots.
     /// Prevents concurrent `persist_task_packet` calls from losing packets.
     execution_locks: Arc<Mutex<HashMap<String, Arc<TokioMutex<()>>>>>,
+    merge_queue_branch_gates: Arc<Mutex<HashMap<(String, String), Arc<TokioMutex<()>>>>>,
 
     /// Per-job locks serializing the decide-to-resume-and-launch critical
     /// section. Deciding a job is idle, inserting its run, allocating its turn,
@@ -2880,6 +2882,17 @@ impl Orchestrator {
     /// The configured MCP gateway, if a host has set one.
     pub fn mcp_gateway(&self) -> Option<&Arc<dyn McpGateway>> {
         self.mcp_gateway.get()
+    }
+
+    pub(crate) fn merge_queue_branch_gate(
+        &self,
+        project_id: &str,
+        issue_id: &str,
+    ) -> Arc<TokioMutex<()>> {
+        shared_keyed_lock(
+            &self.merge_queue_branch_gates,
+            (project_id.to_string(), issue_id.to_string()),
+        )
     }
 
     /// Get or create a per-execution lock for serializing snapshot mutations.

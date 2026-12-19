@@ -2608,6 +2608,9 @@ async fn run_turn_end_checks_inner(
                 "turn-end checks for job {}: nothing to run: {refusal}",
                 short_id(job_id)
             );
+            if let Some(reason) = refusal.merge_queue_deferral() {
+                return Ok(TurnEndDisposition::Unprepared(reason.to_string()));
+            }
             return Ok(if let Some(conflict) = refusal.base_conflict() {
                 record_wave_conflict(&owning_db, job_id, attempt_id, &WaveConflict::of(conflict))
                     .await;

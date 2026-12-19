@@ -4582,6 +4582,29 @@ pub(super) async fn retry_pending_materializations(orch: &Orchestrator, db: &Loc
                     continue;
                 }
             };
+        let Ok(Some(owner)) =
+            preparation::live_branch_owner(db, &session.project_id, &bookmark).await
+        else {
+            continue;
+        };
+        let Ok(_queue_gate) = crate::runs::branch::merge_queue_gate_for_job(orch, db, &owner).await
+        else {
+            continue;
+        };
+        if !matches!(
+            crate::runs::branch::merge_queue_hold(db, &owner).await,
+            Ok(None)
+        ) {
+            continue;
+        }
+        let Ok(Some(session)) =
+            crate::orchestrator::conflict_session::load_active_session(db, &bookmark).await
+        else {
+            continue;
+        };
+        if session.intent_id != intent_id || session.marker_state != MarkerState::Pending {
+            continue;
+        }
         let diagnostic = cairn_core_base::jj::ConflictDiagnostic {
             base: session.base.clone(),
             ours: session.ours.clone(),

@@ -50,7 +50,7 @@ pub(super) async fn dispatch(
                 build_failure(
                     index,
                     item,
-                    "payload.action must be a string (stop|defer|retry|merge|close|refresh|publish)",
+                    "payload.action must be a string (stop|defer|retry|merge|close|refresh|publish|withdraw)",
                 )
             })?;
             if action == "defer" {
@@ -153,6 +153,10 @@ pub(super) async fn dispatch(
                         .map_err(|error| build_failure(index, item, error))?;
                     format!("Queued PR publication retry for {node_id} on the same node")
                 }
+            } else if action == "withdraw" {
+                super::artifacts::withdraw_pr(orch, request, &owner_id, dry_run)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?
             } else {
                 let mr_context =
                     cairn_pr::actions::try_resolve_mr_context_for_job(&orch.db.local, &owner_id)
@@ -243,7 +247,7 @@ pub(super) async fn dispatch(
                             index,
                             item,
                             format!(
-                                "unknown node action '{other}'; expected stop|defer|retry|merge|close|refresh|publish"
+                                "unknown node action '{other}'; expected stop|defer|retry|merge|close|refresh|publish|withdraw"
                             ),
                         ))
                     }

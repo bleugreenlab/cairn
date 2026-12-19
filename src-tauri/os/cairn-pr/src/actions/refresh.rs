@@ -615,6 +615,28 @@ pub async fn observe_external_resolutions(orch: &Orchestrator, project_id: &str,
     }
 }
 
+async fn withdrawal_action(db: &LocalDb, mr: &MrContext, uri: &str) -> Option<String> {
+    use cairn_core::internal::orchestrator::merge_queue::ingress::{
+        matching_active_entry, EntryMatch,
+    };
+    use cairn_db::storage::merge_queue::{assess_withdrawal, Withdrawal};
+
+    let issue_id = mr.issue_id.as_deref()?;
+    let (source, _) = load_mr_branches(db, &mr.mr_id).await.ok()??;
+    let entry = matching_active_entry(db, &mr.project_id, issue_id, EntryMatch::Branch(&source))
+        .await
+        .ok()??;
+    match assess_withdrawal(db, &entry.id).await.ok()? {
+        Withdrawal::Withdrawn { .. } => Some(format!(
+            "\n- [withdraw]({uri}): patch with action:\"withdraw\" to release the branch freeze without closing the PR."
+        )),
+        Withdrawal::Publishing { batch_id } => Some(format!(
+            "\n- Withdrawal unavailable: publication was already admitted for batch {batch_id}."
+        )),
+        Withdrawal::AlreadyInactive(_) | Withdrawal::Unknown => None,
+    }
+}
+
 async fn queued_entry_for_mr(
     db: &cairn_db::storage::LocalDb,
     mr_id: &str,
@@ -1502,6 +1524,10 @@ pub async fn render_live_pr_section(
         Err(error) => {
             let mut out = format!("## Pull Request\n\n(failed to refresh: {error})\n");
             render_store_files(&mut out, &diff, diff_uri.as_deref(), diff_full);
+            if let Some(action) = withdrawal_action(&db, &mr_context, artifact_uri).await {
+                out.push_str("\n## actions\n");
+                out.push_str(&action);
+            }
             return Some(out);
         }
     };
@@ -1518,6 +1544,10 @@ pub async fn render_live_pr_section(
             artifact_uri,
             artifact_body,
         );
+        if let Some(action) = withdrawal_action(&db, &mr_context, artifact_uri).await {
+            out.push_str(&action);
+            out.push('\n');
+        }
         if let Some(note) = snapshot
             .conflict_observation
             .as_ref()
@@ -1714,6 +1744,9 @@ pub async fn render_live_pr_section(
 
     if matches!(cache.state, PrState::Open) {
         out.push_str(&open_pr_actions(artifact_uri, divergence.is_some()));
+        if let Some(action) = withdrawal_action(&db, &mr_context, artifact_uri).await {
+            out.push_str(&action);
+        }
     }
 
     Some(out)

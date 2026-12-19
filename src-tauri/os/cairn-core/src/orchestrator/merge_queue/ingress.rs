@@ -239,6 +239,10 @@ pub async fn check_in_authorized(
     // Every refusal is decided by reads before anything is written, so a
     // refused transaction commits nothing.
     let written = {
+        let _gate = orch
+            .merge_queue_branch_gate(&head.project_id, &head.issue_id)
+            .lock_owned()
+            .await;
         let exact = exact.clone();
         db.write(move |conn| {
             let exact = exact.clone();
@@ -312,6 +316,18 @@ impl EntryMatch<'_> {
     }
 }
 
+pub async fn matching_active_entry(
+    db: &LocalDb,
+    project_id: &str,
+    issue_id: &str,
+    which: EntryMatch<'_>,
+) -> Result<Option<QueueEntry>, String> {
+    let entry = store::active_entry_for_issue(db, issue_id)
+        .await
+        .map_err(|error| format!("the merge queue is unreadable: {error}"))?;
+    Ok(entry.filter(|entry| entry.project_id == project_id && which.matches(entry)))
+}
+
 /// Withdraw the issue's active entry, if it has one that `which` matches, for
 /// `reason`. `Ok(None)` when nothing matching was checked in.
 pub async fn withdraw_issue(
@@ -324,10 +340,7 @@ pub async fn withdraw_issue(
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let entry = store::active_entry_for_issue(&db, issue_id)
-        .await
-        .map_err(|error| format!("the merge queue is unreadable: {error}"))?;
-    let Some(entry) = entry.filter(|entry| which.matches(entry)) else {
+    let Some(entry) = matching_active_entry(&db, project_id, issue_id, which).await? else {
         return Ok(None);
     };
     let withdrawal = check_in::withdraw(orch, project_id, &entry.id, reason).await?;

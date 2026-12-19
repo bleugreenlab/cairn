@@ -101,6 +101,7 @@ text_enum!(
     /// Why an entry left the queue without landing or being ejected.
     WithdrawReason {
         FilerRequested => "filer_requested",
+        OperatorRequested => "operator_requested",
         OperatorDirectMerge => "operator_direct_merge",
         IssueClosed => "issue_closed",
         /// The PR closed without landing, in Cairn or on the forge.
@@ -931,6 +932,40 @@ pub fn abort_batch_key(batch_id: &str) -> String {
     format!("{ABORT_BATCH}:{batch_id}")
 }
 
+async fn assess_withdrawal_conn(
+    conn: &TrackedConnection,
+    entry: &QueueEntry,
+) -> DbResult<Withdrawal> {
+    if !entry.state.is_active() {
+        return Ok(Withdrawal::AlreadyInactive(entry.state));
+    }
+    let live_batch = entry.owner_batch_id.clone();
+    if let Some(batch_id) = &live_batch {
+        if batch_conn(conn, batch_id).await?.is_some_and(|batch| {
+            !batch.state.is_terminal() && batch.wait == Some(BatchWait::Publishing)
+        }) {
+            return Ok(Withdrawal::Publishing {
+                batch_id: batch_id.clone(),
+            });
+        }
+    }
+    Ok(Withdrawal::Withdrawn { live_batch })
+}
+
+pub async fn assess_withdrawal(db: &LocalDb, entry_id: &str) -> DbResult<Withdrawal> {
+    let entry_id = entry_id.to_string();
+    db.read(move |conn| {
+        let entry_id = entry_id.clone();
+        Box::pin(async move {
+            match entry_conn(conn, &entry_id).await? {
+                Some(entry) => assess_withdrawal_conn(conn, &entry).await,
+                None => Ok(Withdrawal::Unknown),
+            }
+        })
+    })
+    .await
+}
+
 /// Withdraw an entry. Idempotent. A withdrawal from a live batch owes that
 /// batch's abort in the same transaction, so no crash can leave the entry
 /// withdrawn and the abort unowed.
@@ -947,20 +982,10 @@ pub async fn withdraw(
             let Some(entry) = entry_conn(conn, &entry_id).await? else {
                 return Ok(Withdrawal::Unknown);
             };
-            if !entry.state.is_active() {
-                return Ok(Withdrawal::AlreadyInactive(entry.state));
-            }
-            let live_batch = entry.owner_batch_id.clone();
-            if let Some(batch_id) = &live_batch {
-                let publishing = batch_conn(conn, batch_id).await?.is_some_and(|batch| {
-                    !batch.state.is_terminal() && batch.wait == Some(BatchWait::Publishing)
-                });
-                if publishing {
-                    return Ok(Withdrawal::Publishing {
-                        batch_id: batch_id.clone(),
-                    });
-                }
-            }
+            let live_batch = match assess_withdrawal_conn(conn, &entry).await? {
+                Withdrawal::Withdrawn { live_batch } => live_batch,
+                refusal => return Ok(refusal),
+            };
             set_entry_state_conn(
                 conn,
                 &entry,

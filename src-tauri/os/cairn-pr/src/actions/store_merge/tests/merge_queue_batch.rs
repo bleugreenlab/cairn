@@ -423,6 +423,14 @@ async fn a_withdrawal_while_the_landing_waits_refuses_the_batch_with_no_push() {
     let hold = waiting_on_reservation(&fx, &mut landing).await;
     let withdrawn = &sealed.members[1].entry_id;
     assert_eq!(
+        queue::assess_withdrawal(&fx.orch.db.local, withdrawn)
+            .await
+            .unwrap(),
+        queue::Withdrawal::Withdrawn {
+            live_batch: Some(batch.id.clone())
+        }
+    );
+    assert_eq!(
         queue::withdraw(
             &fx.orch.db.local,
             withdrawn,
@@ -462,6 +470,10 @@ async fn a_withdrawal_after_admission_is_ordered_after_the_publication() {
                 .await
                 .unwrap()
                 .unwrap();
+            let preview = queue::assess_withdrawal(&orch.db.local, &entry)
+                .await
+                .unwrap();
+            assert!(matches!(preview, queue::Withdrawal::Publishing { .. }));
             let withdrawal = queue::withdraw(
                 &orch.db.local,
                 &entry,

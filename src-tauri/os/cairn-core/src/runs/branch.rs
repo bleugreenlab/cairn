@@ -653,6 +653,17 @@ pub enum RevisionCaptureError {
 }
 
 impl RevisionCaptureError {
+    pub(crate) fn merge_queue_deferral(&self) -> Option<&str> {
+        use crate::orchestrator::base_advance::preparation::PreparationRefusal;
+        match self {
+            Self::Preparation { refusal, .. } => match &**refusal {
+                PreparationRefusal::InMergeQueue { refusal } => Some(refusal),
+                _ => None,
+            },
+            Self::Resolution(_) => None,
+        }
+    }
+
     pub(crate) fn base_conflict(
         &self,
     ) -> Option<&crate::orchestrator::base_advance::preparation::BaseConflict> {
@@ -1066,6 +1077,28 @@ pub async fn publication_authority_in(
             state,
         }),
         Err(error) => PublicationAuthority::Unknown(error.to_string()),
+    }
+}
+
+pub(crate) async fn merge_queue_gate_for_job(
+    orch: &crate::orchestrator::Orchestrator,
+    db: &cairn_core_base::storage::LocalDb,
+    job_id: &str,
+) -> cairn_core_base::storage::DbResult<Option<tokio::sync::OwnedMutexGuard<()>>> {
+    let key = db
+        .query_opt(
+            "SELECT project_id, issue_id FROM jobs WHERE id = ?1 AND issue_id IS NOT NULL",
+            (job_id.to_string(),),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await?;
+    match key {
+        Some((project, issue)) => Ok(Some(
+            orch.merge_queue_branch_gate(&project, &issue)
+                .lock_owned()
+                .await,
+        )),
+        None => Ok(None),
     }
 }
 

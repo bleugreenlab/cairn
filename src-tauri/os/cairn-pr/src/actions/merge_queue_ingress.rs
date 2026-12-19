@@ -3,7 +3,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::context::MergeMrContext;
 use cairn_db::models::HumanBaseMergePolicyReadState;
 use cairn_db::storage::merge_queue::{EntryPrecondition, VerifiedPrecondition, WithdrawReason};
-use cairn_db::storage::LocalDb;
+use cairn_db::storage::{LocalDb, RowExt};
 
 use super::merge::{load_stored_base_merge_policy, MergePrecondition};
 use super::PrResolutionAttribution;
@@ -141,6 +141,117 @@ async fn check_in(
             .await
             .map_err(|refused| refused.to_string())?;
     Ok(ingress::checked_in_reply(&outcome, &head))
+}
+
+pub enum WithdrawalActor<'a> {
+    Operator,
+    Job(&'a str),
+}
+
+pub async fn withdraw_pr_for_job(
+    orch: &Orchestrator,
+    job_id: &str,
+    actor: WithdrawalActor<'_>,
+    preview: bool,
+) -> Result<String, String> {
+    use cairn_core::merge_requests::context::{load_mr_branches, try_resolve_mr_context_for_job};
+    use cairn_core_base::routing::routing_db_for_id;
+    use cairn_db::turso::params;
+
+    let db = routing_db_for_id(&orch.db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let context = try_resolve_mr_context_for_job(&db, job_id)
+        .await?
+        .ok_or("No pull request is recorded for this node.")?;
+    let (source_branch, _) = load_mr_branches(&db, &context.mr_id)
+        .await?
+        .ok_or("The pull request is no longer recorded.")?;
+    use cairn_core::internal::orchestrator::merge_queue::check_in;
+    use cairn_db::storage::merge_queue::{self, Withdrawal};
+
+    let issue_id = context
+        .issue_id
+        .as_deref()
+        .ok_or("The pull request belongs to no issue.")?;
+    let project_id = &context.project_id;
+    let reason = match actor {
+        WithdrawalActor::Operator => WithdrawReason::OperatorRequested,
+        WithdrawalActor::Job(caller) => {
+            let allowed = db
+                .query_opt(
+                    "SELECT 1 FROM issues i JOIN jobs j ON j.id = ?1
+                 WHERE i.id = ?2 AND i.project_id = ?3
+                   AND (j.id = ?4 OR j.id = i.parent_job_id OR j.thread_id = i.parent_thread_id)",
+                    params![
+                        caller,
+                        issue_id,
+                        project_id.as_str(),
+                        context.job_id.as_str()
+                    ],
+                    |row| row.i64(0),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some();
+            if !allowed {
+                return Err("Only the operator, the issue's current parent, or the pull request's owning job can withdraw it.".into());
+            }
+            WithdrawReason::FilerRequested
+        }
+    };
+    let Some(entry) = ingress::matching_active_entry(
+        &db,
+        project_id,
+        issue_id,
+        ingress::EntryMatch::Branch(&source_branch),
+    )
+    .await?
+    else {
+        return Ok(
+            "No active merge-queue entry matches this pull request. Nothing was withdrawn.".into(),
+        );
+    };
+    let outcome = if preview {
+        merge_queue::assess_withdrawal(&db, &entry.id)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        check_in::withdraw(orch, project_id, &entry.id, reason).await?
+    };
+    match outcome {
+        Withdrawal::Withdrawn { live_batch } => {
+            let mut summary = if preview {
+                format!(
+                    "Would withdraw merge-queue entry {} and release the branch freeze.",
+                    entry.id
+                )
+            } else {
+                format!(
+                    "Withdrew merge-queue entry {} and released the branch freeze.",
+                    entry.id
+                )
+            };
+            if let Some(batch) = live_batch {
+                let impact = if preview {
+                    "Would invalidate"
+                } else {
+                    "Invalidated"
+                };
+                summary.push_str(&format!(
+                    " {impact} batch {batch} and {} its abort.",
+                    if preview { "schedule" } else { "scheduled" }
+                ));
+            }
+            Ok(summary)
+        }
+        Withdrawal::Publishing { batch_id } => Ok(format!(
+            "Publication was already admitted for batch {batch_id}. No change was made."
+        )),
+        Withdrawal::AlreadyInactive(_) | Withdrawal::Unknown => {
+            Ok("This merge-queue entry is no longer active. Nothing was withdrawn.".into())
+        }
+    }
 }
 
 #[cfg(test)]
