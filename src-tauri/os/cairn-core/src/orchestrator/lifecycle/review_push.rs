@@ -439,7 +439,62 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
             return;
         }
     };
-    match create_review_push_rows(&db, &producing_job_id, issue_id, &ctx).await {
+    let subject = reviewable_ref_and_fingerprint(
+        &db,
+        &ctx.project_key,
+        ctx.number,
+        issue_id,
+        &producing_job_id,
+    )
+    .await;
+    deliver_review(orch, &db, &producing_job_id, issue_id, &ctx, subject).await;
+    crate::orchestrator::wakes::route_handoff_checks_edge(
+        orch,
+        &db,
+        &producing_job_id,
+        &ctx.issue_uri(),
+    )
+    .await;
+}
+
+pub(crate) async fn evaluate_resume_gate(orch: &Orchestrator, issue_id: &str, job_id: &str) {
+    let db = match cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id).await {
+        Ok(db) => db,
+        Err(error) => {
+            log::warn!("resume gate review: issue db resolve failed: {error}");
+            return;
+        }
+    };
+    let ctx = match crate::orchestrator::attention::read_issue_for_attention(&db, issue_id).await {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            log::warn!("resume gate review: issue context failed: {error}");
+            return;
+        }
+    };
+    let subject = parked_gate_ref(&db, &ctx.project_key, ctx.number, job_id).await;
+    if matches!(subject, Ok(None)) {
+        return;
+    }
+    deliver_review(orch, &db, job_id, issue_id, &ctx, subject).await;
+}
+
+async fn deliver_review(
+    orch: &Orchestrator,
+    db: &cairn_core_base::storage::LocalDb,
+    producing_job_id: &str,
+    issue_id: &str,
+    ctx: &crate::orchestrator::attention::IssueAttentionContext,
+    subject: Result<Option<ReviewableRef>, String>,
+) {
+    let result = match subject {
+        Ok(Some(subject)) => {
+            create_review_push_rows(db, producing_job_id, issue_id, ctx, subject).await
+        }
+        Ok(None) => Ok(Vec::new()),
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(recipients) => {
             orch.notifier.emit_change("attention_pushes");
             wake_review_recipients(orch, &recipients);
@@ -450,13 +505,6 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
             e
         ),
     }
-    crate::orchestrator::wakes::route_handoff_checks_edge(
-        orch,
-        &db,
-        &producing_job_id,
-        &ctx.issue_uri(),
-    )
-    .await;
 }
 
 const REVIEWABLE_ARTIFACT_PREDICATE: &str = "(a.artifact_type = 'create-pr'
@@ -1126,30 +1174,16 @@ async fn create_review_push_rows(
     producing_job_id: &str,
     issue_id: &str,
     ctx: &crate::orchestrator::attention::IssueAttentionContext,
+    subject: ReviewableRef,
 ) -> Result<Vec<String>, String> {
     let issue_uri = ctx.issue_uri();
-    let Some(ReviewableRef {
+    let ReviewableRef {
         content_ref,
         fingerprint,
         written_by_job_id,
         output_name,
         awaits_confirmation,
-    }) = reviewable_ref_and_fingerprint(
-        db,
-        &ctx.project_key,
-        ctx.number,
-        issue_id,
-        producing_job_id,
-    )
-    .await?
-    else {
-        log::debug!(
-            "review push: no reviewable ref (job={} issue={})",
-            &producing_job_id[..producing_job_id.len().min(8)],
-            issue_uri
-        );
-        return Ok(Vec::new());
-    };
+    } = subject;
     if awaits_confirmation && operator_only_review_gate(db, issue_id).await? {
         return Ok(Vec::new());
     }
@@ -1731,15 +1765,18 @@ pub(super) fn parked_gate_ref_sql() -> String {
         "{select}
           WHERE a.job_id = ?1
             AND {REVIEWABLE_ARTIFACT_PREDICATE}
+            AND a.confirmed = 0 AND a.resumes_producer = 1
+            AND {parked}
             AND EXISTS (
               SELECT 1 FROM agent_waits w
-               WHERE w.job_id = a.job_id AND {pending_gate}
+               WHERE w.job_id = a.job_id AND w.predecessor_turn_id = j.current_turn_id AND {pending_gate}
                  AND json_extract(w.condition_json, '$.output_name') = a.output_name
                  AND json_extract(w.condition_json, '$.version') = a.version
             )
           ORDER BY a.version DESC
           LIMIT 1",
         select = review_artifact_ref_select(),
+        parked = cairn_db::parked_on_resume_gate_sql!(),
         pending_gate = cairn_db::pending_artifact_gate_sql!(),
     )
 }

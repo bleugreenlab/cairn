@@ -4476,24 +4476,26 @@ pub(super) async fn read_node_artifact(
         }
     }
 
-    let artifact_data = artifact
-        .as_ref()
-        .and_then(|artifact| serde_json::from_str::<serde_json::Value>(&artifact.data).ok());
-    let artifact_body = artifact_data
-        .as_ref()
-        .and_then(|data| data.get("body"))
-        .and_then(serde_json::Value::as_str);
-    if let Some(section) = cairn_pr::actions::render_live_pr_section(
-        orch,
-        &job.id,
-        &artifact_uri,
-        diff_full,
-        artifact_body,
-    )
-    .await
-    {
-        output.push_str("\n\n");
-        output.push_str(&section);
+    if resolved_name.is_none() || resolved_name == Some("create-pr") {
+        let artifact_data = artifact
+            .as_ref()
+            .and_then(|artifact| serde_json::from_str::<serde_json::Value>(&artifact.data).ok());
+        let artifact_body = artifact_data
+            .as_ref()
+            .and_then(|data| data.get("body"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(section) = cairn_pr::actions::render_live_pr_section(
+            orch,
+            &job.id,
+            &artifact_uri,
+            diff_full,
+            artifact_body,
+        )
+        .await
+        {
+            output.push_str("\n\n");
+            output.push_str(&section);
+        }
     }
 
     Ok(output)

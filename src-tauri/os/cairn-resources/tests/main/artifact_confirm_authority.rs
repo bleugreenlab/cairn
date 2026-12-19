@@ -521,3 +521,29 @@ async fn operator_confirms(orch: &Orchestrator, db: &LocalDb) {
     );
     assert_eq!(refusals(db).await, before);
 }
+
+#[tokio::test]
+async fn a_reopened_gate_keeps_its_review_actions_after_pr_open() {
+    let (_temp, db, orch) = fixture(THREAD_FILED).await;
+    db.execute_script(
+        r#"INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,status,opened_at,updated_at)
+             VALUES ('mr','job-planner','p-cfa','i-1','PR','feature','main','open',1,1);
+           UPDATE artifacts SET resumes_producer = 1 WHERE id = 'artifact-plan';
+           INSERT INTO artifacts(id,job_id,artifact_type,data,version,output_name,confirmed,resumes_producer,created_at,updated_at)
+             VALUES ('plan-v2','job-planner','plan','{"title":"Plan","content":"reopened plan"}',2,'plan',0,1,5,5);
+           INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
+             VALUES ('gate','job-planner','run-job-planner','s-job-planner','t-planner','call','{"output_name":"plan","version":2}','pending',5,'artifact_gate');"#,
+    ).await.unwrap();
+    for uri in [PLAN_URI, "cairn://p/cfa/1/1/planner/artifact"] {
+        let read =
+            crate::callback_fixtures::read_resource_as_run(&orch, uri, Some("run-design")).await;
+        assert!(
+            read.contains("reopened plan")
+                && read.contains("Review: awaiting")
+                && read.contains("(v2,"),
+            "{read}"
+        );
+        assert!(read.contains("confirm") && read.contains("defer"), "{read}");
+        assert!(!read.contains("## Pull Request"), "{read}");
+    }
+}

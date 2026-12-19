@@ -1732,13 +1732,16 @@ async fn finish_abandonment(
         deliver_abandonment(orch, db, call, cause, None).await;
     }
     let cancelled = cancel_abandoned(db, &call.id, cause).await;
+    if let Ok(Some(job_id)) = &cancelled {
+        crate::execution::gates::resume_gate::review_if_gate_left_alone(orch, db, job_id).await;
+    }
     if matches!(
         call.condition,
         Some(Condition::RunBatch { host: false, .. })
     ) {
         crate::orchestrator::base_advance::on_branch_hold_released_for_run(orch, &call.run_id);
     }
-    cancelled
+    cancelled.map(|_| ())
 }
 
 async fn complete_resolution_in_fact(
@@ -1955,7 +1958,11 @@ async fn active_waits_for_job(db: &LocalDb, job_id: &str) -> Result<Vec<Suspende
     .map_err(|e| e.to_string())
 }
 
-async fn cancel_abandoned(db: &LocalDb, id: &str, cause: AbandonCause) -> Result<(), String> {
+async fn cancel_abandoned(
+    db: &LocalDb,
+    id: &str,
+    cause: AbandonCause,
+) -> Result<Option<String>, String> {
     let id = id.to_string();
     let now = chrono::Utc::now().timestamp_millis();
     db.write(|c| {
@@ -1966,7 +1973,8 @@ async fn cancel_abandoned(db: &LocalDb, id: &str, cause: AbandonCause) -> Result
                 "UPDATE agent_waits SET state='cancelled',resolution_json=COALESCE(resolution_json,?2),resolved_at=COALESCE(resolved_at,?3) WHERE id=?1 AND state IN ('pending','resolving')",
                 params![id.as_str(), result, now],
             ).await?;
-            moved_if_changed(c, &before, cancelled, "cancelled").await
+            moved_if_changed(c, &before, cancelled, "cancelled").await?;
+            Ok(before.filter(|_| cancelled > 0).map(|(job_id, _, _)| job_id))
         })
     })
     .await
@@ -3371,6 +3379,12 @@ async fn settle_if_unresumable(orch: &Orchestrator, db: &LocalDb, record: &Recor
         Ok(settled) => {
             if settled {
                 log::warn!("suspension {} settled without resuming: {cause}", record.id);
+                crate::execution::gates::resume_gate::review_if_gate_left_alone(
+                    orch,
+                    db,
+                    &record.job_id,
+                )
+                .await;
                 if let Condition::RunBatch { host: false, .. } = &record.condition {
                     crate::orchestrator::base_advance::on_branch_hold_released(
                         orch,
@@ -4041,6 +4055,13 @@ pub mod testing {
             created: now,
         };
         (orch, record, emitter)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn supersede_test_batch(orch: &Orchestrator, record: &Record) {
+        supersede_abandoned(orch, &orch.db.local, record)
+            .await
+            .unwrap();
     }
 
     pub fn run_batch_record(base: &Record, commits: bool) -> Record {

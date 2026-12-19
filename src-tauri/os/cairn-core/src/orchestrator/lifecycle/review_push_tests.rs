@@ -897,6 +897,9 @@ async fn work_idle_with_unconfirmed_create_pr_artifact_pushes_review() {
     insert_artifact(&db, "create-pr", 0).await;
     let orch = test_orchestrator(db);
 
+    super::review_push::evaluate_resume_gate(&orch, "i-rev", "j-prod").await;
+    assert!(pending(&orch, "j-watch").await.is_empty());
+
     run_review_push(&orch).await;
 
     let watcher = pending(&orch, "j-watch").await;

@@ -197,20 +197,20 @@ macro_rules! pending_approval_artifact_sql {
             "(a.job_id = j.id AND a.confirmed = 0
               AND j.parent_job_id IS NULL
               AND j.status NOT IN ('complete', 'failed', 'cancelled')
-              AND NOT EXISTS (SELECT 1 FROM merge_requests mr WHERE mr.job_id = j.id)
               AND NOT EXISTS (SELECT 1 FROM artifacts n
                                WHERE n.output_name = a.output_name AND n.job_id = a.job_id
                                  AND n.version > a.version)
               AND NOT EXISTS (SELECT 1 FROM artifacts u
                                WHERE a.output_name IS NULL AND u.output_name IS NULL
                                  AND u.job_id = a.job_id AND u.version > a.version)
-              AND (a.resumes_producer = 0
-                   OR EXISTS (SELECT 1 FROM agent_waits w
+              AND ((a.resumes_producer = 0
+                    AND NOT EXISTS (SELECT 1 FROM merge_requests mr WHERE mr.job_id = j.id))
+                   OR (a.resumes_producer = 1 AND EXISTS (SELECT 1 FROM agent_waits w
                                WHERE w.job_id = a.job_id AND ",
             $crate::pending_artifact_gate_sql!(),
             "
                                  AND json_extract(w.condition_json, '$.output_name') = a.output_name
-                                 AND json_extract(w.condition_json, '$.version') = a.version)))"
+                                 AND json_extract(w.condition_json, '$.version') = a.version))))"
         )
     };
 }

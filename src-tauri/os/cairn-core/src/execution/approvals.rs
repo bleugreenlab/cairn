@@ -829,13 +829,14 @@ pub(crate) mod tests {
                VALUES ('g1','j-plan','proposal','{}',1,'proposal',0,1,500,500);
              INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
                VALUES('w','j-plan','r','s','t','call','{\"output_name\":\"proposal\",\"version\":1}','pending',1,'artifact_gate');";
+        const REOPENED: &str = "a reopened resume gate on a job owning an open PR";
         const OPEN_MR: &str = "an unconfirmed plan on a job owning an open PR";
         const CREATE_PR: &str = "UPDATE jobs SET status = 'idle', delivery_lifecycle = 1;
              INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
                VALUES ('pr1', 'j-plan', 'create-pr', '{}', 1, 'create-pr', 1, 500, 500);";
         const PUBLISHED: &str =
             "an Idle delivery builder whose auto-confirmed create-pr opened its PR";
-        let cases: [(&str, String, &str); 11] = [
+        let cases: [(&str, String, &str); 12] = [
             (
                 "an Idle delivery builder's auto-confirmed create-pr",
                 CREATE_PR.to_string(),
@@ -902,6 +903,18 @@ pub(crate) mod tests {
                 ),
                 "needs_approval",
             ),
+            (
+                REOPENED,
+                format!(
+                    r#"{PLAN} {GATE}
+                       INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+                         VALUES ('mr', 'j-plan', 'p', 'i4', 'T', 'b', 'main', 'open', 1, 1);
+                       INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, resumes_producer, created_at, updated_at)
+                         VALUES ('g2','j-plan','proposal','{{}}',2,'proposal',0,1,600,600);
+                       UPDATE agent_waits SET condition_json = '{{"output_name":"proposal","version":2}}';"#
+                ),
+                "needs_approval",
+            ),
         ];
         for (index, (case, setup, expected)) in cases.into_iter().enumerate() {
             let db = approvals_fixture(&format!("approvals-parity-{index}.db")).await;
@@ -918,7 +931,27 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let listed = !pending(&db).await.is_empty();
+            let approvals = pending(&db).await;
+            if case == REOPENED {
+                assert_eq!(approvals.iter().map(|a| a.version).collect::<Vec<_>>(), [2]);
+                let (lookup, state) = db
+                    .read(|conn| {
+                        Box::pin(async move {
+                            Ok((
+                                pending_approval_for_job_conn(conn, "j-plan").await?,
+                                review_state_conn(conn, "j-plan", Some("proposal")).await?,
+                            ))
+                        })
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(lookup.unwrap().version, 2);
+                assert!(
+                    matches!(state, Some(ReviewState::Awaiting { version: 2, .. })),
+                    "{state:?}"
+                );
+            }
+            let listed = !approvals.is_empty();
             assert_eq!(attention, expected, "{case}");
             if case == OPEN_MR || case == PUBLISHED {
                 assert!(!listed, "a PR's lifecycle is its own approval: {case}");

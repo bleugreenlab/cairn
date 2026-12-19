@@ -124,7 +124,7 @@ impl Admitted {
                 );
                 return;
             }
-            evaluate_review_on_park(&orch, &db, &record.job_id).await;
+            review_if_gate_left_alone(&orch, &db, &record.job_id).await;
             if catch_up_feedback(&orch, &db, &record).await {
                 return;
             }
@@ -285,7 +285,7 @@ fn writes_named_artifact(tool: &str, input: &Value, name: &str) -> bool {
             })
 }
 
-async fn evaluate_review_on_park(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
+pub(crate) async fn review_if_gate_left_alone(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
     let issue_id = match db
         .query_opt(
             "SELECT issue_id FROM jobs WHERE id = ?1",
@@ -301,27 +301,15 @@ async fn evaluate_review_on_park(orch: &Orchestrator, db: &LocalDb, job_id: &str
             return;
         }
     };
-    let review_orch = orch.clone();
+    let (orch_for_review, job_id) = (orch.clone(), job_id.to_string());
     orch.spawn_detached(async move {
-        crate::orchestrator::lifecycle::evaluate_review_readiness(&review_orch, &issue_id).await;
-    });
-}
-
-pub(crate) async fn review_if_gate_left_alone(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
-    let owned = job_id.to_string();
-    let parked = db
-        .read(move |conn| {
-            let job_id = owned.clone();
-            Box::pin(
-                async move { cairn_db::artifacts::parked_on_resume_gate_conn(conn, &job_id).await },
-            )
-        })
+        crate::orchestrator::lifecycle::review_push::evaluate_resume_gate(
+            &orch_for_review,
+            &issue_id,
+            &job_id,
+        )
         .await;
-    match parked {
-        Ok(true) => evaluate_review_on_park(orch, db, job_id).await,
-        Ok(false) => {}
-        Err(error) => log::warn!("review after a sibling of job {job_id}'s gate settled: {error}"),
-    }
+    });
 }
 
 pub(crate) async fn resolve_parked(
@@ -1253,10 +1241,7 @@ mod tests {
             assert_eq!(confirmed, 0);
         }
 
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_sibling_settling_beside_the_gate_wakes_its_gate_owner() {
-            let (orch, record) = parked(true).await;
-            let db = orch.db.local.clone();
+        async fn subscribe_gate_owner(db: &LocalDb) {
             db.execute_script(
                 "INSERT INTO issues (id,project_id,number,title,status,created_at,updated_at)
                    VALUES ('parent','p',2,'Parent','active',1,1);
@@ -1275,6 +1260,106 @@ mod tests {
             )
             .await
             .unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_last_of_park_and_batch_cancellation_wakes_for_the_reopened_gate() {
+            for cancel_first in [false, true] {
+                let (orch, mut record, _) = durable_env().await;
+                let db = &orch.db.local;
+                subscribe_gate_owner(db).await;
+                db.execute_script(
+                    "INSERT INTO jobs (id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment,parent_job_id)
+                       VALUES ('child','e','i','p','Child','running',1,1,'child','job-1');
+                     INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,status,opened_at,updated_at)
+                       VALUES ('mr','job-1','p','i','PR','feature','main','open',1,1);
+                     INSERT INTO artifacts(id,job_id,artifact_type,data,version,output_name,confirmed,resumes_producer,created_at,updated_at)
+                       VALUES ('g1','job-1','proposal','{}',1,'proposal',0,1,5,5),
+                              ('g2','job-1','proposal','{}',2,'proposal',0,1,6,6),
+                              ('pr','job-1','create-pr','{}',1,'create-pr',1,0,5,5);
+                     INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+                       VALUES ('old-turn','session-1','run-1','job-1',2,'complete','initial',1,1);",
+                ).await.unwrap();
+                record.condition = Condition::ArtifactGate {
+                    artifact_job_id: "job-1".into(),
+                    output_name: "proposal".into(),
+                    version: 2,
+                    artifact_uri: "cairn://p/prj/1/1/builder/proposal".into(),
+                };
+                record.deadline = None;
+                let sibling = Record {
+                    id: "wait-2".into(),
+                    tool_use_id: "tool-2".into(),
+                    turn_id: "old-turn".into(),
+                    ..durable_suspend::testing::run_batch_record(&record, false)
+                };
+                if cancel_first {
+                    durable_suspend::insert(db, &sibling).await.unwrap();
+                }
+                let handoff = durable_suspend::suspend(&orch, db, &record).await.unwrap();
+                if !cancel_first {
+                    durable_suspend::insert(db, &sibling).await.unwrap();
+                }
+                if cancel_first {
+                    Admitted {
+                        handoff,
+                        record: record.clone(),
+                        db: db.clone(),
+                    }
+                    .start(&orch);
+                } else {
+                    assert!(handoff.parked().await);
+                }
+
+                let evaluate = || {
+                    crate::orchestrator::lifecycle::review_push::evaluate_resume_gate(
+                        &orch, "i", "job-1",
+                    )
+                };
+                let reviews = || {
+                    db.query_all(
+                        "SELECT content_ref, fingerprint FROM attention_pushes
+                      WHERE recipient = 'job-filer' AND key = 'review:cairn://p/prj/1'",
+                        (),
+                        |row| Ok((row.text(0)?, row.text(1)?)),
+                    )
+                };
+                if !cancel_first {
+                    evaluate().await;
+                    assert!(reviews().await.unwrap().is_empty());
+                    durable_suspend::testing::supersede_test_batch(&orch, &record).await;
+                }
+                assert!(durable_suspend::was_cancelled(db, &sibling.id).await);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while reviews().await.unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("the committed edge wakes the gate owner");
+                tokio::join!(evaluate(), evaluate());
+                assert_eq!(
+                    reviews().await.unwrap(),
+                    [(
+                        "cairn://p/prj/1/1/builder/proposal".to_string(),
+                        "artifact:2:6".to_string(),
+                    )]
+                );
+                assert_eq!(
+                    db.query_opt_text("SELECT status FROM jobs WHERE id = 'child'", ())
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("running")
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_sibling_settling_beside_the_gate_wakes_its_gate_owner() {
+            let (orch, record) = parked(true).await;
+            let db = orch.db.local.clone();
+            subscribe_gate_owner(&db).await;
             let sibling = Record {
                 id: "wait-2".into(),
                 tool_use_id: "tool-2".into(),
