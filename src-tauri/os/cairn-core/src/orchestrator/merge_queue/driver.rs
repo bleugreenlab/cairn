@@ -21,7 +21,7 @@ use cairn_db::storage::check_in_risk::{OutcomeTarget, OutcomeWitnessKind};
 use cairn_db::storage::merge_queue::{
     self as store, BatchAssembly, BatchPurpose, BatchState, BatchTransition, BatchWait,
     EntryDisposition, EntryPrecondition, EntryState, EntryWait, Fenced, NewBatch, NewOutboxItem,
-    OutboxItem, Pool, QueueBatch, QueueEntry,
+    OutboxItem, Pool, QueueBatch, QueueEntry, RiskTier,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -563,6 +563,14 @@ fn redelivery_ms(attempts: i64) -> i64 {
 
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
+}
+
+fn planning_entry(mut entry: QueueEntry, scope: CandidateScope) -> (QueueEntry, EntryScope) {
+    if scope.protected_risk && entry.risk_tier == RiskTier::Ordinary {
+        entry.risk_tier = RiskTier::High;
+        entry.risk_reason = Some(store::PROTECTED_RISK_REASON.into());
+    }
+    (entry, scope.entry_scope())
 }
 
 struct Driver<'a> {
@@ -1237,15 +1245,18 @@ impl<'a> Driver<'a> {
 
     /// The scope each entry's head classifies to, classifying any not yet
     /// classified against the tip.
-    async fn scopes(&mut self, entries: &[QueueEntry]) -> Result<Vec<Option<EntryScope>>, String> {
+    async fn scopes(
+        &mut self,
+        entries: &[QueueEntry],
+    ) -> Result<Vec<Option<CandidateScope>>, String> {
         let mut scopes = Vec::with_capacity(entries.len());
         for entry in entries {
-            if let Some(scope) = entry
-                .scope_json
-                .as_deref()
-                .and_then(|json| serde_json::from_str::<CandidateScope>(json).ok())
-            {
-                scopes.push(Some(scope.entry_scope()));
+            if let Some(scope) = entry.scope_json.as_deref().and_then(|json| {
+                let value: serde_json::Value = serde_json::from_str(json).ok()?;
+                value.get("protectedRisk")?;
+                serde_json::from_value::<CandidateScope>(value).ok()
+            }) {
+                scopes.push(Some(scope));
                 continue;
             }
             let (git_dir, tip, head) = (
@@ -1271,10 +1282,16 @@ impl<'a> Driver<'a> {
             match classified {
                 Ok(scope) => {
                     let json = serde_json::to_string(&scope).map_err(|error| error.to_string())?;
-                    store::set_entry_scope(&self.db, &entry.id, &json, self.now_ms)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    scopes.push(Some(scope.entry_scope()));
+                    store::set_entry_scope(
+                        &self.db,
+                        &entry.id,
+                        &json,
+                        scope.protected_risk,
+                        self.now_ms,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    scopes.push(Some(scope));
                 }
                 Err(error) => {
                     log::info!(
@@ -1312,7 +1329,7 @@ impl<'a> Driver<'a> {
         let scoped: Vec<(QueueEntry, EntryScope)> = queued
             .into_iter()
             .zip(scopes)
-            .filter_map(|(entry, scope)| scope.map(|scope| (entry, scope)))
+            .filter_map(|(entry, scope)| scope.map(|scope| planning_entry(entry, scope)))
             .collect();
         let mut busy = BTreeSet::new();
         for batch in self.live().await? {
@@ -1900,10 +1917,9 @@ impl<'a> Driver<'a> {
             .abort_requeue(batch, &format!("seal:{kind}"), wait)
             .await?;
         match refusal {
-            SealRefusal::ScopeChanged { scope } => {
-                let json = serde_json::to_string(&*scope).map_err(|error| error.to_string())?;
+            SealRefusal::ScopeChanged { .. } => {
                 for entry in &requeued {
-                    store::set_entry_scope(&self.db, &entry.id, &json, self.now_ms)
+                    store::set_entry_scope(&self.db, &entry.id, "{}", false, self.now_ms)
                         .await
                         .map_err(|error| error.to_string())?;
                 }

@@ -366,3 +366,29 @@ fn git_classification_pairs_a_rename_and_reads_its_old_path() {
     assert_eq!(tree.text("docs/a.rs"), Ok(Some(body.to_string())));
     assert_eq!(tree.text("src-tauri/a.rs"), Ok(None));
 }
+
+#[test]
+fn protected_verification_changes_are_high_risk() {
+    let config = config(CONFIG);
+    for changed in [
+        change("src-tauri/verification-specs/tests/specs.rs", "modified"),
+        change("src-tauri/verification-specs/spec-manifest.toml", "deleted"),
+        rename("src-tauri/verification-specs/a.rs", "elsewhere.rs"),
+        rename("elsewhere.rs", "src-tauri/verification-specs/a.rs"),
+    ] {
+        assert!(classify_with(&[], &[], &[changed], Some(&config), Some(&config)).protected_risk);
+    }
+    assert!(
+        !classify_with(
+            &[],
+            &[],
+            &[change(
+                "src-tauri/verification-specs-neighbor/a.rs",
+                "modified"
+            )],
+            Some(&config),
+            Some(&config),
+        )
+        .protected_risk
+    );
+}

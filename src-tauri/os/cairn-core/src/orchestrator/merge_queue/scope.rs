@@ -87,6 +87,8 @@ pub struct CandidateScope {
     /// The `landing.identifiers` rules the diff touches.
     pub identifier_rules: BTreeSet<String>,
     pub proof: LaneProof,
+    #[serde(default)]
+    pub protected_risk: bool,
 }
 
 impl CandidateScope {
@@ -735,6 +737,11 @@ pub(crate) fn classify_sides(
         (Some(Pool::H), LaneProof::Proven)
     };
     CandidateScope {
+        protected_risk: changed.iter().any(|path| {
+            *path == "src-tauri/verification-specs"
+                || path.starts_with("src-tauri/verification-specs/")
+                || *path == "spec-manifest.toml"
+        }),
         pool,
         all_scope_barrier,
         lanes,

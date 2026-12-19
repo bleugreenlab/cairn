@@ -73,8 +73,6 @@ pub struct VerifiedPrecondition {
 }
 
 text_enum!(
-    /// The rule-based risk tier recorded at check-in. A high-risk head runs
-    /// alone. Model scores are judgment's ledger, never this column.
     RiskTier {
         Ordinary => "ordinary",
         High => "high",
@@ -2079,19 +2077,22 @@ pub async fn eject_queued(
     .await
 }
 
-/// Record the scope a queued entry's head classified to (a
-/// `CandidateScope`'s JSON). False when the entry is unknown or not queued.
+pub const PROTECTED_RISK_REASON: &str = "protected verification boundary";
+
 pub async fn set_entry_scope(
     db: &LocalDb,
     entry_id: &str,
     scope_json: &str,
+    protected_risk: bool,
     now_ms: i64,
 ) -> DbResult<bool> {
     let changed = db
         .execute(
-            "UPDATE merge_queue_entries SET scope_json = ?1, updated_ms = ?2 \
+            "UPDATE merge_queue_entries SET scope_json = ?1, updated_ms = ?2, \
+             risk_reason = CASE WHEN ?4 = 1 AND risk_tier = 'ordinary' THEN ?5 ELSE risk_reason END, \
+             risk_tier = CASE WHEN ?4 = 1 THEN 'high' ELSE risk_tier END \
              WHERE id = ?3 AND state = 'queued'",
-            vec![text(scope_json), Value::Integer(now_ms), text(entry_id)],
+            vec![text(scope_json), Value::Integer(now_ms), text(entry_id), Value::Integer(i64::from(protected_risk)), text(PROTECTED_RISK_REASON)],
         )
         .await?;
     Ok(changed == 1)
@@ -2479,6 +2480,32 @@ mod tests {
             incident: None,
             now_ms: 20,
         }
+    }
+
+    #[tokio::test]
+    async fn scope_risk_is_persisted_without_lowering_existing_risk() {
+        let db = db().await;
+        let id = inserted(&db, entry("i1", "h1", 1)).await;
+        assert!(
+            set_entry_scope(&db, &id, "{\"protectedRisk\":true}", true, 2)
+                .await
+                .unwrap()
+        );
+        let updated = get_entry(&db, &id).await.unwrap().unwrap();
+        assert_eq!(updated.risk_tier, RiskTier::High);
+        assert_eq!(updated.risk_reason.as_deref(), Some(PROTECTED_RISK_REASON));
+        assert_eq!(
+            updated.scope_json.as_deref(),
+            Some("{\"protectedRisk\":true}")
+        );
+        assert!(
+            set_entry_scope(&db, &id, "{\"protectedRisk\":false}", false, 3)
+                .await
+                .unwrap()
+        );
+        let retained = get_entry(&db, &id).await.unwrap().unwrap();
+        assert_eq!(retained.risk_tier, RiskTier::High);
+        assert_eq!(retained.risk_reason.as_deref(), Some(PROTECTED_RISK_REASON));
     }
 
     #[tokio::test]
