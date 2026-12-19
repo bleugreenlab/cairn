@@ -8,7 +8,7 @@ pub const WORKSPACE_PROJECT_ID: &str = "workspace";
 
 pub const THREAD_NAME: &str = "general";
 
-const KICKOFF: &str = "The operator just finished adding providers in the first-run setup. Read cairn://skills/onboarding and follow it.";
+const KICKOFF: &str = "The operator has just added providers and is opening their first conversation in Cairn. The onboarding skill at cairn://skills/onboarding has guidance for helping them get started.";
 
 pub async fn find(db: &LocalDb) -> Result<Option<Thread>, CairnError> {
     let home = cairn_uri::ThreadHome::top(THREAD_NAME.to_string());
@@ -149,25 +149,28 @@ mod tests {
         assert_eq!(open_threads(&db).await, 1);
 
         assert_eq!(
-            senders(&db, &first.thread.id).await,
-            [crate::messages::reporters::ONBOARDING.name]
+            kickoffs(&db, &first.thread.id).await,
+            [(
+                crate::messages::reporters::ONBOARDING.name.to_owned(),
+                KICKOFF.to_owned()
+            )]
         );
     }
 
-    async fn senders(db: &LocalDb, thread_id: &str) -> Vec<String> {
+    async fn kickoffs(db: &LocalDb, thread_id: &str) -> Vec<(String, String)> {
         let thread_id = thread_id.to_string();
         db.read(move |conn| {
             let thread_id = thread_id.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT sender_name FROM messages WHERE channel_id = ?1",
+                        "SELECT sender_name, content FROM messages WHERE channel_id = ?1",
                         cairn_db::turso::params![thread_id],
                     )
                     .await?;
                 let mut senders = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    senders.push(row.get::<String>(0)?);
+                    senders.push((row.get::<String>(0)?, row.get::<String>(1)?));
                 }
                 Ok(senders)
             })
@@ -193,15 +196,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(senders(&db, &silent.id).await.is_empty());
+        assert!(kickoffs(&db, &silent.id).await.is_empty());
 
         let started = start(&orch, &db).await.unwrap();
         assert!(!started.created);
         assert_eq!(started.thread.id, silent.id);
         start(&orch, &db).await.unwrap();
         assert_eq!(
-            senders(&db, &silent.id).await,
-            [crate::messages::reporters::ONBOARDING.name]
+            kickoffs(&db, &silent.id).await,
+            [(
+                crate::messages::reporters::ONBOARDING.name.to_owned(),
+                KICKOFF.to_owned()
+            )]
         );
     }
 

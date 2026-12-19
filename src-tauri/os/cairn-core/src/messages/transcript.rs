@@ -129,6 +129,9 @@ pub(crate) fn push_delivery_items(
                     "event_type": if operator.is_some() { "user" } else { "system:message" },
                     "content": item.content(),
                 });
+                if let Some(uri) = cairn_db::push_keys::reporter_uri_from_key(&push.key) {
+                    value["reporter_uri"] = serde_json::json!(uri);
+                }
                 if let Some((id, range)) = item
                     .operator_content()
                     .filter(|(id, _)| Some(*id) == operator)

@@ -35,6 +35,8 @@ mod turn;
 mod workflow;
 mod workspace;
 
+pub const ONBOARDING_REPORTER_URI: &str = "cairn://reporters/onboarding";
+
 pub use common::{
     MergeType, Model, ModelSelection, Preset, PresetOptionValue, RuntimeExtras,
     ThinkingDisplayMode, ToolDetailLevel, TranscriptDensity, TranscriptTextSize,

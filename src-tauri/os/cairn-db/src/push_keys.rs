@@ -1,12 +1,14 @@
 pub const OPERATOR_MESSAGE_KEY_MARKER: &str = ":operator_message:";
 pub const INPUT_MESSAGE_KEY_MARKER: &str = ":input_message:";
 
+const REPORTER_KEY_MARKER: &str = ":reporter:";
 const PREFIX: &str = "direct:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectTrigger<'a> {
     Operator(&'a str),
     Input(&'a str),
+    Reporter(&'a str),
 }
 
 pub fn direct_push_key(message_id: &str, trigger: Option<DirectTrigger<'_>>) -> String {
@@ -16,6 +18,9 @@ pub fn direct_push_key(message_id: &str, trigger: Option<DirectTrigger<'_>>) -> 
         }
         Some(DirectTrigger::Input(id)) => {
             format!("{PREFIX}{message_id}{INPUT_MESSAGE_KEY_MARKER}{id}")
+        }
+        Some(DirectTrigger::Reporter(uri)) => {
+            format!("{PREFIX}{message_id}{REPORTER_KEY_MARKER}{uri}")
         }
         None => format!("{PREFIX}{message_id}"),
     }
@@ -32,6 +37,9 @@ fn parse(key: &str) -> Option<(&str, Option<DirectTrigger<'_>>)> {
     if let Some((carrier, id)) = rest.split_once(INPUT_MESSAGE_KEY_MARKER) {
         return Some((carrier, named(id).map(DirectTrigger::Input)));
     }
+    if let Some((carrier, uri)) = rest.split_once(REPORTER_KEY_MARKER) {
+        return Some((carrier, named(uri).map(DirectTrigger::Reporter)));
+    }
     Some((rest, None))
 }
 
@@ -42,13 +50,21 @@ pub fn direct_message_id_from_key(key: &str) -> Option<&str> {
 pub fn operator_message_id_from_key(key: &str) -> Option<&str> {
     match parse(key)?.1? {
         DirectTrigger::Operator(id) => Some(id),
-        DirectTrigger::Input(_) => None,
+        DirectTrigger::Input(_) | DirectTrigger::Reporter(_) => None,
     }
 }
 
 pub fn input_message_id_from_key(key: &str) -> Option<&str> {
     match parse(key)?.1? {
         DirectTrigger::Operator(id) | DirectTrigger::Input(id) => Some(id),
+        DirectTrigger::Reporter(_) => None,
+    }
+}
+
+pub fn reporter_uri_from_key(key: &str) -> Option<&str> {
+    match parse(key)?.1? {
+        DirectTrigger::Reporter(uri) => Some(uri),
+        _ => None,
     }
 }
 

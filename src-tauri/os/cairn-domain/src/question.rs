@@ -19,8 +19,13 @@ fn is_false(value: &bool) -> bool {
 pub enum QuestionAction {
     ConnectGithub,
     ChooseFolder,
+    AddProject(AddProjectAction),
     SignIn { provider: String },
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddProjectAction {}
 
 fn sign_in_providers() -> Vec<&'static str> {
     use cairn_models_types::catalog::{ProviderCategory, PROVIDER_CATALOG};
@@ -441,6 +446,22 @@ mod tests {
             })
         );
         assert_eq!(validate_questions(std::slice::from_ref(&parsed)), Ok(()));
+
+        let add_project: Question = serde_json::from_value(serde_json::json!({
+            "question": "Add a project?",
+            "action": {"kind": "add_project"}
+        }))
+        .unwrap();
+        assert_eq!(
+            add_project.action,
+            Some(QuestionAction::AddProject(AddProjectAction {}))
+        );
+        assert_eq!(validate_questions(&[add_project]), Ok(()));
+        assert!(serde_json::from_value::<Question>(serde_json::json!({
+            "question": "Add a project?",
+            "action": {"kind": "add_project", "path": "/agent/chosen"}
+        }))
+        .is_err());
 
         let mut folder = question("Which folder?");
         folder.action = Some(QuestionAction::ChooseFolder);

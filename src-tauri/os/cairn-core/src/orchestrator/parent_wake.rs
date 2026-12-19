@@ -103,12 +103,15 @@ pub(crate) async fn deliver_direct(
         // message, so it records that message's delivery. Only the operator's
         // message reactivates a goal; one nobody verified does not.
         let carried = request.operator_message_id.or(request.input_message_id);
-        let resume = carried.map(|message_id| crate::execution::jobs::ResumeContext {
-            goal_reactivation: request
-                .operator_message_id
-                .map(crate::execution::jobs::GoalReactivation::operator_message),
-            carried_thread_message_id: Some(message_id.to_string()),
-            ..Default::default()
+        let resume = (carried.is_some() || request.reporter_uri.is_some()).then(|| {
+            crate::execution::jobs::ResumeContext {
+                goal_reactivation: request
+                    .operator_message_id
+                    .map(crate::execution::jobs::GoalReactivation::operator_message),
+                carried_thread_message_id: carried.map(str::to_owned),
+                reporter_uri: request.reporter_uri.map(str::to_owned),
+                ..Default::default()
+            }
         });
         // A message someone sent is theirs; one with no sender and no
         // person's message behind it is Cairn's notice.
@@ -165,6 +168,7 @@ pub(crate) async fn deliver_direct(
             let operator = request.operator_message_id.map(str::to_owned);
             let input = request.input_message_id.map(str::to_owned);
             let urgency = request.urgency;
+            let reporter = request.reporter_uri.map(str::to_owned);
             Box::pin(async move {
                 let (push_id, _) = cairn_attention::direct::settle_direct_for_job_conn(
                     conn,
@@ -181,7 +185,10 @@ pub(crate) async fn deliver_direct(
                         .map(cairn_attention::push::DirectTrigger::Operator)
                         .or(input
                             .as_deref()
-                            .map(cairn_attention::push::DirectTrigger::Input)),
+                            .map(cairn_attention::push::DirectTrigger::Input))
+                        .or(reporter
+                            .as_deref()
+                            .map(cairn_attention::push::DirectTrigger::Reporter)),
                     request.cause,
                 )
                 .await?;

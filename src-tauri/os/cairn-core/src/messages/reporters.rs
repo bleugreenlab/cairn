@@ -74,8 +74,8 @@ pub(crate) const MERGE_QUEUE: Reporter = Reporter {
 
 pub(crate) const ONBOARDING: Reporter = Reporter {
     name: "onboarding",
-    uri: "cairn://reporters/onboarding",
-    reports: "The first-run kickoff to the workspace's general thread, once, when the operator finishes adding providers: it points the Thread agent at cairn://skills/onboarding so the agent speaks first.",
+    uri: cairn_domain::ONBOARDING_REPORTER_URI,
+    reports: "The first-run kickoff to the workspace's general thread, once, when the operator finishes adding providers: it gives the Thread agent first-conversation context and points to cairn://skills/onboarding for guidance.",
     urgency: DeliveryUrgency::Steer,
     urgency_reason: "The operator is looking at the new thread, waiting for its first message.",
 };

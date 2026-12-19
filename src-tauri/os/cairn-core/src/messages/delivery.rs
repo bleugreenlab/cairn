@@ -161,6 +161,10 @@ pub async fn append_thread_message(
                 message: content.to_string(),
                 input_message_id: matches!(sender, ThreadSender::Unverified)
                     .then(|| message_id.clone()),
+                reporter_uri: match sender {
+                    ThreadSender::System { uri, .. } => Some(uri.to_owned()),
+                    _ => None,
+                },
             },
             urgency,
             muted: crate::orchestrator::wakes::MutedDelivery::Drop,

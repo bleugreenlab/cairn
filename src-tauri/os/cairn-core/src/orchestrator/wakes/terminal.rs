@@ -257,6 +257,7 @@ fn terminal_output_event(
             sender_name: None,
             message: format_terminal_output_message(slug, detail_uri, phrase, excerpt),
             input_message_id: None,
+            reporter_uri: None,
         },
         urgency: DeliveryUrgency::Queue,
         muted: MutedDelivery::Drop,

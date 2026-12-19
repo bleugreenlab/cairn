@@ -149,6 +149,7 @@ fn event(job_id: &str) -> WakeEvent {
             sender_name: None,
             message: "finished".into(),
             input_message_id: None,
+            reporter_uri: None,
         },
     }
 }

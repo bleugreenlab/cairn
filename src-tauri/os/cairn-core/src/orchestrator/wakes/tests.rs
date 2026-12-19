@@ -3183,6 +3183,7 @@ async fn muted_non_interrupt_wake_drops_but_interrupt_pierces_mute() {
                 sender_name: None,
                 message: "needs answer".to_string(),
                 input_message_id: None,
+                reporter_uri: None,
             },
             urgency: DeliveryUrgency::Interrupt,
             muted: MutedDelivery::Drop,

@@ -278,6 +278,8 @@ pub const QUEUE_PLACEMENT_PREFIX: &str = "queue-placement:";
 
 pub fn push_is_agent_only(push: &Push) -> bool {
     push.key.starts_with(QUEUE_PLACEMENT_PREFIX)
+        || cairn_db::push_keys::reporter_uri_from_key(&push.key)
+            == Some(cairn_domain::ONBOARDING_REPORTER_URI)
 }
 
 pub fn push_prefix(key: &str) -> &str {
@@ -2061,6 +2063,30 @@ mod tests {
             operator_message_id_from_key(&direct_push_key("peer-message", None)),
             None
         );
+    }
+
+    #[test]
+    fn onboarding_reporter_stays_in_agent_text_without_an_operator_item() {
+        let onboarding = direct_push_key(
+            "first",
+            Some(DirectTrigger::Reporter(
+                cairn_domain::ONBOARDING_REPORTER_URI,
+            )),
+        );
+        let other = direct_push_key(
+            "other",
+            Some(DirectTrigger::Reporter("cairn://reporters/checks")),
+        );
+        assert_eq!(direct_message_id_from_key(&onboarding), Some("first"));
+        let pushes = [
+            sample_push(&onboarding, ISSUE_URI),
+            sample_push(&other, ISSUE_URI),
+        ];
+        let payload = push_event_content_json(&pushes, "kickoff and checks");
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["active"].as_array().unwrap().len(), 1);
+        assert_eq!(value["active"][0]["ordinal"], 1);
+        assert_eq!(value["resolved"], "kickoff and checks");
     }
 
     #[test]

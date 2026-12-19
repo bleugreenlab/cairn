@@ -734,6 +734,7 @@ pub(super) enum Carries<'a> {
     Nothing,
     Pushes(&'a [crate::orchestrator::attention_push::PushReceipt]),
     ThreadMessage(&'a str),
+    Reporter(&'a str),
 }
 
 pub(super) fn store_transcript_event_with_turn(
@@ -790,7 +791,7 @@ pub(super) fn store_transcript_event_with_turn(
             )?;
             &[]
         }
-        Carries::Nothing | Carries::Pushes(_) => {
+        Carries::Nothing | Carries::Reporter(_) | Carries::Pushes(_) => {
             insert_event(owning, event)?;
             &[]
         }
@@ -860,6 +861,27 @@ pub(crate) fn store_thread_input_event_with_turn(
         turn_id,
         "user",
         Carries::ThreadMessage(message_id),
+    )
+}
+
+pub(crate) fn store_reporter_event_with_turn(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: &str,
+    content: &str,
+    now: i32,
+    turn_id: Option<&str>,
+    uri: &str,
+) -> Result<(), String> {
+    store_user_like_event_with_turn(
+        orch,
+        run_id,
+        session_id,
+        content,
+        now,
+        turn_id,
+        "user",
+        Carries::Reporter(uri),
     )
 }
 
@@ -982,7 +1004,10 @@ fn store_user_like_event_with_turn(
         is_error: false,
         thinking_ms: None,
         queued_message_id: None,
-        raw: None,
+        raw: match &carries {
+            Carries::Reporter(uri) => Some(serde_json::json!({"reporter_uri": uri})),
+            _ => None,
+        },
     };
     store_transcript_event_with_turn(
         orch,

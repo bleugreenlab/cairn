@@ -2186,6 +2186,7 @@ pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
         .as_ref()
         .filter(|held| held.message.is_some())
         .is_none_or(|held| held.suppress_user_event);
+    let reporter_uri = held.as_ref().and_then(|held| held.reporter_uri.clone());
     let (trigger, cites) = held
         .and_then(|held| {
             let text = held.message?;
@@ -2204,6 +2205,7 @@ pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
         identity_override,
         Some(ResumeContext {
             suppress_user_event,
+            reporter_uri,
             suppress_self_suspend_note: true,
             supersede_pending_retry: true,
             ..Default::default()
@@ -2593,6 +2595,7 @@ pub struct ResumeContext {
     pub answers_open_tool_call: bool,
     pub restart_target_turn_id: Option<String>,
     pub carried_thread_message_id: Option<String>,
+    pub reporter_uri: Option<String>,
     pub expected_head_turn_id: Option<String>,
 }
 
@@ -2628,6 +2631,8 @@ pub(crate) struct HeldContinuation {
     restart_target_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     carried_thread_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reporter_uri: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     leave_goal_untouched: bool,
 }
@@ -2672,6 +2677,7 @@ impl HeldContinuation {
             },
             restart_target_turn_id: c.restart_target_turn_id,
             carried_thread_message_id: c.carried_thread_message_id,
+            reporter_uri: c.reporter_uri,
             leave_goal_untouched: c.leave_goal_untouched,
         }
     }
@@ -2743,6 +2749,7 @@ pub(crate) fn resume_held_continuation(
             goal_reactivation,
             restart_target_turn_id: held.restart_target_turn_id,
             carried_thread_message_id: held.carried_thread_message_id,
+            reporter_uri: held.reporter_uri,
             leave_goal_untouched: held.leave_goal_untouched,
             ..Default::default()
         }),
@@ -2826,6 +2833,7 @@ pub(crate) fn continue_automatic_retry(
             answers_open_tool_call: false,
             restart_target_turn_id: None,
             carried_thread_message_id: None,
+            reporter_uri: None,
             leave_goal_untouched: false,
             expected_head_turn_id: None,
         }),
@@ -3187,6 +3195,15 @@ fn continue_job_launch_locked(
             None => (old.text.to_string(), old.cites.to_string()),
         })
     });
+    let reporter_uri = match (&merged_message, message) {
+        (Some(_), Some(_)) => None,
+        (Some(_), None) => old_input
+            .as_ref()
+            .and_then(|held| held.reporter_uri.clone()),
+        (None, _) => prompt_resume
+            .as_ref()
+            .and_then(|context| context.reporter_uri.clone()),
+    };
     let message = merged_message
         .as_ref()
         .map(|(text, cites)| ResumeMessage { text, cites })
@@ -3201,6 +3218,13 @@ fn continue_job_launch_locked(
             Some(context)
         }
         None => prompt_resume,
+    };
+    let prompt_resume = match (prompt_resume, reporter_uri) {
+        (None, None) => None,
+        (context, reporter_uri) => Some(ResumeContext {
+            reporter_uri,
+            ..context.unwrap_or_default()
+        }),
     };
     let continuation_intent = if matches!(continuation_intent, ContinuationIntent::Normal) {
         match old_input.as_ref().filter(|held| held.force_digest_reseed) {
@@ -4620,7 +4644,20 @@ fn continue_job_launch_locked_inner(
             .as_ref()
             .and_then(|context| context.carried_thread_message_id.as_deref())
             .filter(|_| !trigger.synthetic && replacement.is_none());
-        if let Some(message_id) = carried_thread_message {
+        let reporter_uri = prompt_resume
+            .as_ref()
+            .and_then(|context| context.reporter_uri.as_deref());
+        if let Some(uri) = reporter_uri.filter(|_| replacement.is_none()) {
+            snapshots::store_reporter_event_with_turn(
+                orch,
+                &run_id,
+                &session_id,
+                &display_message,
+                now,
+                Some(&turn_id),
+                uri,
+            )?;
+        } else if let Some(message_id) = carried_thread_message {
             snapshots::store_thread_input_event_with_turn(
                 orch,
                 &run_id,
@@ -8348,6 +8385,49 @@ mod tests {
             (0, "background".to_string())
         );
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reporter_launch_preserves_its_input_and_transcript_identity() {
+        const KICKOFF: &str = "First conversation: use the onboarding guidance.";
+        let orch = idle_cold_job("cold-reporter-context").await;
+        let stdin = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = stdin.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(RegisteringBackend(output.clone())),
+        );
+        let launcher = orch.clone();
+        let run = tokio::task::spawn_blocking(move || {
+            super::continue_job_impl(
+                crate::execution::jobs::WakeCause::Addressed,
+                &launcher,
+                "j",
+                Some(ResumeMessage::authored(KICKOFF)),
+                None,
+                Some(super::ResumeContext {
+                    reporter_uri: Some(cairn_domain::ONBOARDING_REPORTER_URI.to_owned()),
+                    ..Default::default()
+                }),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(settled_admission(&orch).await, ("active".into(), None));
+        assert!(String::from_utf8_lossy(&stdin.lock().unwrap()).contains(KICKOFF));
+        let matching = orch
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE run_id=?1 AND event_type='user'
+                 AND json_extract(data,'$.raw.reporter_uri')=?2 AND json_extract(data,'$.content')=?3",
+                (run.id, cairn_domain::ONBOARDING_REPORTER_URI, KICKOFF),
+            )
+            .await
+            .unwrap();
+        assert_eq!(matching, Some(1));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cold_automatic_retry_starts_the_turn_it_reserved() {
         use cairn_core_base::storage::RowExt as _;
