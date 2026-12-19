@@ -406,6 +406,11 @@ pub(crate) async fn confirm_artifact(
             Box::pin(async move {
                 let artifact =
                     confirm_latest_artifact_conn(conn, &job_id, expected.as_deref()).await?;
+                crate::execution::review_verdicts::require_artifact_approval_conn(
+                    conn, &job_id, &artifact,
+                )
+                .await?;
+
                 // A resume gate's confirmation and its producer's answer are
                 // one write: the wait is claimed here or the confirmation
                 // rolls back, so feedback that answered first wins alone.

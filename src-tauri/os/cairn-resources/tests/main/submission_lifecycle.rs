@@ -74,7 +74,8 @@ fn git(repo: &Path, args: &[&str]) {
     );
 }
 
-const CHORE_YAML: &str = include_str!("../../../../packs/core/recipes/chore.yaml");
+const CHORE_YAML: &str =
+    include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
 
 fn chore_recipe() -> RecipeSnapshot {
     let recipe = RecipeFile::from_yaml(CHORE_YAML)
@@ -1415,10 +1416,37 @@ fn lead_snapshot(project_id: &str) -> (String, String) {
     let validation = file.validate();
     assert!(validation.valid, "{:?}", validation.errors);
     let recipe = file.into_recipe(None, Some(project_id.to_string()));
-    let lead = node_id(&recipe.nodes, "Lead");
+    owner_snapshot(recipe, project_id, "Lead", "lead")
+}
+
+fn build_snapshot(project_id: &str) -> (String, String) {
+    use cairn_core::models::{ExecutionSettings, RecipeDefinition};
+
+    let yaml = include_str!("../../../../packs/core/recipes/build.yaml");
+    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
+        panic!("build must be a preset");
+    };
+    let settings = ExecutionSettings::default()
+        .resolve(&preset.execution)
+        .unwrap();
+    owner_snapshot(
+        preset.compile(&settings, None).unwrap(),
+        project_id,
+        "Builder",
+        "build",
+    )
+}
+
+fn owner_snapshot(
+    recipe: cairn_core::models::Recipe,
+    project_id: &str,
+    owner_name: &str,
+    recipe_id: &str,
+) -> (String, String) {
+    let owner = node_id(&recipe.nodes, owner_name);
     let snapshot = ExecutionSnapshot::new(
         RecipeSnapshot {
-            id: "lead".into(),
+            id: recipe_id.into(),
             name: recipe.name.clone(),
             description: None,
             trigger: recipe.trigger.clone(),
@@ -1435,7 +1463,7 @@ fn lead_snapshot(project_id: &str) -> (String, String) {
             initiated_via: None,
         },
     );
-    (snapshot.to_json().unwrap(), lead)
+    (snapshot.to_json().unwrap(), owner)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1699,11 +1727,12 @@ async fn seed_wait(db: &LocalDb, id: &str, gate: Option<i64>) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
-async fn a_leads_plan_parked_at_its_gate_wakes_the_filer_before_any_pr() {
-    let Some(f) = fixture_with(lead_snapshot).await else {
+async fn build_confirms_the_plan_and_releases_pr_review_on_the_same_owner() {
+    let Some(f) = fixture_with(build_snapshot).await else {
         eprintln!("skipping: jj not resolvable");
         return;
     };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
     let orch = f.orch(github());
     attach_builder_process(&orch, "turn-1");
 
@@ -1729,6 +1758,84 @@ async fn a_leads_plan_parked_at_its_gate_wakes_the_filer_before_any_pr() {
         reviews(&f.db).await,
         announced,
         "the same park is one notice"
+    );
+
+    let plan = text(
+        &f.db,
+        &format!("SELECT id FROM artifacts WHERE job_id = '{BUILDER}' AND output_name = 'plan'"),
+    )
+    .await
+    .expect("the plan was stored by the builder");
+    let operator = cairn_core::internal::execution::checkpoints::Confirmer::Operator(
+        cairn_common::identity::PrincipalRef::Machine {
+            device_id: "desk".into(),
+        },
+    );
+    cairn_core::internal::execution::checkpoints::confirm_gated_artifact_as(
+        &orch,
+        BUILDER,
+        &operator,
+        cairn_core::internal::execution::checkpoints::ConfirmTarget {
+            artifact_id: Some(plan),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the parked plan confirms");
+    resumed_turn(&orch, "turn-1").await;
+    assert_eq!(
+        text(
+            &f.db,
+            &format!("SELECT current_session_id FROM jobs WHERE id = '{BUILDER}'")
+        )
+        .await
+        .as_deref(),
+        Some(SESSION)
+    );
+
+    let snapshot =
+        cairn_workflow::advancement::load_execution_snapshot(f.db.clone(), EXECUTION).unwrap();
+    let review = node_id(&snapshot.recipe.nodes, "Review");
+    let review_ready = || {
+        cairn_workflow::advancement::is_action_node_ready(
+            f.db.clone(),
+            EXECUTION,
+            &review,
+            &snapshot.recipe.id,
+        )
+        .unwrap()
+    };
+    assert!(!review_ready());
+    let (_, action_run) = write_at_h1(&f, &orch).await;
+    let pushed = push_and_open(&f, &orch).await;
+    let pr = snapshot
+        .recipe
+        .nodes
+        .iter()
+        .find(|node| node.node_type == RecipeNodeType::Pr)
+        .unwrap();
+    cairn_workflow::ports::fire_pr_node_port(&f.db, EXECUTION, &pr.id, "open")
+        .await
+        .unwrap();
+    cairn_core::internal::execution::actions::complete_action_run(
+        &orch,
+        &action_run,
+        pr,
+        Some(json!({
+            "pr_url": "https://github.com/octo/widget/pull/7",
+            "published_head": pushed
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(current(&f.db).await.is_some());
+    assert!(
+        review_ready(),
+        "opening the PR releases review before approval"
+    );
+    assert_eq!(
+        count(&f.db, &format!("SELECT COUNT(*) FROM jobs WHERE execution_id = '{EXECUTION}' AND lower(node_name) = 'planner'")).await,
+        0
     );
 }
 

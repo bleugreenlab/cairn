@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, path::Path, time::Duration};
 
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::storage::TrackedConnection;
 
 use super::review_rounds::VERDICT_TYPE;
@@ -433,6 +433,164 @@ async fn missing_verdict(
     )))
 }
 
+#[derive(Clone)]
+pub(crate) struct ArtifactReviewInput {
+    pub(crate) producer: String,
+    pub(crate) name: String,
+    pub(crate) needs_head: bool,
+}
+
+pub(crate) async fn artifact_review_input_conn(
+    conn: &TrackedConnection,
+    execution_id: &str,
+    review_node: &str,
+) -> DbResult<Option<ArtifactReviewInput>> {
+    let Some(snapshot) =
+        cairn_workflow::inputs::load_execution_snapshot_conn(conn, execution_id).await?
+    else {
+        return Ok(None);
+    };
+    let Some(edge) = snapshot.recipe.edges.iter().find(|edge| {
+        edge.target_node_id == review_node
+            && edge.edge_type == crate::models::RecipeEdgeType::Control
+            && edge.source_handle == "submitted"
+    }) else {
+        return Ok(None);
+    };
+    let name = snapshot
+        .recipe
+        .nodes
+        .iter()
+        .find(|node| node.id == edge.source_node_id)
+        .and_then(|node| node.artifact_config.as_ref())
+        .map(|cfg| cfg.name.clone())
+        .ok_or_else(|| DbError::Row("Review has no declared artifact input".into()))?;
+    let producer = snapshot
+        .recipe
+        .edges
+        .iter()
+        .find(|input| {
+            input.target_node_id == edge.source_node_id
+                && input.edge_type == crate::models::RecipeEdgeType::Context
+                && input.source_handle == "context-out"
+        })
+        .ok_or_else(|| DbError::Row("Reviewed artifact has no producer".into()))?;
+    Ok(Some(ArtifactReviewInput {
+        producer: producer.source_node_id.clone(),
+        name,
+        needs_head: snapshot
+            .recipe
+            .nodes
+            .iter()
+            .any(|node| node.node_type == crate::models::RecipeNodeType::Pr),
+    }))
+}
+
+pub(crate) async fn current_reviewed_artifact_conn(
+    conn: &TrackedConnection,
+    execution_id: &str,
+    producer: &str,
+    name: &str,
+) -> DbResult<Option<String>> {
+    let Some(job) = cairn_workflow::db_records::load_live_job_by_execution_node_conn(
+        conn,
+        execution_id,
+        producer,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let mut rows = conn.query(
+        "SELECT id FROM artifacts WHERE job_id = ?1 AND output_name = ?2 ORDER BY version DESC LIMIT 1",
+        (job.id.as_str(), name),
+    ).await?;
+    rows.next().await?.map(|row| row.text(0)).transpose()
+}
+
+pub(crate) async fn require_artifact_approval_conn(
+    conn: &TrackedConnection,
+    producer_job: &str,
+    artifact: &crate::models::Artifact,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "SELECT execution_id, recipe_node_id FROM jobs WHERE id = ?1",
+            [producer_job],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(());
+    };
+    let (Some(execution_id), Some(producer), Some(output)) = (
+        row.opt_text(0)?,
+        row.opt_text(1)?,
+        artifact.output_name.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    drop(rows);
+    let Some(snapshot) =
+        cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?
+    else {
+        return Ok(());
+    };
+    for reviewer in &snapshot.recipe.nodes {
+        let input = artifact_review_input_conn(conn, &execution_id, &reviewer.id).await?;
+        if let Some(input) =
+            input.filter(|input| input.producer == producer && input.name == output)
+        {
+            require_review_verdict_conn(
+                conn,
+                &execution_id,
+                &reviewer.id,
+                artifact,
+                output,
+                input.needs_head,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn require_review_verdict_conn(
+    conn: &TrackedConnection,
+    execution_id: &str,
+    reviewer_id: &str,
+    artifact: &crate::models::Artifact,
+    output: &str,
+    needs_head: bool,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "SELECT a.reviewed_artifact_id, a.data, a.written_at_commit, (SELECT written_at_commit FROM artifacts WHERE id = ?4)
+           FROM artifacts a JOIN jobs j ON j.id = a.job_id
+          WHERE j.execution_id = ?1 AND j.recipe_node_id = ?2
+            AND a.artifact_type = ?3 AND a.written_by_job_id = j.id
+          ORDER BY a.created_at DESC, a.version DESC, a.rowid DESC LIMIT 1",
+            (execution_id, reviewer_id, VERDICT_TYPE, artifact.id.as_str()),
+        )
+        .await?;
+    let approved = match rows.next().await? {
+        Some(row) => {
+            let value: serde_json::Value = serde_json::from_str(&row.text(1)?)
+                .map_err(|error| DbError::Row(error.to_string()))?;
+            let verdict_head = row.opt_text(2)?.filter(|head| !head.is_empty());
+            row.opt_text(0)?.as_deref() == Some(artifact.id.as_str())
+                && value.get("verdict").and_then(serde_json::Value::as_str) == Some("approved")
+                && (!needs_head || (verdict_head.is_some() && verdict_head == row.opt_text(3)?))
+        }
+        None => false,
+    };
+    if !approved {
+        return Err(DbError::Row(format!(
+            "The independent review has not approved this revision of '{output}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Require the latest verdict in the execution to approve this exact head, or
 /// a predecessor reached only through accepted and proven-unchanged replays.
 /// A refusal says why and how to get a review; the caller appends what its
@@ -468,8 +626,10 @@ pub async fn require_approval(
             };
             let mut rows = conn.query(
                 "SELECT a.version, a.written_at_commit, a.output_name, a.data, j.id,
-                        j.rounds_stopped_at IS NOT NULL, j.recipe_node_id
+                        j.rounds_stopped_at IS NOT NULL, j.recipe_node_id, a.reviewed_artifact_id,
+                        payload.written_at_commit
                    FROM jobs j JOIN artifacts a ON a.job_id = j.id
+                   LEFT JOIN artifacts payload ON payload.id = a.reviewed_artifact_id
                   WHERE j.execution_id = ?1 AND j.project_id = ?2 AND a.artifact_type = ?3
                     AND a.written_by_job_id = j.id AND j.recipe_node_id = ?4 AND j.branch = ?5
                   ORDER BY a.created_at DESC, a.version DESC, a.rowid DESC LIMIT 1",
@@ -505,6 +665,14 @@ pub async fn require_approval(
                     "Review verdict {verdict_uri} has no recorded commit for head `{head}`. {next}"
                 )));
             };
+            if let Some(input) = artifact_review_input_conn(conn, &execution_id, &node.id).await? {
+                let current = current_reviewed_artifact_conn(conn, &execution_id, &input.producer, &input.name).await?;
+                if current.is_none() || current != row.opt_text(7)?
+                    || (input.needs_head && row.opt_text(8)?.as_deref() != Some(commit.as_str()))
+                {
+                    return Ok(Gate::Refused(format!("Review has not approved the current revision of '{}'. {next}", input.name)));
+                }
+            }
             let data: serde_json::Value = serde_json::from_str(&row.text(3)?)
                 .map_err(|error| DbError::internal(error.to_string()))?;
             match data.get("verdict").and_then(serde_json::Value::as_str) {
@@ -625,16 +793,20 @@ mod tests {
     #[tokio::test]
     async fn a_recipe_is_reviewed_reviewless_or_ambiguous_by_the_verdicts_it_produces() {
         let db = cairn_core_base::storage::migrated_test_db("recipe-review.db").await;
-        let build = bundled(include_str!("../../../../packs/core/recipes/build.yaml"));
+        let build = bundled(include_str!(
+            "../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+        ));
         let executions = [
             (
                 "chore",
-                bundled(include_str!("../../../../packs/core/recipes/chore.yaml")),
+                bundled(include_str!(
+                    "../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"
+                )),
             ),
             (
                 "queue-fix",
                 bundled(include_str!(
-                    "../../../../packs/core/recipes/queue-fix.yaml"
+                    "../../../cairn-domain/tests/fixtures/legacy-recipes/queue-fix.yaml"
                 )),
             ),
             ("two-reviews", duplicate(&build, &["Review", "Verdict"])),
@@ -670,7 +842,7 @@ mod tests {
     async fn approval_requires_the_latest_verdict_and_proof_for_each_replay() {
         let db = cairn_core_base::storage::migrated_test_db("review-approval.db").await;
         let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-            "../../../../packs/core/recipes/build.yaml"
+            "../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
         ))
         .unwrap()
         .into_recipe(Some("default".into()), None);

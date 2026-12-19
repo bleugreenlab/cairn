@@ -36,6 +36,11 @@ pub fn recipe_node_to_db(node: &RecipeNode, recipe_id: &str) -> DbRecipeNode {
                 config_map.extend(map);
             }
         }
+        if let Some(ref artifact_cfg) = node.artifact_config {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(artifact_cfg) {
+                config_map.extend(map);
+            }
+        }
         if config_map.is_empty() {
             None
         } else {

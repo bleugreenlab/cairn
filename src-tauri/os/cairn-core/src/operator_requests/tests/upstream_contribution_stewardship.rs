@@ -100,7 +100,7 @@ async fn adopted() -> Option<Steward> {
     let mut target = checked.target.clone();
     target.contribution_id = row.id.clone();
     let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-        "../../../../../packs/core/recipes/build.yaml"
+        "../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
     ))
     .unwrap()
     .into_recipe(Some("default".into()), None);
@@ -1347,7 +1347,7 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
     .unwrap()
     .expect("the issue remembers the PR it stewards");
     let mut graph = crate::models::RecipeFile::from_yaml(include_str!(
-        "../../../../../packs/core/recipes/build.yaml"
+        "../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
     ))
     .unwrap()
     .into_recipe(None, Some("project".into()));
@@ -1536,7 +1536,7 @@ async fn diverge(steward: &Steward) -> (String, String) {
     for (path, body) in [
         (
             "recipes/build.yaml",
-            include_str!("../../../../../packs/core/recipes/build.yaml"),
+            include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
         ),
         (
             "agents/build.md",
@@ -1741,7 +1741,7 @@ async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() 
     );
 
     let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-        "../../../../../packs/core/recipes/build.yaml"
+        "../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
     ))
     .unwrap()
     .into_recipe(Some("default".into()), None);

@@ -10817,7 +10817,7 @@ mod tests {
         let moved = git_stdout(project.path(), &["rev-parse", "HEAD"]);
 
         let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-            "../../../../../packs/core/recipes/build.yaml"
+            "../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
         ))
         .unwrap()
         .into_recipe(None, Some("p".to_string()));

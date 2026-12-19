@@ -1093,11 +1093,11 @@ pub mod testing {
         for (path, body) in [
             (
                 "recipes/chore.yaml",
-                include_str!("../../../../../packs/core/recipes/chore.yaml"),
+                include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"),
             ),
             (
                 "recipes/build.yaml",
-                include_str!("../../../../../packs/core/recipes/build.yaml"),
+                include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
             ),
             (
                 "agents/build.md",

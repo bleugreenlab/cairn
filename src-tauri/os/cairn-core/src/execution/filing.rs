@@ -56,7 +56,7 @@ pub async fn check_create_launch(
     orch: &Orchestrator,
     project_id: &str,
     recipe: &str,
-    overrides: Option<&crate::models::LaunchDeltas>,
+    customization: Option<crate::models::LaunchCustomization>,
     branch_target: Option<crate::models::BranchTarget>,
     continuity: Option<crate::models::Continuity>,
     upstream: Option<crate::upstream_contributions::UpstreamKind>,
@@ -66,9 +66,7 @@ pub async fn check_create_launch(
         None,
         recipe,
         project_id,
-        overrides
-            .cloned()
-            .map(crate::models::LaunchCustomization::Deltas),
+        customization,
         branch_target,
         continuity,
         upstream,
@@ -183,6 +181,8 @@ pub async fn resolved_filing(
 /// resolved and why, and who filed it with what, for the reply and the
 /// resolution record.
 pub struct ExecutionFiling {
+    pub(crate) prepared: Option<Box<(crate::models::Recipe, crate::models::ExecutionSnapshot)>>,
+    pub contract: Option<crate::models::RequestedExecution>,
     pub principal: Option<crate::execution::gates::cancellation::Actor>,
     pub resolution: crate::execution::recipe_resolution::RecipeResolution,
     pub creator: crate::execution::recipe_resolution::ResolutionCreator,
@@ -190,6 +190,13 @@ pub struct ExecutionFiling {
     pub overrides_filed: Option<serde_json::Value>,
 }
 
+impl ExecutionFiling {
+    fn contract_customization(&self) -> Option<crate::models::LaunchCustomization> {
+        self.contract
+            .clone()
+            .map(crate::models::LaunchCustomization::Contract)
+    }
+}
 /// Resolve the recipe an execution create on issue `number` starts: `named`
 /// exactly, or Cairn's choice when it is `None`.
 pub async fn resolve_filing(
@@ -200,18 +207,48 @@ pub async fn resolve_filing(
     creator: crate::execution::recipe_resolution::ResolutionCreator,
     overrides_filed: Option<serde_json::Value>,
 ) -> Result<ExecutionFiling, String> {
+    resolve_contract_filing(
+        orch,
+        project_key,
+        number,
+        named,
+        None,
+        creator,
+        overrides_filed,
+    )
+    .await
+}
+
+pub async fn resolve_contract_filing(
+    orch: &Orchestrator,
+    project_key: &str,
+    number: i32,
+    named: Option<&str>,
+    contract: Option<crate::models::RequestedExecution>,
+    creator: crate::execution::recipe_resolution::ResolutionCreator,
+    overrides_filed: Option<serde_json::Value>,
+) -> Result<ExecutionFiling, String> {
     let owning_db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
         resolve_project_and_issue(&owning_db, project_key, number).await?;
     let facts = crate::execution::recipe_resolution::issue_facts(&owning_db, &issue_id).await?;
-    let resolution = crate::execution::recipe_resolution::resolve_execution_recipe(
-        orch,
-        &project_id,
-        &facts,
-        named,
-    )
-    .await?;
+    let resolution = if contract
+        .as_ref()
+        .is_some_and(|contract| contract.preset.is_none())
+    {
+        crate::execution::recipe_resolution::RecipeResolution::declarative()
+    } else {
+        crate::execution::recipe_resolution::resolve_execution_recipe(
+            orch,
+            &project_id,
+            &facts,
+            named,
+        )
+        .await?
+    };
     Ok(ExecutionFiling {
+        prepared: None,
+        contract,
         principal: None,
         resolution,
         creator,
@@ -241,9 +278,11 @@ pub async fn check_filing(
         Some(&issue_id),
         &filing.resolution.recipe,
         &project_id,
-        overrides
-            .cloned()
-            .map(crate::models::LaunchCustomization::Deltas),
+        filing.contract_customization().or_else(|| {
+            overrides
+                .cloned()
+                .map(crate::models::LaunchCustomization::Deltas)
+        }),
         branch_target,
         continuity,
         upstream,
@@ -464,7 +503,7 @@ pub(crate) async fn start_execution_placed(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
-    filing: ExecutionFiling,
+    mut filing: ExecutionFiling,
     branch_target: Option<crate::models::BranchTarget>,
     continuity: Option<crate::models::Continuity>,
     customization: Option<crate::models::LaunchCustomization>,
@@ -484,6 +523,27 @@ pub(crate) async fn start_execution_placed(
         resolve_project_and_issue(&owning_db, project_key, number).await?;
     let key = cairn_uri::canonical_project(project_key);
     let recipe = Some(filing.resolution.recipe.as_str());
+    let customization = if let Some(prepared) = filing.prepared.take() {
+        Some(crate::models::LaunchCustomization::Prepared(prepared))
+    } else {
+        match (&filing.contract, customization) {
+            (Some(_), Some(_)) => {
+                return Err("Execution settings cannot be combined with graph overrides".into())
+            }
+            (Some(contract), None) => Some(crate::models::LaunchCustomization::Contract(
+                contract.clone(),
+            )),
+            (None, None)
+                if filing.resolution.source
+                    != crate::execution::recipe_resolution::RecipeSource::Named =>
+            {
+                Some(crate::models::LaunchCustomization::Contract(
+                    Default::default(),
+                ))
+            }
+            (None, customization) => customization,
+        }
+    };
 
     // Read BEFORE the launch: after it, the prior canonical execution is
     // superseded and this would resolve to the new one. Only a launch that will

@@ -17,7 +17,8 @@ use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::Value;
 use std::sync::Arc;
 
-const BUILD_YAML: &str = include_str!("../../../../../packs/core/recipes/build.yaml");
+const BUILD_YAML: &str =
+    include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
 
 #[tokio::test]
 async fn later_requester_that_wins_single_flight_becomes_the_durable_current_owner() {

@@ -1,3 +1,7 @@
+mod compiler;
+
+pub use compiler::SystemWorker;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -38,6 +42,47 @@ fn is_false(b: &bool) -> bool {
 // WHY: a file that never names branchTargets must round-trip byte-identically.
 fn is_default_branch_targets(targets: &[BranchTarget]) -> bool {
     targets == default_branch_targets()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionPresetFile {
+    pub cairn_version: u32,
+    pub name: String,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub bundles: Vec<String>,
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default = "default_branch_targets")]
+    pub branch_targets: Vec<BranchTarget>,
+    pub execution: crate::ExecutionSettings,
+}
+
+#[derive(Debug, Clone)]
+pub enum RecipeDefinition {
+    Dag(RecipeFile),
+    Preset(ExecutionPresetFile),
+}
+
+impl RecipeDefinition {
+    pub fn parse(content: &str) -> Result<Self, String> {
+        let value: serde_yaml::Value =
+            serde_yaml::from_str(content).map_err(|error| error.to_string())?;
+        if value.get("execution").is_none() {
+            return RecipeFile::parse(content).map(Self::Dag);
+        }
+        let preset: ExecutionPresetFile =
+            serde_yaml::from_value(value).map_err(|error| error.to_string())?;
+        if preset.cairn_version != CURRENT_CAIRN_VERSION {
+            return Err(format!(
+                "Unsupported execution preset version {}",
+                preset.cairn_version
+            ));
+        }
+        crate::ExecutionSettings::default().resolve(&preset.execution)?;
+        Ok(Self::Preset(preset))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1137,6 +1182,11 @@ impl RecipeFile {
     }
 
     pub fn from_yaml(content: &str) -> Result<Self, String> {
+        let value: serde_yaml::Value =
+            serde_yaml::from_str(content).map_err(|error| error.to_string())?;
+        if value.get("execution").is_some() {
+            return Err("An execution preset is not a DAG recipe".into());
+        }
         let mut file: Self =
             serde_yaml::from_str(content).map_err(|e| format!("YAML parse error: {}", e))?;
         file.normalize_legacy_port_handles();
@@ -1144,6 +1194,11 @@ impl RecipeFile {
     }
 
     pub fn from_json(content: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(content).map_err(|error| error.to_string())?;
+        if value.get("execution").is_some() {
+            return Err("An execution preset is not a DAG recipe".into());
+        }
         let mut file: Self =
             serde_json::from_str(content).map_err(|e| format!("JSON parse error: {}", e))?;
         file.normalize_legacy_port_handles();
@@ -1816,15 +1871,15 @@ edges: []
         let recipes: &[(&str, &str)] = &[
             (
                 "build",
-                include_str!("../../../packs/core/recipes/build.yaml"),
+                include_str!("../tests/fixtures/legacy-recipes/build.yaml"),
             ),
             (
                 "chore",
-                include_str!("../../../packs/core/recipes/chore.yaml"),
+                include_str!("../tests/fixtures/legacy-recipes/chore.yaml"),
             ),
             (
                 "queue-fix",
-                include_str!("../../../packs/core/recipes/queue-fix.yaml"),
+                include_str!("../tests/fixtures/legacy-recipes/queue-fix.yaml"),
             ),
             (
                 "coordinator",
@@ -1836,11 +1891,11 @@ edges: []
             ),
             (
                 "setup",
-                include_str!("../../../packs/core/recipes/setup.yaml"),
+                include_str!("../tests/fixtures/legacy-recipes/setup.yaml"),
             ),
             (
                 "report",
-                include_str!("../../../packs/core/recipes/report.yaml"),
+                include_str!("../tests/fixtures/legacy-recipes/report.yaml"),
             ),
         ];
         for (name, yaml) in recipes {
@@ -1857,8 +1912,9 @@ edges: []
 
     #[test]
     fn the_pack_report_recipe_is_the_canonical_no_pr_shape_ending_on_a_confirmed_report() {
-        let parsed = RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/report.yaml"))
-            .expect("report parses");
+        let parsed =
+            RecipeFile::from_yaml(include_str!("../tests/fixtures/legacy-recipes/report.yaml"))
+                .expect("report parses");
         assert!(parsed
             .nodes
             .iter()
@@ -1875,7 +1931,7 @@ edges: []
 
     #[test]
     fn the_build_reviewer_is_bounded_at_six_rounds_and_zero_is_refused() {
-        let yaml = include_str!("../../../packs/core/recipes/build.yaml");
+        let yaml = include_str!("../tests/fixtures/legacy-recipes/build.yaml");
         let recipe = RecipeFile::from_yaml(yaml)
             .expect("build parses")
             .into_recipe(None, None);
@@ -2128,7 +2184,7 @@ edges:
 
     #[test]
     fn the_build_builder_publishes_and_mis_wired_publication_is_refused() {
-        let yaml = include_str!("../../../packs/core/recipes/build.yaml");
+        let yaml = include_str!("../tests/fixtures/legacy-recipes/build.yaml");
         let build = RecipeFile::from_yaml(yaml).expect("build parses");
         assert!(build.publication_errors().is_empty());
         assert!(build
@@ -2176,7 +2232,8 @@ edges:
     #[test]
     fn build_plan_artifact_node_carries_user_confirm_gate() {
         let parsed =
-            RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/build.yaml")).unwrap();
+            RecipeFile::from_yaml(include_str!("../tests/fixtures/legacy-recipes/build.yaml"))
+                .unwrap();
 
         let recipe = parsed.into_recipe(None, None);
         let plan_node = recipe

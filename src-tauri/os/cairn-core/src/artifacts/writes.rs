@@ -334,7 +334,7 @@ pub async fn store_artifact_version(
         None
     };
     let written_at_commit = match &review {
-        Some(review) => Some(review.head.clone()),
+        Some(review) => review.head.clone(),
         None => crate::artifacts::written_at_commit(orch, db, &job_id).await,
     };
     let (stored, delivery) = db
@@ -362,6 +362,16 @@ pub async fn store_artifact_version(
                     written_by_job_id.as_deref(),
                 )
                 .await?;
+                if let Some(artifact_id) = review
+                    .as_ref()
+                    .and_then(|write| write.artifact_id.as_deref())
+                {
+                    conn.execute(
+                        "UPDATE artifacts SET reviewed_artifact_id = ?1 WHERE id = ?2",
+                        params![artifact_id, stored.artifact_id.as_str()],
+                    )
+                    .await?;
+                }
                 if create_pr {
                     stored.pr_prose_debt = record_pr_prose_debt(
                         conn,
@@ -1003,7 +1013,7 @@ mod capture_tests {
         .unwrap();
 
         let mut recipe = crate::models::RecipeFile::from_yaml(include_str!(
-            "../../../../packs/core/recipes/build.yaml"
+            "../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
         ))
         .unwrap()
         .into_recipe(Some("default".into()), None);

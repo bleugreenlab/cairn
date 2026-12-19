@@ -150,6 +150,7 @@ impl ConfigResource for RecipeResource {
         };
         config_recipes::FileRecipe {
             recipe,
+            preset: None,
             bundles: Vec::new(),
             origin,
             file_path: PathBuf::new(),
@@ -205,6 +206,7 @@ impl ConfigResource for RecipeResource {
 
         config_recipes::FileRecipe {
             recipe,
+            preset: None,
             bundles: existing.bundles.clone(),
             origin: new_origin,
             file_path: if scope_changing {
@@ -249,6 +251,7 @@ impl ConfigResource for RecipeResource {
 
         config_recipes::FileRecipe {
             recipe,
+            preset: source.preset.clone(),
             bundles: source.bundles.clone(),
             origin,
             file_path: PathBuf::new(),
@@ -289,6 +292,7 @@ impl Orchestrator {
             .map_or(&workspace_roots, ProjectWrite::roots);
         let file_recipe = config_recipes::FileRecipe {
             recipe: recipe.clone(),
+            preset: None,
             bundles: Vec::new(),
             origin: config_resource::scope_origin(roots),
             file_path: PathBuf::new(),
@@ -687,6 +691,7 @@ mod tests {
                 created_at: 1,
                 updated_at: 1,
             },
+            preset: None,
             bundles: Vec::new(),
             origin: Origin::Workspace,
             file_path: PathBuf::from("recipe.yaml"),

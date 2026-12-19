@@ -14,8 +14,10 @@ use serde_json::json;
 const PLAN_URI: &str = "cairn://p/cfa/1/1/planner/plan";
 
 fn build_snapshot() -> (String, HashMap<String, String>) {
-    let file = RecipeFile::from_yaml(include_str!("../../../../packs/core/recipes/build.yaml"))
-        .expect("build parses");
+    let file = RecipeFile::from_yaml(include_str!(
+        "../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+    ))
+    .expect("build parses");
     let recipe = file.into_recipe(None, Some("p-cfa".to_string()));
     let agents = recipe
         .nodes

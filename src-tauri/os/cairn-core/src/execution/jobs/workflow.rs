@@ -871,6 +871,8 @@ pub async fn launch_standalone_workflow(
         contribution: None,
         cut: None,
         adopted_branch: None,
+        provenance: None,
+        pinned_skill_packages: Default::default(),
         branch_target: Default::default(),
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
@@ -893,44 +895,25 @@ pub async fn launch_standalone_workflow(
         inline_delegated_packets: vec![],
         created_at: now as i64,
     };
-    let snapshot_json = snapshot.to_json()?;
-    let device_id = orch.anon_device_manager.device_id();
-    {
-        let execution_id = execution_id.clone();
-        let recipe_id = snapshot.recipe.id.clone();
-        let issue_id = issue.id.clone();
-        let project_id = project_id.to_string();
-        owning
-            .write(move |conn| {
-                let execution_id = execution_id.clone();
-                let recipe_id = recipe_id.clone();
-                let issue_id = issue_id.clone();
-                let project_id = project_id.clone();
-                let snapshot_json = snapshot_json.clone();
-                let device_id = device_id.clone();
-                Box::pin(async move {
-                    conn.execute(
-                        "INSERT INTO executions (
-                            id, recipe_id, issue_id, project_id, status, started_at,
-                            completed_at, snapshot, seq, triggered_by, runner_device_id
-                         ) VALUES (?1, ?2, ?3, ?4, 'running', ?5, NULL, ?6, 1, 'manual', ?7)",
-                        params![
-                            execution_id.as_str(),
-                            recipe_id.as_str(),
-                            issue_id.as_str(),
-                            project_id.as_str(),
-                            now,
-                            snapshot_json.as_str(),
-                            device_id.as_str(),
-                        ],
-                    )
-                    .await?;
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    crate::execution::recipe::insert_execution(
+        owning.clone(),
+        crate::execution::recipe::NewExecution {
+            id: execution_id.clone(),
+            recipe_id: snapshot.recipe.id.clone(),
+            issue_id: Some(issue.id.clone()),
+            project_id: Some(project_id.to_owned()),
+            status: "running".into(),
+            started_at: now,
+            completed_at: None,
+            snapshot: Some(snapshot.to_json()?),
+            seq: Some(1),
+            initiator: None,
+            triggered_by: "manual".into(),
+            runner_device_id: orch.anon_device_manager.device_id(),
+            lifecycle: crate::models::ExecutionLifecycle::Canonical,
+        },
+    )
+    .await?;
     let _ = orch.services.emitter.emit(
         "db-change",
         crate::notify::execution_db_change_ids(

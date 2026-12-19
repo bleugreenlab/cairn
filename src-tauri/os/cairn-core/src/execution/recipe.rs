@@ -15,6 +15,21 @@ use std::sync::Arc;
 
 use crate::models::Continuity;
 
+#[derive(Clone, Copy)]
+pub(crate) enum SystemRecipe {
+    InferenceGenerate,
+    QueueFix,
+}
+
+impl SystemRecipe {
+    fn id(self) -> &'static str {
+        match self {
+            Self::InferenceGenerate => "inference-generate",
+            Self::QueueFix => "queue-fix",
+        }
+    }
+}
+
 /// `recipe_id` as `source`'s project resolves and enables it: definitions and
 /// the contextual-package policy both come from the project's selected source.
 pub(crate) fn get_selected_recipe(
@@ -22,12 +37,32 @@ pub(crate) fn get_selected_recipe(
     source: &ProjectSourceContext,
     recipe_id: &str,
 ) -> Result<crate::models::Recipe, String> {
+    select_recipe_for_launch(config_dir, source, recipe_id, None).map(|file| file.recipe)
+}
+
+fn select_recipe_for_launch(
+    config_dir: &std::path::Path,
+    source: &ProjectSourceContext,
+    recipe_id: &str,
+    system: Option<SystemRecipe>,
+) -> Result<crate::config::recipes::FileRecipe, String> {
+    let core_reference = system.map(|system| format!("cairn://packs/core/recipes/{}", system.id()));
+    let recipe_id = core_reference.as_deref().unwrap_or(recipe_id);
     let project_id = source.project_id.as_str();
     let file_recipe = crate::config::recipes::get_recipe(
         &library_roots::roots(config_dir, Some(source)),
         recipe_id,
     )?
     .ok_or_else(|| format!("Recipe not found: {recipe_id}"))?;
+    if file_recipe.recipe.is_system != system.is_some() {
+        return Err(format!(
+            "Recipe '{}' requires a system launch",
+            file_recipe.recipe.id
+        ));
+    }
+    if system.is_some() {
+        return Ok(file_recipe);
+    }
     // The policy names recipes by id; a pack-pinned address is checked as the
     // recipe it resolved to.
     let id = file_recipe.recipe.id.as_str();
@@ -55,7 +90,7 @@ pub(crate) fn get_selected_recipe(
             file_recipe.recipe.name
         ));
     }
-    Ok(file_recipe.recipe)
+    Ok(file_recipe)
 }
 use crate::config::{agents as config_agents, skills as config_skills, ConfigResult};
 use crate::execution::canonical;
@@ -265,6 +300,7 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
         upstream,
         placement,
         None,
+        None,
     )
     .await
 }
@@ -299,6 +335,7 @@ pub(crate) async fn start_queue_fix_execution(
         None,
         LaunchPlacement::default(),
         Some(adopted_branch),
+        Some(SystemRecipe::QueueFix),
     )
     .await
 }
@@ -308,11 +345,10 @@ pub(crate) async fn start_queue_fix_execution(
 /// elsewhere can name the execution before the execution exists, and the
 /// launch of every job it creates can be checked against that record.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn start_recipe_execution_and_advance_as(
+pub(crate) async fn start_inference_generate_execution(
     orch: &Orchestrator,
     execution_id: String,
     issue_id: &str,
-    recipe_id: Option<&str>,
     customization: Option<LaunchCustomization>,
     project_id: &str,
     initiated_via: Option<&str>,
@@ -323,7 +359,7 @@ pub(crate) async fn start_recipe_execution_and_advance_as(
         orch,
         Some(execution_id),
         issue_id,
-        recipe_id,
+        Some(SystemRecipe::InferenceGenerate.id()),
         project_id,
         initiated_via,
         None,
@@ -337,6 +373,7 @@ pub(crate) async fn start_recipe_execution_and_advance_as(
         None,
         LaunchPlacement::default(),
         None,
+        Some(SystemRecipe::InferenceGenerate),
     )
     .await
 }
@@ -360,6 +397,7 @@ async fn start_and_advance(
     upstream: Option<crate::upstream_contributions::UpstreamWork>,
     placement: LaunchPlacement,
     adopted_branch: Option<String>,
+    system: Option<SystemRecipe>,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
     let launched = launch_recipe_execution(
@@ -380,6 +418,7 @@ async fn start_and_advance(
         principal,
         upstream,
         adopted_branch,
+        system,
     )
     .await?;
     let execution = &launched.execution;
@@ -482,6 +521,7 @@ pub async fn start_recipe_execution_impl(
         }),
         None,
         None,
+        None,
     )
     .await
     .map(|launched| launched.execution)
@@ -514,6 +554,7 @@ async fn launch_recipe_execution(
     principal: Option<crate::execution::gates::cancellation::Actor>,
     upstream: Option<crate::upstream_contributions::UpstreamWork>,
     adopted_branch: Option<String>,
+    system: Option<SystemRecipe>,
 ) -> Result<Launched, String> {
     let now = chrono::Utc::now().timestamp() as i32;
     let this_device = orch.anon_device_manager.device_id();
@@ -532,21 +573,31 @@ async fn launch_recipe_execution(
     if reservation.is_none() {
         crate::upstream_contributions::filing::admit_plain_launch(&db, issue_id).await?;
     }
-    let (recipe, mut snapshot) = compose_launch_snapshot(
-        orch,
-        Some(issue_id),
-        recipe_id,
-        project_id,
-        customization,
-        initiated_via,
-        branch_target,
-        continuity,
-        trigger_type.clone(),
-        upstream
-            .as_ref()
-            .map(crate::upstream_contributions::UpstreamWork::kind),
-    )
-    .await?;
+    let (recipe, mut snapshot) = match customization {
+        Some(LaunchCustomization::Prepared(prepared)) => {
+            let (recipe, mut snapshot) = *prepared;
+            snapshot.trigger_context.issue_id = Some(issue_id.into());
+            (recipe, snapshot)
+        }
+        customization => {
+            compose_launch_snapshot(
+                orch,
+                Some(issue_id),
+                recipe_id,
+                project_id,
+                customization,
+                initiated_via,
+                branch_target,
+                continuity,
+                trigger_type.clone(),
+                upstream
+                    .as_ref()
+                    .map(crate::upstream_contributions::UpstreamWork::kind),
+                system,
+            )
+            .await?
+        }
+    };
     match upstream {
         Some(crate::upstream_contributions::UpstreamWork::Steward(target)) => {
             snapshot.contribution = Some(target);
@@ -694,6 +745,7 @@ async fn compose_launch_snapshot(
     continuity: Option<Continuity>,
     trigger_type: TriggerType,
     upstream: Option<crate::upstream_contributions::UpstreamKind>,
+    system: Option<SystemRecipe>,
 ) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
     // Definitions come from the project's selected config source.
     let source = project_source_for_recipe(orch, project_id).await?;
@@ -702,9 +754,138 @@ async fn compose_launch_snapshot(
     // Every caller resolves its recipe before it gets here: an unnamed
     // execution create through `recipe_resolution`, the composer and the
     // scheduler by naming one.
-    let recipe = match recipe_id {
-        Some(id) => get_selected_recipe(&orch.config_dir, &source, id)?,
-        None => return Err("No recipe specified for execution".to_string()),
+    let (file, customization, requested, named) = match (recipe_id, customization) {
+        (id, Some(LaunchCustomization::Contract(requested))) => {
+            let named = requested.preset.is_some();
+            let file = if named || id.is_some_and(|id| id != "declarative") {
+                let id = id.ok_or("A named preset must be resolved before launch")?;
+                Some(select_recipe_for_launch(
+                    &orch.config_dir,
+                    &source,
+                    id,
+                    system,
+                )?)
+            } else {
+                None
+            };
+            (file, None, Some(requested), named)
+        }
+        (Some(id), customization) => (
+            Some(select_recipe_for_launch(
+                &orch.config_dir,
+                &source,
+                id,
+                system,
+            )?),
+            customization,
+            None,
+            true,
+        ),
+        (None, _) => return Err("No recipe specified for execution".into()),
+    };
+
+    let mut pinned_skill_packages = std::collections::BTreeMap::new();
+    let (recipe, provenance) = match file {
+        Some(file) if file.preset.is_none() => {
+            if requested.as_ref().is_some_and(|request| {
+                request.settings != cairn_domain::ExecutionSettings::default()
+            }) {
+                return Err(
+                    "Declarative execution fields cannot override a legacy DAG recipe".into(),
+                );
+            }
+            let mut provenance = cairn_domain::ExecutionProvenance::legacy(file.recipe.id.clone());
+            if let Some(requested) = requested {
+                provenance.requested = requested;
+            } else if named && system.is_none() {
+                provenance.requested.preset = recipe_id.map(str::to_owned);
+            }
+            (file.recipe, provenance)
+        }
+        file => {
+            let (preset, id) = match file {
+                Some(file) => (file.preset.expect("preset variant"), file.recipe.id),
+                None => (
+                    cairn_domain::ExecutionPresetFile {
+                        cairn_version: 1,
+                        name: "Execution".into(),
+                        description: None,
+                        bundles: Vec::new(),
+                        system: false,
+                        branch_targets: cairn_domain::default_branch_targets(),
+                        execution: Default::default(),
+                    },
+                    "declarative".into(),
+                ),
+            };
+            let requested = requested.unwrap_or_else(|| cairn_domain::RequestedExecution {
+                preset: (named && system.is_none()).then(|| recipe_id.unwrap_or(&id).to_owned()),
+                settings: Default::default(),
+            });
+            let settings = requested.settings.resolve(&preset.execution)?;
+            use cairn_domain::ExecutionDelivery;
+            let authored_schema = match &settings.deliver {
+                ExecutionDelivery::Structured(delivery) => delivery.schema.as_ref(),
+                ExecutionDelivery::Dual(delivery) => delivery.artifact.schema.as_ref(),
+                ExecutionDelivery::Standard(_) => None,
+            };
+            if let Some(schema) = authored_schema {
+                jsonschema::validator_for(schema)
+                    .map_err(|error| format!("Invalid delivery schema: {error}"))?;
+            }
+            let mut tier = match settings.models.as_slice() {
+                [AllotmentEntry::Pool(pool)] if matches!(pool.as_str(), "sm" | "md" | "lg") => {
+                    Some(pool.clone())
+                }
+                [] if settings.team => Some("lg".into()),
+                _ => None,
+            };
+            let mut effort = None;
+            for model in &settings.models {
+                let validated = orch
+                    .select_models(
+                        Some(project_id),
+                        std::slice::from_ref(model),
+                        VerbKind::Session,
+                        &ResolvedConstraints::default(),
+                        Default::default(),
+                    )
+                    .map_err(String::from)?;
+                if matches!(settings.models.as_slice(), [AllotmentEntry::Model(_)]) {
+                    tier = validated.band;
+                    effort = validated.extras.reasoning_effort;
+                }
+            }
+            let mut skills_pinned = Vec::new();
+            for skill in &settings.skills {
+                let (pin, package) =
+                    config_skills::capture_execution_skill(&roots, skill, settings.source.skills)?;
+                if pinned_skill_packages
+                    .insert(pin.name.clone(), package)
+                    .is_some()
+                {
+                    return Err(format!("Skill '{skill}' is attached more than once"));
+                }
+                skills_pinned.push(pin);
+            }
+            let worker = system
+                .and_then(|binding| crate::config::recipes::reserved_system_worker(binding.id()));
+            let mut recipe = preset.compile(&settings, worker)?;
+            recipe.id = id;
+            let provenance = cairn_domain::ExecutionProvenance {
+                requested,
+                resolved: cairn_domain::ResolvedExecution::Declarative {
+                    allocator_version: "execution-contract-v1".into(),
+                    features: None,
+                    score: None,
+                    effort,
+                    tier,
+                    skills_pinned,
+                    settings: Box::new(settings),
+                },
+            };
+            (recipe, provenance)
+        }
     };
 
     // The snapshot carries each agent's allotment, and a pin only where an
@@ -719,12 +900,18 @@ async fn compose_launch_snapshot(
         None,
     )?;
     snapshot.trigger_context.initiated_via = initiated_via.map(str::to_string);
+    snapshot.provenance = Some(provenance);
+    snapshot.pinned_skill_packages = pinned_skill_packages;
 
     // A delta is compiled against the recipe as it just resolved, into exactly
     // the overrides the composer would have sent. Everything below this line
     // sees one grammar and cannot tell which door the launch came through.
     let overrides = match customization {
         None => None,
+        Some(LaunchCustomization::Contract(_)) => unreachable!("contract already compiled"),
+        Some(LaunchCustomization::Prepared(_)) => {
+            return Err("Cannot preflight an already prepared launch".into())
+        }
         Some(LaunchCustomization::Snapshot(overrides)) => Some(overrides),
         Some(LaunchCustomization::Deltas(deltas)) => {
             let resolve_agent =
@@ -741,6 +928,21 @@ async fn compose_launch_snapshot(
 
     // Apply overrides if provided
     if let Some(overrides) = overrides {
+        let edits_graph = overrides.recipe.is_some()
+            || overrides
+                .agents
+                .as_ref()
+                .is_some_and(|agents| !agents.is_empty());
+        if edits_graph
+            && snapshot.provenance.as_ref().is_some_and(|provenance| {
+                matches!(
+                    provenance.resolved,
+                    cairn_domain::ResolvedExecution::Declarative { .. }
+                )
+            })
+        {
+            return Err("Graph overrides cannot edit a declarative execution preset".into());
+        }
         if let Some(recipe_override) = overrides.recipe {
             snapshot.recipe = recipe_override;
         }
@@ -836,6 +1038,31 @@ pub(crate) async fn check_issue_launch(
     continuity: Option<Continuity>,
     upstream: Option<crate::upstream_contributions::UpstreamKind>,
 ) -> Result<(), String> {
+    prepare_issue_launch(
+        orch,
+        issue_id,
+        recipe_id,
+        project_id,
+        customization,
+        branch_target,
+        continuity,
+        upstream,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_issue_launch(
+    orch: &Orchestrator,
+    issue_id: Option<&str>,
+    recipe_id: &str,
+    project_id: &str,
+    customization: Option<LaunchCustomization>,
+    branch_target: Option<BranchTarget>,
+    continuity: Option<Continuity>,
+    upstream: Option<crate::upstream_contributions::UpstreamKind>,
+) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
     compose_launch_snapshot(
         orch,
         issue_id,
@@ -847,11 +1074,9 @@ pub(crate) async fn check_issue_launch(
         continuity,
         TriggerType::Manual,
         upstream,
+        None,
     )
-    .await?
-    .1
-    .to_json()
-    .map(|_| ())
+    .await
 }
 
 /// The snapshot a launch of `recipe_id` in `project_id` would freeze, with no
@@ -863,17 +1088,42 @@ pub(crate) async fn snapshot_for_launch(
     project_id: &str,
     recipe_id: &str,
 ) -> Result<ExecutionSnapshot, String> {
-    let source = project_source_for_recipe(orch, project_id).await?;
-    let recipe = get_selected_recipe(&orch.config_dir, &source, recipe_id)?;
-    build_execution_snapshot_from_files(
+    compose_launch_snapshot(
         orch,
-        &library_roots::roots(&orch.config_dir, Some(&source)),
-        &recipe,
         None,
+        Some(recipe_id),
         project_id,
+        None,
+        None,
+        None,
+        None,
         TriggerType::Manual,
         None,
+        None,
     )
+    .await
+    .map(|(_, snapshot)| snapshot)
+}
+
+pub(crate) async fn snapshot_for_system_launch(
+    orch: &Orchestrator,
+    project_id: &str,
+    system: SystemRecipe,
+) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
+    compose_launch_snapshot(
+        orch,
+        None,
+        Some(system.id()),
+        project_id,
+        None,
+        None,
+        None,
+        None,
+        TriggerType::Manual,
+        None,
+        Some(system),
+    )
+    .await
 }
 
 /// Start executing a recipe manually (no issue, just project).
@@ -891,27 +1141,20 @@ pub async fn start_manual_execution_impl(
 
     let db = resolve_owning_db_for_project(orch, project_id).await?;
 
-    // Definitions come from the project's selected config source.
-    let source = project_source_for_recipe(orch, project_id).await?;
-
-    // Verify recipe exists (load from files)
-    let recipe = get_selected_recipe(&orch.config_dir, &source, recipe_id)?;
-
-    // Build execution snapshot
-    let mut snapshot = build_execution_snapshot_from_files(
+    let (recipe, mut snapshot) = compose_launch_snapshot(
         orch,
-        &library_roots::roots(&orch.config_dir, Some(&source)),
-        &recipe,
         None,
+        Some(recipe_id),
         project_id,
+        None,
+        None,
+        branch_target,
+        None,
         TriggerType::Manual,
         None,
-    )?;
-    crate::execution::branch_target::apply_branch_target(
-        &mut snapshot,
-        branch_target,
-        &recipe.branch_targets,
-    )?;
+        None,
+    )
+    .await?;
     cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| e.to_string())?;
@@ -977,6 +1220,9 @@ pub(crate) async fn start_event_triggered_execution(
     project_id: &str,
     initiator: Option<Initiator>,
 ) -> Result<Execution, String> {
+    if recipe.is_system || crate::config::recipes::reserved_system_recipe(&recipe.id) {
+        return Err(format!("Recipe '{}' requires a system launch", recipe.id));
+    }
     let now = chrono::Utc::now().timestamp() as i32;
 
     let trigger_type_str = trigger_type.to_string();
@@ -1477,20 +1723,20 @@ pub(crate) async fn project_source_for_recipe(
     ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, project_id).await
 }
 
-struct NewExecution {
-    id: String,
-    recipe_id: String,
-    issue_id: Option<String>,
-    project_id: Option<String>,
-    status: String,
-    started_at: i32,
-    completed_at: Option<i32>,
-    snapshot: Option<String>,
-    seq: Option<i32>,
-    initiator: Option<Initiator>,
-    triggered_by: String,
-    runner_device_id: String,
-    lifecycle: crate::models::ExecutionLifecycle,
+pub(super) struct NewExecution {
+    pub(super) id: String,
+    pub(super) recipe_id: String,
+    pub(super) issue_id: Option<String>,
+    pub(super) project_id: Option<String>,
+    pub(super) status: String,
+    pub(super) started_at: i32,
+    pub(super) completed_at: Option<i32>,
+    pub(super) snapshot: Option<String>,
+    pub(super) seq: Option<i32>,
+    pub(super) initiator: Option<Initiator>,
+    pub(super) triggered_by: String,
+    pub(super) runner_device_id: String,
+    pub(super) lifecycle: crate::models::ExecutionLifecycle,
 }
 
 /// Test seam: file a held execution as if the satisfaction preflight had
@@ -1852,12 +2098,21 @@ async fn insert_execution_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     execution: &NewExecution,
 ) -> cairn_core_base::storage::DbResult<()> {
+    let provenance = execution
+        .snapshot
+        .as_deref()
+        .map(serde_json::from_str::<ExecutionSnapshot>)
+        .transpose()
+        .map_err(|error| cairn_core_base::storage::DbError::Row(error.to_string()))?
+        .and_then(|snapshot| snapshot.provenance)
+        .unwrap_or_else(|| cairn_domain::ExecutionProvenance::legacy(execution.recipe_id.clone()));
+    let (requested, resolved) = cairn_db::execution_provenance::encode(&provenance)?;
     conn.execute(
         "INSERT INTO executions (
             id, recipe_id, issue_id, project_id, status, started_at,
             completed_at, snapshot, seq, initiator_sub,
-            initiator_org_id, triggered_by, runner_device_id, lifecycle
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            initiator_org_id, triggered_by, runner_device_id, lifecycle, requested, resolved
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             execution.id.as_str(),
             execution.recipe_id.as_str(),
@@ -1873,15 +2128,18 @@ async fn insert_execution_conn(
             execution.triggered_by.as_str(),
             execution.runner_device_id.as_str(),
             execution.lifecycle.to_string(),
+            requested.as_str(),
+            resolved.as_str(),
         ],
     )
     .await?;
     Ok(())
 }
 
-/// Insert a PROJECT-scoped execution (no issue), which owns no issue attempt and
-/// therefore has no lineage to contend for.
-async fn insert_execution(db: Arc<LocalDb>, execution: NewExecution) -> Result<(), String> {
+pub(super) async fn insert_execution(
+    db: Arc<LocalDb>,
+    execution: NewExecution,
+) -> Result<(), String> {
     db.write(move |conn| {
         let execution = NewExecution {
             id: execution.id.clone(),
@@ -2079,7 +2337,7 @@ mod tests {
         std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
         std::fs::write(
             config_dir.join("recipes/build.yaml"),
-            include_str!("../../../../packs/core/recipes/build.yaml"),
+            include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
         )
         .unwrap();
         let roots = LibraryRoots::workspace(config_dir);
@@ -2089,7 +2347,7 @@ mod tests {
         );
         std::fs::write(
             config_dir.join("recipes/planbuild.yaml"),
-            include_str!("../../../../packs/core/recipes/chore.yaml"),
+            include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"),
         )
         .unwrap();
         assert_eq!(

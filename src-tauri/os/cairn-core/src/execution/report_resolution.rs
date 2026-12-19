@@ -96,6 +96,18 @@ pub fn is_report_terminal(snapshot: &ExecutionSnapshot, producer_node_id: &str) 
     if producer.node_type != RecipeNodeType::Agent {
         return None;
     }
+    if let Some(cairn_domain::ResolvedExecution::Declarative { settings, .. }) =
+        snapshot.provenance.as_ref().map(|record| &record.resolved)
+    {
+        return match &settings.deliver {
+            cairn_domain::ExecutionDelivery::Standard(cairn_domain::StandardDelivery::Report)
+                if snapshot.declarative_owner() == Some(producer_node_id) =>
+            {
+                Some("report".into())
+            }
+            _ => None,
+        };
+    }
     // Living documents (`context-self`) are the producer's own and never end
     // anything; every other edge out of the producer is considered.
     let outgoing: Vec<_> = edges

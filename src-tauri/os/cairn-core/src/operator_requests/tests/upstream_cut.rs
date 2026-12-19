@@ -186,7 +186,7 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
     );
 
     let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-        "../../../../../packs/core/recipes/build.yaml"
+        "../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
     ))
     .unwrap()
     .into_recipe(Some("default".into()), None);

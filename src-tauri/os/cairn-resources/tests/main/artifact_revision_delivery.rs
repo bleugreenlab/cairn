@@ -22,8 +22,10 @@ use tempfile::TempDir;
 const PLAN_URI: &str = "cairn://p/arv/1/1/planner/plan";
 
 fn build_snapshot() -> (ExecutionSnapshot, HashMap<String, String>) {
-    let file = RecipeFile::from_yaml(include_str!("../../../../packs/core/recipes/build.yaml"))
-        .expect("build parses");
+    let file = RecipeFile::from_yaml(include_str!(
+        "../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+    ))
+    .expect("build parses");
     let validation = file.validate();
     assert!(validation.valid, "build: {:?}", validation.errors);
     let recipe = file.into_recipe(None, Some("p-1".to_string()));

@@ -254,6 +254,13 @@ pub(crate) async fn settle_conn(
                 params![chrono::Utc::now().timestamp(), sender_job_id],
             )
             .await?;
+            if let Some(execution_id) = sender.execution_id.as_deref() {
+                cairn_workflow::transitions::outcome::recompute_execution_status_conn(
+                    conn,
+                    execution_id,
+                )
+                .await?;
+            }
             return Ok(Rounds::HandedOff);
         }
     }
@@ -312,6 +319,10 @@ async fn ask_for_round(
         params![node.rounds_run, now, job_id],
     )
     .await?;
+    if let Some(execution_id) = node.execution_id.as_deref() {
+        cairn_workflow::transitions::outcome::recompute_execution_status_conn(conn, execution_id)
+            .await?;
+    }
     let text = stop_notice(conn, job_id, node.rounds_run).await?;
     crate::messages::delivery::insert_system_direct_push_once_conn(
         conn,

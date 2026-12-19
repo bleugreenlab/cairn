@@ -44,7 +44,7 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
         assert!(!repo.config.path().join("recipes/branch-only.yaml").exists());
         assert!(git(repo.project.path(), &["status", "--porcelain"]).is_empty());
     };
-    let recipe = include_str!("../../../../packs/core/recipes/report.yaml");
+    let recipe = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml");
     let create = json!({
         "changes": [{"target":"cairn://p/chg/recipes", "mode":"create",
             "payload":{"id":"branch-only", "content":recipe}}]
@@ -370,7 +370,7 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         .unwrap();
     let before = store.snapshot().unwrap().sha().to_string();
     let code_before = repo.branch_head();
-    let recipe = include_str!("../../../../packs/core/recipes/report.yaml");
+    let recipe = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml");
     let payload = json!({"changes":[
         {"target":"cairn://p/chg/recipes", "mode":"create", "payload":{"id":"workspace-only","content":recipe}},
         {"target":"cairn://p/chg/recipes/workspace-only", "mode":"patch", "payload":{"old_string":"\nname: Report\n","new_string":"\nname: Workspace report\n"}},

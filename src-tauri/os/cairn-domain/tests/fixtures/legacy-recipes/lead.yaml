@@ -1,0 +1,106 @@
+cairnVersion: 1
+bundles: [coding]
+name: Lead
+description: "Trial, opt-in: one lg Lead maps the repo via Explore tasks and proposes a plan. Once confirmed, the same Lead gets code written and fixed through one or more md builders on its branch (one builder for cohesive work, parallel builders when slices are genuinely disjoint), verifies the integrated head, and owns the PR and review. An independent cross-maker reviewer reviews the PR."
+trigger: manual
+nodes:
+- id: trigger-1
+  type: trigger
+  name: Trigger
+  position: 60@50
+  config:
+    triggerType: manual
+    scope: issue
+- id: lead-1
+  type: agent
+  name: Lead
+  position: 60@220
+  config:
+    agent: lead
+- id: plan-1
+  type: artifact
+  name: Plan
+  position: 190@390
+  config:
+    artifactType: plan
+    schema:
+      properties:
+        content:
+          description: Implementation plan (markdown)
+          type: string
+        summary:
+          description: 1-2 sentence summary
+          type: string
+        title:
+          description: Plan title
+          type: string
+      required:
+      - title
+      - content
+      type: object
+    confirmPolicy: user
+- id: pr-1
+  type: pr
+  name: PR
+  position: 60@610
+  config:
+    actionParams: {}
+    inputSchema:
+      name: create-pr
+      schema:
+        properties:
+          body:
+            description: PR description (markdown)
+            type: string
+          title:
+            description: PR title
+            type: string
+        required:
+        - title
+        - body
+        type: object
+      confirmPolicy: auto
+- id: review-1
+  type: agent
+  name: Review
+  position: 60@820
+  config:
+    agent: pr-review
+    branchMode: inherit
+    rounds: 6
+    constraints:
+      sameBandAs: lead-1
+      differentMakerFrom: lead-1
+- id: verdict-1
+  type: artifact
+  name: Verdict
+  position: 190@980
+  config:
+    artifactType: verdict
+    schema: review-verdict
+    confirmPolicy: auto
+edges:
+- from: trigger-1@control-out
+  to: lead-1@control-in
+  type: control
+- from: trigger-1@context-out
+  to: lead-1@context-in
+  type: context
+- from: lead-1@context-self
+  to: plan-1@context-in
+  type: context
+- from: lead-1@publish
+  to: pr-1@control-in
+  type: control
+- from: lead-1@context-out
+  to: pr-1@context-in
+  type: context
+- from: pr-1@open
+  to: review-1@control-in
+  type: control
+- from: plan-1@context-out
+  to: review-1@context-ref
+  type: context
+- from: review-1@context-out
+  to: verdict-1@context-in
+  type: context

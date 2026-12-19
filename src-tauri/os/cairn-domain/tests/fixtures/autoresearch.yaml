@@ -1,0 +1,8 @@
+cairnVersion: 1
+name: Autoresearch
+execution:
+  deliver: report
+  plan: false
+  review: false
+  team: false
+  models: [claude/sonnet]

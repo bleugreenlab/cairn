@@ -27,8 +27,53 @@ pub(super) fn refuse_place(
     }
 }
 
+pub(super) fn parse_execution_contract(
+    index: usize,
+    item: &ChangeItem,
+    payload: Option<&serde_json::Value>,
+    prefix: &str,
+    recipe: Option<&str>,
+) -> ResourceMutationResult<Option<cairn_core::models::RequestedExecution>> {
+    let mut settings = serde_json::Map::new();
+    for key in ["deliver", "plan", "review", "team", "models", "skills"] {
+        if let Some(value) = payload.and_then(|payload| payload.get(key)) {
+            let field = serde_json::json!({key: value});
+            if value.is_null() {
+                return Err(build_failure(
+                    index,
+                    item,
+                    format!("{prefix}.{key} cannot be null"),
+                ));
+            }
+            serde_json::from_value::<cairn_core::models::ExecutionSettings>(field)
+                .map_err(|error| build_failure(index, item, format!("{prefix}.{key}: {error}")))?;
+            settings.insert(key.into(), value.clone());
+        }
+    }
+    if settings.is_empty() {
+        return Ok(None);
+    }
+    if payload
+        .and_then(|payload| payload.get("overrides"))
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(build_failure(
+            index,
+            item,
+            format!("{prefix}: execution settings cannot be combined with graph overrides"),
+        ));
+    }
+    let settings = serde_json::from_value(serde_json::Value::Object(settings))
+        .map_err(|error| build_failure(index, item, format!("{prefix}: {error}")))?;
+    Ok(Some(cairn_core::models::RequestedExecution {
+        preset: recipe.map(str::to_owned),
+        settings,
+    }))
+}
+
 struct FilingKeys<'a> {
     recipe: Option<&'a str>,
+    contract: Option<cairn_core::models::RequestedExecution>,
     branch_target: Option<cairn_core::models::BranchTarget>,
     continuity: Option<cairn_core::models::Continuity>,
     contribution: Option<cairn_core::upstream_contributions::filing::ContributionRef>,
@@ -132,6 +177,7 @@ fn parse_filing_keys<'a>(
     )?;
     Ok(FilingKeys {
         recipe,
+        contract: parse_execution_contract(index, item, payload, "payload", recipe)?,
         branch_target,
         continuity,
         contribution,
@@ -156,6 +202,7 @@ pub(super) async fn dispatch(
         (CairnResource::IssueExecutions { project, number }, ChangeMode::Append) => {
             let FilingKeys {
                 recipe,
+                contract,
                 branch_target,
                 continuity,
                 contribution,
@@ -204,11 +251,12 @@ pub(super) async fn dispatch(
                     orch, request,
                 )
                 .await;
-                let mut filing = executions::resolve_filing(
+                let mut filing = executions::resolve_contract_filing(
                     orch,
                     project,
                     *number,
                     recipe,
+                    contract.clone(),
                     creator,
                     item.payload
                         .as_ref()
@@ -260,6 +308,7 @@ pub(super) async fn dispatch(
                     None,
                     Some(
                         cairn_core::internal::issues::mutations::CreateExecutionSpec {
+                            contract: filing.contract,
                             principal: filing.principal,
                             recipe: Some(filing.resolution.recipe),
                             creator: filing.creator,
@@ -325,11 +374,12 @@ pub(super) async fn dispatch(
                     orch, request,
                 )
                 .await;
-            let mut filing = executions::resolve_filing(
+            let mut filing = executions::resolve_contract_filing(
                 orch,
                 project,
                 *number,
                 recipe,
+                contract,
                 creator,
                 item.payload
                     .as_ref()
@@ -386,7 +436,7 @@ pub(super) async fn dispatch(
                 contribution_filing::check_round_after(orch, project, *number, &after)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-            } else if adopter.is_some() || resolved_cut.is_some() {
+            } else if dry_run || adopter.is_some() || resolved_cut.is_some() {
                 executions::check_filing(
                     orch,
                     project,

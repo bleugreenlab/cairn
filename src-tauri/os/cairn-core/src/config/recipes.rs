@@ -8,6 +8,7 @@ use cairn_config::library::{
 };
 
 use crate::models::{Recipe, RecipeFile, RecipeNodeType};
+use cairn_domain::{ExecutionPresetFile, ExecutionSettings, RecipeDefinition, SystemWorker};
 
 use super::{id_from_path, ConfigResult};
 
@@ -16,6 +17,8 @@ use super::{id_from_path, ConfigResult};
 pub struct FileRecipe {
     #[serde(flatten)]
     pub recipe: Recipe,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<ExecutionPresetFile>,
     #[serde(default)]
     pub bundles: Vec<String>,
     pub origin: Origin,
@@ -42,6 +45,7 @@ impl LibraryItem for FileRecipe {
 
         let FileRecipe {
             recipe,
+            preset,
             bundles: _,
             origin: _,
             file_path: _,
@@ -75,6 +79,9 @@ impl LibraryItem for FileRecipe {
         let mut fields = Map::new();
         fields.insert("trigger".into(), json!(trigger));
         fields.insert("branchTargets".into(), json!(branch_targets));
+        if let Some(preset) = preset {
+            fields.insert("execution".into(), json!(preset.execution));
+        }
         let mut graph: Vec<String> = edges
             .iter()
             .map(|edge| {
@@ -416,6 +423,9 @@ pub fn save_recipe(
             pack,
         ));
     }
+    if file_recipe.recipe.is_system || reserved_system_recipe(&file_recipe.recipe.id) {
+        return Err("Only the core pack may define system recipes".into());
+    }
     let path = if layer.is_none() && !file_recipe.file_path.as_os_str().is_empty() {
         if let Some(parent) = file_recipe.file_path.parent() {
             std::fs::create_dir_all(parent)
@@ -439,7 +449,10 @@ pub fn save_recipe(
 
     let mut recipe_file: RecipeFile = file_recipe.recipe.clone().into();
     recipe_file.bundles = file_recipe.bundles.clone();
-    let yaml = recipe_file.to_yaml()?;
+    let yaml = match &file_recipe.preset {
+        Some(preset) => serde_yaml::to_string(preset).map_err(|error| error.to_string())?,
+        None => recipe_file.to_yaml()?,
+    };
 
     std::fs::write(&path, yaml).map_err(|e| format!("Failed to write recipe file: {}", e))?;
 
@@ -492,6 +505,18 @@ pub fn delete_recipe(
     library::remove_definition(roots, LibraryKind::Recipe, &canonical, &origin, &path).map(Some)
 }
 
+pub(crate) fn reserved_system_worker(id: &str) -> Option<SystemWorker> {
+    match id {
+        "inference-generate" => Some(SystemWorker::InferenceProfiler),
+        "queue-fix" => Some(SystemWorker::QueueFix),
+        _ => None,
+    }
+}
+
+pub(crate) fn reserved_system_recipe(id: &str) -> bool {
+    reserved_system_worker(id).is_some()
+}
+
 fn load_recipe_file(path: &Path, origin: Origin) -> ConfigResult<FileRecipe> {
     let id = match id_from_path(path) {
         Some(id) => id,
@@ -521,40 +546,65 @@ fn load_recipe_file(path: &Path, origin: Origin) -> ConfigResult<FileRecipe> {
         }
     };
 
-    match RecipeFile::from_yaml(&content) {
-        Ok(mut recipe_file) => {
-            if let Err(error) =
-                super::contextual_packages::normalize_bundles(&mut recipe_file.bundles)
-            {
-                return ConfigResult::Err {
-                    path: path.to_path_buf(),
-                    error,
-                };
-            }
-            let validation = recipe_file.validate();
-            if !validation.valid {
-                return ConfigResult::Err {
-                    path: path.to_path_buf(),
-                    error: format!("Invalid recipe: {}", validation.errors.join(", ")),
-                };
-            }
-
-            let bundles = recipe_file.bundles.clone();
-            let mut recipe = recipe_file.into_recipe(None, None);
-            recipe.id = id;
-
-            ConfigResult::Ok(FileRecipe {
-                recipe,
-                bundles,
-                origin,
-                file_path: path.to_path_buf(),
-            })
-        }
-        Err(e) => ConfigResult::Err {
-            path: path.to_path_buf(),
-            error: e,
+    let load = || {
+        let mut recipe =
+            compile_recipe_definition(RecipeDefinition::parse(&content)?, &id, origin)?;
+        recipe.file_path = path.to_owned();
+        Ok(recipe)
+    };
+    match load() {
+        Ok(recipe) => ConfigResult::Ok(recipe),
+        Err(error) => ConfigResult::Err {
+            path: path.to_owned(),
+            error,
         },
     }
+}
+
+pub fn compile_recipe_definition(
+    definition: RecipeDefinition,
+    id: &str,
+    origin: Origin,
+) -> Result<FileRecipe, String> {
+    if !is_recipe_id(id) {
+        return Err(format!("Invalid recipe id '{id}': {RECIPE_ID_SHAPE}"));
+    }
+    let (mut recipe, mut bundles, preset) = match definition {
+        RecipeDefinition::Dag(file) => {
+            let validation = file.validate();
+            if !validation.valid {
+                return Err(format!("Invalid recipe: {}", validation.errors.join(", ")));
+            }
+            let bundles = file.bundles.clone();
+            (file.into_recipe(None, None), bundles, None)
+        }
+        RecipeDefinition::Preset(preset) => {
+            if origin.pack_id() != Some("core") && (preset.system || reserved_system_recipe(id)) {
+                return Err(format!(
+                    "Only the core pack may define system recipe '{id}'"
+                ));
+            }
+            let settings = ExecutionSettings::default().resolve(&preset.execution)?;
+            let worker = preset.system.then(|| reserved_system_worker(id)).flatten();
+            let recipe = preset.compile(&settings, worker)?;
+            (recipe, preset.bundles.clone(), Some(preset))
+        }
+    };
+    if origin.pack_id() != Some("core") && (recipe.is_system || reserved_system_recipe(id)) {
+        return Err(format!(
+            "Only the core pack may define system recipe '{id}'"
+        ));
+    }
+    super::contextual_packages::normalize_bundles(&mut bundles)?;
+    recipe.is_system |= reserved_system_recipe(id);
+    recipe.id = id.to_owned();
+    Ok(FileRecipe {
+        recipe,
+        preset,
+        bundles,
+        origin,
+        file_path: PathBuf::new(),
+    })
 }
 
 #[cfg(test)]
@@ -642,6 +692,7 @@ edges: []
         let recipe = minimal_recipe("custom-id", "My Fancy Recipe Name");
         let file_recipe = FileRecipe {
             recipe,
+            preset: None,
             bundles: Vec::new(),
             origin: Origin::Workspace,
             file_path: PathBuf::new(),
@@ -670,6 +721,7 @@ edges: []
         let recipe = minimal_recipe("some-id", "Some Recipe");
         let file_recipe = FileRecipe {
             recipe,
+            preset: None,
             bundles: Vec::new(),
             origin: Origin::Workspace,
             file_path: explicit_path.clone(),
@@ -689,6 +741,7 @@ edges: []
         let ws_recipe = minimal_recipe("shared", "Workspace Version");
         let ws_file = FileRecipe {
             recipe: ws_recipe,
+            preset: None,
             bundles: Vec::new(),
             origin: Origin::Workspace,
             file_path: PathBuf::new(),
@@ -700,6 +753,7 @@ edges: []
         proj_recipe.project_id = Some("p1".to_string());
         let proj_file = FileRecipe {
             recipe: proj_recipe,
+            preset: None,
             bundles: Vec::new(),
             origin: Origin::Project { key: "demo".into() },
             file_path: PathBuf::new(),
@@ -725,6 +779,34 @@ edges: []
             .expect("should find workspace recipe");
         assert_eq!(loaded_ws.recipe.name, "Workspace Version");
         assert!(!loaded_ws.is_project_scoped());
+
+        use cairn_config::library::test_support;
+        test_support::install_pack_lock(&config_dir, "core", &[]);
+        test_support::write_item(
+            &test_support::pack_root(&config_dir, "core"),
+            LibraryKind::Recipe,
+            "build",
+            "cairnVersion: 1\nname: Core build\nexecution: {deliver: pr}",
+        );
+        test_support::write_item(
+            &project_dir.join(".cairn"),
+            LibraryKind::Recipe,
+            "build",
+            "cairnVersion: 1\nname: Project build\nexecution: {deliver: report}",
+        );
+        let roots = crate::config::trusted_roots(&config_dir, &project_dir);
+        let project = get_recipe(&roots, "build").unwrap().unwrap();
+        assert!(project.preset.is_some());
+        assert_eq!(project.recipe.name, "Project build");
+        assert!(project.is_project_scoped());
+        assert_eq!(
+            get_recipe(&roots, "cairn://packs/core/recipes/build")
+                .unwrap()
+                .unwrap()
+                .recipe
+                .name,
+            "Core build"
+        );
     }
 
     #[test]
@@ -735,6 +817,7 @@ edges: []
             &LibraryRoots::workspace(&config_dir),
             &FileRecipe {
                 recipe: minimal_recipe("deploy", "Deploy"),
+                preset: None,
                 bundles: Vec::new(),
                 origin: Origin::Workspace,
                 file_path: PathBuf::new(),
@@ -761,6 +844,7 @@ edges: []
 
         let escaping = FileRecipe {
             recipe: minimal_recipe("../escaped", "Escaped"),
+            preset: None,
             bundles: Vec::new(),
             origin: Origin::Workspace,
             file_path: PathBuf::new(),
@@ -779,6 +863,7 @@ edges: []
                 &LibraryRoots::workspace(&config_dir),
                 &FileRecipe {
                     recipe: minimal_recipe(id, id),
+                    preset: None,
                     bundles: Vec::new(),
                     origin: Origin::Workspace,
                     file_path: PathBuf::new(),
@@ -824,7 +909,7 @@ edges: []
     }
 
     #[test]
-    fn load_recipe_reads_system_flag() {
+    fn load_recipe_enforces_the_system_origin() {
         let temp = tempdir().unwrap();
         let path = temp.path().join("system-recipe.yaml");
         let content = r#"cairnVersion: 1
@@ -839,7 +924,25 @@ nodes:
 edges: []
 "#;
         std::fs::write(&path, content).unwrap();
-        match load_recipe_file(&path, Origin::Workspace) {
+        assert!(matches!(
+            load_recipe_file(&path, Origin::Workspace),
+            ConfigResult::Err { .. }
+        ));
+        let reserved = temp.path().join("queue-fix.yaml");
+        std::fs::write(&reserved, content.replace("system: true\n", "")).unwrap();
+        for origin in [
+            Origin::Project { key: "test".into() },
+            Origin::Workspace,
+            Origin::Pack {
+                id: "third-party".into(),
+            },
+        ] {
+            assert!(matches!(
+                load_recipe_file(&reserved, origin),
+                ConfigResult::Err { .. }
+            ));
+        }
+        match load_recipe_file(&path, Origin::Pack { id: "core".into() }) {
             ConfigResult::Ok(fr) => assert!(fr.recipe.is_system),
             ConfigResult::Err { error, .. } => panic!("Failed to load: {}", error),
         }

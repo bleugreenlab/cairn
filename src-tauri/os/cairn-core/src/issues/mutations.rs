@@ -10,6 +10,7 @@ use cairn_core_base::text_edits::text_replacement::{FieldNoun, FieldSearch, Text
 
 #[derive(Debug, Default, Clone)]
 pub struct CreateExecutionSpec {
+    pub contract: Option<crate::models::RequestedExecution>,
     pub principal: Option<crate::execution::gates::cancellation::Actor>,
     pub recipe: Option<String>,
     pub branch_target: Option<crate::models::BranchTarget>,
@@ -22,6 +23,20 @@ pub struct CreateExecutionSpec {
     pub cut: Option<Vec<crate::upstream_contributions::cut::CutSourceRef>>,
 }
 
+impl CreateExecutionSpec {
+    pub fn launch_customization(&self) -> Option<crate::models::LaunchCustomization> {
+        use crate::models::LaunchCustomization;
+        self.contract
+            .clone()
+            .map(LaunchCustomization::Contract)
+            .or_else(|| self.overrides.clone().map(LaunchCustomization::Deltas))
+            .or_else(|| {
+                self.recipe
+                    .is_none()
+                    .then(|| LaunchCustomization::Contract(Default::default()))
+            })
+    }
+}
 #[derive(Debug)]
 struct ProjectContext {
     project_id: String,
@@ -160,18 +175,20 @@ pub async fn create_issue_in_project(
     caller_run_id: Option<String>,
     authorship: cairn_core_base::issues::authorship::IssueAuthorship,
 ) -> Result<CreatedIssueOutcome, String> {
-    create_issue_in_project_with(
-        orch,
-        project_key,
-        title,
-        description,
-        labels,
-        execution,
-        parent_uri,
-        caller_run_id,
-        authorship,
-        None,
-    )
+    cairn_platform::stack::off_frame(|| {
+        create_issue_in_project_with(
+            orch,
+            project_key,
+            title,
+            description,
+            labels,
+            execution,
+            parent_uri,
+            caller_run_id,
+            authorship,
+            None,
+        )
+    })
     .await
 }
 
@@ -356,6 +373,14 @@ pub async fn create_issue_in_project_with(
         }
     }
     let resolution = match &execution {
+        Some(spec)
+            if spec
+                .contract
+                .as_ref()
+                .is_some_and(|contract| contract.preset.is_none()) =>
+        {
+            Some(crate::execution::recipe_resolution::RecipeResolution::declarative())
+        }
         Some(spec) => Some(
             resolve_create_recipe(
                 orch,
@@ -418,24 +443,31 @@ pub async fn create_issue_in_project_with(
         },
         _ => None,
     };
+    let mut prepared = None;
     if let (Some(spec), Some(resolution)) = (&execution, &resolution) {
         let upstream = match (&contribution, &cut) {
             (Some(_), _) => Some(crate::upstream_contributions::UpstreamKind::Steward),
             (None, Some(_)) => Some(crate::upstream_contributions::UpstreamKind::Cut),
             (None, None) => None,
         };
-        if upstream.is_some() {
-            crate::execution::filing::check_create_launch(
-                orch,
-                &ctx.project_id,
-                &resolution.recipe,
-                spec.overrides.as_ref(),
-                spec.branch_target,
-                spec.continuity.clone(),
-                upstream,
-            )
-            .await?;
+        if spec.contract.is_some() && spec.overrides.is_some() {
+            return Err("Execution settings cannot be combined with graph overrides".into());
         }
+        prepared = Some(Box::new(
+            cairn_platform::stack::off_frame(|| {
+                crate::execution::recipe::prepare_issue_launch(
+                    orch,
+                    None,
+                    &resolution.recipe,
+                    &ctx.project_id,
+                    spec.launch_customization(),
+                    spec.branch_target,
+                    spec.continuity.clone(),
+                    upstream,
+                )
+            })
+            .await?,
+        ));
     }
     let issue = insert_issue_with_context(
         orch,
@@ -479,6 +511,8 @@ pub async fn create_issue_in_project_with(
         ),
         Some((spec, resolution)) => {
             let filing = crate::execution::filing::ExecutionFiling {
+                prepared,
+                contract: spec.contract,
                 principal: spec.principal,
                 resolution,
                 creator: spec.creator,
@@ -581,20 +615,39 @@ pub async fn preview_create_recipe(
     description: Option<&str>,
     labels: Option<&[String]>,
     parent_uri: Option<&str>,
-    recipe: Option<&str>,
+    spec: &CreateExecutionSpec,
 ) -> Result<crate::execution::recipe_resolution::RecipeResolution, String> {
     let owning_db = orch.db.for_project(project_key).await;
     let ctx = lookup_project_by_key(&owning_db, project_key).await?;
-    resolve_create_recipe(
+    let resolution = if spec
+        .contract
+        .as_ref()
+        .is_some_and(|contract| contract.preset.is_none())
+    {
+        crate::execution::recipe_resolution::RecipeResolution::declarative()
+    } else {
+        resolve_create_recipe(
+            orch,
+            &ctx.project_id,
+            title,
+            description,
+            labels,
+            parent_uri,
+            spec.recipe.as_deref(),
+        )
+        .await?
+    };
+    crate::execution::filing::check_create_launch(
         orch,
         &ctx.project_id,
-        title,
-        description,
-        labels,
-        parent_uri,
-        recipe,
+        &resolution.recipe,
+        spec.launch_customization(),
+        spec.branch_target,
+        spec.continuity.clone(),
+        None,
     )
-    .await
+    .await?;
+    Ok(resolution)
 }
 
 async fn lookup_project_by_key(db: &LocalDb, key: &str) -> Result<ProjectContext, String> {

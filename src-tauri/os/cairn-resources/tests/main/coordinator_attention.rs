@@ -102,7 +102,7 @@ fn install_build(temp: &TempDir) {
     let config = temp.path().join("config");
     std::fs::write(
         config.join("recipes/build.yaml"),
-        include_str!("../../../../packs/core/recipes/build.yaml"),
+        include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
     )
     .unwrap();
     for (name, body) in [

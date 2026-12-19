@@ -606,10 +606,43 @@ pub async fn find_downstream_artifact_schema_conn(
     find_downstream_artifact_schema_with_snapshot_conn(conn, &snapshot, node_id).await
 }
 
+pub async fn addressed_artifact_schema_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    node_id: &str,
+    execution_id: &str,
+    name: Option<&str>,
+) -> DbResult<Option<OutputSchemaInfo>> {
+    let snapshot = require_execution_snapshot_conn(conn, execution_id).await?;
+    let dual_owner = snapshot.declarative_owner() == Some(node_id)
+        && snapshot.provenance.as_ref().is_some_and(|record| {
+            matches!(
+                &record.resolved,
+                crate::models::ResolvedExecution::Declarative { settings, .. }
+                    if matches!(settings.deliver, crate::models::ExecutionDelivery::Dual(_))
+            )
+        });
+    if let Some(name) = name.filter(|_| dual_owner) {
+        if let Some(info) = downstream_artifact_schema(conn, &snapshot, node_id, Some(name)).await?
+        {
+            return Ok(Some(info));
+        }
+    }
+    find_downstream_artifact_schema_with_snapshot_conn(conn, &snapshot, node_id).await
+}
+
 pub async fn find_downstream_artifact_schema_with_snapshot_conn(
     conn: &cairn_db::storage::TrackedConnection,
     snapshot: &ExecutionSnapshot,
     node_id: &str,
+) -> DbResult<Option<OutputSchemaInfo>> {
+    downstream_artifact_schema(conn, snapshot, node_id, None).await
+}
+
+async fn downstream_artifact_schema(
+    conn: &cairn_db::storage::TrackedConnection,
+    snapshot: &ExecutionSnapshot,
+    node_id: &str,
+    name: Option<&str>,
 ) -> DbResult<Option<OutputSchemaInfo>> {
     let node_map: HashMap<&str, &RecipeNode> = snapshot
         .recipe
@@ -626,10 +659,15 @@ pub async fn find_downstream_artifact_schema_with_snapshot_conn(
         if let Some(info) =
             resolve_ctx_out_target_schema(conn, &node_map, &edge.target_node_id).await?
         {
-            return Ok(Some(info));
+            if name.is_none_or(|name| info.artifact_name.as_deref() == Some(name)) {
+                return Ok(Some(info));
+            }
         }
     }
 
+    if name.is_some() {
+        return Ok(None);
+    }
     legacy_own_output_schema(&node_map, node_id)
 }
 
@@ -763,7 +801,10 @@ pub fn is_long_running_node(
     let Some(node) = snapshot.recipe.nodes.iter().find(|n| n.id == node_id) else {
         return false;
     };
-    if node.agent_config.is_none() || requires_output {
+    if node.agent_config.is_none()
+        || requires_output
+        || snapshot.declarative_owner() == Some(node_id)
+    {
         return false;
     }
     let has_outgoing_control = snapshot.recipe.edges.iter().any(|edge| {
@@ -1057,6 +1098,8 @@ mod port_model_tests {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Recipe".to_string(),
@@ -1214,7 +1257,7 @@ mod port_model_tests {
         assert!(matches!(info.schema, OutputSchema::Custom(_)));
 
         let build = cairn_domain::RecipeFile::from_yaml(include_str!(
-            "../../../packs/core/recipes/build.yaml"
+            "../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
         ))
         .unwrap()
         .into_recipe(None, None);
@@ -1268,6 +1311,45 @@ mod port_model_tests {
             .expect("builder feeds the pr");
         assert_eq!(info.artifact_name.as_deref(), Some("create-pr"));
         assert_eq!(info.confirm_policy, ConfirmPolicy::Auto);
+    }
+
+    #[tokio::test]
+    async fn both_dual_delivery_schemas_are_resolved_by_name() {
+        let db = test_db().await;
+        let snap = snapshot(
+            vec![
+                agent("builder"),
+                artifact_node("result", "result", ConfirmPolicy::User),
+                pr_node("pr", "create-pr"),
+            ],
+            vec![
+                ctx_edge("e1", "builder", "context-out", "result", "context-in"),
+                ctx_edge("e2", "builder", "context-out", "pr", "context-in"),
+            ],
+        );
+        db.read(move |conn| {
+            let snap = snap.clone();
+            Box::pin(async move {
+                let result = downstream_artifact_schema(conn, &snap, "builder", None)
+                    .await?
+                    .unwrap();
+                assert_eq!(result.artifact_name.as_deref(), Some("result"));
+                assert_eq!(result.confirm_policy, ConfirmPolicy::User);
+                let pr = downstream_artifact_schema(conn, &snap, "builder", Some("create-pr"))
+                    .await?
+                    .unwrap();
+                assert_eq!(pr.artifact_name.as_deref(), Some("create-pr"));
+                assert_eq!(pr.confirm_policy, ConfirmPolicy::Auto);
+                assert!(
+                    downstream_artifact_schema(conn, &snap, "builder", Some("other"))
+                        .await?
+                        .is_none()
+                );
+                Ok::<_, crate::storage::DbError>(())
+            })
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1741,11 +1823,14 @@ mod port_model_tests {
         assert!(!node_ships_a_pr(&snap, "coordinator"));
     }
 
-    const CHORE_YAML: &str = include_str!("../../../packs/core/recipes/chore.yaml");
-    const BUILD_YAML: &str = include_str!("../../../packs/core/recipes/build.yaml");
+    const CHORE_YAML: &str =
+        include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
+    const BUILD_YAML: &str =
+        include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
     const TASK_LIST_YAML: &str = include_str!("../../../packs/core/recipes/task-list.yaml");
     const COORDINATOR_YAML: &str = include_str!("../../../packs/core/recipes/coordinator.yaml");
-    const SETUP_YAML: &str = include_str!("../../../packs/core/recipes/setup.yaml");
+    const SETUP_YAML: &str =
+        include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/setup.yaml");
 
     fn bundled_snapshot(yaml: &str) -> ExecutionSnapshot {
         let recipe = crate::models::RecipeFile::from_yaml(yaml)

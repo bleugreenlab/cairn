@@ -363,6 +363,221 @@ pub fn resolve_skill(
     resolve_with(|load| roots.resolve(LibraryKind::Skill, &parsed, load))
 }
 
+pub(crate) fn capture_execution_skill(
+    roots: &LibraryRoots,
+    name: &str,
+    source: cairn_domain::ExecutionSource,
+) -> Result<
+    (
+        cairn_domain::ExecutionSkillPin,
+        cairn_domain::PinnedSkillPackage,
+    ),
+    String,
+> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(format!("Expected a bare skill name, got '{name}'"));
+    }
+    let resolved = resolve_skill(roots, name)
+        .map_err(|error| format!("Cannot attach skill '{name}': {error}"))?;
+    let skill = resolved.item;
+    let uri = match resolved.origin {
+        Origin::Project { key } => format!("cairn://p/{key}/skills/{}", skill.id),
+        Origin::Workspace => format!("cairn://skills/{}", skill.id),
+        Origin::Pack { id } => library::pack_item_uri(&id, LibraryKind::Skill, &skill.id),
+    };
+    let capture = || -> Result<cairn_domain::PinnedSkillPackage, String> {
+        let mut files = BTreeMap::new();
+        match std::fs::symlink_metadata(&skill.dir_path) {
+            Ok(meta) if meta.is_dir() => {
+                collect_skill_files(&skill.dir_path, &skill.dir_path, &mut files)?
+            }
+            Ok(_) => return Err("skill package is not a real directory".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        if skill.file_path != skill.dir_path.join("SKILL.md") {
+            let meta =
+                std::fs::symlink_metadata(&skill.file_path).map_err(|error| error.to_string())?;
+            if !meta.is_file() {
+                return Err("legacy skill is not a regular file".into());
+            }
+            files.insert(
+                "SKILL.md".into(),
+                std::fs::read(&skill.file_path).map_err(|error| error.to_string())?,
+            );
+        }
+        Ok(cairn_domain::PinnedSkillPackage {
+            authority: skill.authority(),
+            files,
+        })
+    };
+    let package = capture().map_err(|error| format!("Cannot capture skill '{name}': {error}"))?;
+    let revision = execution_skill_revision(&package)?;
+    let current = resolve_skill(roots, name)
+        .map_err(|error| format!("Skill '{name}' changed during capture: {error}"))?;
+    if current.item.file_path != skill.file_path
+        || current.item.origin != skill.origin
+        || current.item.authority() != package.authority
+        || execution_skill_revision(&capture()?)? != revision
+    {
+        return Err(format!("Skill '{name}' changed during capture"));
+    }
+    let has_scripts = package
+        .files
+        .keys()
+        .any(|path| path.starts_with("scripts/"));
+    Ok((
+        cairn_domain::ExecutionSkillPin {
+            name: name.into(),
+            uri,
+            revision,
+            has_scripts,
+            source,
+        },
+        package,
+    ))
+}
+
+fn collect_skill_files(
+    root: &Path,
+    dir: &Path,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
+        let name = relative
+            .iter()
+            .map(|segment| {
+                let segment = segment
+                    .to_str()
+                    .ok_or("skill package contains a non-UTF-8 path")?;
+                if segment.contains('\\') {
+                    return Err("skill package contains a nonportable path");
+                }
+                Ok(segment)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join("/");
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_dir() {
+            collect_skill_files(root, &path, files)?;
+        } else if file_type.is_file() {
+            files.insert(
+                name,
+                std::fs::read(&path).map_err(|error| error.to_string())?,
+            );
+        } else {
+            return Err(format!(
+                "skill package entry '{name}' is not a regular file or directory"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn execution_skill_revision(
+    package: &cairn_domain::PinnedSkillPackage,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(package).map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+pub async fn pinned_skill_for_job(
+    db: &cairn_core_base::storage::LocalDb,
+    job_id: &str,
+    skill_name: &str,
+) -> Result<
+    Option<(
+        cairn_domain::ExecutionSkillPin,
+        cairn_domain::PinnedSkillPackage,
+    )>,
+    String,
+> {
+    use cairn_core_base::storage::{DbError, RowExt};
+    let (job_id, skill_name) = (job_id.to_owned(), skill_name.to_owned());
+    db.read(move |conn| {
+        let (job_id, skill_name) = (job_id.clone(), skill_name.clone());
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT j.execution_id, j.recipe_node_id, e.requested, e.resolved
+                   FROM jobs j JOIN executions e ON e.id = j.execution_id
+                  WHERE j.id = ?1 AND j.parent_job_id IS NULL",
+                    [job_id.as_str()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            let (execution, Some(node)) = (row.text(0)?, row.opt_text(1)?) else {
+                return Ok(None);
+            };
+            let provenance = cairn_db::execution_provenance::decode(
+                row.opt_text(2)?.as_deref(),
+                row.opt_text(3)?.as_deref(),
+            )?;
+            let Some(cairn_domain::ResolvedExecution::Declarative { skills_pinned, .. }) =
+                provenance.map(|provenance| provenance.resolved)
+            else {
+                return Ok(None);
+            };
+            let Some(pin) = skills_pinned.into_iter().find(|pin| pin.name == skill_name) else {
+                return Ok(None);
+            };
+            let snapshot = cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution)
+                .await?
+                .ok_or_else(|| {
+                    DbError::Row("Missing execution snapshot for a pinned skill".into())
+                })?;
+            let owner = snapshot.declarative_owner().ok_or_else(|| {
+                DbError::Row("Snapshot containing pinned skills has no execution owner".into())
+            })?;
+            if owner != node {
+                return Ok(None);
+            }
+            let package = snapshot
+                .pinned_skill_packages
+                .get(&pin.name)
+                .cloned()
+                .ok_or_else(|| DbError::Row(format!("Missing pinned skill '{}'", pin.name)))?;
+            if execution_skill_revision(&package).map_err(DbError::Row)? != pin.revision {
+                return Err(DbError::Row(format!(
+                    "Corrupt content for pinned skill '{}'",
+                    pin.name
+                )));
+            }
+            Ok(Some((pin, package)))
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn pinned_skill_prompt(
+    pin: &cairn_domain::ExecutionSkillPin,
+    package: &cairn_domain::PinnedSkillPackage,
+) -> Result<String, String> {
+    if execution_skill_revision(package)? != pin.revision {
+        return Err(format!(
+            "Pinned skill '{}' has corrupt content for revision {}",
+            pin.name, pin.revision
+        ));
+    }
+    let markdown = package
+        .files
+        .get("SKILL.md")
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .ok_or_else(|| format!("Pinned skill '{}' has no valid SKILL.md", pin.name))?;
+    Ok(parse_skill_markdown(markdown)?.prompt)
+}
+
 pub fn resolve_skill_in(
     roots: &LibraryRoots,
     layer: &Origin,
@@ -782,6 +997,81 @@ mod tests {
     fn write_skill_md(dir: &std::path::Path, markdown: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), markdown).unwrap();
+    }
+
+    #[test]
+    fn execution_skill_capture_excludes_children_and_checks_the_revision() {
+        use cairn_domain::ExecutionSource;
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("skills/parent");
+        write_skill_md(
+            &dir,
+            "---\nname: Parent\ndescription: Parent skill\n---\n\nOriginal",
+        );
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("scripts/example.sh"), "printf original").unwrap();
+        let roots = LibraryRoots::workspace(root);
+        let (pin, mut package) =
+            capture_execution_skill(&roots, "parent", ExecutionSource::Explicit).unwrap();
+        assert!(pin.has_scripts);
+        assert_eq!(pin.source, ExecutionSource::Explicit);
+        write_skill_md(
+            &root.join("skills/child"),
+            "---\nname: Child\ndescription: Child skill\nmetadata:\n  parent: parent\n---\n\nChild",
+        );
+        let (after_child, _) =
+            capture_execution_skill(&roots, "parent", ExecutionSource::AutoPolicy).unwrap();
+        assert_eq!(pin.revision, after_child.revision);
+        std::fs::write(dir.join("scripts/example.sh"), "printf changed").unwrap();
+        let (after_edit, _) =
+            capture_execution_skill(&roots, "parent", ExecutionSource::Explicit).unwrap();
+        assert_ne!(pin.revision, after_edit.revision);
+        assert!(pinned_skill_prompt(&pin, &package)
+            .unwrap()
+            .contains("Original"));
+        package
+            .files
+            .get_mut("scripts/example.sh")
+            .unwrap()
+            .push(b'!');
+        assert!(pinned_skill_prompt(&pin, &package).is_err());
+
+        let project = root.join("project");
+        let shadow = project.join(".cairn/skills/parent");
+        write_skill_md(
+            &shadow,
+            "---\nname: Parent\ndescription: Project skill\n---\n\nProject body",
+        );
+        std::fs::create_dir_all(shadow.join("scripts")).unwrap();
+        std::fs::write(shadow.join("scripts/example.sh"), "printf project").unwrap();
+        use cairn_config::library::{test_support, ProjectTrust};
+        let filer_roots = LibraryRoots::workspace(root).with_project(test_support::project(
+            &project,
+            "project",
+            ProjectTrust::Untrusted,
+        ));
+        let isolated_roots = LibraryRoots::workspace(root.join("isolated")).with_project(
+            test_support::project(&project, "project", ProjectTrust::Untrusted),
+        );
+        for source in [ExecutionSource::Explicit, ExecutionSource::AutoPolicy] {
+            let (fallback, _) = capture_execution_skill(&filer_roots, "parent", source).unwrap();
+            assert_eq!(fallback.revision, after_edit.revision);
+            let error = capture_execution_skill(&isolated_roots, "parent", source).unwrap_err();
+            assert!(error.to_lowercase().contains("trust"), "{error}");
+        }
+
+        let trusted_filer_roots = LibraryRoots::workspace(root).with_project(
+            test_support::project(&project, "project", ProjectTrust::Trusted),
+        );
+        let (shadow_pin, shadow_package) =
+            capture_execution_skill(&trusted_filer_roots, "parent", ExecutionSource::Explicit)
+                .unwrap();
+        assert_eq!(shadow_pin.uri, "cairn://p/project/skills/parent");
+        assert_ne!(shadow_pin.revision, pin.revision);
+        assert!(pinned_skill_prompt(&shadow_pin, &shadow_package)
+            .unwrap()
+            .contains("Project body"));
     }
 
     #[test]

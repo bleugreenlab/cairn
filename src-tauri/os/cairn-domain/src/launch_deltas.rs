@@ -12,6 +12,8 @@ use super::snapshot::{
 pub enum LaunchCustomization {
     Snapshot(SnapshotOverrides),
     Deltas(LaunchDeltas),
+    Contract(crate::RequestedExecution),
+    Prepared(Box<(crate::Recipe, ExecutionSnapshot)>),
 }
 
 const DELTA_KEYS: &[&str] = &["without", "nodes", "agents"];
@@ -493,8 +495,8 @@ mod tests {
     use crate::{Model, ModelSelection, RecipeFile, TriggerContext, TriggerType};
     use serde_json::json;
 
-    const CHORE_YAML: &str = include_str!("../../../packs/core/recipes/chore.yaml");
-    const BUILD_YAML: &str = include_str!("../../../packs/core/recipes/build.yaml");
+    const CHORE_YAML: &str = include_str!("../tests/fixtures/legacy-recipes/chore.yaml");
+    const BUILD_YAML: &str = include_str!("../tests/fixtures/legacy-recipes/build.yaml");
 
     fn agent_snapshot(id: &str, model: &str) -> AgentSnapshot {
         AgentSnapshot {

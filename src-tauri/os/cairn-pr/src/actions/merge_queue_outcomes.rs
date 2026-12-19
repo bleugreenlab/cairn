@@ -478,15 +478,17 @@ mod tests {
         assert_eq!(fix.state, fixes::FixState::Escalated);
     }
 
-    // WHY: the test orchestrator syncs no packs, so the recipe and the agents it names go in
-    // its workspace library.
     fn install_queue_fix(orch: &Orchestrator) {
+        use cairn_config::library::{test_support, LibraryKind};
+
+        test_support::install_pack_lock(&orch.config_dir, "core", &[]);
+        test_support::write_item(
+            &test_support::pack_root(&orch.config_dir, "core"),
+            LibraryKind::Recipe,
+            "queue-fix",
+            include_str!("../../../../packs/core/recipes/queue-fix.yaml"),
+        );
         for (dir, file, text) in [
-            (
-                "recipes",
-                "queue-fix.yaml",
-                include_str!("../../../../packs/core/recipes/queue-fix.yaml"),
-            ),
             (
                 "agents",
                 "queue-fix.md",

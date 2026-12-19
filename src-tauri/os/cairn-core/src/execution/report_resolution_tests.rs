@@ -54,7 +54,9 @@ fn a_lone_agent_with_a_terminal_artifact_is_a_report() {
 /// including the planner whose plan only gates the builder.
 #[test]
 fn a_recipe_with_a_pr_node_has_no_report() {
-    let snapshot = snapshot(include_str!("../../../../packs/core/recipes/build.yaml"));
+    let snapshot = snapshot(include_str!(
+        "../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+    ));
     for agent in agent_ids(&snapshot) {
         assert_eq!(is_report_terminal(&snapshot, &agent), None, "{agent}");
     }

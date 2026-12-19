@@ -13,6 +13,7 @@ mod github;
 mod identity;
 mod issue;
 pub use identity::GitIdentity;
+mod execution_contract;
 mod job;
 mod label;
 mod launch_deltas;
@@ -103,7 +104,10 @@ pub use recipe::{
     CONTEXT_IN_HANDLE, CONTEXT_OUT_HANDLE, CONTEXT_REF_HANDLE, CONTEXT_SELF_HANDLE, PUBLISH_HANDLE,
 };
 
-pub use recipe_file::{RecipeFile, RecipeFileValidation};
+pub use execution_contract::*;
+pub use recipe_file::{
+    ExecutionPresetFile, RecipeDefinition, RecipeFile, RecipeFileValidation, SystemWorker,
+};
 
 pub use slug::slugify;
 
@@ -134,9 +138,9 @@ pub use workflow::{SaveWorkflowConfig, WorkflowConfig, WorkflowConfigDetail};
 pub use snapshot::{
     merge_agent_patch, AgentSnapshot, ContributionTarget, DelegatedOutputContract,
     DelegatedOwnershipScope, DelegatedSessionMode, DelegatedSessionStrategy, DelegatedStatus,
-    DelegatedWorkPacket, DelegationOrigin, ExecutionSnapshot, ForkSource, RecipeSnapshot,
-    SkillPrompt, SkillSnapshot, SnapshotOverrides, TriggerContext, UpstreamCut, SKILL_PROMPT_KEY,
-    SKILL_PROMPT_SHA256_KEY,
+    DelegatedWorkPacket, DelegationOrigin, ExecutionSnapshot, ForkSource, PinnedSkillPackage,
+    RecipeSnapshot, SkillPrompt, SkillSnapshot, SnapshotOverrides, TriggerContext, UpstreamCut,
+    SKILL_PROMPT_KEY, SKILL_PROMPT_SHA256_KEY,
 };
 
 pub use launch_deltas::{LaunchCustomization, LaunchDeltas};

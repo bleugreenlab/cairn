@@ -6,7 +6,9 @@ async fn resolve_artifact_schema(
     orch: &Orchestrator,
     node_id: &str,
     execution_id: &str,
+    artifact_name: Option<&str>,
 ) -> Option<crate::models::OutputSchemaInfo> {
+    let artifact_name = artifact_name.map(str::to_owned);
     let node_id = node_id.to_string();
     let execution_id = execution_id.to_string();
     let Ok(db) = cairn_core_base::routing::owning_db_for_execution(&orch.db, &execution_id).await
@@ -16,11 +18,13 @@ async fn resolve_artifact_schema(
     db.read(|conn| {
         let node_id = node_id.clone();
         let execution_id = execution_id.clone();
+        let artifact_name = artifact_name.clone();
         Box::pin(async move {
-            crate::execution::jobs::find_downstream_artifact_schema_conn(
+            cairn_workflow::inputs::addressed_artifact_schema_conn(
                 conn,
                 &node_id,
                 &execution_id,
+                artifact_name.as_deref(),
             )
             .await
         })
@@ -137,7 +141,9 @@ pub async fn resolve_artifact_contract(
     let mut delivery = false;
     if let (Some(node_id), Some(execution_id)) = (node_id.as_deref(), execution_id.as_deref()) {
         delivery = resolve_is_delivery(orch, node_id, execution_id).await;
-        if let Some(info) = resolve_artifact_schema(orch, node_id, execution_id).await {
+        if let Some(info) =
+            resolve_artifact_schema(orch, node_id, execution_id, artifact_name).await
+        {
             recipe_terminal = true;
             terminal_policy = info.confirm_policy;
             terminal_name = info.artifact_name;

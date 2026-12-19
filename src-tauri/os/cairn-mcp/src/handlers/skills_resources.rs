@@ -113,11 +113,11 @@ pub fn resolve_skill_for_scope(
     }
 }
 
-pub(crate) async fn resolve_skill_script_path(
+pub(crate) async fn resolve_skill_script(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     resource: &CairnResource,
-) -> Result<PathBuf, String> {
+) -> Result<(String, String), String> {
     let (skill_id, path, explicit_project) = match resource {
         CairnResource::Skill { skill_id, path } => (skill_id.clone(), path.clone(), None),
         CairnResource::ProjectSkill {
@@ -140,23 +140,87 @@ pub(crate) async fn resolve_skill_script_path(
         ));
     }
 
+    validate_path_segments(&path)?;
     let source = scope_source(orch, request, explicit_project.as_deref()).await?;
-    let skill = resolve_skill_for_scope(
-        &library_roots::roots(&orch.config_dir, source.as_ref()),
-        &skill_id,
-        explicit_project.is_some(),
-    )?
-    .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
+    let roots = library_roots::roots(&orch.config_dir, source.as_ref());
+    let pinned =
+        pinned_skill_for_request(orch, request, &skill_id, explicit_project.as_deref()).await?;
     let policy = library_roots::contextual_packages(source.as_ref());
-    if !policy.is_selected(
-        cairn_core::config::contextual_packages::ContextualPackageKind::Skill,
-        &skill.id,
-        &skill.bundles,
-    ) {
-        return Err(format!("Skill not found: {skill_id}"));
+    let selected = |skill: &FileSkill| {
+        policy.is_selected(
+            cairn_core::config::contextual_packages::ContextualPackageKind::Skill,
+            &skill.id,
+            &skill.bundles,
+        )
+    };
+    let name = path.last().cloned().ok_or("No script name")?;
+    if let Some((pin, package)) = pinned {
+        use cairn_config::library::Origin;
+        let origin = if let Some(project) = pin
+            .uri
+            .strip_prefix("cairn://p/")
+            .and_then(|rest| rest.split('/').next())
+        {
+            Origin::Project {
+                key: project.to_owned(),
+            }
+        } else if let Some(pack) = pin
+            .uri
+            .strip_prefix("cairn://packs/")
+            .and_then(|rest| rest.split('/').next())
+        {
+            Origin::Pack {
+                id: pack.to_owned(),
+            }
+        } else {
+            Origin::Workspace
+        };
+        if explicit_project.is_some() && !origin.is_project() {
+            return Err(format!("Pinned skill '{skill_id}' is not project scoped"));
+        }
+        let skill = config_skills::resolve_skill_in(&roots, &origin, &skill_id)
+            .map_err(|error| {
+                format!("The pinned skill's script authority is unavailable: {error}")
+            })?
+            .item;
+        if !selected(&skill) {
+            return Err(format!("Skill not found: {skill_id}"));
+        }
+        if cairn_config::library::LibraryItem::authority(&skill) != package.authority {
+            return Err(format!(
+                "The trusted script authority for '{skill_id}' has changed since revision {} was pinned",
+                pin.revision
+            ));
+        }
+        let key = path.join("/");
+        let content = package.files.get(&key).ok_or_else(|| {
+            format!(
+                "Script '{key}' does not exist in pinned revision {}",
+                pin.revision
+            )
+        })?;
+        return Ok((
+            name,
+            String::from_utf8(content.clone())
+                .map_err(|error| format!("Pinned script '{key}' is not UTF-8: {error}"))?,
+        ));
     }
-
-    resolve_safe_path(&skill.dir_path, &path)
+    let skill = resolve_skill_for_scope(&roots, &skill_id, explicit_project.is_some())?
+        .filter(selected)
+        .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
+    let script = resolve_safe_path(&skill.dir_path, &path)?;
+    let name = script
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("No script name")?
+        .to_owned();
+    let content = std::fs::read_to_string(&script).map_err(|error| {
+        format!(
+            "Failed to read skill script '{}': {error}",
+            script.display()
+        )
+    })?;
+    Ok((name, content))
 }
 
 fn scope_label(skill: &FileSkill) -> String {
@@ -223,6 +287,28 @@ pub async fn read_skills_collection(
     ))
 }
 
+async fn pinned_skill_for_request(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    skill_id: &str,
+    explicit_project: Option<&str>,
+) -> Result<
+    Option<(
+        cairn_core::models::ExecutionSkillPin,
+        cairn_core::models::PinnedSkillPackage,
+    )>,
+    String,
+> {
+    let Ok((ctx, db)) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await
+    else {
+        return Ok(None);
+    };
+    if explicit_project.is_some_and(|project| !project.eq_ignore_ascii_case(&ctx.project_key)) {
+        return Ok(None);
+    }
+    config_skills::pinned_skill_for_job(&db, &ctx.job_id, skill_id).await
+}
+
 pub async fn read_skill(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -230,6 +316,18 @@ pub async fn read_skill(
     path: &[String],
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
+    let scope = match explicit_project {
+        Some(project) => SkillScopeUri::Project(cairn_uri::canonical_project(project)),
+        None => SkillScopeUri::Contextual,
+    };
+    if let Some((pin, package)) =
+        pinned_skill_for_request(orch, request, skill_id, explicit_project).await?
+    {
+        if explicit_project.is_none() || pin.uri.starts_with("cairn://p/") {
+            return read_pinned_skill(&pin, &package, path, &scope);
+        }
+    }
+
     let source = scope_source(orch, request, explicit_project).await?;
     let roots = library_roots::roots(&orch.config_dir, source.as_ref());
     let skill = match resolve_skill_for_scope(&roots, skill_id, explicit_project.is_some()) {
@@ -263,11 +361,6 @@ pub async fn read_skill(
         });
     }
 
-    let scope = match explicit_project {
-        Some(project) => SkillScopeUri::Project(cairn_uri::canonical_project(project)),
-        None => SkillScopeUri::Contextual,
-    };
-
     if path.is_empty() {
         let mut rendered = render_skill(&skill, Some(&scope));
         if explicit_project.is_none() && skill.parent.is_none() {
@@ -295,6 +388,75 @@ pub async fn read_skill(
     }
 
     read_skill_subpath(&skill, path, &scope)
+}
+
+fn read_pinned_skill(
+    pin: &cairn_core::models::ExecutionSkillPin,
+    package: &cairn_core::models::PinnedSkillPackage,
+    path: &[String],
+    scope: &SkillScopeUri,
+) -> Result<String, String> {
+    validate_path_segments(path)?;
+    let key = path.join("/");
+    let text = |name: &str, bytes: &[u8]| {
+        String::from_utf8(bytes.to_vec())
+            .map_err(|error| format!("Pinned skill file '{name}' is not UTF-8: {error}"))
+    };
+    if !key.is_empty() {
+        if let Some(bytes) = package.files.get(&key) {
+            return text(&key, bytes);
+        }
+    }
+    let prefix = if key.is_empty() {
+        String::new()
+    } else {
+        format!("{key}/")
+    };
+    let entries = package
+        .files
+        .keys()
+        .filter_map(|name| {
+            let tail = name.strip_prefix(&prefix)?;
+            if key.is_empty() && tail == "SKILL.md" {
+                return None;
+            }
+            Some(
+                tail.split_once('/')
+                    .map(|(dir, _)| (dir, true))
+                    .unwrap_or((tail, false)),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut out = if key.is_empty() {
+        let markdown = package
+            .files
+            .get("SKILL.md")
+            .ok_or_else(|| format!("Pinned skill '{}' is missing SKILL.md", pin.name))?;
+        format!(
+            "# Pinned skill: {}\n\nRevision: `{}`\n\n{}\n\n",
+            pin.name,
+            pin.revision,
+            text("SKILL.md", markdown)?
+        )
+    } else {
+        if entries.is_empty() {
+            return Err(format!(
+                "'{key}' is not in pinned skill '{}' at revision {}",
+                pin.name, pin.revision
+            ));
+        }
+        format!("# {}/{key}\n\n", pin.name)
+    };
+    for (name, is_dir) in entries {
+        let mut child = path.to_vec();
+        child.push(name.to_string());
+        let suffix = if is_dir { "/" } else { "" };
+        out.push_str(&format!(
+            "- [{name}{suffix}]({})\n",
+            scope.skill_uri(&pin.name, &child)
+        ));
+    }
+    Ok(out)
 }
 
 pub fn render_skill(skill: &FileSkill, scope: Option<&SkillScopeUri>) -> String {
@@ -412,7 +574,7 @@ fn render_directory(
     Ok(out)
 }
 
-fn resolve_safe_path(dir_path: &Path, segments: &[String]) -> Result<PathBuf, String> {
+fn validate_path_segments(segments: &[String]) -> Result<(), String> {
     for segment in segments {
         if segment.is_empty()
             || segment == "."
@@ -424,6 +586,11 @@ fn resolve_safe_path(dir_path: &Path, segments: &[String]) -> Result<PathBuf, St
         }
     }
 
+    Ok(())
+}
+
+fn resolve_safe_path(dir_path: &Path, segments: &[String]) -> Result<PathBuf, String> {
+    validate_path_segments(segments)?;
     let mut joined = dir_path.to_path_buf();
     for segment in segments {
         joined.push(segment);

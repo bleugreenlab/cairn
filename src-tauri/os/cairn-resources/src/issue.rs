@@ -1133,7 +1133,7 @@ async fn render_issue_executions(
                        AND r.error_message IS NOT NULL
                      ORDER BY r.created_at DESC LIMIT 1),
                     e.lifecycle,
-                    e.id
+                    e.id, e.requested, e.resolved
              FROM executions e
              WHERE e.issue_id = ?1 ORDER BY e.seq ASC",
             (issue_id.as_str(),),
@@ -1171,6 +1171,38 @@ async fn render_issue_executions(
                 "- execution {} [{}] (triggered: {}){}{} — cairn://p/{}/{}/executions/{}",
                 seq, status, triggered_by, standing, census, project_key, number, seq
             ));
+            let provenance = cairn_db::execution_provenance::decode(
+                row.opt_text(6).ok().flatten().as_deref(),
+                row.opt_text(7).ok().flatten().as_deref(),
+            );
+            if let Ok(Some(record)) = provenance {
+                use cairn_core::models::{ExecutionDelivery, ResolvedExecution, StandardDelivery};
+                if let ResolvedExecution::Declarative { settings, .. } = record.resolved {
+                    let delivery = match settings.deliver {
+                        ExecutionDelivery::Standard(StandardDelivery::Pr) => "PR".to_string(),
+                        ExecutionDelivery::Standard(StandardDelivery::Report) => {
+                            "report".to_string()
+                        }
+                        ExecutionDelivery::Standard(StandardDelivery::None) => {
+                            "no deliverable".to_string()
+                        }
+                        ExecutionDelivery::Structured(delivery) => {
+                            format!("artifact `{}`", delivery.artifact)
+                        }
+                        ExecutionDelivery::Dual(delivery) => {
+                            format!("PR and artifact `{}`", delivery.artifact.artifact)
+                        }
+                    };
+                    let ownership = if settings.team { "team" } else { "direct" };
+                    let plan = if settings.plan { "plan" } else { "no plan" };
+                    let review = if settings.review {
+                        "review"
+                    } else {
+                        "no review"
+                    };
+                    output.push_str(&format!(" ({delivery}; {ownership}; {plan}; {review})"));
+                }
+            }
             if let Some(error) = error {
                 let cause = error
                     .lines()
@@ -1296,7 +1328,15 @@ async fn execution_snapshot_row(
     project_key: &str,
     number: i32,
     exec_seq: i32,
-) -> Result<(String, String, bool), String> {
+) -> Result<
+    (
+        String,
+        String,
+        bool,
+        Option<cairn_db::execution_provenance::ExecutionProvenance>,
+    ),
+    String,
+> {
     let project_ctx = lookup_project_by_key(conn, project_key).await?;
     let issue_id = match conn
         .query(
@@ -1321,7 +1361,7 @@ async fn execution_snapshot_row(
             concat!(
                 "SELECT e.id, e.snapshot, (",
                 cairn_db::live_execution_sql!(),
-                ") FROM executions e WHERE e.issue_id = ?1 AND e.seq = ?2 LIMIT 1"
+                "), e.requested, e.resolved FROM executions e WHERE e.issue_id = ?1 AND e.seq = ?2 LIMIT 1"
             ),
             params![issue_id.as_str(), exec_seq as i64],
         )
@@ -1330,10 +1370,16 @@ async fn execution_snapshot_row(
         Ok(mut rows) => match rows.next().await {
             Ok(Some(row)) => match row
                 .text(0)
-                .and_then(|id| Ok((id, row.opt_text(1)?, row.i64(2)? != 0)))
+                .and_then(|id| {
+                    let provenance = cairn_db::execution_provenance::decode(
+                        row.opt_text(3)?.as_deref(),
+                        row.opt_text(4)?.as_deref(),
+                    )?;
+                    Ok((id, row.opt_text(1)?, row.i64(2)? != 0, provenance))
+                })
             {
-                Ok((id, Some(json), live)) => (id, json, live),
-                Ok((_, None, _)) => {
+                Ok((id, Some(json), live, provenance)) => (id, json, live, provenance),
+                Ok((_, None, _, _)) => {
                     return Err(format!(
                         "Execution {}/{}/{} has no snapshot",
                         project_key, number, exec_seq
@@ -1364,7 +1410,7 @@ pub(super) async fn read_issue_execution(
     let read = read_resource(db, move |conn| {
         Box::pin(async move { execution_snapshot_row(conn, &key, number, exec_seq).await })
     });
-    let (execution_id, snapshot_json, live) = match read.await {
+    let (execution_id, snapshot_json, live, provenance) = match read.await {
         Ok(row) => row,
         Err(error) => return Err(error),
     };
@@ -1386,6 +1432,12 @@ pub(super) async fn read_issue_execution(
         };
 
     let mut output = render_execution_snapshot(project_key, number, exec_seq, &snapshot);
+    if let Some(provenance) = provenance {
+        let json = serde_json::to_string_pretty(&provenance).map_err(|error| error.to_string())?;
+        output.push_str(&format!(
+            "\n## Execution contract\n\n```json\n{json}\n```\n"
+        ));
+    }
     let census = db
         .read(|conn| {
             let execution_id = execution_id.clone();

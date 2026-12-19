@@ -104,6 +104,42 @@ pub(super) async fn is_action_node_ready_with(
                     return Ok(false);
                 }
             }
+            Some("artifact") if edge.source_handle == "submitted" => {
+                let Some(name) = node_map
+                    .get(edge.source_node_id.as_str())
+                    .and_then(|node| node.config.as_deref())
+                    .and_then(|config| serde_json::from_str::<serde_json::Value>(config).ok())
+                    .and_then(|config| config.get("name")?.as_str().map(str::to_owned))
+                else {
+                    return Ok(false);
+                };
+                let Some(producer) = all_edges.iter().find(|source| {
+                    source.target_node_id == edge.source_node_id
+                        && source.edge_type == "context"
+                        && source.source_handle == "context-out"
+                }) else {
+                    return Ok(false);
+                };
+                let Some(job) = crate::db_records::load_live_job_by_execution_node(
+                    cache,
+                    execution_id,
+                    &producer.source_node_id,
+                )
+                .await?
+                else {
+                    return Ok(false);
+                };
+                if cache
+                    .first(
+                        "SELECT 1 FROM artifacts WHERE job_id = ?1 AND output_name = ?2 LIMIT 1",
+                        params![job.id.as_str(), name.as_str()],
+                    )
+                    .await?
+                    .is_none()
+                {
+                    return Ok(false);
+                }
+            }
             Some("pr") => {
                 if !crate::ports::pr_node_port_fired_conn(
                     conn,

@@ -2,6 +2,88 @@ use super::*;
 use cairn_config::library::LibraryRoots;
 use cairn_session::agent_process::stream::TranscriptJson;
 
+pub(super) fn inject_execution_skill_pins(
+    orch: &Orchestrator,
+    job: &DbJob,
+    prompt: &mut String,
+) -> Result<(), String> {
+    let (Some(execution_id), Some(node_id)) = (&job.execution_id, &job.recipe_node_id) else {
+        return Ok(());
+    };
+    let dbs = orch.db.clone();
+    let execution_id = execution_id.clone();
+    let node_id = node_id.clone();
+    let pinned = run_db(async move {
+        use cairn_core_base::storage::{DbError, RowExt};
+        let db = cairn_core_base::routing::owning_db_for_execution(&dbs, &execution_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        db.read(move |conn| {
+            let execution_id = execution_id.clone();
+            let node_id = node_id.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT requested, resolved FROM executions WHERE id = ?1",
+                        [execution_id.as_str()],
+                    )
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok(Vec::new());
+                };
+                let provenance = cairn_db::execution_provenance::decode(
+                    row.opt_text(0)?.as_deref(),
+                    row.opt_text(1)?.as_deref(),
+                )?;
+                let Some(cairn_domain::ResolvedExecution::Declarative { skills_pinned, .. }) =
+                    provenance.map(|provenance| provenance.resolved)
+                else {
+                    return Ok(Vec::new());
+                };
+                if skills_pinned.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let snapshot = load_execution_snapshot_conn(conn, &execution_id)
+                    .await?
+                    .ok_or_else(|| {
+                        DbError::Row("Snapshot containing pinned skill content is missing".into())
+                    })?;
+                let owner = snapshot.declarative_owner().ok_or_else(|| {
+                    DbError::Row("Snapshot containing pinned skills has no execution owner".into())
+                })?;
+                if owner != node_id {
+                    return Ok(Vec::new());
+                }
+                skills_pinned
+                    .into_iter()
+                    .map(|pin| {
+                        let package =
+                            snapshot
+                                .pinned_skill_packages
+                                .get(&pin.name)
+                                .ok_or_else(|| {
+                                    DbError::Row(format!(
+                                        "Missing pinned skill '{}' at revision {}",
+                                        pin.name, pin.revision
+                                    ))
+                                })?;
+                        let body = crate::config::skills::pinned_skill_prompt(&pin, package)
+                            .map_err(DbError::Row)?;
+                        Ok((pin.name, body))
+                    })
+                    .collect::<Result<Vec<_>, DbError>>()
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    })?;
+
+    for (name, body) in pinned {
+        prompt.push_str(&format!("\n\n## Attached skill: {name}\n\n{body}"));
+    }
+    Ok(())
+}
+
 pub(super) struct AgentSnapshotData {
     pub(super) agent: Option<AgentConfig>,
 }
@@ -404,6 +486,8 @@ pub(crate) async fn prepare_thread_host(
         contribution: None,
         cut: None,
         adopted_branch: None,
+        provenance: None,
+        pinned_skill_packages: Default::default(),
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
             id: String::new(),
@@ -504,6 +588,8 @@ async fn create_host_execution(
         contribution: None,
         cut: None,
         adopted_branch: None,
+        provenance: None,
+        pinned_skill_packages: Default::default(),
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
             id: format!("host-{}", job.id),
@@ -1319,6 +1405,145 @@ mod host_snapshot_tests {
             db,
             orch,
             agents_dir,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_injects_the_original_skill_and_refuses_a_missing_or_corrupt_package() {
+        use crate::config::skills::{capture_execution_skill, pinned_skill_for_job};
+        use crate::models::{
+            ExecutionProvenance, ExecutionSettings, ExecutionSource, RecipeDefinition,
+            RecipeSnapshot, RequestedExecution, ResolvedExecution, TriggerContext, TriggerType,
+        };
+
+        let fx = fixture("execution-skill-restart.db").await;
+        let config = &fx.orch.config_dir;
+        let dir = config.join("skills/guide");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.join("references")).unwrap();
+        let body = "---\nname: Guide\ndescription: Guide for the owner\n---\n\nOriginal";
+        std::fs::write(dir.join("SKILL.md"), body).unwrap();
+        std::fs::write(dir.join("scripts/check.sh"), "printf original").unwrap();
+        std::fs::write(dir.join("references/guide.md"), "Original reference").unwrap();
+        let (pin, package) = capture_execution_skill(
+            &LibraryRoots::workspace(config),
+            "guide",
+            ExecutionSource::Preset,
+        )
+        .unwrap();
+        let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(
+            "cairnVersion: 1\nname: Report\nexecution: {deliver: report, skills: [guide]}",
+        )
+        .unwrap() else {
+            panic!("expected a preset");
+        };
+        let settings = ExecutionSettings::default()
+            .resolve(&preset.execution)
+            .unwrap();
+        let recipe = preset.compile(&settings, None).unwrap();
+        let mut snapshot = ExecutionSnapshot::new(
+            RecipeSnapshot {
+                id: "report".into(),
+                name: recipe.name,
+                description: recipe.description,
+                trigger: recipe.trigger,
+                nodes: recipe.nodes,
+                edges: recipe.edges,
+            },
+            Default::default(),
+            Default::default(),
+            TriggerContext {
+                issue_id: None,
+                project_id: "p".into(),
+                trigger_type: TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        );
+        snapshot.provenance = Some(ExecutionProvenance {
+            requested: RequestedExecution {
+                preset: Some("report".into()),
+                ..Default::default()
+            },
+            resolved: ResolvedExecution::Declarative {
+                allocator_version: "execution-contract-v1".into(),
+                features: None,
+                score: None,
+                tier: None,
+                effort: None,
+                skills_pinned: vec![pin],
+                settings: Box::new(settings),
+            },
+        });
+        snapshot
+            .pinned_skill_packages
+            .insert("guide".into(), package);
+        let owner = snapshot.declarative_owner().unwrap().to_owned();
+        let (requested, resolved) =
+            cairn_db::execution_provenance::encode(snapshot.provenance.as_ref().unwrap()).unwrap();
+        fx.db.execute(
+            "INSERT INTO executions (id, recipe_id, project_id, status, started_at, snapshot, requested, resolved)
+                VALUES ('e', 'report', 'p', 'running', 1, ?1, ?2, ?3)",
+            params![snapshot.to_json().unwrap(), requested, resolved],
+        )
+        .await
+        .unwrap();
+        fx.db.execute(
+            "INSERT INTO jobs (id, execution_id, recipe_node_id, project_id, node_name, status, uri_segment, created_at, updated_at)
+                VALUES ('owner','e',?1,'p','Builder','pending','builder',1,1)",
+            params![owner],
+        )
+        .await
+        .unwrap();
+
+        std::fs::write(dir.join("SKILL.md"), body.replace("Original", "Changed")).unwrap();
+        std::fs::write(dir.join("scripts/check.sh"), "printf changed").unwrap();
+        let search =
+            Arc::new(SearchIndex::open_or_create(fx._temp.path().join("restart-index")).unwrap());
+        let restarted = Orchestrator::builder(
+            Arc::new(DbState::new(fx.db.clone(), search)),
+            Arc::new(TestServicesBuilder::new().build()),
+            config.clone(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        let job = fx.job("owner").await;
+        let mut prompt = "Owner prompt".to_string();
+        inject_execution_skill_pins(&restarted, &job, &mut prompt).unwrap();
+        assert!(prompt.contains("Original"));
+        assert!(!prompt.contains("Changed"));
+        let (_, pinned) = pinned_skill_for_job(&fx.db, "owner", "guide")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pinned.files["scripts/check.sh"], b"printf original");
+        assert_eq!(pinned.files["references/guide.md"], b"Original reference");
+
+        for missing in [false, true] {
+            if missing {
+                snapshot.pinned_skill_packages.clear();
+            } else {
+                snapshot
+                    .pinned_skill_packages
+                    .get_mut("guide")
+                    .unwrap()
+                    .files
+                    .insert("SKILL.md".into(), b"altered".to_vec());
+            }
+            fx.db
+                .execute(
+                    "UPDATE executions SET snapshot = ?1 WHERE id = 'e'",
+                    params![snapshot.to_json().unwrap()],
+                )
+                .await
+                .unwrap();
+            let mut prompt = String::new();
+            let error = inject_execution_skill_pins(&restarted, &job, &mut prompt).unwrap_err();
+            assert!(error.contains("guide"), "{error}");
+            assert!(prompt.is_empty());
+            assert!(pinned_skill_for_job(&fx.db, "owner", "guide")
+                .await
+                .is_err());
         }
     }
 

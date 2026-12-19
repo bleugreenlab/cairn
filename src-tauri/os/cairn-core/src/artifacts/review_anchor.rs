@@ -1,4 +1,5 @@
 use crate::execution::review_rounds::{verdict_output_conn, VERDICT_TYPE};
+use crate::execution::review_verdicts::ArtifactReviewInput;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
@@ -10,6 +11,8 @@ struct Round {
     number: i64,
     anchored_round: Option<i64>,
     head: Option<String>,
+    artifact_id: Option<String>,
+    artifact_input: Option<(String, ArtifactReviewInput)>,
 }
 
 async fn load_round(db: &LocalDb, job_id: &str) -> Result<Option<Round>, String> {
@@ -20,7 +23,7 @@ async fn load_round(db: &LocalDb, job_id: &str) -> Result<Option<Round>, String>
             let mut rows = conn
                 .query(
                     "SELECT j.recipe_node_id, j.execution_id, j.branch, j.project_id,
-                        COALESCE(j.rounds_run, 1), j.review_anchor_round, j.review_anchor_head
+                        COALESCE(j.rounds_run, 1), j.review_anchor_round, j.review_anchor_head, j.review_anchor_artifact_id
                    FROM jobs j JOIN executions e ON e.id = j.execution_id
                   WHERE j.id = ?1 AND instr(e.snapshot, ?2) > 0",
                     params![job_id.as_str(), VERDICT_TYPE],
@@ -43,6 +46,9 @@ async fn load_round(db: &LocalDb, job_id: &str) -> Result<Option<Round>, String>
                 number: row.i64(4)?,
                 anchored_round: row.opt_i64(5)?,
                 head: row.opt_text(6)?,
+                artifact_id: row.opt_text(7)?,
+                artifact_input: crate::execution::review_verdicts::artifact_review_input_conn(conn, &execution, &node)
+                    .await?.map(|input| (execution, input)),
             }))
         })
     })
@@ -74,21 +80,50 @@ pub(crate) async fn at_turn_start(
     {
         return Ok(());
     }
-    let head = match super::resolve_written_at_commit(orch, db, &job_id).await {
-        Ok(head) => head,
-        Err(error) => {
-            log::warn!(
-                "Could not anchor review round {} for {job_id}: {error}",
-                round.number
-            );
-            None
+    let head = if round
+        .artifact_input
+        .as_ref()
+        .is_some_and(|(_, input)| !input.needs_head)
+    {
+        None
+    } else {
+        match super::resolve_written_at_commit(orch, db, &job_id).await {
+            Ok(head) => head,
+            Err(error) => {
+                log::warn!(
+                    "Could not anchor review round {} for {job_id}: {error}",
+                    round.number
+                );
+                None
+            }
         }
     };
+    let artifact_id = if let Some((execution, ArtifactReviewInput { producer, name, .. })) =
+        round.artifact_input
+    {
+        let job_id = job_id.clone();
+        db.read(move |conn| {
+            let (execution, producer, name, job_id) = (execution.clone(), producer.clone(), name.clone(), job_id.clone());
+            Box::pin(async move {
+                let mut rows = conn.query(
+                    "SELECT a.id
+                       FROM job_artifact_inputs i JOIN jobs j ON j.id = i.producer_job_id
+                       JOIN artifacts a ON a.job_id = j.id AND a.output_name = i.output_name AND a.version = i.version
+                      WHERE i.job_id = ?1 AND j.execution_id = ?2 AND j.recipe_node_id = ?3 AND i.output_name = ?4
+                      ORDER BY i.updated_at DESC LIMIT 1",
+                    (job_id.as_str(), execution.as_str(), producer.as_str(), name.as_str()),
+                ).await?;
+                rows.next().await?.map(|row| row.text(0)).transpose()
+            })
+        }).await.map_err(|error| error.to_string())?
+    } else {
+        None
+    };
     db.execute(
-        "UPDATE jobs SET review_anchor_round = ?1, review_anchor_head = ?2
+        "UPDATE jobs SET review_anchor_round = ?1, review_anchor_head = ?2, review_anchor_artifact_id = ?4
           WHERE id = ?3 AND COALESCE(rounds_run, 1) = ?1
             AND COALESCE(review_anchor_round, 0) < ?1",
-        params![round.number, head, job_id],
+        params![round.number, head, job_id, artifact_id],
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -97,8 +132,10 @@ pub(crate) async fn at_turn_start(
 
 #[derive(Clone)]
 pub(crate) struct VerdictWrite {
-    pub(crate) head: String,
+    pub(crate) head: Option<String>,
     previous_head: Option<String>,
+    pub(crate) artifact_id: Option<String>,
+    artifact_input: Option<(String, ArtifactReviewInput)>,
     round: i64,
 }
 
@@ -115,6 +152,22 @@ pub(crate) async fn prepare_write(
         .ok_or_else(|| {
             "Only the reviewer producing the declared verdict can write it.".to_string()
         })?;
+    let anchored_round = round.anchored_round.ok_or_else(|| {
+        "The review round has not started; the verdict was not recorded.".to_string()
+    })?;
+    if round
+        .artifact_input
+        .as_ref()
+        .is_some_and(|(_, input)| !input.needs_head)
+    {
+        return Ok(VerdictWrite {
+            head: None,
+            previous_head: round.head,
+            artifact_id: round.artifact_id,
+            artifact_input: round.artifact_input,
+            round: anchored_round,
+        });
+    }
     let branch_label = round.branch.as_deref().unwrap_or("(no branch)");
     let no_head = || {
         format!(
@@ -125,26 +178,23 @@ pub(crate) async fn prepare_write(
         .await
         .map_err(|error| format!("{} {error}", no_head()))?
         .ok_or_else(no_head)?;
-    // WHY: A peer can queue the next round mid-turn; a verdict belongs to the round that actually started.
-    let anchored_round = round.anchored_round.ok_or_else(|| {
-        "The review round has not started; the verdict was not recorded.".to_string()
-    })?;
     let (Some(project_id), Some(branch)) = (round.project_id.as_deref(), round.branch.as_deref())
     else {
         return Err("The verdict has no project branch; it was not recorded.".to_string());
     };
     let write = VerdictWrite {
-        head,
+        head: Some(head.clone()),
         previous_head: round.head,
+        artifact_id: round.artifact_id,
+        artifact_input: round.artifact_input,
         round: anchored_round,
     };
     let refusal = match write.previous_head.as_deref() {
         None => Some(format!(
             "Cairn could not record the commit this round started at. The branch is now at `{head}`; the verdict was not recorded. Review `{head}`, then write the verdict again. It will be recorded against `{head}`.",
-            head = write.head,
         )),
         Some(before) => {
-            let head = &write.head;
+            let head = &head;
             if before == head
                 || crate::execution::review_verdicts::proven_unchanged_replay(
                     db, project_id, branch, before, head,
@@ -180,16 +230,29 @@ impl VerdictWrite {
         conn: &TrackedConnection,
         job_id: &str,
     ) -> DbResult<()> {
+        if let Some((execution, ArtifactReviewInput { producer, name, .. })) = &self.artifact_input
+        {
+            let current = crate::execution::review_verdicts::current_reviewed_artifact_conn(
+                conn, execution, producer, name,
+            )
+            .await?;
+            if current.is_none() || current != self.artifact_id {
+                return Err(DbError::Row(format!(
+                    "The submitted '{name}' revision changed or was not loaded at the start of this round. Start a new review round; no verdict was recorded."
+                )));
+            }
+        }
         let changed = conn
             .execute(
                 "UPDATE jobs SET review_anchor_head = ?1
               WHERE id = ?2 AND review_anchor_head IS ?3
-                AND review_anchor_round = ?4",
+                AND review_anchor_round = ?4 AND review_anchor_artifact_id IS ?5",
                 params![
-                    self.head.as_str(),
+                    self.head.as_deref(),
                     job_id,
                     self.previous_head.as_deref(),
-                    self.round
+                    self.round,
+                    self.artifact_id.as_deref()
                 ],
             )
             .await?;

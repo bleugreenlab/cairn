@@ -216,6 +216,12 @@ pub struct TriggerContext {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinnedSkillPackage {
+    pub authority: serde_json::Map<String, serde_json::Value>,
+    pub files: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionSnapshot {
     pub recipe: RecipeSnapshot,
@@ -240,6 +246,10 @@ pub struct ExecutionSnapshot {
     pub cut: Option<UpstreamCut>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::ExecutionProvenance>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pinned_skill_packages: std::collections::BTreeMap<String, PinnedSkillPackage>,
     pub created_at: i64,
 }
 
@@ -337,8 +347,34 @@ impl ExecutionSnapshot {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             created_at: chrono::Utc::now().timestamp(),
         }
+    }
+
+    pub fn declarative_owner(&self) -> Option<&str> {
+        let provenance = self.provenance.as_ref()?;
+        if !matches!(
+            provenance.resolved,
+            crate::ResolvedExecution::Declarative { .. }
+        ) {
+            return None;
+        }
+        let trigger = self
+            .recipe
+            .nodes
+            .iter()
+            .find(|node| node.node_type == crate::RecipeNodeType::Trigger)?;
+        self.recipe
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.source_node_id == trigger.id
+                    && edge.edge_type == crate::RecipeEdgeType::Control
+                    && edge.source_handle == "control-out"
+            })
+            .map(|edge| edge.target_node_id.as_str())
     }
 
     pub fn to_json(&self) -> Result<String, String> {
@@ -357,6 +393,8 @@ mod tests {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Test Recipe".to_string(),

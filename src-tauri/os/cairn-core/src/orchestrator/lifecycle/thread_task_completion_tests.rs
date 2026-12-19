@@ -154,6 +154,8 @@ fn host_snapshot(tasks: &[Task]) -> String {
         contribution: None,
         cut: None,
         adopted_branch: None,
+        provenance: None,
+        pinned_skill_packages: Default::default(),
         continuity: Default::default(),
         branch_target: Default::default(),
         recipe: RecipeSnapshot {

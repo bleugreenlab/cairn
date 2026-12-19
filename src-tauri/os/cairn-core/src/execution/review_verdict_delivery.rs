@@ -35,14 +35,13 @@ struct Finding {
 }
 
 impl Verdict {
-    fn render(&self, reviewer: &str, name: &str, version: i64, round: i64, head: &str) -> String {
+    fn render(&self, reviewer: &str, name: &str, version: i64, round: i64, target: &str) -> String {
         let label = match self.verdict {
             VerdictKind::Approved => "approved",
             VerdictKind::ChangesRequested => "changes requested",
         };
-        let short_head = head.get(..12).unwrap_or(head);
         let mut text = format!(
-            "Review {label} at `{short_head}` (round {round}). [Verdict v{version}]({reviewer}/{name})"
+            "Review {label} {target} (round {round}). [Verdict v{version}]({reviewer}/{name})"
         );
         for finding in &self.findings {
             text.push_str(&format!("\n\n- **{}**", finding.summary));
@@ -162,11 +161,14 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
                     (SELECT id FROM runs WHERE job_id = builder.id ORDER BY created_at DESC, id DESC LIMIT 1),
                     (SELECT json_extract(e.snapshot, '$.contribution') IS NOT NULL
                        FROM executions e WHERE e.id = reviewer.execution_id),
-                    reviewer.execution_id
+                    reviewer.execution_id, payload.output_name, payload.version
              FROM artifacts a
+             LEFT JOIN artifacts payload ON payload.id = a.reviewed_artifact_id
              JOIN jobs reviewer ON reviewer.id = a.job_id
              JOIN jobs builder ON builder.id = reviewer.parent_job_id
-                AND builder.execution_id = reviewer.execution_id AND builder.branch = reviewer.branch
+                AND builder.execution_id = reviewer.execution_id
+                AND (builder.branch = reviewer.branch
+                     OR (payload.job_id = builder.id AND builder.branch IS reviewer.branch))
              WHERE a.id = ?1 AND a.artifact_type = ?2",
             params![artifact_id, super::review_rounds::VERDICT_TYPE],
         )
@@ -179,7 +181,10 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
 
     let verdict: Verdict = serde_json::from_str(&row.text(0)?)
         .map_err(|error| DbError::Row(format!("Invalid stored review verdict: {error}")))?;
-    let head = row.text(1)?;
+    let target = match row.opt_text(1)? {
+        Some(head) => format!("at `{}`", head.get(..12).unwrap_or(&head)),
+        None => format!("on `{}` revision {}", row.text(13)?, row.i64(14)?),
+    };
     let name = row.text(2)?;
     let version = row.i64(3)?;
     let created_at = row.i64(4)?;
@@ -194,7 +199,7 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
 
     let reviewer_uri = node_uri(conn, &reviewer).await?;
     let builder_uri = node_uri(conn, &builder).await?;
-    let content = verdict.render(&reviewer_uri, &name, version, round, &head);
+    let content = verdict.render(&reviewer_uri, &name, version, round, &target);
     let approved = matches!(verdict.verdict, VerdictKind::Approved);
     // An approval in an execution stewarding an upstream PR is what lets the
     // builder file its `update`, so it wakes the builder like findings do.

@@ -269,10 +269,11 @@ mod tests {
     const ISSUE: &str = "issue-pr-node";
 
     fn build_snapshot() -> String {
-        let recipe =
-            RecipeFile::from_yaml(include_str!("../../../../packs/core/recipes/build.yaml"))
-                .unwrap()
-                .into_recipe(Some("default".into()), None);
+        let recipe = RecipeFile::from_yaml(include_str!(
+            "../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"
+        ))
+        .unwrap()
+        .into_recipe(Some("default".into()), None);
         ExecutionSnapshot::new(
             RecipeSnapshot {
                 id: recipe.id,

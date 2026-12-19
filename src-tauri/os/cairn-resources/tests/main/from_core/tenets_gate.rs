@@ -40,7 +40,7 @@ async fn env(name: &str) -> Env {
     std::fs::create_dir_all(project_dir.join(".cairn/agents")).unwrap();
     std::fs::write(
         config_dir.join("recipes/chore.yaml"),
-        include_str!("../../../../../packs/core/recipes/chore.yaml"),
+        include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"),
     )
     .unwrap();
     std::fs::write(

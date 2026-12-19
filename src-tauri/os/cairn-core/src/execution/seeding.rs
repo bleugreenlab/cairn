@@ -379,7 +379,8 @@ mod tests {
         }
     }
 
-    const BUILD_YAML: &str = include_str!("../../../../packs/core/recipes/build.yaml");
+    const BUILD_YAML: &str =
+        include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
     const WRITTEN: &str = "1caebad4b6e8f2ef02c8d03a9105b8b4a1db157f";
 
     /// The bundled `build` recipe as one fixed snapshot, so two databases
@@ -393,6 +394,8 @@ mod tests {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {

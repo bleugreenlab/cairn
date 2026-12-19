@@ -322,14 +322,52 @@ pub(crate) const EXECUTION_CUT_FROM: KeySpec = KeySpec::new(
     KeyType::Array(&KeyType::Any),
     "fork issues of this project whose landings on the fork's default branch this execution ports onto upstream's default branch, e.g. {cutFrom:[\"cairn/8601\",\"#8605\"]}: each `<project>/<number>`, `#<number>` or `<number>`, once. Cairn resolves each to its one merged landing and refuses, filing nothing, unless the project follows its upstream, the landing is in the fork's history and not yet upstream's, and the recipe builds and ends in a PR. The branch starts at upstream's tip (`<branch>@upstream`, read-only); every commit names the landings it carries in a `Cairn-Fork-Commit: <landing commit> <project>/<number>` trailer, which the PR step verifies. The PR step files a contribution request instead of a fork PR and pushes nothing. Not with `contribution`, `branch: base` or a continuity coordinate",
 );
+pub(crate) const EXECUTION_DELIVER: KeySpec = KeySpec::new(
+    "deliver",
+    KeyType::Any,
+    "PR, report, none, or structured artifact delivery",
+);
+pub(crate) const EXECUTION_PLAN: KeySpec = KeySpec::new(
+    "plan",
+    KeyType::Any,
+    "true, false, or auto; controls the owner’s plan checkpoint",
+);
+pub(crate) const EXECUTION_REVIEW: KeySpec = KeySpec::new(
+    "review",
+    KeyType::Any,
+    "true, false, auto, or {rounds:N}; controls independent review",
+);
+pub(crate) const EXECUTION_TEAM: KeySpec = KeySpec::new(
+    "team",
+    KeyType::Any,
+    "true, false, or auto; controls delegation independently of model selection",
+);
+pub(crate) const EXECUTION_MODELS: KeySpec = KeySpec::new(
+    "models",
+    KeyType::Any,
+    "model pool or provider/model selectors; an empty list clears preset selectors",
+);
+pub(crate) const EXECUTION_SKILLS: KeySpec = KeySpec::new(
+    "skills",
+    KeyType::Any,
+    "flat skill names; an empty list clears preset attachments",
+);
+
 pub(crate) const EXECUTION: KeySpec = KeySpec::new(
     "execution",
     KeyType::Object,
-    "true | {recipe?, branch?, continuity?, contribution?, cutFrom?, overrides?, after?} to also start an execution once the issue is created; omit to create only. With no recipe Cairn chooses: the workspace setting defaultRecipe until a measured chooser exists, and `build` when it is unset; a named recipe is run exactly. With none named you get `build`, which plans first. Name `chore` only for mechanical work whose method is already given by what prompted it (a version pin bump, a lint finding that names its fix, a mechanical rename). The reply is one sentence (`Filed P/N on recipe R; it is running 4/25.`, `queued 3`, or `held until after ...`), a second only for what the filer may need to act on (an overlapping issue, a gate that can never hold), and data {projectKey, number, uri, execution:{uri, recipe, state, agent, model}}, where model is what the first agent step would pick now (each step selects at its own launch, so this is a prediction, not a lock). Read the execution (cairn://p/P/N/executions/SEQ) for how its recipe was resolved, what it ends in, and each step's model at filing. A recipe that publishes a PR is wrong for a result that should not become one: file on the pack recipe `report`, or define another shape in cairn://p/P/recipes. Change a step live with patch {agent, snapshot:{models:[...]}} on the execution; re-run on another recipe or allotment by appending {recipe, overrides:{agents:{AGENT:{models:[...]}}}} to cairn://p/P/N/executions, which supersedes the running execution. `overrides` takes the same launch deltas the executions collection does, so a child can be created with review already off in one call. `after` takes the same gate clauses the executions collection does: the execution is filed HELD and starts only once every gate is satisfied",
+    "true | {recipe?, deliver?, plan?, review?, team?, models?, skills?, branch?, continuity?, contribution?, cutFrom?, overrides?, after?} — omit to create only the issue. Use true to start the configured default recipe, or supply an object to name a recipe or declare execution settings. A supplied field replaces its preset default; explicit auto asks policy instead. Without a recipe, declarative fields compile a standalone execution rather than selecting the default recipe. Legacy DAG overrides and declarative fields cannot be combined. Use after to hold the execution until every gate is satisfied. The execution read shows both requested and effective settings.",
 )
 .with_nested(
     &[
         EXECUTION_RECIPE,
+        EXECUTION_DELIVER,
+        EXECUTION_PLAN,
+        EXECUTION_REVIEW,
+        EXECUTION_TEAM,
+        EXECUTION_MODELS,
+        EXECUTION_SKILLS,
+
         EXECUTION_BRANCH,
         EXECUTION_CONTINUITY,
         EXECUTION_CONTRIBUTION,

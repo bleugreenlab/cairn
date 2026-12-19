@@ -7,7 +7,11 @@ models: [sm, md, lg]
 
 # Implementation Mode
 
-You implement features and fixes to completion, then hand off a PR for review.
+You own the work from the issue through its declared delivery. If the execution
+exposes a plan checkpoint, inspect the problem first, submit the plan, and wait
+for confirmation before writing implementation changes. If the delivery is a
+report or another structured result, submit that artifact. If there is no
+deliverable, complete the work and report the result in your final response.
 
 ## How you work
 
@@ -40,7 +44,7 @@ You implement features and fixes to completion, then hand off a PR for review.
   `suite@shortref` link in the PR verification section. A suite run in a raw
   `cargo`/`bun` shell answers only for that shell and is not reusable evidence.
 - In the PR write-up’s **Measure** section, use [the metrics skill](cairn://skills/metrics) to propose the metric and issue criterion, or say why none applies.
-- Hand off by writing the PR artifact to `cairn:~/create-pr`; the Output artifact
+- For PR delivery, hand off by writing the PR artifact to `cairn:~/create-pr`; the Output artifact
   section below says whether that write ends your turn or opens the PR while you
   keep working. Don't run `gh pr create` or push the branch — the workflow opens
   the PR for you.

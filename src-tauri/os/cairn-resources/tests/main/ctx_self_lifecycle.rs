@@ -519,3 +519,142 @@ async fn a_report_waits_on_review_in_its_seat_and_done_hands_the_seat_on() {
     );
     assert!(after.runs("exec-2"), "the next entry takes the freed seat");
 }
+
+#[tokio::test]
+async fn branchless_report_confirmation_requires_the_current_reviews_verdict() {
+    use cairn_core::internal::execution::checkpoints::{
+        confirm_gated_artifact_as, ConfirmTarget, Confirmed, Confirmer,
+    };
+    use cairn_core::models::{ExecutionSettings, RecipeDefinition};
+
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    seed(&db).await;
+    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(
+        "cairnVersion: 1\nname: Report\nexecution: {deliver: report, review: true}",
+    )
+    .unwrap() else {
+        panic!("expected an execution preset");
+    };
+    let settings = ExecutionSettings::default()
+        .resolve(&preset.execution)
+        .unwrap();
+    let recipe = preset.compile(&settings, None).unwrap();
+    let node = |name| {
+        recipe
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let (owner, review) = (node("Builder"), node("Review"));
+    let snapshot = ExecutionSnapshot::new(
+        RecipeSnapshot {
+            id: "report".into(),
+            name: recipe.name,
+            description: recipe.description,
+            trigger: recipe.trigger,
+            nodes: recipe.nodes,
+            edges: recipe.edges,
+        },
+        HashMap::new(),
+        HashMap::new(),
+        TriggerContext {
+            issue_id: Some("i-1".into()),
+            project_id: "p-1".into(),
+            trigger_type: TriggerType::Manual,
+            event_payload: None,
+            initiated_via: None,
+        },
+    );
+    db.execute(
+        "UPDATE executions SET recipe_id = 'report', snapshot = ?1 WHERE id = 'exec-1'",
+        params![snapshot.to_json().unwrap()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET recipe_node_id = ?1 WHERE id = 'job-worker'",
+        params![owner],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO jobs (id, execution_id, recipe_node_id, parent_job_id, issue_id, project_id,
+                           status, uri_segment, node_name, rounds_run, review_anchor_round, created_at, updated_at)
+             VALUES ('job-review','exec-1',?1,'job-worker','i-1','p-1','running','review','Review',1,1,1,1)",
+        params![review],
+    )
+    .await
+    .unwrap();
+    db.execute_script(
+        r#"INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
+             VALUES ('report-v1','job-worker','report',0,'{"title":"Report","body":"first"}',1,'report',1,1),
+                    ('report-v2','job-worker','report',0,'{"title":"Report","body":"revised"}',2,'report',2,2);
+           UPDATE jobs SET review_anchor_artifact_id = 'report-v1' WHERE id = 'job-review';"#,
+    )
+    .await
+    .unwrap();
+
+    let orch = orchestrator(&temp, db.clone());
+    let operator = Confirmer::Operator(cairn_common::identity::PrincipalRef::Machine {
+        device_id: "desk".into(),
+    });
+    let confirm = || {
+        confirm_gated_artifact_as(
+            &orch,
+            "job-worker",
+            &operator,
+            ConfirmTarget {
+                artifact_id: Some("report-v2".into()),
+                ..Default::default()
+            },
+        )
+    };
+    let review = || {
+        cairn_core::artifacts::writes::store_artifact(
+            &orch,
+            "job-review",
+            "review-verdict",
+            "verdict",
+            json!({"verdict": "approved"}).to_string(),
+            true,
+            false,
+            Some("job-review"),
+        )
+    };
+    let refused = confirm()
+        .await
+        .expect_err("unreviewed report is refused")
+        .to_string();
+    assert!(
+        refused.contains("has not approved this revision"),
+        "{refused}"
+    );
+    let stale = review().await.err().expect("stale review is refused");
+    assert!(stale.contains("revision changed"), "{stale}");
+
+    db.execute(
+        "UPDATE jobs SET rounds_run = 2, review_anchor_round = 2, review_anchor_artifact_id = 'report-v2' WHERE id = 'job-review'",
+        (),
+    )
+    .await
+    .unwrap();
+    let verdict = review()
+        .await
+        .expect("artifact-only review needs no branch");
+    let reviewed: Option<String> = db
+        .query_opt_text(
+            "SELECT reviewed_artifact_id FROM artifacts WHERE id = ?1",
+            params![verdict.artifact_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(reviewed.as_deref(), Some("report-v2"));
+    assert!(matches!(
+        confirm().await.unwrap(),
+        Confirmed::Now { version: 2 }
+    ));
+}

@@ -109,6 +109,20 @@ async fn count(fx: &MergeFixture, sql: &str) -> i64 {
 }
 
 async fn sync(fx: &MergeFixture) {
+    use cairn_config::library::{test_support, LibraryKind};
+
+    test_support::write_item(
+        &fx.orch.config_dir,
+        LibraryKind::Recipe,
+        "chore",
+        include_str!("../../../../../../packs/core/recipes/chore.yaml"),
+    );
+    test_support::write_item(
+        &fx.orch.config_dir,
+        LibraryKind::Agent,
+        "build",
+        include_str!("../../../../../../packs/core/agents/build.md"),
+    );
     settled(fx).await;
     upstream_merge::attempt(&fx.orch, &fx.orch.db.local, PROJECT)
         .await

@@ -4044,6 +4044,13 @@ async fn agent_resource_delete_cannot_expose_a_wider_fence() {
 #[tokio::test]
 async fn executions_append_refuses_a_malformed_override_before_starting() {
     let orch = seeded_orch().await;
+    let recipes = orch.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes).unwrap();
+    std::fs::write(
+        recipes.join("build.yaml"),
+        include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
+    )
+    .unwrap();
     let (_, number) = seed_issue(&orch).await;
     let target = format!("cairn://p/cairn/{number}/executions");
 
@@ -4066,8 +4073,6 @@ async fn executions_append_refuses_a_malformed_override_before_starting() {
     .await
     .unwrap_err();
 
-    // A well-formed delta gets past the door; the recipe itself is resolved by
-    // the start, which a preview deliberately does not perform.
     preview(&orch, &append(serde_json::json!({"without": ["review"]})))
         .await
         .unwrap();

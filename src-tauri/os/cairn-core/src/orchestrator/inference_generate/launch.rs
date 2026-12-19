@@ -353,7 +353,12 @@ pub async fn launch(
         &detected,
         reported,
     )?;
-    let snapshot = crate::execution::recipe::snapshot_for_launch(orch, project_id, RECIPE).await?;
+    let (recipe, mut snapshot) = crate::execution::recipe::snapshot_for_system_launch(
+        orch,
+        project_id,
+        crate::execution::recipe::SystemRecipe::InferenceGenerate,
+    )
+    .await?;
     let agent = sole_agent(&snapshot)?;
     if let Some(refusal) = predicted_refusal(orch, project_id, &snapshot, &agent.id) {
         return Err(refusal);
@@ -376,23 +381,19 @@ pub async fn launch(
     .map_err(|error| error.to_string())?;
     let (title, description) = filing(model, &pool_key);
     let prompt = launch_prompt(&id, model, &pool_key, target.as_ref(), build);
-    let mut agents = snapshot.agents.clone();
     let agent_id = agent
         .agent_config
         .as_ref()
-        .and_then(|config| config.agent_config_id.as_ref())
+        .and_then(|config| config.agent_config_id.clone())
         .ok_or("generation agent has no config id")?;
-    let agent_snapshot = agents
-        .get_mut(agent_id)
+    let agent_snapshot = snapshot
+        .agents
+        .get_mut(&agent_id)
         .ok_or("generation agent has no snapshot")?;
     agent_snapshot.prompt.push_str(&format!("\n\n{prompt}"));
     // WHY: Snapshot refresh would otherwise overwrite the generation-specific prompt.
     agent_snapshot.edited_keys.insert("prompt".to_string());
-    let customization =
-        crate::models::LaunchCustomization::Snapshot(crate::models::SnapshotOverrides {
-            recipe: Some(snapshot.recipe.clone()),
-            agents: Some(agents),
-        });
+    let customization = crate::models::LaunchCustomization::Prepared(Box::new((recipe, snapshot)));
     let issue = crate::issues::mutations::create_issue_in_project(
         orch,
         &project_key,
@@ -478,11 +479,10 @@ pub async fn launch(
         ));
     }
 
-    let started = crate::execution::recipe::start_recipe_execution_and_advance_as(
+    let started = crate::execution::recipe::start_inference_generate_execution(
         orch,
         execution_id.clone(),
         &issue.issue_id,
-        Some(RECIPE),
         Some(customization),
         project_id,
         None,
@@ -1042,7 +1042,9 @@ mod tests {
     use super::super::insert_generation;
     use super::*;
 
-    const SHIPPED: &str = include_str!("../../../../../packs/core/recipes/inference-generate.yaml");
+    const SHIPPED: &str = include_str!(
+        "../../../../cairn-domain/tests/fixtures/legacy-recipes/inference-generate.yaml"
+    );
 
     fn shipped_snapshot() -> ExecutionSnapshot {
         let recipe = crate::models::RecipeFile::from_yaml(SHIPPED)
@@ -1052,6 +1054,8 @@ mod tests {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             branch_target: Default::default(),
             continuity: Default::default(),
             recipe: crate::models::RecipeSnapshot {

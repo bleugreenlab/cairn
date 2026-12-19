@@ -476,13 +476,13 @@ async fn resolve_script_spec(
         cairn_uri::removed_executor_verb_refusal(target)
             .unwrap_or_else(|| format!("Invalid run target URI: {target}"))
     })?;
-    let script_path = skills_resources::resolve_skill_script_path(orch, request, &resource).await?;
+    let (name, content) = skills_resources::resolve_skill_script(orch, request, &resource).await?;
     let user_args = item
         .payload
         .as_ref()
         .map(|payload| payload.args.as_slice())
         .unwrap_or_default();
-    stage_skill_script(&script_path, user_args, item.timeout)
+    stage_skill_script(&name, content, user_args, item.timeout)
 }
 
 const STAGED_SCRIPT_LAUNCHER: &str = r#"name=$1 split=$2
@@ -507,25 +507,11 @@ if [ "$i" -eq "$split" ]; then set -- "$@" "$script"; fi
 "#;
 
 fn stage_skill_script(
-    script_path: &std::path::Path,
+    name: &str,
+    content: String,
     user_args: &[String],
     timeout: Option<u32>,
 ) -> Result<RunSpec, String> {
-    let content = std::fs::read_to_string(script_path).map_err(|error| {
-        format!(
-            "Failed to read skill script '{}': {error}",
-            script_path.display()
-        )
-    })?;
-    let name = script_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            format!(
-                "Skill script '{}' has no usable file name",
-                script_path.display()
-            )
-        })?;
     let (interpreter, interpreter_args) = resolve_interpreter(name, &content)?;
     let mut args = vec![
         "-c".to_string(),
@@ -641,7 +627,12 @@ mod tests {
         std::fs::write(&script, content).unwrap();
         let user_args = vec!["first".to_string(), "two words".to_string()];
 
-        let (program, args, stdin) = match stage_skill_script(&script, &user_args, None) {
+        let (program, args, stdin) = match stage_skill_script(
+            "probe.sh",
+            std::fs::read_to_string(&script).unwrap(),
+            &user_args,
+            None,
+        ) {
             Ok(RunSpec::Script {
                 program,
                 args,

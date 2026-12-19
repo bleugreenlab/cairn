@@ -5,6 +5,19 @@ pub(super) fn load_launch_agent_config(
     orch: &Orchestrator,
     job: &mut DbJob,
 ) -> Result<Option<AgentConfig>, String> {
+    let mut agent = load_launch_agent_definition(orch, job)?;
+    if job.parent_job_id.is_none() {
+        if let Some(ref mut agent) = agent {
+            super::snapshots::inject_execution_skill_pins(orch, job, &mut agent.prompt)?;
+        }
+    }
+    Ok(agent)
+}
+
+fn load_launch_agent_definition(
+    orch: &Orchestrator,
+    job: &mut DbJob,
+) -> Result<Option<AgentConfig>, String> {
     if crate::threads::owner_of_job(job) != crate::threads::JobOwner::Thread {
         return load_agent_config(orch, job);
     }

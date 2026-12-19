@@ -163,7 +163,7 @@ pub(super) async fn dispatch(
                             description,
                             labels.as_deref(),
                             parent.as_deref(),
-                            spec.recipe.as_deref(),
+                            spec,
                         )
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
@@ -218,7 +218,7 @@ pub(super) async fn dispatch(
                                     orch,
                                     &resolved.project_id,
                                     &resolution.recipe,
-                                    spec.overrides.as_ref(),
+                                    spec.launch_customization(),
                                     spec.branch_target,
                                     spec.continuity.clone(),
                                     Some(cairn_core::upstream_contributions::UpstreamKind::Cut),
@@ -1286,9 +1286,18 @@ fn parse_create_execution_spec(
     if let Some(refusal) = unknown_execution_keys_refusal(obj) {
         return Err(build_failure(index, item, refusal));
     }
+    let recipe = str_field("recipe")?;
+    let contract = super::executions::parse_execution_contract(
+        index,
+        item,
+        Some(value),
+        "payload.execution",
+        recipe.as_deref(),
+    )?;
     Ok(Some(issues::CreateExecutionSpec {
+        contract,
         principal: None,
-        recipe: str_field("recipe")?,
+        recipe,
         branch_target: str_field("branch")?
             .map(|raw| {
                 raw.parse().map_err(|error| {

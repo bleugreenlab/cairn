@@ -181,6 +181,21 @@ pub struct RecipeResolution {
 }
 
 impl RecipeResolution {
+    pub(crate) fn declarative() -> Self {
+        Self {
+            recipe: "declarative".into(),
+            source: RecipeSource::Named,
+            reason: "The filer supplied execution settings without a preset".into(),
+            measured_by: "execution-contract-v1".into(),
+            confidence: None,
+            abstain_reason: None,
+            chooser: None,
+            candidates: Vec::new(),
+            candidates_hash: candidates_hash(&[]),
+            former_name: None,
+        }
+    }
+
     /// The reply's opening line when a former name was carried to its current
     /// recipe; `None` otherwise.
     pub fn renamed_line(&self) -> Option<String> {

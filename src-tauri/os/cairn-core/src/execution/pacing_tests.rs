@@ -45,9 +45,10 @@ fn pruned(mut snapshot: ExecutionSnapshot) -> ExecutionSnapshot {
     snapshot
 }
 
-const REPORT: &str = include_str!("../../../../packs/core/recipes/report.yaml");
-const BUILD: &str = include_str!("../../../../packs/core/recipes/build.yaml");
-const CHORE: &str = include_str!("../../../../packs/core/recipes/chore.yaml");
+const REPORT: &str =
+    include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml");
+const BUILD: &str = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
+const CHORE: &str = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
 
 /// Shape, not name, decides: the bundled report qualifies, and so does any
 /// recipe of the same shape under other names.

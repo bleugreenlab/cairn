@@ -15,6 +15,22 @@ mod doors {
         env
     }
 
+    async fn preset_env(name: &str) -> Env {
+        let env = env(name).await;
+        let recipes = env._temp.path().join("config/recipes");
+        std::fs::write(
+            recipes.join("build.yaml"),
+            include_str!("../../../../../packs/core/recipes/build.yaml"),
+        )
+        .unwrap();
+        std::fs::write(
+            recipes.join("chore.yaml"),
+            include_str!("../../../../../packs/core/recipes/chore.yaml"),
+        )
+        .unwrap();
+        env
+    }
+
     async fn write(env: &Env, target: &str, mode: &str, payload: Value) -> Value {
         write_as(env, "run-coord", target, mode, payload).await
     }
@@ -60,6 +76,163 @@ mod doors {
 
     async fn text(env: &Env, sql: &str) -> String {
         env.db.query_opt_text(sql, ()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn declarative_append_routes_freeze_provenance_and_reject_missing_skills_before_filing() {
+        let env = env("execution-contract-append.db").await;
+        let config = &env.orch.config_dir;
+        std::fs::write(
+            config.join("recipes/queue-fix.yaml"),
+            "cairnVersion: 1\nname: Workspace repair\nexecution: {deliver: none}",
+        )
+        .unwrap();
+        let refused = failure(
+            &write(
+                &env,
+                "cairn://p/prj/issues",
+                "append",
+                json!({"title":"Unauthorized repair","execution":{"recipe":"queue-fix"}}),
+            )
+            .await,
+        );
+        assert!(refused.contains("system recipe"), "{refused}");
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM issues WHERE title = 'Unauthorized repair'"
+            )
+            .await,
+            0
+        );
+        let skill = config.join("skills/local-notes");
+        std::fs::create_dir_all(skill.join("references")).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: Local Notes\ndescription: Shared context\n---\n\nOriginal prompt",
+        )
+        .unwrap();
+        std::fs::write(skill.join("references/memo.md"), "original memo").unwrap();
+        let preset = config.join("recipes/pin-report.yaml");
+        std::fs::write(
+            &preset,
+            "cairnVersion: 1\nname: Pin report\nexecution: {deliver: report, plan: true, skills: [local-notes]}",
+        )
+        .unwrap();
+        let gate =
+            json!([{"fact":"issue_resolution","issue":"cairn://p/prj/1","resolution":"merged"}]);
+        summary(
+            &write(
+                &env,
+                "cairn://p/prj/issues",
+                "append",
+                json!({
+                    "title": "Pinned report",
+                    "execution": {"recipe":"pin-report","plan":"auto","after":gate}
+                }),
+            )
+            .await,
+        );
+        summary(
+            &write(
+                &env,
+                "cairn://p/prj/4/executions",
+                "append",
+                json!({"deliver":"none","plan":false,"skills":[],"after":gate}),
+            )
+            .await,
+        );
+        std::fs::write(
+            &preset,
+            "cairnVersion: 1\nname: Edited\nexecution: {deliver: none}",
+        )
+        .unwrap();
+        std::fs::write(skill.join("references/memo.md"), "new memo").unwrap();
+        let snapshot = text(
+            &env,
+            "SELECT e.snapshot FROM executions e JOIN issues i ON i.id = e.issue_id WHERE i.number = 100",
+        )
+        .await;
+        let snapshot: cairn_core::models::ExecutionSnapshot =
+            serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(
+            snapshot.pinned_skill_packages["local-notes"].files["references/memo.md"],
+            b"original memo"
+        );
+        let record = snapshot.provenance.unwrap();
+        assert_eq!(
+            serde_json::to_value(&record.requested).unwrap(),
+            json!({"preset":"pin-report","plan":"auto"})
+        );
+        let resolved = serde_json::to_value(&record.resolved).unwrap();
+        assert_eq!(
+            resolved["source"],
+            json!({"deliver":"preset","plan":"auto_policy","review":"auto_policy","team":"auto_policy","models":"auto_policy","skills":"preset"})
+        );
+        assert_eq!(
+            resolved["skills_pinned"][0]["uri"],
+            "cairn://skills/local-notes"
+        );
+        assert_eq!(resolved["skills_pinned"][0]["source"], "preset");
+        let rendered = crate::callback_fixtures::read_resource_as_run(
+            &env.orch,
+            "cairn://p/prj/100/executions/1",
+            Some("run-coord"),
+        )
+        .await;
+        assert!(rendered.contains("Execution contract"), "{rendered}");
+        assert!(rendered.contains("auto_policy"), "{rendered}");
+        assert!(
+            rendered.contains(resolved["skills_pinned"][0]["revision"].as_str().unwrap()),
+            "{rendered}"
+        );
+        assert_eq!(
+            text(
+                &env,
+                "SELECT json_extract(requested, '$.deliver') FROM executions WHERE issue_id = 'i4'"
+            )
+            .await,
+            "none"
+        );
+        let malformed = failure(
+            &write(
+                &env,
+                "cairn://p/prj/issues",
+                "append",
+                json!({
+                    "title": "Invalid delivery schema",
+                    "execution": {"deliver": {"artifact": "memo", "schema": {"type": 42}}}
+                }),
+            )
+            .await,
+        );
+        assert!(malformed.contains("Invalid delivery schema"), "{malformed}");
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM issues WHERE title = 'Invalid delivery schema'"
+            )
+            .await,
+            0
+        );
+        let refused = failure(
+            &write(
+                &env,
+                "cairn://p/prj/issues",
+                "append",
+                json!({"title":"Must roll back","execution":{"skills":["missing-skill"]}}),
+            )
+            .await,
+        );
+        assert!(refused.contains("missing-skill"), "{refused}");
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM issues WHERE title = 'Must roll back'"
+            )
+            .await,
+            0
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -196,12 +369,7 @@ mod doors {
             "cairn://p/prj/100/executions/1",
         )
         .await;
-        assert!(
-            read.contains(
-                "publishes a PR · for a result with no PR, file on the pack recipe `report`"
-            ),
-            "{read}"
-        );
+        assert!(read.contains("name: Chore (chore)"), "{read}");
         assert!(read.contains("\nBuilder at filing: "), "{read}");
         assert_eq!(
             text(
@@ -219,7 +387,7 @@ mod doors {
         let config = &env._temp.path().join("config");
         std::fs::write(
             config.join("recipes/report.yaml"),
-            include_str!("../../../../../packs/core/recipes/report.yaml"),
+            include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml"),
         )
         .unwrap();
         std::fs::write(
@@ -326,7 +494,7 @@ mod doors {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unnamed_or_build_filing_plans_first_and_chore_does_not() {
-        let env = env("resolution-unset.db").await;
+        let env = preset_env("resolution-unset.db").await;
         for (number, execution) in [
             (100, json!(true)),
             (101, json!({ "recipe": "build" })),
@@ -346,8 +514,8 @@ mod doors {
                 "{filed}"
             );
         }
-        assert_eq!(agent_steps(&env, 100).await, "planner > build > pr-review");
-        assert_eq!(agent_steps(&env, 101).await, "planner > build > pr-review");
+        assert_eq!(agent_steps(&env, 100).await, "build > pr-review");
+        assert_eq!(agent_steps(&env, 101).await, "build > pr-review");
         assert_eq!(agent_steps(&env, 102).await, "build");
         assert_eq!(
             text(
@@ -383,11 +551,16 @@ mod doors {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn filing_build_without_pr_releases_review_on_builder_completion() {
+    async fn legacy_build_without_pr_releases_review_on_builder_completion() {
         use cairn_core::models::{RecipeEdgeType, RecipeNodeType, PUBLISH_HANDLE};
         use cairn_workflow::advancement::{is_action_node_ready, load_execution_snapshot};
 
         let env = env("resolution-without-pr.db").await;
+        std::fs::write(
+            env._temp.path().join("config/recipes/legacy-build.yaml"),
+            include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
+        )
+        .unwrap();
         let filed = summary(
             &write(
                 &env,
@@ -395,7 +568,7 @@ mod doors {
                 "append",
                 json!({
                     "title": "Review without publishing",
-                    "execution": { "recipe": "build", "overrides": { "without": ["pr"] } }
+                    "execution": { "recipe": "legacy-build", "overrides": { "without": ["pr"] } }
                 }),
             )
             .await,
@@ -481,7 +654,7 @@ mod doors {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_former_recipe_name_is_carried_to_build_and_said() {
-        let env = env("resolution-former.db").await;
+        let env = preset_env("resolution-former.db").await;
         for (number, name) in [(100, "planbuild"), (101, "PlanBuild")] {
             let filed = summary(
                 &write(
@@ -502,10 +675,7 @@ mod doors {
                 filed.contains(&format!("\nFiled prj/{number} on recipe build; ")),
                 "{filed}"
             );
-            assert_eq!(
-                agent_steps(&env, number).await,
-                "planner > build > pr-review"
-            );
+            assert_eq!(agent_steps(&env, number).await, "build > pr-review");
         }
         assert_eq!(
             text(
@@ -536,11 +706,11 @@ mod doors {
             ),
             "{filed}"
         );
-        assert_eq!(agent_steps(&env, 102).await, "planner > build > pr-review");
+        assert_eq!(agent_steps(&env, 102).await, "build > pr-review");
 
         std::fs::write(
             env._temp.path().join("config/recipes/planbuild.yaml"),
-            include_str!("../../../../../packs/core/recipes/chore.yaml"),
+            include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"),
         )
         .unwrap();
         let filed = summary(
@@ -557,21 +727,58 @@ mod doors {
             "{filed}"
         );
         assert_eq!(agent_steps(&env, 103).await, "build");
+
+        use cairn_config::library::{test_support, LibraryKind};
+
+        let config = &env.orch.config_dir;
+        test_support::install_pack_lock(config, "core", &[]);
+        let core = test_support::pack_root(config, "core");
+        test_support::write_item(
+            &core,
+            LibraryKind::Recipe,
+            "setup",
+            include_str!("../../../../../packs/core/recipes/setup.yaml"),
+        );
+        test_support::write_item(
+            &core,
+            LibraryKind::Agent,
+            "cairn-setup",
+            "---\nname: Cairn Setup\ndescription: Configure the project\nmodels: [md]\n---\nConfigure the project.\n",
+        );
+        let setup = summary(
+            &write(
+                &env,
+                "cairn://p/prj/issues",
+                "append",
+                json!({"title": "Set up project", "execution": {"recipe": "setup"}}),
+            )
+            .await,
+        );
+        assert!(
+            setup.starts_with("Filed prj/104 on recipe setup; "),
+            "{setup}"
+        );
+        assert_eq!(agent_steps(&env, 104).await, "cairn-setup");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_append_without_a_recipe_resolves_the_same_way() {
-        let env = env("resolution-append.db").await;
+        let env = preset_env("resolution-append.db").await;
         summary(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
-        assert_eq!(agent_steps(&env, 1).await, "planner > build > pr-review");
+        assert_eq!(agent_steps(&env, 1).await, "build > pr-review");
 
         let first = text(&env, "SELECT execution_id FROM recipe_resolutions").await;
+        std::fs::write(
+            env._temp.path().join("config/recipes/legacy-chore.yaml"),
+            include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"),
+        )
+        .unwrap();
         summary(
             &write(
                 &env,
                 "cairn://p/prj/1/executions",
                 "append",
-                json!({ "recipe": "chore", "overrides": { "agents": { "build": { "models": ["lg"] } } } }),
+                json!({ "recipe": "legacy-chore", "overrides": { "agents": { "build": { "models": ["lg"] } } } }),
             )
             .await,
         );
@@ -583,6 +790,24 @@ mod doors {
             )
             .await,
             format!("{first} {{\"agents\":{{\"build\":{{\"models\":[\"lg\"]}}}}}}")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declarative_preset_refuses_graph_edits() {
+        let env = preset_env("resolution-edited-preset.db").await;
+        let error = failure(
+            &write(
+                &env,
+                "cairn://p/prj/1/executions",
+                "append",
+                json!({"recipe": "build", "overrides": {"without": ["pr"]}}),
+            )
+            .await,
+        );
+        assert!(
+            error.contains("Graph overrides cannot edit a declarative execution preset"),
+            "{error}"
         );
     }
 

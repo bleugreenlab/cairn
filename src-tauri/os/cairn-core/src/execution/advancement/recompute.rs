@@ -139,6 +139,8 @@ mod artifact_present_tests {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -191,6 +193,8 @@ mod artifact_present_tests {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -224,6 +228,8 @@ mod artifact_present_tests {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -296,11 +302,11 @@ mod artifact_present_tests {
         let shipping: &[(&str, &str)] = &[
             (
                 "build",
-                include_str!("../../../../../packs/core/recipes/build.yaml"),
+                include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml"),
             ),
             (
                 "chore",
-                include_str!("../../../../../packs/core/recipes/chore.yaml"),
+                include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml"),
             ),
             (
                 "coordinator",
@@ -312,11 +318,11 @@ mod artifact_present_tests {
             ),
             (
                 "setup",
-                include_str!("../../../../../packs/core/recipes/setup.yaml"),
+                include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/setup.yaml"),
             ),
             (
                 "report",
-                include_str!("../../../../../packs/core/recipes/report.yaml"),
+                include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml"),
             ),
         ];
         for (name, yaml) in shipping {
@@ -730,6 +736,8 @@ mod port_gate_tests {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -868,6 +876,8 @@ mod port_gate_tests {
             contribution: None,
             cut: None,
             adopted_branch: None,
+            provenance: None,
+            pinned_skill_packages: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -989,7 +999,8 @@ pub mod warm_provider_run_testing {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    const BUILD: &str = include_str!("../../../../../packs/core/recipes/build.yaml");
+    const BUILD: &str =
+        include_str!("../../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
 
     pub struct Fixture {
         pub snapshot: ExecutionSnapshot,
@@ -1031,6 +1042,8 @@ pub mod warm_provider_run_testing {
                 contribution: None,
                 cut: None,
                 adopted_branch: None,
+                provenance: None,
+                pinned_skill_packages: Default::default(),
                 continuity: Default::default(),
                 branch_target: Default::default(),
                 recipe: RecipeSnapshot {

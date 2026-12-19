@@ -1,0 +1,469 @@
+use super::*;
+use crate::{EffectiveExecutionSettings, ExecutionDelivery, StandardDelivery, StructuredDelivery};
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy)]
+pub enum SystemWorker {
+    InferenceProfiler,
+    QueueFix,
+}
+
+impl ExecutionPresetFile {
+    pub fn compile(
+        &self,
+        settings: &EffectiveExecutionSettings,
+        system: Option<SystemWorker>,
+    ) -> Result<Recipe, String> {
+        if self.system != system.is_some() {
+            return Err("A system preset requires a trusted worker binding".into());
+        }
+        let (owner, owner_name, worker) = match system {
+            Some(SystemWorker::InferenceProfiler) => {
+                ("profiler-1", "Profiler", "inference-profiler")
+            }
+            Some(SystemWorker::QueueFix) => ("builder-1", "Queue fix", "queue-fix"),
+            None if settings.team => ("lead-1", "Lead", "lead"),
+            None => ("builder-1", "Builder", "build"),
+        };
+        let mut file = RecipeFile {
+            cairn_version: self.cairn_version,
+            name: self.name.clone(),
+            description: self.description.clone(),
+            bundles: self.bundles.clone(),
+            trigger: RecipeTrigger::Manual,
+            system: self.system,
+            branch_targets: self.branch_targets.clone(),
+            context: None,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        file.push_node(
+            "trigger-1",
+            "Trigger",
+            RecipeNodeType::Trigger,
+            NodeFileConfig {
+                trigger_type: Some(RecipeTrigger::Manual),
+                scope: Some(TriggerScope::Issue),
+                ..Default::default()
+            },
+        );
+        file.push_node(
+            owner,
+            owner_name,
+            RecipeNodeType::Agent,
+            NodeFileConfig {
+                agent: Some(worker.into()),
+                models: match settings.models.as_slice() {
+                    [] if settings.team => Some(vec![AllotmentEntry::Pool("lg".into())]),
+                    [] => None,
+                    _ => Some(settings.models.clone()),
+                },
+                ..Default::default()
+            },
+        );
+        file.connect(
+            "trigger-1",
+            "control-out",
+            owner,
+            "control-in",
+            RecipeEdgeType::Control,
+        );
+        file.connect(
+            "trigger-1",
+            "context-out",
+            owner,
+            "context-in",
+            RecipeEdgeType::Context,
+        );
+
+        if settings.plan {
+            file.push_artifact("plan-1", "Plan", "plan", Some(json!({
+                "type": "object",
+                "required": ["title", "content"],
+                "properties": {
+                    "title": {"type": "string"},
+                    "content": {"type": "string", "description": "Implementation plan (markdown)"},
+                    "summary": {"type": "string"}
+                }
+            })), ConfirmPolicy::User);
+            file.connect(
+                owner,
+                "context-self",
+                "plan-1",
+                "context-in",
+                RecipeEdgeType::Context,
+            );
+        }
+
+        let (publish, artifact) = match &settings.deliver {
+            ExecutionDelivery::Standard(StandardDelivery::Pr) => (true, None),
+            ExecutionDelivery::Standard(StandardDelivery::None) => (false, None),
+            ExecutionDelivery::Standard(StandardDelivery::Report) => (
+                false,
+                Some(StructuredDelivery {
+                    artifact: "report".into(),
+                    schema: Some(title_body_schema()),
+                    confirm: Some(true),
+                }),
+            ),
+            ExecutionDelivery::Structured(artifact) => (false, Some(artifact.clone())),
+            ExecutionDelivery::Dual(dual) => (true, Some(dual.artifact.clone())),
+        };
+        if publish {
+            file.push_node(
+                "pr-1",
+                "PR",
+                RecipeNodeType::Pr,
+                NodeFileConfig {
+                    action_params: Some(json!({})),
+                    input_schema: Some(SchemaConfig {
+                        name: "create-pr".into(),
+                        schema: Some(title_body_schema()),
+                        confirm_policy: ConfirmPolicy::Auto,
+                        tool_name: None,
+                        description: None,
+                    }),
+                    ..Default::default()
+                },
+            );
+            file.connect(
+                owner,
+                "publish",
+                "pr-1",
+                "control-in",
+                RecipeEdgeType::Control,
+            );
+        }
+
+        let artifact_id = artifact.map(|artifact| {
+            let (id, label) = match system {
+                Some(SystemWorker::InferenceProfiler) => ("profile-1", "Profile"),
+                Some(SystemWorker::QueueFix) => ("result-1", "Queue-fix result"),
+                _ if artifact.artifact == "report" => ("report-1", "Report"),
+                _ => ("delivery-1", "Delivery"),
+            };
+            file.push_artifact(
+                id,
+                label,
+                &artifact.artifact,
+                Some(artifact.schema.unwrap_or_else(|| json!({"type": "object"}))),
+                if artifact.confirm.unwrap_or(true) {
+                    ConfirmPolicy::User
+                } else {
+                    ConfirmPolicy::Auto
+                },
+            );
+            file.connect(
+                owner,
+                "context-out",
+                id,
+                "context-in",
+                RecipeEdgeType::Context,
+            );
+            if !publish && !matches!(system, Some(SystemWorker::InferenceProfiler)) {
+                file.connect(
+                    owner,
+                    "control-out",
+                    id,
+                    "control-in",
+                    RecipeEdgeType::Control,
+                );
+            }
+            id
+        });
+
+        if publish {
+            file.connect(
+                owner,
+                "context-out",
+                "pr-1",
+                "context-in",
+                RecipeEdgeType::Context,
+            );
+        }
+
+        if settings.review {
+            file.push_node(
+                "review-1",
+                "Review",
+                RecipeNodeType::Agent,
+                NodeFileConfig {
+                    agent: Some("pr-review".into()),
+                    branch_mode: Some(BranchMode::Inherit),
+                    rounds: Some(settings.review_rounds),
+                    constraints: Some(NodeConstraints {
+                        same_band_as: Some(owner.into()),
+                        different_maker_from: Some(owner.into()),
+                    }),
+                    ..Default::default()
+                },
+            );
+            if publish {
+                file.connect(
+                    "pr-1",
+                    "open",
+                    "review-1",
+                    "control-in",
+                    RecipeEdgeType::Control,
+                );
+            } else if artifact_id.is_none() {
+                file.connect(
+                    owner,
+                    "control-out",
+                    "review-1",
+                    "control-in",
+                    RecipeEdgeType::Control,
+                );
+            }
+            if settings.plan {
+                file.connect(
+                    "plan-1",
+                    "context-out",
+                    "review-1",
+                    "context-ref",
+                    RecipeEdgeType::Context,
+                );
+            }
+            if let Some(id) = artifact_id {
+                file.connect(
+                    id,
+                    "submitted",
+                    "review-1",
+                    "control-in",
+                    RecipeEdgeType::Control,
+                );
+                file.connect(
+                    id,
+                    "context-out",
+                    "review-1",
+                    "context-in",
+                    RecipeEdgeType::Context,
+                );
+            }
+            file.push_artifact(
+                "verdict-1",
+                "Verdict",
+                "verdict",
+                Some(json!("review-verdict")),
+                ConfirmPolicy::Auto,
+            );
+            file.connect(
+                "review-1",
+                "context-out",
+                "verdict-1",
+                "context-in",
+                RecipeEdgeType::Context,
+            );
+        }
+
+        let validation = file.validate();
+        if !validation.valid {
+            return Err(format!(
+                "Invalid compiled recipe: {}",
+                validation.errors.join(", ")
+            ));
+        }
+        Ok(file.into_recipe(None, None))
+    }
+}
+
+fn title_body_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["title", "body"],
+        "properties": {"title": {"type": "string"}, "body": {"type": "string"}}
+    })
+}
+
+impl RecipeFile {
+    fn push_node(
+        &mut self,
+        id: &str,
+        name: &str,
+        node_type: RecipeNodeType,
+        config: NodeFileConfig,
+    ) {
+        self.nodes.push(RecipeFileNode {
+            id: id.into(),
+            name: name.into(),
+            node_type,
+            position: format!("60@{}", 50 + self.nodes.len() * 170),
+            parent_id: None,
+            config: Some(config),
+        });
+    }
+
+    fn push_artifact(
+        &mut self,
+        id: &str,
+        label: &str,
+        name: &str,
+        schema: Option<Value>,
+        confirm_policy: ConfirmPolicy,
+    ) {
+        self.push_node(
+            id,
+            label,
+            RecipeNodeType::Artifact,
+            NodeFileConfig {
+                artifact_type: Some(name.into()),
+                schema,
+                confirm_policy: Some(confirm_policy),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn connect(&mut self, from: &str, out: &str, to: &str, input: &str, edge_type: RecipeEdgeType) {
+        self.edges.push(RecipeFileEdge {
+            id: None,
+            from: format!("{from}@{out}"),
+            to: format!("{to}@{input}"),
+            edge_type,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExecutionSettings;
+
+    #[test]
+    fn named_presets_compile_with_their_declared_roles() {
+        for (yaml, binding, owner) in [
+            (
+                include_str!("../../../../packs/core/recipes/build.yaml"),
+                None,
+                "build",
+            ),
+            (
+                include_str!("../../../../packs/core/recipes/chore.yaml"),
+                None,
+                "build",
+            ),
+            (
+                include_str!("../../../../packs/core/recipes/report.yaml"),
+                None,
+                "build",
+            ),
+            (
+                "cairnVersion: 1\nname: Lead\nexecution: {team: true, plan: true, review: true}",
+                None,
+                "lead",
+            ),
+            (
+                include_str!("../../../../packs/core/recipes/inference-generate.yaml"),
+                Some(SystemWorker::InferenceProfiler),
+                "inference-profiler",
+            ),
+            (
+                include_str!("../../../../packs/core/recipes/queue-fix.yaml"),
+                Some(SystemWorker::QueueFix),
+                "queue-fix",
+            ),
+            (
+                include_str!("../../tests/fixtures/autoresearch.yaml"),
+                None,
+                "build",
+            ),
+        ] {
+            let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
+                panic!("expected a declarative preset");
+            };
+            let effective = ExecutionSettings::default()
+                .resolve(&preset.execution)
+                .unwrap();
+            let recipe = preset.compile(&effective, binding).unwrap();
+            assert_eq!(recipe.is_system, binding.is_some());
+            if effective.team {
+                let models = recipe.nodes.iter().find_map(|node| {
+                    let config = node.agent_config.as_ref()?;
+                    (config.agent_config_id.as_deref() == Some(owner)).then_some(&config.models)
+                });
+                assert_eq!(models, Some(&Some(vec![AllotmentEntry::Pool("lg".into())])));
+            }
+            let agents: Vec<_> = recipe
+                .nodes
+                .iter()
+                .filter_map(|node| node.agent_config.as_ref()?.agent_config_id.as_deref())
+                .collect();
+            assert_eq!(
+                agents,
+                if effective.review {
+                    vec![owner, "pr-review"]
+                } else {
+                    vec![owner]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_variants_compile_with_one_owner_and_independent_review() {
+        for delivery in [
+            json!("pr"),
+            json!("report"),
+            json!("none"),
+            json!({"artifact": "memo", "schema": {"type": "object"}}),
+            json!({"pr": true, "artifact": {"artifact": "memo"}}),
+        ] {
+            let preset = ExecutionPresetFile {
+                cairn_version: CURRENT_CAIRN_VERSION,
+                name: "Example".into(),
+                description: None,
+                bundles: vec![],
+                system: false,
+                branch_targets: default_branch_targets(),
+                execution: serde_json::from_value(json!({
+                    "deliver": delivery,
+                    "review": {"rounds": 1},
+                    "plan": true,
+                    "models": ["lg"],
+                }))
+                .unwrap(),
+            };
+            let effective = ExecutionSettings::default()
+                .resolve(&preset.execution)
+                .unwrap();
+            let recipe = preset.compile(&effective, None).unwrap();
+            let owner = recipe
+                .nodes
+                .iter()
+                .find(|node| node.name == "Builder")
+                .unwrap();
+            let owner_config = owner.agent_config.as_ref().unwrap();
+            assert_eq!(owner_config.agent_config_id.as_deref(), Some("build"));
+            assert_eq!(
+                owner_config.models,
+                Some(vec![AllotmentEntry::Pool("lg".into())])
+            );
+            let reviewer = recipe
+                .nodes
+                .iter()
+                .find(|node| node.name == "Review")
+                .unwrap();
+            let review = reviewer.agent_config.as_ref().unwrap();
+            assert_eq!(review.rounds, Some(1));
+            assert_eq!(
+                review.constraints.same_band_as.as_deref(),
+                Some(owner.id.as_str())
+            );
+            assert_eq!(
+                review.constraints.different_maker_from.as_deref(),
+                Some(owner.id.as_str())
+            );
+            assert_eq!(
+                recipe
+                    .nodes
+                    .iter()
+                    .filter(|node| node.node_type == RecipeNodeType::Agent)
+                    .count(),
+                2
+            );
+            assert!(recipe.edges.iter().any(
+                |edge| edge.source_node_id == owner.id && edge.source_handle == "context-self"
+            ));
+        }
+    }
+}

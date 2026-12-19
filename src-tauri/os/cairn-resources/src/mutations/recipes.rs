@@ -1,5 +1,4 @@
 use cairn_config::library::{self, LibraryKind, LibraryRoots, Origin};
-use std::path::PathBuf;
 
 use cairn_uri::{build_project_recipe_uri, build_recipe_uri};
 
@@ -7,7 +6,7 @@ use cairn_core::config::recipes::{self as config_recipes, FileRecipe};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::slugify;
-use cairn_core::models::RecipeFile;
+use cairn_core::models::RecipeDefinition;
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 
 fn recipe_file_exists(roots: &LibraryRoots, id: &str, layer: &Origin) -> bool {
@@ -36,32 +35,6 @@ fn addressed_recipe(
     }
 }
 
-fn parse_and_validate(content: &str) -> Result<RecipeFile, String> {
-    let recipe_file = RecipeFile::from_yaml(content)?;
-    let validation = recipe_file.validate();
-    if !validation.valid {
-        return Err(format!("Invalid recipe: {}", validation.errors.join(", ")));
-    }
-    Ok(recipe_file)
-}
-
-fn build_file_recipe(recipe_file: RecipeFile, id: &str, origin: Origin) -> FileRecipe {
-    let (ws_id, proj_id) = if origin.is_project() {
-        (None, None)
-    } else {
-        (Some("default".to_string()), None)
-    };
-    let bundles = recipe_file.bundles.clone();
-    let mut recipe = recipe_file.into_recipe(ws_id, proj_id);
-    recipe.id = id.to_string();
-    FileRecipe {
-        recipe,
-        bundles,
-        origin,
-        file_path: PathBuf::new(),
-    }
-}
-
 pub(super) async fn apply_recipe_create(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -71,11 +44,14 @@ pub(super) async fn apply_recipe_create(
     let content = super::payload_str(payload, "content", &[])
         .filter(|value| !value.trim().is_empty())
         .ok_or("payload.content is required and must be the recipe YAML body")?;
-    let recipe_file = parse_and_validate(content)?;
+    let definition = RecipeDefinition::parse(content)?;
 
     let id = super::payload_trimmed_non_empty_str(payload, "id", &[])
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| slugify(&recipe_file.name));
+        .unwrap_or_else(|| match &definition {
+            RecipeDefinition::Dag(file) => slugify(&file.name),
+            RecipeDefinition::Preset(file) => slugify(&file.name),
+        });
     if id.is_empty() {
         return Err("Could not derive recipe id from payload.id or the recipe name".to_string());
     }
@@ -86,7 +62,7 @@ pub(super) async fn apply_recipe_create(
         return Err(format!("Recipe already exists: {id}"));
     }
 
-    let file_recipe = build_file_recipe(recipe_file, &id, layer);
+    let file_recipe = config_recipes::compile_recipe_definition(definition, &id, layer)?;
     let path = config_recipes::save_recipe(&roots, &file_recipe, None)?;
     cairn_core::config::commit_config_paths(
         std::slice::from_ref(&path),
@@ -154,7 +130,7 @@ pub(super) async fn apply_recipe_patch(
         }
         let source = std::fs::read_to_string(&existing.file_path)
             .map_err(|e| format!("Failed to read recipe source: {e}"))?;
-        let updated = recipe_text_replacement(&source, edit)?;
+        let updated = recipe_text_replacement(&source, edit, &existing.recipe.id, target.clone())?;
         if let Some(dir) = write_path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create directory: {e}"))?;
         }
@@ -177,9 +153,11 @@ pub(super) async fn apply_recipe_patch(
         .ok_or(
             "payload.content (full recipe YAML body) or old_string/new_string (targeted edit) is required",
         )?;
-    let recipe_file = parse_and_validate(content)?;
-
-    let mut file_recipe = build_file_recipe(recipe_file, &existing.recipe.id, target.clone());
+    let mut file_recipe = config_recipes::compile_recipe_definition(
+        RecipeDefinition::parse(content)?,
+        &existing.recipe.id,
+        target.clone(),
+    )?;
     file_recipe.file_path = write_path;
     let path = config_recipes::save_recipe(&roots, &file_recipe, None)?;
     cairn_core::config::commit_config_paths(
@@ -194,9 +172,14 @@ pub(super) async fn apply_recipe_patch(
     ))
 }
 
-fn recipe_text_replacement(source: &str, edit: TextReplacement<'_>) -> Result<String, String> {
+fn recipe_text_replacement(
+    source: &str,
+    edit: TextReplacement<'_>,
+    id: &str,
+    origin: Origin,
+) -> Result<String, String> {
     let updated = edit.apply(source)?;
-    parse_and_validate(&updated)?;
+    config_recipes::compile_recipe_definition(RecipeDefinition::parse(&updated)?, id, origin)?;
     Ok(updated)
 }
 
@@ -234,6 +217,10 @@ fn not_found(recipe_id: &str, explicit_project: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    fn edit_recipe(source: &str, edit: TextReplacement<'_>) -> Result<String, String> {
+        recipe_text_replacement(source, edit, "build-flow", Origin::Workspace)
+    }
+
     const VALID_SOURCE: &str = "cairnVersion: 1\nname: Build Flow\ndescription: A flow\ntrigger: issue\ncontext: issue\n\nnodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\n\nedges: []\n";
 
     fn edit<'a>(old: &'a str, new: &'a str) -> TextReplacement<'a> {
@@ -246,19 +233,17 @@ mod tests {
 
     #[test]
     fn text_replacement_edits_one_field_and_round_trips() {
-        let updated =
-            recipe_text_replacement(VALID_SOURCE, edit("name: Build Flow", "name: Renamed Flow"))
-                .expect("valid edit should succeed");
+        let updated = edit_recipe(VALID_SOURCE, edit("name: Build Flow", "name: Renamed Flow"))
+            .expect("valid edit should succeed");
         assert!(updated.contains("name: Renamed Flow"));
         assert!(!updated.contains("name: Build Flow"));
-        let recipe_file = parse_and_validate(&updated).expect("result is a valid recipe");
-        assert_eq!(recipe_file.name, "Renamed Flow");
+        let definition = RecipeDefinition::parse(&updated).unwrap();
+        assert!(matches!(definition, RecipeDefinition::Dag(file) if file.name == "Renamed Flow"));
     }
 
     #[test]
     fn text_replacement_yielding_invalid_yaml_is_rejected() {
-        let result =
-            recipe_text_replacement(VALID_SOURCE, edit("name: Build Flow", "name: [unclosed"));
+        let result = edit_recipe(VALID_SOURCE, edit("name: Build Flow", "name: [unclosed"));
         assert!(
             result.is_err(),
             "invalid YAML must be rejected, got {result:?}"
@@ -267,7 +252,7 @@ mod tests {
 
     #[test]
     fn text_replacement_yielding_invalid_recipe_is_rejected() {
-        let result = recipe_text_replacement(
+        let result = edit_recipe(
             VALID_SOURCE,
             edit(
                 "nodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\n",
@@ -282,7 +267,7 @@ mod tests {
 
     #[test]
     fn text_replacement_missing_anchor_errors() {
-        let result = recipe_text_replacement(VALID_SOURCE, edit("name: Nonexistent", "name: X"));
+        let result = edit_recipe(VALID_SOURCE, edit("name: Nonexistent", "name: X"));
         assert!(result.is_err(), "a non-matching old_string must error");
     }
 }

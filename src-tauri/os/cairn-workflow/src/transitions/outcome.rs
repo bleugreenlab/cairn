@@ -123,6 +123,132 @@ async fn write_execution_status_conn(
     Ok(())
 }
 
+async fn execution_review_pending_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            "SELECT e.resolved FROM executions e WHERE e.id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM issues i WHERE i.id = e.issue_id
+                     AND (i.closed_at IS NOT NULL OR i.merged_at IS NOT NULL OR i.done_at IS NOT NULL)
+               )",
+            [execution_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(false);
+    };
+    let Some(raw) = row.opt_text(0)? else {
+        return Ok(false);
+    };
+    drop(rows);
+    let resolved: crate::models::ResolvedExecution = serde_json::from_str(&raw)
+        .map_err(|error| cairn_db::storage::DbError::Row(error.to_string()))?;
+    let crate::models::ResolvedExecution::Declarative { settings, .. } = resolved else {
+        return Ok(false);
+    };
+    if !settings.review
+        || matches!(
+            settings.deliver,
+            crate::models::ExecutionDelivery::Standard(crate::models::StandardDelivery::Pr)
+        )
+    {
+        return Ok(false);
+    }
+    let Some(snapshot) = crate::inputs::load_execution_snapshot_conn(conn, execution_id).await?
+    else {
+        return Ok(true);
+    };
+    let Some(reviewer) = snapshot.recipe.edges.iter().find_map(|edge| {
+        snapshot
+            .recipe
+            .nodes
+            .iter()
+            .any(|node| {
+                node.id == edge.target_node_id
+                    && node.artifact_config.as_ref().is_some_and(|config| {
+                        config.schema.as_ref().and_then(serde_json::Value::as_str)
+                            == Some(crate::output_schemas::REVIEW_VERDICT_PRESET)
+                    })
+            })
+            .then_some(edge.source_node_id.as_str())
+    }) else {
+        return Ok(true);
+    };
+    let mut review_jobs = conn
+        .query(
+            "SELECT rounds_stopped_at IS NOT NULL OR status = 'cancelled'
+               FROM jobs WHERE execution_id = ?1 AND recipe_node_id = ?2
+              ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (execution_id, reviewer),
+        )
+        .await?;
+    if let Some(job) = review_jobs.next().await? {
+        if job.i64(0)? != 0 {
+            return Ok(false);
+        }
+    }
+    drop(review_jobs);
+    let delivery = match &settings.deliver {
+        crate::models::ExecutionDelivery::Structured(delivery) => Some(delivery.artifact.as_str()),
+        crate::models::ExecutionDelivery::Dual(delivery) => {
+            Some(delivery.artifact.artifact.as_str())
+        }
+        _ => None,
+    };
+    let delivery = delivery.or_else(|| {
+        matches!(
+            settings.deliver,
+            crate::models::ExecutionDelivery::Standard(crate::models::StandardDelivery::Report)
+        )
+        .then_some("report")
+    });
+    let mut rows = conn
+        .query(
+            "SELECT a.reviewed_artifact_id, json_extract(a.data, '$.verdict'), a.written_at_commit
+           FROM artifacts a JOIN jobs j ON j.id = a.job_id
+          WHERE j.execution_id = ?1 AND j.recipe_node_id = ?2
+            AND a.artifact_type = ?3 AND a.written_by_job_id = j.id
+          ORDER BY a.created_at DESC, a.version DESC, a.rowid DESC LIMIT 1",
+            (
+                execution_id,
+                reviewer,
+                crate::output_schemas::REVIEW_VERDICT_PRESET,
+            ),
+        )
+        .await?;
+    let Some(verdict) = rows.next().await? else {
+        return Ok(true);
+    };
+    if verdict.opt_text(1)?.as_deref() != Some("approved") {
+        return Ok(true);
+    }
+    drop(rows);
+    let (Some(delivery), Some(owner)) = (delivery, snapshot.declarative_owner()) else {
+        return Ok(false);
+    };
+    let mut rows = conn
+        .query(
+            "SELECT a.id, a.written_at_commit
+           FROM artifacts a JOIN jobs j ON j.id = a.job_id
+          WHERE j.execution_id = ?1 AND j.recipe_node_id = ?2 AND a.output_name = ?3
+          ORDER BY a.created_at DESC, a.version DESC, a.rowid DESC LIMIT 1",
+            (execution_id, owner, delivery),
+        )
+        .await?;
+    let Some(current) = rows.next().await? else {
+        return Ok(true);
+    };
+    if verdict.opt_text(0)?.as_deref() != Some(current.text(0)?.as_str()) {
+        return Ok(true);
+    }
+    let dual = matches!(settings.deliver, crate::models::ExecutionDelivery::Dual(_));
+    let verdict_head = verdict.opt_text(2)?.filter(|head| !head.is_empty());
+    Ok(dual && (verdict_head.is_none() || verdict_head != current.opt_text(1)?))
+}
+
 async fn derive_execution_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -236,6 +362,8 @@ async fn derive_execution_status_conn(
 
     if failed_jobs > 0 || failed_actions > 0 {
         Ok(("failed", Stamp))
+    } else if execution_review_pending_conn(conn, execution_id).await? {
+        Ok(("running", Clear))
     } else if count(
         conn,
         "SELECT (SELECT COUNT(*) FROM jobs j JOIN runs r ON r.job_id = j.id
@@ -1243,6 +1371,117 @@ mod tests {
              INSERT INTO runs(id, job_id, issue_id, project_id, status, created_at, updated_at)
                VALUES('r', 'j', 'i', 'p', 'completed', 1, 1);",
         ).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dual_delivery_requires_approval_of_the_current_payload_at_the_same_head() {
+        use crate::models::{
+            ExecutionPresetFile, ExecutionProvenance, ExecutionSettings, ExecutionSnapshot,
+            RecipeSnapshot, ResolvedExecution, TriggerContext, TriggerType,
+        };
+
+        let db = migrated_db().await;
+        seed_gated_execution(&db, &[], false).await;
+        let preset = ExecutionPresetFile {
+            cairn_version: 1,
+            name: "Dual delivery".into(),
+            description: None,
+            bundles: vec![],
+            system: false,
+            branch_targets: crate::models::default_branch_targets(),
+            execution: serde_json::from_value(serde_json::json!({
+                "plan": false,
+                "review": true,
+                "deliver": {"pr": true, "artifact": {"artifact": "memo"}}
+            }))
+            .unwrap(),
+        };
+        let settings = ExecutionSettings::default()
+            .resolve(&preset.execution)
+            .unwrap();
+        let recipe = preset.compile(&settings, None).unwrap();
+        let reviewer = recipe
+            .nodes
+            .iter()
+            .find(|node| node.name == "Review")
+            .unwrap()
+            .id
+            .clone();
+        let mut snapshot = ExecutionSnapshot::new(
+            RecipeSnapshot {
+                id: "recipe".into(),
+                name: recipe.name,
+                description: recipe.description,
+                trigger: recipe.trigger,
+                nodes: recipe.nodes,
+                edges: recipe.edges,
+            },
+            Default::default(),
+            Default::default(),
+            TriggerContext {
+                issue_id: Some("i".into()),
+                project_id: "p".into(),
+                trigger_type: TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        );
+        snapshot.provenance = Some(ExecutionProvenance {
+            requested: Default::default(),
+            resolved: ResolvedExecution::Declarative {
+                allocator_version: "execution-contract-v1".into(),
+                features: None,
+                score: None,
+                tier: None,
+                effort: None,
+                skills_pinned: vec![],
+                settings: Box::new(settings),
+            },
+        });
+        let owner = snapshot.declarative_owner().unwrap();
+        let (requested, resolved) =
+            cairn_db::execution_provenance::encode(snapshot.provenance.as_ref().unwrap()).unwrap();
+        db.execute(
+            "UPDATE executions SET snapshot = ?1, requested = ?2, resolved = ?3 WHERE id = 'e'",
+            params![snapshot.to_json().unwrap(), requested, resolved],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO jobs(id, execution_id, issue_id, project_id, status, recipe_node_id, uri_segment, node_name, created_at, updated_at)
+               VALUES('owner', 'e', 'i', 'p', 'running', ?1, 'builder', 'Builder', 1, 1),
+                     ('reviewer', 'e', 'i', 'p', 'running', ?2, 'review', 'Review', 1, 1)",
+            params![owner, reviewer],
+        )
+        .await
+        .unwrap();
+        db.execute_script(
+            r#"
+            INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, created_at, updated_at, written_by_job_id)
+               VALUES('memo1', 'owner', 'memo', '{}', 1, 'memo', 1, 1, 'owner'),
+                     ('memo2', 'owner', 'memo', '{}', 2, 'memo', 2, 2, 'owner'),
+                     ('verdict1', 'reviewer', 'review-verdict', '{"verdict":"approved"}', 1, 'verdict', 3, 3, 'reviewer');
+            UPDATE artifacts SET reviewed_artifact_id = 'memo1' WHERE id = 'verdict1';
+            "#,
+        )
+        .await
+        .unwrap();
+
+        for (patch, pending) in [
+            ("SELECT 1", true),
+            ("UPDATE artifacts SET reviewed_artifact_id = 'memo2' WHERE id = 'verdict1'", true),
+            ("UPDATE artifacts SET written_at_commit = 'head1' WHERE id = 'verdict1'; UPDATE artifacts SET written_at_commit = 'head2' WHERE id = 'memo2'", true),
+            ("UPDATE artifacts SET written_at_commit = 'head2' WHERE id = 'verdict1'", false),
+            ("UPDATE artifacts SET data = '{\"verdict\":\"changes_requested\"}' WHERE id = 'verdict1'", true),
+            ("UPDATE jobs SET rounds_stopped_at = 4 WHERE id = 'reviewer'", false),
+        ] {
+            db.execute_script(patch.to_owned()).await.unwrap();
+            let actual = db
+                .read(|conn| Box::pin(execution_review_pending_conn(conn, "e")))
+                .await
+                .unwrap();
+            assert_eq!(actual, pending, "{patch}");
+        }
     }
 
     async fn derived_execution_status(db: &LocalDb) -> String {

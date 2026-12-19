@@ -13,6 +13,7 @@ pub mod admission_hint;
 pub mod artifacts;
 pub mod changes;
 mod condition_sql;
+pub mod execution_provenance;
 pub mod job_end_hint;
 pub mod job_head;
 pub mod lineage;

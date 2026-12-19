@@ -754,6 +754,100 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn repair_uses_the_core_preset_on_the_adopted_branch_and_can_decline_without_publishing()
+    {
+        use crate::execution::recipe::{snapshot_for_launch, start_queue_fix_execution};
+        use cairn_config::library::{test_support, LibraryKind};
+
+        let env = crate::execution::gates::sweep::testing::env("repair-contract.db").await;
+        let config = &env.orch.config_dir;
+        test_support::install_pack_lock(config, "core", &[]);
+        test_support::write_item(
+            &test_support::pack_root(config, "core"),
+            LibraryKind::Recipe,
+            "queue-fix",
+            include_str!("../../../../../packs/core/recipes/queue-fix.yaml"),
+        );
+        std::fs::write(
+            config.join("agents/queue-fix.md"),
+            include_str!("../../../../../packs/core/agents/queue-fix.md"),
+        )
+        .unwrap();
+        assert!(snapshot_for_launch(&env.orch, "p", "queue-fix")
+            .await
+            .is_err());
+        test_support::write_item(
+            config,
+            LibraryKind::Recipe,
+            "queue-fix",
+            "cairnVersion: 1\nname: Shadow\nexecution: {deliver: none}",
+        );
+        start_queue_fix_execution(
+            &env.orch,
+            "repair".into(),
+            "i2",
+            "p",
+            "agent/checked-in".into(),
+            None,
+        )
+        .await
+        .expect("internal launch resolves directly from core");
+
+        let snapshot =
+            cairn_workflow::advancement::load_execution_snapshot(env.db.clone(), "repair").unwrap();
+        assert_eq!(snapshot.recipe.name, "Queue fix");
+        assert_eq!(snapshot.adopted_branch.as_deref(), Some("agent/checked-in"));
+        let reviewed = snapshot
+            .recipe
+            .nodes
+            .iter()
+            .find_map(|node| {
+                node.agent_config
+                    .as_ref()
+                    .filter(|config| config.agent_config_id.as_deref() == Some("pr-review"))
+            })
+            .expect("repair requires independent review");
+        assert_eq!(reviewed.rounds, Some(1));
+        let builder = env.db.query_opt_text(
+            "SELECT id FROM jobs WHERE execution_id = 'repair' AND branch = 'agent/checked-in' AND agent_config_id = 'queue-fix'",
+            (),
+        )
+        .await
+        .unwrap()
+        .expect("the repair works the ejected branch");
+        assert!(declined(&env.db, "repair").await.unwrap().is_none());
+        cairn_core_artifact_decline(&env.orch, &builder).await;
+        assert_eq!(
+            declined(&env.db, "repair").await.unwrap().as_deref(),
+            Some("would weaken an assertion")
+        );
+        assert!(env
+            .db
+            .query_opt_text(
+                "SELECT id FROM merge_requests WHERE job_id = ?1",
+                (builder,),
+            )
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    async fn cairn_core_artifact_decline(orch: &Orchestrator, builder: &str) {
+        crate::artifacts::writes::store_artifact(
+            orch,
+            builder,
+            "queue-fix-result",
+            "queue-fix-result",
+            r#"{"outcome":"declined","reason":"would weaken an assertion"}"#.into(),
+            true,
+            false,
+            Some(builder),
+        )
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn the_brief_names_the_ejection_base_head_and_the_way_to_decline() {
         let text = brief_text("agent/x", &fix("rust-tests on linux: Deterministic"));

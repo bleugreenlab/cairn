@@ -1,51 +1,18 @@
 cairnVersion: 1
 name: Generate a profile
 description: One Inference Profiler agent generates an inference profile for a model on a pool
-trigger: manual
 system: true
-nodes:
-- id: trigger-1
-  type: trigger
-  name: Trigger
-  position: 240@90
-  config:
-    triggerType: manual
-    scope: issue
-- id: profiler-1
-  type: agent
-  name: Profiler
-  position: 240@260
-  config:
-    agent: inference-profiler
-- id: profile-1
-  type: artifact
-  name: Profile
-  position: 240@430
-  config:
-    artifactType: profile
+execution:
+  deliver:
+    artifact: profile
+    confirm: true
     schema:
-      properties:
-        content:
-          description: The profile as Cairn renders it from the passing verification (markdown)
-          type: string
-        summary:
-          description: 1-2 sentence summary
-          type: string
-        title:
-          description: Profile title
-          type: string
-      required:
-      - title
-      - content
       type: object
-    confirmPolicy: user
-edges:
-- from: trigger-1@control-out
-  to: profiler-1@control-in
-  type: control
-- from: trigger-1@context-out
-  to: profiler-1@context-in
-  type: context
-- from: profiler-1@context-out
-  to: profile-1@context-in
-  type: context
+      required: [title, content]
+      properties:
+        title: {type: string, description: Profile title}
+        content: {type: string, description: The profile Cairn renders from passing verification}
+        summary: {type: string, description: 1-2 sentence summary}
+  plan: false
+  review: false
+  team: false

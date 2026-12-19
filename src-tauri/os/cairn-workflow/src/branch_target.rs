@@ -237,8 +237,10 @@ mod tests {
     use std::collections::HashMap;
 
     const COORDINATOR_YAML: &str = include_str!("../../../packs/core/recipes/coordinator.yaml");
-    const CHORE_YAML: &str = include_str!("../../../packs/core/recipes/chore.yaml");
-    const BUILD_YAML: &str = include_str!("../../../packs/core/recipes/build.yaml");
+    const CHORE_YAML: &str =
+        include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
+    const BUILD_YAML: &str =
+        include_str!("../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
 
     fn snapshot_from_yaml(yaml: &str) -> (ExecutionSnapshot, Vec<BranchTarget>) {
         let recipe = RecipeFile::from_yaml(yaml)

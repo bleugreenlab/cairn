@@ -36,6 +36,7 @@ base64 = "0.22"
 jsonwebtoken = "9.3.1"
 cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
 cairn-common = { path = "../cairn-common", features = ["test-utils"] }
+cairn-config = { path = "../cairn-config", features = ["test-utils"] }
 cairn-core = { path = "../cairn-core", features = ["test-utils"] }
 cairn-db = { path = "../cairn-db", features = ["test-utils"] }
 ctor = { version = "1", default-features = false }
