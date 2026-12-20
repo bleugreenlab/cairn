@@ -5,6 +5,7 @@ use cairn_core::internal::orchestrator::{
     Orchestrator,
 };
 use cairn_db::storage::{merge_queue as store, DbResult, LocalDb, RowExt};
+use cairn_db::turso::params;
 use serde::Serialize;
 use store::{
     BatchPurpose, BatchState, BatchWait, EntryState, EntryWait, Pool, QueueBatch, QueueEntry,
@@ -198,7 +199,7 @@ async fn member(db: &LocalDb, project: &str, entry: &QueueEntry) -> DbResult<Mem
         .query_opt(
             "SELECT i.number, i.title, mr.github_pr_number, mr.github_pr_url
            FROM merge_queue_entries e
-           LEFT JOIN issues i ON i.id = e.issue_id AND i.project_id = e.project_id
+           LEFT JOIN issues i ON i.id = e.issue_id AND +i.project_id = e.project_id
            LEFT JOIN pr_submissions s ON s.id = e.submission_id
            LEFT JOIN merge_requests mr ON mr.id = s.merge_request_id
           WHERE e.id = ?1",
@@ -237,29 +238,44 @@ async fn members(db: &LocalDb, project: &str, batch: &str) -> DbResult<Vec<Membe
     Ok(result)
 }
 
+const BATCH_LANES_SQL: &str = "SELECT r.number, r.suite, r.merge_queue_lane, r.state, r.executor,
+                COALESCE(r.held_by, r.waiting_to_learn), r.diagnostic, o.number
+           FROM check_requests r INDEXED BY idx_check_requests_merge_queue_batch
+           LEFT JOIN check_result_observations o ON o.id = r.observation_id AND +o.project_id = r.project_id
+          WHERE +r.project_id = ?1
+            AND r.merge_queue_batch_id = ?2
+            AND r.merge_queue_batch_id IS NOT NULL
+          ORDER BY r.merge_queue_lane, r.number";
+
 async fn lanes(db: &LocalDb, project: &str, batch: &QueueBatch) -> DbResult<Vec<Lane>> {
     let project = project.to_owned();
     db.query_all(
-        "SELECT r.number, r.suite, r.merge_queue_lane, r.state, r.executor,
-                COALESCE(r.held_by, r.waiting_to_learn), r.diagnostic, o.number
-           FROM check_requests r
-           LEFT JOIN check_result_observations o ON o.id = r.observation_id AND o.project_id = r.project_id
-          WHERE r.project_id = ?1 AND r.merge_queue_batch_id = ?2
-          ORDER BY r.merge_queue_lane, r.number",
+        BATCH_LANES_SQL,
         (batch.project_id.clone(), batch.id.clone()),
         move |row| {
             let number = row.i64(0)? as u64;
             let suite = row.text(1)?;
             let lane = row.text(2)?;
-            let platform = lane.strip_prefix(suite.as_str()).and_then(|s| s.strip_prefix('@')).map(str::to_owned);
+            let platform = lane
+                .strip_prefix(suite.as_str())
+                .and_then(|s| s.strip_prefix('@'))
+                .map(str::to_owned);
             Ok(Lane {
                 request_uri: cairn_uri::build_project_check_request_uri(&project, number),
-                number, suite, platform, state: row.text(3)?, executor: row.opt_text(4)?,
-                wait_summary: row.opt_text(5)?, diagnostic: row.opt_text(6)?,
-                observation_uri: row.opt_i64(7)?.map(|n| cairn_uri::build_project_check_observation_uri(&project, n as u64)),
+                number,
+                suite,
+                platform,
+                state: row.text(3)?,
+                executor: row.opt_text(4)?,
+                wait_summary: row.opt_text(5)?,
+                diagnostic: row.opt_text(6)?,
+                observation_uri: row
+                    .opt_i64(7)?
+                    .map(|n| cairn_uri::build_project_check_observation_uri(&project, n as u64)),
             })
         },
-    ).await
+    )
+    .await
 }
 
 async fn batch(db: &LocalDb, project: &str, batch: &QueueBatch) -> DbResult<Batch> {
@@ -272,8 +288,8 @@ async fn batch(db: &LocalDb, project: &str, batch: &QueueBatch) -> DbResult<Batc
     };
     let started_at_ms = db
         .query_opt(
-            "SELECT at_ms FROM merge_queue_events
-          WHERE project_id = ?1 AND subject_id = ?2 AND subject_kind = 'batch'
+            "SELECT at_ms FROM merge_queue_events INDEXED BY idx_merge_queue_events_subject
+          WHERE +project_id = ?1 AND subject_id = ?2 AND subject_kind = 'batch'
             AND from_state = 'queued' AND to_state = 'running'
           ORDER BY id LIMIT 1",
             (batch.project_id.clone(), batch.id.clone()),
@@ -308,7 +324,7 @@ async fn repair(
             "SELECT f.state, i.number, x.seq, j.uri_segment
            FROM merge_queue_fixes f
            LEFT JOIN issues i ON i.id = f.issue_id
-           LEFT JOIN executions x ON x.id = f.execution_id AND x.issue_id = f.issue_id
+           LEFT JOIN executions x ON x.id = f.execution_id AND +x.issue_id = f.issue_id
            LEFT JOIN jobs j ON j.execution_id = x.id AND j.parent_job_id IS NULL AND j.branch = ?2
           WHERE f.entry_id = ?1 ORDER BY j.created_at, j.rowid LIMIT 1",
             (entry.id.clone(), entry.branch.clone()),
@@ -365,6 +381,59 @@ async fn outcomes(db: &LocalDb, project: &str, project_id: &str) -> DbResult<Vec
     Ok(result)
 }
 
+const REPAIR_MEMBERS_SQL: &str = "SELECT q.issue_id
+   FROM merge_queue_batch_members bm
+   JOIN merge_queue_entries q ON q.id = bm.entry_id
+  WHERE bm.batch_id = ?1
+    AND +q.owner_batch_id = bm.batch_id";
+
+const REPAIR_FIX_LINKS_SQL: &str = "SELECT f.incident_issue_id
+   FROM main_incident_fixes f INDEXED BY idx_main_incident_fixes_fix
+  WHERE f.fix_issue_id = ?1
+    AND f.cleared_at IS NULL
+    AND +f.project_id = ?2";
+
+const TIP_OBSERVATIONS_SQL: &str =
+    "SELECT o.id, o.check_name, o.verdict_platform, o.ran_at, o.verdict
+   FROM check_result_observations o INDEXED BY idx_check_result_observations_project_commit
+  WHERE o.project_id = ?1
+    AND o.commit_sha = ?2
+    AND o.failure_kind IS NULL";
+
+const EVIDENCE_FOR_OBSERVATION_SQL: &str = "SELECT e.fingerprint, e.generation, e.issue_id
+   FROM main_incident_evidence e INDEXED BY idx_main_incident_evidence_observation
+  WHERE e.observation_id = ?1
+    AND e.observation_id IS NOT NULL
+    AND +e.project_id = ?2
+    AND e.generation IS NOT NULL
+    AND e.issue_id IS NOT NULL";
+
+const INCIDENTS_FOR_ISSUE_SQL: &str =
+    "SELECT m.created_at, m.fingerprint, m.generation, m.identity, m.class
+   FROM main_incidents m INDEXED BY idx_main_incidents_issue
+  WHERE m.issue_id = ?1
+    AND +m.project_id = ?2";
+
+const INCIDENT_BY_KEY_SQL: &str = "SELECT m.created_at, m.identity, m.class
+   FROM main_incidents m INDEXED BY sqlite_autoindex_main_incidents_1
+  WHERE m.project_id = ?1
+    AND m.fingerprint = ?2
+    AND m.generation = ?3
+    AND +m.issue_id = ?4";
+
+const OPEN_INCIDENT_ISSUE_SQL: &str = concat!(
+    "SELECT i.number, i.title
+       FROM issues i
+      WHERE i.id = ?1
+        AND +i.project_id = ?2
+        AND i.closed_at IS NULL
+        AND i.merged_at IS NULL
+        AND i.done_at IS NULL
+        AND i.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    ")",
+);
+
 async fn main_incidents(
     db: &LocalDb,
     project: &str,
@@ -376,69 +445,178 @@ async fn main_incidents(
         return Ok(Vec::new());
     }
     let project = project.to_owned();
-    db.query_all(
-        concat!(
-            "WITH repair_members AS (
-                 SELECT q.issue_id
-                   FROM json_each(?3) b
-                   JOIN merge_queue_batch_members bm ON bm.batch_id = b.value
-                   JOIN merge_queue_entries q ON q.id = bm.entry_id AND q.owner_batch_id = bm.batch_id
-             ), repairs AS (
-                 SELECT issue_id FROM repair_members
-                 UNION ALL
-                 SELECT f.incident_issue_id
-                   FROM repair_members q
-                   JOIN main_incident_fixes f ON f.fix_issue_id = q.issue_id AND f.project_id = ?1
-                  WHERE f.cleared_at IS NULL
-             ), relevant AS (
-                 SELECT m.issue_id, m.identity, m.class, m.created_at,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY m.issue_id ORDER BY m.created_at, m.fingerprint, m.generation
-                        ) AS representative
-                   FROM main_incidents m
-                  WHERE m.project_id = ?1
-                    AND (m.issue_id IN (SELECT issue_id FROM repairs) OR EXISTS (
-                        SELECT 1 FROM main_incident_evidence e
-                        JOIN check_result_observations o ON o.id = e.observation_id
-                         WHERE e.project_id = m.project_id AND e.fingerprint = m.fingerprint
-                           AND e.generation = m.generation AND e.issue_id = m.issue_id
-                           AND o.project_id = ?1 AND o.commit_sha = ?2
-                           AND o.failure_kind IS NULL AND o.verdict != 'passed'
-                           AND o.id = (
-                               SELECT latest.id FROM check_result_observations latest
-                                WHERE latest.project_id = ?1 AND latest.commit_sha = ?2
-                                  AND latest.check_name = o.check_name
-                                  AND latest.verdict_platform IS o.verdict_platform
-                                  AND latest.failure_kind IS NULL
-                                ORDER BY latest.ran_at DESC, latest.id DESC LIMIT 1
-                           )
-                    ))
-             )
-             SELECT i.number, m.class, m.identity, i.title, m.created_at
-               FROM relevant m JOIN issues i ON i.id = m.issue_id AND +i.project_id = ?1
-              WHERE m.representative = 1 AND i.closed_at IS NULL AND i.merged_at IS NULL
-                AND i.done_at IS NULL AND i.status NOT IN (",
-            cairn_db::resolved_issue_statuses_sql!(),
-            ") ORDER BY m.created_at, i.number LIMIT 8",
-        ),
-        (
-            project_id.to_owned(),
-            blocked_tip.map(str::to_owned),
-            serde_json::json!(repair_batches).to_string(),
-        ),
-        move |row| {
-            Ok(Incident {
-                reference: cairn_uri::build_issue_uri(&project, row.i64(0)? as i32),
-                signature: serde_json::Value::String(format!(
-                    "{}: {}",
-                    compact_line(&row.text(1)?, 24),
-                    compact_line(&row.text(2)?, 72)
-                )),
-                reason: compact_line(&row.text(3)?, 112),
-                opened_at_ms: row.i64(4)? * 1_000,
-            })
-        },
-    )
+    let project_id = project_id.to_owned();
+    let blocked_tip = blocked_tip.map(str::to_owned);
+    let repair_batches: Vec<String> = repair_batches.into_iter().map(str::to_owned).collect();
+    // WHY: Turso re-evaluates `IN (SELECT ...)` and correlated `OR EXISTS` per outer row;
+    // drive from the current commit's observations and active repair batches via indexed point seeks.
+    db.read(move |conn| {
+        let project = project.clone();
+        let project_id = project_id.clone();
+        let blocked_tip = blocked_tip.clone();
+        let repair_batches = repair_batches.clone();
+        Box::pin(async move {
+            let mut repair_issue_ids = std::collections::BTreeSet::<String>::new();
+            let mut member_issues = std::collections::BTreeSet::<String>::new();
+            for batch_id in &repair_batches {
+                let mut rows = conn
+                    .query(REPAIR_MEMBERS_SQL, params![batch_id.as_str()])
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    let issue_id = row.text(0)?;
+                    member_issues.insert(issue_id.clone());
+                    repair_issue_ids.insert(issue_id);
+                }
+            }
+            for fix_issue_id in &member_issues {
+                let mut rows = conn
+                    .query(
+                        REPAIR_FIX_LINKS_SQL,
+                        params![fix_issue_id.as_str(), project_id.as_str()],
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    repair_issue_ids.insert(row.text(0)?);
+                }
+            }
+
+            let mut tip_incident_keys = std::collections::BTreeSet::<(String, i64, String)>::new();
+            if let Some(tip) = blocked_tip.as_deref() {
+                let mut latest_by_lane = std::collections::HashMap::<
+                    (String, Option<String>),
+                    (i64, String, String),
+                >::new();
+                let mut rows = conn
+                    .query(TIP_OBSERVATIONS_SQL, params![project_id.as_str(), tip])
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    let id = row.text(0)?;
+                    let check_name = row.text(1)?;
+                    let platform = row.opt_text(2)?;
+                    let ran_at = row.i64(3)?;
+                    let verdict = row.text(4)?;
+                    let key = (check_name, platform);
+                    let replace = match latest_by_lane.get(&key) {
+                        None => true,
+                        Some((prev_ran_at, prev_id, _)) => {
+                            (ran_at, id.as_str()) > (*prev_ran_at, prev_id.as_str())
+                        }
+                    };
+                    if replace {
+                        latest_by_lane.insert(key, (ran_at, id, verdict));
+                    }
+                }
+                for (_, obs_id, verdict) in latest_by_lane.into_values() {
+                    if verdict == "passed" {
+                        continue;
+                    }
+                    let mut rows = conn
+                        .query(
+                            EVIDENCE_FOR_OBSERVATION_SQL,
+                            params![obs_id.as_str(), project_id.as_str()],
+                        )
+                        .await?;
+                    while let Some(row) = rows.next().await? {
+                        tip_incident_keys.insert((row.text(0)?, row.i64(1)?, row.text(2)?));
+                    }
+                }
+            }
+
+            let mut representative =
+                std::collections::HashMap::<String, (i64, String, i64, String, String)>::new();
+            let mut consider = |issue_id: String,
+                                created_at: i64,
+                                fingerprint: String,
+                                generation: i64,
+                                identity: String,
+                                class: String| {
+                let replace = match representative.get(&issue_id) {
+                    None => true,
+                    Some((prev_created, prev_fp, prev_gen, _, _)) => {
+                        (created_at, fingerprint.as_str(), generation)
+                            < (*prev_created, prev_fp.as_str(), *prev_gen)
+                    }
+                };
+                if replace {
+                    representative.insert(
+                        issue_id,
+                        (created_at, fingerprint, generation, identity, class),
+                    );
+                }
+            };
+
+            for issue_id in &repair_issue_ids {
+                let mut rows = conn
+                    .query(
+                        INCIDENTS_FOR_ISSUE_SQL,
+                        params![issue_id.as_str(), project_id.as_str()],
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    consider(
+                        issue_id.clone(),
+                        row.i64(0)?,
+                        row.text(1)?,
+                        row.i64(2)?,
+                        row.text(3)?,
+                        row.text(4)?,
+                    );
+                }
+            }
+
+            for (fingerprint, generation, issue_id) in tip_incident_keys {
+                let mut rows = conn
+                    .query(
+                        INCIDENT_BY_KEY_SQL,
+                        params![
+                            project_id.as_str(),
+                            fingerprint.as_str(),
+                            generation,
+                            issue_id.as_str()
+                        ],
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    consider(
+                        issue_id.clone(),
+                        row.i64(0)?,
+                        fingerprint.clone(),
+                        generation,
+                        row.text(1)?,
+                        row.text(2)?,
+                    );
+                }
+            }
+
+            let mut ranked = Vec::new();
+            for (issue_id, (created_at, _, _, identity, class)) in representative {
+                let mut rows = conn
+                    .query(
+                        OPEN_INCIDENT_ISSUE_SQL,
+                        params![issue_id.as_str(), project_id.as_str()],
+                    )
+                    .await?;
+                if let Some(row) = rows.next().await? {
+                    ranked.push((created_at, row.i64(0)?, class, identity, row.text(1)?));
+                }
+            }
+            ranked.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            ranked.truncate(8);
+            Ok(ranked
+                .into_iter()
+                .map(|(created_at, number, class, identity, title)| Incident {
+                    reference: cairn_uri::build_issue_uri(&project, number as i32),
+                    signature: serde_json::Value::String(format!(
+                        "{}: {}",
+                        compact_line(&class, 24),
+                        compact_line(&identity, 72)
+                    )),
+                    reason: compact_line(&title, 112),
+                    opened_at_ms: created_at * 1_000,
+                })
+                .collect())
+        })
+    })
     .await
 }
 
@@ -589,7 +767,7 @@ async fn snapshot(
     let escalated_issues = db
         .query_all(
             "SELECT DISTINCT i.number FROM merge_queue_fixes f
-             JOIN issues i ON i.id = f.issue_id AND i.project_id = f.project_id
+             JOIN issues i ON i.id = f.issue_id AND +i.project_id = f.project_id
              WHERE f.project_id = ?1 AND f.state = 'escalated' AND i.closed_at IS NULL
                AND i.merged_at IS NULL AND i.done_at IS NULL ORDER BY i.number",
             (project_id.to_owned(),),
@@ -1180,4 +1358,46 @@ mod tests {
          duration_ms, cadence, output_tail, number)
         VALUES ('ledger-id', 'p', 'candidate', 'tree', 'test', 'input', 'env', 0, 'passed',
                 1, 1, 1, 1, 5, 1, 'manual', 'ok', 57)";
+
+    #[tokio::test]
+    async fn merge_queue_projection_queries_seek_their_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("plan.db"))
+            .await
+            .unwrap();
+        let cases: &[(&str, &str)] = &[
+            (BATCH_LANES_SQL, "idx_check_requests_merge_queue_batch"),
+            (
+                REPAIR_MEMBERS_SQL,
+                "sqlite_autoindex_merge_queue_batch_members_1",
+            ),
+            (REPAIR_FIX_LINKS_SQL, "idx_main_incident_fixes_fix"),
+            (
+                TIP_OBSERVATIONS_SQL,
+                "idx_check_result_observations_project_commit",
+            ),
+            (
+                EVIDENCE_FOR_OBSERVATION_SQL,
+                "idx_main_incident_evidence_observation",
+            ),
+            (INCIDENTS_FOR_ISSUE_SQL, "idx_main_incidents_issue"),
+            (INCIDENT_BY_KEY_SQL, "sqlite_autoindex_main_incidents_1"),
+            (OPEN_INCIDENT_ISSUE_SQL, "sqlite_autoindex_issues_1"),
+        ];
+        for (sql, expected_index) in cases {
+            let plan = db
+                .query_all(format!("EXPLAIN QUERY PLAN {sql}"), (), |row| row.text(3))
+                .await
+                .unwrap();
+            let joined = plan.join("\n");
+            assert!(
+                joined.contains(expected_index),
+                "expected {expected_index} in plan for:\n{sql}\ngot:\n{joined}"
+            );
+            assert!(
+                !joined.contains("SCAN "),
+                "unexpected table scan in plan for:\n{sql}\ngot:\n{joined}"
+            );
+        }
+    }
 }

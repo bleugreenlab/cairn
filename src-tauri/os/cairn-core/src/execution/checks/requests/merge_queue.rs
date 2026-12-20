@@ -573,8 +573,9 @@ pub(super) async fn merge_queue_lane_wires(
         let open = db
             .query_opt_text(
                 format!(
-                    "SELECT id FROM check_requests
-                      WHERE project_id=?1 AND merge_queue_lane=?2 AND state IN {OPEN_STATES} LIMIT 1"
+                    "SELECT id FROM check_requests INDEXED BY idx_check_requests_merge_queue_lane
+                      WHERE project_id=?1 AND merge_queue_lane=?2 AND merge_queue_lane IS NOT NULL
+                        AND state IN {OPEN_STATES} LIMIT 1"
                 ),
                 (project_id.to_string(), lane.lane_key.clone()),
             )
@@ -624,8 +625,9 @@ async fn warm_executor(
 ) -> Option<String> {
     let machine = db
         .query_opt_text(
-            "SELECT executor FROM check_requests
-              WHERE project_id=?1 AND merge_queue_lane=?2 AND id<>?3 AND executor IS NOT NULL
+            "SELECT executor FROM check_requests INDEXED BY idx_check_requests_merge_queue_lane
+              WHERE project_id=?1 AND merge_queue_lane=?2 AND merge_queue_lane IS NOT NULL
+                AND id<>?3 AND executor IS NOT NULL
               ORDER BY state_since_ms DESC LIMIT 1",
             (project_id.to_string(), lane.to_string(), except.to_string()),
         )
@@ -643,7 +645,10 @@ async fn batch_rows(
     for db in orch.db.all_dbs().await {
         let rows = db
             .query_all(
-                format!("SELECT {ROW_COLUMNS} FROM check_requests WHERE merge_queue_batch_id=?1"),
+                format!(
+                    "SELECT {ROW_COLUMNS} FROM check_requests INDEXED BY idx_check_requests_merge_queue_batch
+                      WHERE merge_queue_batch_id=?1 AND merge_queue_batch_id IS NOT NULL"
+                ),
                 (batch_id.to_string(),),
                 CheckRequestRow::from_row,
             )
