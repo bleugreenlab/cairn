@@ -281,6 +281,7 @@ pub fn settle_missing_handoff_at_head(
 enum HeadSource {
     /// Read the node's own branch through the version-control store.
     Branch,
+    #[cfg(any(test, feature = "test-utils"))]
     Given(Option<String>),
 }
 
@@ -312,6 +313,7 @@ fn settle_with(
         // version-control read. A gated node's head is its logical head, the
         // one its submissions are judged against.
         let head = match head {
+            #[cfg(any(test, feature = "test-utils"))]
             HeadSource::Given(head) => head,
             HeadSource::Branch if gated => {
                 crate::execution::cache::resolve_job_logical_head(&orch, &job_id)

@@ -913,6 +913,7 @@ mod tests {
                     "BoundedBatchPreparation": {"arrivals": 0, "seeded_occupants": 0},
                     "HeldScratchInput": {"arrivals": 1, "seeded_occupants": 1},
                     "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
+                    "IdleMemoryFallback": {"arrivals": 0, "seeded_occupants": 0},
                     "BranchPreviewResidency": {"arrivals": 0, "seeded_occupants": 0},
                     "ItemSandboxMode": {"arrivals": 0, "seeded_occupants": 0},
                     "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},

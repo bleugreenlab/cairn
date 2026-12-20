@@ -4786,6 +4786,7 @@ pub struct CallDeadlines {
 }
 
 impl CallDeadlines {
+    #[cfg(any(test, feature = "test-utils"))]
     fn for_request(arrival: tokio::time::Instant, request: &McpCallbackRequest) -> Self {
         Self::for_batch(arrival, request, &request.payload)
     }

@@ -13,6 +13,7 @@ use cairn_fleet::drain_projection::CommittedDrains;
 use cairn_fleet::drain_projection::AdmissionFenceToken;
 pub(super) type DrainProjection = cairn_fleet::drain_projection::DrainProjection<{ cfg!(test) }>;
 
+#[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::runtime::AdmissionSendError;
 
 impl Fleet {
@@ -101,6 +102,7 @@ impl Fleet {
         self.drain_projection.lock().unwrap().blockers(executor_id)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub(super) fn send_new_admission(
         &self,
         selected: &SelectedExecutor,

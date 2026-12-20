@@ -12446,6 +12446,10 @@ pub struct LearnedResourceEstimate {
 /// A runner talking to an older executor has no warm
 /// inventory and treats a non-resident offer as requiring a project ticket.
 /// Older executors: gated by [`PeerFeature::WarmCellRoom`].
+///
+/// No protocol bump: placement simulation counts the existing retired features
+/// and replays test captures at the supported floor. The Linux membership
+/// parser returns the same value, so an older peer sees the same messages and behavior.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 214;
 
 #[cfg(test)]

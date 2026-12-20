@@ -600,7 +600,7 @@ async fn main_incidents(
                     ranked.push((created_at, row.i64(0)?, class, identity, row.text(1)?));
                 }
             }
-            ranked.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            ranked.sort_by_key(|entry| (entry.0, entry.1));
             ranked.truncate(8);
             Ok(ranked
                 .into_iter()

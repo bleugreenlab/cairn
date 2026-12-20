@@ -63,6 +63,7 @@ pub mod residency;
 pub use cairn_common::executor_protocol::memory_reservation_cap;
 #[cfg(test)]
 use cairn_fleet::resident_relay;
+#[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::resource_profiles;
 use cairn_fleet::rollout;
 use cairn_fleet::rollout::ArtifactUnavailable;
@@ -97,6 +98,9 @@ use cairn_common::executor_protocol::executor_names_match;
 use cairn_common::executor_protocol::MachineModelResident;
 #[cfg(test)]
 use cairn_common::executor_protocol::MachineSample;
+pub(crate) use cairn_common::executor_protocol::PublicationCustody;
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) use cairn_common::executor_protocol::PublicationKind;
 use cairn_common::executor_protocol::PublishIsolationEvidence;
 use cairn_common::executor_protocol::SandboxCapabilityEvidence;
 #[cfg(test)]
@@ -105,14 +109,10 @@ use cairn_common::executor_protocol::ScratchSyncEstimate;
 use cairn_common::executor_protocol::{
     CellCommandClass, ObservationReuse, PlacementReason, PlacementSelection, PlacementSyncCost,
 };
+#[cfg(any(test, feature = "test-utils"))]
 use cairn_common::executor_protocol::{
     CellResidency, DeclineReason, ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity,
-    ExecutorMessage, ExecutorSelector, ExecutorSubstrateReport, ObjectTransferCoordinate,
-    PlacementDecision, PlacementOutcome, PlacementPolicyEvidence, PlacementRejection,
-    PlacementRejectionReason, ProcessBatchItem, RemoteConnectionTransition, RepositoryLocator,
-    ResidencyAcquireRequest, ResidencyFailureKind, ResidencyFence, ResidencyHolder,
-    ResidencyOperation, ResidencyResult, ResidencyRuntimeConfig, EXECUTOR_PROGRESS_FRESHNESS_MS,
-    LOCAL_EXECUTOR_NAME, RESIDENCY_ACQUIRE_ATTEMPT_ID,
+    ExecutorSubstrateReport,
 };
 #[cfg(test)]
 use cairn_common::executor_protocol::{
@@ -120,7 +120,14 @@ use cairn_common::executor_protocol::{
     ExecutorSubstrateState, MaterializationReadFailureKind, PlacementMobility, ProcessBatch,
     ProcessSandboxMode, RemoteLinkState, ResidentProcessEvent, UpdateReport,
 };
-pub(crate) use cairn_common::executor_protocol::{PublicationCustody, PublicationKind};
+use cairn_common::executor_protocol::{
+    ExecutorMessage, ExecutorSelector, ObjectTransferCoordinate, PlacementDecision,
+    PlacementOutcome, PlacementPolicyEvidence, PlacementRejection, PlacementRejectionReason,
+    ProcessBatchItem, RemoteConnectionTransition, RepositoryLocator, ResidencyAcquireRequest,
+    ResidencyFailureKind, ResidencyFence, ResidencyHolder, ResidencyOperation, ResidencyResult,
+    ResidencyRuntimeConfig, EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME,
+    RESIDENCY_ACQUIRE_ATTEMPT_ID,
+};
 #[cfg(test)]
 use cairn_common::executor_protocol::{PublishIsolationVerdict, PUBLISH_ISOLATION_STALE_AFTER_MS};
 #[cfg(test)]

@@ -8,7 +8,7 @@
 //!
 //! Two seams keep the mechanics testable and the source replaceable:
 //! [`ServiceHost`] places and talks to a process (production: the service
-//! lease, `host.rs`), and [`SourceProvider`] opens an owner's packages
+//! lease, `host.rs`), and [`SourceProvider`](cairn_fleet::project_services::sources::SourceProvider) opens an owner's packages
 //! (production: the base-branch tip for a project, the thread's store for a
 //! thread). [`apply_source`] is the one function that turns "the source may
 //! have changed" into starts, replacements, and stops, whether the change was
@@ -27,9 +27,11 @@ use serde_json::{json, Value};
 #[cfg(any(test, feature = "test-utils"))]
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::Mutex as StdMutex;
 #[cfg(any(test, feature = "test-utils"))]
 use std::sync::RwLock;
-use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 #[cfg(any(test, feature = "test-utils"))]
 use tokio::sync::mpsc;
@@ -47,17 +49,20 @@ use cairn_fleet::project_services::log::{LogEntry, LogKind};
 use cairn_fleet::project_services::rows;
 use cairn_fleet::project_services::runs::{ServiceRun, ServiceRunRole};
 use cairn_fleet::project_services::schedule;
-use cairn_fleet::project_services::sources::{OwnerSources, ServiceSourceHost, SourceProvider};
+use cairn_fleet::project_services::sources::ServiceSourceHost;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::project_services::sources::{OwnerSources, SourceProvider};
 #[cfg(test)]
 use cairn_fleet::project_services::state::ServiceRef;
 use cairn_fleet::project_services::state::{Cell, Incarnation, Phase, ServiceSupervisor};
 use cairn_fleet::project_services::state::{CRASH_LIMIT, CRASH_WINDOW};
 use cairn_fleet::project_services::types::{
-    CallBatch, CallError, CallOutcome, CallRequest, LaunchError, LaunchSpec, MachineView,
-    ServiceStatus,
+    CallBatch, CallError, CallOutcome, CallRequest, LaunchSpec, MachineView,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::project_services::types::{HostEvent, HostInput, HostProcess, ProbeOutput};
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::project_services::types::{LaunchError, ServiceStatus};
 use cairn_fleet::project_services::ServiceOwner;
 
 /// The first wait before an automatic restart the substrate refused to place
