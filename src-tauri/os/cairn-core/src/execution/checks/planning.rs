@@ -1062,14 +1062,14 @@ pub(crate) async fn submit_regeneration_lease(
                 .into(),
         );
     }
-    submit_check_batch(orch, lease, regeneration).await
+    off_frame(|| submit_check_batch(orch, lease, regeneration)).await
 }
 
 pub(super) async fn submit_admitted_check_batch(
     orch: &Orchestrator,
     batch: PlannedCheckBatchRequest,
 ) -> Result<PlannedCheckBatchOutcome, String> {
-    submit_check_batch(orch, batch, None).await
+    off_frame(|| submit_check_batch(orch, batch, None)).await
 }
 
 async fn submit_check_batch(
