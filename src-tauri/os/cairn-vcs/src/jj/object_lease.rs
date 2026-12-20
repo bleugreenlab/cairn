@@ -12,12 +12,15 @@ struct State {
     next_ticket: u64,
     live: BTreeSet<u64>,
     reclaiming: bool,
+    stable_readers: usize,
 }
 
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     released: Condvar,
+    #[cfg(test)]
+    reclamation_waiting: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -99,9 +102,65 @@ impl Drop for ObjectLease {
     }
 }
 
+pub struct StableStoreReader(Arc<Shared>);
+
+impl StableStoreReader {
+    pub fn for_store(store: &Path) -> Result<Self, String> {
+        let git_dir = super::store_git_dir(store)
+            .ok_or_else(|| format!("resolve stable reader store {}", store.display()))?;
+        Self::for_git_dir(&git_dir)
+    }
+
+    fn for_git_dir(git_dir: &Path) -> Result<Self, String> {
+        let shared = shared(git_dir)?;
+        {
+            let mut state = shared.lock();
+            if state.reclaiming {
+                return Err(format!(
+                    "{RECLAMATION_DEFERRED}: store maintenance is active"
+                ));
+            }
+            state.stable_readers += 1;
+        }
+        Ok(Self(shared))
+    }
+}
+
+impl Drop for StableStoreReader {
+    fn drop(&mut self) {
+        self.0.lock().stable_readers -= 1;
+    }
+}
+
 pub(super) struct Reclamation(Arc<Shared>);
 
+impl State {
+    fn check_stable_readers(&self) -> Result<(), String> {
+        if self.stable_readers != 0 {
+            return Err(format!(
+                "{RECLAMATION_DEFERRED}: a stable backup reader is active"
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Reclamation {
+    pub(super) fn for_compaction(git_dir: &Path) -> Result<Self, String> {
+        let shared = shared(git_dir)?;
+        {
+            let mut state = shared.lock();
+            state.check_stable_readers()?;
+            if state.reclaiming {
+                return Err(format!(
+                    "{RECLAMATION_DEFERRED}: store maintenance is active"
+                ));
+            }
+            state.reclaiming = true;
+        }
+        Ok(Self(shared))
+    }
+
     pub(super) fn begin(git_dir: &Path, patience: Duration) -> Result<Self, String> {
         let shared = shared(git_dir)?;
         let deadline = Instant::now() + patience;
@@ -113,6 +172,7 @@ impl Reclamation {
         }
         let epoch = state.next_ticket;
         loop {
+            state.check_stable_readers()?;
             let older = state.live.range(..epoch).count();
             if older == 0 {
                 break;
@@ -125,6 +185,10 @@ impl Reclamation {
                     patience.as_secs()
                 ));
             }
+            #[cfg(test)]
+            shared
+                .reclamation_waiting
+                .store(true, std::sync::atomic::Ordering::Release);
             state = shared
                 .released
                 .wait_timeout(state, deadline - now)
@@ -159,6 +223,57 @@ mod tests {
     use super::*;
 
     const NOW: Duration = Duration::ZERO;
+
+    #[test]
+    fn stable_reader_excludes_deletion_and_compaction_across_aliases() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path();
+        std::fs::create_dir(path.join("child")).unwrap();
+        let alias = path.join("child/..");
+        let reader = StableStoreReader::for_git_dir(&alias).unwrap();
+        let ordinary = ObjectLease::acquire(path).unwrap();
+        assert!(Reclamation::begin(path, NOW)
+            .err()
+            .unwrap()
+            .contains("backup reader"));
+        assert!(Reclamation::for_compaction(path)
+            .err()
+            .unwrap()
+            .contains("backup reader"));
+        drop(reader);
+        let compacting = Reclamation::for_compaction(path).unwrap();
+        assert!(StableStoreReader::for_git_dir(&alias).is_err());
+        drop(compacting);
+        drop(ordinary);
+        let reclaiming = Reclamation::begin(path, NOW).unwrap();
+        assert!(StableStoreReader::for_git_dir(&alias).is_err());
+        drop(reclaiming);
+        assert!(StableStoreReader::for_git_dir(&alias).is_ok());
+    }
+
+    #[test]
+    fn reader_admitted_during_pending_reclamation_wins() {
+        use std::sync::atomic::Ordering;
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let older = ObjectLease::acquire(directory.path()).unwrap();
+        let path = directory.path().to_path_buf();
+        let waiting = std::thread::spawn(move || Reclamation::begin(&path, Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !older.shared.reclamation_waiting.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "reclamation did not start waiting"
+            );
+            std::thread::yield_now();
+        }
+        let reader = StableStoreReader::for_git_dir(directory.path()).unwrap();
+        drop(older);
+        let error = waiting.join().unwrap().err().unwrap();
+        assert!(error.contains("backup reader"), "{error}");
+        drop(reader);
+        assert!(Reclamation::begin(directory.path(), NOW).is_ok());
+    }
 
     #[test]
     fn a_lease_is_granted_while_a_reclamation_runs() {

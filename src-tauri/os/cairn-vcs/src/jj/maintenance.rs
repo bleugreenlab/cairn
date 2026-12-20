@@ -199,6 +199,7 @@ pub struct ObjectStoreCompaction {
 }
 
 pub fn compact_object_store(git_dir: &Path) -> Result<ObjectStoreCompaction, String> {
+    let _maintenance = super::object_lease::Reclamation::for_compaction(git_dir)?;
     require_git(
         git_dir,
         (2, 34),

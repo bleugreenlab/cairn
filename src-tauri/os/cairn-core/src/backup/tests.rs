@@ -480,6 +480,260 @@ fn git(repo: &Path, args: &[&str]) {
     cairn_vcs::jj::testing::git(repo, args);
 }
 
+#[tokio::test]
+async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
+    use super::jj_job::{CaptureHook, CAPTURE_HOOK};
+    use crate::orchestrator::StoreLockClass;
+    use std::time::Duration;
+
+    let bin = cairn_vcs::jj::testing::jj_bin().expect("jj fixture binary");
+    let (orch, root) = orchestrator(Some(&bin)).await;
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    cairn_vcs::jj::testing::init_project(&repo);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p1', 'default', 'Project', 'proj', ?1, 1, 1)",
+            (repo.to_string_lossy().to_string(),),
+        )
+        .await
+        .unwrap();
+    let archive = root.join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    let mut destination = destination();
+    destination.target = cairn_config::storage::DestinationTarget::Directory {
+        path: archive.to_string_lossy().into_owned(),
+    };
+    let (_cancel, cancelled) = watch::channel(false);
+    let ctx = Arc::new(
+        JobContext::with_backend(
+            &orch,
+            Arc::new(cairn_storage::file::FileBackend::new(archive)),
+            &destination,
+            cancelled,
+        )
+        .await
+        .unwrap(),
+    );
+    let op_head = || {
+        jj.run(
+            &store,
+            &[
+                "op",
+                "log",
+                "-n1",
+                "--no-graph",
+                "-T",
+                "id",
+                "--ignore-working-copy",
+            ],
+            "read the live operation",
+        )
+        .unwrap()
+    };
+    let cut_head = op_head();
+    let snapshot_prefix = format!("backups/jj/{}/p1/snapshots/", ctx.instance_id);
+    let manifests = || async {
+        cairn_storage::backup::list_all(ctx.backend.as_ref(), &snapshot_prefix)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.key.ends_with("/manifest.json"))
+            .count()
+    };
+    let subject = JjJob.subjects(&ctx).await.unwrap().remove(0);
+
+    for stall in [true, false] {
+        let (cut_tx, mut cut_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (scan_tx, mut scan_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_cut, cut_released) = std::sync::mpsc::channel();
+        let (release_scan, scan_released) = std::sync::mpsc::channel();
+        let cut_released = std::sync::Mutex::new(cut_released);
+        let scan_released = std::sync::Mutex::new(scan_released);
+        let hook: CaptureHook = Arc::new(move |phase, path| match phase {
+            "cut" => {
+                cut_tx.send(()).unwrap();
+                cut_released.lock().unwrap().recv().unwrap();
+                if stall {
+                    std::fs::write(path.join("late-output"), "must never publish").unwrap();
+                }
+            }
+            "mutable-directory" => {
+                for pruned in [
+                    "jj/repo/index",
+                    "jj/repo/op_store/operations",
+                    "jj/repo/op_store/views",
+                ] {
+                    assert!(!path.starts_with(pruned), "entered {}", path.display());
+                }
+                if let Ok(fanout) = path.strip_prefix("git/objects") {
+                    assert!(!fanout.components().next().is_some_and(|name| {
+                        let name = name.as_os_str().to_string_lossy();
+                        name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }));
+                }
+            }
+            "immutable-walk" => {
+                scan_tx.send(()).unwrap();
+                scan_released.lock().unwrap().recv().unwrap();
+            }
+            _ => {}
+        });
+        let (ctx_for, subject_for) = (ctx.clone(), subject.clone());
+        let backup = cairn_common::task::spawn(CAPTURE_HOOK.scope(hook, async move {
+            JjJob.run(&ctx_for, &subject_for, None).await
+        }));
+        let bound = Duration::from_secs(4);
+        tokio::time::timeout(bound, cut_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let acquire = orch.acquire_jj_store_lock_with_timeout(
+            &store,
+            StoreLockClass::Foreground,
+            "backup test writer",
+            Some(bound),
+        );
+        tokio::pin!(acquire);
+        assert!(matches!(
+            futures_util::poll!(&mut acquire),
+            std::task::Poll::Pending
+        ));
+        if stall {
+            let guard = tokio::time::timeout(bound, acquire).await.unwrap().unwrap();
+            assert!(!backup.is_finished(), "the stalled worker has not drained");
+            drop(guard);
+            release_cut.send(()).unwrap();
+            let result = backup.await.unwrap();
+            assert_eq!(result.outcome, BackupOutcome::Failed, "{:?}", result.detail);
+            assert!(result
+                .lock_held_ms
+                .is_some_and(|ms| (1900..3500).contains(&ms)));
+            assert_eq!(manifests().await, 0);
+        } else {
+            release_cut.send(()).unwrap();
+            tokio::time::timeout(bound, scan_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let guard = tokio::time::timeout(bound, acquire).await.unwrap().unwrap();
+            std::fs::write(repo.join("later"), "not in the captured commit").unwrap();
+            git(&repo, &["add", "later"]);
+            git(&repo, &["commit", "-q", "-m", "after cut"]);
+            git(&repo, &["branch", "after-cut"]);
+            cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+            assert_ne!(op_head(), cut_head);
+            drop(guard);
+            release_scan.send(()).unwrap();
+            let result = backup.await.unwrap();
+            assert_eq!(result.outcome, BackupOutcome::Ok, "{:?}", result.detail);
+            let snapshot = SnapshotId::parse(result.snapshot_id.as_deref().unwrap()).unwrap();
+            let into = root.join("cut-restored");
+            JjJob
+                .restore(
+                    &ctx,
+                    &subject.id,
+                    &snapshot,
+                    &into,
+                    &into,
+                    &RestoreOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert!(!into.join("git/refs/heads/after-cut").exists());
+            let restored_operation = jj
+                .run(
+                    &into.join("jj-store"),
+                    &[
+                        "op",
+                        "log",
+                        "-n1",
+                        "--no-graph",
+                        "-T",
+                        "id",
+                        "--ignore-working-copy",
+                    ],
+                    "read the restored operation",
+                )
+                .unwrap();
+            assert_eq!(restored_operation, cut_head);
+            assert!(!into.join("late-output").exists());
+
+            let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let scans_for_hook = scans.clone();
+            let repo_for_hook = repo.clone();
+            let repack: CaptureHook = Arc::new(move |phase, _| {
+                use std::sync::atomic::Ordering::Relaxed;
+                if phase == "scan" && scans_for_hook.fetch_add(1, Relaxed) == 0 {
+                    git(&repo_for_hook, &["repack", "-a", "-d", "-q"]);
+                }
+            });
+            let incremental = CAPTURE_HOOK
+                .scope(repack, JjJob.run(&ctx, &subject, None))
+                .await;
+            assert_eq!(
+                incremental.outcome,
+                BackupOutcome::Ok,
+                "{:?}",
+                incremental.detail
+            );
+            assert_eq!(scans.load(std::sync::atomic::Ordering::Relaxed), 2);
+            assert_ne!(incremental.generation, result.generation);
+            let latest = SnapshotId::parse(incremental.snapshot_id.as_deref().unwrap()).unwrap();
+            JjJob.verify(&ctx, &subject.id, &latest).await.unwrap();
+
+            let op_file = store
+                .join(".jj/repo/op_store/operations")
+                .join(op_head().trim());
+            let saved = root.join("held-operation");
+            let (op_for_hook, saved_for_hook) = (op_file.clone(), saved.clone());
+            let delete_reused: CaptureHook = Arc::new(move |phase, _| match phase {
+                "scan" if saved_for_hook.exists() => {
+                    std::fs::rename(&saved_for_hook, &op_for_hook).unwrap();
+                }
+                "uploaded" => {
+                    std::fs::rename(&op_for_hook, &saved_for_hook).unwrap();
+                }
+                _ => {}
+            });
+            let refused = CAPTURE_HOOK
+                .scope(delete_reused, JjJob.run(&ctx, &subject, None))
+                .await;
+            std::fs::rename(&saved, &op_file).unwrap();
+            assert_eq!(
+                refused.outcome,
+                BackupOutcome::Failed,
+                "{:?}",
+                refused.detail
+            );
+            assert!(refused.detail.unwrap().contains("vanished"));
+            assert_eq!(manifests().await, 2);
+
+            std::fs::write(repo.join("later"), "a new object for the appended pack").unwrap();
+            git(&repo, &["add", "later"]);
+            git(&repo, &["commit", "-q", "-m", "another commit"]);
+            cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+            let repo_for_hook = repo.clone();
+            let append_pack: CaptureHook = Arc::new(move |phase, _| {
+                if phase == "uploaded" {
+                    git(&repo_for_hook, &["repack", "-a", "-q"]);
+                }
+            });
+            let appended = CAPTURE_HOOK
+                .scope(append_pack, JjJob.run(&ctx, &subject, None))
+                .await;
+            assert_eq!(appended.outcome, BackupOutcome::Ok, "{:?}", appended.detail);
+            let snapshot = SnapshotId::parse(appended.snapshot_id.as_deref().unwrap()).unwrap();
+            JjJob.verify(&ctx, &subject.id, &snapshot).await.unwrap();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
     let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {

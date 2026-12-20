@@ -387,7 +387,13 @@ pub(crate) async fn compact(
             move || cairn_core_base::jj::compact_object_store(&git_dir)
         })
         .await
-        .map_err(failed),
+        .map_err(|error| {
+            if error.starts_with(cairn_core_base::jj::RECLAMATION_DEFERRED) {
+                format!("skipped:{error}")
+            } else {
+                failed(error)
+            }
+        }),
     };
     log_object_step(&project.store, "compaction", &result);
     record_compaction(db, project, started, &result, &before).await;

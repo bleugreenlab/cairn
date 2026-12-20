@@ -81,14 +81,14 @@ pub(crate) fn classify(path: &str) -> FileClass {
     match segments.as_slice() {
         ["jj", "repo", "index", "type"] => FileClass::Mutable,
         ["jj", "repo", "index", ..] => FileClass::Skip,
-        ["jj", "repo", "op_store", "operations" | "views", _] => FileClass::Immutable,
+        ["jj", "repo", "op_store", "operations" | "views", _, ..] => FileClass::Immutable,
         ["jj", "repo", "store", "extra", file] if *file != "heads" => FileClass::Immutable,
         ["git", "objects", "pack", file]
             if file.ends_with(".pack") || file.ends_with(".idx") || file.ends_with(".rev") =>
         {
             FileClass::Immutable
         }
-        ["git", "objects", fanout, _] if fanout.len() == 2 && is_hex(fanout) => {
+        ["git", "objects", fanout, _, ..] if fanout.len() == 2 && is_hex(fanout) => {
             FileClass::Immutable
         }
         _ => FileClass::Mutable,
@@ -96,13 +96,24 @@ pub(crate) fn classify(path: &str) -> FileClass {
 }
 
 fn walk(root: &Path, base: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
+    walk_filtered(root, base, out, &|_, _| true)
+}
+
+fn walk_filtered(
+    root: &Path,
+    base: &str,
+    out: &mut Vec<(String, PathBuf)>,
+    include: &impl Fn(&str, bool) -> bool,
+) -> std::io::Result<()> {
     let metadata = match std::fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
     if metadata.is_file() {
-        out.push((base.to_string(), root.to_path_buf()));
+        if include(base, false) {
+            out.push((base.to_string(), root.to_path_buf()));
+        }
         return Ok(());
     }
     if !metadata.is_dir() {
@@ -110,16 +121,15 @@ fn walk(root: &Path, base: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::R
     }
     let mut pending = vec![(root.to_path_buf(), base.to_string())];
     while let Some((dir, prefix)) = pending.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
+        let entries = std::fs::read_dir(&dir)?;
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = format!("{prefix}/{name}");
             let kind = entry.file_type()?;
+            if !include(&path, kind.is_dir()) {
+                continue;
+            }
             if kind.is_dir() {
                 pending.push((entry.path(), path));
             } else if kind.is_file() {
@@ -130,62 +140,86 @@ fn walk(root: &Path, base: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::R
     Ok(())
 }
 
-pub(crate) fn tree_files(layout: &StoreLayout) -> std::io::Result<Vec<(String, PathBuf)>> {
+fn tree_files(
+    layout: &StoreLayout,
+    class: FileClass,
+    #[cfg(test)] hook: Option<&CaptureHook>,
+) -> std::io::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     let jj = layout.store.join(".jj");
-    walk(&jj.join("repo"), "jj/repo", &mut out)?;
-    walk(&jj.join("working_copy"), "jj/working_copy", &mut out)?;
-    walk(
-        &jj.join("cairn-origin-authoritative-branches"),
-        "jj/cairn-origin-authoritative-branches",
-        &mut out,
-    )?;
-    walk(&layout.git.join("objects"), "git/objects", &mut out)?;
-    walk(&layout.git.join("refs"), "git/refs", &mut out)?;
-    walk(&layout.git.join("packed-refs"), "git/packed-refs", &mut out)?;
-    walk(&layout.git.join("HEAD"), "git/HEAD", &mut out)?;
-    out.retain(|(path, _)| classify(path) != FileClass::Skip);
+    let include = |path: &str, directory: bool| {
+        if !directory {
+            return classify(path) == class;
+        }
+        let (parent, name) = path.rsplit_once('/').unwrap_or_default();
+        let descend = match parent {
+            "jj/repo/op_store" if matches!(name, "operations" | "views") => {
+                class == FileClass::Immutable
+            }
+            "git/objects" if name.len() == 2 && is_hex(name) => class == FileClass::Immutable,
+            "jj/repo" if name == "index" => false,
+            _ => true,
+        };
+        #[cfg(test)]
+        if let Some(hook) = hook.filter(|_| descend && class == FileClass::Mutable) {
+            hook("mutable-directory", Path::new(path));
+        }
+        descend
+    };
+    for (root, prefix) in [
+        (jj.join("repo"), "jj/repo"),
+        (jj.join("working_copy"), "jj/working_copy"),
+        (
+            jj.join("cairn-origin-authoritative-branches"),
+            "jj/cairn-origin-authoritative-branches",
+        ),
+        (layout.git.join("objects"), "git/objects"),
+        (layout.git.join("refs"), "git/refs"),
+        (layout.git.join("packed-refs"), "git/packed-refs"),
+        (layout.git.join("HEAD"), "git/HEAD"),
+    ] {
+        walk_filtered(&root, prefix, &mut out, &include)?;
+        #[cfg(test)]
+        if let Some(hook) = hook.filter(|_| class == FileClass::Immutable && prefix == "jj/repo") {
+            hook("immutable-walk", &layout.store);
+        }
+    }
+    if class == FileClass::Mutable {
+        walk_filtered(
+            &jj.join("repo/index/type"),
+            "jj/repo/index/type",
+            &mut out,
+            &include,
+        )?;
+    }
     out.sort();
     Ok(out)
 }
 
-pub(crate) fn generation(layout: &StoreLayout) -> String {
+fn generation(jj: &Path, git: &Path) -> std::io::Result<String> {
+    let mut files = Vec::new();
+    for (root, prefix) in [
+        (jj.join("repo/op_heads/heads"), "op"),
+        (jj.join("working_copy"), "working_copy"),
+        (git.join("HEAD"), "HEAD"),
+        (git.join("packed-refs"), "packed-refs"),
+        (git.join("refs"), "refs"),
+    ] {
+        walk_filtered(&root, prefix, &mut files, &|path, _| {
+            classify(path) != FileClass::Skip
+        })?;
+    }
+    files.sort();
     let mut digest = Sha256::new();
-    let names = |dir: &Path| {
-        let mut listed: Vec<String> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        listed.sort();
-        listed
-    };
-    for name in names(&layout.store.join(".jj/repo/op_heads/heads")) {
-        digest.update(format!("op:{name}\n"));
+    digest.update(b"jj-cut-v1");
+    for (name, path) in files {
+        let bytes = std::fs::read(path)?;
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name.as_bytes());
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
     }
-    for name in names(&layout.git.join("objects/pack")) {
-        digest.update(format!("pack:{name}\n"));
-    }
-    let head = std::fs::read(layout.git.join("HEAD")).unwrap_or_default();
-    digest.update(b"head:");
-    digest.update(&head);
-    let stamp = |path: &Path| {
-        std::fs::metadata(path)
-            .map(|metadata| format!("{}:{}", metadata.len(), tree::mtime_ns(&metadata)))
-            .unwrap_or_else(|_| "absent".into())
-    };
-    digest.update(format!(
-        "packed:{}\n",
-        stamp(&layout.git.join("packed-refs"))
-    ));
-    let mut refs = Vec::new();
-    let _ = walk(&layout.git.join("refs"), "refs", &mut refs);
-    refs.sort();
-    for (name, path) in refs {
-        digest.update(format!("ref:{name}:{}\n", stamp(&path)));
-    }
-    format!("{:x}", digest.finalize())
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 pub(crate) fn ref_lines(git: &Path) -> Vec<String> {
@@ -221,76 +255,276 @@ fn refs_digest(lines: &[String]) -> String {
     sha256_hex(lines.join("\n").as_bytes())
 }
 
+const CUT_BUDGET: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+pub(super) type CaptureHook = std::sync::Arc<dyn Fn(&str, &Path) + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static CAPTURE_HOOK: CaptureHook;
+}
+
 struct Capture {
     state: Vec<(String, PathBuf)>,
     immutable: Vec<ListedFile>,
-    lock_held: Duration,
+    reader: std::sync::Arc<cairn_core_base::jj::StableStoreReader>,
 }
 
-type CapturedFiles = (Vec<(String, PathBuf)>, Vec<ListedFile>);
-
-fn capture_files(layout: &StoreLayout, state_dir: &Path) -> Result<CapturedFiles, String> {
-    let files = tree_files(layout).map_err(|error| format!("list the store: {error}"))?;
+fn capture_state(
+    layout: &StoreLayout,
+    state_dir: &Path,
+    deadline: Instant,
+    #[cfg(test)] hook: Option<&CaptureHook>,
+) -> Result<Vec<(String, PathBuf)>, BackupError> {
+    if Instant::now() >= deadline {
+        return Err(BackupError::Io("mutable cut exceeded its budget".into()));
+    }
+    let files = tree_files(
+        layout,
+        FileClass::Mutable,
+        #[cfg(test)]
+        hook,
+    )
+    .map_err(walk_error)?;
     let mut state = Vec::new();
-    let mut immutable = Vec::new();
     for (path, abs) in files {
-        match classify(&path) {
-            FileClass::Immutable => {
-                let Ok(metadata) = std::fs::metadata(&abs) else {
-                    continue;
-                };
-                immutable.push(ListedFile {
-                    path,
-                    size: metadata.len(),
-                    mtime_ns: tree::mtime_ns(&metadata),
-                    abs,
-                });
+        if Instant::now() >= deadline {
+            return Err(BackupError::Io("mutable cut exceeded its budget".into()));
+        }
+        let staged = state_dir.join(&path);
+        if let Some(parent) = staged.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&abs, &staged).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                BackupError::SourceChanged(format!("{path} vanished during the mutable cut"))
+            } else {
+                error.into()
             }
-            FileClass::Mutable => {
-                let staged = state_dir.join(&path);
-                if let Some(parent) = staged.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|error| format!("stage {path}: {error}"))?;
-                }
-                match std::fs::copy(&abs, &staged) {
-                    Ok(_) => state.push((path, staged)),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(format!("stage {path}: {error}")),
-                }
-            }
-            FileClass::Skip => {}
+        })?;
+        state.push((path, staged));
+    }
+    Ok(state)
+}
+
+fn pack_inventory(layout: &StoreLayout) -> Result<Vec<ListedFile>, BackupError> {
+    let mut files = Vec::new();
+    walk_filtered(
+        &layout.git.join("objects/pack"),
+        "git/objects/pack",
+        &mut files,
+        &|path, directory| !directory && classify(path) == FileClass::Immutable,
+    )
+    .map_err(walk_error)?;
+    files.sort();
+    stat_immutable(files)
+}
+
+fn check_scan(files: &[ListedFile]) -> Result<(), BackupError> {
+    for file in files {
+        let metadata = std::fs::metadata(&file.abs)
+            .map_err(|_| BackupError::SourceChanged(format!("{} vanished", file.path)))?;
+        if metadata.len() != file.size || tree::mtime_ns(&metadata) != file.mtime_ns {
+            return Err(BackupError::SourceChanged(format!("{} changed", file.path)));
         }
     }
-    Ok((state, immutable))
+    Ok(())
+}
+
+fn captured_op_heads(state: &[(String, PathBuf)]) -> Vec<String> {
+    state
+        .iter()
+        .filter_map(|(path, _)| {
+            let head = path.strip_prefix("jj/repo/op_heads/heads/")?;
+            (!head.contains('/')).then(|| head.to_owned())
+        })
+        .collect()
+}
+
+fn walk_error(error: std::io::Error) -> BackupError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        BackupError::SourceChanged(format!("a listed store path vanished: {error}"))
+    } else {
+        error.into()
+    }
+}
+
+fn scan_immutable(
+    layout: &StoreLayout,
+    #[cfg(test)] hook: Option<&CaptureHook>,
+) -> Result<Vec<ListedFile>, BackupError> {
+    let files = tree_files(
+        layout,
+        FileClass::Immutable,
+        #[cfg(test)]
+        hook,
+    )
+    .map_err(walk_error)?;
+    stat_immutable(files)
+}
+
+fn stat_immutable(files: Vec<(String, PathBuf)>) -> Result<Vec<ListedFile>, BackupError> {
+    files
+        .into_iter()
+        .map(|(path, abs)| {
+            let metadata = std::fs::metadata(&abs)
+                .map_err(|_| BackupError::SourceChanged(format!("{path} vanished during scan")))?;
+            Ok(ListedFile {
+                path,
+                size: metadata.len(),
+                mtime_ns: tree::mtime_ns(&metadata),
+                abs,
+            })
+        })
+        .collect()
 }
 
 async fn capture(
     ctx: &JobContext,
     layout: &StoreLayout,
     state_dir: &Path,
-) -> Result<Capture, String> {
-    remove_tree(state_dir);
-    std::fs::create_dir_all(state_dir).map_err(|error| format!("staging: {error}"))?;
-    let guard = ctx
+    lock_held: &mut Option<i64>,
+) -> Result<Capture, BackupError> {
+    #[cfg(test)]
+    let hook = CAPTURE_HOOK.try_with(Clone::clone).ok();
+    #[cfg(test)]
+    let cut_hook = hook.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (cut_tx, cut_rx) = tokio::sync::oneshot::channel();
+    let (layout_for, state_for) = (layout.clone(), state_dir.to_path_buf());
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let reader = std::sync::Arc::new(
+            cairn_core_base::jj::StableStoreReader::for_store(&layout_for.store).map_err(
+                |error| {
+                    if error.starts_with(cairn_core_base::jj::RECLAMATION_DEFERRED) {
+                        BackupError::Refused(error)
+                    } else {
+                        BackupError::Io(error)
+                    }
+                },
+            )?,
+        );
+        std::fs::create_dir_all(&state_for)?;
+        let initial_packs = pack_inventory(&layout_for)?;
+        ready_tx.send(()).map_err(|_| BackupError::Interrupted)?;
+        let deadline = cut_rx
+            .blocking_recv()
+            .map_err(|_| BackupError::Interrupted)?;
+        #[cfg(test)]
+        if let Some(hook) = &cut_hook {
+            hook("cut", &state_for);
+        }
+        let state = capture_state(
+            &layout_for,
+            &state_for,
+            deadline,
+            #[cfg(test)]
+            cut_hook.as_ref(),
+        )?;
+        Ok::<_, BackupError>((state, reader, initial_packs))
+    });
+    let join_error = |error| BackupError::Io(format!("capture worker: {error}"));
+    if ready_rx.await.is_err() {
+        return Err(worker
+            .await
+            .map_err(join_error)?
+            .err()
+            .unwrap_or(BackupError::Interrupted));
+    }
+    let guard = match ctx
         .orch
-        .acquire_jj_store_lock(
+        .acquire_jj_store_lock_with_timeout(
             &layout.store,
             crate::orchestrator::StoreLockClass::Background,
             "backup",
+            Some(Duration::from_secs(4)),
         )
-        .await;
-    let held = Instant::now();
-    let (layout_for, state_for) = (layout.clone(), state_dir.to_path_buf());
-    let captured = tokio::task::spawn_blocking(move || capture_files(&layout_for, &state_for))
         .await
-        .map_err(|error| format!("capture panicked: {error}"))?;
-    let lock_held = held.elapsed();
+    {
+        Ok(guard) => guard,
+        Err(_) => {
+            drop(cut_tx);
+            let _ = worker.await;
+            return Err(BackupError::Refused(
+                "backup store lock was not granted".into(),
+            ));
+        }
+    };
+    let held = Instant::now();
+    let deadline = held + CUT_BUDGET;
+    let _ = cut_tx.send(deadline);
+    let result = tokio::time::timeout_at(deadline.into(), &mut worker).await;
     drop(guard);
-    let (state, immutable) = captured?;
+    let elapsed = held.elapsed();
+    *lock_held = Some(
+        lock_held
+            .unwrap_or_default()
+            .max(elapsed.as_millis() as i64),
+    );
+    log::info!(
+        "backup: jj mutable cut for {} took {elapsed:?}",
+        layout.store.display()
+    );
+    let (state, reader, initial_packs) = match result {
+        Ok(result) if elapsed < CUT_BUDGET => result.map_err(join_error)??,
+        Ok(_) => return Err(BackupError::Io("mutable cut exceeded its budget".into())),
+        Err(_) => {
+            let _ = worker.await;
+            return Err(BackupError::Io("mutable cut exceeded its budget".into()));
+        }
+    };
+    let scan_started = Instant::now();
+    let layout_for = layout.clone();
+    let scan_reader = reader.clone();
+    let immutable = tokio::task::spawn_blocking(move || {
+        let _reader = scan_reader;
+        check_scan(&initial_packs)?;
+        let packs_before = pack_inventory(&layout_for)?;
+        #[cfg(test)]
+        if let Some(hook) = &hook {
+            hook("scan", &layout_for.store);
+        }
+        let files = scan_immutable(
+            &layout_for,
+            #[cfg(test)]
+            hook.as_ref(),
+        )?;
+        let packs_after = pack_inventory(&layout_for)?;
+        let signature = |file: &ListedFile| (file.path.clone(), file.size, file.mtime_ns);
+        if !packs_before
+            .iter()
+            .map(signature)
+            .eq(packs_after.iter().map(signature))
+        {
+            return Err(BackupError::SourceChanged(
+                "Git packs changed during loose object enumeration".into(),
+            ));
+        }
+        Ok(files)
+    })
+    .await
+    .map_err(join_error)??;
+    log::info!(
+        "backup: jj immutable scan for {} took {:?}",
+        layout.store.display(),
+        scan_started.elapsed()
+    );
+    for head in captured_op_heads(&state) {
+        let required = format!("jj/repo/op_store/operations/{head}");
+        if immutable
+            .binary_search_by(|file| file.path.cmp(&required))
+            .is_err()
+        {
+            return Err(BackupError::SourceChanged(format!(
+                "captured operation {head} is missing"
+            )));
+        }
+    }
     Ok(Capture {
         state,
         immutable,
-        lock_held,
+        reader,
     })
 }
 
@@ -464,11 +698,14 @@ impl JjJob {
             );
         }
         let layout_for = layout.clone();
-        let generation = tokio::task::spawn_blocking(move || generation(&layout_for))
-            .await
-            .unwrap_or_default();
+        let probe = tokio::task::spawn_blocking(move || {
+            generation(&layout_for.store.join(".jj"), &layout_for.git).ok()
+        })
+        .await
+        .ok()
+        .flatten();
         let unchanged_since = last_ok
-            .filter(|run| run.generation.as_deref() == Some(generation.as_str()))
+            .filter(|run| probe.is_some() && run.generation == probe)
             .and_then(|run| run.snapshot_id.as_deref())
             .and_then(|id| SnapshotId::parse(id).ok());
         if let Some(previous) = unchanged_since {
@@ -481,7 +718,7 @@ impl JjJob {
                 Ok(Some(_)) => {
                     let mut finish = RunFinish::new(BackupOutcome::Skipped);
                     finish.detail = Some(format!("unchanged since snapshot {previous}"));
-                    finish.generation = Some(generation);
+                    finish.generation = probe;
                     return finish;
                 }
                 Ok(None) => {}
@@ -494,27 +731,30 @@ impl JjJob {
             "jj-{}-{}-{snapshot}",
             ctx.destination.id, subject.id
         ));
-        let mut finish = self
-            .capture_and_upload(ctx, subject, &layout, &staging, &snapshot, &generation)
-            .await;
+        let mut lock_held_ms = None;
+        let mut finish = Self::capture_and_upload(
+            ctx,
+            subject,
+            &layout,
+            &staging,
+            &snapshot,
+            &mut lock_held_ms,
+        )
+        .await;
         remove_tree(&staging);
-        if finish.outcome == BackupOutcome::Ok {
-            finish.generation = Some(generation);
-        }
+        finish.lock_held_ms = lock_held_ms;
         finish
     }
 
     async fn capture_and_upload(
-        &self,
         ctx: &JobContext,
         subject: &Subject,
         layout: &StoreLayout,
         staging: &Path,
         snapshot: &SnapshotId,
-        generation: &str,
+        lock_held_ms: &mut Option<i64>,
     ) -> RunFinish {
         let keys = tree_keys(ctx, &subject.id);
-        let state_dir = staging.join("state");
         let segments = staging.join("segments");
         if let Err(error) = std::fs::create_dir_all(&segments) {
             return failed("staging", error);
@@ -525,12 +765,22 @@ impl JjJob {
         };
 
         let mut attempt = 0;
-        let (captured, uploaded) = loop {
+        let (captured, uploaded, state_dir) = loop {
             attempt += 1;
+            let state_dir = staging.join(format!("state-{attempt}"));
             let captured = {
                 let _capture = ctx.orch.backups.capture_permit().await;
-                match capture(ctx, layout, &state_dir).await {
+                match capture(ctx, layout, &state_dir, lock_held_ms).await {
                     Ok(captured) => captured,
+                    Err(BackupError::SourceChanged(_)) if attempt == 1 => continue,
+                    Err(error @ BackupError::SourceChanged(_)) => {
+                        return failed("source-changed", error);
+                    }
+                    Err(BackupError::Refused(detail)) => {
+                        let mut finish = RunFinish::new(BackupOutcome::Skipped);
+                        finish.detail = Some(detail);
+                        return finish;
+                    }
                     Err(error) => return failed("capture", error),
                 }
             };
@@ -540,18 +790,56 @@ impl JjJob {
             {
                 return failed("insufficient-space", detail);
             }
-            let uploaded = tree::upload_tree(
-                ctx.backend.as_ref(),
-                &keys,
-                captured.immutable.clone(),
-                previous.as_ref(),
-                &segments,
-                TreeOptions::default(),
-                Some(ctx.cancel.clone()),
-            )
-            .await;
+            let upload_started = Instant::now();
+            let uploaded = {
+                let backend = ctx.backend.clone();
+                let keys = keys.clone();
+                let files = captured.immutable.clone();
+                let previous = previous.clone();
+                let cancel = ctx.cancel.clone();
+                let segments = segments.clone();
+                #[cfg(test)]
+                let layout = layout.clone();
+                let reader = captured.reader.clone();
+                #[cfg(test)]
+                let hook = CAPTURE_HOOK.try_with(Clone::clone).ok();
+                // WHY: dropping the caller's future must not release the reader while
+                // upload_tree's blocking workers can still be reading live objects.
+                cairn_common::task::spawn(async move {
+                    let uploaded = tree::upload_tree(
+                        backend.as_ref(),
+                        &keys,
+                        files.clone(),
+                        previous.as_ref(),
+                        &segments,
+                        TreeOptions::default(),
+                        Some(cancel),
+                    )
+                    .await;
+                    tokio::task::spawn_blocking(move || {
+                        let _reader = reader;
+                        #[cfg(test)]
+                        if let Some(hook) = hook {
+                            hook("uploaded", &layout.store);
+                        }
+                        check_scan(&files)?;
+                        uploaded
+                    })
+                    .await
+                    .map_err(|error| BackupError::Io(format!("checking jj scan: {error}")))?
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    Err(BackupError::Io(format!("uploading jj objects: {error}")))
+                })
+            };
+            log::info!(
+                "backup: jj immutable upload and validation for {} took {:?}",
+                layout.store.display(),
+                upload_started.elapsed()
+            );
             match uploaded {
-                Ok(uploaded) => break (captured, uploaded),
+                Ok(uploaded) => break (captured, uploaded, state_dir),
                 Err(BackupError::SourceChanged(_)) if attempt == 1 => continue,
                 Err(error @ BackupError::SourceChanged(_)) => {
                     return failed("source-changed", error)
@@ -560,9 +848,13 @@ impl JjJob {
                 Err(error) => return failed("upload", error),
             }
         };
-        let lock_held_ms = captured.lock_held.as_millis() as i64;
+        drop(captured.reader);
 
         let staged_git = state_dir.join("git");
+        let generation = match generation(&state_dir.join("jj"), &staged_git) {
+            Ok(generation) => generation,
+            Err(error) => return failed("staged generation", error),
+        };
         let refs = ref_lines(&staged_git);
         let git = GitSummary {
             head: std::fs::read_to_string(staged_git.join("HEAD"))
@@ -571,13 +863,7 @@ impl JjJob {
             ref_count: refs.len() as u64,
             refs_sha256: refs_digest(&refs),
         };
-        let mut op_heads: Vec<String> = std::fs::read_dir(state_dir.join("jj/repo/op_heads/heads"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        op_heads.sort();
+        let op_heads = captured_op_heads(&captured.state);
 
         let state_key = snapshot_key(&keys, snapshot, STATE_NAME);
         let state_files = captured.state.clone();
@@ -628,7 +914,7 @@ impl JjJob {
             project_key,
             created_at: Utc::now().to_rfc3339(),
             jj_version: jj_version(ctx, &layout.store),
-            generation: generation.to_string(),
+            generation: generation.clone(),
             op_heads,
             git,
             state: StateObject {
@@ -651,13 +937,13 @@ impl JjJob {
         write_cache(ctx, &subject.id, snapshot, &index_bytes);
 
         let mut finish = RunFinish::new(BackupOutcome::Ok);
+        finish.generation = Some(generation);
         finish.snapshot_id = Some(snapshot.to_string());
         finish.uncompressed_bytes = Some(totals.bytes as i64);
         finish.compressed_bytes = Some((state.compressed_bytes + index_bytes.len() as u64) as i64);
         finish.uploaded_bytes = Some(
             (totals.new_bytes_uploaded + state.compressed_bytes + index_bytes.len() as u64) as i64,
         );
-        finish.lock_held_ms = Some(lock_held_ms);
         match prune(ctx, &keys, Utc::now()).await {
             Ok(pruned) => finish.pruned = Some(pruned),
             Err(error) => finish.detail = Some(format!("committed; retention failed: {error}")),
