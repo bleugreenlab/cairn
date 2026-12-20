@@ -119,11 +119,16 @@ async fn approved_cut() -> Option<Open> {
         upstream_branch: "main".into(),
         sources: vec![source.clone()],
     };
-    let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-        "../../../../../packs/core/recipes/build.yaml"
-    ))
-    .unwrap()
-    .into_recipe(Some("default".into()), None);
+    use crate::models::{ExecutionSettings, RecipeDefinition};
+
+    let yaml = include_str!("../../../../../packs/core/recipes/build.yaml");
+    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
+        panic!("build must be a preset");
+    };
+    let settings = ExecutionSettings::default()
+        .resolve(&preset.execution)
+        .unwrap();
+    let recipe = preset.compile(&settings, None).unwrap();
     let mut snapshot = crate::models::ExecutionSnapshot::new(
         crate::models::RecipeSnapshot {
             id: recipe.id,

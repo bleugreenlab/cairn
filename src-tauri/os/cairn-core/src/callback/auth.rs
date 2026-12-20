@@ -381,6 +381,7 @@ mod tests {
             "src-tauri/cairn-orch/tests/transport.rs",
             "src-tauri/cairn-orch/tests/object_mirror.rs",
             "src-tauri/cairn-transport/src/routes/invoke/tests.rs",
+            "src-tauri/cairn-transport/src/parity.rs",
         ];
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
