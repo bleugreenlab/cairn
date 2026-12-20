@@ -108,12 +108,14 @@ impl Default for BreakerPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct PlatformWaitPolicy {
+    pub notify_after: ConfigDuration,
     pub renotify: ConfigDuration,
 }
 
 impl Default for PlatformWaitPolicy {
     fn default() -> Self {
         Self {
+            notify_after: ConfigDuration("5m".into()),
             renotify: ConfigDuration("30m".into()),
         }
     }

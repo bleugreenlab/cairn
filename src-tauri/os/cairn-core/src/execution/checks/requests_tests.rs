@@ -1644,24 +1644,26 @@ async fn readiness_models_each_sealed_lane_as_submission_files_it() {
             .await
             .unwrap()
     };
-    assert!(ready(routed.clone()).await);
+    assert_eq!(ready(routed.clone()).await, MergeQueueReadiness::Ready);
 
     orch.fleet.announce_memory_for_test("beta", 1);
-    assert!(
-        !ready(routed.clone()).await,
+    assert_eq!(
+        ready(routed.clone()).await,
+        MergeQueueReadiness::PlatformUnavailable,
         "the routed lane waits for beta, though alpha has room for it"
     );
-    assert!(ready(unrouted.clone()).await);
+    assert_eq!(ready(unrouted.clone()).await, MergeQueueReadiness::Ready);
 
     orch.fleet.announce_memory_for_test("beta", 512);
     orch.fleet.set_update_hold_for_test("beta", true);
-    assert!(
-        !ready(routed.clone()).await,
+    assert_eq!(
+        ready(routed.clone()).await,
+        MergeQueueReadiness::PlatformUnavailable,
         "dispatch offers an updating beta nothing, however much room it announced"
     );
-    assert!(ready(unrouted.clone()).await);
+    assert_eq!(ready(unrouted.clone()).await, MergeQueueReadiness::Ready);
     orch.fleet.set_update_hold_for_test("beta", false);
-    assert!(ready(routed.clone()).await);
+    assert_eq!(ready(routed.clone()).await, MergeQueueReadiness::Ready);
 
     insert_request(
         orch,
@@ -1670,8 +1672,8 @@ async fn readiness_models_each_sealed_lane_as_submission_files_it() {
          merge_queue_lane='lint@beta',merge_queue_recovery=0,merge_queue_isolation='shared'",
     )
     .await;
-    assert!(!ready(routed).await, "a batch is open on lint@beta");
-    assert!(ready(unrouted).await);
+    assert_eq!(ready(routed).await, MergeQueueReadiness::LaneBusy);
+    assert_eq!(ready(unrouted).await, MergeQueueReadiness::Ready);
 }
 
 #[tokio::test]
@@ -1718,7 +1720,11 @@ async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
             .await
             .unwrap()
     };
-    assert!(!ready().await, "no eligible host is attached");
+    assert_eq!(
+        ready().await,
+        MergeQueueReadiness::PlatformUnavailable,
+        "no eligible host is attached"
+    );
 
     let _alpha = orch.fleet.attach_reported_remote_for_test("alpha", "p");
     orch.fleet.announce_memory_for_test("alpha", 48);
@@ -1747,15 +1753,16 @@ async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
     let group = Some(super::merge_queue::companion_group("p", "readiness"));
     assert!(prior.exclusive && prior.companion_group == group);
     assert!(prior.memory_bytes < 48 * GIB);
-    assert!(ready().await);
+    assert_eq!(ready().await, MergeQueueReadiness::Ready);
 
     let ordinary = orch
         .fleet
         .announce_readiness_occupancy_for_test("alpha", 1, None);
     assert_eq!(ordinary.compiling, 1);
     assert!(ordinary.alone.is_none());
-    assert!(
+    assert_eq!(
         ready().await,
+        MergeQueueReadiness::Ready,
         "ordinary compile work does not prevent sealing"
     );
 
@@ -1772,8 +1779,9 @@ async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
         orch.fleet
             .announce_readiness_occupancy_for_test("alpha", 0, Some(outside.clone()));
     assert_eq!(exclusive.alone, Some(outside));
-    assert!(
+    assert_eq!(
         ready().await,
+        MergeQueueReadiness::Ready,
         "an outside alone hold does not prevent sealing"
     );
 
@@ -1786,7 +1794,7 @@ async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
         learned.exclusive && learned.companion_group == group,
         "the batch's admission stands over the learned need"
     );
-    assert!(!ready().await);
+    assert_eq!(ready().await, MergeQueueReadiness::PlatformUnavailable);
 }
 
 #[tokio::test]

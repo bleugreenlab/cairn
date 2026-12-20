@@ -32,6 +32,7 @@ pub struct Script {
     /// Whether `pool_ready` answers ready, per lane key; absent keys use
     /// `ready`.
     pub ready: bool,
+    pub busy_lanes: std::collections::BTreeSet<String>,
     pub carry_compatible: bool,
     pub ready_lanes: BTreeMap<String, Result<bool, String>>,
     /// Each submission's batch, lane keys and recovery flag.
@@ -56,6 +57,7 @@ impl Default for Script {
     fn default() -> Self {
         Self {
             ready: true,
+            busy_lanes: Default::default(),
             carry_compatible: false,
             ready_lanes: BTreeMap::new(),
             submitted: Vec::new(),
@@ -132,9 +134,17 @@ impl MergeQueueExecution for Port {
         _: &'a str,
         _: MergeQueueIsolation,
         lanes: &'a [SealedLane],
-    ) -> BoxFuture<'a, Result<bool, String>> {
+    ) -> BoxFuture<'a, Result<crate::execution::checks::requests::MergeQueueReadiness, String>>
+    {
         Box::pin(async move {
             self.0.with(|script| {
+                use crate::execution::checks::requests::MergeQueueReadiness;
+                if lanes
+                    .iter()
+                    .any(|lane| script.busy_lanes.contains(&lane.lane_key))
+                {
+                    return Ok(MergeQueueReadiness::LaneBusy);
+                }
                 let mut ready = true;
                 for lane in lanes {
                     match script.ready_lanes.get(&lane.lane_key) {
@@ -143,7 +153,11 @@ impl MergeQueueExecution for Port {
                         None => ready &= script.ready,
                     }
                 }
-                Ok(ready && (!lanes.is_empty() || script.ready))
+                Ok(if ready && (!lanes.is_empty() || script.ready) {
+                    MergeQueueReadiness::Ready
+                } else {
+                    MergeQueueReadiness::PlatformUnavailable
+                })
             })
         })
     }

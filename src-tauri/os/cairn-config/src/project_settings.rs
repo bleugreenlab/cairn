@@ -4007,6 +4007,7 @@ checks:
         assert_eq!(queue.sizing, BatchSizing::default());
         assert_eq!(queue.breaker.rounds, 2);
         assert_eq!(queue.breaker.window.seconds(), Ok(1800));
+        assert_eq!(queue.platform_wait.notify_after.seconds(), Ok(300));
         assert_eq!(queue.platform_wait.renotify.seconds(), Ok(1800));
         let checks = settings.checks.unwrap();
         let windows = checks["windows"].merge_queue.as_ref().unwrap();

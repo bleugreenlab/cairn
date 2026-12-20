@@ -566,3 +566,295 @@ checks:
             .any(|effect| matches!(effect, Effect::Published { .. })));
     }
 }
+
+async fn platform_tick(
+    driver: &mut Driver<'_>,
+    ids: &[String],
+    now_ms: i64,
+) -> Vec<store::OutboxItem> {
+    platform_tick_in_pool(driver, ids, now_ms, Pool::H)
+        .await
+        .into_iter()
+        .filter(|item| item.kind == OutboxKind::PlatformWait.as_str())
+        .collect()
+}
+
+async fn platform_tick_in_pool(
+    driver: &mut Driver<'_>,
+    ids: &[String],
+    now_ms: i64,
+    pool: Pool,
+) -> Vec<store::OutboxItem> {
+    use super::super::scope::ScopedLane;
+    use crate::config::project_settings::MergeQueueLaneRole;
+
+    let mut scoped = Vec::new();
+    for (idx, id) in ids.iter().enumerate() {
+        let entry = store::get_entry(&driver.db, id).await.unwrap().unwrap();
+        let mut lanes = vec![
+            ("executor-windows-check", "windows"),
+            ("windows-tests", "windows"),
+        ];
+        if idx == 1 {
+            lanes.push(("macos-compile", "macos"));
+        }
+        scoped.push((
+            entry,
+            EntryScope {
+                pool: Some(pool),
+                platform_lanes: lanes
+                    .into_iter()
+                    .map(|(suite, platform)| ScopedLane {
+                        suite: suite.into(),
+                        platform: Some(platform.into()),
+                        role: if pool == Pool::M {
+                            MergeQueueLaneRole::Fast
+                        } else {
+                            MergeQueueLaneRole::Heavy
+                        },
+                        selection: None,
+                    })
+                    .collect(),
+                ..EntryScope::default()
+            },
+        ));
+    }
+    driver.now_ms = now_ms;
+    driver.report = TickReport::default();
+    let mut waits = BTreeMap::new();
+    let held = driver
+        .holds_for_main_red_fix(pool, BatchPurpose::Ordinary)
+        .await
+        .unwrap();
+    driver
+        .plan_pool(pool, &scoped, 1, &BTreeSet::new(), held, &mut waits)
+        .await
+        .unwrap();
+    driver.notify_platform_waits(waits).await.unwrap();
+    store::due_outbox(&driver.db, now_ms, 20).await.unwrap()
+}
+
+#[tokio::test]
+async fn platform_waits_recover_beyond_the_cap_and_rate_limit_notices_by_platform() {
+    use crate::orchestrator::merge_queue::test_repo::Repo;
+    use cairn_db::storage::merge_queue::{CheckIn, EntryPriority, NewEntry};
+
+    const GRACE: i64 = 300_000;
+    const RENOTIFY: i64 = 1_800_000;
+    let repo = Repo::new();
+    let base = repo.commit("README.md", "base");
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("platform-wait").await);
+    db.execute(cairn_db::storage::TEST_PROJECT_SQL, ())
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let orch = Orchestrator::builder(
+        Arc::new(cairn_core_base::db::DbState::new(
+            db.clone(),
+            Arc::new(
+                cairn_core_base::storage::SearchIndex::open_or_create(
+                    home.path().join("search.db"),
+                )
+                .unwrap(),
+            ),
+        )),
+        Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+        home.path().to_path_buf(),
+        crate::surface_testing::surface_ports(),
+    )
+    .build();
+    let script = super::testing::install(&orch);
+    let mut driver = Driver {
+        orch: &orch,
+        project_id: "project",
+        db: db.clone(),
+        repo_path: repo.work.to_string_lossy().into_owned(),
+        git_dir: repo.git_dir(),
+        default_branch: "main".into(),
+        tip: base.clone(),
+        settings: Default::default(),
+        now_ms: 0,
+        report: TickReport::default(),
+    };
+    let mut ids = Vec::new();
+    for idx in 0..5 {
+        let branch = format!("agent/{idx}");
+        repo.branch_from(&base, &branch);
+        let head = repo.commit(&format!("entry-{idx}.txt"), "change");
+        let CheckIn::Inserted(id) = store::check_in(
+            &db,
+            &NewEntry {
+                project_id: "project".into(),
+                issue_id: format!("issue-{idx}"),
+                branch,
+                head_sha: head,
+                authorization_ref: "auth".into(),
+                priority: EntryPriority::Ordinary,
+                risk_tier: RiskTier::Ordinary,
+                risk_reason: None,
+                scope_json: None,
+                reentry_of: None,
+                fix_round: 0,
+                publication_id: None,
+                execution_id: None,
+                node_id: None,
+                submission_id: None,
+                precondition: None,
+                now_ms: idx,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("check in")
+        };
+        ids.push(id);
+    }
+    script.with(|script| script.ready = false);
+    assert!(platform_tick(&mut driver, &ids[..3], 100).await.is_empty());
+    assert_eq!(driver.report.next_wake_ms, Some(100 + GRACE));
+    for id in &ids[..3] {
+        let entry = store::get_entry(&db, id).await.unwrap().unwrap();
+        assert_eq!(entry.wait, Some(EntryWait::AwaitingPlatform));
+        assert_eq!(entry.wait_since_ms, Some(100));
+    }
+
+    script.with(|script| script.ready = true);
+    assert!(platform_tick(&mut driver, &ids[..3], 60_100)
+        .await
+        .is_empty());
+    for id in &ids[1..3] {
+        let entry = store::get_entry(&db, id).await.unwrap().unwrap();
+        assert_eq!(entry.state, EntryState::Queued);
+        assert_eq!((entry.wait, entry.wait_since_ms), (None, None));
+    }
+
+    store::set_entry_wait(
+        &db,
+        &ids[1],
+        Some(EntryWait::AwaitingPlatform),
+        None,
+        61_000,
+    )
+    .await
+    .unwrap();
+    script.with(|script| {
+        script
+            .busy_lanes
+            .insert("executor-windows-check@windows".into());
+    });
+    for now in [61_001, 61_001 + GRACE] {
+        assert!(platform_tick(&mut driver, &ids[1..3], now).await.is_empty());
+        for id in &ids[1..3] {
+            let entry = store::get_entry(&db, id).await.unwrap().unwrap();
+            assert_eq!((entry.wait, entry.wait_since_ms), (None, None));
+        }
+    }
+    script.with(|script| script.busy_lanes.clear());
+
+    let outage = 500_000;
+    script.with(|script| script.ready = false);
+    assert!(platform_tick(&mut driver, &ids[1..3], outage)
+        .await
+        .is_empty());
+    let first = outage + GRACE;
+    assert!(platform_tick(&mut driver, &ids[1..3], first - 1)
+        .await
+        .is_empty());
+    let notices = platform_tick(&mut driver, &ids[1..3], first).await;
+    assert_eq!(notices.len(), 2);
+    assert_eq!(driver.report.next_wake_ms, Some(first + RENOTIFY));
+    let windows = notices
+        .iter()
+        .find(|item| item.subject_id == "windows")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<NoticePayload>(&windows.payload_json).unwrap().text,
+        "Merge queue: 2 queued entries have been waiting 5m+ for a host for windows (executor-windows-check@windows, windows-tests@windows). Read cairn:@/merge-queue for details."
+    );
+    assert!(notices.iter().any(|item| item.subject_id == "macos"));
+    for notice in notices {
+        store::mark_outbox_delivered(&db, notice.id, first)
+            .await
+            .unwrap();
+    }
+    for id in &ids[1..3] {
+        let entry = store::get_entry(&db, id).await.unwrap().unwrap();
+        assert_eq!(entry.wait_notified_ms, Some(first));
+    }
+
+    assert!(platform_tick(&mut driver, &ids[1..4], first + 1)
+        .await
+        .is_empty());
+    assert!(platform_tick(&mut driver, &ids[1..4], first + GRACE + 1)
+        .await
+        .is_empty());
+    assert_eq!(driver.report.next_wake_ms, Some(first + RENOTIFY));
+    let joined = store::get_entry(&db, &ids[3]).await.unwrap().unwrap();
+    assert_eq!(joined.wait_notified_ms, Some(first));
+    assert!(platform_tick(&mut driver, &ids[1..4], first + RENOTIFY - 1)
+        .await
+        .is_empty());
+    let repeated = platform_tick(&mut driver, &ids[1..4], first + RENOTIFY).await;
+    assert_eq!(repeated.len(), 2);
+    let windows = repeated
+        .iter()
+        .find(|item| item.subject_id == "windows")
+        .unwrap();
+    assert!(windows.payload_json.contains("3 queued entries"));
+    for notice in repeated {
+        store::mark_outbox_delivered(&db, notice.id, first + RENOTIFY)
+            .await
+            .unwrap();
+    }
+
+    let held_at = first + RENOTIFY * 2;
+    let BatchAssembly::Created(repair) = store::create_batch(
+        &db,
+        &NewBatch {
+            project_id: "project".into(),
+            pool: Pool::H,
+            purpose: BatchPurpose::MainRedFix,
+            parent_batch_id: None,
+            incident_ref: None,
+            base_sha: base,
+            entry_ids: vec![ids[4].clone()],
+            now_ms: held_at,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("create main-red fix")
+    };
+    let before = script.submitted();
+    script.with(|script| {
+        script.ready_lanes.insert(
+            "executor-windows-check@windows".into(),
+            Err("cannot place lane".into()),
+        );
+    });
+    let notices = platform_tick_in_pool(&mut driver, &ids[1..4], held_at, Pool::M).await;
+    assert!(notices
+        .iter()
+        .all(|item| item.kind != OutboxKind::PlatformWait.as_str()
+            && item.kind != OutboxKind::Notice.as_str()));
+    script.with(|script| script.ready_lanes.clear());
+    let notices = platform_tick_in_pool(&mut driver, &ids[1..4], held_at + GRACE, Pool::M).await;
+    assert!(notices
+        .iter()
+        .all(|item| item.kind != OutboxKind::PlatformWait.as_str()));
+
+    script.with(|script| script.ready = true);
+    platform_tick_in_pool(&mut driver, &ids[1..4], held_at + GRACE + 1, Pool::M).await;
+    for id in &ids[1..4] {
+        let entry = store::get_entry(&db, id).await.unwrap().unwrap();
+        assert_eq!(entry.state, EntryState::Queued);
+        assert_eq!((entry.wait, entry.wait_since_ms), (None, None));
+    }
+    assert!(driver
+        .live()
+        .await
+        .unwrap()
+        .iter()
+        .any(|batch| batch.id == repair));
+    assert_eq!(script.submitted(), before);
+}

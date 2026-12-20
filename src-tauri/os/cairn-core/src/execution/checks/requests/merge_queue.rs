@@ -535,18 +535,29 @@ pub async fn file_merge_queue_exact_base(
 
 const READINESS_BATCH: &str = "readiness";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeQueueReadiness {
+    Ready,
+    LaneBusy,
+    PlatformUnavailable,
+}
+
 pub async fn merge_queue_pool_ready(
     orch: &Orchestrator,
     project_id: &str,
     revision: &str,
     isolation: MergeQueueIsolation,
     lanes: &[SealedLane],
-) -> Result<bool, String> {
+) -> Result<MergeQueueReadiness, String> {
     let Some(wires) = merge_queue_lane_wires(orch, project_id, revision, isolation, lanes).await?
     else {
-        return Ok(false);
+        return Ok(MergeQueueReadiness::LaneBusy);
     };
-    orch.fleet.merge_queue_ready_for(orch, wires).await
+    Ok(if orch.fleet.merge_queue_ready_for(orch, wires).await? {
+        MergeQueueReadiness::Ready
+    } else {
+        MergeQueueReadiness::PlatformUnavailable
+    })
 }
 
 pub(super) async fn merge_queue_lane_wires(

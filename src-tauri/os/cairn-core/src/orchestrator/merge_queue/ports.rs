@@ -59,7 +59,7 @@ pub trait MergeQueueExecution: Send + Sync {
         revision: &'a str,
         isolation: MergeQueueIsolation,
         lanes: &'a [SealedLane],
-    ) -> BoxFuture<'a, Result<bool, String>>;
+    ) -> BoxFuture<'a, Result<crate::execution::checks::requests::MergeQueueReadiness, String>>;
 
     /// File every lane of a batch: lane key to check request id.
     fn submit<'a>(

@@ -90,8 +90,9 @@ impl MergeQueueExecution for Execution {
         _: &'a str,
         _: MergeQueueIsolation,
         _: &'a [SealedLane],
-    ) -> BoxFuture<'a, Result<bool, String>> {
-        Box::pin(async { Ok(true) })
+    ) -> BoxFuture<'a, Result<crate::execution::checks::requests::MergeQueueReadiness, String>>
+    {
+        Box::pin(async { Ok(crate::execution::checks::requests::MergeQueueReadiness::Ready) })
     }
 
     fn submit<'a>(

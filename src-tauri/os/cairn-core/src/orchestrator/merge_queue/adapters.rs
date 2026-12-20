@@ -35,7 +35,8 @@ impl MergeQueueExecution for ExecutionAdapter {
         revision: &'a str,
         isolation: MergeQueueIsolation,
         lanes: &'a [SealedLane],
-    ) -> BoxFuture<'a, Result<bool, String>> {
+    ) -> BoxFuture<'a, Result<crate::execution::checks::requests::MergeQueueReadiness, String>>
+    {
         Box::pin(requests::merge_queue_pool_ready(
             orch, project_id, revision, isolation, lanes,
         ))

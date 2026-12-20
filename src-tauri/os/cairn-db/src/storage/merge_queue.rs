@@ -729,6 +729,40 @@ async fn enqueue_outbox_conn(
     Ok(())
 }
 
+pub async fn enqueue_platform_wait(
+    db: &LocalDb,
+    project_id: &str,
+    item: &NewOutboxItem,
+    now_ms: i64,
+    renotify_ms: i64,
+) -> DbResult<i64> {
+    let (project_id, item) = (project_id.to_string(), item.clone());
+    db.write(move |conn| {
+        let (project_id, item) = (project_id.clone(), item.clone());
+        Box::pin(async move {
+            conn.execute(
+                "INSERT INTO merge_queue_outbox \
+                 (project_id, dedupe_key, kind, subject_id, payload_json, created_at_ms, next_attempt_ms) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?6 WHERE NOT EXISTS ( \
+                     SELECT 1 FROM merge_queue_outbox WHERE project_id = ?1 AND kind = ?3 \
+                         AND subject_id = ?4 AND created_at_ms > ?7) \
+                 ON CONFLICT(project_id, dedupe_key) DO NOTHING",
+                vec![text(&project_id), text(&item.dedupe_key), text(&item.kind),
+                     text(&item.subject_id), text(&item.payload_json), Value::Integer(now_ms),
+                     Value::Integer(now_ms.saturating_sub(renotify_ms))],
+            ).await?;
+            let mut rows = conn.query(
+                "SELECT created_at_ms FROM merge_queue_outbox \
+                 WHERE project_id = ?1 AND kind = ?2 AND subject_id = ?3 \
+                 ORDER BY created_at_ms DESC LIMIT 1",
+                vec![text(&project_id), text(&item.kind), text(&item.subject_id)],
+            ).await?;
+            let row = rows.next().await?.ok_or_else(|| DbError::internal("platform wait outbox row missing"))?;
+            row.i64(0)
+        })
+    }).await
+}
+
 async fn entry_conn(conn: &TrackedConnection, entry_id: &str) -> DbResult<Option<QueueEntry>> {
     let mut rows = conn
         .query(
@@ -2442,8 +2476,6 @@ pub async fn attach_incident(
     .await
 }
 
-/// Record that an entry's wait was told to its owner, so a renotify interval
-/// counts from here. Only the wait the caller told of is stamped.
 pub async fn mark_wait_notified(
     db: &LocalDb,
     entry_id: &str,
@@ -2452,7 +2484,8 @@ pub async fn mark_wait_notified(
 ) -> DbResult<bool> {
     let changed = write_project_change(
         db,
-        "UPDATE merge_queue_entries SET wait_notified_ms = ?1 WHERE id = ?2 AND wait = ?3",
+        "UPDATE merge_queue_entries SET wait_notified_ms = ?1 WHERE id = ?2 AND wait = ?3 \
+         AND (wait_notified_ms IS NULL OR wait_notified_ms < ?1)",
         vec![Value::Integer(now_ms), text(entry_id), text(wait.as_str())],
     )
     .await?;

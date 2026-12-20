@@ -39,7 +39,9 @@ use super::scope::{classify, CandidateScope, GitTree, ScopeConfig};
 use super::screen::{self, CandidateIdentity, MemberScreen, ScreenMember, TextualCandidate};
 use super::seal::{self, SealRefusal, SealedCandidate};
 use crate::config::project_settings::{MergeQueueSettings, SizingSignal};
-use crate::execution::checks::requests::{ExactBaseFiling, MergeQueueBatchSubmission, SealedLane};
+use crate::execution::checks::requests::{
+    ExactBaseFiling, MergeQueueBatchSubmission, MergeQueueReadiness, SealedLane,
+};
 use crate::orchestrator::landing::transaction::{self as landing, BatchPublication};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
@@ -148,8 +150,8 @@ pub mod keys {
     pub fn follow(batch_id: &str) -> String {
         format!("follow:{batch_id}")
     }
-    pub fn platform_wait(entry_id: &str, window: i64) -> String {
-        format!("platform_wait:{entry_id}:{window}")
+    pub fn platform_wait(platform: &str, at_ms: i64) -> String {
+        format!("platform_wait:platform:{platform}:{at_ms}")
     }
     pub fn stale(entry_id: &str, count: usize) -> String {
         format!("stale:{entry_id}:{count}")
@@ -321,6 +323,37 @@ impl TickReport {
     fn wake_at(&mut self, at_ms: i64) {
         self.next_wake_ms = Some(self.next_wake_ms.map_or(at_ms, |next| next.min(at_ms)));
     }
+}
+
+#[derive(Default)]
+struct PlatformWaitGroup {
+    entries: BTreeSet<String>,
+    lanes: BTreeSet<String>,
+}
+
+impl PlatformWaitGroup {
+    fn notice(&self, platform: &str, grace: &str) -> String {
+        let count = self.entries.len();
+        let (entries, verb) = if count == 1 {
+            ("entry", "has")
+        } else {
+            ("entries", "have")
+        };
+        let lanes = self.lanes.iter().cloned().collect::<Vec<_>>().join(", ");
+        format!("Merge queue: {count} queued {entries} {verb} been waiting {grace}+ for a host for {platform} ({lanes}). Read cairn:@/merge-queue for details.")
+    }
+}
+
+fn duration_ms(duration: &cairn_domain::merge_queue::ConfigDuration, fallback: i64) -> i64 {
+    duration
+        .seconds()
+        .ok()
+        .map(|seconds| {
+            i64::try_from(seconds)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1000)
+        })
+        .unwrap_or(fallback)
 }
 
 // ─── Entry points ────────────────────────────────────────────────────────────────────────────────────────
@@ -1587,14 +1620,15 @@ impl<'a> Driver<'a> {
                 .await
                 .map_err(|error| error.to_string())?,
         );
-        self.plan_pool(Pool::H, &scoped, cap, &busy).await?;
-        if !self
+        let mut waits = BTreeMap::new();
+        self.plan_pool(Pool::H, &scoped, cap, &busy, false, &mut waits)
+            .await?;
+        let held = self
             .holds_for_main_red_fix(Pool::M, BatchPurpose::Ordinary)
-            .await?
-        {
-            self.plan_pool(Pool::M, &scoped, cap, &busy).await?;
-        }
-        Ok(())
+            .await?;
+        self.plan_pool(Pool::M, &scoped, cap, &busy, held, &mut waits)
+            .await?;
+        self.notify_platform_waits(waits).await
     }
 
     async fn inherit_incident(&mut self, entry: &QueueEntry) -> Result<(), String> {
@@ -1624,6 +1658,8 @@ impl<'a> Driver<'a> {
         scoped: &[(QueueEntry, EntryScope)],
         cap: u32,
         busy: &BTreeSet<String>,
+        held: bool,
+        waits: &mut BTreeMap<String, PlatformWaitGroup>,
     ) -> Result<(), String> {
         let in_pool: Vec<&(QueueEntry, EntryScope)> = scoped
             .iter()
@@ -1633,7 +1669,7 @@ impl<'a> Driver<'a> {
             return Ok(());
         }
         // Each distinct platform lane asked once.
-        let mut ready: BTreeMap<String, bool> = BTreeMap::new();
+        let mut ready = BTreeMap::new();
         let execution = self.execution()?;
         for (_, scope) in &in_pool {
             for lane in &scope.platform_lanes {
@@ -1654,13 +1690,15 @@ impl<'a> Driver<'a> {
                     Ok(ready) => ready,
                     Err(error) => {
                         let hour = self.now_ms / 3_600_000;
-                        self.notice(
-                            keys::unplaceable(&key, hour),
-                            &key,
-                            format!("Merge queue: lane {key} cannot be placed: {error}"),
-                        )
-                        .await?;
-                        false
+                        if !held {
+                            self.notice(
+                                keys::unplaceable(&key, hour),
+                                &key,
+                                format!("Merge queue: lane {key} cannot be placed: {error}"),
+                            )
+                            .await?;
+                        }
+                        MergeQueueReadiness::PlatformUnavailable
                     }
                 };
                 ready.insert(key, is_ready);
@@ -1673,63 +1711,64 @@ impl<'a> Driver<'a> {
                 scope: scope.clone(),
             })
             .collect();
-        let is_ready =
-            |lane: &super::scope::ScopedLane| ready.get(&lane.lane_key()).copied().unwrap_or(false);
+        let is_ready = |lane: &super::scope::ScopedLane| {
+            ready.get(&lane.lane_key()) == Some(&MergeQueueReadiness::Ready)
+        };
         let plan = planner::plan_next(pool, &candidates, cap, &is_ready, busy);
-        let renotify_ms = self
-            .settings
-            .platform_wait
-            .renotify
-            .seconds()
-            .map(|seconds| seconds as i64 * 1000)
-            .unwrap_or(1_800_000)
-            .max(1);
-        for (entry_id, blocked) in &plan.blocked {
-            let Some((entry, _)) = in_pool.iter().find(|(entry, _)| &entry.id == entry_id) else {
+        let blocked: BTreeMap<_, _> = plan
+            .blocked
+            .iter()
+            .map(|(id, reason)| (id.as_str(), reason))
+            .collect();
+        let notify_after_ms = duration_ms(&self.settings.platform_wait.notify_after, 300_000);
+        for (entry, scope) in &in_pool {
+            let unavailable: Vec<_> = scope
+                .platform_lanes
+                .iter()
+                .filter_map(|lane| {
+                    let key = lane.lane_key();
+                    (ready.get(&key) == Some(&MergeQueueReadiness::PlatformUnavailable))
+                        .then_some((lane, key))
+                })
+                .collect();
+            if unavailable.is_empty() {
+                let rules_blocked = matches!(
+                    blocked.get(entry.id.as_str()),
+                    Some(BlockedOn::IdentifierRules { .. })
+                ) || (entry.wait == Some(EntryWait::AwaitingPlatform)
+                    && !scope.identifier_rules.is_disjoint(busy));
+                if rules_blocked {
+                    self.set_wait(&entry.id, Some(EntryWait::IdentifierRules), None)
+                        .await?;
+                } else if entry.wait == Some(EntryWait::AwaitingPlatform) {
+                    self.set_wait(&entry.id, None, None).await?;
+                }
                 continue;
-            };
-            match blocked {
-                BlockedOn::Platform { lanes } => {
-                    self.set_wait(entry_id, Some(EntryWait::AwaitingPlatform), None)
-                        .await?;
-                    let notified = if entry.wait == Some(EntryWait::AwaitingPlatform) {
-                        entry.wait_notified_ms
-                    } else {
-                        None
-                    };
-                    if notified.is_none_or(|at| self.now_ms - at >= renotify_ms) {
-                        let item = outbox_item(
-                            OutboxKind::PlatformWait,
-                            keys::platform_wait(entry_id, self.now_ms / renotify_ms),
-                            entry_id,
-                            &NoticePayload {
-                                text: format!(
-                                    "Merge queue: {} (issue {}) waits for a host for {}.",
-                                    entry.branch,
-                                    entry.issue_id,
-                                    lanes.join(", ")
-                                ),
-                            },
-                        );
-                        self.enqueue(item).await?;
-                        store::mark_wait_notified(
-                            &self.db,
-                            entry_id,
-                            EntryWait::AwaitingPlatform,
-                            self.now_ms,
-                        )
-                        .await
-                        .map_err(|error| error.to_string())?;
-                        self.report.wake_at(self.now_ms + renotify_ms);
-                    } else if let Some(at) = notified {
-                        self.report.wake_at(at + renotify_ms);
-                    }
-                }
-                BlockedOn::IdentifierRules { .. } => {
-                    self.set_wait(entry_id, Some(EntryWait::IdentifierRules), None)
-                        .await?;
-                }
             }
+            let since = if entry.wait == Some(EntryWait::AwaitingPlatform) {
+                entry.wait_since_ms.unwrap_or(self.now_ms)
+            } else {
+                self.set_wait(&entry.id, Some(EntryWait::AwaitingPlatform), None)
+                    .await?;
+                self.now_ms
+            };
+            if held {
+                continue;
+            }
+            let eligible_at = since.saturating_add(notify_after_ms);
+            if self.now_ms < eligible_at {
+                self.report.wake_at(eligible_at);
+                continue;
+            }
+            for (lane, key) in unavailable {
+                let platform = lane.platform.as_deref().unwrap_or(&key);
+                let group = waits.entry(platform.to_string()).or_default();
+                group.entries.insert(entry.id.clone());
+                group.lanes.insert(key);
+            }
+        }
+        if held {
+            return Ok(());
         }
         let Some(admission) = plan.admission else {
             return Ok(());
@@ -1762,6 +1801,40 @@ impl<'a> Driver<'a> {
             return Ok(());
         }
         self.assemble(pool, admission.purpose, members).await
+    }
+
+    async fn notify_platform_waits(
+        &mut self,
+        waits: BTreeMap<String, PlatformWaitGroup>,
+    ) -> Result<(), String> {
+        let renotify_ms = duration_ms(&self.settings.platform_wait.renotify, 1_800_000).max(1);
+        for (platform, group) in waits {
+            let item = outbox_item(
+                OutboxKind::PlatformWait,
+                keys::platform_wait(&platform, self.now_ms),
+                &platform,
+                &NoticePayload {
+                    text: group
+                        .notice(&platform, self.settings.platform_wait.notify_after.0.trim()),
+                },
+            );
+            let at = store::enqueue_platform_wait(
+                &self.db,
+                self.project_id,
+                &item,
+                self.now_ms,
+                renotify_ms,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            for id in group.entries {
+                store::mark_wait_notified(&self.db, &id, EntryWait::AwaitingPlatform, at)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            self.report.wake_at(at.saturating_add(renotify_ms));
+        }
+        Ok(())
     }
 
     async fn assemble(
@@ -1831,8 +1904,8 @@ impl<'a> Driver<'a> {
                 )
                 .await
             {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(MergeQueueReadiness::Ready) => {}
+                Ok(MergeQueueReadiness::LaneBusy | MergeQueueReadiness::PlatformUnavailable) => {
                     for entry_id in &included {
                         self.set_wait(entry_id, Some(EntryWait::AwaitingPlacement), None)
                             .await?;

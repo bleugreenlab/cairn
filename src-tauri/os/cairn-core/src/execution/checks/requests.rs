@@ -28,7 +28,7 @@ pub use merge_queue::{
     abort_merge_queue_batch, cell_key as merge_queue_cell_key, file_merge_queue_exact_base,
     lane_request_id, merge_queue_pool_ready, reconcile_merge_queue_batch, submit_merge_queue_batch,
     ExactBaseFiling, MergeQueueBatchSubmission, MergeQueueIsolation, MergeQueueLaneStatus,
-    MergeQueueRowLane, SealedLane, EXACT_BASE_ATTEMPTS,
+    MergeQueueReadiness, MergeQueueRowLane, SealedLane, EXACT_BASE_ATTEMPTS,
 };
 #[cfg(test)]
 pub(crate) use planned::install_granted_write_for_test;

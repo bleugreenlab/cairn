@@ -99,6 +99,7 @@ pub async fn open(orch: &Orchestrator, entry_id: &str, ejection: Ejection) -> Re
             &db,
             &entry,
             &Notice {
+                branch_frozen: false,
                 reason: reason::PIN_BUMP_RETURNED,
                 history: &[],
                 incident_ref,
@@ -246,6 +247,7 @@ async fn brief(
 }
 
 struct Notice<'a> {
+    branch_frozen: bool,
     reason: &'a str,
     history: &'a [String],
     incident_ref: Option<&'a str>,
@@ -255,7 +257,9 @@ struct Notice<'a> {
 
 impl Notice<'_> {
     fn text(&self, issue_uri: &str, entry: &QueueEntry) -> String {
-        let lead = if self.fix.is_none() && self.ejection.is_some() {
+        let lead = if self.branch_frozen {
+            format!("The merge queue needs your help with {issue_uri}")
+        } else if self.fix.is_none() && self.ejection.is_some() {
             format!("The merge queue ejected {issue_uri} and returned it to you")
         } else {
             format!("The merge queue stopped repairing {issue_uri} and needs you")
@@ -300,15 +304,22 @@ impl Notice<'_> {
         for step in self.history {
             out.push_str(&format!("- {step}\n"));
         }
-        out.push_str(if self.reason == reason::PIN_BUMP_RETURNED {
+        out.push_str(self.next_steps());
+        out
+    }
+
+    fn next_steps(&self) -> &'static str {
+        if self.branch_frozen {
+            "\nThe branch is still queued and frozen. To release it, use `action: \"withdraw\"` on \
+             `create-pr` or `cairn:@/merge-queue`."
+        } else if self.reason == reason::PIN_BUMP_RETURNED {
             "\nThe branch is no longer frozen. Bring it onto the base, re-request the pin and \
              contract verdicts at the new head, and merge again with precondition pinBump; or \
              close the PR if the bump should not land."
         } else {
             "\nThe branch is no longer frozen. Rework it and merge again, or withdraw: close \
              the PR if the change should not land."
-        });
-        out
+        }
     }
 }
 
@@ -457,6 +468,7 @@ async fn finish_escalation(
         db,
         &entry,
         &Notice {
+            branch_frozen: false,
             reason: why,
             history,
             incident_ref: fix.incident_ref.as_deref(),
@@ -522,6 +534,7 @@ pub async fn on_queue_escalation(
         &db,
         &entry,
         &Notice {
+            branch_frozen: !terminal && entry.state == store::EntryState::Queued,
             reason: why,
             history,
             incident_ref,
@@ -731,6 +744,28 @@ pub async fn sweep_fix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escalation_instructions_distinguish_frozen_and_released_branches() {
+        let mut notice = Notice {
+            branch_frozen: true,
+            reason: "unattributed",
+            history: &[],
+            incident_ref: None,
+            fix: None,
+            ejection: None,
+        };
+        let queued = notice.next_steps();
+        assert!(queued.contains("still queued and frozen"));
+        assert!(queued.contains(r#"action: "withdraw""#));
+        assert!(queued.contains("`create-pr` or `cairn:@/merge-queue`"));
+        assert!(!queued.contains("no longer frozen"));
+
+        notice.branch_frozen = false;
+        let terminal = notice.next_steps();
+        assert!(terminal.contains("no longer frozen"));
+        assert!(!terminal.contains("still queued"));
+    }
 
     fn fix(diagnostics: &str) -> QueueFix {
         QueueFix {
