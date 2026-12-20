@@ -3357,7 +3357,12 @@ async fn reconcile_store_default_bookmark_with_budget(
     )
     .await?;
     let jj = jj.preserving_import_bookmarks(preserved);
-    if let Err(error) = cairn_core_base::jj::ensure_store_initialized(&jj, &store, repo_path) {
+    if let Err(error) = cairn_core_base::jj::ensure_store_initialized_with_default(
+        &jj,
+        &store,
+        repo_path,
+        Some(branch),
+    ) {
         log::warn!("{ctx}: ensure jj store failed; skipping default bookmark reconcile: {error}");
         return Err(format!("ensure jj store failed: {error}"));
     }
@@ -3389,10 +3394,10 @@ async fn reconcile_store_default_bookmark_with_budget(
     match reconciled {
         Ok(outcome) => {
             log::debug!("{ctx}: default bookmark `{branch}` reconcile: {outcome:?}");
-            // A rebuild card names main's tip as its candidate. Every path
-            // that moves the default bookmark comes through here, and this is
-            // after the move, so the recomputation reads the new tip however
-            // long the fetch and import before it took.
+            crate::orchestrator::stranded_checkout::observe_default(
+                orch, project_id, branch, &outcome,
+            )
+            .await;
             crate::operator_requests::republish::signal(
                 crate::operator_requests::republish::FactsInput::ProjectMain(
                     project_id.to_string(),
@@ -3465,10 +3470,6 @@ async fn reconcile_default_advance_with_budget(
         default_branch.to_string(),
         crate::execution::checks_main::Trigger::Merge,
     );
-    // Same reasoning as the Cairn-merge path: an advance the webhook observed
-    // moves the base the code map projects, whether or not Cairn drove it.
-    crate::projects::codemap::note_base_advance(orch, &db, project_id, &repo_path, default_branch)
-        .await;
     crate::project_services::supervisor::note_base_advance(orch, project_id);
     // Bring the advanced tip into the shared store and reconcile the default
     // bookmark onto it — BEFORE looking at siblings, because this is owed whether
@@ -3569,6 +3570,14 @@ async fn reconcile_default_advance_with_budget(
     )
     .await;
     if bookmark.is_ok() {
+        crate::projects::codemap::note_base_advance(
+            orch,
+            &db,
+            project_id,
+            &repo_path,
+            default_branch,
+        )
+        .await;
         // Publication resolves the default bookmark immediately; notifying
         // before the import/reconcile races it against the previous commit.
         // After base synchronization recovers, the heartbeat catches a
@@ -4483,11 +4492,20 @@ async fn reconcile_startup_remote_default_advance(
             .await;
         let jj = jj.with_operation_budget(orch.automatic_compute_budget);
         // The store import may move any bookmark; owed branches are bracketed.
-        let (import_jj, import_store, import_repo) =
-            (jj.clone(), store.clone(), repo_path.to_path_buf());
+        let (import_jj, import_store, import_repo, default_branch) = (
+            jj.clone(),
+            store.clone(),
+            repo_path.to_path_buf(),
+            project.default_branch.clone(),
+        );
         let imported = orch
             .bracket_store_mutation(_store_guard, None, db.clone(), &project.id, move || {
-                cairn_core_base::jj::ensure_project_store(&import_jj, &import_store, &import_repo)
+                cairn_core_base::jj::ensure_project_store_with_default(
+                    &import_jj,
+                    &import_store,
+                    &import_repo,
+                    Some(&default_branch),
+                )
             })
             .await;
         if let Err(error) = imported {
@@ -7755,32 +7773,29 @@ mod tests {
         assert!(!main_moved(), "a bookmark that never moved signals nothing");
     }
 
-    /// THE REGRESSION. A merge lands on origin with NOTHING else in flight, which
-    /// is the overwhelmingly common shape. Every base-advance path used to return
-    /// early on `siblings.is_empty()` BEFORE it imported anything, so the store's
-    /// default bookmark was never reconciled and was left holding a target that
-    /// no longer agreed with origin — which the next operation to touch it
-    /// reported as a conflicted name, killing every `main`-resolving verb.
-    ///
-    /// This asserts the store converges on origin with zero siblings. It fails on
-    /// the code this change replaces, for the reason the whole slice exists.
     #[tokio::test(flavor = "multi_thread")]
-    async fn default_bookmark_reconciles_with_zero_in_flight_siblings() {
+    async fn background_master_sync_preserves_diverged_and_conflicted_checkouts() {
+        assert_background_master_sync(false).await;
+        assert_background_master_sync(true).await;
+    }
+
+    async fn assert_background_master_sync(conflicted: bool) {
         let Some(_bin) = cairn_core_base::jj::tests::jj_bin() else {
-            eprintln!("skipping default_bookmark_reconciles_with_zero_siblings: jj not resolvable");
+            eprintln!("skipping background_master_sync_preserves_the_checkout: jj not resolvable");
             return;
         };
         use cairn_core_base::jj::tests::{git, git_stdout, init_project};
 
         let origin = tempfile::tempdir().unwrap();
         let proj = tempfile::tempdir().unwrap();
-        git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
+        git(origin.path(), &["init", "-q", "--bare", "-b", "master"]);
         init_project(proj.path());
+        git(proj.path(), &["branch", "-m", "master"]);
         git(
             proj.path(),
             &["remote", "add", "origin", &origin.path().to_string_lossy()],
         );
-        git(proj.path(), &["push", "-q", "origin", "main"]);
+        git(proj.path(), &["push", "-q", "origin", "master"]);
         let repo_path = proj.path().to_string_lossy().into_owned();
 
         let db = migrated_db().await;
@@ -7790,7 +7805,7 @@ mod tests {
             Box::pin(async move {
                 conn.execute(
                     "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
-                     VALUES ('proj-jj', 'default', 'Project', 'PJJ', ?1, 'main', 1, 1)",
+                     VALUES ('proj-jj', 'default', 'Project', 'PJJ', ?1, 'master', 1, 1)",
                     params![seed_repo.as_str()],
                 )
                 .await?;
@@ -7810,13 +7825,6 @@ mod tests {
                     branch,
                 )
             });
-        let expected_repo = proj.path().to_path_buf();
-        git_client
-            .expect_rev_parse()
-            .withf(move |repo, args| repo == expected_repo && args.len() == 1 && args[0] == "main")
-            .returning(
-                |_, _| Err("code-map refresh is outside this reconciliation fixture".into()),
-            );
         let orch = test_orchestrator(db, git_client);
 
         // The store is provisioned and tracking origin, exactly as a live project's is.
@@ -7824,19 +7832,40 @@ mod tests {
         let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
         cairn_core_base::jj::ensure_project_store(&jj, &store, Path::new(&repo_path)).unwrap();
 
-        // A PR merges on GitHub: origin's default branch advances onto a commit
-        // the store has never seen. No sibling job exists anywhere.
-        git(proj.path(), &["checkout", "-q", "--detach"]);
+        let fork = git_stdout(proj.path(), &["rev-parse", "HEAD"]);
+        std::fs::write(proj.path().join("local.rs"), "unpushed\n").unwrap();
+        git(proj.path(), &["add", "local.rs"]);
+        git(proj.path(), &["commit", "-q", "-m", "local work"]);
+        let local = git_stdout(proj.path(), &["rev-parse", "HEAD"]);
+        git(proj.path(), &["checkout", "-q", "--detach", &fork]);
         std::fs::write(proj.path().join("merged.rs"), "landed\n").unwrap();
         git(proj.path(), &["add", "-A"]);
         git(proj.path(), &["commit", "-q", "-m", "squash merge (#1)"]);
         let landed = git_stdout(proj.path(), &["rev-parse", "HEAD"]);
-        git(proj.path(), &["push", "-q", "-f", "origin", "HEAD:main"]);
+        git(proj.path(), &["push", "-q", "-f", "origin", "HEAD:master"]);
+        git(proj.path(), &["checkout", "-q", "master"]);
+        let index = git_stdout(proj.path(), &["write-tree"]);
+        if conflicted {
+            jj.run(
+                &store,
+                &["bookmark", "track", "master", "--remote=origin"],
+                "track fixture master",
+            )
+            .unwrap();
+            git(proj.path(), &["fetch", "-q", "origin", "master"]);
+            jj.run(
+                &store,
+                &["git", "import", "--ignore-working-copy"],
+                "import pre-existing conflict",
+            )
+            .unwrap();
+            assert!(cairn_core_base::jj::bookmark_commit(&jj, &store, "master").is_none());
+        }
 
         reconcile_default_advance_with_budget(
             &orch,
             "proj-jj",
-            "main",
+            "master",
             cairn_core_base::jj::ComputeBudget::Unbounded,
         )
         .await
@@ -7849,22 +7878,23 @@ mod tests {
             "rebuild cards are recomputed once the bookmark has moved"
         );
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&jj, &store, "main").as_deref(),
-            Some(landed.as_str()),
-            "the store's default bookmark must equal origin after a merge, with no siblings in flight and no human in the loop"
+            cairn_core_base::jj::default_base_commit(&jj, &store, "master").unwrap(),
+            Some(landed.clone()),
         );
         assert_eq!(
-            git_stdout(proj.path(), &["rev-parse", "refs/heads/main"]),
-            landed,
-            "the backing git ref must follow, or the next import re-conflicts the bookmark"
+            git_stdout(proj.path(), &["rev-parse", "refs/heads/master"]),
+            local
         );
-
-        // A `?branch=main` read resolves the name and returns the merged content.
-        // Resolving to the right commit id is not the same as being readable: the
-        // conflicted-name state fails at resolution, so this is the assertion that
-        // the branch is actually usable again.
-        let content = cairn_core_base::jj::file_show(&jj, &store, "main", "merged.rs")
-            .expect("a read at `main` must resolve once the bookmark is reconciled");
+        assert_eq!(git_stdout(proj.path(), &["write-tree"]), index);
+        assert_eq!(
+            std::fs::read_to_string(proj.path().join("local.rs")).unwrap(),
+            "unpushed\n"
+        );
+        let resolved = crate::runs::branch::resolve_for_project_read(&orch, "proj-jj", "main")
+            .await
+            .unwrap();
+        let content =
+            cairn_core_base::jj::file_show(&jj, &store, &resolved.commit_id, "merged.rs").unwrap();
         assert_eq!(String::from_utf8_lossy(&content), "landed\n");
 
         // And a fresh job provisions off it — the verb a conflicted `main` kills.
@@ -7874,10 +7904,15 @@ mod tests {
             &store,
             &wts.path().join("job"),
             "agent/cairn-3192-builder-0",
-            "main",
+            "master",
             None,
         )
-        .expect("a fresh job must spawn off `main` with no human in the loop");
+        .expect("a fresh job must spawn off the reconciled default base");
+        assert_eq!(
+            std::fs::read_to_string(wts.path().join("job/merged.rs")).unwrap(),
+            "landed\n"
+        );
+        assert!(!wts.path().join("job/local.rs").exists());
     }
 
     /// Base advance is lazy. An advance made on origin is imported into the
@@ -8033,8 +8068,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store_tip("main"),
-            landed,
+            cairn_core_base::jj::default_base_commit(&jj, &store, "main").unwrap(),
+            Some(landed.clone()),
             "the advance is imported into the store"
         );
         assert_eq!(

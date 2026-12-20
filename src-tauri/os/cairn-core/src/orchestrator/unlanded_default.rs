@@ -406,7 +406,8 @@ async fn compare(
         return Comparison::Unknown;
     };
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
-    let Ok(local) = cairn_vcs::resolve_coordinate(&store, branch).await else {
+    let coordinate = cairn_core_base::jj::store_base_revision(&store, branch);
+    let Ok(local) = cairn_vcs::resolve_coordinate(&store, &coordinate).await else {
         return Comparison::Unknown;
     };
     compare_tips(db, project_id, &store, branch, local, origin).await
@@ -487,6 +488,15 @@ pub async fn refuse_base_carry(
     let Some(state) = state else {
         return Ok(());
     };
+    if cairn_core_base::jj::declared_origin_authority(store).contains(branch) {
+        if state.origin.is_some() {
+            return Ok(());
+        }
+        return Err(format!(
+            "base carry onto default `{branch}` is refused: its origin tip is unknown; \
+             sync origin before retrying; the branch was left unchanged"
+        ));
+    }
     let (Some(local), Some(origin)) = (state.bookmark, state.origin) else {
         return Err(format!(
             "base carry onto default `{branch}` is refused: its store/origin equality is unknown; \

@@ -630,7 +630,8 @@ async fn review_mark(
         None => {
             let tip = cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &branch)?
                 .ok_or_else(|| format!("`{branch}` does not resolve in the store"))?;
-            let base_tip = cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &base_branch)?
+            let base = cairn_core_base::jj::store_base_revision(&store, &base_branch);
+            let base_tip = cairn_core_base::jj::revset_commit_checked(&jj, &store, &base)?
                 .ok_or_else(|| format!("`{base_branch}` does not resolve in the store"))?;
             let bases = cairn_core_base::jj::merge_bases(&jj, &store, &tip, &base_tip)?;
             match bases.as_slice() {
@@ -721,7 +722,12 @@ fn base_branch_commit(
 ) -> Result<String, String> {
     let commit = cairn_core_base::jj::revset_commit_checked(jj, store, revision)?
         .ok_or_else(|| format!("`{revision}` does not name one commit in the store"))?;
-    let base_revset = format!("bookmarks(exact:{base_branch:?})");
+    let base = cairn_core_base::jj::store_base_revision(store, base_branch);
+    let base_revset = if base.as_ref() == base_branch {
+        format!("bookmarks(exact:{base_branch:?})")
+    } else {
+        base.into_owned()
+    };
     if !cairn_core_base::jj::revset_descends_from(jj, store, &base_revset, &commit) {
         return Err(format!(
             "{commit} is not in the history of `{base_branch}`; a review mark is a commit of \

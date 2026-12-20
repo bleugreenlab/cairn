@@ -131,7 +131,9 @@ async fn seal(
     message: &str,
     files: &[(&str, &str)],
 ) -> Result<cairn_core::runs::publication::SealedRequestCommit, String> {
-    let tip = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let tip = cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+        .unwrap()
+        .unwrap();
     let (request, delta) = request_delta(fx, request_id, &tip, files);
     cairn_core::runs::publication::seal_request_delta(
         &fx.orch,
@@ -249,7 +251,12 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
         "{base_moved:?}"
     );
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), moved);
-    assert_eq!(bookmark("main").as_deref(), Some(moved.as_str()));
+    assert_eq!(
+        cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+            .unwrap()
+            .as_deref(),
+        Some(moved.as_str())
+    );
 
     let foreign = cairn_core_base::jj::discard_unlanded_bookmark_expecting(
         &fx.store,
@@ -297,7 +304,12 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
         git_stdout(&fx.origin_path, &["rev-parse", "main"]),
         second.commit
     );
-    assert_eq!(bookmark("main").as_deref(), Some(second.commit.as_str()));
+    assert_eq!(
+        cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+            .unwrap()
+            .as_deref(),
+        Some(second.commit.as_str())
+    );
     assert!(
         cairn_core::internal::orchestrator::base_advance::follow_probe::ran(&repo_path, "main"),
         "the default branch's follow-ups ran for the request landing"
@@ -358,7 +370,9 @@ async fn an_unknown_request_publication_settles_through_the_request_arm() {
     let fx = real_git_fixture(&bin).await;
     let attempt = "att-spike-c-recover";
     let branch = cairn_core_base::jj::request_branch(attempt);
-    let tip = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let tip = cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+        .unwrap()
+        .unwrap();
     let sealed = seal(
         &fx,
         "req-recover",
@@ -553,7 +567,9 @@ mod declared_lands {
     }
 
     fn frozen(fx: &MergeFixture, asked: &str) -> FencedCommandAct {
-        let tip = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+        let tip = cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+            .unwrap()
+            .unwrap();
         let (settings, _) =
             cairn_core::config::project_settings::parse_project_settings(CONFIG).unwrap();
         let spec = settings.approved_commands.unwrap().remove("bump").unwrap();
@@ -663,20 +679,7 @@ mod declared_lands {
     }
 
     fn set_main(jj: &cairn_core_base::jj::JjEnv, store: &Path, commit: &str) {
-        jj.run(
-            store,
-            &[
-                "bookmark",
-                "set",
-                "main",
-                "-r",
-                commit,
-                "--allow-backwards",
-                "--ignore-working-copy",
-            ],
-            "move main",
-        )
-        .unwrap();
+        cairn_core_base::jj::record_default_origin_observation(jj, store, "main", commit).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

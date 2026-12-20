@@ -1493,9 +1493,13 @@ async fn land_on_default(
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let mut moved = String::new();
     for _ in 0..MAX_LANDING_ATTEMPTS {
-        let tip = cairn_core_base::jj::bookmark_commit(&jj, &store, default).ok_or_else(|| {
-            format!("has no `{default}` that Cairn knows, so the change could not be placed on it.")
-        })?;
+        let tip = cairn_core_base::jj::default_base_commit(&jj, &store, default)
+            .map_err(|error| format!("could not read `{default}`: {error}"))?
+            .ok_or_else(|| {
+                format!(
+                    "has no `{default}` that Cairn knows, so the change could not be placed on it."
+                )
+            })?;
         let head = git_text(root, &["rev-parse", "HEAD"]).unwrap_or_default();
         if head != tip {
             return Err(format!(
@@ -1807,23 +1811,7 @@ enum Switched {
     AtLandedCommit,
 }
 
-fn switch_checkout(
-    root: &Path,
-    default: &str,
-    base: &str,
-    landed: &str,
-    untracked: &[&RepoFile],
-) -> Result<Switched, String> {
-    if git_text(root, &["symbolic-ref", "--quiet", "HEAD"]).is_some() {
-        return Ok(Switched::OnBranch);
-    }
-    let head = git_text(root, &["rev-parse", "HEAD"]).unwrap_or_default();
-    if head == landed {
-        return Ok(Switched::AtLandedCommit);
-    }
-    if head != base {
-        return Err(format!("it moved to {} meanwhile", short(&head)));
-    }
+fn stage_untracked_files(root: &Path, untracked: &[&RepoFile]) -> Result<(), String> {
     for file in untracked {
         let written = write_repo_files(root, std::slice::from_ref(*file));
         if let Some(path) = written.moved.first() {
@@ -1844,6 +1832,83 @@ fn switch_checkout(
             }
         }
     }
+    Ok(())
+}
+
+fn fast_forward_default_ref(
+    root: &Path,
+    default: &str,
+    base: &str,
+    landed: &str,
+) -> Result<(), String> {
+    let expected_ref = format!("refs/heads/{default}");
+    let ref_tip = git_text(root, &["rev-parse", "--verify", &expected_ref]).unwrap_or_default();
+    if ref_tip == landed {
+        return Ok(());
+    }
+    if ref_tip != base {
+        return Err(format!("{default} moved to {} meanwhile", short(&ref_tip)));
+    }
+    let ff = git_in(root, &["merge-base", "--is-ancestor", base, landed])?;
+    if !ff.status.success() {
+        return Err(format!(
+            "{} is not a fast-forward from {}",
+            short(landed),
+            short(base)
+        ));
+    }
+    let advance = git_in(root, &["update-ref", &expected_ref, landed, base])?;
+    if advance.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&advance.stderr).trim().to_string())
+    }
+}
+
+fn switch_checkout(
+    root: &Path,
+    default: &str,
+    base: &str,
+    landed: &str,
+    untracked: &[&RepoFile],
+) -> Result<Switched, String> {
+    let attached = git_text(root, &["symbolic-ref", "--quiet", "HEAD"]);
+    let head = git_text(root, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let expected_ref = format!("refs/heads/{default}");
+    if attached.as_deref() == Some(expected_ref.as_str()) {
+        if head == landed {
+            return Ok(Switched::OnBranch);
+        }
+        if head != base {
+            return Err(format!("it moved to {} meanwhile", short(&head)));
+        }
+        stage_untracked_files(root, untracked)?;
+        let detach = git_in(root, &["checkout", "--quiet", "--detach", "HEAD"])?;
+        if !detach.status.success() {
+            return Err(String::from_utf8_lossy(&detach.stderr).trim().to_string());
+        }
+        if let Err(error) = fast_forward_default_ref(root, default, base, landed) {
+            let _ = git_in(root, &["checkout", "--quiet", default]);
+            return Err(error);
+        }
+        let output = git_in(root, &["checkout", "--quiet", default])?;
+        return if output.status.success() {
+            Ok(Switched::OnBranch)
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        };
+    }
+    if attached.is_some() {
+        return Ok(Switched::OnBranch);
+    }
+    if head == landed {
+        return Ok(Switched::AtLandedCommit);
+    }
+    if head != base {
+        return Err(format!("it moved to {} meanwhile", short(&head)));
+    }
+    stage_untracked_files(root, untracked)?;
+    fast_forward_default_ref(root, default, base, landed)?;
     let output = git_in(root, &["checkout", "--quiet", default])?;
     if output.status.success() {
         Ok(Switched::OnBranch)

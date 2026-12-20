@@ -260,10 +260,12 @@ pub(crate) async fn default_tip(orch: &Orchestrator, project_id: &str) -> Result
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store =
         cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repo_path));
-    tokio::task::spawn_blocking(move || cairn_core_base::jj::bookmark_commit(&jj, &store, &default))
-        .await
-        .map_err(|error| format!("read the default bookmark: {error}"))?
-        .ok_or_else(|| "the store has no default bookmark".to_string())
+    tokio::task::spawn_blocking(move || {
+        cairn_core_base::jj::default_base_commit(&jj, &store, &default)
+    })
+    .await
+    .map_err(|error| format!("read the default base: {error}"))??
+    .ok_or_else(|| "the store has no default base".to_string())
 }
 
 /// Withdraw an entry. When it was a member of a live batch, that batch's

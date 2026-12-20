@@ -115,7 +115,9 @@ async fn an_outside_merge_carrying_next_identifiers_is_bound_once() {
     let bind = &binds[0];
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), *bind);
     assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+            .unwrap()
+            .as_deref(),
         Some(bind.as_str())
     );
     assert_eq!(parents_of(&fx, bind), vec![merged.clone()]);

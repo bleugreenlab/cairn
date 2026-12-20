@@ -180,8 +180,9 @@ async fn lane_contract(
     suite: &str,
     placement: Option<&crate::execution::check_placement::CheckPlacementOverride>,
     selection: RequestedSelection,
+    unpinned_own_base: bool,
 ) -> Result<crate::execution::checks::manual::CheckContractSnapshot, String> {
-    crate::execution::checks::resolve_check_contract_at_revision(
+    crate::execution::checks::manual::resolve_revision_contract(
         orch,
         db,
         crate::execution::checks::CheckRunTarget {
@@ -197,8 +198,84 @@ async fn lane_contract(
         suite,
         placement,
         selection,
+        unpinned_own_base,
     )
     .await
+}
+
+pub(crate) async fn open_lanes_compatible(
+    orch: &Orchestrator,
+    project_id: &str,
+    batch_id: &str,
+    original_sha: &str,
+    replayed_sha: &str,
+    lanes: &[(SealedLane, SealedLane)],
+) -> Result<bool, String> {
+    if lanes.is_empty() {
+        return Ok(false);
+    }
+    let db = request_db(orch, project_id).await?;
+    let project = project_facts(&db, project_id).await?;
+    for (original, replayed) in lanes {
+        if original.lane_key != replayed.lane_key {
+            return Ok(false);
+        }
+        let id = lane_request_id(batch_id, &original.lane_key);
+        // WHY: A new resolution of the old SHA can read a newer Workspace configuration.
+        // The request's environment key is only recorded for plans eligible for reuse.
+        let filed = db
+            .query_opt(
+                format!(
+                    "SELECT suite, input_hash, context_json FROM check_requests
+                     WHERE project_id=?1 AND id=?2 AND merge_queue_batch_id=?3
+                       AND merge_queue_lane=?4 AND commit_sha=?5 AND consumer='merge_queue'
+                       AND state IN {OPEN_STATES} AND cancel_requested_by IS NULL
+                       AND reuse_environment_hash IS NOT NULL
+                       AND input_hash IS NOT NULL AND context_json IS NOT NULL"
+                ),
+                (
+                    project_id.to_string(),
+                    id,
+                    batch_id.to_string(),
+                    original.lane_key.clone(),
+                    original_sha.to_string(),
+                ),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some((suite, input_hash, context)) = filed else {
+            return Ok(false);
+        };
+        let filed: crate::execution::checks::manual::ManualCheckRecoveryContext =
+            serde_json::from_str(&context).map_err(|error| error.to_string())?;
+        if suite != original.suite || input_hash.is_empty() || filed.governing_revision.is_none() {
+            return Ok(false);
+        }
+        let contract = lane_contract(
+            orch,
+            db.clone(),
+            project_id,
+            project.clone(),
+            replayed_sha,
+            &replayed.suite,
+            lane_placement(replayed)?.as_ref(),
+            replayed.selection,
+            true,
+        )
+        .await?;
+        if !contract.context.cacheable
+            || contract.plan.reuse_refusal.is_some()
+            || contract.context.input_hash != input_hash
+            || contract.plan.name != suite
+            || Some(contract.plan.command.as_str()) != filed.command.as_deref()
+            || contract.related.is_some() != filed.related.is_some()
+            || contract.placement.selector != filed.placement.selector
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 async fn lane_producer(
@@ -508,6 +585,7 @@ pub(super) async fn merge_queue_lane_wires(
             &lane.suite,
             lane_placement(lane)?.as_ref(),
             lane.selection,
+            false,
         )
         .await?;
         let facts = MergeQueueRowLane {
@@ -671,6 +749,7 @@ pub(super) async fn drive(orch: &Orchestrator, db: Arc<LocalDb>, id: &str) {
         &row.suite,
         row.placement().as_ref(),
         row.selection,
+        false,
     )
     .await;
     let contract = match contract {
@@ -741,6 +820,7 @@ mod tests {
     mergeQueue: { lane: heavy }
     command: bun run test:rust {changedFiles}
     fullCommand: bun run test:rust:full
+    executor: { requiredToolchains: [bun, rust] }
     impact: ["src/**"]
   source-audits:
     mergeQueue: { lane: fast }
@@ -881,6 +961,7 @@ mod tests {
                 &lane.suite,
                 None,
                 lane.selection,
+                false,
             )
         };
         assert!(lanes.iter().any(|lane| {
@@ -921,6 +1002,170 @@ mod tests {
             assert_eq!(snapshot.change.base, sha);
             assert!(snapshot.change.changed.is_empty());
         }
+
+        let lane = lanes
+            .iter()
+            .find(|lane| lane.suite == "rust-tests")
+            .unwrap();
+        let spec = CheckRequestSpec {
+            consumer: CheckConsumer::MergeQueue,
+            priority: cairn_common::wire_vocabulary::CellPriority::WriteCheck,
+            project_id: "p".into(),
+            project_key: project.key.clone(),
+            suite: lane.suite.clone(),
+            revision: Some(sha.into()),
+            subject_job_id: merge_queue_owner("p"),
+            placement: None,
+            retry: false,
+            requester_ref: REQUESTER.into(),
+            requester_job_id: None,
+            cadence: Some(CheckConsumer::MergeQueue.cadence()),
+            selection: lane.selection,
+            paced_origin: false,
+        };
+        let request = lane_request_id(batch, &lane.lane_key);
+        accept_row(
+            &db,
+            &spec,
+            &lane.suite,
+            &Coordinate::Commit(sha.into()),
+            Some(&request),
+            None,
+            false,
+            Some(&MergeQueueRowLane {
+                batch_id: batch.into(),
+                lane: lane.lane_key.clone(),
+                recovery: false,
+                isolation: MergeQueueIsolation::Batch,
+            }),
+        )
+        .await
+        .unwrap();
+        git(&repo, &["read-tree", sha]);
+        let changed_candidate = |path: &str, contents: &str| {
+            std::fs::write(repo.join(path), contents).unwrap();
+            git(&repo, &["add", path]);
+            let tree = git(&repo, &["write-tree"]);
+            git(&repo, &["commit-tree", &tree, "-p", &base, "-m", path])
+        };
+        let disjoint = changed_candidate("README.md", "different content\n");
+        let intersecting = changed_candidate("src/lib.rs", "pub const VALUE: u32 = 3;\n");
+        git(&repo, &["read-tree", &disjoint]);
+        let refuses_reuse = changed_candidate(
+            ".cairn/config.yaml",
+            &CONFIG.replace("    executor: { requiredToolchains: [bun, rust] }\n", ""),
+        );
+        let pairs = [(lane.clone(), lane.clone())];
+        let compare = |replay| open_lanes_compatible(&orch, "p", batch, sha, replay, &pairs);
+        let refs_at_probe = git(&repo, &["for-each-ref"]);
+        assert!(!compare(&disjoint).await.unwrap());
+        crate::execution::checks::manual::record_request_resolution(
+            &db,
+            &request,
+            &contract(&lane.suite).await.unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(compare(&disjoint).await.unwrap());
+        assert!(!compare(&intersecting).await.unwrap());
+        assert!(!compare(&refuses_reuse).await.unwrap());
+        assert_eq!(git(&repo, &["for-each-ref"]), refs_at_probe);
+        assert!(cairn_vcs::merge_base(&store, &disjoint, &base)
+            .await
+            .is_err());
+
+        let replacement_batch = "replacement-batch";
+        pin_merge_queue_candidate(&orch, &project.repo_path, replacement_batch, &disjoint)
+            .await
+            .unwrap();
+        let original = contract(&lane.suite).await.unwrap();
+        let replacement = lane_contract(
+            &orch,
+            db.clone(),
+            "p",
+            project.clone(),
+            &disjoint,
+            &lane.suite,
+            None,
+            lane.selection,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(original.context.tree_hash, replacement.context.tree_hash);
+        let environment = crate::execution::checks::planning::effective_verdict_environment_hash(
+            &original.plan,
+            &[],
+        );
+        let semantics = cairn_checkenv::check_semantics_identity();
+        let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
+        let platform = &original.plan.verdict_platforms[0];
+        for (id, reusable, environment, semantics, expected) in [
+            ("nonreusable", 0_i64, environment.as_str(), semantics, None),
+            ("other-environment", 1, "other", semantics, None),
+            ("other-semantics", 1, environment.as_str(), "other", None),
+            (
+                "reusable",
+                1,
+                environment.as_str(),
+                semantics,
+                Some("reusable"),
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO check_result_observations(
+                     id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                     exit_code,verdict,complete,reusable,parser_version,result_schema_version,
+                     ran_at,duration_ms,cadence,output_tail,public_handle,verdict_platform,job_id,
+                     runner_build_id,check_semantics_id,verdict_environment_hash,config_source,defined_by_commit_sha)
+                 VALUES(?1,'p',?2,?3,?4,?5,?1,0,'passed',1,?6,1,?7,10,1,'merge_queue','ok',?1,?8,
+                     'merge-queue:p','source-v1:test',?9,?10,'in_tree',?2)",
+                cairn_db::turso::params![
+                    id, sha, original.context.tree_hash.as_str(), lane.suite.as_str(),
+                    original.context.input_hash.as_str(), reusable, schema, platform.as_str(),
+                    semantics, environment,
+                ],
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "INSERT INTO check_result_cache(
+                     project_id,tree_hash,input_hash,check_name,environment_fingerprint,
+                     result_schema_version,source_observation_id,exit_code,passed,output_tail,
+                     duration_ms,ran_at,verdict_platform,verdict_environment_hash,config_source,defined_by_commit_sha)
+                 VALUES('p',?2,?3,?4,?1,?5,?1,0,1,'ok',1,10,?6,?7,'in_tree',?8)",
+                cairn_db::turso::params![
+                    id, original.context.tree_hash.as_str(), original.context.input_hash.as_str(),
+                    lane.suite.as_str(), schema, platform.as_str(), environment, sha,
+                ],
+            )
+            .await
+            .unwrap();
+            let reused = crate::execution::checks::reusable_verdict_for_plan(
+                db.clone(),
+                "p",
+                &replacement.governing_revision,
+                &replacement.plan,
+                &replacement.context.input_hash,
+                &[],
+            );
+            assert_eq!(
+                reused
+                    .as_ref()
+                    .map(|verdict| verdict.source_observation_id.as_str()),
+                expected,
+                "{id}",
+            );
+        }
+        retire_merge_queue_pin(
+            &orch,
+            &project.repo_path,
+            replacement_batch,
+            Some(&disjoint),
+        )
+        .await
+        .unwrap();
 
         let duplicate = "duplicate-batch";
         pin_merge_queue_candidate(&orch, &project.repo_path, duplicate, sha)

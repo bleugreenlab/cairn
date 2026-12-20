@@ -544,6 +544,32 @@ pub(crate) async fn resolve_check_contract_at_revision(
     placement_override: Option<&crate::execution::check_placement::CheckPlacementOverride>,
     selection: RequestedSelection,
 ) -> Result<CheckContractSnapshot, String> {
+    resolve_revision_contract(
+        orch,
+        db,
+        target,
+        commit,
+        revision,
+        check_name,
+        placement_override,
+        selection,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_revision_contract(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    target: CheckRunTarget,
+    commit: String,
+    revision: Option<&ConfigRevision>,
+    check_name: &str,
+    placement_override: Option<&crate::execution::check_placement::CheckPlacementOverride>,
+    selection: RequestedSelection,
+    unpinned_own_base: bool,
+) -> Result<CheckContractSnapshot, String> {
     let CheckRunTarget {
         job_id,
         project_id,
@@ -608,11 +634,12 @@ pub(crate) async fn resolve_check_contract_at_revision(
             })
         },
     )?;
-    let jj = immutable_read_jj(
-        &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
-        &repository,
-        &[&commit],
-    )?;
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = if unpinned_own_base {
+        jj
+    } else {
+        immutable_read_jj(&jj, &repository, &[&commit])?
+    };
     let tree_hash = cairn_core_base::jj::logical_tree_hash(&jj, &repository, &commit)?;
     let entries = cairn_core_base::jj::tree_entries(&jj, &repository, &commit);
     let entries = if workspace_policy.is_some() {
@@ -646,6 +673,7 @@ pub(crate) async fn resolve_check_contract_at_revision(
             &extra_inputs,
             workspace_policy.as_ref(),
         ),
+        unpinned_own_base,
     )
     .await
     .map_err(|error| {
@@ -747,6 +775,7 @@ pub(super) async fn base_relative_transport(
         check_name,
         baseline_store,
         crate::execution::lint_baseline::BaselineGoverning::InTree,
+        false,
     )
     .await?;
     let check_name = check_name.to_string();
@@ -817,37 +846,57 @@ pub(super) async fn resolve_base_relative_change(
     check_name: &str,
     baseline_store: Option<(Arc<LocalDb>, String)>,
     governing: crate::execution::lint_baseline::BaselineGoverning,
+    unpinned_own_base: bool,
 ) -> Result<BaseRelativeChange, String> {
     let jj = cairn_core_base::jj::environment(jj_binary_path, config_dir);
-    let repository = {
-        let jj = jj.clone();
-        let config_dir = config_dir.to_path_buf();
-        let project_repo = project_repository.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
-        })
-        .await
-        .map_err(|error| format!("coordinate repository task failed: {error}"))??
+    let (repository, base) = if unpinned_own_base {
+        // WHY: The caller already read the exact commit's tree. Its own-base diff is empty
+        // without importing the candidate into the coordinator's Jujutsu store.
+        if head != target_revision {
+            return Err("an unpinned check requires an exact own-base candidate".into());
+        }
+        cairn_vcs::jj::ObjectReader::open(project_repository)?.root_entry_names(head)?;
+        (project_repository.to_path_buf(), head.to_string())
+    } else {
+        let repository = {
+            let jj = jj.clone();
+            let config_dir = config_dir.to_path_buf();
+            let project_repo = project_repository.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
+            })
+            .await
+            .map_err(|error| format!("coordinate repository task failed: {error}"))??
+        };
+        let base = cairn_vcs::merge_base(&repository, head, target_revision)
+            .await
+            .map_err(|error| {
+                format!(
+                    "the fork point of {head} with integration target {target:?} at \
+                     {target_revision} is unresolvable: {error}"
+                )
+            })?
+            .base;
+        (repository, base)
     };
-    let base = cairn_vcs::merge_base(&repository, head, target_revision)
-        .await
-        .map_err(|error| {
-            format!(
-                "the fork point of {head} with integration target {target:?} at \
-                 {target_revision} is unresolvable: {error}"
-            )
-        })?
-        .base;
-    let jj = immutable_read_jj(&jj, &repository, &[head, base.as_str()])?;
+    let jj = if unpinned_own_base {
+        jj
+    } else {
+        immutable_read_jj(&jj, &repository, &[head, base.as_str()])?
+    };
     let head = head.to_string();
     let names_base_blobs = needs_executor_base_content(check_name);
     let target = target.to_string();
     let object_repository = project_repository.to_path_buf();
     let check_name = check_name.to_string();
     tokio::task::spawn_blocking(move || {
-        let changed = logical_changed_files(&jj, &repository, &base, &head).map_err(|error| {
-            format!("the changed files of {base}..{head} could not be read: {error}")
-        })?;
+        let changed = if unpinned_own_base {
+            Vec::new()
+        } else {
+            logical_changed_files(&jj, &repository, &base, &head).map_err(|error| {
+                format!("the changed files of {base}..{head} could not be read: {error}")
+            })?
+        };
         let base_entries = names_base_blobs
             .then(|| executor_base_content_entries(&jj, &repository, &base, &head, &changed))
             .transpose()

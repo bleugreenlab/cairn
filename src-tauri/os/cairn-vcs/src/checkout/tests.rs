@@ -209,6 +209,9 @@ fn a_failure_that_is_not_lock_contention_is_not_retried() {
         .returning(|_, _| Ok(output(false, "", "")));
     git.expect_status().returning(|_| Ok(String::new()));
     git.expect_run()
+        .withf(|_, args| *args == ["merge-base", "--is-ancestor", "HEAD", "refs/heads/main"])
+        .returning(|_, _| Ok(output(true, "", "")));
+    git.expect_run()
         .withf(|_, args| args.first().map(String::as_str) == Some("diff"))
         .returning(|_, _| Ok(output(true, "", "")));
     git.expect_run()
@@ -282,6 +285,47 @@ fn an_untracked_file_where_the_reset_would_write_is_an_edit() {
         classify_checkout_changes(&RealGitClient, &checkout.repo, "main", Default::default()),
         Ok(CheckoutChanges::StaleWithEdits { edits, .. }) if edits == ["added.txt"]
     ));
+}
+
+#[test]
+fn non_fast_forward_exports_do_not_repair_the_checkout() {
+    for diverged in [false, true] {
+        let checkout = ExportedCheckout::new();
+        checkout.git(&["checkout", "-q", "main"]);
+        let target = if diverged {
+            checkout.git(&["checkout", "-q", "--detach", &checkout.before]);
+            checkout.write("landed.txt", "upstream\n");
+            checkout.commit("divergent landing");
+            let target = checkout.head();
+            checkout.git(&["checkout", "-q", "main"]);
+            target
+        } else {
+            checkout.before.clone()
+        };
+        checkout.git(&[
+            "update-ref",
+            "-m",
+            JJ_EXPORT_REFLOG_MESSAGE,
+            "refs/heads/main",
+            &target,
+            &checkout.tip,
+        ]);
+        let index = checkout.git(&["write-tree"]);
+        assert!(matches!(
+            classify_checkout_changes(&RealGitClient, &checkout.repo, "main", Default::default()),
+            Ok(CheckoutChanges::Edits(_))
+        ));
+        assert_eq!(
+            checkout.repair(&RealGitClient, NO_PATIENCE),
+            Ok(RepairOutcome::DeclinedDirty)
+        );
+        assert_eq!(checkout.head(), target);
+        assert_eq!(checkout.git(&["write-tree"]), index);
+        assert_eq!(
+            std::fs::read_to_string(checkout.repo.join("landed.txt")).unwrap(),
+            "after\n"
+        );
+    }
 }
 
 #[test]

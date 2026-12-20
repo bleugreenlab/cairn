@@ -331,8 +331,17 @@ pub async fn tick(
     project_id: &str,
     now_ms: i64,
 ) -> Result<TickReport, String> {
+    tick_with_carry_cache(orch, project_id, now_ms, &mut CarryCache::default()).await
+}
+
+async fn tick_with_carry_cache(
+    orch: &Orchestrator,
+    project_id: &str,
+    now_ms: i64,
+    carry: &mut CarryCache,
+) -> Result<TickReport, String> {
     let mut driver = Driver::open(orch, project_id, now_ms).await?;
-    let result = driver.tick().await;
+    let result = driver.tick(carry).await;
     driver.retire_terminal_pins().await;
     result?;
     Ok(driver.report)
@@ -367,8 +376,10 @@ pub async fn run(
         .unwrap_or(60_000);
     let mut digest = digest;
     let mut next_heartbeat = now_ms() + heartbeat_ms;
+    let mut carry = CarryCache::default();
     loop {
-        let next_wake = match tick(&orch, &project_id, now_ms()).await {
+        let next_wake = match tick_with_carry_cache(&orch, &project_id, now_ms(), &mut carry).await
+        {
             Ok(report) => report.next_wake_ms,
             Err(error) => {
                 log::warn!("merge queue {project_id}: tick failed: {error}");
@@ -571,6 +582,18 @@ fn planning_entry(mut entry: QueueEntry, scope: CandidateScope) -> (QueueEntry, 
     (entry, scope.entry_scope())
 }
 
+#[derive(Default)]
+struct CarryCache {
+    tip: String,
+    batches: BTreeMap<String, CarryProof>,
+}
+
+#[derive(PartialEq, Eq)]
+struct CarryProof {
+    candidate: String,
+    open: BTreeSet<String>,
+}
+
 struct Driver<'a> {
     orch: &'a Orchestrator,
     project_id: &'a str,
@@ -642,7 +665,7 @@ impl<'a> Driver<'a> {
             .unwrap_or(1_800_000)
     }
 
-    async fn tick(&mut self) -> Result<(), String> {
+    async fn tick(&mut self, carry: &mut CarryCache) -> Result<(), String> {
         // 1b. Publication settlement runs before the policy stop, so a
         // refusal never strands a batch that already landed.
         self.settle_publications().await?;
@@ -652,7 +675,7 @@ impl<'a> Driver<'a> {
             log::info!("merge queue {}: closed: {reason}", self.project_id);
             return self.drain().await;
         }
-        self.stale().await?;
+        self.stale(carry).await?;
         self.adopt_queued().await?;
         self.settle_running().await?;
         self.recover_all().await?;
@@ -664,6 +687,20 @@ impl<'a> Driver<'a> {
         store::live_batches(&self.db, self.project_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    async fn holds_for_main_red_fix(
+        &self,
+        pool: Pool,
+        purpose: BatchPurpose,
+    ) -> Result<bool, String> {
+        Ok(pool == Pool::M
+            && matches!(purpose, BatchPurpose::Ordinary | BatchPurpose::Survivor)
+            && self
+                .live()
+                .await?
+                .iter()
+                .any(|batch| batch.purpose == BatchPurpose::MainRedFix))
     }
 
     async fn held(&self, batch_id: &str) -> Result<Vec<QueueEntry>, String> {
@@ -999,11 +1036,15 @@ impl<'a> Driver<'a> {
 
     // ─── 2. Stale ──────────────────────────────────────────────────────────────────────────────────────────
 
-    /// Every live batch built on a base that is no longer the tip ends
-    /// aborted, children before parents (a recovery tree shares its base), and
-    /// its entries return to the queue keeping their place.
-    async fn stale(&mut self) -> Result<(), String> {
+    async fn stale(&mut self, carry: &mut CarryCache) -> Result<(), String> {
         let live = self.live().await?;
+        if carry.tip != self.tip {
+            carry.tip.clone_from(&self.tip);
+            carry.batches.clear();
+        }
+        carry
+            .batches
+            .retain(|id, _| live.iter().any(|batch| &batch.id == id));
         // A red batch whose survivor landed holds only its suspects, and its
         // remaining contrast (their probes) is judged on its own base, which
         // that landing is expected to have moved. It and its probes finish
@@ -1045,6 +1086,33 @@ impl<'a> Driver<'a> {
             else {
                 continue;
             };
+            if batch.pool == Pool::H
+                && batch.state == BatchState::Running
+                && batch.parent_batch_id.is_none()
+            {
+                let mut open = BTreeSet::new();
+                let mut failed = false;
+                for (lane, state) in self.lane_states(&batch).await? {
+                    match state {
+                        LaneState::Open => {
+                            open.insert(lane);
+                        }
+                        LaneState::Settled(observation) => {
+                            failed |= matches!(
+                                lane_verdict(&self.db, observation.as_deref()).await?,
+                                LaneVerdict::Red { .. } | LaneVerdict::Infrastructure { .. }
+                            );
+                        }
+                    }
+                }
+                if !failed
+                    && !open.is_empty()
+                    && self.can_finish_on_old_base(&batch, open, carry).await
+                {
+                    continue;
+                }
+            }
+            carry.batches.remove(&batch.id);
             for entry in self.abort_requeue(&batch, "stale", None).await? {
                 let stale_count = store::requeue_history(&self.db, &entry.id)
                     .await
@@ -1113,6 +1181,112 @@ impl<'a> Driver<'a> {
         Ok(Some(Settled { verdicts }))
     }
 
+    async fn can_finish_on_old_base(
+        &self,
+        batch: &QueueBatch,
+        open: BTreeSet<String>,
+        carry: &mut CarryCache,
+    ) -> bool {
+        let Some(original) = batch
+            .sealed_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<SealedCandidate>(json).ok())
+        else {
+            return false;
+        };
+        let proof = CarryProof {
+            candidate: original.candidate_sha.clone(),
+            open,
+        };
+        if carry.batches.get(&batch.id) == Some(&proof) {
+            return true;
+        }
+        match self
+            .compare_carried_lanes(batch, &original, &proof.open)
+            .await
+        {
+            Ok(true) => {
+                carry.batches.insert(batch.id.clone(), proof);
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                log::info!(
+                    "merge queue {}: could not prove carry for {}: {error}",
+                    self.project_id,
+                    batch.id
+                );
+                false
+            }
+        }
+    }
+
+    async fn compare_carried_lanes(
+        &self,
+        batch: &QueueBatch,
+        original: &SealedCandidate,
+        open: &BTreeSet<String>,
+    ) -> Result<bool, String> {
+        let (git_dir, base, tip) = (
+            self.git_dir.clone(),
+            batch.base_sha.clone(),
+            self.tip.clone(),
+        );
+        let forward = tokio::task::spawn_blocking(move || {
+            screen::merge_base(&git_dir, &base, &tip).map(|fork| fork == base)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if !forward || original.base != batch.base_sha {
+            return Ok(false);
+        }
+        let mut held = self.held(&batch.id).await?;
+        let mut members = Vec::with_capacity(original.members.len());
+        for member in &original.members {
+            let Some(index) = held
+                .iter()
+                .position(|entry| entry.id == member.entry_id && entry.head_sha == member.head_sha)
+            else {
+                return Ok(false);
+            };
+            members.push(held.swap_remove(index));
+        }
+        if !held.is_empty() || members.is_empty() {
+            return Ok(false);
+        }
+        let textual = self.screen(&self.tip, &members).await?;
+        if textual.included().count() != members.len() {
+            return Ok(false);
+        }
+        let admitted = self.admitted_scope(&self.tip, &textual).await?;
+        let replay = self
+            .build_seal(textual, admitted)
+            .await?
+            .map_err(|error| format!("{error:?}"))?;
+        let old_lanes = ports::sealed_lanes(&original.scope);
+        let new_lanes = ports::sealed_lanes(&replay.scope);
+        let mut pairs = Vec::with_capacity(open.len());
+        for key in open {
+            let (Some(old), Some(new)) = (
+                old_lanes.iter().find(|lane| &lane.lane_key == key),
+                new_lanes.iter().find(|lane| &lane.lane_key == key),
+            ) else {
+                return Ok(false);
+            };
+            pairs.push((old.clone(), new.clone()));
+        }
+        self.execution()?
+            .open_lanes_compatible(
+                self.orch,
+                self.project_id,
+                &batch.id,
+                &original.candidate_sha,
+                &replay.candidate_sha,
+                &pairs,
+            )
+            .await
+    }
+
     async fn settle_running(&mut self) -> Result<(), String> {
         for batch in self.live().await? {
             if batch.state != BatchState::Running || batch.wait == Some(BatchWait::Publishing) {
@@ -1121,6 +1295,10 @@ impl<'a> Driver<'a> {
             let Some(settled) = self.settled(&batch).await? else {
                 continue;
             };
+            if batch.base_sha != self.tip && batch.parent_batch_id.is_none() {
+                self.abort_requeue(&batch, "stale", None).await?;
+                continue;
+            }
             if batch.purpose == BatchPurpose::RecoveryProbe {
                 let (to, reason) = if settled.infrastructure().is_some() {
                     (BatchState::Aborted, "probe:infrastructure")
@@ -1205,6 +1383,13 @@ impl<'a> Driver<'a> {
     // ─── 8. Publish ──────────────────────────────────────────────────────────────────────────────────────────
 
     async fn publish(&mut self, batch: &QueueBatch) -> Result<(), String> {
+        if batch.base_sha != self.tip
+            || self
+                .holds_for_main_red_fix(batch.pool, batch.purpose)
+                .await?
+        {
+            return Ok(());
+        }
         let Some(sealed) = batch
             .sealed_json
             .as_deref()
@@ -1402,8 +1587,12 @@ impl<'a> Driver<'a> {
                 .await
                 .map_err(|error| error.to_string())?,
         );
-        for pool in [Pool::H, Pool::M] {
-            self.plan_pool(pool, &scoped, cap, &busy).await?;
+        self.plan_pool(Pool::H, &scoped, cap, &busy).await?;
+        if !self
+            .holds_for_main_red_fix(Pool::M, BatchPurpose::Ordinary)
+            .await?
+        {
+            self.plan_pool(Pool::M, &scoped, cap, &busy).await?;
         }
         Ok(())
     }
@@ -1799,23 +1988,18 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// Seal `batch_id`'s screened candidate, pin it and file its lanes (all
-    /// of them, or for a probe only `probe_lanes`, at `Related`).
-    async fn seal_and_submit(
-        &mut self,
-        batch_id: &str,
+    async fn build_seal(
+        &self,
         textual: TextualCandidate,
         admitted: CandidateScope,
-        probe_lanes: Option<Vec<LaneRef>>,
-    ) -> Result<(), String> {
-        let batch = self.batch(batch_id).await?;
+    ) -> Result<Result<SealedCandidate, SealRefusal>, String> {
         let regenerator = self
             .orch
             .merge_queue_ports()
             .regeneration()
             .ok_or_else(|| "the regeneration port is not installed".to_string())
             .and_then(|port| port.regenerator(self.orch, self.project_id));
-        let sealed = match regenerator {
+        Ok(match regenerator {
             Err(error) => Err(SealRefusal::Regeneration {
                 rule: Vec::new(),
                 error,
@@ -1828,7 +2012,24 @@ impl<'a> Driver<'a> {
                 .await
                 .map_err(|error| format!("seal: {error}"))?
             }
-        };
+        })
+    }
+
+    async fn seal_and_submit(
+        &mut self,
+        batch_id: &str,
+        textual: TextualCandidate,
+        admitted: CandidateScope,
+        probe_lanes: Option<Vec<LaneRef>>,
+    ) -> Result<(), String> {
+        let batch = self.batch(batch_id).await?;
+        if self
+            .holds_for_main_red_fix(batch.pool, batch.purpose)
+            .await?
+        {
+            return Ok(());
+        }
+        let sealed = self.build_seal(textual, admitted).await?;
         let current = self.batch(batch_id).await?;
         if current.claim_generation != batch.claim_generation || current.state.is_terminal() {
             return Ok(());
@@ -2032,7 +2233,11 @@ impl<'a> Driver<'a> {
     /// its base again.
     async fn adopt_queued(&mut self) -> Result<(), String> {
         for batch in self.live().await? {
-            if batch.state != BatchState::Queued {
+            if batch.state != BatchState::Queued
+                || self
+                    .holds_for_main_red_fix(batch.pool, batch.purpose)
+                    .await?
+            {
                 continue;
             }
             let probe_lanes = match (&batch.purpose, &batch.parent_batch_id) {

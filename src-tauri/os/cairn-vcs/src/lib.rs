@@ -761,6 +761,7 @@ pub fn record_origin_bookmarks(
                 .add_heads(&heads)
                 .await
                 .map_err(|error| format!("make origin's commits visible: {error}"))?;
+            let origin_authority = jj::declared_origin_authority(repository_path);
             for (record, target) in records.iter().zip(&targets) {
                 let symbol = RefName::new(&record.branch).to_remote_symbol(origin);
                 let ref_target = target
@@ -769,11 +770,18 @@ pub fn record_origin_bookmarks(
                 let remote = match target {
                     Some(_) => jj_lib::op_store::RemoteRef {
                         target: ref_target.clone(),
-                        state: jj_lib::op_store::RemoteRefState::Tracked,
+                        state: if origin_authority.contains(&record.branch) {
+                            jj_lib::op_store::RemoteRefState::New
+                        } else {
+                            jj_lib::op_store::RemoteRefState::Tracked
+                        },
                     },
                     None => jj_lib::op_store::RemoteRef::absent_ref().clone(),
                 };
                 tx.repo_mut().set_remote_bookmark(symbol, remote);
+                if target.is_some() && origin_authority.contains(&record.branch) {
+                    jj::record_origin_observation_marker(repository_path, &record.branch)?;
+                }
                 let git_ref = format!("refs/remotes/origin/{}", record.branch);
                 if record.advance_local_from.is_some() {
                     tx.repo_mut().set_local_bookmark_target(
@@ -1380,12 +1388,13 @@ async fn resolve_coordinate_inner(
                 });
         }
     }
+    let coordinate = jj::store_base_revision(repository_path, coordinate);
     let settled = cached.settled_view(repository_path).await?;
-    if let Some(answer) = resolve_from_view(&settled.view, coordinate) {
+    if let Some(answer) = resolve_from_view(&settled.view, &coordinate) {
         return answer.map(|id| id.hex());
     }
     let repo = cached.settled_repo(repository_path).await?;
-    resolve_symbol_at(&repo, coordinate).map(|id| id.hex())
+    resolve_symbol_at(&repo, &coordinate).map(|id| id.hex())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1689,6 +1698,7 @@ async fn load_operation(
 pub(crate) fn prepare_git_import_preserving_bookmarks(
     repository_path: &Path,
     preserved: &std::collections::BTreeSet<String>,
+    origin_authority: &std::collections::BTreeSet<String>,
     config: &str,
     source_operation: &str,
 ) -> Result<String, String> {
@@ -1775,6 +1785,20 @@ pub(crate) fn prepare_git_import_preserving_bookmarks(
         jj_lib::git::import_head(tx.repo_mut())
             .await
             .map_err(|error| format!("import Git HEAD: {error}"))?;
+        let is_authoritative = |kind, symbol: jj_lib::ref_name::RemoteRefSymbol<'_>| {
+            kind == jj_lib::git::GitRefKind::Bookmark
+                && symbol.remote.as_str() == "origin"
+                && origin_authority.contains(symbol.name.as_str())
+        };
+        for branch in origin_authority.difference(preserved) {
+            let symbol = jj_lib::ref_name::RefName::new(branch)
+                .to_remote_symbol(jj_lib::ref_name::RemoteName::new("origin"));
+            let mut remote = tx.repo().view().get_remote_bookmark(symbol).clone();
+            if remote.is_tracked() {
+                remote.state = jj_lib::op_store::RemoteRefState::New;
+                tx.repo_mut().set_remote_bookmark(symbol, remote);
+            }
+        }
         jj_lib::git::import_some_refs(
             tx.repo_mut(),
             &jj_lib::git::GitImportOptions {
@@ -1785,11 +1809,27 @@ pub(crate) fn prepare_git_import_preserving_bookmarks(
             |kind, symbol| {
                 kind != jj_lib::git::GitRefKind::Bookmark
                     || (!preserved.contains(symbol.name.as_str())
-                        && symbol.remote.as_str() != jj::READ_ONLY_REMOTE)
+                        && symbol.remote.as_str() != jj::READ_ONLY_REMOTE
+                        && !is_authoritative(kind, symbol))
             },
         )
         .await
         .map_err(|error| format!("scoped git import: {error}"))?;
+        if !origin_authority.is_empty() {
+            jj_lib::git::import_some_refs(
+                tx.repo_mut(),
+                &jj_lib::git::GitImportOptions {
+                    abandon_unreachable_commits: false,
+                    record_synthetic_predecessors: false,
+                    remote_auto_track_bookmarks: HashMap::new(),
+                },
+                |kind, symbol| {
+                    is_authoritative(kind, symbol) && !preserved.contains(symbol.name.as_str())
+                },
+            )
+            .await
+            .map_err(|error| format!("import authoritative origin refs: {error}"))?;
+        }
         tx.repo_mut()
             .rebase_descendants()
             .await

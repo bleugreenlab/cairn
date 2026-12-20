@@ -81,7 +81,9 @@ fn db(fx: &MergeFixture) -> &cairn_db::storage::LocalDb {
 }
 
 fn base(fx: &MergeFixture) -> String {
-    cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap()
+    cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+        .unwrap()
+        .unwrap()
 }
 
 fn origin_main(fx: &MergeFixture) -> String {
@@ -327,7 +329,7 @@ async fn two_heads_land_as_one_batch_with_follow_ups_in_phase_order() {
     let second = tick(&fx, 2_000).await;
     let candidate = batch.candidate_sha.clone().unwrap();
     assert_eq!(base(&fx), candidate);
-    assert_eq!(
+    assert_ne!(
         git_stdout(fx._proj.path(), &["rev-parse", "refs/heads/main"]),
         candidate
     );

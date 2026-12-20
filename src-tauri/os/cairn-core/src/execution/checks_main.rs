@@ -1500,8 +1500,12 @@ async fn adoption_tip(
             )
         })?;
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let repository =
-        cairn_core_base::jj::coordinate_repository(&jj, &orch.config_dir, Path::new(&repo_path))?;
+    let repository = cairn_core_base::jj::coordinate_repository_with_default(
+        &jj,
+        &orch.config_dir,
+        Path::new(&repo_path),
+        Some(&default_branch),
+    )?;
     Ok((
         Tip {
             project_id: claim.project_id.clone(),
@@ -2243,7 +2247,7 @@ async fn run_pass(
         project_id,
         default_branch,
         checkout_declares,
-        || cairn_vcs::resolve_coordinate(&repository, default_branch),
+        || crate::runs::branch::read_default_base(orch, &repository, default_branch),
     )
     .await?
     else {
@@ -2433,8 +2437,13 @@ async fn refresh_default_branch(
     )
     .await?;
     let jj = jj.preserving_import_bookmarks(preserved);
-    cairn_core_base::jj::ensure_store_initialized(&jj, &store, repo_root)
-        .map_err(|error| format!("store init failed: {error}"))?;
+    cairn_core_base::jj::ensure_store_initialized_with_default(
+        &jj,
+        &store,
+        repo_root,
+        Some(default_branch),
+    )
+    .map_err(|error| format!("store init failed: {error}"))?;
     // The reconcile imports (which may move any bookmark) and then moves the
     // default: admit its writer, and bracket the import for every other.
     guard
@@ -2447,12 +2456,24 @@ async fn refresh_default_branch(
         )
         .await?;
     let (reconcile_store, reconcile_branch) = (store.clone(), default_branch.to_string());
-    orch.bracket_store_mutation(guard, Some(&reservation), db, project_id, move || {
-        cairn_core_base::jj::reconcile_tracked_bookmark(&jj, &reconcile_store, &reconcile_branch)
-            .map(|_| ())
+    let (guard, outcome) = orch
+        .bracket_store_mutation(guard, Some(&reservation), db, project_id, move || {
+            cairn_core_base::jj::reconcile_tracked_bookmark(
+                &jj,
+                &reconcile_store,
+                &reconcile_branch,
+            )
             .map_err(|error| format!("bookmark reconcile failed: {error}"))
-    })
-    .await?;
+        })
+        .await?;
+    drop(guard);
+    crate::orchestrator::stranded_checkout::observe_default(
+        orch,
+        project_id,
+        default_branch,
+        &outcome,
+    )
+    .await;
     Ok(())
 }
 

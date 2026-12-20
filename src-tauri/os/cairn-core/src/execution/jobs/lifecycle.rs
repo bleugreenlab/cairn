@@ -1491,19 +1491,32 @@ where
         refuse_fenced_coordinate(orch, store, branch)?;
     }
     let journal = db.clone();
+    let default = run_db_borrowed(
+        crate::orchestrator::base_advance::load_project_default_branch(
+            &db,
+            &orch.config_dir,
+            &job.project_id,
+        ),
+    )?;
+    let (s, r) = (store.to_path_buf(), repo_path.to_path_buf());
+    let jj_preserved = jj.preserving_import_bookmarks(preserved);
     let reserved = orch
         .admit_store_import(&store_guard, None)
         .map_err(CoordinateRefusal::Reserved)?;
-    let scoped = jj
-        .preserving_import_bookmarks(preserved)
-        .preserving_import_bookmarks(reserved);
-    let (import_jj, import_store, import_repo) =
-        (scoped.clone(), store.to_path_buf(), repo_path.to_path_buf());
+    let scoped = jj_preserved.preserving_import_bookmarks(reserved);
+    let j = scoped.clone();
     let (store_guard, ()) = run_db_borrowed(orch.bracket_admitted_store_mutation(
         store_guard,
         db,
         &job.project_id,
-        move || cairn_core_base::jj::ensure_project_store(&import_jj, &import_store, &import_repo),
+        move || {
+            use cairn_core_base::jj as vcs;
+            vcs::ensure_project_store_with_default(&j, &s, &r, default.as_deref())?;
+            if let Some(d) = default {
+                vcs::reconcile_tracked_bookmark(&j, &s, &d)?;
+            }
+            Ok(())
+        },
     ))?;
     let jj = &scoped;
 
@@ -1695,6 +1708,13 @@ pub fn import_project_store_locked(
         store,
         &format!("Importing the project store ({operation})"),
     )?;
+    let default = run_db_borrowed(
+        crate::orchestrator::base_advance::load_project_default_branch(
+            db,
+            &orch.config_dir,
+            project_id,
+        ),
+    )?;
     let reserved = orch.admit_store_import(&store_guard, None)?;
     let (import_jj, import_store, import_repo) = (
         jj.preserving_import_bookmarks(preserved)
@@ -1706,7 +1726,14 @@ pub fn import_project_store_locked(
         store_guard,
         db.clone(),
         project_id,
-        move || cairn_core_base::jj::ensure_project_store(&import_jj, &import_store, &import_repo),
+        move || {
+            cairn_core_base::jj::ensure_project_store_with_default(
+                &import_jj,
+                &import_store,
+                &import_repo,
+                default.as_deref(),
+            )
+        },
     ))
     .map(|(_guard, ())| ())
 }

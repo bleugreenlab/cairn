@@ -225,7 +225,7 @@ impl BranchAdvanceSnapshot {
         let expected = &self.coordinate;
         normal_target(current, &expected.branch).is_ok_and(|id| id.hex() == expected.head)
             && match self.base_ref {
-                BaseRef::Bookmark => base_target(current, &expected.base_branch)
+                BaseRef::Bookmark => base_target(current, &self.store, &expected.base_branch)
                     .is_ok_and(|id| id.hex() == expected.base),
                 BaseRef::Symbol => crate::resolve_symbol_at(current, &expected.base_branch)
                     .is_ok_and(|id| id.hex() == expected.base),
@@ -304,7 +304,8 @@ pub fn capture_branch_onto(
     if destination != snapshot.coordinate.base {
         return Err(unresolved(destination));
     }
-    let live = base_target(&snapshot.repo, base_branch).map_err(|_| unresolved(base_branch))?;
+    let live =
+        base_target(&snapshot.repo, store, base_branch).map_err(|_| unresolved(base_branch))?;
     let on_base = snapshot
         .repo
         .index()
@@ -373,7 +374,7 @@ fn capture_replay_typed(
             .hex(),
         base_branch: base_branch.to_string(),
         base: if local_base {
-            base_target(&repo, base_branch).map_err(|_| unresolved(base_branch))?
+            base_target(&repo, store, base_branch).map_err(|_| unresolved(base_branch))?
         } else {
             crate::resolve_symbol_at(&repo, base_branch).map_err(|_| unresolved(base_branch))?
         }
@@ -4252,8 +4253,12 @@ fn normal_target(repo: &ReadonlyRepo, branch: &str) -> Result<CommitId, String> 
         .ok_or_else(|| format!("advance bookmark `{branch}` is missing or conflicted"))
 }
 
-fn base_target(repo: &ReadonlyRepo, base_branch: &str) -> Result<CommitId, String> {
+fn base_target(repo: &ReadonlyRepo, store: &Path, base_branch: &str) -> Result<CommitId, String> {
     let Some(upstream) = cairn_common::upstream_base::UpstreamBase::parse(base_branch) else {
+        let revision = super::store_base_revision(store, base_branch);
+        if revision.as_ref() != base_branch {
+            return crate::resolve_symbol_at(repo, &revision).map_err(|error| error.to_string());
+        }
         return normal_target(repo, base_branch);
     };
     repo.view()

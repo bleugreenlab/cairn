@@ -23,6 +23,7 @@ pub(crate) use delivery::Unplaced;
 pub(crate) use delivery::REQUESTED_CADENCE;
 pub use delivery::{request_at, watch_request, AddressedRequest, RequestWatch};
 pub(crate) use merge_queue::merge_queue_batch_lanes_drained;
+pub(crate) use merge_queue::open_lanes_compatible;
 pub use merge_queue::{
     abort_merge_queue_batch, cell_key as merge_queue_cell_key, file_merge_queue_exact_base,
     lane_request_id, merge_queue_pool_ready, reconcile_merge_queue_batch, submit_merge_queue_batch,

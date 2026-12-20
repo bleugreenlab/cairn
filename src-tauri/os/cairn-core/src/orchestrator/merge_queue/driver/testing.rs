@@ -32,6 +32,7 @@ pub struct Script {
     /// Whether `pool_ready` answers ready, per lane key; absent keys use
     /// `ready`.
     pub ready: bool,
+    pub carry_compatible: bool,
     pub ready_lanes: BTreeMap<String, Result<bool, String>>,
     /// Each submission's batch, lane keys and recovery flag.
     pub submitted: Vec<(String, Vec<String>, bool)>,
@@ -55,6 +56,7 @@ impl Default for Script {
     fn default() -> Self {
         Self {
             ready: true,
+            carry_compatible: false,
             ready_lanes: BTreeMap::new(),
             submitted: Vec::new(),
             lanes: BTreeMap::new(),
@@ -111,6 +113,18 @@ impl Scripted {
 struct Port(Arc<Scripted>);
 
 impl MergeQueueExecution for Port {
+    fn open_lanes_compatible<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: &'a [(SealedLane, SealedLane)],
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Ok(self.0.with(|script| script.carry_compatible)) })
+    }
+
     fn pool_ready<'a>(
         &'a self,
         _: &'a Orchestrator,

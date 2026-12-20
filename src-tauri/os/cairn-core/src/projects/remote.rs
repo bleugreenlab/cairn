@@ -1,7 +1,4 @@
 use crate::error::CairnError;
-use crate::merge_requests::helpers::{
-    assert_main_checkout_clean_for_default_merge, reconcile_main_checkout_after_merge,
-};
 use cairn_core_base::projects::remote::{find_project_by_remote_full_name, is_default_branch_push};
 use cairn_core_base::services::GitClient;
 use cairn_core_base::storage::LocalDb;
@@ -11,20 +8,13 @@ use std::path::Path;
 pub enum PushRemoteSyncOutcome {
     IgnoredNonDefaultRef,
     NoMatchingProject,
-    Pulled {
+    Matched {
         project_id: String,
         default_branch: String,
-        checkout: CheckoutAfterPush,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CheckoutAfterPush {
-    NotExamined,
-    Examined(Option<crate::merge_requests::helpers::LeftBehind>),
-}
-
-pub async fn pull_project_on_default_branch_push(
+pub async fn match_project_for_default_branch_push(
     db: &LocalDb,
     home: &Path,
     git: &dyn GitClient,
@@ -58,31 +48,9 @@ pub async fn pull_project_on_default_branch_push(
         Some(stored_default),
     );
 
-    // WHY: Checkout repair is best-effort; sibling reconciliation must still observe the external advance.
-    let mut checkout = CheckoutAfterPush::NotExamined;
-    match assert_main_checkout_clean_for_default_merge(git, &project.repo_path, &default_branch) {
-        Ok(()) => {
-            match reconcile_main_checkout_after_merge(git, &project.repo_path, &default_branch, true)
-            {
-                Ok(left) => checkout = CheckoutAfterPush::Examined(left),
-                Err(error) => log::warn!(
-                    "Default-branch push for project {}: main checkout reconcile failed (continuing to sibling reconcile): {}",
-                    project.id, error
-                ),
-            }
-        }
-        Err(error) => {
-            log::warn!(
-                "Default-branch push for project {}: skipping main checkout reconcile (continuing to sibling reconcile): {}",
-                project.id, error
-            );
-        }
-    }
-
-    Ok(PushRemoteSyncOutcome::Pulled {
+    Ok(PushRemoteSyncOutcome::Matched {
         project_id: project.id,
         default_branch,
-        checkout,
     })
 }
 
@@ -195,7 +163,7 @@ mod tests {
         let db = migrated_db().await;
         let git = MockGitClient::new();
 
-        let outcome = pull_project_on_default_branch_push(
+        let outcome = match_project_for_default_branch_push(
             &db,
             Path::new("/nonexistent-cairn-home"),
             &git,
@@ -209,22 +177,8 @@ mod tests {
         assert_eq!(outcome, PushRemoteSyncOutcome::IgnoredNonDefaultRef);
     }
 
-    fn expect_head_attached(git: &mut MockGitClient, branch: &'static str) {
-        git.expect_run()
-            .withf(|repo, args| {
-                repo == Path::new("/repos/local") && *args == ["symbolic-ref", "--quiet", "HEAD"]
-            })
-            .returning(move |_, _| {
-                Ok(cairn_core_base::services::GitOutput {
-                    success: true,
-                    stdout: format!("refs/heads/{branch}"),
-                    stderr: String::new(),
-                })
-            });
-    }
-
     #[tokio::test]
-    async fn push_sync_pulls_matching_default_branch_project() {
+    async fn push_sync_matches_without_touching_the_checkout() {
         let db = migrated_db().await;
         insert_project(&db, "local", "/repos/local").await;
 
@@ -232,19 +186,7 @@ mod tests {
         git.expect_remote_get_url()
             .with(function(|path: &Path| path == Path::new("/repos/local")))
             .returning(|_| Ok("https://github.com/acme/workspace.git".to_string()));
-        expect_head_attached(&mut git, "main");
-        git.expect_status()
-            .with(function(|path: &Path| path == Path::new("/repos/local")))
-            .returning(|_| Ok(String::new()));
-        git.expect_pull()
-            .with(
-                function(|path: &Path| path == Path::new("/repos/local")),
-                eq("origin"),
-                eq("main"),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        let outcome = pull_project_on_default_branch_push(
+        let outcome = match_project_for_default_branch_push(
             &db,
             Path::new("/nonexistent-cairn-home"),
             &git,
@@ -257,145 +199,15 @@ mod tests {
 
         assert_eq!(
             outcome,
-            PushRemoteSyncOutcome::Pulled {
+            PushRemoteSyncOutcome::Matched {
                 project_id: "local".to_string(),
                 default_branch: "main".to_string(),
-                checkout: CheckoutAfterPush::Examined(None),
             }
         );
     }
 
     #[tokio::test]
-    async fn push_sync_carries_why_the_checkout_was_left_behind() {
-        let db = migrated_db().await;
-        insert_project(&db, "local", "/repos/local").await;
-
-        let mut git = MockGitClient::new();
-        git.expect_remote_get_url()
-            .returning(|_| Ok("https://github.com/acme/workspace.git".to_string()));
-        git.expect_status().returning(|_| Ok(String::new()));
-        git.expect_run().returning(|_, args| {
-            let (success, stdout) = match args.first().map(String::as_str) {
-                Some("symbolic-ref") => (false, ""),
-                Some("diff") => (true, "added.rs"),
-                Some("ls-files") => (true, "added.rs\0"),
-                other => panic!("unexpected git {other:?}"),
-            };
-            Ok(cairn_core_base::services::GitOutput {
-                success,
-                stdout: stdout.to_string(),
-                stderr: String::new(),
-            })
-        });
-        git.expect_pull().never();
-
-        let outcome = pull_project_on_default_branch_push(
-            &db,
-            Path::new("/nonexistent-cairn-home"),
-            &git,
-            "acme/workspace",
-            "refs/heads/main",
-            "main",
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            outcome,
-            PushRemoteSyncOutcome::Pulled {
-                project_id: "local".to_string(),
-                default_branch: "main".to_string(),
-                checkout: CheckoutAfterPush::Examined(Some(
-                    crate::merge_requests::helpers::LeftBehind::Untracked(vec![
-                        "added.rs".to_string()
-                    ])
-                )),
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn push_sync_returns_pulled_even_when_checkout_pull_fails() {
-        let db = migrated_db().await;
-        insert_project(&db, "local", "/repos/local").await;
-
-        let mut git = MockGitClient::new();
-        git.expect_remote_get_url()
-            .with(function(|path: &Path| path == Path::new("/repos/local")))
-            .returning(|_| Ok("https://github.com/acme/workspace.git".to_string()));
-        expect_head_attached(&mut git, "main");
-        git.expect_status()
-            .with(function(|path: &Path| path == Path::new("/repos/local")))
-            .returning(|_| Ok(String::new()));
-        git.expect_pull()
-            .with(
-                function(|path: &Path| path == Path::new("/repos/local")),
-                eq("origin"),
-                eq("main"),
-            )
-            .returning(|_, _, _| Err("local changes would be overwritten by merge".to_string()));
-
-        let outcome = pull_project_on_default_branch_push(
-            &db,
-            Path::new("/nonexistent-cairn-home"),
-            &git,
-            "acme/workspace",
-            "refs/heads/main",
-            "main",
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            outcome,
-            PushRemoteSyncOutcome::Pulled {
-                project_id: "local".to_string(),
-                default_branch: "main".to_string(),
-                checkout: CheckoutAfterPush::NotExamined,
-            },
-            "a failed main-checkout pull must not suppress the sibling reconcile signal, \
-             and a reconcile that failed examined nothing"
-        );
-    }
-
-    #[tokio::test]
-    async fn push_sync_skips_main_checkout_reconcile_when_dirty_but_still_signals_pulled() {
-        let db = migrated_db().await;
-        insert_project(&db, "local", "/repos/local").await;
-
-        let mut git = MockGitClient::new();
-        git.expect_remote_get_url()
-            .with(function(|path: &Path| path == Path::new("/repos/local")))
-            .returning(|_| Ok("https://github.com/acme/workspace.git".to_string()));
-        git.expect_status()
-            .with(function(|path: &Path| path == Path::new("/repos/local")))
-            .returning(|_| Ok(" M src/lib.rs".to_string()));
-        git.expect_pull().never();
-        git.expect_run().never();
-
-        let outcome = pull_project_on_default_branch_push(
-            &db,
-            Path::new("/nonexistent-cairn-home"),
-            &git,
-            "acme/workspace",
-            "refs/heads/main",
-            "main",
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            outcome,
-            PushRemoteSyncOutcome::Pulled {
-                project_id: "local".to_string(),
-                default_branch: "main".to_string(),
-                checkout: CheckoutAfterPush::NotExamined,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn push_sync_uses_resolved_default_branch_for_checkout_reconcile() {
+    async fn push_sync_uses_the_resolved_project_default_branch() {
         let db = migrated_db().await;
         insert_project(&db, "local", "/repos/local").await;
         crud::seed_default_branch_db(&db, "local", "develop")
@@ -406,19 +218,7 @@ mod tests {
         git.expect_remote_get_url()
             .with(function(|path: &Path| path == Path::new("/repos/local")))
             .returning(|_| Ok("https://github.com/acme/workspace.git".to_string()));
-        git.expect_status()
-            .with(function(|path: &Path| path == Path::new("/repos/local")))
-            .returning(|_| Ok(String::new()));
-        expect_head_attached(&mut git, "develop");
-        git.expect_pull()
-            .with(
-                function(|path: &Path| path == Path::new("/repos/local")),
-                eq("origin"),
-                eq("develop"),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        let outcome = pull_project_on_default_branch_push(
+        let outcome = match_project_for_default_branch_push(
             &db,
             Path::new("/nonexistent-cairn-home"),
             &git,
@@ -431,10 +231,9 @@ mod tests {
 
         assert_eq!(
             outcome,
-            PushRemoteSyncOutcome::Pulled {
+            PushRemoteSyncOutcome::Matched {
                 project_id: "local".to_string(),
                 default_branch: "develop".to_string(),
-                checkout: CheckoutAfterPush::Examined(None),
             }
         );
     }
@@ -448,7 +247,7 @@ mod tests {
         git.expect_remote_get_url()
             .returning(|_| Ok("https://github.com/acme/other.git".to_string()));
 
-        let outcome = pull_project_on_default_branch_push(
+        let outcome = match_project_for_default_branch_push(
             &db,
             Path::new("/nonexistent-cairn-home"),
             &git,

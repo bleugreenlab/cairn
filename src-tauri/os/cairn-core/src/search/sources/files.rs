@@ -330,9 +330,7 @@ async fn default_head(
     default_branch: &str,
 ) -> Result<String, String> {
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(repo_path));
-    cairn_vcs::resolve_coordinate(&store, default_branch)
-        .await
-        .map_err(|error| error.to_string())
+    crate::runs::branch::read_default_base(orch, &store, default_branch).await
 }
 
 pub(crate) async fn refresh(

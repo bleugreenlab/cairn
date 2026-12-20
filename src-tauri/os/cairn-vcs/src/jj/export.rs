@@ -280,7 +280,13 @@ fn run_export(
     expect: &[(&str, &str)],
     preloaded: Option<std::sync::Arc<jj_lib::repo::ReadonlyRepo>>,
 ) -> Result<String, String> {
-    if !expect.is_empty() {
+    let protected = super::declared_origin_authority(export_cwd);
+    if expect.iter().any(|(branch, _)| protected.contains(*branch)) {
+        return Err(format!(
+            "{ctx}: export would modify the project's local default branch"
+        ));
+    }
+    if !expect.is_empty() || !protected.is_empty() {
         let mut preloaded = preloaded;
         return super::packed_refs::with_packed_refs_patience_for(
             jj,
@@ -309,7 +315,11 @@ fn run_export(
                     }
                     let mut tx = repo.start_transaction();
                     let stats = jj_lib::git::export_some_refs(tx.repo_mut(), |kind, symbol| {
-                        named_git_bookmark(kind, symbol, expect)
+                        if expect.is_empty() {
+                            !protected.contains(symbol.name.as_str())
+                        } else {
+                            named_git_bookmark(kind, symbol, expect)
+                        }
                     })
                     .map_err(|error| format!("{ctx}: {error}"))?;
                     let stderr = if stats.failed_bookmarks.is_empty() {

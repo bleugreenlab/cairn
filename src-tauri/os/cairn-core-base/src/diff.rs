@@ -210,7 +210,8 @@ pub async fn live_branch_range(
             repo_path.display()
         ));
     }
-    let resolved = cairn_vcs::merge_base(&repository, branch, integration_target)
+    let base = crate::jj::store_base_revision(&repository, integration_target);
+    let resolved = cairn_vcs::merge_base(&repository, branch, &base)
         .await
         .map_err(|error| format!("resolving '{branch}' against '{integration_target}': {error}"))?;
     Ok(BranchRange {

@@ -1107,6 +1107,17 @@ enum RecordStep {
     },
 }
 
+pub fn record_default_landing_push(
+    jj: &JjEnv,
+    store: &Path,
+    default: &str,
+    heads: &AcceptedHeads,
+) -> Result<(), String> {
+    super::env::declare_origin_authority(store, default)?;
+    record_leased_push(jj, store, heads)?;
+    super::env::record_origin_observation_marker(store, default)
+}
+
 pub fn record_leased_push(jj: &JjEnv, store: &Path, heads: &AcceptedHeads) -> Result<(), String> {
     let repo = backing_checkout(store)?;
     let mut writes = Vec::new();
@@ -1291,10 +1302,13 @@ pub(crate) fn record_with_rollback(
             &[]
         }
     };
+    let origin_authority = super::env::declared_origin_authority(store);
     for record in records {
+        let expect_tracked = !origin_authority.contains(&record.branch);
         match crate::recorded_origin_bookmark(store, &record.branch) {
             Ok((recorded, tracked))
-                if recorded == record.target && (recorded.is_none() || tracked) => {}
+                if recorded == record.target
+                    && (recorded.is_none() || tracked == expect_tracked) => {}
             Ok((recorded, tracked)) => {
                 return Ok(RecordOutcome::CommittedUnverified {
                     note: format!(
@@ -1485,7 +1499,6 @@ pub fn record_origin_observation(
     observed: &str,
     local_expected: &str,
 ) -> Result<(), String> {
-    let repo = backing_checkout(store)?;
     let local = crate::local_bookmark_targets(store, branch)?;
     if local.as_slice() != [local_expected] {
         return Err(format!(
@@ -1498,6 +1511,27 @@ pub fn record_origin_observation(
             }
         ));
     }
+    record_origin_observation_inner(jj, store, branch, observed)
+}
+
+pub fn record_default_origin_observation(
+    jj: &JjEnv,
+    store: &Path,
+    branch: &str,
+    observed: &str,
+) -> Result<(), String> {
+    super::env::declare_origin_authority(store, branch)?;
+    record_origin_observation_inner(jj, store, branch, observed)?;
+    super::env::record_origin_observation_marker(store, branch)
+}
+
+fn record_origin_observation_inner(
+    jj: &JjEnv,
+    store: &Path,
+    branch: &str,
+    observed: &str,
+) -> Result<(), String> {
+    let repo = backing_checkout(store)?;
     run_git(
         jj,
         &repo,
@@ -1576,6 +1610,9 @@ fn judge_record(
                 expected_old.as_deref().unwrap_or("<absent>")
             ));
         }
+    }
+    if super::env::declared_origin_authority(store).contains(branch) {
+        return Ok(RecordStep::Write { tracking, recorded });
     }
     let local = crate::local_bookmark_targets(store, branch)?;
     if local.as_slice() != std::slice::from_ref(commit) {
@@ -2003,7 +2040,16 @@ fn check_preconditions(
             continue;
         };
         let expected = local_commit.map_or(new, String::as_str);
-        let targets = crate::local_bookmark_targets(store, &update.branch)?;
+        let targets = if matches!(local, LocalExpectation::At(_))
+            && super::env::declared_origin_authority(store).contains(&update.branch)
+        {
+            crate::recorded_origin_bookmark(store, &update.branch)?
+                .0
+                .into_iter()
+                .collect::<Vec<_>>()
+        } else {
+            crate::local_bookmark_targets(store, &update.branch)?
+        };
         if targets.len() != 1 || targets[0] != expected {
             let found = if targets.is_empty() {
                 "<absent>".to_string()
@@ -2537,7 +2583,7 @@ mod tests {
         git(project.path(), &["push", "-q", "origin", "main"]);
         let jj = JjEnv::resolve(&bin, home.path());
         let store = home.path().join("jj-stores").join("landing");
-        ensure_project_store(&jj, &store, project.path()).unwrap();
+        ensure_project_store_with_default(&jj, &store, project.path(), Some("main")).unwrap();
         let source = "agent/cairn-5387-builder-1".to_string();
         let workspace = workspaces.path().join("builder");
         add_workspace(&jj, &store, &workspace, &source, "main", None).unwrap();
@@ -2553,8 +2599,8 @@ mod tests {
         let source_old = bookmark_commit(&jj, &store, &source).unwrap();
         let target_old = bookmark_commit(&jj, &store, "main").unwrap();
         squash_branch_onto(&jj, &store, &source, &source_old, "main", "Land the change").unwrap();
-        merge_into_bookmark(&jj, &store, "main", &source).unwrap();
         let landing = bookmark_commit(&jj, &store, &source).unwrap();
+        set_bookmark_at(&jj, &store, "main", &landing).unwrap();
         assert_eq!(bookmark_commit(&jj, &store, "main"), Some(landing.clone()));
         let tree = git_stdout(
             project.path(),
@@ -2811,7 +2857,7 @@ mod tests {
         fx.set_bookmark("main", &fx.landing);
         record_leased_push(&fx.jj, &fx.store, &heads).unwrap();
         assert_eq!(recorded_origin(&fx, "main"), Some(fx.landing.clone()));
-        assert_eq!(tracked_origin(&fx, "main"), Some(fx.landing.clone()));
+        assert_eq!(tracked_origin(&fx, "main"), None);
         assert_eq!(
             recorded_origin(&fx, &fx.source),
             Some(fx.source_old.clone()),
@@ -3064,6 +3110,36 @@ mod tests {
     fn a_record_refuses_an_unmoved_bookmark_or_an_intervening_observation_and_writes_nothing() {
         let Some(fx) = landing_fixture() else { return };
         fx.unmove_bookmarks();
+        let source_tree = git_stdout(
+            fx.project.path(),
+            &["rev-parse", &format!("{}^{{tree}}", fx.source_old)],
+        );
+        let source_next = git_stdout(
+            fx.project.path(),
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.com",
+                "commit-tree",
+                "-p",
+                &fx.source_old,
+                "-m",
+                "source next",
+                &source_tree,
+            ],
+        );
+        let source_heads = push_commit_expecting_unrecorded(
+            &fx.jj,
+            &fx.store,
+            &fx.source,
+            &fx.source_old,
+            &source_next,
+        )
+        .unwrap();
+        record_leased_push(&fx.jj, &fx.store, &source_heads).unwrap_err();
+        assert_eq!(fx.tracking_ref(&fx.source), fx.source_old);
+
         let heads = push_commit_expecting_unrecorded(
             &fx.jj,
             &fx.store,
@@ -3072,10 +3148,6 @@ mod tests {
             &fx.landing,
         )
         .unwrap();
-        record_leased_push(&fx.jj, &fx.store, &heads).unwrap_err();
-        assert_eq!(fx.tracking_ref("main"), fx.target_old);
-
-        fx.set_bookmark("main", &fx.landing);
         let tree = git_stdout(
             fx.project.path(),
             &["rev-parse", &format!("{}^{{tree}}", fx.target_old)],

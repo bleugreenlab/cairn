@@ -33,6 +33,7 @@ const SOURCE: &str = "stranded_checkout";
 #[derive(Clone)]
 struct Stranding {
     reason: String,
+    local_default_work: bool,
     branch: String,
     opened_at: i64,
     released_at: Option<i64>,
@@ -52,6 +53,9 @@ fn stranded() -> std::sync::MutexGuard<'static, HashMap<String, Stranding>> {
 /// to do, completing "...was left on the previous commit because ".
 pub(crate) fn because(default: &str, left: &LeftBehind) -> Option<String> {
     match left {
+        LeftBehind::LocalDefaultWork => Some(format!(
+            "local {default} contains work not represented by origin/{default}. Cairn left it untouched and uses origin/{default} for agent work. Review the two histories before syncing them"
+        )),
         LeftBehind::Untracked(files) => {
             let it = if files.len() == 1 { "it" } else { "them" };
             Some(format!(
@@ -85,8 +89,13 @@ pub(crate) async fn observe(
         return;
     };
     let key = project_key(orch, project_id).await;
-    let reason = format!("{key}'s checkout was left on the previous commit because {because}.");
-    record(orch, project_id, default, reason);
+    let local_default_work = matches!(left, LeftBehind::LocalDefaultWork);
+    let reason = if local_default_work {
+        format!("{key}: {because}.")
+    } else {
+        format!("{key}'s checkout was left on the previous commit because {because}.")
+    };
+    record(orch, project_id, default, reason, local_default_work);
 }
 
 async fn project_key(orch: &Orchestrator, project_id: &str) -> String {
@@ -103,7 +112,13 @@ async fn project_key(orch: &Orchestrator, project_id: &str) -> String {
     .unwrap_or_else(|_| "This project".to_string())
 }
 
-fn record(orch: &Orchestrator, project_id: &str, default: &str, reason: String) {
+fn record(
+    orch: &Orchestrator,
+    project_id: &str,
+    default: &str,
+    reason: String,
+    local_default_work: bool,
+) {
     {
         let mut stranded = stranded();
         if stranded
@@ -117,6 +132,7 @@ fn record(orch: &Orchestrator, project_id: &str, default: &str, reason: String) 
             project_id.to_string(),
             Stranding {
                 reason,
+                local_default_work,
                 branch: default.to_string(),
                 opened_at: chrono::Utc::now().timestamp(),
                 released_at: None,
@@ -131,10 +147,38 @@ fn record(orch: &Orchestrator, project_id: &str, default: &str, reason: String) 
 
 /// The checkout is on the default branch again.
 pub(crate) fn release(orch: &Orchestrator, project_id: &str) {
+    release_where(orch, project_id, |_| true);
+}
+
+pub(crate) async fn observe_default(
+    orch: &Orchestrator,
+    project_id: &str,
+    branch: &str,
+    outcome: &cairn_core_base::jj::BookmarkReconciliation,
+) {
+    use cairn_core_base::jj::BookmarkReconciliation::*;
+    match outcome {
+        AheadOfOrigin { .. } | Diverged { .. } | ConflictedUserWork { .. } => {
+            observe(
+                orch,
+                project_id,
+                branch,
+                Some(&LeftBehind::LocalDefaultWork),
+            )
+            .await;
+        }
+        Unchanged { .. } | BehindOrigin { .. } => {
+            release_where(orch, project_id, |open| open.local_default_work);
+        }
+        NoRemote => {}
+    }
+}
+
+fn release_where(orch: &Orchestrator, project_id: &str, applies: impl FnOnce(&Stranding) -> bool) {
     let released = {
         let mut stranded = stranded();
         match stranded.get_mut(project_id) {
-            Some(open) if open.released_at.is_none() => {
+            Some(open) if open.released_at.is_none() && applies(open) => {
                 open.released_at = Some(chrono::Utc::now().timestamp());
                 true
             }

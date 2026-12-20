@@ -637,7 +637,8 @@ async fn store_lags_remote(
     else {
         return false;
     };
-    let Ok(served) = cairn_vcs::resolve_coordinate(store, branch).await else {
+    let coordinate = cairn_core_base::jj::store_base_revision(store, branch);
+    let Ok(served) = cairn_vcs::resolve_coordinate(store, &coordinate).await else {
         return true;
     };
     store_lacks_origin(orch, store, branch, &served, &tip).await
@@ -742,7 +743,8 @@ pub async fn known_drift(
 ) -> Option<OriginDrift> {
     let state = orch.base_branch_sync.snapshot(project_id, branch)?;
     let remote = state.remote_tip.clone()?;
-    let local = cairn_vcs::resolve_coordinate(store, branch).await.ok();
+    let coordinate = cairn_core_base::jj::store_base_revision(store, branch);
+    let local = cairn_vcs::resolve_coordinate(store, &coordinate).await.ok();
     let lacks = match local.as_deref() {
         Some(local) => store_lacks_origin(orch, store, branch, local, &remote).await,
         None => true,
@@ -933,7 +935,10 @@ pub async fn fast_forward_now(
         .await
         .ok_or_else(|| "Cairn holds no repository path for this project".to_string())?;
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
-    let before = cairn_vcs::resolve_coordinate(&store, branch).await.ok();
+    let coordinate = cairn_core_base::jj::store_base_revision(&store, branch);
+    let before = cairn_vcs::resolve_coordinate(&store, &coordinate)
+        .await
+        .ok();
     // A conflicted name resolves to no coordinate; its versions say what a
     // take that settles it settled.
     let versions = {
@@ -945,7 +950,10 @@ pub async fn fast_forward_now(
             .unwrap_or_default()
     };
     sync(orch, project_id, branch).await;
-    let after = cairn_vcs::resolve_coordinate(&store, branch).await.ok();
+    let coordinate = cairn_core_base::jj::store_base_revision(&store, branch);
+    let after = cairn_vcs::resolve_coordinate(&store, &coordinate)
+        .await
+        .ok();
     let state = orch
         .base_branch_sync
         .snapshot(project_id, branch)

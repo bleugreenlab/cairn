@@ -39,7 +39,9 @@ async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable()
     assert!(receipt.summary.contains(&commit[..10]), "{receipt:?}");
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
     assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+            .unwrap()
+            .as_deref(),
         Some(commit.as_str())
     );
     assert_eq!(parents_of(&fx, &commit), vec![base]);
@@ -1037,12 +1039,16 @@ async fn a_landing_that_adds_a_file_the_operator_holds_untracked_keeps_his_file(
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
     let repo = fx._proj.path().to_path_buf();
+    git(&repo, &["remote", "remove", "origin"]);
     let child = fx._wts.path().join("child");
     std::fs::write(child.join("added.rs"), "from the pull request\n").unwrap();
     cairn_core_base::jj::seal(&fx.jj, &child, "adds added.rs", None).unwrap();
     std::fs::write(repo.join("added.rs"), "the operator's own\n").unwrap();
 
-    let ctx = remote_default_context(&fx).await;
+    retarget(&fx, "main").await;
+    let mut ctx = fx.ctx.clone();
+    ctx.target_branch = "main".to_string();
+    ctx.mr.is_local = true;
     let landed = land_on_default(
         &fx.orch,
         "job-src",
@@ -1055,7 +1061,7 @@ async fn a_landing_that_adds_a_file_the_operator_holds_untracked_keeps_his_file(
     .expect("the pull request lands")
     .landed_commit
     .expect("the landing names its commit");
-    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), landed);
+    assert_eq!(git_stdout(&repo, &["rev-parse", "main"]), landed);
     assert_eq!(
         git_stdout(&repo, &["show", &format!("{landed}:added.rs")]),
         "from the pull request"

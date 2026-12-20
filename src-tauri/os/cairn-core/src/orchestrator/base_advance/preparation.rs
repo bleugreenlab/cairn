@@ -409,8 +409,13 @@ impl PreparedBranch {
             (self.store.clone(), self.branch.clone(), target.to_string());
         let (head, target_now) = tokio::task::spawn_blocking(move || {
             let head = cairn_core_base::jj::read_local_branch_state(&store, &branch)?.bookmark;
+            let target_state = cairn_core_base::jj::read_local_branch_state(&store, &target_name)?;
             let target_now =
-                cairn_core_base::jj::read_local_branch_state(&store, &target_name)?.bookmark;
+                if cairn_core_base::jj::declared_origin_authority(&store).contains(&target_name) {
+                    target_state.origin
+                } else {
+                    target_state.bookmark
+                };
             Ok::<_, String>((head, target_now))
         })
         .await
@@ -3723,6 +3728,14 @@ impl Context<'_> {
             self.store.clone(),
             PathBuf::from(&self.repo_path),
         );
+        let default = load_project_default_branch(
+            &self.shared_db,
+            &self.orch.config_dir,
+            &self.request.project_id,
+        )
+        .await
+        .ok()
+        .flatten();
         let owned = self.reserved();
         let (guard, ()) = self
             .orch
@@ -3733,9 +3746,17 @@ impl Context<'_> {
                 &self.request.project_id,
                 move || {
                     if cairn_core_base::jj::is_jj_dir(&store) {
+                        if let Some(branch) = default.as_deref() {
+                            cairn_core_base::jj::declare_origin_authority(&store, branch)?;
+                        }
                         return Ok(());
                     }
-                    cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).map(|_| ())
+                    cairn_core_base::jj::ensure_project_store_with_default(
+                        &jj,
+                        &store,
+                        &repo,
+                        default.as_deref(),
+                    )
                 },
             )
             .await
@@ -5707,7 +5728,8 @@ async fn literal_coordinates(
                 })
         }
     };
-    Ok((resolve(branch).await?, resolve(base_branch).await?))
+    let base_coordinate = cairn_core_base::jj::store_base_revision(store, base_branch);
+    Ok((resolve(branch).await?, resolve(&base_coordinate).await?))
 }
 
 fn relationship_change(before: &BaseRelationship, after: &BaseRelationship) -> String {

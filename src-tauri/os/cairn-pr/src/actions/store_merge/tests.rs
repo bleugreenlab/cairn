@@ -166,7 +166,8 @@ async fn setup_clean_merge_seeded(
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let repo_path = proj.path().to_string_lossy().into_owned();
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
-    cairn_core_base::jj::ensure_project_store(&jj, &store, proj.path()).unwrap();
+    cairn_core_base::jj::ensure_project_store_with_default(&jj, &store, proj.path(), Some("main"))
+        .unwrap();
 
     let int = "agent/PROJ-1-coordinator-0";
     let ws_coord = wts.path().join("coord");
@@ -439,6 +440,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         )
         .await
         .unwrap();
+    git(fx._proj.path(), &["remote", "remove", "origin"]);
     let target = advance_main(&fx, "incoming.rs", "incoming\n");
     fx.orch
         .db
@@ -741,10 +743,17 @@ async fn a_remote_landing_moves_the_store_only_after_origin_accepts_and_blocks_o
     assert_eq!(published.publication.expected_old, target);
     assert_eq!(published.publication.landing_commit, commit);
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
-    assert_eq!(parents_of(&fx, &commit), vec![target]);
+    assert_eq!(parents_of(&fx, &commit), vec![target.clone()]);
+    assert_eq!(
+        cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+            .unwrap()
+            .as_deref(),
+        Some(commit.as_str())
+    );
     assert_eq!(
         cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
-        Some(commit.as_str())
+        Some(target.as_str()),
+        "a remote default landing leaves the project's local default bookmark untouched"
     );
     assert_eq!(
         cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
@@ -799,7 +808,7 @@ fn record_origin_main(fx: &MergeFixture) -> String {
     .unwrap();
     assert_eq!(
         cairn_vcs::recorded_origin_bookmark(&fx.store, "main").unwrap(),
-        (Some(main.clone()), true)
+        (Some(main.clone()), false)
     );
     main
 }
@@ -1325,6 +1334,7 @@ async fn a_ui_change_lands_on_the_default_branch_whatever_its_preview_says() {
     let Some(bin) = jj_bin() else { return };
     for state in PREVIEW_STATES {
         let fx = ui_change_with_preview(&bin, state).await;
+        git(fx._proj.path(), &["remote", "remove", "origin"]);
         retarget(&fx, "main").await;
         let mut ctx = fx.ctx.clone();
         ctx.target_branch = "main".to_string();
@@ -1400,6 +1410,74 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
         );
         assert!(journaled_as_relevant(&fx).await, "{state:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_remote_landing_into_a_checked_out_non_default_branch_succeeds() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = setup_clean_merge(&bin).await;
+
+    git(fx._proj.path(), &["checkout", "-q", "-b", "release"]);
+    git(fx._proj.path(), &["push", "-q", "-u", "origin", "release"]);
+    cairn_core_base::jj::import_git(&fx.jj, &fx.store).unwrap();
+    let _ = cairn_core_base::jj::track_bookmark(&fx.jj, &fx.store, "release");
+
+    let outside = tempfile::tempdir().unwrap();
+    git(
+        outside.path(),
+        &["clone", "-q", &fx.origin_path.to_string_lossy(), "."],
+    );
+    git(outside.path(), &["config", "user.email", "out@example.com"]);
+    git(outside.path(), &["config", "user.name", "Outside"]);
+    git(outside.path(), &["checkout", "-q", "release"]);
+    std::fs::write(outside.path().join("release.txt"), "outside-release\n").unwrap();
+    git(outside.path(), &["add", "release.txt"]);
+    git(outside.path(), &["commit", "-q", "-m", "outside release"]);
+    git(outside.path(), &["push", "-q", "origin", "release"]);
+    let moved_release = git_stdout(outside.path(), &["rev-parse", "release"]);
+
+    assert_eq!(
+        cairn_core_base::jj::store_base_revision(&fx.store, "release").as_ref(),
+        "release"
+    );
+    assert_eq!(
+        cairn_core_base::jj::store_base_revision(&fx.store, "main").as_ref(),
+        "main@origin"
+    );
+
+    let db = fx.orch.db.local.clone();
+    db.execute_script(
+        "UPDATE jobs SET base_branch = 'release' WHERE id = 'job-src';
+         UPDATE merge_requests SET target_branch = 'release' WHERE id = 'mr';",
+    )
+    .await
+    .unwrap();
+    let mut ctx = fx.ctx.clone();
+    ctx.target_branch = "release".to_string();
+    ctx.mr.is_local = false;
+
+    let landed = crate::actions::child_landing::land_on_integration(
+        &fx.orch, "job-src", &db, &ctx, &JOURNAL, None,
+    )
+    .await
+    .expect("remote landing into checked-out non-default branch release must succeed");
+    let commit = landed
+        .landed_commit
+        .expect("the landing names its landed commit");
+    assert_eq!(
+        git_stdout(&fx.origin_path, &["rev-parse", "release"]),
+        commit
+    );
+    assert_eq!(
+        parents_of(&fx, &commit),
+        vec![moved_release],
+        "the landing replayed onto origin's moved release tip"
+    );
+    assert_eq!(
+        cairn_core_base::jj::declared_origin_authority(&fx.store),
+        std::collections::BTreeSet::from(["main".to_string()])
+    );
 }
 
 mod identifier_repair;

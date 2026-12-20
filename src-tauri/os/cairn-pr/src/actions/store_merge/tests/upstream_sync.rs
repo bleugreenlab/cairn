@@ -605,6 +605,8 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
     };
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    git(fx._proj.path(), &["remote", "remove", "origin"]);
+    cairn_core_base::jj::import_git(&fx.jj, &fx.store).unwrap();
     let db = fx.orch.db.local.clone();
     db.execute(
         "UPDATE projects SET upstream_full_name = 'up/repo', upstream_default_branch = 'main'

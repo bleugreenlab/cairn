@@ -64,16 +64,18 @@ pub async fn reconcile_after_merge(
         target_branch
     );
 
-    reconcile_project_checkout(
-        &orch,
-        &ctx.project_id,
-        &repo_path,
-        &default_branch,
-        &target_branch,
-        checkout_reconciliation,
-        true,
-    )
-    .await;
+    if ctx.mr.is_local {
+        reconcile_project_checkout(
+            &orch,
+            &ctx.project_id,
+            &repo_path,
+            &default_branch,
+            &target_branch,
+            checkout_reconciliation,
+            true,
+        )
+        .await;
+    }
 
     match landed {
         Some(range) => capture_landed_files(&orch, &db, &owner_id, &repo_path, range).await,
@@ -607,7 +609,7 @@ async fn merge_pr_for_job_past_barrier(
     let mut ceremony_started = false;
     let merge_result = async {
         let db = db.clone();
-    if merge_context.target_branch == resolved_default {
+    if merge_context.mr.is_local && merge_context.target_branch == resolved_default {
         assert_main_checkout_clean_for_default_merge(
             &*orch.services.git,
             &repo_path,

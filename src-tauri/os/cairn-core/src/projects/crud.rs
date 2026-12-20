@@ -196,9 +196,15 @@ async fn create_with_source(
             let jj_binary_path = store_init.jj_binary_path.to_string();
             let config_dir = store_init.config_dir.to_path_buf();
             let project_repo = repo_path.to_path_buf();
+            let default_branch = initial_default.clone();
             let store_result = tokio::task::spawn_blocking(move || {
                 let jj = cairn_core_base::jj::environment_with_binary(jj_binary_path, &config_dir);
-                cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
+                cairn_core_base::jj::coordinate_repository_with_default(
+                    &jj,
+                    &config_dir,
+                    &project_repo,
+                    Some(&default_branch),
+                )
             })
             .await
             .map_err(|error| format!("jj store initialization task failed: {error}"))
@@ -448,11 +454,13 @@ fn run_git(args: &[&str], dir: &Path) -> Result<(), CairnError> {
 
 pub async fn set_default_branch_db(
     db: &LocalDb,
-    _store: &crate::orchestrator::JjStoreGuard,
+    store: &crate::orchestrator::JjStoreGuard,
     id: &str,
     branch: &str,
 ) -> Result<(), CairnError> {
-    seed_default_branch_db(db, id, branch).await
+    seed_default_branch_db(db, id, branch).await?;
+    let _ = cairn_core_base::jj::declare_origin_authority(store.store_path(), branch);
+    Ok(())
 }
 
 pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orchestrator) {
@@ -489,6 +497,11 @@ pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orche
                 continue;
             }
         };
+        let effective = crate::config::project_settings::effective_default_branch(
+            Some(&context.source()),
+            (!stored.is_empty()).then_some(stored.as_str()),
+        );
+        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
         let declared =
             crate::config::project_settings::load_project_settings_read_only(&context.source())
                 .default_branch;
@@ -496,19 +509,21 @@ pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orche
             Some(declared) => declared,
             None => {
                 let Some((detected, source)) = detect_default_branch_with_source(repo_path) else {
+                    let _ = cairn_core_base::jj::declare_origin_authority(&store, &effective);
                     continue;
                 };
                 // WHY: Startup may find the checkout on a feature branch; only remote-default evidence may replace the stored default.
                 if source != DefaultBranchSource::Authoritative {
+                    let _ = cairn_core_base::jj::declare_origin_authority(&store, &effective);
                     continue;
                 }
                 detected
             }
         };
         if target == stored {
+            let _ = cairn_core_base::jj::declare_origin_authority(&store, &target);
             continue;
         }
-        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
         let guard = orch
             .acquire_jj_store_lock(
                 &store,

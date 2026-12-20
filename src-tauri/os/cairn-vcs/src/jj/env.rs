@@ -626,8 +626,17 @@ pub fn coordinate_repository(
     config_dir: &Path,
     project_repo: &Path,
 ) -> Result<PathBuf, String> {
+    coordinate_repository_with_default(jj, config_dir, project_repo, None)
+}
+
+pub fn coordinate_repository_with_default(
+    jj: &JjEnv,
+    config_dir: &Path,
+    project_repo: &Path,
+    default_branch: Option<&str>,
+) -> Result<PathBuf, String> {
     let store_dir = project_store_dir(config_dir, project_repo);
-    ensure_store_initialized(jj, &store_dir, project_repo)?;
+    ensure_store_initialized_with_default(jj, &store_dir, project_repo, default_branch)?;
     Ok(store_dir)
 }
 
@@ -636,12 +645,34 @@ pub fn ensure_project_store(
     store_dir: &Path,
     project_repo: &Path,
 ) -> Result<(), String> {
+    ensure_project_store_with_default(jj, store_dir, project_repo, None)
+}
+
+pub fn ensure_project_store_with_default(
+    jj: &JjEnv,
+    store_dir: &Path,
+    project_repo: &Path,
+    default_branch: Option<&str>,
+) -> Result<(), String> {
     let existed = is_jj_dir(store_dir);
-    ensure_store_initialized(jj, store_dir, project_repo)?;
+    ensure_store_initialized_with_default(jj, store_dir, project_repo, default_branch)?;
     // WHY: `jj git init` imports on creation; an existing store must import again so a base ref
     // advanced in the backing repository resolves.
     if existed {
         import_git(jj, store_dir)?;
+    }
+    Ok(())
+}
+
+pub fn ensure_store_initialized_with_default(
+    jj: &JjEnv,
+    store_dir: &Path,
+    project_repo: &Path,
+    default_branch: Option<&str>,
+) -> Result<(), String> {
+    ensure_store_initialized(jj, store_dir, project_repo)?;
+    if let Some(branch) = default_branch {
+        declare_origin_authority(store_dir, branch)?;
     }
     Ok(())
 }
@@ -702,7 +733,8 @@ pub fn import_git_with_remote_authority(
         super::PackedRefs::JjStore(store_dir),
         "jj git import",
         || import_holding_tracking_refs(jj, store_dir, Some(branch)),
-    )
+    )?;
+    record_origin_observation_marker(store_dir, branch)
 }
 
 fn origin_authority_file(store_dir: &Path) -> PathBuf {
@@ -711,8 +743,12 @@ fn origin_authority_file(store_dir: &Path) -> PathBuf {
         .join("cairn-origin-authoritative-branches")
 }
 
-fn declared_origin_authority(store_dir: &Path) -> std::collections::BTreeSet<String> {
-    std::fs::read_to_string(origin_authority_file(store_dir))
+fn origin_observed_file(store_dir: &Path) -> PathBuf {
+    store_dir.join(".jj").join("cairn-origin-observed-branches")
+}
+
+fn read_branch_file(path: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .map(str::trim)
@@ -721,25 +757,89 @@ fn declared_origin_authority(store_dir: &Path) -> std::collections::BTreeSet<Str
         .collect()
 }
 
-fn declare_origin_authority(store_dir: &Path, branch: &str) -> Result<(), String> {
+fn write_branch_file(
+    path: &Path,
+    branches: &std::collections::BTreeSet<String>,
+    context: &str,
+) -> Result<(), String> {
+    let staged = path.with_extension("tmp");
+    let body = branches.iter().cloned().collect::<Vec<_>>().join("\n") + "\n";
+    std::fs::write(&staged, body)
+        .and_then(|()| std::fs::rename(&staged, path))
+        .map_err(|error| format!("{context} in {}: {error}", path.display()))
+}
+
+fn open_backing_git(store_dir: &Path) -> Result<Option<gix::Repository>, String> {
+    if !is_jj_dir(store_dir) {
+        return Ok(None);
+    }
+    let git_dir = super::maintenance::store_git_dir(store_dir)
+        .ok_or_else(|| format!("no backing checkout for {}", store_dir.display()))?;
+    gix::open_opts(&git_dir, gix::open::Options::isolated())
+        .map(Some)
+        .map_err(|error| format!("open backing git repo {}: {error}", git_dir.display()))
+}
+
+pub(crate) fn backing_has_origin(store_dir: &Path) -> Result<bool, String> {
+    let Some(repo) = open_backing_git(store_dir)? else {
+        return Ok(false);
+    };
+    Ok(repo
+        .remote_names()
+        .iter()
+        .any(|name| name.as_ref() == "origin"))
+}
+
+pub fn has_recorded_origin_observation(store_dir: &Path, branch: &str) -> bool {
+    if branch.is_empty() || !backing_has_origin(store_dir).unwrap_or(false) {
+        return false;
+    }
+    read_branch_file(&origin_authority_file(store_dir)).contains(branch)
+        && read_branch_file(&origin_observed_file(store_dir)).contains(branch)
+}
+
+pub fn declared_origin_authority(store_dir: &Path) -> std::collections::BTreeSet<String> {
+    if !backing_has_origin(store_dir).unwrap_or(false) {
+        return std::collections::BTreeSet::new();
+    }
+    read_branch_file(&origin_authority_file(store_dir))
+}
+
+pub fn declare_origin_authority(store_dir: &Path, branch: &str) -> Result<(), String> {
     if branch.is_empty() || !is_jj_dir(store_dir) {
         return Ok(());
     }
-    let mut declared = declared_origin_authority(store_dir);
-    if !declared.insert(branch.to_string()) {
+    let path = origin_authority_file(store_dir);
+    let current = read_branch_file(&path);
+    if current.len() == 1 && current.contains(branch) {
         return Ok(());
     }
-    let path = origin_authority_file(store_dir);
-    let staged = path.with_extension("tmp");
-    let body = declared.into_iter().collect::<Vec<_>>().join("\n") + "\n";
-    std::fs::write(&staged, body)
-        .and_then(|()| std::fs::rename(&staged, &path))
-        .map_err(|error| {
-            format!(
-                "declare `{branch}` origin-authoritative in {}: {error}",
-                path.display()
-            )
-        })
+    let mut next = std::collections::BTreeSet::new();
+    next.insert(branch.to_string());
+    write_branch_file(
+        &path,
+        &next,
+        &format!("declare `{branch}` origin-authoritative"),
+    )
+}
+
+pub(crate) fn record_origin_observation_marker(
+    store_dir: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    if branch.is_empty() || !is_jj_dir(store_dir) {
+        return Ok(());
+    }
+    let path = origin_observed_file(store_dir);
+    let mut observed = read_branch_file(&path);
+    if !observed.insert(branch.to_string()) {
+        return Ok(());
+    }
+    write_branch_file(
+        &path,
+        &observed,
+        &format!("record origin observation for `{branch}`"),
+    )
 }
 
 #[cfg(test)]
@@ -815,6 +915,7 @@ pub(super) fn publish_scoped_import_candidate(
     }
     let permit = NativeImportPermit(store.to_path_buf());
     let preserved = jj.preserved_import_bookmarks.clone();
+    let origin_authority = declared_origin_authority(store);
     let worker_source = source.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     #[cfg(test)]
@@ -830,6 +931,7 @@ pub(super) fn publish_scoped_import_candidate(
             let candidate = crate::prepare_git_import_preserving_bookmarks(
                 &permit.0,
                 &preserved,
+                &origin_authority,
                 &config,
                 &worker_source,
             );
@@ -895,7 +997,9 @@ fn import_holding_tracking_refs(
     origin_authoritative: Option<&str>,
 ) -> Result<(), String> {
     let import = || {
-        if !jj.preserved_import_bookmarks.is_empty() {
+        if !jj.preserved_import_bookmarks.is_empty()
+            || !declared_origin_authority(store_dir).is_empty()
+        {
             jj.check_operation_budget("scoped git import")?;
             let config = jj.run(
                 store_dir,

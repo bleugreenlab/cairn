@@ -330,11 +330,14 @@ pub async fn publish_released(
             };
             drop(admission);
             let source_bookmark = merge_context.source_bookmark();
-            let mut moves = vec![(
-                publication.target_branch.as_str(),
-                publication.target_before.as_str(),
-                publication.landing_commit.as_str(),
-            )];
+            let mut moves = Vec::new();
+            if publication.target_branch != merge_context.default_branch {
+                moves.push((
+                    publication.target_branch.as_str(),
+                    publication.target_before.as_str(),
+                    publication.landing_commit.as_str(),
+                ));
+            }
             if let Some(source) = source_bookmark {
                 moves.push((
                     source,
@@ -402,7 +405,16 @@ pub async fn publish_released(
                 );
                 guard.blocking_phase("record landing publication", || {
                     cairn_core_base::jj::in_place_blocking(|| {
-                        cairn_core_base::jj::record_leased_push(&store.jj, &store.path, &heads)
+                        if publication.target_branch == merge_context.default_branch {
+                            cairn_core_base::jj::record_default_landing_push(
+                                &store.jj,
+                                &store.path,
+                                &merge_context.default_branch,
+                                &heads,
+                            )
+                        } else {
+                            cairn_core_base::jj::record_leased_push(&store.jj, &store.path, &heads)
+                        }
                     })
                 })
             });
@@ -924,6 +936,9 @@ pub fn advance_landing_bookmarks(
     store: &Store,
     moves: &[(&str, &str, &str)],
 ) -> Result<(), String> {
+    if moves.is_empty() {
+        return Ok(());
+    }
     for (name, expected, _) in moves {
         let now = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, name);
         if now.as_deref() != Some(*expected) {
@@ -1006,12 +1021,14 @@ pub struct Store {
 }
 
 pub fn store_of(orch: &Orchestrator, merge_context: &LandingSubject) -> Store {
+    let path = cairn_core_base::jj::project_store_dir(
+        &orch.config_dir,
+        Path::new(&merge_context.repo_path),
+    );
+    let _ = cairn_core_base::jj::declare_origin_authority(&path, &merge_context.default_branch);
     Store {
         jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
-        path: cairn_core_base::jj::project_store_dir(
-            &orch.config_dir,
-            Path::new(&merge_context.repo_path),
-        ),
+        path,
     }
 }
 
@@ -1432,7 +1449,7 @@ pub async fn land_merge_queue_batch(
             format!("landing merge queue batch {}", batch.id),
         )
         .await;
-    let tip = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, &default_branch);
+    let tip = cairn_core_base::jj::default_base_commit(&store.jj, &store.path, &default_branch)?;
     if tip.as_deref() != Some(batch.base_sha.as_str()) {
         return Ok(BatchPublication::Stale(format!(
             "the store's `{default_branch}` is {}, not the base {} merge-queue batch {} was \
@@ -1920,7 +1937,7 @@ async fn land_ownerless(
         terminal("failed", refusal.clone()).await;
         return Err(RequestLandingError::PolicyRefused(refusal));
     }
-    if checkout == RequestCheckout::WholeCheckoutClean {
+    if subject.is_local && checkout == RequestCheckout::WholeCheckoutClean {
         if let Err(error) =
             crate::merge_requests::helpers::assert_main_checkout_clean_for_default_merge(
                 &*orch.services.git,
@@ -1990,16 +2007,18 @@ async fn after_default_landing(
     label: &str,
     checkout: RequestCheckout,
 ) {
-    super::checkout::reconcile_project_checkout(
-        orch,
-        &subject.project_id,
-        &subject.repo_path,
-        stored_default,
-        &subject.target_branch,
-        super::checkout::CheckoutReconciliation::RepairLocalFold,
-        checkout == RequestCheckout::WholeCheckoutClean,
-    )
-    .await;
+    if subject.is_local && checkout == RequestCheckout::WholeCheckoutClean {
+        super::checkout::reconcile_project_checkout(
+            orch,
+            &subject.project_id,
+            &subject.repo_path,
+            stored_default,
+            &subject.target_branch,
+            super::checkout::CheckoutReconciliation::RepairLocalFold,
+            true,
+        )
+        .await;
+    }
     let advance = crate::orchestrator::base_advance::BaseAdvance {
         project_id: &subject.project_id,
         base_branch: &subject.target_branch,
@@ -2166,6 +2185,12 @@ pub async fn recorded_origin_target(store: &Store, target: &str) -> Option<Strin
     let read =
         tokio::task::spawn_blocking(move || {
             let (recorded, tracked) = cairn_vcs::recorded_origin_bookmark(&path, &branch)?;
+            if cairn_core_base::jj::has_recorded_origin_observation(&path, &branch) {
+                return Ok::<_, String>(recorded);
+            }
+            if cairn_core_base::jj::declared_origin_authority(&path).contains(&branch) {
+                return Ok::<_, String>(None);
+            }
             let local = cairn_vcs::local_bookmark_targets(&path, &branch)?;
             Ok::<_, String>(recorded.filter(|recorded| {
                 tracked && matches!(local.as_slice(), [only] if only == recorded)
@@ -2268,8 +2293,18 @@ pub async fn judge_origin_target(
         )
         .await
         .map_err(|refusal| refuse(refusal.to_string()))?;
+    let default = target == merge_context.default_branch;
     let joined = tokio::task::spawn_blocking(move || {
         let taken = guard.blocking_phase("take origin's landing target", || {
+            if default {
+                cairn_core_base::jj::record_default_origin_observation(&jj, &path, &branch, &seen)?;
+                return Ok((
+                    cairn_core_base::jj::OriginFastForward::Current {
+                        local: seen.clone(),
+                    },
+                    Some(seen),
+                ));
+            }
             #[cfg(test)]
             origin_take_barrier::reached(&path);
             let judged =
@@ -2309,6 +2344,17 @@ pub async fn judge_origin_target(
     })
 }
 
+pub(super) fn landing_base_commit(
+    store: &Store,
+    subject: &LandingSubject,
+) -> Result<Option<String>, String> {
+    if subject.target_branch == subject.default_branch && !subject.is_local {
+        cairn_core_base::jj::default_base_commit(&store.jj, &store.path, &subject.target_branch)
+    } else {
+        cairn_core_base::jj::bookmark_commit_checked(&store.jj, &store.path, &subject.target_branch)
+    }
+}
+
 pub fn coordinate_moved(
     store: &Store,
     merge_context: &LandingSubject,
@@ -2325,7 +2371,10 @@ pub fn coordinate_moved(
             prepared.head_after
         ));
     }
-    let target_now = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, target);
+    let target_now = match landing_base_commit(store, merge_context) {
+        Ok(tip) => tip,
+        Err(error) => return Some(error),
+    };
     if target_now.as_deref() != Some(prepared.base_commit.as_str()) {
         return Some(format!(
             "`{target}` is at {target_now:?}, not the prepared {}",

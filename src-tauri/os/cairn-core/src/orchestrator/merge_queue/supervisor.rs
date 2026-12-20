@@ -254,10 +254,10 @@ impl Supervisor {
             cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
         let branch = project.default_branch.clone();
         let tip = tokio::task::spawn_blocking(move || {
-            cairn_core_base::jj::bookmark_commit(&jj, &store, &branch)
+            cairn_core_base::jj::default_base_commit(&jj, &store, &branch)
         })
         .await
-        .map_err(|error| format!("read the default bookmark: {error}"))?
+        .map_err(|error| format!("read the default bookmark: {error}"))??
         .ok_or_else(|| format!("the store has no `{}` bookmark", project.default_branch))?;
         if let Some((cached, settings)) = self.tips.get(&project.id) {
             if *cached == tip {

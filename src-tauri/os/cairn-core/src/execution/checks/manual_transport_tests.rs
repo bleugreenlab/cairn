@@ -542,6 +542,7 @@ async fn lint_lane(
         "lint",
         Some((db, "project-a".to_string())),
         crate::execution::lint_baseline::BaselineGoverning::InTree,
+        false,
     )
     .await
     .unwrap();

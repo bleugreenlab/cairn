@@ -182,13 +182,20 @@ fn export_origins<G: CheckoutGit + ?Sized>(
         if message.trim() != JJ_EXPORT_REFLOG_MESSAGE {
             continue;
         }
-        let Some(old) = entry.split_whitespace().next() else {
-            continue;
+        let mut fields = entry.split_whitespace();
+        let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+            break;
         };
-        if is_object_id(old)
-            && old.bytes().any(|byte| byte != b'0')
-            && !origins.iter().any(|o| o == old)
+        if !is_object_id(old)
+            || !old.bytes().any(|byte| byte != b'0')
+            || !is_object_id(new)
+            || old == new
+            || !is_ancestor(git, repo, old, new)
+            || !is_ancestor(git, repo, new, &format!("refs/heads/{branch}"))
         {
+            break;
+        }
+        if !origins.iter().any(|o| o == old) {
             origins.push(old.to_string());
             if origins.len() == EXPORT_ORIGINS_CONSIDERED {
                 break;
@@ -196,6 +203,19 @@ fn export_origins<G: CheckoutGit + ?Sized>(
         }
     }
     Ok(origins)
+}
+
+fn is_ancestor<G: CheckoutGit + ?Sized>(git: &G, repo: &Path, old: &str, new: &str) -> bool {
+    git.checkout_run(
+        repo,
+        vec![
+            "merge-base".into(),
+            "--is-ancestor".into(),
+            old.into(),
+            new.into(),
+        ],
+    )
+    .is_ok_and(|output| output.success)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +306,11 @@ pub fn repair_checkout_patiently<G: CheckoutGit + ?Sized>(
     }
 
     let tip = format!("refs/heads/{branch}");
+    if !is_ancestor(git, repo, &holds, &tip) {
+        return Ok(RepairOutcome::DeclinedUnknown(
+            "the checkout's prior tip is not an ancestor of the branch".into(),
+        ));
+    }
     run_git_patiently(
         git,
         repo,

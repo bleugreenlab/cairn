@@ -1054,8 +1054,10 @@ async fn exact_request_coordinate(
         stored_default.as_deref(),
     );
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let tip = cairn_core_base::jj::bookmark_commit(&jj, &target.store_dir, &default_branch)
-        .ok_or_else(|| format!("the store has no `{default_branch}` to seal a request onto"))?;
+    let tip = cairn_core_base::jj::default_base_commit(&jj, &target.store_dir, &default_branch)?
+        .ok_or_else(|| {
+            format!("the store has no `{default_branch}` base to seal a request onto")
+        })?;
     #[cfg(any(test, feature = "test-utils"))]
     if let Some(hook) = AFTER_EXACT_CAPTURE.lock().unwrap().take() {
         hook();

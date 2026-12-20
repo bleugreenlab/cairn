@@ -365,25 +365,92 @@ async fn outcomes(db: &LocalDb, project: &str, project_id: &str) -> DbResult<Vec
     Ok(result)
 }
 
-async fn main_incidents(db: &LocalDb, project: &str, project_id: &str) -> DbResult<Vec<Incident>> {
+async fn main_incidents(
+    db: &LocalDb,
+    project: &str,
+    project_id: &str,
+    blocked_tip: Option<&str>,
+    repair_batches: Vec<&str>,
+) -> DbResult<Vec<Incident>> {
+    if blocked_tip.is_none() && repair_batches.is_empty() {
+        return Ok(Vec::new());
+    }
     let project = project.to_owned();
     db.query_all(
         concat!(
-            "SELECT i.number, m.signature, i.title, m.created_at
-               FROM main_incidents m JOIN issues i ON i.id = m.issue_id AND +i.project_id = m.project_id
-              WHERE m.project_id = ?1 AND i.closed_at IS NULL AND i.merged_at IS NULL
+            "WITH repair_members AS (
+                 SELECT q.issue_id
+                   FROM json_each(?3) b
+                   JOIN merge_queue_batch_members bm ON bm.batch_id = b.value
+                   JOIN merge_queue_entries q ON q.id = bm.entry_id AND q.owner_batch_id = bm.batch_id
+             ), repairs AS (
+                 SELECT issue_id FROM repair_members
+                 UNION ALL
+                 SELECT f.incident_issue_id
+                   FROM repair_members q
+                   JOIN main_incident_fixes f ON f.fix_issue_id = q.issue_id AND f.project_id = ?1
+                  WHERE f.cleared_at IS NULL
+             ), relevant AS (
+                 SELECT m.issue_id, m.identity, m.class, m.created_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY m.issue_id ORDER BY m.created_at, m.fingerprint, m.generation
+                        ) AS representative
+                   FROM main_incidents m
+                  WHERE m.project_id = ?1
+                    AND (m.issue_id IN (SELECT issue_id FROM repairs) OR EXISTS (
+                        SELECT 1 FROM main_incident_evidence e
+                        JOIN check_result_observations o ON o.id = e.observation_id
+                         WHERE e.project_id = m.project_id AND e.fingerprint = m.fingerprint
+                           AND e.generation = m.generation AND e.issue_id = m.issue_id
+                           AND o.project_id = ?1 AND o.commit_sha = ?2
+                           AND o.failure_kind IS NULL AND o.verdict != 'passed'
+                           AND o.id = (
+                               SELECT latest.id FROM check_result_observations latest
+                                WHERE latest.project_id = ?1 AND latest.commit_sha = ?2
+                                  AND latest.check_name = o.check_name
+                                  AND latest.verdict_platform IS o.verdict_platform
+                                  AND latest.failure_kind IS NULL
+                                ORDER BY latest.ran_at DESC, latest.id DESC LIMIT 1
+                           )
+                    ))
+             )
+             SELECT i.number, m.class, m.identity, i.title, m.created_at
+               FROM relevant m JOIN issues i ON i.id = m.issue_id AND +i.project_id = ?1
+              WHERE m.representative = 1 AND i.closed_at IS NULL AND i.merged_at IS NULL
                 AND i.done_at IS NULL AND i.status NOT IN (",
             cairn_db::resolved_issue_statuses_sql!(),
-            ") ORDER BY m.created_at, m.fingerprint, m.generation",
+            ") ORDER BY m.created_at, i.number LIMIT 8",
         ),
-        (project_id.to_owned(),),
-        move |row| Ok(Incident {
-            reference: cairn_uri::build_issue_uri(&project, row.i64(0)? as i32),
-            signature: serde_json::Value::String(row.text(1)?),
-            reason: row.text(2)?,
-            opened_at_ms: row.i64(3)? * 1_000,
-        }),
-    ).await
+        (
+            project_id.to_owned(),
+            blocked_tip.map(str::to_owned),
+            serde_json::json!(repair_batches).to_string(),
+        ),
+        move |row| {
+            Ok(Incident {
+                reference: cairn_uri::build_issue_uri(&project, row.i64(0)? as i32),
+                signature: serde_json::Value::String(format!(
+                    "{}: {}",
+                    compact_line(&row.text(1)?, 24),
+                    compact_line(&row.text(2)?, 72)
+                )),
+                reason: compact_line(&row.text(3)?, 112),
+                opened_at_ms: row.i64(4)? * 1_000,
+            })
+        },
+    )
+    .await
+}
+
+fn compact_line(text: &str, limit: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let mut summary: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        summary.pop();
+        summary.push('…');
+    }
+    summary
 }
 
 fn classify_wait(
@@ -438,7 +505,6 @@ async fn snapshot(
     for row in &rows {
         active_batches.push(batch(db, project, row).await?);
     }
-    let incidents = main_incidents(db, project, project_id).await?;
     let mut recovery_incidents = Vec::new();
     let mut breaker = None;
     for row in store::active_incidents(db, project_id).await? {
@@ -509,6 +575,17 @@ async fn snapshot(
             incident_ref: entry.incident_ref,
         });
     }
+    let blocked_tip = main_tip.as_deref().filter(|_| {
+        queued_entries
+            .iter()
+            .any(|entry| matches!(entry.wait_state, Wait::IncidentPaused))
+    });
+    let repair_batches = rows
+        .iter()
+        .filter(|batch| batch.purpose == BatchPurpose::MainRedFix)
+        .map(|batch| batch.id.as_str())
+        .collect();
+    let incidents = main_incidents(db, project, project_id, blocked_tip, repair_batches).await?;
     let escalated_issues = db
         .query_all(
             "SELECT DISTINCT i.number FROM merge_queue_fixes f
@@ -894,6 +971,138 @@ mod tests {
         assert_eq!(history[1].outcome, "withdrawn");
         assert_eq!(history[1].timestamp_ms, 20);
         assert_eq!(history[11].timestamp_ms, 10);
+    }
+
+    #[tokio::test]
+    async fn projection_shows_only_current_blockers_and_live_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("queue.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            r"
+            INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+            INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+                VALUES('p','w','P','proj','',1,1);
+            INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+                VALUES ('incident','p',7,'Main red' || char(10) || printf('%0400d',0),'active',1,1),
+                       ('history','p',8,'Historical incident','active',1,1),
+                       ('change','p',9,'Queued change','active',1,1),
+                       ('repair','p',10,'Repair','active',1,1);
+            INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+                VALUES ('p','fp',1,'test:linux' || char(10) || printf('%04200d',0),printf('%04200d',0),'test-failure','incident',1),
+                       ('p','fp',2,'test:linux',printf('%04200d',0),'test-failure','incident',2),
+                       ('p','old',1,'other:linux',printf('%04200d',0),'test-failure','history',1);
+            INSERT INTO merge_queue_batches(id,project_id,pool,purpose,base_sha,state,created_at_ms,state_since_ms,updated_ms)
+                VALUES ('ordinary','p','h','ordinary','tip','running',1,1,1),
+                       ('fix','p','m','main_red_fix','tip','aborted',1,1,1);
+            INSERT INTO merge_queue_entries(id,project_id,issue_id,branch,head_sha,authorization_ref,priority,risk_tier,
+                                            checked_in_at_ms,first_checked_in_at_ms,state,state_since_ms,updated_ms)
+                VALUES ('queued','p','change','topic','head','auth','ordinary','ordinary',1,1,'queued',1,1),
+                       ('repair-entry','p','repair','repair','fix-head','auth2','p0_unblock','ordinary',1,1,'queued',1,1);
+            INSERT INTO merge_queue_batch_members(batch_id,entry_id,project_id,position)
+                VALUES ('ordinary','repair-entry','p',0),('fix','repair-entry','p',0);
+            UPDATE merge_queue_entries SET state='batched', owner_batch_id='ordinary' WHERE id='repair-entry';
+            INSERT INTO main_incident_fixes(id,project_id,incident_issue_id,fix_issue_id,stamped_by_json,stamped_at)
+                VALUES ('link','p','incident','repair','{}',1);
+            INSERT INTO check_result_observations
+                (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                 exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+                 duration_ms,cadence,output_tail,number,verdict_platform,failure_kind)
+                VALUES ('red','p','tip','tree','test','input','env',1,'failed',1,0,1,1,5,1,'manual','red',1,'linux',NULL),
+                       ('infra','p','tip','tree','test','input','env',1,'failed',1,0,1,1,6,1,'manual','infra',2,'linux','infrastructure'),
+                       ('old','p','old-tip','tree','test','input','env',1,'failed',1,0,1,1,7,1,'manual','old',3,'linux',NULL);
+            INSERT INTO main_incident_evidence
+                (project_id,fingerprint,event_key,draft_json,body,observation_id,author_principal_json,
+                 appearance_snapshot_json,created_at,issue_id,issue_uri,generation,comment_id,filed_at)
+                VALUES ('p','fp','a','{}','','red','{}','{}',1,'incident','cairn://p/proj/7',1,'comment-a',1),
+                       ('p','fp','b','{}','','red','{}','{}',1,'incident','cairn://p/proj/7',2,'comment-b',1),
+                       ('p','old','a','{}','','old','{}','{}',1,'history','cairn://p/proj/8',1,'comment-old',1);
+            ",
+        )
+        .await
+        .unwrap();
+
+        async fn assert_projection(db: &LocalDb, tip: &str, attention: &str, attributed: bool) {
+            let projection = snapshot(db, "proj", "p", Some(tip.into()), true)
+                .await
+                .unwrap();
+            let json = serde_json::to_value(&projection).unwrap();
+            assert_eq!(json["attentionState"], attention);
+            let incidents = json["incidents"].as_array().unwrap();
+            assert_eq!(incidents.len(), usize::from(attributed));
+            if attributed {
+                let incident = &incidents[0];
+                assert_eq!(incident["ref"], "cairn://p/proj/7");
+                assert_eq!(incident["openedAtMs"], 1000);
+                let signature = incident["signature"].as_str().unwrap();
+                assert!(signature.starts_with("test-failure: test:linux "));
+                assert!(signature.chars().count() <= 98 && !signature.contains('\n'));
+                let reason = incident["reason"].as_str().unwrap();
+                assert!(reason.starts_with("Main red "));
+                assert!(reason.chars().count() <= 112 && !reason.contains('\n'));
+            }
+            assert!(json.to_string().len() < 4096);
+            let markdown = render(&projection);
+            let batches = markdown.find("## Active batches").unwrap();
+            assert!(batches < 1024);
+            assert!(markdown[batches..].contains("## Queued entries"));
+            assert_eq!(
+                markdown.matches("[Incident issue]").count(),
+                usize::from(attributed)
+            );
+        }
+
+        assert_projection(&db, "tip", "running", false).await;
+        db.execute(
+            "UPDATE merge_queue_entries SET wait='base_red', wait_base_sha='tip' WHERE id='queued'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_projection(&db, "tip", "warning", true).await;
+        assert_projection(&db, "next-tip", "running", false).await;
+
+        db.execute(
+            "INSERT INTO check_result_observations
+                (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                 exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+                 duration_ms,cadence,output_tail,number,verdict_platform)
+             VALUES ('rerun','p','tip','tree','test','input','env',0,'passed',1,0,1,1,5,1,'requested','ok',4,'linux')",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_projection(&db, "tip", "warning", false).await;
+
+        db.execute_script(
+            "UPDATE merge_queue_batches SET state='running' WHERE id='fix';
+             UPDATE merge_queue_entries SET owner_batch_id='fix' WHERE id='repair-entry';",
+        )
+        .await
+        .unwrap();
+        assert_projection(&db, "next-tip", "warning", true).await;
+        db.execute(
+            "UPDATE main_incident_fixes SET cleared_at=2 WHERE id='link'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_projection(&db, "next-tip", "running", false).await;
+
+        db.execute_script(
+            "UPDATE merge_queue_batches SET state='aborted' WHERE id='fix';
+             INSERT INTO merge_queue_batches(id,project_id,pool,purpose,base_sha,state,created_at_ms,state_since_ms,updated_ms)
+                VALUES('direct','p','m','main_red_fix','next-tip','running',2,2,2);
+             INSERT INTO merge_queue_entries(id,project_id,issue_id,branch,head_sha,authorization_ref,priority,risk_tier,
+                                             checked_in_at_ms,first_checked_in_at_ms,state,state_since_ms,updated_ms,owner_batch_id)
+                VALUES('direct-entry','p','incident','incident-fix','direct-head','auth3','p0_unblock','ordinary',2,2,'batched',2,2,'direct');
+             INSERT INTO merge_queue_batch_members(batch_id,entry_id,project_id,position)
+                VALUES('direct','direct-entry','p',0);",
+        )
+        .await
+        .unwrap();
+        assert_projection(&db, "next-tip", "warning", true).await;
     }
 
     #[test]

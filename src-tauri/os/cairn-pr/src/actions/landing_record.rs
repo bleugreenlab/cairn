@@ -820,6 +820,10 @@ async fn recover_recorded_bookmarks(
                 publication.source_after.as_str(),
             ),
         ] {
+            if branch == publication.target_branch && branch == subject.default_branch {
+                heads.push((branch, after.to_string()));
+                continue;
+            }
             let current =
                 cairn_core_base::jj::read_local_branch_state(&store.path, branch)?.bookmark;
             let moving = current.as_deref() == Some(before) && before != after;

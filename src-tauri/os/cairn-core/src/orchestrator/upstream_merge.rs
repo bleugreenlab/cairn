@@ -434,7 +434,7 @@ async fn attempt_once(
             let upstream =
                 cairn_core_base::jj::remote_bookmark_target(&read_store, UPSTREAM_REMOTE, &branch)?;
             Ok::<_, String>((
-                cairn_core_base::jj::bookmark_commit(&read_jj, &read_store, &target),
+                cairn_core_base::jj::default_base_commit(&read_jj, &read_store, &target)?,
                 upstream,
             ))
         })

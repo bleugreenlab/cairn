@@ -150,7 +150,7 @@ pub(crate) async fn seal_request_edits<T>(
         branch,
         "seal a request commit",
         |jj, store| {
-            let base = cairn_core_base::jj::bookmark_commit(jj, store, target)
+            let base = cairn_core_base::jj::default_base_commit(jj, store, target)?
                 .ok_or_else(|| format!("the store has no `{target}`"))?;
             let Some((message, edits, planned)) = plan(jj, store, &base)? else {
                 return Ok(None);
@@ -181,7 +181,7 @@ pub async fn seal_request_head<T>(
         branch,
         "seal an upstream sync",
         |jj, store| {
-            let base = cairn_core_base::jj::bookmark_commit(jj, store, target)
+            let base = cairn_core_base::jj::default_base_commit(jj, store, target)?
                 .ok_or_else(|| format!("the store has no `{target}`"))?;
             match plan(jj, store, &base)? {
                 Ok(commit) => {

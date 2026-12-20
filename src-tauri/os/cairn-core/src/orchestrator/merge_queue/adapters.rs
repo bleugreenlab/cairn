@@ -49,6 +49,25 @@ impl MergeQueueExecution for ExecutionAdapter {
         Box::pin(requests::submit_merge_queue_batch(orch, submission))
     }
 
+    fn open_lanes_compatible<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        project_id: &'a str,
+        batch_id: &'a str,
+        original_sha: &'a str,
+        replayed_sha: &'a str,
+        lanes: &'a [(SealedLane, SealedLane)],
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(requests::open_lanes_compatible(
+            orch,
+            project_id,
+            batch_id,
+            original_sha,
+            replayed_sha,
+            lanes,
+        ))
+    }
+
     fn drain<'a>(
         &'a self,
         orch: &'a Orchestrator,

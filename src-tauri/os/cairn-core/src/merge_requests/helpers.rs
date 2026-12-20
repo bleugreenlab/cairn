@@ -447,6 +447,7 @@ pub(crate) fn reconcile_main_checkout_after_merge(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeftBehind {
+    LocalDefaultWork,
     TrackedEdits,
     Untracked(Vec<String>),
     Unknown(String),
@@ -837,6 +838,11 @@ pub(crate) mod tests {
     const ATTACH: &[&str] = &["symbolic-ref", "HEAD", "refs/heads/main"];
 
     fn expect_nothing_added(git: &mut MockGitClient) {
+        expect_git(
+            git,
+            &["merge-base", "--is-ancestor", "HEAD", "refs/heads/main"],
+            1,
+        );
         git.expect_run()
             .withf(|_, args| args.first().map(String::as_str) == Some("diff"))
             .returning(|_, _| Ok(git_output(true, "", "")));

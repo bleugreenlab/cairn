@@ -296,7 +296,7 @@ pub async fn landing_readiness(
     let resolved_default =
         resolve_project_default_branch(orch, project_id, &merge_context.default_branch).await?;
     let crosses_base = merge_context.target_branch == resolved_default;
-    let main_checkout = crosses_base.then(|| {
+    let main_checkout = (crosses_base && merge_context.mr.is_local).then(|| {
         let git = orch.services.git.clone();
         let (repo_path, resolved_default) = (repo_path.to_string(), resolved_default.clone());
         tokio::task::spawn_blocking(move || {

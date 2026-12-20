@@ -370,17 +370,8 @@ pub(crate) async fn head_commit(
     repo_root: &Path,
     branch: &str,
 ) -> Result<String, String> {
-    let git = orch.services.git.clone();
-    let repo = repo_root.to_path_buf();
-    let branch = branch.to_string();
-    let sha = tokio::task::spawn_blocking(move || git.rev_parse(&repo, vec![branch]))
-        .await
-        .map_err(|error| format!("code map head resolve task failed: {error}"))??;
-    let sha = sha.trim().to_string();
-    if sha.is_empty() {
-        return Err("git rev-parse returned no commit".to_string());
-    }
-    Ok(sha)
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_root);
+    crate::runs::branch::read_default_base(orch, &store, branch).await
 }
 
 fn claim(orch: &Orchestrator, project_id: &str) -> bool {

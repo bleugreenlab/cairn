@@ -51,9 +51,10 @@ pub use leased_push::{
     publish_landing_atomic, publish_landing_atomic_unrecorded, push_bookmark_expecting,
     push_commit_expecting_unrecorded, push_divergence_merge_unrecorded,
     push_managed_branch_unrecorded, push_refs_leased, push_release_tag, read_release_tag,
-    readback_leased_push, readback_leased_push_exact, record_leased_push,
-    record_origin_observation, retire_remote_branch_unrecorded, upstream_merge_tree, AcceptedHeads,
-    AcceptedRef, DivergenceMerge, LandingPublication, LeasedPush, LeasedPushError, LeasedRefRole,
+    readback_leased_push, readback_leased_push_exact, record_default_landing_push,
+    record_default_origin_observation, record_leased_push, record_origin_observation,
+    retire_remote_branch_unrecorded, upstream_merge_tree, AcceptedHeads, AcceptedRef,
+    DivergenceMerge, LandingPublication, LeasedPush, LeasedPushError, LeasedRefRole,
     LeasedRefUpdate, ReleaseTag, TargetProof, UpstreamMerge, RECORD_COMMITTED_UNVERIFIED,
 };
 pub use maintenance::*;

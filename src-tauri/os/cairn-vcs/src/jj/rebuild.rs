@@ -830,13 +830,18 @@ mod tests {
 
     #[test]
     #[serial_test::serial(jj)]
-    fn rebuild_reattaches_a_non_default_checkout_after_scoped_export() {
+    fn rebuild_does_not_reset_checked_out_branch_across_non_ff_rewrite() {
         let Some(f) = Fixture::new() else { return };
         git(f.project.path(), &["checkout", "-q", "agent/test"]);
+        let before = git_stdout(f.project.path(), &["rev-parse", "HEAD"]);
         f.rebuild(false).unwrap();
+        assert_eq!(git_stdout(f.project.path(), &["rev-parse", "HEAD"]), before);
+        let rebuilt = bookmark_commit_checked(&f.jj, &f.store, "agent/test")
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            git_stdout(f.project.path(), &["symbolic-ref", "--short", "HEAD"]),
-            "agent/test"
+            git_stdout(f.project.path(), &["rev-parse", "refs/heads/agent/test"]),
+            rebuilt
         );
     }
 

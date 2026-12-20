@@ -2289,7 +2289,7 @@ fn fold_local_main(fx: &TrackedOrigin, message: &str) -> String {
         )
         .unwrap();
     set_bookmark_at(&fx.jj, &fx.store, "main", &tip).unwrap();
-    export_git_preserving_checkout(&fx.jj, &fx.store, true, "test fold export").unwrap();
+    git(fx.proj.path(), &["update-ref", "refs/heads/main", &tip]);
     tip
 }
 
@@ -2327,7 +2327,40 @@ fn proj_ref(fx: &TrackedOrigin, branch: &str) -> String {
 
 #[test]
 #[serial_test::serial(jj)]
-fn reconcile_converges_when_only_origin_advanced() {
+fn reconcile_and_agent_export_preserve_divergent_local_work() {
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let fx = setup_tracked_origin(&bin);
+    let local = fold_local_main(&fx, "unpushed local work");
+    let remote = advance_origin_from(&fx, &fx.base, "upstream.txt", "upstream\n");
+    assert_eq!(
+        reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap(),
+        BookmarkReconciliation::Diverged {
+            local: local.clone(),
+            remote: remote.clone(),
+        }
+    );
+    assert_eq!(
+        revset_commit(&fx.jj, &fx.store, "main@origin"),
+        Some(remote.clone())
+    );
+    create_bookmark_at(&fx.jj, &fx.store, "agent/test", &remote).unwrap();
+    export_git_verified(
+        &fx.jj,
+        &fx.store,
+        true,
+        "export agent bookmark",
+        &[("agent/test", &remote)],
+    )
+    .unwrap();
+    assert_eq!(proj_ref(&fx, "agent/test"), remote);
+    assert_eq!(proj_ref(&fx, "main"), local);
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn reconcile_observes_origin_without_advancing_the_local_head() {
     let Some(bin) = jj_bin() else {
         eprintln!("skipping reconcile_converges_when_only_origin_advanced: jj not resolvable");
         return;
@@ -2335,21 +2368,230 @@ fn reconcile_converges_when_only_origin_advanced() {
     let fx = setup_tracked_origin(&bin);
     let advanced = advance_origin_from(&fx, &fx.base, "gh.txt", "advance\n");
 
-    reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap();
-
+    let outcome = reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap();
     assert_eq!(
-        bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
-        Some(advanced.as_str()),
-        "the store's `main` must equal origin after a reconcile"
-    );
-    assert_eq!(proj_ref(&fx, "main"), advanced);
-
-    let again = reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap();
-    assert_eq!(
-        again,
-        BookmarkReconciliation::Unchanged {
-            commit: advanced.clone()
+        outcome,
+        BookmarkReconciliation::BehindOrigin {
+            local: Some(fx.base.clone()),
+            remote: advanced.clone(),
         }
+    );
+    assert_eq!(proj_ref(&fx, "main"), fx.base);
+    assert_eq!(
+        revset_commit(&fx.jj, &fx.store, "main@origin"),
+        Some(advanced)
+    );
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn unreconciled_origin_store_uses_origin_base_and_protects_local_master() {
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let home = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    git(origin.path(), &["init", "--bare", "-q", "-b", "master"]);
+    git(proj.path(), &["init", "-q", "-b", "master"]);
+    git(proj.path(), &["config", "user.email", "test@example.com"]);
+    git(proj.path(), &["config", "user.name", "Test"]);
+    std::fs::write(proj.path().join("seed.txt"), "seed\n").unwrap();
+    git(proj.path(), &["add", "."]);
+    git(proj.path(), &["commit", "-q", "-m", "seed"]);
+    git(
+        proj.path(),
+        &["remote", "add", "origin", &origin.path().to_string_lossy()],
+    );
+    git(proj.path(), &["push", "-q", "-u", "origin", "master"]);
+    let base = git_stdout(proj.path(), &["rev-parse", "HEAD"]);
+
+    std::fs::write(proj.path().join("local.txt"), "unpushed\n").unwrap();
+    git(proj.path(), &["add", "local.txt"]);
+    git(proj.path(), &["commit", "-q", "-m", "unpushed local work"]);
+    let local = git_stdout(proj.path(), &["rev-parse", "HEAD"]);
+
+    let outside = TempDir::new().unwrap();
+    git(
+        outside.path(),
+        &["clone", "-q", &origin.path().to_string_lossy(), "."],
+    );
+    git(outside.path(), &["config", "user.email", "up@example.com"]);
+    git(outside.path(), &["config", "user.name", "Upstream"]);
+    std::fs::write(outside.path().join("upstream.txt"), "upstream\n").unwrap();
+    git(outside.path(), &["add", "upstream.txt"]);
+    git(outside.path(), &["commit", "-q", "-m", "upstream advance"]);
+    git(outside.path(), &["push", "-q", "origin", "master"]);
+    let remote = git_stdout(outside.path(), &["rev-parse", "HEAD"]);
+    assert_ne!(local, remote);
+    assert_ne!(base, remote);
+
+    git(proj.path(), &["fetch", "-q", "origin", "master"]);
+
+    let jj = JjEnv::resolve(&bin, home.path());
+    let store = home.path().join("jj-stores").join("proj-unreconciled");
+    ensure_project_store_with_default(&jj, &store, proj.path(), Some("master")).unwrap();
+
+    assert_eq!(
+        store_base_revision(&store, "master").as_ref(),
+        "master@origin"
+    );
+    assert_eq!(
+        default_base_commit(&jj, &store, "master")
+            .unwrap()
+            .as_deref(),
+        Some(remote.as_str())
+    );
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    assert_eq!(
+        rt.block_on(crate::resolve_coordinate(&store, "master"))
+            .unwrap(),
+        remote
+    );
+    assert_eq!(
+        resolve_base_rev(&jj, &store, "master", |_| Some(local.clone())),
+        remote
+    );
+
+    create_bookmark_at(&jj, &store, "agent/work", &remote).unwrap();
+    let diff_base = store_base_revision(&store, "master");
+    assert_eq!(
+        rt.block_on(crate::merge_base(&store, "agent/work", &diff_base))
+            .unwrap()
+            .base,
+        remote
+    );
+    export_git_preserving_checkout(&jj, &store, true, "global export").unwrap();
+    assert_eq!(
+        git_stdout(proj.path(), &["rev-parse", "refs/heads/agent/work"]),
+        remote
+    );
+    assert_eq!(
+        git_stdout(proj.path(), &["rev-parse", "refs/heads/master"]),
+        local
+    );
+
+    git(proj.path(), &["remote", "remove", "origin"]);
+    import_git(&jj, &store).unwrap();
+    assert_eq!(store_base_revision(&store, "master").as_ref(), "master");
+    assert_eq!(
+        default_base_commit(&jj, &store, "master")
+            .unwrap()
+            .as_deref(),
+        Some(local.as_str())
+    );
+    assert_eq!(
+        rt.block_on(crate::resolve_coordinate(&store, "master"))
+            .unwrap(),
+        local
+    );
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn unreconciled_custom_default_without_origin_head_agrees_across_resolvers() {
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let home = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    git(origin.path(), &["init", "--bare", "-q", "-b", "trunk"]);
+    git(proj.path(), &["init", "-q", "-b", "trunk"]);
+    git(proj.path(), &["config", "user.email", "test@example.com"]);
+    git(proj.path(), &["config", "user.name", "Test"]);
+    std::fs::write(proj.path().join("seed.txt"), "seed\n").unwrap();
+    git(proj.path(), &["add", "."]);
+    git(proj.path(), &["commit", "-q", "-m", "seed"]);
+    git(
+        proj.path(),
+        &["remote", "add", "origin", &origin.path().to_string_lossy()],
+    );
+    git(proj.path(), &["push", "-q", "origin", "trunk"]);
+    git(proj.path(), &["branch", "main"]);
+    git(proj.path(), &["push", "-q", "origin", "main"]);
+    git(proj.path(), &["checkout", "-q", "-b", "release"]);
+    git(proj.path(), &["push", "-q", "origin", "release"]);
+    git(proj.path(), &["checkout", "-q", "trunk"]);
+
+    std::fs::write(proj.path().join("local.txt"), "unpushed\n").unwrap();
+    git(proj.path(), &["add", "local.txt"]);
+    git(proj.path(), &["commit", "-q", "-m", "unpushed local trunk"]);
+    let local_trunk = git_stdout(proj.path(), &["rev-parse", "trunk"]);
+
+    let outside = TempDir::new().unwrap();
+    git(
+        outside.path(),
+        &["clone", "-q", &origin.path().to_string_lossy(), "."],
+    );
+    git(outside.path(), &["config", "user.email", "up@example.com"]);
+    git(outside.path(), &["config", "user.name", "Upstream"]);
+    std::fs::write(outside.path().join("upstream.txt"), "upstream\n").unwrap();
+    git(outside.path(), &["add", "upstream.txt"]);
+    git(outside.path(), &["commit", "-q", "-m", "upstream trunk"]);
+    git(outside.path(), &["push", "-q", "origin", "trunk"]);
+    let remote_trunk = git_stdout(outside.path(), &["rev-parse", "trunk"]);
+
+    git(outside.path(), &["checkout", "-q", "release"]);
+    std::fs::write(outside.path().join("release.txt"), "rel-next\n").unwrap();
+    git(outside.path(), &["add", "release.txt"]);
+    git(outside.path(), &["commit", "-q", "-m", "release advance"]);
+    git(outside.path(), &["push", "-q", "origin", "release"]);
+    let remote_release = git_stdout(outside.path(), &["rev-parse", "release"]);
+
+    git(proj.path(), &["checkout", "-q", "release"]);
+    git(proj.path(), &["fetch", "-q", "origin", "trunk", "main"]);
+    assert!(
+        !cairn_platform::env::git()
+            .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+            .current_dir(proj.path())
+            .status()
+            .unwrap()
+            .success(),
+        "origin/HEAD must be absent"
+    );
+
+    let jj = JjEnv::resolve(&bin, home.path());
+    let store = home.path().join("jj-stores").join("proj-trunk");
+    ensure_project_store_with_default(&jj, &store, proj.path(), Some("trunk")).unwrap();
+
+    assert_eq!(
+        store_base_revision(&store, "trunk").as_ref(),
+        "trunk@origin"
+    );
+    assert_eq!(
+        default_base_commit(&jj, &store, "trunk")
+            .unwrap()
+            .as_deref(),
+        Some(remote_trunk.as_str())
+    );
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    assert_eq!(
+        rt.block_on(crate::resolve_coordinate(&store, "trunk"))
+            .unwrap(),
+        remote_trunk
+    );
+    assert_eq!(
+        resolve_base_rev(&jj, &store, "trunk", |_| Some(local_trunk.clone())),
+        remote_trunk
+    );
+
+    assert_eq!(store_base_revision(&store, "release").as_ref(), "release");
+    assert_eq!(store_base_revision(&store, "main").as_ref(), "main");
+
+    create_bookmark_at(&jj, &store, "agent/work", &remote_trunk).unwrap();
+    export_git_preserving_checkout(&jj, &store, true, "global export").unwrap();
+    assert_eq!(
+        git_stdout(proj.path(), &["rev-parse", "refs/heads/trunk"]),
+        local_trunk
+    );
+
+    git(proj.path(), &["fetch", "-q", "origin", "release"]);
+    let ff = fast_forward_branch_from_origin(&jj, &store, "release", &remote_release).unwrap();
+    assert!(matches!(ff, OriginFastForward::Advanced { .. }), "{ff:?}");
+    assert_eq!(
+        bookmark_commit(&jj, &store, "release").as_deref(),
+        Some(remote_release.as_str())
     );
 }
 
@@ -2866,8 +3108,8 @@ fn origin_still_rewinds_the_default_branch_through_its_reconcile() {
     let advanced = advance_origin_from(&fx, &fx.base, "gh.txt", "advance\n");
     reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap();
     assert_eq!(
-        bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
-        Some(advanced.as_str())
+        revset_commit(&fx.jj, &fx.store, "main@origin"),
+        Some(advanced)
     );
 
     git(
@@ -2881,13 +3123,11 @@ fn origin_still_rewinds_the_default_branch_through_its_reconcile() {
 
     let outcome = reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap();
 
-    assert!(
-        matches!(
-            &outcome,
-            BookmarkReconciliation::Repaired { to, .. }
-                | BookmarkReconciliation::Unchanged { commit: to } if to == &fx.base
-        ),
-        "{outcome:?}"
+    assert_eq!(
+        outcome,
+        BookmarkReconciliation::Unchanged {
+            commit: fx.base.clone(),
+        }
     );
     assert_eq!(
         bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
@@ -2983,22 +3223,39 @@ fn repairing_an_unconflicted_branch_is_a_clean_noop() {
 
 #[test]
 #[serial_test::serial(jj)]
-fn the_default_branch_repairs_against_origin_through_the_shared_entry_point() {
+fn origin_reconciliation_and_agent_export_leave_a_conflicted_default_alone() {
     let Some(bin) = jj_bin() else {
-        eprintln!("skipping default_branch_repairs_against_origin: jj not resolvable");
         return;
     };
     let fx = setup_tracked_origin(&bin);
-    fold_local_main(&fx, "cairn fold: land child");
+    let local = fold_local_main(&fx, "user's local work");
     let squashed = advance_origin_from(&fx, &fx.base, "gh.txt", "squash\n");
     import_git(&fx.jj, &fx.store).unwrap();
     assert!(bookmark_name_is_conflicted(&fx.jj, &fx.store, "main").unwrap());
 
-    let settled =
-        repair_conflicted_branch_name(&fx.jj, &fx.store, "main", BranchAuthority::Origin).unwrap();
-
-    assert_eq!(settled.as_deref(), Some(squashed.as_str()));
-    assert!(!bookmark_name_is_conflicted(&fx.jj, &fx.store, "main").unwrap());
+    let outcome = reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap();
+    assert_eq!(
+        outcome,
+        BookmarkReconciliation::ConflictedUserWork {
+            remote: squashed.clone()
+        }
+    );
+    assert_eq!(
+        default_base_commit(&fx.jj, &fx.store, "main").unwrap(),
+        Some(squashed.clone())
+    );
+    create_bookmark_at(&fx.jj, &fx.store, "agent/conflict", &squashed).unwrap();
+    export_git_verified(
+        &fx.jj,
+        &fx.store,
+        true,
+        "export beside a conflicted default",
+        &[("agent/conflict", &squashed)],
+    )
+    .unwrap();
+    assert_eq!(proj_ref(&fx, "agent/conflict"), squashed);
+    assert_eq!(proj_ref(&fx, "main"), local);
+    assert!(bookmark_name_is_conflicted(&fx.jj, &fx.store, "main").unwrap());
 }
 
 #[test]

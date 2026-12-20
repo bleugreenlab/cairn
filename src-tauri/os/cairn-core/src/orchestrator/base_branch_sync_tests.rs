@@ -1123,7 +1123,9 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
     let carry = |expected_base: String| async move {
         let sync = f.orch.base_branch_sync.snapshot("proj-parent", "main");
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&f.jj, &f.store, "main").as_deref(),
+            cairn_core_base::jj::default_base_commit(&f.jj, &f.store, "main")
+                .unwrap()
+                .as_deref(),
             Some(expected_base.as_str()),
             "the default sync must install the outside advance before the carry: {sync:?}"
         );

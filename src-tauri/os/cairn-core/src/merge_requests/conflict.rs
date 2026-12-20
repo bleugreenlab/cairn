@@ -36,9 +36,17 @@ impl StoreView {
     pub fn bookmark_commit(&self, branch: &str) -> Option<String> {
         match self {
             Self::Pinned { jj, store } if !branch.is_empty() => {
-                cairn_core_base::jj::bookmark_commit_checked(jj, store, branch)
-                    .ok()
-                    .flatten()
+                let result =
+                    if cairn_core_base::jj::declared_origin_authority(store).contains(branch) {
+                        cairn_core_base::jj::revset_commit_checked(
+                            jj,
+                            store,
+                            &format!("remote_bookmarks(exact:{branch:?}, exact:\"origin\")"),
+                        )
+                    } else {
+                        cairn_core_base::jj::bookmark_commit_checked(jj, store, branch)
+                    };
+                result.ok().flatten()
             }
             _ => None,
         }
@@ -116,7 +124,14 @@ pub fn source_conflict_report(
     };
     let source_revset = format!("bookmarks(exact:{source_branch:?})");
     let range = match target_branch {
-        Some(target) => format!("bookmarks(exact:{target:?})..{source_revset}"),
+        Some(target) => {
+            let base = if cairn_core_base::jj::declared_origin_authority(store).contains(target) {
+                format!("remote_bookmarks(exact:{target:?}, exact:\"origin\")")
+            } else {
+                format!("bookmarks(exact:{target:?})")
+            };
+            format!("({base})..{source_revset}")
+        }
         None => source_revset,
     };
     let commits = match cairn_core_base::jj::conflicted_commits_checked(jj, store, &range) {

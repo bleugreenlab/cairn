@@ -105,6 +105,7 @@ pub(crate) fn add_workspace_with_marker_writer(
     marker_writer: impl FnOnce(&Path, &str) -> Result<(), String>,
 ) -> Result<(), String> {
     let name = workspace_name_for_branch(branch);
+    let base_rev = super::store_base_revision(store_dir, base_rev);
 
     // WHY: retry cleanup needs the orchestration layer's proof that this job owns the registration
     // and path, so this add never forgets or removes pre-existing state itself.
@@ -115,7 +116,7 @@ pub(crate) fn add_workspace_with_marker_writer(
         "--name".into(),
         name,
         "-r".into(),
-        base_rev.into(),
+        base_rev.to_string(),
         ws_path.to_string_lossy().to_string(),
     ]);
     let argref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -143,7 +144,7 @@ pub(crate) fn add_workspace_with_marker_writer(
                 "create",
                 branch,
                 "-r",
-                base_rev,
+                base_rev.as_ref(),
                 "--ignore-working-copy",
             ],
             "jj bookmark create",
@@ -191,6 +192,11 @@ where
             .ok()
             .flatten()
             .unwrap_or_else(|| base_ref.to_string());
+    }
+    let coordinate = super::store_base_revision(store, base_ref);
+    if coordinate.as_ref() != base_ref {
+        return super::revset_commit(jj, store, &coordinate)
+            .unwrap_or_else(|| coordinate.into_owned());
     }
     if let Some(sha) = git_rev_parse(base_ref).filter(|s| !s.trim().is_empty()) {
         return sha.trim().to_string();

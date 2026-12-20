@@ -208,7 +208,7 @@ async fn handle_branch_push(
         &push.git_ref,
         &push.default_branch,
     ) {
-        let outcome = crate::projects::remote::pull_project_on_default_branch_push(
+        let outcome = crate::projects::remote::match_project_for_default_branch_push(
             &orch.db.local,
             &orch.config_dir,
             orch.services.git.as_ref(),
@@ -218,21 +218,11 @@ async fn handle_branch_push(
         )
         .await
         .map_err(|error| error.to_string())?;
-        if let crate::projects::remote::PushRemoteSyncOutcome::Pulled {
+        if let crate::projects::remote::PushRemoteSyncOutcome::Matched {
             project_id,
             default_branch,
-            checkout,
         } = &outcome
         {
-            if let crate::projects::remote::CheckoutAfterPush::Examined(left) = checkout {
-                crate::orchestrator::stranded_checkout::observe(
-                    orch,
-                    project_id,
-                    default_branch,
-                    left.as_ref(),
-                )
-                .await;
-            }
             crate::orchestrator::base_branch_sync::observe_remote_tip(
                 orch,
                 project_id,
@@ -596,8 +586,6 @@ mod tests {
         let mut git = MockGitClient::new();
         git.expect_remote_get_url()
             .returning(|_| Ok("git@github.com:acme/repo.git".into()));
-        git.expect_status()
-            .returning(|_| Ok(" M src/lib.rs".into()));
         git.expect_fetch_origin_branch()
             .returning(|_, _| Err("git fetch origin failed: offline".into()));
         let temp = tempfile::tempdir().unwrap().keep();
@@ -626,7 +614,7 @@ mod tests {
         let outcome = handle_branch_push(&orch, &mapped).await.unwrap();
         assert!(matches!(
             outcome,
-            BranchPushOutcome::Default(crate::projects::remote::PushRemoteSyncOutcome::Pulled { ref project_id, .. }) if project_id == "proj"
+            BranchPushOutcome::Default(crate::projects::remote::PushRemoteSyncOutcome::Matched { ref project_id, .. }) if project_id == "proj"
         ));
         let state = orch.base_branch_sync.snapshot("proj", "main").unwrap();
         assert_eq!(
@@ -687,8 +675,6 @@ mod tests {
         let mut git = MockGitClient::new();
         git.expect_remote_get_url()
             .returning(|_| Ok("git@github.com:acme/repo.git".into()));
-        git.expect_status()
-            .returning(|_| Ok(" M src/lib.rs".into()));
         git.expect_fetch_origin_branch()
             .returning(|_, _| Err("git fetch origin failed: offline".into()));
         let outside_reads = Arc::new(

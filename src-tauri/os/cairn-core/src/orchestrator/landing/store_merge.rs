@@ -71,7 +71,8 @@ async fn exact_landing_source(
     let store = super::transaction::store_of(orch, merge_context);
     let head = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, source)
         .ok_or_else(|| refused(format!("the store has no `{source}`")))?;
-    let tip = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, target)
+    let tip = super::transaction::landing_base_commit(&store, merge_context)
+        .map_err(refused)?
         .ok_or_else(|| refused(format!("the store has no `{target}`")))?;
     let shape = super::transaction::store_commit_shape(&store, &head).map_err(refused)?;
     if shape.parents != [tip.clone()] {
@@ -109,7 +110,8 @@ async fn exact_sync_source(
     let store = super::transaction::store_of(orch, merge_context);
     let head = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, source)
         .ok_or_else(|| refused(format!("the store has no `{source}`")))?;
-    let tip = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, target)
+    let tip = super::transaction::landing_base_commit(&store, merge_context)
+        .map_err(refused)?
         .ok_or_else(|| refused(format!("the store has no `{target}`")))?;
     if head != sync.sealed {
         return Err(refused(format!(

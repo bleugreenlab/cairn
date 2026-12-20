@@ -37,6 +37,19 @@ use cairn_fleet::check_declaration::RequestedSelection;
 /// Files, aborts and reads a batch's check lanes (`execution::checks::
 /// requests`'s merge-queue seam).
 pub trait MergeQueueExecution: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn open_lanes_compatible<'a>(
+        &'a self,
+        _orch: &'a Orchestrator,
+        _project_id: &'a str,
+        _batch_id: &'a str,
+        _original_sha: &'a str,
+        _replayed_sha: &'a str,
+        _lanes: &'a [(SealedLane, SealedLane)],
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Whether a batch of `lanes` could start now on `revision`. `Ok(false)`
     /// is a wait; `Err` is configuration, which escalates and never waits.
     fn pool_ready<'a>(

@@ -93,7 +93,12 @@ pub fn bookmark_landed_in(jj: &JjEnv, store: &Path, src: &str, dst: &str) -> boo
     if src.is_empty() || dst.is_empty() {
         return false;
     }
-    let revset = format!("bookmarks(exact:{src:?}) & ::bookmarks(exact:{dst:?})");
+    let dst_revset = if declared_origin_authority(store).contains(dst) {
+        format!("remote_bookmarks(exact:{dst:?}, exact:\"origin\")")
+    } else {
+        format!("bookmarks(exact:{dst:?})")
+    };
+    let revset = format!("bookmarks(exact:{src:?}) & ::({dst_revset})");
     revset_commit(jj, store, &revset).is_some()
 }
 
@@ -169,6 +174,29 @@ pub fn bookmark_commit_checked(
     revset_commit_checked(jj, store, &format!("bookmarks(exact:{branch:?})"))
 }
 
+pub fn store_base_revision<'a>(store: &Path, branch: &'a str) -> std::borrow::Cow<'a, str> {
+    if declared_origin_authority(store).contains(branch) {
+        format!("{branch}@origin").into()
+    } else {
+        branch.into()
+    }
+}
+
+pub fn default_base_commit(
+    jj: &JjEnv,
+    store: &Path,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    if super::env::backing_has_origin(store)? {
+        return revset_commit_checked(
+            jj,
+            store,
+            &format!("remote_bookmarks(exact:{branch:?}, exact:\"origin\")"),
+        );
+    }
+    bookmark_commit_checked(jj, store, branch)
+}
+
 pub fn revset_commit(jj: &JjEnv, store: &Path, revset: &str) -> Option<String> {
     match revset_commit_checked(jj, store, revset) {
         Ok(commit) => commit,
@@ -204,9 +232,24 @@ pub(crate) fn bookmark_name_is_conflicted(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BookmarkReconciliation {
     NoRemote,
-    Unchanged { commit: String },
-    AheadOfOrigin { local: String, remote: String },
-    Repaired { from: Option<String>, to: String },
+    Unchanged {
+        commit: String,
+    },
+    AheadOfOrigin {
+        local: String,
+        remote: String,
+    },
+    BehindOrigin {
+        local: Option<String>,
+        remote: String,
+    },
+    Diverged {
+        local: String,
+        remote: String,
+    },
+    ConflictedUserWork {
+        remote: String,
+    },
 }
 
 pub fn reconcile_tracked_bookmark(
@@ -214,7 +257,7 @@ pub fn reconcile_tracked_bookmark(
     store: &Path,
     branch: &str,
 ) -> Result<BookmarkReconciliation, String> {
-    if branch.is_empty() {
+    if branch.is_empty() || !super::env::backing_has_origin(store)? {
         return Ok(BookmarkReconciliation::NoRemote);
     }
     import_git_with_remote_authority(jj, store, branch)?;
@@ -227,70 +270,19 @@ pub fn reconcile_tracked_bookmark(
         return Ok(BookmarkReconciliation::NoRemote);
     };
 
-    let conflicted = bookmark_name_is_conflicted(jj, store, branch)?;
-    let local = (!conflicted)
-        .then(|| bookmark_commit(jj, store, branch))
-        .flatten();
-
-    if local.as_deref() == Some(remote.as_str()) {
-        hold_git_ref_to_bookmark(jj, store, branch, &remote)?;
-        return Ok(BookmarkReconciliation::Unchanged { commit: remote });
-    }
-    if let Some(local) = local.as_deref() {
-        if revset_descends_from(jj, store, local, &remote) {
-            log::warn!(
-                "jj reconcile: store bookmark `{branch}` ({local}) is AHEAD of {remote_ref} \
-                 ({remote}); leaving it alone. The default branch holding unpushed local commits \
-                 is unexpected — Cairn's own merges push."
-            );
-            hold_git_ref_to_bookmark(jj, store, branch, local)?;
-            return Ok(BookmarkReconciliation::AheadOfOrigin {
-                local: local.to_string(),
-                remote,
-            });
-        }
-        report_bookmark_misposition(jj, store, branch, local, &remote);
-    } else if conflicted {
-        log::warn!(
-            "jj reconcile: store bookmark `{branch}` name is CONFLICTED; repairing onto \
-             {remote_ref} ({remote})"
-        );
-    }
-
-    set_bookmark_backwards(
-        jj,
-        store,
-        branch,
-        &remote_ref,
-        "jj reconcile: repair onto origin",
-    )?;
-    hold_git_ref_to_bookmark(jj, store, branch, &remote)?;
-
     if bookmark_name_is_conflicted(jj, store, branch)? {
-        import_git_with_remote_authority(jj, store, branch)?;
-        set_bookmark_backwards(
-            jj,
-            store,
-            branch,
-            &remote_ref,
-            "jj reconcile: second repair onto origin",
-        )?;
+        return Ok(BookmarkReconciliation::ConflictedUserWork { remote });
     }
-    let after = bookmark_commit(jj, store, branch);
-    if after.as_deref() != Some(remote.as_str()) {
-        return Err(format!(
-            "jj reconcile: bookmark `{branch}` did not converge on {remote_ref}: it is at {} after \
-             repair, expected {remote}",
-            after.as_deref().unwrap_or("<unresolved/conflicted>")
-        ));
-    }
-    log::info!(
-        "jj reconcile: store bookmark `{branch}` reconciled onto {remote_ref} ({remote}) from {}",
-        local.as_deref().unwrap_or("<unresolved/conflicted>")
-    );
-    Ok(BookmarkReconciliation::Repaired {
-        from: local,
-        to: remote,
+    let local = bookmark_commit_checked(jj, store, branch)?;
+    Ok(match local {
+        Some(local) if local == remote => BookmarkReconciliation::Unchanged { commit: remote },
+        Some(local) if revset_descends_from(jj, store, &local, &remote) => {
+            BookmarkReconciliation::AheadOfOrigin { local, remote }
+        }
+        Some(local) if !revset_descends_from(jj, store, &remote, &local) => {
+            BookmarkReconciliation::Diverged { local, remote }
+        }
+        local => BookmarkReconciliation::BehindOrigin { local, remote },
     })
 }
 
@@ -322,6 +314,11 @@ pub fn fast_forward_branch_from_origin(
     branch: &str,
     observed: &str,
 ) -> Result<OriginFastForward, String> {
+    if declared_origin_authority(store).contains(branch) {
+        return Err(format!(
+            "refusing to move the project's local default branch `{branch}`"
+        ));
+    }
     let checkout = super::export::resolve_backing_checkout(store).ok_or_else(|| {
         format!(
             "fast-forward `{branch}` from origin: no backing checkout resolved for {}",
@@ -957,9 +954,11 @@ pub fn repair_conflicted_branch_name(
     match authority {
         BranchAuthority::Origin => match reconcile_tracked_bookmark(jj, store, branch)? {
             BookmarkReconciliation::Unchanged { commit } => Ok(Some(commit)),
-            BookmarkReconciliation::Repaired { to, .. } => Ok(Some(to)),
-            BookmarkReconciliation::AheadOfOrigin { local, .. } => Ok(Some(local)),
-            BookmarkReconciliation::NoRemote => repair_conflicted_bookmark_name(jj, store, branch),
+            BookmarkReconciliation::AheadOfOrigin { remote, .. }
+            | BookmarkReconciliation::BehindOrigin { remote, .. }
+            | BookmarkReconciliation::Diverged { remote, .. }
+            | BookmarkReconciliation::ConflictedUserWork { remote } => Ok(Some(remote)),
+            BookmarkReconciliation::NoRemote => Ok(None),
         },
         BranchAuthority::Store => repair_conflicted_bookmark_name(jj, store, branch),
     }
@@ -1705,6 +1704,11 @@ pub fn repair_conflicted_bookmark_name(
     if branch.is_empty() || !bookmark_name_is_conflicted(jj, store, branch)? {
         return Ok(None);
     }
+    if declared_origin_authority(store).contains(branch) {
+        return Err(
+            format!("refusing to repair the project's local default branch `{branch}`").into(),
+        );
+    }
     import_git(jj, store)?;
     if !bookmark_name_is_conflicted(jj, store, branch)? {
         let settled = bookmark_commit(jj, store, branch);
@@ -1785,11 +1789,16 @@ fn hold_git_ref_to_bookmark(
     branch: &str,
     commit: &str,
 ) -> Result<(), String> {
+    if declared_origin_authority(store).contains(branch) {
+        return Err(format!(
+            "refusing to export the project's local default branch `{branch}`"
+        ));
+    }
     export_git_verified(
         jj,
         store,
         true,
-        "jj reconcile: export reconciled bookmark",
+        "export reconciled store-owned bookmark",
         &[(branch, commit)],
     )
 }
@@ -1815,30 +1824,6 @@ fn set_bookmark_backwards(
         ctx,
     )
     .map(|_| ())
-}
-
-// WHY: the default bookmark has been seen on unrelated agent commits with no
-// trail left; this records forensics for the next diagnosis and never gates.
-fn report_bookmark_misposition(jj: &JjEnv, store: &Path, branch: &str, local: &str, remote: &str) {
-    let riders = local_bookmarks_at(jj, store, local).unwrap_or_default();
-    let on_agent_branch = riders.iter().any(|name| name.starts_with("agent/"));
-    let behind = revset_descends_from(jj, store, remote, local);
-    if behind && !on_agent_branch {
-        return;
-    }
-    log::error!(
-        "jj reconcile: default bookmark `{branch}` is MISPOSITIONED at {local} — {}. \
-         description: {:?}; bookmarks at that commit: {:?}; recent store operations: {:?}. \
-         Repairing onto {remote}.",
-        if on_agent_branch {
-            "it rides an agent branch"
-        } else {
-            "it is neither an ancestor nor a descendant of origin's tip"
-        },
-        commit_summary(jj, store, local),
-        riders,
-        recent_operation_ids(jj, store),
-    );
 }
 
 fn commit_summary(jj: &JjEnv, store: &Path, commit: &str) -> String {

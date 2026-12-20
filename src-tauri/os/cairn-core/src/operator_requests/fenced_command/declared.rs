@@ -163,7 +163,7 @@ async fn default_tip_in(
     );
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &config.checkout);
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let tip = cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &branch)?
+    let tip = cairn_core_base::jj::default_base_commit(&jj, &store, &branch)?
         .ok_or_else(|| format!("the default branch `{branch}` is not in the project's store"))?;
     Ok(DefaultTip { store, branch, tip })
 }

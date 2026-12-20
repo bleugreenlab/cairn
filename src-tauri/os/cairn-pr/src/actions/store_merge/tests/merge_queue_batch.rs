@@ -61,7 +61,9 @@ fn repo(fx: &MergeFixture) -> String {
 }
 
 fn base(fx: &MergeFixture) -> String {
-    cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap()
+    cairn_core_base::jj::default_base_commit(&fx.jj, &fx.store, "main")
+        .unwrap()
+        .unwrap()
 }
 
 fn origin_main(fx: &MergeFixture) -> String {
