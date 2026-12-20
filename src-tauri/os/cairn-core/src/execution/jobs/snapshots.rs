@@ -1903,6 +1903,82 @@ mod host_snapshot_tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delegated_recovery_keeps_the_selected_provider() {
+        use super::super::lifecycle::continue_job_launch_locked_for_recovery;
+        use crate::execution::model_selection::{Requirement, RequirementSource, SelectionRecord};
+        use crate::models::ModelSelection;
+        use cairn_config::allotment::AllotmentEntry;
+
+        let fx = fixture("delegated-recovery-provider.db").await;
+        seed_thread_session(&fx, None).await;
+        let default = ModelSelection::new("claude", Model::new("sonnet"));
+        let execution_id = seat_job_selection(&fx.orch, "j", &default).await.unwrap();
+        fx.db
+            .execute(
+                "INSERT INTO jobs (
+                    id, parent_job_id, execution_id, thread_id, project_id, status,
+                    agent_config_id, current_session_id, node_name, uri_segment, model,
+                    created_at, updated_at
+                 ) VALUES ('child', 'j', ?1, 't', 'p', 'idle', 'thread', 'agy-session',
+                           'child', 'child', 'gemini-4-neon', 1, 1)",
+                params![execution_id],
+            )
+            .await
+            .unwrap();
+        fx.db
+            .execute(
+                "INSERT INTO sessions (
+                    id, job_id, backend, status, terminal_reason, sequence,
+                    created_at, updated_at, closed_at
+                 ) VALUES ('agy-session', 'child', 'agy', 'closed', ?1, 1, 1, 1, 1)",
+                params![crate::orchestrator::lifecycle::ALREADY_TERMINAL_RECONCILED_REASON],
+            )
+            .await
+            .unwrap();
+
+        let chosen = ModelSelection::new("agy", Model::new("gemini-4-neon"));
+        fx.orch
+            .store_job_selection(
+                "child",
+                &SelectionRecord {
+                    allotment: vec![AllotmentEntry::Model(chosen.clone())],
+                    requirement: Requirement {
+                        effort: None,
+                        source: RequirementSource::AllotmentTop,
+                        note: "delegated override".into(),
+                    },
+                    band: None,
+                    candidates: vec![],
+                    chosen,
+                    maker: None,
+                    account: None,
+                    extras: Default::default(),
+                    relaxations: vec![],
+                    provenance: "delegated override".into(),
+                    subject: Default::default(),
+                },
+            )
+            .unwrap();
+
+        let lock = fx.orch.job_launch_lock("child");
+        let launch =
+            continue_job_launch_locked_for_recovery(&fx.orch, "child", None, lock.lock().unwrap());
+        assert_eq!(
+            fx.db
+                .query_opt_text(
+                    "SELECT s.backend FROM jobs j JOIN sessions s ON s.id = j.current_session_id
+                     WHERE j.id = 'child' AND s.sequence = 2 AND s.parent_session_id = 'agy-session'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("agy"),
+            "recovery must persist an Agy successor: {launch:?}"
+        );
+    }
+
     #[tokio::test]
     async fn an_execution_owned_snapshot_stays_frozen() {
         let fx = fixture("host-snapshot-frozen-execution.db").await;

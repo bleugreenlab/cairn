@@ -46,6 +46,10 @@ pub(super) fn load_agent_config(
     };
     if let Some(record) = orch.job_selection(&job.id)? {
         match &agent.selection {
+            _ if job.parent_job_id.is_some() => {
+                agent.selection = Some(record.chosen);
+                agent.extras = Some(record.extras);
+            }
             None => {
                 agent.selection = Some(record.chosen);
                 agent.extras = Some(record.extras);
