@@ -23,6 +23,16 @@ fn file_input(
 
 use cairn_core::operator_requests::WithdrawalInput;
 
+fn refuse_field_supply(payload: &serde_json::Value) -> Result<(), String> {
+    if payload.get("fields").is_some() || payload.get("supply").is_some() {
+        return Err(format!(
+            "{}; nothing was saved",
+            cairn_core::operator_requests::upstream_contribution::supply::CARD_ONLY
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -83,6 +93,7 @@ pub(super) async fn dispatch(
         }
         CairnResource::Request { id } => {
             use cairn_db::storage::address_numbers::legacy_adjustment;
+            refuse_field_supply(payload).map_err(|error| build_failure(index, item, error))?;
             let input = WithdrawalInput::parse(payload)
                 .map_err(|error| build_failure(index, item, error))?;
             let resolved = cairn_core::operator_requests::resolve_address(orch, id)
@@ -118,6 +129,23 @@ pub(super) async fn dispatch(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_request_write_carrying_fields_is_refused() {
+        for payload in [
+            json!({"fields": [{"name": "tldr", "text": "agent text"}]}),
+            json!({"supply": {"tldr": "agent text"}}),
+        ] {
+            let refused = refuse_field_supply(&payload).unwrap_err();
+            assert!(
+                refused.contains(
+                    "operator-written fields are set only on the card in the desktop app"
+                ),
+                "{refused}"
+            );
+        }
+        assert!(refuse_field_supply(&json!({"withdraw": true})).is_ok());
+    }
     /// An `update` is filed by naming the act alone: no ref, head or PR key
     /// exists to name them, so the record refuses each.
     #[test]

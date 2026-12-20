@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::process::Command;
 
+// WHY: upstream calls run on the host's `gh` login: the GitHub App has no
+// installation on a third party's repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UpstreamRepo {
     full_name: String,
@@ -51,6 +53,63 @@ impl UpstreamRepo {
     pub(crate) fn operator_login(&self) -> Command {
         let mut command = self.read_command();
         command.args(["api", "user", "--jq", ".login"]);
+        command
+    }
+
+    pub(crate) fn full_name(&self) -> &str {
+        &self.full_name
+    }
+
+    pub(crate) fn operator_account(&self) -> Command {
+        let mut command = self.read_command();
+        command.args(["api", "user", "--jq", "{id: .id, login: .login}"]);
+        command
+    }
+
+    pub(crate) fn pulls_for_head(&self, owner: &str, branch: &str) -> Command {
+        let mut command = self.read_command();
+        command.args([
+            "api",
+            "--method",
+            "GET",
+            &format!("repos/{}/pulls", self.full_name),
+            "-f",
+            &format!("head={owner}:{branch}"),
+            "-f",
+            "state=all",
+            "-f",
+            "per_page=100",
+        ]);
+        command
+    }
+
+    pub(crate) fn pr_create(
+        &self,
+        base: &str,
+        owner: &str,
+        branch: &str,
+        title: &str,
+        body_file: &std::path::Path,
+        draft: bool,
+    ) -> Command {
+        let mut command = self.read_command();
+        command.env("GH_REPO", &self.full_name).args([
+            "pr",
+            "create",
+            "--repo",
+            &self.full_name,
+            "--base",
+            base,
+            "--head",
+            &format!("{owner}:{branch}"),
+            "--title",
+            title,
+            "--body-file",
+        ]);
+        command.arg(body_file);
+        if draft {
+            command.arg("--draft");
+        }
         command
     }
 

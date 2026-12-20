@@ -41,6 +41,14 @@ pub struct Fork {
 /// and the `upstream_contribution` consumer in place. `None` when jj is not
 /// resolvable here.
 pub async fn fork(orch: &Orchestrator, project_id: &str) -> Option<Fork> {
+    fork_with_config(orch, project_id, None).await
+}
+
+pub async fn fork_with_config(
+    orch: &Orchestrator,
+    project_id: &str,
+    config: Option<&str>,
+) -> Option<Fork> {
     let bin = jj_bin()?;
     crate::operator_requests::upstream_contribution::install(orch).unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -61,8 +69,14 @@ pub async fn fork(orch: &Orchestrator, project_id: &str) -> Option<Fork> {
     git(&checkout, &["config", &rewrite, &github]);
     let upstream_url = upstream_git.to_string_lossy().to_string();
     git(&checkout, &["remote", "add", "upstream", &upstream_url]);
-    git(&checkout, &["push", "-q", "origin", "main"]);
     git(&checkout, &["push", "-q", "upstream", "main"]);
+    if let Some(config) = config {
+        std::fs::create_dir_all(checkout.join(".cairn")).unwrap();
+        std::fs::write(checkout.join(".cairn/config.yaml"), config).unwrap();
+        git(&checkout, &["add", "-A"]);
+        git(&checkout, &["commit", "-q", "-m", "project config"]);
+    }
+    git(&checkout, &["push", "-q", "origin", "main"]);
     git(&checkout, &["checkout", "-q", "-b", HEAD_REF]);
     std::fs::write(checkout.join("prefill.rs"), "pub fn prefill() {}\n").unwrap();
     git(&checkout, &["add", "-A"]);

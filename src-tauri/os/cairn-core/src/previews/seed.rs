@@ -140,6 +140,9 @@ const COPY: &[&str] = &[
     "upstream_contribution_settlements",
     "upstream_contribution_sources",
     "upstream_contributions",
+    "upstream_contribution_drafts",
+    "upstream_contribution_field_supplies",
+    "upstream_contribution_fork_pushes",
     "vibe_axes",
     "workspaces",
 ];

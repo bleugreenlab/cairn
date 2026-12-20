@@ -397,6 +397,7 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
         drain: None,
         fenced_command: None,
         upstream_contribution: None,
+        upstream_contribution_open: None,
     })
 }
 

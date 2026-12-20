@@ -32,6 +32,8 @@ uuid = { version = "1.0", features = ["v4", "v7", "serde"] }
 unigram = "0.2"
 regex = "1"
 pulldown-cmark = "0.13"
+unicode-normalization = "0.1"
+unicode-security = "0.1"
 # rustls over the platform's own root store, never native-tls: reqwest's
 # default-tls routes through openssl-sys, which refuses to cross-compile, and
 # cairn-core is in cairn-runner's graph so it decides the aarch64-linux sidecar

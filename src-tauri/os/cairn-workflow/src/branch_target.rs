@@ -202,10 +202,29 @@ pub fn ends_contribution_round(snapshot: &ExecutionSnapshot, node_id: &str) -> b
         .all(|edge| {
             nodes.iter().any(|successor| {
                 successor.id == edge.target_node_id
-                    && successor.node_type == RecipeNodeType::Agent
-                    && inherits(successor)
+                    && (successor.node_type == RecipeNodeType::Agent && inherits(successor)
+                        || successor.node_type == RecipeNodeType::Pr)
             })
         })
+}
+
+fn passes_round_through(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
+    let is_pr = snapshot
+        .recipe
+        .nodes
+        .iter()
+        .any(|node| node.id == node_id && node.node_type == RecipeNodeType::Pr);
+    let inputs: Vec<_> = snapshot
+        .recipe
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.edge_type == crate::models::RecipeEdgeType::Control
+                && edge.target_node_id == node_id
+        })
+        .collect();
+    is_pr
+        && matches!(inputs.as_slice(), [only] if ends_contribution_round(snapshot, &only.source_node_id))
 }
 
 fn inherits_branch(node: &RecipeNode) -> bool {
@@ -224,7 +243,8 @@ pub fn reviews_contribution_round(snapshot: &ExecutionSnapshot, node_id: &str) -
         && snapshot.recipe.edges.iter().any(|edge| {
             edge.edge_type == crate::models::RecipeEdgeType::Control
                 && edge.target_node_id == node_id
-                && ends_contribution_round(snapshot, &edge.source_node_id)
+                && (ends_contribution_round(snapshot, &edge.source_node_id)
+                    || passes_round_through(snapshot, &edge.source_node_id))
         })
 }
 
@@ -497,6 +517,36 @@ mod tests {
         assert!(ends_contribution_round(&snapshot, &builder));
         assert!(!ends_contribution_round(&snapshot, &review));
         assert!(!ends_contribution_round(&snapshot, &planner));
+    }
+
+    #[test]
+    fn a_cuts_review_after_its_pr_node_reviews_the_round() {
+        let (snapshot, _) = snapshot_from_yaml(BUILD_YAML);
+        check_cut_shape(&snapshot).unwrap();
+        let id = |name: &str| {
+            snapshot
+                .recipe
+                .nodes
+                .iter()
+                .find(|node| node.name == name)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let pr = snapshot
+            .recipe
+            .nodes
+            .iter()
+            .find(|node| node.node_type == RecipeNodeType::Pr)
+            .unwrap()
+            .id
+            .clone();
+        let (builder, review) = (id("Builder"), id("Review"));
+        assert!(ends_contribution_round(&snapshot, &builder));
+        assert!(!ends_contribution_round(&snapshot, &review));
+        assert!(!ends_contribution_round(&snapshot, &pr));
+        assert!(reviews_contribution_round(&snapshot, &review));
+        assert!(!reviews_contribution_round(&snapshot, &builder));
     }
 
     #[test]

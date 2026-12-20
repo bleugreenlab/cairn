@@ -31,6 +31,79 @@ pub fn push_fast_forward_to_foreign_ref(
     conditional_push(repo, &url, sha, branch, expected_old)
 }
 
+pub fn push_create_foreign_ref(
+    repo: &Path,
+    sha: &str,
+    branch: &str,
+    refuse_repository: &str,
+) -> Result<ForeignPush, String> {
+    let url = origin_url(repo)?;
+    let argv = create_argv(&url, sha, branch)?;
+    let origin = origin_repository(repo)?;
+    if origin.eq_ignore_ascii_case(refuse_repository) {
+        return Err(format!(
+            "origin resolves to {origin}, the upstream repository; nothing was pushed"
+        ));
+    }
+    if let Some(observed) = ls_remote_branch(repo, branch)? {
+        return Ok(ForeignPush::Moved {
+            observed: Some(observed),
+        });
+    }
+    let output = bounded_command_output(
+        quiet(cairn_platform::env::git().args(&argv).current_dir(repo)),
+        NETWORK_TIMEOUT,
+        "git push (create a foreign ref)",
+    )?;
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let detail = || {
+        format!(
+            "{}{}",
+            listing.trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    };
+    match porcelain_flag(&listing, branch) {
+        Some('*') => Ok(ForeignPush::Pushed),
+        Some('=') => Ok(ForeignPush::Moved {
+            observed: Some(sha.to_string()),
+        }),
+        Some('!') => match ls_remote_branch(repo, branch) {
+            Ok(Some(after)) => Ok(ForeignPush::Moved {
+                observed: Some(after),
+            }),
+            _ => Err(format!(
+                "git push creating origin's `{branch}` was refused; nothing was pushed: {}",
+                detail()
+            )),
+        },
+        _ => Err(format!(
+            "git push creating origin's `{branch}` gave no result for the ref; the outcome is \
+             uncertain: {}",
+            detail()
+        )),
+    }
+}
+
+pub fn create_argv(url: &str, sha: &str, branch: &str) -> Result<Vec<String>, String> {
+    if url.is_empty() || url.starts_with('-') {
+        return Err(format!("`{url}` is not a remote URL"));
+    }
+    if !is_commit_id(sha) {
+        return Err(format!("`{sha}` is not a full commit id"));
+    }
+    if !plain_branch(branch) {
+        return Err(format!("`{branch}` is not a plain branch name"));
+    }
+    Ok(vec![
+        "push".into(),
+        "--porcelain".into(),
+        format!("--force-with-lease=refs/heads/{branch}:"),
+        url.into(),
+        format!("{sha}:refs/heads/{branch}"),
+    ])
+}
+
 fn conditional_push(
     repo: &Path,
     url: &str,
@@ -439,6 +512,33 @@ mod tests {
                 observed: Some(new.clone())
             }
         );
+    }
+
+    #[test]
+    fn a_create_makes_an_absent_branch_and_never_overwrites_one() {
+        let (_root, checkout, old) = fixture();
+        git(&checkout, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let new = git(&checkout, &["rev-parse", "HEAD"]);
+        let argv = create_argv(URL, &new, "cairn/1-x").unwrap();
+        assert!(argv.contains(&"--force-with-lease=refs/heads/cairn/1-x:".to_string()));
+        assert!(!argv.iter().any(|arg| arg.starts_with('+')));
+        let upstream = "jundot/omlx";
+        assert!(push_create_foreign_ref(&checkout, &new, "cairn/1-x", "bleugreen/omlx").is_err());
+        assert_eq!(
+            push_create_foreign_ref(&checkout, &new, "cairn/1-x", upstream).unwrap(),
+            ForeignPush::Pushed
+        );
+        assert_eq!(
+            ls_remote_branch(&checkout, "cairn/1-x").unwrap(),
+            Some(new.clone())
+        );
+        assert_eq!(
+            push_create_foreign_ref(&checkout, &new, "perf/x", upstream).unwrap(),
+            ForeignPush::Moved {
+                observed: Some(old.clone())
+            }
+        );
+        assert_eq!(ls_remote_branch(&checkout, "perf/x").unwrap(), Some(old));
     }
 
     fn origin_dir(checkout: &Path) -> std::path::PathBuf {

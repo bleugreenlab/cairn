@@ -151,6 +151,8 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("check_result_workspace_aliases_source", "check_result_workspace_aliases",
         "probes the source observation by its id primary key before validating source and coordinate"),
     trigger("check_main_promotions_immutable", "check_main_promotions", IMMUTABLE),
+    trigger("upstream_contribution_field_supplies_immutable", "upstream_contribution_field_supplies", IMMUTABLE),
+    trigger("upstream_contribution_field_supplies_retained", "upstream_contribution_field_supplies", IMMUTABLE),
     trigger("check_main_promotions_source", "check_main_promotions",
         "probes the source observation by its id primary key before validating its verdict and seal"),
     trigger("check_main_filtered_receipts_immutable", "check_main_filtered_receipts", IMMUTABLE),

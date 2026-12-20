@@ -18,6 +18,7 @@ pub(crate) mod github;
 pub mod ledger;
 pub mod poll;
 pub mod refresh;
+pub mod render;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 

@@ -1026,6 +1026,7 @@ pub mod testing {
         .unwrap();
         cairn_common::requests::RequestAcceptance {
             upstream_contribution: None,
+            upstream_contribution_open: None,
             schema_version: 1,
             install_id: "install".into(),
             workspace_id: "default".into(),
@@ -1037,7 +1038,13 @@ pub mod testing {
             target: None,
             target_identity: "machine".into(),
             binding: cairn_common::authorization::ActBinding::fresh(
-                &super::super::registry::act_digest(RequestKind::FencedCommand, None, None, None),
+                &super::super::registry::act_digest(
+                    RequestKind::FencedCommand,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
             ),
             facts_version: 1,
             shown_facts_version: None,

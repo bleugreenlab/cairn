@@ -888,11 +888,11 @@ async fn file_inner(
             let encoded = target_text
                 .clone()
                 .ok_or("upstream_contribution requires its frozen filing")?;
-            let filing = upstream_contribution::decode(Some(&encoded))?;
+            let filing = upstream_contribution::decode_any(Some(&encoded))?;
             (
                 Some(encoded),
-                filing.contribution.contribution_id.clone(),
-                upstream_contribution::coalescing_key(&filing),
+                crate::models::contribution_filing::target_identity(&filing),
+                crate::models::contribution_filing::coalescing_key(&filing),
                 None,
                 json!({"act": filing.act.as_str(), "executionId": filing.execution_id}),
             )
@@ -1714,6 +1714,7 @@ pub(crate) async fn accept_with(
         let current_version = now_facts.latest.version;
         let envelope = RequestAcceptance {
             upstream_contribution: facts.upstream_contribution.clone(),
+            upstream_contribution_open: facts.upstream_contribution_open.clone(),
             schema_version: 1,
             install_id: orch.anon_device_manager.device_id(),
             workspace_id: request.workspace_id.clone(),
@@ -1729,6 +1730,7 @@ pub(crate) async fn accept_with(
                 request.target.as_deref(),
                 facts.fenced_command.as_ref(),
                 facts.upstream_contribution.as_ref(),
+                facts.upstream_contribution_open.as_ref(),
             )),
             facts_version: current_version,
             shown_facts_version: (current_version != facts_version || !changes.is_empty())
@@ -1747,6 +1749,22 @@ pub(crate) async fn accept_with(
             appearance: appearance.clone(),
             accepted_at: now(),
         };
+        if envelope.upstream_contribution_open.is_some()
+            && !appearance
+                .evidence()
+                .verification
+                .method()
+                .properties()
+                .is_some_and(|properties| properties.per_act)
+        {
+            return Err(refused(
+                orch,
+                &request,
+                "Opening a pull request needs Touch ID, the Mac password or a security key on \
+                 this acceptance"
+                    .into(),
+            ));
+        }
         check_snapshot(orch, &request, facts, &envelope, adapter.as_ref())
             .await
             .map_err(|error| refused(orch, &request, error))?;
@@ -1945,12 +1963,18 @@ async fn check_snapshot(
             return Err("A secret_slot card is answered only by its supply".into());
         }
         RequestKind::UpstreamContribution => {
-            let accepted = acceptance
-                .upstream_contribution
-                .as_ref()
-                .ok_or("upstream_contribution requires the act it binds")?;
-            if facts.upstream_contribution.as_ref() != Some(accepted) {
+            if acceptance.upstream_contribution.is_none()
+                && acceptance.upstream_contribution_open.is_none()
+            {
+                return Err("upstream_contribution requires the act it binds".into());
+            }
+            if facts.upstream_contribution != acceptance.upstream_contribution
+                || facts.upstream_contribution_open != acceptance.upstream_contribution_open
+            {
                 return Err("The displayed act differs from the act the facts describe".into());
+            }
+            if let Some(open) = &acceptance.upstream_contribution_open {
+                upstream_contribution::open::refuse_unready(open)?;
             }
         }
         RequestKind::CreateThread => {
@@ -2194,6 +2218,7 @@ impl AcceptedRequestContext {
             self.acceptance.target.as_deref(),
             self.acceptance.fenced_command.as_ref(),
             self.acceptance.upstream_contribution.as_ref(),
+            self.acceptance.upstream_contribution_open.as_ref(),
         )) {
             return Err("Request acceptance act binding does not match".into());
         }
@@ -2281,6 +2306,7 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
             expected.target.as_deref(),
             expected.fenced_command.as_ref(),
             expected.upstream_contribution.as_ref(),
+            expected.upstream_contribution_open.as_ref(),
         ))
         || meets_policy(expected.kind, &expected.appearance, None).is_err()
     {
@@ -2422,6 +2448,7 @@ pub(crate) async fn recover_claimed_request(
             intended.target.as_deref(),
             intended.fenced_command.as_ref(),
             intended.upstream_contribution.as_ref(),
+            intended.upstream_contribution_open.as_ref(),
         ))
     {
         return Err(

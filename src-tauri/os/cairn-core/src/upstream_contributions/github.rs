@@ -152,6 +152,137 @@ pub(crate) async fn read_pr(upstream: &UpstreamRepo, number: i64) -> Result<Upst
     parse(&String::from_utf8_lossy(&output)).map_err(ReadError::Unreachable)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeadPr {
+    pub number: i64,
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub draft: bool,
+    pub merged: bool,
+    pub head_sha: String,
+    pub base_ref: String,
+    pub author_id: i64,
+    pub author_login: String,
+}
+
+#[derive(serde::Deserialize)]
+struct WireHeadPr {
+    number: i64,
+    html_url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    state: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    merged_at: Option<String>,
+    head: WireHead,
+    base: WireBase,
+    user: WireAuthor,
+}
+
+#[derive(serde::Deserialize)]
+struct WireHead {
+    sha: String,
+}
+
+#[derive(serde::Deserialize)]
+struct WireBase {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct WireAuthor {
+    id: i64,
+    login: String,
+}
+
+pub(crate) fn parse_head_prs(json: &str) -> Result<Vec<HeadPr>, String> {
+    let wire: Vec<WireHeadPr> = serde_json::from_str(json)
+        .map_err(|error| format!("GitHub's pull request listing is unreadable: {error}"))?;
+    Ok(wire
+        .into_iter()
+        .map(|pr| HeadPr {
+            number: pr.number,
+            url: pr.html_url,
+            title: pr.title,
+            body: pr.body.unwrap_or_default(),
+            state: pr.state,
+            draft: pr.draft,
+            merged: pr.merged_at.is_some(),
+            head_sha: pr.head.sha,
+            base_ref: pr.base.name,
+            author_id: pr.user.id,
+            author_login: pr.user.login,
+        })
+        .collect())
+}
+
+pub(crate) async fn pulls_for_head(
+    upstream: &UpstreamRepo,
+    owner: &str,
+    branch: &str,
+) -> Result<Vec<HeadPr>, String> {
+    let output =
+        read(upstream.pulls_for_head(owner, branch))
+            .await
+            .map_err(|error| match error {
+                ReadError::Unreachable(why) => why,
+                ReadError::NotFound => format!("{} was not found on GitHub", upstream.full_name()),
+            })?;
+    parse_head_prs(&String::from_utf8_lossy(&output))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct Account {
+    pub id: i64,
+    pub login: String,
+}
+
+// WHY: never cached, unlike the login activity reads use: an `open` act binds
+// the account it read, so a sign-in between the card and the act must show.
+pub(crate) async fn operator_account(upstream: &UpstreamRepo) -> Result<Account, String> {
+    let output = read(upstream.operator_account()).await.map_err(|error| {
+        format!("could not read the GitHub account gh is signed in as: {error:?}")
+    })?;
+    let account: Account = serde_json::from_slice(&output)
+        .map_err(|error| format!("GitHub did not return the signed-in account: {error}"))?;
+    if account.id <= 0 || account.login.trim().is_empty() {
+        return Err("GitHub did not return the signed-in account".into());
+    }
+    Ok(account)
+}
+
+const CREATE_DEADLINE: Duration = Duration::from_secs(60);
+
+// WHY: `gh pr create` can open the pull request and still exit non-zero, so
+// its exit proves nothing; the caller reads GitHub back by the head.
+pub(crate) async fn create_pr(command: std::process::Command) -> Result<(), String> {
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    match tokio::time::timeout(CREATE_DEADLINE, command.output()).await {
+        Err(_) => Err(format!(
+            "gh pr create gave no answer in {}s",
+            CREATE_DEADLINE.as_secs()
+        )),
+        Ok(Err(error)) => Err(format!("gh did not run: {error}")),
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => Err(format!(
+            "gh pr create failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .chars()
+                .take(300)
+                .collect::<String>()
+        )),
+    }
+}
+
 use cairn_db::storage::upstream_contributions::{ActivityItem, ActivityKind};
 
 #[derive(serde::Deserialize)]

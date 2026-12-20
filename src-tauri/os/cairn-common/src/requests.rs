@@ -18,8 +18,6 @@ pub enum RequestKind {
     SecretSlot,
     /// An act on a pull request a fork project contributes to its upstream
     /// repository: `adopt` starts a stewarding branch at the PR's fork tip,
-    /// and `update` fast-forwards the PR's head branch on origin. Each act is
-    /// the operator's, accepted with the exact refs and commits it binds.
     UpstreamContribution,
     /// An agent asks for a thread, top-level or child (tenet 1527). Filed
     /// only by appending to a thread collection, never through the generic
@@ -137,7 +135,6 @@ pub struct FileOperatorRequest {
     pub target: Option<serde_json::Value>,
     /// `upstream_contribution` only: which act is asked. An agent files
     /// `update` and nothing else; `adopt` is filed by Cairn when an execution
-    /// names a PR. Every other kind refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act: Option<ContributionAct>,
     pub rationale: String,
@@ -801,6 +798,8 @@ pub struct ActorFacts {
     /// The refs and commits an `upstream_contribution` card would accept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_contribution: Option<UpstreamContributionAct>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_contribution_open: Option<UpstreamContributionOpen>,
 }
 
 /// Which act an `upstream_contribution` request asks the operator for.
@@ -812,6 +811,7 @@ pub enum ContributionAct {
     Adopt,
     /// Fast-forward the PR's head branch on origin to the job's head.
     Update,
+    Open,
 }
 
 impl ContributionAct {
@@ -819,6 +819,7 @@ impl ContributionAct {
         match self {
             Self::Adopt => "adopt",
             Self::Update => "update",
+            Self::Open => "open",
         }
     }
 }
@@ -829,11 +830,76 @@ impl std::str::FromStr for ContributionAct {
         match value {
             "adopt" => Ok(Self::Adopt),
             "update" => Ok(Self::Update),
+            "open" => Ok(Self::Open),
             other => Err(format!(
-                "upstream_contribution has no act `{other}`; the acts are adopt and update"
+                "upstream_contribution has no act `{other}`; the acts are adopt, update and open"
             )),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpstreamContributionOpen {
+    pub upstream_full_name: String,
+    pub base_ref: String,
+    pub base_sha: String,
+    pub origin_repository: String,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub head_tree: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_ref_before: Option<String>,
+    pub title: String,
+    pub title_sha256: String,
+    pub draft: bool,
+    pub github_account_id: i64,
+    pub github_login: String,
+    pub review_verdict_uri: String,
+    pub check_observations: Vec<String>,
+    pub authorship: ContributionAuthorship,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContributionAuthorship {
+    pub body_sha256: String,
+    pub segments: Vec<BodySegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BodySegment {
+    pub part: SegmentPart,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<SegmentAuthor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SegmentPart {
+    Field { name: String, required: bool },
+    AgentPart,
+    Disclosure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SegmentAuthor {
+    Supply { event_id: String },
+    Contribution { id: String },
+    Config { sha256: String },
 }
 
 /// Everything an `upstream_contribution` acceptance binds: the act, the pull
@@ -1138,11 +1204,10 @@ pub struct RequestAcceptance {
     /// other kind's frozen acceptance encodes byte-for-byte as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_slot: Option<SecretSlotAcceptance>,
-    /// Present exactly for `upstream_contribution`: the act it authorises.
-    /// Omitted when absent so every other kind's frozen acceptance encodes
-    /// byte-for-byte as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_contribution: Option<UpstreamContributionAct>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_contribution_open: Option<UpstreamContributionOpen>,
     pub operator: PrincipalRef,
     pub appearance: AppearanceSnapshot,
     pub accepted_at: i64,

@@ -149,6 +149,7 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
             refspec: None,
             prior_branch_head,
         }),
+        upstream_contribution_open: None,
     })
 }
 

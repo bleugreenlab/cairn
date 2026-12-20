@@ -813,6 +813,7 @@ fn facts_with_floor(
     document.read_alternative = read_alternative;
     Ok(ActorFacts {
         upstream_contribution: None,
+        upstream_contribution_open: None,
         document: serde_json::to_value(document)
             .map_err(|error| format!("fenced_command facts are unencodable: {error}"))?,
         running_version: None,
@@ -1053,6 +1054,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_fenced_command_acceptance_keeps_its_digest() {
+        let digest = crate::operator_requests::registry::act_digest(
+            cairn_common::requests::RequestKind::FencedCommand,
+            Some("cairn://p/p/1/1/builder"),
+            Some(&accepted_act()),
+            None,
+            None,
+        );
+        assert_eq!(
+            digest.unsalted_hex(),
+            "fda143b80a7725e6b847d6797b67fe4b69746cf192a91a6aed2f6c583d062e96"
+        );
+    }
+
     fn live(accepted: &FencedCommandAcceptance) -> ExecutorFloor {
         ExecutorFloor {
             executor_id: accepted.act.executor_id.clone(),
@@ -1191,6 +1207,7 @@ mod tests {
                 cairn_common::requests::RequestKind::FencedCommand,
                 Some("target"),
                 Some(fenced),
+                None,
                 None,
             )
         };

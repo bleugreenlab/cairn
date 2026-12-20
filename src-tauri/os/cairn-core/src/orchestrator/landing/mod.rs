@@ -215,6 +215,33 @@ pub fn landing_settings_at(
     }
 }
 
+pub fn contribution_settings_at(
+    config: &ProjectConfigSource<'_>,
+    jj: &cairn_core_base::jj::JjEnv,
+    store: &Path,
+    rev: &str,
+) -> Option<cairn_config::project_settings::ContributionSettings> {
+    let text = resolve(
+        config,
+        Revision::At {
+            commit: rev,
+            reader: &JjStoreTree { jj, store },
+        },
+    )
+    .ok()?
+    .bytes
+    .and_then(|bytes| String::from_utf8(bytes).ok())?;
+    match parse_project_settings(&text) {
+        Ok((settings, _needs_migration)) => settings.contribution,
+        Err(error) => {
+            log::warn!(
+                "contribution: `{CONFIG_REL_PATH}` at `{rev}` does not parse; no contribution policy: {error}"
+            );
+            None
+        }
+    }
+}
+
 pub(crate) fn merge_rules_at(
     config: &ProjectConfigSource<'_>,
     jj: &cairn_core_base::jj::JjEnv,

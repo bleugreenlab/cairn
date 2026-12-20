@@ -186,6 +186,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Binds a credential to a consumer",
     ),
     fixed(
+        "supply_contribution_fields",
+        OperatorCredential,
+        Evidence::Any,
+        "Writing a pull-request field: authorship the card's Touch ID acceptance later binds",
+    ),
+    fixed(
         "secret_store_issue_recovery_code",
         LocalUserVerification,
         Evidence::Any,

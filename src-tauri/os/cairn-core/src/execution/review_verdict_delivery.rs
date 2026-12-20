@@ -61,6 +61,7 @@ impl Verdict {
 pub(crate) struct Delivery {
     direct: Option<DirectWake>,
     comment: Option<CommentNotice>,
+    approved_cut: Option<String>,
     /// The reviewed execution and whether the verdict approved: a merge-queue
     /// repair's verdict re-checks it in or escalates it.
     verdict: Option<(String, bool)>,
@@ -113,6 +114,13 @@ impl Delivery {
                 });
             }
         }
+        if let Some(execution) = self.approved_cut {
+            if let Err(error) =
+                crate::upstream_contributions::cut::rearm_contribution_step(orch, &execution).await
+            {
+                log::warn!("Contribution step of {execution} not re-armed after approval: {error}");
+            }
+        }
         if let Some(comment) = self.comment {
             orch.notifier.emit_change("comments");
             if let Err(error) =
@@ -161,6 +169,8 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
                     (SELECT id FROM runs WHERE job_id = builder.id ORDER BY created_at DESC, id DESC LIMIT 1),
                     (SELECT json_extract(e.snapshot, '$.contribution') IS NOT NULL
                        FROM executions e WHERE e.id = reviewer.execution_id),
+                    (SELECT json_extract(e.snapshot, '$.cut') IS NOT NULL
+                       FROM executions e WHERE e.id = reviewer.execution_id),
                     reviewer.execution_id, payload.output_name, payload.version
              FROM artifacts a
              LEFT JOIN artifacts payload ON payload.id = a.reviewed_artifact_id
@@ -183,7 +193,7 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
         .map_err(|error| DbError::Row(format!("Invalid stored review verdict: {error}")))?;
     let target = match row.opt_text(1)? {
         Some(head) => format!("at `{}`", head.get(..12).unwrap_or(&head)),
-        None => format!("on `{}` revision {}", row.text(13)?, row.i64(14)?),
+        None => format!("on `{}` revision {}", row.text(14)?, row.i64(15)?),
     };
     let name = row.text(2)?;
     let version = row.i64(3)?;
@@ -195,15 +205,15 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
     let sender_run_id = row.opt_text(9)?;
     let run_id_at_send = row.opt_text(10)?;
     let stewarding = row.opt_i64(11)?.unwrap_or(0) != 0;
-    let execution_id = row.opt_text(12)?;
+    let cut = row.opt_i64(12)?.unwrap_or(0) != 0;
+    let execution_id = row.opt_text(13)?;
+    let upstream_bound = stewarding || cut;
 
     let reviewer_uri = node_uri(conn, &reviewer).await?;
     let builder_uri = node_uri(conn, &builder).await?;
     let content = verdict.render(&reviewer_uri, &name, version, round, &target);
     let approved = matches!(verdict.verdict, VerdictKind::Approved);
-    // An approval in an execution stewarding an upstream PR is what lets the
-    // builder file its `update`, so it wakes the builder like findings do.
-    let urgency = if approved && !stewarding {
+    let urgency = if approved && !upstream_bound {
         DeliveryUrgency::Passive
     } else {
         DeliveryUrgency::Steer
@@ -282,6 +292,7 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
             wakes_idle: wake.wakes_idle(),
         }),
         comment,
+        approved_cut: (approved && cut).then(|| execution_id.clone()).flatten(),
         verdict: execution_id.map(|execution_id| (execution_id, approved)),
     })
 }

@@ -541,6 +541,7 @@ impl RequestConsumer for SettingsChangeConsumer {
             drain: None,
             fenced_command: None,
             upstream_contribution: None,
+            upstream_contribution_open: None,
         })
     }
 

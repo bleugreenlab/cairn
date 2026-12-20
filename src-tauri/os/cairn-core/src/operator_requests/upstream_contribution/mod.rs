@@ -1,4 +1,6 @@
 pub(crate) mod adopt;
+pub(crate) mod open;
+pub mod supply;
 pub(crate) mod update;
 
 use std::path::{Path, PathBuf};
@@ -34,9 +36,60 @@ pub(crate) const VISIBILITY: &str = "This push updates a pull request upstream's
 const NOT_STEWARD: &str = "upstream_contribution is filed only by the job of an execution that \
      stewards an upstream PR (filed with `execution.contribution`); nothing was filed";
 
-pub(crate) use crate::models::contribution_filing::{
-    coalescing_key, decode, encode, ContributionFiling as Filing,
-};
+use crate::models::contribution_filing as stored;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Filing {
+    pub act: ContributionAct,
+    pub project_id: String,
+    pub execution_id: String,
+    pub contribution: ContributionTarget,
+    pub branch: Option<String>,
+}
+
+impl Filing {
+    pub fn head_ref(&self) -> String {
+        format!("refs/heads/{}", self.contribution.head_ref)
+    }
+
+    fn stored(&self) -> stored::ContributionFiling {
+        stored::ContributionFiling {
+            act: self.act,
+            project_id: self.project_id.clone(),
+            execution_id: self.execution_id.clone(),
+            contribution: Some(self.contribution.clone()),
+            branch: self.branch.clone(),
+            open: None,
+        }
+    }
+}
+
+pub(crate) fn encode(filing: &Filing) -> Result<String, String> {
+    stored::encode(&filing.stored())
+}
+
+pub(crate) fn decode_any(target: Option<&str>) -> Result<stored::ContributionFiling, String> {
+    stored::decode(target)
+}
+
+pub(crate) fn decode(target: Option<&str>) -> Result<Filing, String> {
+    let filing = stored::decode(target)?;
+    match (filing.act, filing.contribution) {
+        (ContributionAct::Adopt | ContributionAct::Update, Some(contribution)) => Ok(Filing {
+            act: filing.act,
+            project_id: filing.project_id,
+            execution_id: filing.execution_id,
+            contribution,
+            branch: filing.branch,
+        }),
+        _ => Err("this upstream_contribution filing names no pull request".into()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn coalescing_key(filing: &Filing) -> String {
+    stored::coalescing_key(&filing.stored())
+}
 
 pub(crate) async fn file_adopt(
     orch: &Orchestrator,
@@ -94,6 +147,13 @@ pub(crate) async fn freeze_update(
     }
     match act {
         Some(ContributionAct::Update) => {}
+        Some(ContributionAct::Open) => {
+            return Err(
+                "`open` is filed by Cairn from a cut job's PR step and never by an agent; \
+                 nothing was filed"
+                    .into(),
+            )
+        }
         Some(ContributionAct::Adopt) => {
             return Err(
                 "`adopt` is filed by Cairn when an execution names a PR with \
@@ -256,7 +316,7 @@ pub(crate) fn pr_refusal(pr: &UpstreamPr, filing: &Filing, repo: &Repo) -> Optio
             pr.state,
             match filing.act {
                 ContributionAct::Adopt => "adopt",
-                ContributionAct::Update => "push",
+                ContributionAct::Update | ContributionAct::Open => "push",
             }
         ));
     }
@@ -442,13 +502,17 @@ impl RequestConsumer for UpstreamContributionConsumer {
     async fn facts(
         &self,
         orch: &Orchestrator,
-        _request_id: Option<&str>,
+        request_id: Option<&str>,
         target: Option<&str>,
     ) -> Result<ActorFacts, String> {
+        let stored = decode_any(target)?;
+        if stored.act == ContributionAct::Open {
+            return open::facts(orch, request_id, &stored).await;
+        }
         let filing = decode(target)?;
         match filing.act {
             ContributionAct::Adopt => adopt::facts(orch, &filing).await,
-            ContributionAct::Update => update::facts(orch, &filing).await,
+            _ => update::facts(orch, &filing).await,
         }
     }
 
@@ -457,10 +521,13 @@ impl RequestConsumer for UpstreamContributionConsumer {
         orch: &Orchestrator,
         acceptance: &RequestAcceptance,
     ) -> Result<(), String> {
+        if acceptance.upstream_contribution_open.is_some() {
+            return open::recheck(orch, acceptance).await;
+        }
         let (filing, act) = frozen(acceptance)?;
         match filing.act {
             ContributionAct::Adopt => adopt::recheck(orch, &filing, act).await,
-            ContributionAct::Update => update::recheck(orch, &filing, act).await,
+            _ => update::recheck(orch, &filing, act).await,
         }
     }
 
@@ -487,10 +554,13 @@ impl RequestConsumer for UpstreamContributionConsumer {
         context: &AcceptedRequestContext,
         report: ConsumerReport,
     ) -> Result<ConsumerReport, String> {
+        if context.acceptance().upstream_contribution_open.is_some() {
+            return open::verify(orch, context, report).await;
+        }
         let (filing, act) = frozen(context.acceptance())?;
         match filing.act {
             ContributionAct::Adopt => adopt::verify(orch, context, &filing, act, report).await,
-            ContributionAct::Update => update::verify(orch, context, &filing, act, report).await,
+            _ => update::verify(orch, context, &filing, act, report).await,
         }
     }
 
@@ -499,18 +569,22 @@ impl RequestConsumer for UpstreamContributionConsumer {
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
     ) -> Result<(), String> {
-        let (filing, act) = frozen(context.acceptance())?;
-        let act = act.clone();
-        let report = match filing.act {
-            ContributionAct::Adopt => adopt::dispatch(orch, &filing, &act).await,
-            ContributionAct::Update => update::dispatch(orch, &filing, &act).await,
+        let (act_name, report) = if context.acceptance().upstream_contribution_open.is_some() {
+            (
+                ContributionAct::Open,
+                open::dispatch(orch, context.acceptance()).await,
+            )
+        } else {
+            let (filing, act) = frozen(context.acceptance())?;
+            let act = act.clone();
+            let report = match filing.act {
+                ContributionAct::Adopt => adopt::dispatch(orch, &filing, &act).await,
+                _ => update::dispatch(orch, &filing, &act).await,
+            };
+            (filing.act, report)
         };
         let reopened = report.outcome != cairn_common::requests::RequestAttemptOutcome::Done;
-        let receipt = format!(
-            "{}:{}",
-            filing.act.as_str(),
-            context.acceptance().attempt_id
-        );
+        let receipt = format!("{}:{}", act_name.as_str(), context.acceptance().attempt_id);
         context.report(orch, &receipt, report).await?;
         if reopened {
             for id in &context.acceptance().request_ids {
@@ -554,7 +628,7 @@ mod tests {
                 head_ref: "perf/x".into(),
                 base_ref: "main".into(),
             },
-            branch: None,
+            branch: (act == ContributionAct::Update).then(|| "agent/x".into()),
         }
     }
 

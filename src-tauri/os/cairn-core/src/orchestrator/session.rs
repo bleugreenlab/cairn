@@ -1649,7 +1649,7 @@ fn build_contribution_section(
 /// node that feeds the PR step (`builds`) is told how to port; every other
 /// node is told what the branch must hold.
 fn build_cut_section(cut: &crate::models::UpstreamCut, builds: bool) -> String {
-    use crate::upstream_contributions::cut::{fork_commit_trailer, OPEN_UNAVAILABLE};
+    use crate::upstream_contributions::cut::fork_commit_trailer;
     let base = cut.upstream_branch.as_str();
     let landings: Vec<String> = cut
         .sources
@@ -1677,14 +1677,16 @@ fn build_cut_section(cut: &crate::models::UpstreamCut, builds: bool) -> String {
         landings.join("\n")
     );
     if builds {
-        section.push_str(&format!(
+        section.push_str(
             " Port each landing's change onto upstream's code, adapting it where upstream \
              differs, and put its trailer line at the end of each `commit_msg` that carries it. \
              Finish as an ordinary build does, with `cairn:~/create-pr`: its title and body \
              become the contribution's description. The PR step does not open a pull request \
              on the fork; it files a contribution request for the operator, and pushes nothing. \
-             Today it holds with: {OPEN_UNAVAILABLE}"
-        ));
+             It files once the latest review approves the branch's head: the operator writes \
+             the fields the project reserves and accepts once, which pushes the branch to the \
+             fork and opens the pull request. New commits after that need a new approval.",
+        );
     } else {
         section.push_str(&format!(
             " Review the branch against upstream's `{base}`: it should carry exactly the work \

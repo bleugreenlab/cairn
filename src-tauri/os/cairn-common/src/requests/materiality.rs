@@ -87,6 +87,9 @@ pub enum FactField {
     ContributionUpstream,
     ContributionNotice,
     ContributionReview,
+    ContributionProse,
+    ContributionAccount,
+    ContributionEvidence,
     ThreadAct,
     GrantAct,
     BucketAct,
@@ -102,7 +105,7 @@ pub enum FactField {
 }
 
 impl FactField {
-    pub const ALL: [FactField; 63] = [
+    pub const ALL: [FactField; 66] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -154,6 +157,9 @@ impl FactField {
         FactField::ContributionUpstream,
         FactField::ContributionNotice,
         FactField::ContributionReview,
+        FactField::ContributionProse,
+        FactField::ContributionAccount,
+        FactField::ContributionEvidence,
         FactField::ThreadAct,
         FactField::GrantAct,
         FactField::BucketAct,
@@ -183,6 +189,7 @@ impl FactField {
             ContributionCommits | ContributionUpstream | ContributionNotice => Class::Printed,
             // WHY: The approval gate checks the review again at acceptance and claim; the signed head does not bind the review row.
             ContributionReview => Class::Printed,
+            ContributionProse | ContributionAccount | ContributionEvidence => Class::Material,
             // WHY: The act is frozen to the device, so another press cannot make it acceptable.
             ExecutorDevice => Class::Unacceptable,
             Availability | UnknownField | CredentialFloor | Interpreter | SandboxMode => {
@@ -262,6 +269,9 @@ impl FactField {
             ContributionUpstream => "upstream's default branch",
             ContributionNotice => "notes",
             ContributionReview => "the review approving the head",
+            ContributionProse => "the pull request's title and body",
+            ContributionAccount => "the GitHub account it opens as",
+            ContributionEvidence => "the review and checks at the head",
             ThreadAct => "the requested thread",
             GrantAct => "the requested grant",
             BucketAct => "the requested bucket",
@@ -414,6 +424,7 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         drain,
         fenced_command,
         upstream_contribution,
+        upstream_contribution_open,
     } = shown;
     w.typed(
         FactField::RunningBuild,
@@ -460,6 +471,19 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         (from, to) => w.typed(
             FactField::ContributionTarget,
             "upstream_contribution",
+            from,
+            to,
+        ),
+    }
+    match (
+        upstream_contribution_open,
+        &current.upstream_contribution_open,
+    ) {
+        (None, None) => {}
+        (Some(from), Some(to)) => open_acceptance(w, from, to),
+        (from, to) => w.typed(
+            FactField::ContributionTarget,
+            "upstream_contribution_open",
             from,
             to,
         ),
@@ -681,6 +705,98 @@ fn contribution_acceptance<W: Walk>(
     );
 }
 
+fn open_acceptance<W: Walk>(
+    w: &mut W,
+    shown: &super::UpstreamContributionOpen,
+    current: &super::UpstreamContributionOpen,
+) {
+    let super::UpstreamContributionOpen {
+        upstream_full_name,
+        base_ref,
+        base_sha,
+        origin_repository,
+        head_branch,
+        head_sha,
+        head_tree,
+        fork_ref_before,
+        title,
+        title_sha256,
+        draft,
+        github_account_id,
+        github_login,
+        review_verdict_uri,
+        check_observations,
+        authorship,
+    } = shown;
+    let key = |name: &str| format!("upstream_contribution_open.{name}");
+    let target = FactField::ContributionTarget;
+    w.typed(
+        target,
+        &key("upstreamFullName"),
+        upstream_full_name,
+        &current.upstream_full_name,
+    );
+    w.typed(target, &key("baseRef"), base_ref, &current.base_ref);
+    w.typed(
+        target,
+        &key("originRepository"),
+        origin_repository,
+        &current.origin_repository,
+    );
+    w.typed(
+        target,
+        &key("headBranch"),
+        head_branch,
+        &current.head_branch,
+    );
+    let tip = FactField::ContributionTip;
+    w.typed(tip, &key("baseSha"), base_sha, &current.base_sha);
+    w.typed(
+        tip,
+        &key("forkRefBefore"),
+        fork_ref_before,
+        &current.fork_ref_before,
+    );
+    let head = FactField::ContributionHead;
+    w.typed(head, &key("headSha"), head_sha, &current.head_sha);
+    w.typed(head, &key("headTree"), head_tree, &current.head_tree);
+    let prose = FactField::ContributionProse;
+    w.typed(prose, &key("title"), title, &current.title);
+    w.typed(
+        prose,
+        &key("titleSha256"),
+        title_sha256,
+        &current.title_sha256,
+    );
+    w.typed(prose, &key("draft"), draft, &current.draft);
+    w.typed(prose, &key("authorship"), authorship, &current.authorship);
+    w.typed(
+        FactField::ContributionAccount,
+        &key("githubAccountId"),
+        github_account_id,
+        &current.github_account_id,
+    );
+    w.typed(
+        FactField::ContributionNotice,
+        &key("githubLogin"),
+        github_login,
+        &current.github_login,
+    );
+    let evidence = FactField::ContributionEvidence;
+    w.typed(
+        evidence,
+        &key("reviewVerdictUri"),
+        review_verdict_uri,
+        &current.review_verdict_uri,
+    );
+    w.typed(
+        evidence,
+        &key("checkObservations"),
+        check_observations,
+        &current.check_observations,
+    );
+}
+
 fn contribution_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (from, to) = (object(shown), object(current));
     for key in keys(&from, &to) {
@@ -694,6 +810,12 @@ fn contribution_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
             "upstream" => FactField::ContributionUpstream,
             "notes" | "credential" | "grandfathered" => FactField::ContributionNotice,
             "review" => FactField::ContributionReview,
+            "refs" | "forkRef" | "upstreamMoved" => FactField::ContributionUpstream,
+            "diff" | "provenance" => FactField::ContributionCommits,
+            "declaredChecks" | "compliance" | "account" | "requestedBy" => {
+                FactField::ContributionNotice
+            }
+            "title" | "draft" | "finalBody" | "segments" | "fields" => FactField::ContributionProse,
             "checks" => {
                 checks(w, a, b);
                 continue;
@@ -1704,6 +1826,9 @@ mod tests {
             | ContributionUpstream
             | ContributionNotice
             | ContributionReview
+            | ContributionProse
+            | ContributionAccount
+            | ContributionEvidence
             | ThreadAct
             | GrantAct
             | BucketAct
@@ -1768,6 +1893,7 @@ mod tests {
         let act = act();
         ActorFacts {
             upstream_contribution: None,
+            upstream_contribution_open: None,
             document: json!({
                 "executor": {"name": name, "os": "macos", "executorId": act.executor_id, "deviceId": act.device_id, "credentialFloor": floor},
                 "commit": {"id": act.commit, "branch": act.branch, "diffUri": "x/diff"},
@@ -1813,6 +1939,7 @@ mod tests {
     fn slot(import: Option<&str>) -> ActorFacts {
         ActorFacts {
             upstream_contribution: None,
+            upstream_contribution_open: None,
             document: json!({
                 "current": null, "mcp": null, "nextGeneration": 1, "replace": false,
                 "spec": {"consumer": {"kind": "mcp_server", "server": "linear"},
@@ -1834,6 +1961,7 @@ mod tests {
     fn a_newer_review_of_the_same_head_is_printed_not_material() {
         let update = |version: i64| ActorFacts {
             upstream_contribution: None,
+            upstream_contribution_open: None,
             document: json!({
                 "act": "update",
                 "review": {"verdictUri": "cairn://p/x/1/1/review/verdict", "version": version,
@@ -1937,6 +2065,7 @@ mod tests {
     fn drain(generation: u64, revision: u64, owners: Value) -> ActorFacts {
         ActorFacts {
             upstream_contribution: None,
+            upstream_contribution_open: None,
             document: json!({"executor": {"uri": "cairn://executors/a", "id": "id", "drainKey": "k"}, "machineRevision": revision, "owners": owners}),
             running_version: None,
             main_commit: None,
@@ -1976,6 +2105,7 @@ mod tests {
     fn rebuild(candidate: &str, checks: Value, observed: i64) -> ActorFacts {
         ActorFacts {
             upstream_contribution: None,
+            upstream_contribution_open: None,
             document: json!({"observedAt": observed, "candidate": {"branch": "main", "commit": candidate}, "checks": checks}),
             running_version: Some("0.1.0".into()),
             main_commit: Some(candidate.into()),

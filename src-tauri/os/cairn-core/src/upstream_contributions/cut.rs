@@ -793,33 +793,342 @@ pub enum OpenFiling {
     Unavailable { reason: String },
 }
 
-/// The sentence [`file_open`] answers while the `open` act does not exist.
-pub const OPEN_UNAVAILABLE: &str = "Cairn cannot file this contribution yet: the \
-`upstream_contribution` request's `open` act is not built (cairn/8590). The branch stays in \
-Cairn's store and nothing was pushed.";
+pub fn fork_branch_name(prefix: Option<&str>, number: i64, title: &str) -> String {
+    let mut slug = String::new();
+    for word in title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        if slug.len() + word.len() + 1 > 40 {
+            break;
+        }
+        if !slug.is_empty() {
+            slug.push('-');
+        }
+        slug.push_str(&word.to_ascii_lowercase());
+    }
+    let prefix = prefix.filter(|p| !p.trim().is_empty()).unwrap_or("cairn/");
+    if slug.is_empty() {
+        format!("{prefix}{number}")
+    } else {
+        format!("{prefix}{number}-{slug}")
+    }
+}
+
+async fn opened_for_execution(db: &LocalDb, execution_id: &str) -> Result<Option<String>, String> {
+    db.query_opt(
+        "SELECT u.upstream_full_name || '#' || u.pr_number
+           FROM upstream_contribution_acts a
+           JOIN upstream_contributions u ON u.id = a.contribution_id
+          WHERE a.execution_id = ?1 AND a.act = 'open' AND a.outcome = 'done'
+          LIMIT 1",
+        (execution_id.to_string(),),
+        |row| {
+            use cairn_core_base::storage::RowExt as _;
+            row.text(0)
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
 
 /// File the `upstream_contribution` request's `open` act for a verified cut
 /// head: the one seam between the PR step and the contribution request.
 ///
-/// Whoever fills it (cairn/8590) owes four things. It files
-/// `ContributionAct::Open` from `cut`, with no pull-request number and the
-/// title and body as the request's agent-written parts. It decides how the
-/// head reaches origin; the PR step pushes nothing, and stewardship's
-/// precedent is a push the operator accepts. It gates the act's acceptance on
-/// the review's approval of `cut.head`, as the `update` act does through
-/// `review_verdicts::require_approval`. And once a head has been pushed for an
-/// open contribution, the branch is published: from then on it must refuse
-/// replay as a stewarding branch does (`contribution_branch::refuse_replay`),
-/// where today a cut branch catches up by replay because nothing of it has
-/// left the store. Making that switch is cairn/8590's.
 pub async fn file_open(
-    _orch: &Orchestrator,
-    _db: &LocalDb,
-    _cut: &CutHead,
+    orch: &Orchestrator,
+    db: &LocalDb,
+    cut: &CutHead,
 ) -> Result<OpenFiling, String> {
-    Ok(OpenFiling::Unavailable {
-        reason: OPEN_UNAVAILABLE.to_string(),
+    use crate::models::contribution_filing::{
+        self as stored, ContributionFiling, OpenSource, OpenTarget,
+    };
+    let unavailable = |reason: String| Ok(OpenFiling::Unavailable { reason });
+    if let Some(pr) = opened_for_execution(db, &cut.execution_id).await? {
+        return unavailable(format!(
+            "This cut already opened {pr}; later commits reach it through the `update` act, never a \
+             second pull request. Nothing was filed."
+        ));
+    }
+    let project = cairn_core_base::projects::crud::get_db(db, &cut.project_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("project {} no longer exists", cut.project_id))?;
+    let checkout = PathBuf::from(&project.repo_path);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &checkout);
+    if let Err(why) = crate::execution::review_verdicts::require_approval(
+        db,
+        &store,
+        &cut.execution_id,
+        &cut.project_id,
+        &cut.branch,
+        &cut.head,
+    )
+    .await
+    {
+        return unavailable(format!(
+            "{why} The contribution request is filed once the latest review approves this head; \
+             nothing was pushed."
+        ));
+    }
+    let read = checkout.clone();
+    let origin = tokio::task::spawn_blocking(move || {
+        crate::github::cli::OriginRepo::of_checkout(&read).map(|origin| origin.full_name())
     })
+    .await
+    .map_err(|error| format!("the origin lookup failed: {error}"))??;
+    let issue = match cut.issue_id.as_deref() {
+        Some(issue) => db
+            .query_opt(
+                "SELECT number, title FROM issues WHERE id = ?1",
+                (issue.to_string(),),
+                |row| {
+                    use cairn_core_base::storage::RowExt as _;
+                    Ok((row.i64(0)?, row.text(1)?))
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?,
+        None => None,
+    };
+    let Some((number, issue_title)) = issue else {
+        return unavailable("A cut's pull request is named for its issue, and this job has none. Nothing was filed.".into());
+    };
+    let policy = crate::operator_requests::upstream_contribution::open::policy(
+        orch,
+        db,
+        &cut.project_id,
+        &store,
+    )
+    .await
+    .unwrap_or_default()
+    .unwrap_or_default();
+    let head_branch = fork_branch_name(
+        policy.commits.branch_prefix.as_deref(),
+        number,
+        &issue_title,
+    );
+    let mut sources: Vec<OpenSource> = Vec::new();
+    for source in cut.provenance.iter().flat_map(|commit| &commit.sources) {
+        if !sources.iter().any(|s| s.fork_commit == source.commit) {
+            sources.push(OpenSource {
+                fork_commit: source.commit.clone(),
+                issue_id: Some(source.issue_id.clone()),
+            });
+        }
+    }
+    let landings: Vec<String> = cut
+        .provenance
+        .iter()
+        .flat_map(|commit| &commit.sources)
+        .map(|source| source.issue_ref.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let filing = ContributionFiling {
+        act: cairn_common::requests::ContributionAct::Open,
+        project_id: cut.project_id.clone(),
+        execution_id: cut.execution_id.clone(),
+        contribution: None,
+        branch: Some(cut.branch.clone()),
+        open: Some(OpenTarget {
+            job_id: cut.job_id.clone(),
+            issue_id: cut.issue_id.clone(),
+            upstream_full_name: cut.upstream_repository.clone(),
+            base_ref: cut.upstream_branch.clone(),
+            cut_upstream_tip: cut.upstream_tip.clone(),
+            origin_repository: origin.clone(),
+            head_branch: head_branch.clone(),
+            sources,
+        }),
+    };
+    let Some(run_id) = cairn_core_base::jobs::queries::latest_run_id_for_job(db, &cut.job_id).await
+    else {
+        return unavailable(
+            "The cut's builder job has no run to file the request for. Nothing was filed.".into(),
+        );
+    };
+    let filer = cairn_common::protocol::CallbackRequest {
+        run_id: Some(run_id),
+        tool: "write".into(),
+        payload: serde_json::json!({}),
+        ..Default::default()
+    };
+    let owner = origin.split('/').next().unwrap_or(&origin).to_string();
+    let input = cairn_common::requests::FileOperatorRequest {
+        kind: cairn_common::requests::RequestKind::UpstreamContribution,
+        target: None,
+        act: Some(cairn_common::requests::ContributionAct::Open),
+        rationale: format!(
+            "Open a pull request on {} into `{}` from `{owner}:{head_branch}`, porting {}. Write \
+             the fields the project reserves for you on the card; one acceptance then pushes the \
+             branch to the fork and opens the pull request.",
+            cut.upstream_repository,
+            cut.upstream_branch,
+            landings.join(", ")
+        ),
+        waiting: vec![],
+        requirements: Default::default(),
+    };
+    let encoded = stored::encode(&filing)?;
+    let filed = match crate::operator_requests::file_frozen(
+        orch,
+        crate::operator_requests::Filer::Run(&filer),
+        input,
+        encoded,
+    )
+    .await
+    {
+        Ok(filed) => filed,
+        Err(why) => return unavailable(format!("{why}; nothing was pushed.")),
+    };
+    let scrub = |mut text: String| {
+        crate::security::Sanitizer::exact().text_in_place(&mut text);
+        text
+    };
+    let canonical = filed
+        .request
+        .member_request_ids
+        .first()
+        .cloned()
+        .unwrap_or_else(|| filed.request.id.clone());
+    cairn_db::storage::upstream_contribution_open::record_draft(
+        &orch.db.local,
+        &cairn_db::storage::upstream_contribution_open::Draft {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: canonical,
+            contribution_id: filed.contribution_id.clone(),
+            title: scrub(cut.title.clone()),
+            body: scrub(cut.body.clone().unwrap_or_default()),
+            created_at: chrono::Utc::now().timestamp(),
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Err(error) = crate::operator_requests::refresh_facts(orch, &filed.request.id).await {
+        log::debug!(
+            "open {}: facts after the draft not republished: {error}",
+            filed.request.id
+        );
+    }
+    Ok(OpenFiling::Filed {
+        request: filed.request.uri,
+    })
+}
+
+pub async fn rearm_contribution_step(
+    orch: &Orchestrator,
+    execution_id: &str,
+) -> Result<(), String> {
+    use cairn_workflow::pr_publish_attempts::ContributionRearm;
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
+    if execution_cut(&db, execution_id).await?.is_none() {
+        return Ok(());
+    }
+    let step = db
+        .query_opt(
+            "SELECT a.id, a.output, COALESCE(j.branch, ''), a.project_id
+               FROM action_runs a JOIN jobs j ON j.id = a.parent_job_id
+              WHERE a.execution_id = ?1 AND a.action_config_id = 'builtin:pr'
+                AND a.status = 'blocked'
+              ORDER BY a.rowid DESC LIMIT 1",
+            (execution_id.to_string(),),
+            |row| {
+                use cairn_core_base::storage::RowExt as _;
+                Ok((row.text(0)?, row.opt_text(1)?, row.text(2)?, row.text(3)?))
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((action_run, output, branch, project_id)) = step else {
+        return Ok(());
+    };
+    let Some((state, _)) = recorded_step(output.as_deref()) else {
+        return Ok(());
+    };
+    let cause = match state.as_str() {
+        "unavailable" => ContributionRearm::Unavailable,
+        "filed" => ContributionRearm::RequestEnded,
+        _ => return Ok(()),
+    };
+    let states = orch
+        .db
+        .local
+        .query_all(
+            "SELECT state FROM requests WHERE coalescing_key = ?1",
+            (format!("upstream_contribution:open:{execution_id}"),),
+            |row| {
+                use cairn_core_base::storage::RowExt as _;
+                row.text(0)
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if states
+        .iter()
+        .any(|state| matches!(state.as_str(), "open" | "accepted" | "acting" | "done"))
+        || (cause == ContributionRearm::RequestEnded && states.is_empty())
+    {
+        return Ok(());
+    }
+    let project = cairn_core_base::projects::crud::get_db(&db, &project_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("project {project_id} no longer exists"))?;
+    let store =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
+    let (read_store, read_branch) = (store.clone(), branch.clone());
+    let head = tokio::task::spawn_blocking(move || {
+        cairn_vcs::local_bookmark_targets(&read_store, &read_branch)
+    })
+    .await
+    .map_err(|error| format!("the store read failed: {error}"))??;
+    let [head] = head.as_slice() else {
+        return Ok(());
+    };
+    if crate::execution::review_verdicts::require_approval(
+        &db,
+        &store,
+        execution_id,
+        &project_id,
+        &branch,
+        head,
+    )
+    .await
+    .is_err()
+    {
+        return Ok(());
+    }
+    cairn_workflow::pr_publish_attempts::rearm_contribution_pr_action(
+        &crate::workflow_host::runtime(orch),
+        &action_run,
+        cause,
+    )
+    .await
+    .map(drop)
+}
+
+pub async fn rearm_live_cuts(orch: &Orchestrator) {
+    let executions = orch
+        .db
+        .local
+        .query_all(
+            "SELECT DISTINCT a.execution_id FROM action_runs a
+              WHERE a.action_config_id = 'builtin:pr' AND a.status = 'blocked'
+                AND json_extract(a.output, '$.contribution.state') IN ('unavailable', 'filed')",
+            (),
+            |row| {
+                use cairn_core_base::storage::RowExt as _;
+                row.text(0)
+            },
+        )
+        .await
+        .unwrap_or_default();
+    for execution in executions {
+        if let Err(error) = rearm_contribution_step(orch, &execution).await {
+            log::warn!("Contribution step of {execution} not re-armed at startup: {error}");
+        }
+    }
 }
 
 /// What a cut job's PR step did: the action run's `contribution` output and
@@ -1162,13 +1471,24 @@ mod tests {
     fn the_step_output_names_its_state_and_request() {
         let step = ContributionStep {
             state: "unavailable",
-            detail: OPEN_UNAVAILABLE.into(),
+            detail: "no approval yet".into(),
             request: None,
         };
         assert_eq!(
             step.output(),
-            serde_json::json!({"contribution": {"state": "unavailable", "detail": OPEN_UNAVAILABLE}})
+            serde_json::json!({"contribution": {"state": "unavailable", "detail": "no approval yet"}})
         );
+    }
+
+    #[test]
+    fn the_fork_branch_names_its_issue_under_the_declared_prefix() {
+        assert_eq!(
+            fork_branch_name(None, 12, "Port the prefill cache (fast path)!"),
+            "cairn/12-port-the-prefill-cache-fast-path"
+        );
+        assert_eq!(fork_branch_name(Some("bg/"), 3, ""), "bg/3");
+        let long = fork_branch_name(None, 1, &"word ".repeat(30));
+        assert!(long.len() <= "cairn/1-".len() + 40, "{long}");
     }
 
     #[test]

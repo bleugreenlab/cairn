@@ -481,6 +481,7 @@ pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
     });
     ActorFacts {
         upstream_contribution: None,
+        upstream_contribution_open: None,
         document,
         running_version: Some(inputs.running_version),
         main_commit: Some(inputs.source.main_commit.clone()),

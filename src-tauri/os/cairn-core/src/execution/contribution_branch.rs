@@ -221,13 +221,29 @@ pub async fn set_merge_mode(
 
 /// Refuse a replay of a branch whose owner stewards a contribution: such a
 /// branch catches up only by merge, and with no merge mode in force it waits
-/// for the operator's adopt acceptance.
 pub async fn refuse_replay(db: &LocalDb, owner_job_id: &str, branch: &str) -> Result<(), String> {
-    match job_contribution(db, owner_job_id).await? {
-        Some(contribution) => Err(format!(
+    if let Some(contribution) = job_contribution(db, owner_job_id).await? {
+        return Err(format!(
             "`{branch}` stewards {} and is never replayed: it catches up only by merge, and no \
              merge mode is in force, so it is {AWAITING_ADOPTION}",
             contribution.display()
+        ));
+    }
+    let Some(execution_id) = job_execution(db, owner_job_id).await? else {
+        return Ok(());
+    };
+    let published =
+        cairn_db::storage::upstream_contribution_open::unreleased_fork_push(db, &execution_id)
+            .await
+            .map_err(|error| error.to_string())?;
+    match published {
+        Some(push) => Err(format!(
+            "`{branch}` is published: its open contribution request pushed {} to `{}` on {}, \
+             so it is never replayed. Add commits on top of it instead; it replays again only if \
+             that request ends without a pull request",
+            push.commit.get(..12).unwrap_or(&push.commit),
+            push.head_branch,
+            push.origin_repository
         )),
         None => Ok(()),
     }

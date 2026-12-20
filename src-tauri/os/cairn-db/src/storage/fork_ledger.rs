@@ -18,17 +18,29 @@ pub async fn record_sources(
     db.exclusive(move |conn| {
         let id = id.clone();
         let sources = sources.clone();
-        Box::pin(async move {
-            for source in sources {
-                conn.execute(
-                    "INSERT INTO upstream_contribution_sources (contribution_id, fork_commit, issue_id)
-                     VALUES (?1, ?2, ?3) ON CONFLICT(contribution_id, fork_commit) DO NOTHING",
-                    params![id.clone(), source.fork_commit.to_ascii_lowercase(), source.issue_id],
-                ).await?;
-            }
-            Ok(())
-        })
-    }).await
+        Box::pin(async move { record_sources_conn(conn, &id, &sources).await })
+    })
+    .await
+}
+
+pub(crate) async fn record_sources_conn(
+    conn: &super::TrackedConnection,
+    contribution_id: &str,
+    sources: &[Source],
+) -> DbResult<()> {
+    for source in sources {
+        conn.execute(
+            "INSERT INTO upstream_contribution_sources (contribution_id, fork_commit, issue_id)
+             VALUES (?1, ?2, ?3) ON CONFLICT(contribution_id, fork_commit) DO NOTHING",
+            params![
+                contribution_id.to_owned(),
+                source.fork_commit.to_ascii_lowercase(),
+                source.issue_id.clone()
+            ],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn source(row: &crate::turso::Row) -> DbResult<Source> {

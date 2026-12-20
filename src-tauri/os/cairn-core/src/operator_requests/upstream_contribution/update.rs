@@ -191,6 +191,7 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
             new_head: Some(new_head),
             prior_branch_head: None,
         }),
+        upstream_contribution_open: None,
     })
 }
 
@@ -380,7 +381,7 @@ fn clean_merge_tree(checkout: &Path, ours: &str, theirs: &str) -> Result<String,
     Ok(tree)
 }
 
-fn diff(
+pub(super) fn diff(
     checkout: &Path,
     project_key: &str,
     from: &str,
@@ -493,7 +494,11 @@ pub(crate) fn unbound_identifiers(
     found
 }
 
-async fn checks_at(db: &cairn_core_base::storage::LocalDb, project_id: &str, head: &str) -> Value {
+pub(super) async fn checks_at(
+    db: &cairn_core_base::storage::LocalDb,
+    project_id: &str,
+    head: &str,
+) -> Value {
     let rows = db
         .query_all(
             "SELECT a.check_name, COALESCE(o.verdict_platform, ''), o.verdict

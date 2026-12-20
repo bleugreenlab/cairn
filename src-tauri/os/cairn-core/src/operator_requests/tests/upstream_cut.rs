@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::upstream_contributions::cut::{self, CutSourceRef, OPEN_UNAVAILABLE};
+use crate::upstream_contributions::cut::{self, CutSourceRef};
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 
 const BRANCH: &str = "agent/project-1-builder-1";
@@ -365,11 +365,12 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         &format!("Port the fix\n\n{}", cut::fork_commit_trailer(second)),
     );
     let output = run_pr_node().await.unwrap();
-    assert_eq!(
-        output,
-        Some(serde_json::json!({
-            "contribution": {"state": "unavailable", "detail": OPEN_UNAVAILABLE}
-        }))
+    let (state, detail) =
+        cut::recorded_step(output.as_ref().map(|o| o.to_string()).as_deref()).unwrap();
+    assert_eq!(state, "unavailable");
+    assert!(
+        detail.contains("once the latest review approves"),
+        "{detail}"
     );
     crate::execution::actions::complete_action_run(&fx.orch, "ar-cut", &pr_node, output)
         .await
@@ -389,7 +390,7 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
             .unwrap();
     assert_eq!(
         (attempt.outcome.as_deref(), attempt.detail.as_deref()),
-        (Some("contribution"), Some(OPEN_UNAVAILABLE))
+        (Some("contribution"), Some(detail.as_str()))
     );
     let retry = cairn_workflow::pr_publish_attempts::validate_pr_publish_retry(
         &crate::workflow_host::runtime(&fx.orch),

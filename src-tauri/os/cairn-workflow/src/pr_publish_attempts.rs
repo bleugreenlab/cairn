@@ -321,6 +321,104 @@ pub fn rearm_failed_pr_actions(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContributionRearm {
+    Unavailable,
+    RequestEnded,
+}
+
+impl ContributionRearm {
+    fn recorded_state(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::RequestEnded => "filed",
+        }
+    }
+}
+
+fn recorded_contribution_state(output: Option<&str>) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(output?).ok()?;
+    Some(
+        value
+            .get("contribution")?
+            .get("state")?
+            .as_str()?
+            .to_string(),
+    )
+}
+
+pub async fn rearm_contribution_pr_action(
+    runtime: &WorkflowRuntime,
+    id: &str,
+    cause: ContributionRearm,
+) -> Result<Option<RearmedPrAction>, String> {
+    let db = runtime.database(WorkflowOwner::ActionRun(id))?;
+    let (execution, node, status, kind) = action_fields(&db, id).await?;
+    if kind != "builtin:pr" || status != "blocked" {
+        return Ok(None);
+    }
+    let last = latest_publish_attempt(&db, id).await?;
+    if last.as_ref().and_then(|a| a.outcome.as_deref()) != Some("contribution") {
+        return Ok(None);
+    }
+    let output = db
+        .query_opt(
+            "SELECT output FROM action_runs WHERE id=?1",
+            (id.to_owned(),),
+            |r| r.opt_text(0),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .flatten();
+    if recorded_contribution_state(output.as_deref()).as_deref() != Some(cause.recorded_state()) {
+        return Ok(None);
+    }
+    let attempt = new_attempt(id, None, last.as_ref(), true);
+    let dispatch = RearmedPrAction {
+        action_run_id: id.into(),
+        execution_id: execution.clone(),
+        node_id: node,
+        attempt_id: attempt.id.clone(),
+        created_at_millis: chrono::Utc::now().timestamp_millis(),
+    };
+    persist_dispatch(runtime, &dispatch).await?;
+    let claimed = db.write(|conn| {
+        let (id, execution, attempt, expected) = (id.to_owned(),execution.clone(),attempt.clone(),last.as_ref().map(|a| a.id.clone()));
+        Box::pin(async move {
+            if !is_live_conn(conn,&execution).await? { return Ok(false); }
+            let affected = conn.execute(
+                "UPDATE action_runs SET status='pending',error_message=NULL,completed_at=NULL,output=NULL,started_at=?2
+                 WHERE id=?1 AND status='blocked' AND action_config_id='builtin:pr'
+                 AND COALESCE((SELECT id FROM pr_publish_attempts WHERE action_run_id=?1 ORDER BY cycle DESC,attempt DESC LIMIT 1),'')=COALESCE(?3,'')",
+                params![id.as_str(),attempt.started_at,expected.as_deref()],
+            ).await?;
+            if affected == 0 { return Ok(false); }
+            insert_attempt(conn,&attempt).await?;
+            Ok(true)
+        })
+    }).await;
+    let claimed = match claimed {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            finish_dispatch_intent(runtime, &dispatch.attempt_id).await?;
+            return Err(error.to_string());
+        }
+    };
+    if !claimed {
+        finish_dispatch_intent(runtime, &dispatch.attempt_id).await?;
+        return Ok(None);
+    }
+    if let Err(error) = crate::advancement::recompute_execution_jobs(runtime, &execution) {
+        log::warn!("Could not refresh execution projection after contribution re-arm: {error}");
+    }
+    let change = cairn_db::changes::action_run_db_change_for_id(&db, id, "update").await;
+    let _ = runtime.emitter.emit("db-change", change);
+    if let Some(tx) = &runtime.effect_tx {
+        let _ = tx.send(dispatch.effect());
+    }
+    Ok(Some(dispatch))
+}
+
 pub async fn retry_pr_publish(runtime: &WorkflowRuntime, id: &str) -> Result<(), String> {
     let dispatch = rearm(runtime, id, true)
         .await?
@@ -480,5 +578,21 @@ mod tests {
             5
         ));
         assert!(!is_pr_publish_retry_eligible(None, Some("old"), 1, 5));
+    }
+
+    #[test]
+    fn a_rearm_cause_matches_only_its_recorded_state() {
+        let unavailable = r#"{"contribution":{"state":"unavailable","detail":"no approval"}}"#;
+        let filed = r#"{"contribution":{"state":"filed","request":"cairn://p/x/requests/1"}}"#;
+        assert_eq!(
+            recorded_contribution_state(Some(unavailable)).as_deref(),
+            Some(ContributionRearm::Unavailable.recorded_state())
+        );
+        assert_eq!(
+            recorded_contribution_state(Some(filed)).as_deref(),
+            Some(ContributionRearm::RequestEnded.recorded_state())
+        );
+        assert_eq!(recorded_contribution_state(Some(r#"{"pr_url":"u"}"#)), None);
+        assert_eq!(recorded_contribution_state(None), None);
     }
 }

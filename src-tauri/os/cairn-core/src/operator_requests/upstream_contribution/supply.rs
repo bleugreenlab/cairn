@@ -1,0 +1,262 @@
+use cairn_common::identity::{AppearanceSnapshot, AppearanceTransport, PrincipalRef};
+use cairn_common::requests::{ContributionAct, OperatorRequest, RequestKind, RequestState};
+use cairn_db::storage::upstream_contribution_open::SuppliedField;
+use serde::Deserialize;
+
+use crate::orchestrator::Orchestrator;
+use crate::security::Sanitizer;
+
+pub const CARD_ONLY: &str = "operator-written fields are set only on the card in the desktop app";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FieldInput {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SupplyInput {
+    pub request_id: String,
+    pub revision: i64,
+    pub facts_version: i64,
+    #[serde(default)]
+    pub fields: Vec<FieldInput>,
+}
+
+fn refuse_supplier(
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<(), String> {
+    crate::operator_requests::validate_operator(principal, appearance)?;
+    let desktop = appearance.evidence().transport == AppearanceTransport::AuthenticatedDesktop;
+    let verified = appearance.evidence().verification.status()
+        == cairn_common::identity::VerificationStatus::Verified;
+    let operator = matches!(
+        principal,
+        PrincipalRef::Human { .. } | PrincipalRef::Machine { .. }
+    );
+    if !operator || !desktop || !verified || !appearance.delegation().is_empty() {
+        return Err(format!("{CARD_ONLY}; nothing was saved"));
+    }
+    Ok(())
+}
+
+pub async fn supply_fields(
+    orch: &Orchestrator,
+    input: SupplyInput,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<OperatorRequest, String> {
+    refuse_supplier(principal, appearance)?;
+    let request = cairn_db::storage::requests::get_request(&orch.db.local, &input.request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("request {} does not exist", input.request_id))?;
+    if request.kind != RequestKind::UpstreamContribution || request.state != RequestState::Open {
+        return Err("only an open pull request card takes operator-written fields".into());
+    }
+    let filing = crate::models::contribution_filing::decode(request.target.as_deref())?;
+    if filing.act != ContributionAct::Open {
+        return Err("only an open pull request card takes operator-written fields".into());
+    }
+    if request.revision != input.revision
+        || request.facts.as_ref().map(|facts| facts.version) != Some(input.facts_version)
+    {
+        return Err(
+            "This card changed since it was shown; nothing was saved. Review it and save again"
+                .into(),
+        );
+    }
+    let (repo, db) = super::open::project_repo(orch, &filing).await?;
+    let policy = super::open::settings(orch, &db, &filing, &repo)
+        .await?
+        .unwrap_or_default();
+    let mut fields = Vec::with_capacity(input.fields.len());
+    for field in input.fields {
+        let declared = policy
+            .human_fields
+            .iter()
+            .find(|declared| declared.name == field.name)
+            .ok_or_else(|| {
+                format!(
+                    "`{}` is not a field this project's contribution block declares; nothing was saved",
+                    field.name
+                )
+            })?;
+        let mut scrubbed = field.text.clone();
+        Sanitizer::exact().text_in_place(&mut scrubbed);
+        if scrubbed != field.text {
+            return Err(format!(
+                "`{}` holds text that looks like a secret, which a pull request must never carry; \
+                 nothing was saved",
+                field.name
+            ));
+        }
+        if field.text.trim().is_empty() && declared.required {
+            return Err(format!(
+                "`{}` is required and cannot be emptied; nothing was saved",
+                field.name
+            ));
+        }
+        fields.push(SuppliedField {
+            sha256: crate::upstream_contributions::render::sha256_hex(&field.text),
+            name: field.name,
+            text: field.text,
+        });
+    }
+    if fields.is_empty() {
+        return Err("no field was named; nothing was saved".into());
+    }
+    cairn_db::storage::requests::supply_contribution_fields(
+        &orch.db.local,
+        &cairn_db::storage::requests::ContributionFieldSupply {
+            request_id: input.request_id.clone(),
+            revision: input.revision,
+            facts_version: input.facts_version,
+            operator: principal.clone(),
+            appearance: appearance.clone(),
+            fields,
+            now: chrono::Utc::now().timestamp(),
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    super::super::delivery::kick();
+    super::super::refresh_facts(orch, &input.request_id).await?;
+    cairn_db::storage::requests::get_request(&orch.db.local, &input.request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "the request disappeared".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, CredentialRef, DelegationHop, VerificationMethod,
+        VerificationRecord, VerificationStatus, VerificationStrength,
+        DEVICE_OWNER_AUTHENTICATION_ISSUER,
+    };
+
+    fn machine() -> PrincipalRef {
+        PrincipalRef::Machine {
+            device_id: "test-device".into(),
+        }
+    }
+
+    fn evidence(transport: AppearanceTransport, verified: bool) -> AppearanceEvidence {
+        let verification = if verified {
+            VerificationRecord::new(
+                VerificationMethod::DeviceOwnerAuthentication,
+                VerificationStatus::Verified,
+                Some(DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
+                None,
+                None,
+                Some(CredentialRef::new("desktop_operator_credential").unwrap()),
+                VerificationStrength::new("device_owner_authentication").unwrap(),
+                1,
+                Vec::new(),
+            )
+        } else {
+            VerificationRecord::new(
+                VerificationMethod::DesktopCredential,
+                VerificationStatus::None,
+                None,
+                None,
+                None,
+                None,
+                VerificationStrength::new("none").unwrap(),
+                1,
+                Vec::new(),
+            )
+        }
+        .unwrap();
+        AppearanceEvidence::new(
+            transport,
+            Address::Desktop {
+                device_id: "test-device".into(),
+            },
+            verification,
+            1,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn appearing(principal: &PrincipalRef, evidence: AppearanceEvidence) -> AppearanceSnapshot {
+        AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap()
+    }
+
+    #[test]
+    fn only_the_verified_undelegated_desktop_operator_supplies_fields() {
+        let desktop = evidence(AppearanceTransport::AuthenticatedDesktop, true);
+        assert!(refuse_supplier(&machine(), &appearing(&machine(), desktop.clone())).is_ok());
+
+        let human = PrincipalRef::Human {
+            issuer: "https://cairn.computer".into(),
+            subject: "owner".into(),
+            organization: Some("org".into()),
+        };
+        let external = PrincipalRef::External {
+            provider: "github".into(),
+            namespace: "user".into(),
+            id: "42".into(),
+        };
+        let delegated = AppearanceSnapshot::new(
+            machine(),
+            desktop.clone(),
+            vec![DelegationHop {
+                acting: machine(),
+                represented: human.clone(),
+                evidence: desktop.clone(),
+                asserted_by: machine(),
+                asserted_at: 1,
+            }],
+            Some(human.clone()),
+        )
+        .unwrap();
+        let refused = [
+            (
+                "an external principal",
+                external.clone(),
+                appearing(&external, desktop.clone()),
+            ),
+            ("a delegated appearance", machine(), delegated),
+            (
+                "an unverified machine",
+                machine(),
+                appearing(
+                    &machine(),
+                    evidence(AppearanceTransport::AuthenticatedDesktop, false),
+                ),
+            ),
+            (
+                "a runner session's machine",
+                machine(),
+                appearing(&machine(), evidence(AppearanceTransport::LocalInvoke, true)),
+            ),
+            (
+                "a signed-in owner over the operator API",
+                human.clone(),
+                appearing(
+                    &human,
+                    evidence(AppearanceTransport::AuthenticatedOperator, true),
+                ),
+            ),
+            (
+                "a remote intent",
+                human.clone(),
+                appearing(&human, evidence(AppearanceTransport::RemoteIntent, true)),
+            ),
+        ];
+        for (case, principal, appearance) in refused {
+            let why = refuse_supplier(&principal, &appearance).unwrap_err();
+            assert!(
+                why.contains("card") || why.contains("operator attribution"),
+                "{case}: {why}"
+            );
+        }
+    }
+}

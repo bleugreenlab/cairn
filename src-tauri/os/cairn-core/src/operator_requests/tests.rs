@@ -40,6 +40,7 @@ impl TestConsumer {
             kind,
             facts: Mutex::new(ActorFacts {
                 upstream_contribution: None,
+                upstream_contribution_open: None,
                 document: json!({"source":"test-only physical evidence"}),
                 running_version: Some("1.2.3".into()),
                 main_commit: Some(commit('b')),
@@ -3473,6 +3474,7 @@ mod fenced_command_acceptance {
         let consumer = register(orch, RequestKind::FencedCommand);
         *consumer.facts.lock().unwrap() = ActorFacts {
             upstream_contribution: None,
+            upstream_contribution_open: None,
             document: json!({"source":"test-only physical evidence"}),
             running_version: None,
             main_commit: None,
@@ -4850,6 +4852,7 @@ mod restart_carry {
     pub(super) fn remeasured(consumer: &TestConsumer, scratch: Option<&str>) {
         *consumer.facts.lock().unwrap() = ActorFacts {
             upstream_contribution: None,
+            upstream_contribution_open: None,
             document: json!({"source":"test-only physical evidence"}),
             running_version: None,
             main_commit: None,
@@ -11111,6 +11114,7 @@ mod security_key_acceptance {
                 acceptance.target.as_deref(),
                 Some(fenced),
                 None,
+                None,
             )));
             assert_eq!(fenced.scratch_head.as_deref(), Some("h2"));
             for field in [FactField::ConnectionGeneration, FactField::ScratchHead] {
@@ -11782,6 +11786,8 @@ async fn only_an_operator_origin_files_and_only_an_adopt() {
 
 #[cfg(unix)]
 mod queued_raw_act_resolution;
+#[cfg(unix)]
+mod upstream_contribution_open;
 #[cfg(unix)]
 mod upstream_contribution_stewardship;
 #[cfg(unix)]

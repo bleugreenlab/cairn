@@ -787,6 +787,7 @@ impl RequestConsumer for CreateThreadConsumer {
             drain: None,
             fenced_command: None,
             upstream_contribution: None,
+            upstream_contribution_open: None,
         })
     }
 

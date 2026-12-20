@@ -1244,7 +1244,7 @@ pub async fn file_operator_adopt(
         && round.as_ref().is_some_and(|filing| {
             input.coalescing_key.as_deref()
                 == Some(contribution_filing::coalescing_key(filing).as_str())
-                && input.target_identity == filing.contribution.contribution_id
+                && input.target_identity == contribution_filing::target_identity(filing)
                 && c.normalized_target.get("act") == Some(&json!("adopt"))
                 && c.normalized_target.get("executionId") == Some(&json!(filing.execution_id))
         })
@@ -1382,12 +1382,16 @@ async fn operator_adopt_lineage(
     round: &cairn_domain::contribution_filing::ContributionFiling,
 ) -> DbResult<()> {
     let c = &input.contribution;
+    let contribution = round
+        .contribution
+        .as_ref()
+        .ok_or_else(|| error("an operator's adopt names the pull request it adopts"))?;
     let issue = text(
         conn,
         "SELECT claim_issue_id FROM upstream_contributions \
           WHERE id=?1 AND project_id=?2 AND claim_execution_id=?3 AND claim_issue_id IS NOT NULL",
         params![
-            round.contribution.contribution_id.clone(),
+            contribution.contribution_id.clone(),
             round.project_id.clone(),
             round.execution_id.clone()
         ],
@@ -1954,6 +1958,197 @@ fn operator(actor: &PrincipalRef, appearance: &AppearanceSnapshot) -> DbResult<(
     }
     Ok(())
 }
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest;
+    super::security_key_ceremonies::lower_hex(&sha2::Sha256::digest(text.as_bytes()))
+}
+
+fn hex64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn commit_hex(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn validate_open_acceptance(a: &RequestAcceptance) -> DbResult<()> {
+    let o = a
+        .upstream_contribution_open
+        .as_ref()
+        .ok_or_else(|| error("missing upstream contribution open act"))?;
+    let filing = cairn_domain::contribution_filing::decode(a.target.as_deref())
+        .map_err(|why| error(format!("an open acceptance's filing is unreadable: {why}")))?;
+    let opens = filing.act == ContributionAct::Open
+        && filing.open.as_ref().is_some_and(|target| {
+            target.upstream_full_name == o.upstream_full_name
+                && target.base_ref == o.base_ref
+                && target.origin_repository == o.origin_repository
+                && target.head_branch == o.head_branch
+        });
+    let segments_named = !o.authorship.segments.is_empty()
+        && o.authorship
+            .segments
+            .iter()
+            .all(|segment| hex64(&segment.sha256));
+    if !opens
+        || !nonblank(&a.target_identity)
+        || [
+            &o.upstream_full_name,
+            &o.base_ref,
+            &o.origin_repository,
+            &o.head_branch,
+            &o.title,
+            &o.github_login,
+            &o.review_verdict_uri,
+        ]
+        .iter()
+        .any(|s| !nonblank(s))
+        || o.head_branch.starts_with("refs/")
+        || o.origin_repository
+            .eq_ignore_ascii_case(&o.upstream_full_name)
+        || ![&o.base_sha, &o.head_sha, &o.head_tree]
+            .iter()
+            .all(|sha| commit_hex(sha))
+        || o.fork_ref_before
+            .as_deref()
+            .is_some_and(|sha| !commit_hex(sha))
+        || o.title_sha256 != sha256_hex(&o.title)
+        || !hex64(&o.authorship.body_sha256)
+        || !segments_named
+        || o.github_account_id <= 0
+        || a.drain.is_some()
+        || a.candidate_commit.is_some()
+        || a.fenced_command.is_some()
+    {
+        return Err(error(
+            "an upstream_contribution open acceptance requires its upstream, base, origin branch, head, title, body authorship and GitHub account, and nothing else",
+        ));
+    }
+    Ok(())
+}
+
+async fn check_open_authorship(
+    conn: &TrackedConnection,
+    request_id: &str,
+    open: &UpstreamContributionOpen,
+) -> DbResult<()> {
+    use super::upstream_contribution_open::{field_supplies_conn, newest_fields};
+    let current = newest_fields(&field_supplies_conn(conn, request_id).await?);
+    for segment in &open.authorship.segments {
+        let SegmentPart::Field { name, required } = &segment.part else {
+            continue;
+        };
+        let written = current
+            .get(name)
+            .filter(|field| !field.field.text.is_empty());
+        let stands = match (&segment.author, written) {
+            (Some(SegmentAuthor::Supply { event_id }), Some(field)) => {
+                *event_id == field.event_id
+                    && segment.sha256 == field.field.sha256
+                    && field.field.sha256 == sha256_hex(&field.field.text)
+            }
+            (None, None) => !required,
+            _ => false,
+        };
+        if !stands {
+            return Err(error(format!(
+                "the pull request field `{name}` is not the operator's newest saved text; save the fields and accept the card again"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct ContributionFieldSupply {
+    pub request_id: String,
+    pub revision: i64,
+    pub facts_version: i64,
+    pub operator: PrincipalRef,
+    pub appearance: AppearanceSnapshot,
+    pub fields: Vec<super::upstream_contribution_open::SuppliedField>,
+    pub now: i64,
+}
+
+pub async fn supply_contribution_fields(
+    db: &LocalDb,
+    supply: &ContributionFieldSupply,
+) -> DbResult<OperatorRequest> {
+    operator(&supply.operator, &supply.appearance)?;
+    if supply.appearance.evidence().transport != AppearanceTransport::AuthenticatedDesktop {
+        return Err(error(
+            "operator-written fields are saved only by the human operator on the desktop card",
+        ));
+    }
+    for field in &supply.fields {
+        if !nonblank(&field.name) || field.sha256 != sha256_hex(&field.text) {
+            return Err(error("a supplied field names itself and hashes its text"));
+        }
+    }
+    let supply = supply.clone();
+    db.exclusive(move |conn| {
+        let supply = supply.clone();
+        Box::pin(async move {
+            let r = get_conn(conn, &supply.request_id)
+                .await?
+                .ok_or_else(|| error("request not found"))?;
+            if r.state != RequestState::Open
+                || r.revision != supply.revision
+                || r.kind != RequestKind::UpstreamContribution
+            {
+                return Err(error("stale or non-open request card revision"));
+            }
+            if r.facts.as_ref().map(|f| f.version) != Some(supply.facts_version) {
+                return Err(error("stale displayed facts"));
+            }
+            let opens = cairn_domain::contribution_filing::decode(r.target.as_deref())
+                .is_ok_and(|filing| filing.act == ContributionAct::Open);
+            if !opens {
+                return Err(error("only an open card takes operator-written fields"));
+            }
+            let canonical = r
+                .member_request_ids
+                .first()
+                .cloned()
+                .ok_or_else(|| error("the card has no member request"))?;
+            let event = super::upstream_contribution_open::FieldSupply {
+                id: id(),
+                request_id: canonical,
+                produced_revision: supply.revision + 1,
+                operator_json: encode(&supply.operator)?,
+                appearance_json: encode(&supply.appearance)?,
+                verification_json: encode(&supply.appearance.evidence().verification)?,
+                fields: supply.fields.clone(),
+                created_at: supply.now,
+            };
+            super::upstream_contribution_open::insert_supply_conn(conn, &event).await?;
+            for m in &r.member_request_ids {
+                conn.execute(
+                    "UPDATE requests SET revision=revision+1,updated_at=?2 WHERE id=?1",
+                    params![m.clone(), supply.now],
+                )
+                .await?;
+            }
+            conn.execute(
+                "UPDATE request_cohorts SET revision=revision+1,updated_at=?2 WHERE id=?1",
+                params![r.cohort_id.clone(), supply.now],
+            )
+            .await?;
+            changed_many(conn, &r.member_request_ids, Told::Nobody, supply.now).await?;
+            get_conn(conn, &supply.request_id)
+                .await?
+                .ok_or_else(|| error("request missing"))
+        })
+    })
+    .await
+}
+
 fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
     operator(&a.operator, &a.appearance)?;
     if a.schema_version != 1
@@ -2002,12 +2197,17 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             "a fenced_command acceptance, and only one, carries its frozen act",
         ));
     }
-    if (a.kind == RequestKind::UpstreamContribution) != a.upstream_contribution.is_some() {
+    let contribution_acts = usize::from(a.upstream_contribution.is_some())
+        + usize::from(a.upstream_contribution_open.is_some());
+    if contribution_acts != usize::from(a.kind == RequestKind::UpstreamContribution) {
         return Err(error(
-            "an upstream_contribution acceptance, and only one, carries the act it binds",
+            "an upstream_contribution acceptance, and only one, carries exactly one act it binds",
         ));
     }
     match a.kind {
+        RequestKind::UpstreamContribution if a.upstream_contribution_open.is_some() => {
+            validate_open_acceptance(a)?;
+        }
         RequestKind::UpstreamContribution => {
             let c = a
                 .upstream_contribution
@@ -2708,6 +2908,9 @@ async fn accept_conn(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResul
     let f = r.facts.as_ref().ok_or_else(|| error("facts unavailable"))?;
     if f.version != a.facts_version || f.revision != a.revision {
         return Err(error("stale displayed facts"));
+    }
+    if let Some(open) = &a.upstream_contribution_open {
+        check_open_authorship(conn, first, open).await?;
     }
     let unresolved=text(conn,"SELECT a.id FROM request_attempts a JOIN request_cohorts c ON c.id=a.cohort_id WHERE (a.state IN ('accepted','acting') OR (a.state='failed' AND a.settled=0)) AND c.workspace_id=?1 AND (c.coalescing_key=?2 OR c.id=?3) LIMIT 1",params![a.workspace_id.clone(),r.coalescing_key.clone(),a.cohort_id.clone()]).await?;
     if unresolved.is_some() {
@@ -5119,6 +5322,7 @@ mod tests {
         let (operator, appearance) = proof();
         RequestAcceptance {
             upstream_contribution: None,
+            upstream_contribution_open: None,
             schema_version: 1,
             install_id: "test-install".into(),
             workspace_id: r.workspace_id,
@@ -5273,15 +5477,16 @@ mod tests {
                 act: ContributionAct::Adopt,
                 project_id: "p".into(),
                 execution_id: execution.into(),
-                contribution: cairn_domain::ContributionTarget {
+                contribution: Some(cairn_domain::ContributionTarget {
                     contribution_id: "c".into(),
                     upstream_full_name: "jundot/omlx".into(),
                     pr_number: 5780,
                     head_repository: "bleugreen/omlx".into(),
                     head_ref: "perf/x".into(),
                     base_ref: "main".into(),
-                },
+                }),
                 branch: None,
+                open: None,
             },
         )
         .unwrap();

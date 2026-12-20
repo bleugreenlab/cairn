@@ -22,10 +22,20 @@ const POLL_INTERVAL: Duration = Duration::from_secs(3 * 60);
 /// database and project in turn, so at most one comparison is in flight per
 /// project, and a pass that overruns delays the next instead of overlapping it.
 pub fn spawn_poller(orch: &Orchestrator) {
+    let boot = orch.clone();
+    cairn_common::task::spawn(async move { super::cut::rearm_live_cuts(&boot).await });
     let polls = orch.clone();
     every(POLL_INTERVAL, move || {
         let orch = polls.clone();
         async move {
+            // WHY: an `open` act a restart interrupted settles before anything
+            // polls, so a pull request it may have opened is never filed twice.
+            if let Err(error) =
+                crate::operator_requests::upstream_contribution::open::recover_interrupted(&orch)
+                    .await
+            {
+                log::warn!("Interrupted open acts not settled yet: {error}");
+            }
             let login = github::TickLogin::new();
             for db in orch.db.all_dbs().await {
                 match store::pollable(&db).await {
@@ -145,7 +155,7 @@ async fn observe_activity(
         .map_err(|e| e.to_string())
 }
 
-async fn reference_sources(
+pub(crate) async fn reference_sources(
     orch: &Orchestrator,
     db: &LocalDb,
     row: &store::ContributionRow,
