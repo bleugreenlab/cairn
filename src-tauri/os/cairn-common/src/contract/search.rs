@@ -43,7 +43,8 @@ macro_rules! search_description {
              would: an outside client's grant excludes thread_row (cairn/8011).\n\
              q= ranks lexically, two lines per hit (uri, kind, time, role, turn span, then an \
              excerpt), and adjacent turns of one conversation merge into one hit. Add &semantic to \
-             fuse in the meaning lane (about 1 s slower). Each q= search is kept: its reply names \
+             request the meaning lane (live benchmark: about 1.3 s total at p90 when it fell back \
+             because the turn index was unavailable). Each q= search is kept: its reply names \
              cairn://searches/N, which reads the same ranked addresses later, and its next page \
              continues that ranking rather than searching again.\n\
              authored=operator matches only verified operator words in chat, including attested \
@@ -135,7 +136,7 @@ macro_rules! search_projections {
             },
             ProjectionSpec {
                 key: "semantic",
-                values: "flag (bare or =true|false|1|0) with q=: also match by meaning; about 1 s slower",
+                values: "flag (bare or =true|false|1|0) with q=: also match by meaning; falls back to text if the meaning lane is unavailable",
             },
             ProjectionSpec {
                 key: "local",

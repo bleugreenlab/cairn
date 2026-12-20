@@ -686,16 +686,19 @@ fn print_blended(name: &str, set: &[EvalQuery], readings: &[Vec<(Option<usize>, 
             within(20)
         );
     }
+    println!("case ranks in ranking-table order (- = outside the scored page):");
     for (query, row) in set.iter().zip(readings) {
-        let (lexical, blended) = (row[0].0, row[1].0);
-        if lexical.is_some_and(|l| blended.is_none_or(|b| b > l)) {
-            println!(
-                "down {} -> {} :: {}",
-                lexical.map_or("-".into(), |r| r.to_string()),
-                blended.map_or("-".into(), |r| r.to_string()),
-                query.query.chars().take(90).collect::<String>()
-            );
-        }
+        let ranks = row
+            .iter()
+            .map(|(rank, _)| rank.map_or("-".into(), |r| r.to_string()))
+            .collect::<Vec<_>>()
+            .join("\t");
+        println!(
+            "{}\t{ranks}\t{}\t{}",
+            query.id.as_deref().unwrap_or("-"),
+            query.wanted.join(","),
+            query.query.replace(['\n', '\r', '\t'], " ")
+        );
     }
 }
 
