@@ -3070,9 +3070,36 @@ async fn wait_for(
                 format!("{name} exited{status} before it answered on port {port}."),
             ));
         }
-        if let Ok(response) = client.get(url.as_str()).send().await {
-            if response.status().is_success() {
-                return Ok(());
+        if let Ok(mut response) = client.get(url.as_str()).send().await {
+            let status = response.status();
+            if key == VITE_KEY {
+                if status.is_success() {
+                    return Ok(());
+                }
+            } else {
+                let mut bytes = Vec::new();
+                const MAX_BODY_BYTES: usize = 4096;
+                while let Ok(Some(chunk)) = response.chunk().await {
+                    if chunk.len() > MAX_BODY_BYTES - bytes.len() {
+                        bytes.clear();
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                if let Ok(health) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    match health["status"].as_str() {
+                        Some("ok" | "unregistered") if status.is_success() => return Ok(()),
+                        Some("db_error") => {
+                            let detail = health["detail"]
+                                .as_str()
+                                .unwrap_or("The runner did not report a cause.");
+                            return Err(cairn_failure(format!(
+                                "The preview runner failed to initialize its database (db_error): {detail}"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         if Instant::now() >= deadline {

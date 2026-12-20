@@ -57,6 +57,15 @@ impl FileContentStore {
         online(&self.root)
     }
 
+    pub(crate) fn contains_object(&self, hash: &str) -> Result<bool, ContentStoreError> {
+        let path = object_path(&self.root, hash)?;
+        match std::fs::metadata(&path) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io("checking archive object", &path, error)),
+        }
+    }
+
     fn warn_once(&self, hash: &str) {
         let first = self
             .warned

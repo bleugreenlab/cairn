@@ -1042,6 +1042,54 @@ async fn preview_readiness_exit_summary_uses_only_known_status() {
     }
 }
 
+async fn probe_preview_health(body: &'static str) -> Result<(), Failure> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = cairn_common::task::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let exits = Arc::new(StdMutex::new(Vec::new()));
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for(port, &exits, RUNNER_KEY, Attribution::Branch),
+    )
+    .await
+    .expect("readiness must resolve on this response");
+    server.await.unwrap();
+    result
+}
+
+#[tokio::test]
+async fn preview_readiness_accepts_http_200_unregistered() {
+    probe_preview_health(r#"{"status":"unregistered","registered":false}"#)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn preview_readiness_rejects_http_200_db_error() {
+    let failure = probe_preview_health(
+        r#"{"status":"db_error","detail":"Preview seed is missing history pack abc"}"#,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.attribution, Attribution::Cairn);
+    assert!(failure
+        .summary
+        .contains("Preview seed is missing history pack abc"));
+}
+
 #[test]
 fn multiline_diagnostic_splits_summary_and_details() {
     let failure = cairn_failure("checkout failed\r\nfirst detail\nlast detail");
