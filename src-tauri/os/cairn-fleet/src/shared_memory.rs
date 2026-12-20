@@ -296,13 +296,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         account_uid: u32,
         inventory: &cairn_common::executor_protocol::SharedMemoryCommitments,
     ) -> Result<(), &'static str> {
-        let mut placing = self.lock_placing();
-        let ledger = &mut placing.core.shared_memory;
-        if !ledger.tracks_executor(executor) {
-            return Ok(());
-        }
-        ledger.confirm_host_boot(executor, host_hash, boot_id, generation)?;
-        ledger.confirm_account_identity(executor, generation, account_uid)?;
         let present: Vec<_> = inventory.rows.iter().map(|row| row.key.clone()).collect();
         let identity = |a: &cairn_common::executor_protocol::SharedMemoryAcquisition| {
             crate::dispatcher::shared_room::AcquisitionIdentity {
@@ -323,6 +316,13 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             .flat_map(|row| row.acquisitions.iter())
             .map(identity)
             .collect();
+        let mut placing = self.lock_placing();
+        let ledger = &mut placing.core.shared_memory;
+        if !ledger.tracks_executor(executor) {
+            return Ok(());
+        }
+        ledger.confirm_host_boot(executor, host_hash, boot_id, generation)?;
+        ledger.confirm_account_identity(executor, generation, account_uid)?;
         ledger.accept_settlement_prefix(
             executor,
             generation,

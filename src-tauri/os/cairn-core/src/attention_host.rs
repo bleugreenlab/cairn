@@ -284,15 +284,11 @@ impl AttentionHost for CoreAttentionHost {
         })
     }
     fn emit_change(&self, table: &str, action: Option<&str>) {
-        match action {
-            Some(action) => {
-                let _ = self.0.services.emitter.emit(
-                    "db-change",
-                    serde_json::json!({"table": table, "action": action}),
-                );
-            }
-            None => self.0.notifier.emit_change(table),
+        let mut change = serde_json::json!({"table": table, "priority": "urgent"});
+        if let Some(action) = action {
+            change["action"] = serde_json::Value::from(action);
         }
+        let _ = self.0.services.emitter.emit("db-change", change);
     }
     fn deliver<'a>(
         &'a self,

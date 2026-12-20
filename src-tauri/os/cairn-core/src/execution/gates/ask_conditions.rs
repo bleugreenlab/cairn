@@ -313,10 +313,9 @@ pub async fn defer(
 }
 
 fn announce(orch: &Orchestrator, job_id: &str, project_id: Option<&str>, action: &str) {
-    let _ = orch.services.emitter.emit(
-        "db-change",
-        crate::notify::ask_condition_db_change(action, job_id, project_id),
-    );
+    let mut change = crate::notify::ask_condition_db_change(action, job_id, project_id);
+    change["priority"] = serde_json::Value::from("urgent");
+    let _ = orch.services.emitter.emit("db-change", change);
 }
 
 const OWED_SQL: &str = "SELECT c.id, c.ask_kind, c.ask_id, c.job_id, c.issue_id, c.until_json,

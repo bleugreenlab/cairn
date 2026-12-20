@@ -49,7 +49,8 @@ impl NavigationHealth {
                 let _ = emitter.emit(
                     "db-change",
                     serde_json::json!({
-                        "table": "navigation_availability", "action": "update"
+                        "table": "navigation_availability", "action": "update",
+                        "durability": "transient",
                     }),
                 );
             }

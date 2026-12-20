@@ -185,6 +185,7 @@ const SLOW_CONNECTION_LOCK: Duration = Duration::from_millis(100);
 pub struct ConnectionsGuard<'a> {
     guard: Option<MutexGuard<'a, HashMap<String, ExecutorConnectionState>>>,
     wait: Duration,
+    recovered_poison: bool,
     acquired: std::time::Instant,
     caller: &'static std::panic::Location<'static>,
 }
@@ -207,6 +208,11 @@ impl Drop for ConnectionsGuard<'_> {
         let held = self.acquired.elapsed();
         // WHY: Drop the mutex before logging so slow-section scrubbing never extends the hold.
         drop(self.guard.take());
+        if self.recovered_poison {
+            log::error!(
+                "executor connection table was held by a task that panicked; recovering it, the panic above is the defect"
+            );
+        }
         note_slow_section("lock_connections wait", self.caller, self.wait);
         note_slow_section("lock_connections hold", self.caller, held);
     }
@@ -227,11 +233,11 @@ pub fn note_slow_section(section: &str, caller: &std::panic::Location<'_>, elaps
     });
     let key = format!("{section} at {}:{}", caller.file(), caller.line());
     let line = format!("slow fleet section: {key} took {}ms", elapsed.as_millis());
-    if let Some(line) = SLOW_SECTIONS
+    let report = SLOW_SECTIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .record(std::time::Instant::now(), key.clone(), "slow", &line)
-    {
+        .record(std::time::Instant::now(), key, "slow", &line);
+    if let Some(line) = report {
         log::warn!("{line}");
     }
 }
@@ -266,17 +272,18 @@ impl ConnectionTable {
     pub fn lock(&self) -> ConnectionsGuard<'_> {
         let caller = std::panic::Location::caller();
         let waiting = std::time::Instant::now();
-        let guard = self.entries.lock().unwrap_or_else(|poisoned| {
-            log::error!(
-                "executor connection table was held by a task that panicked; recovering it, the panic above is the defect"
-            );
-            self.entries.clear_poison();
-            poisoned.into_inner()
-        });
+        let (guard, recovered_poison) = match self.entries.lock() {
+            Ok(guard) => (guard, false),
+            Err(poisoned) => {
+                self.entries.clear_poison();
+                (poisoned.into_inner(), true)
+            }
+        };
         let acquired = std::time::Instant::now();
         ConnectionsGuard {
             guard: Some(guard),
             wait: acquired - waiting,
+            recovered_poison,
             acquired,
             caller,
         }

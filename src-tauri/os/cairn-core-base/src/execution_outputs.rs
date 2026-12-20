@@ -21,6 +21,8 @@ pub use rolling::{live_batch_writers, spawn_maintenance, OutputAccess, WriterBoo
 struct PtyDataPayload {
     pub session_id: String,
     pub data: String,
+    pub offset: Option<u64>,
+    pub generation: Option<String>,
 }
 
 pub fn announce_in_terminal(
@@ -52,17 +54,23 @@ pub fn emit_terminal_data(
     buffer: &Arc<Mutex<crate::services::OutputRing>>,
     log: &Arc<Mutex<Option<TerminalLog>>>,
 ) {
+    let mut buffer = buffer.lock().ok();
+    let offset = buffer.as_mut().map(|buffer| {
+        let offset = buffer.written();
+        buffer.push(data.as_bytes());
+        offset
+    });
     let _ = emitter.emit(
         "pty-data",
         serde_json::to_value(PtyDataPayload {
             session_id: session_id.to_string(),
             data: data.to_string(),
+            offset,
+            generation: buffer.as_ref().map(|buffer| buffer.generation().to_owned()),
         })
         .unwrap_or_default(),
     );
-    if let Ok(mut buf_guard) = buffer.lock() {
-        buf_guard.push(data.as_bytes());
-    }
+    drop(buffer);
     if let Ok(mut guard) = log.lock() {
         if let Some(terminal_log) = guard.as_mut() {
             terminal_log.append(data.as_bytes());

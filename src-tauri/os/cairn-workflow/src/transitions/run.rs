@@ -114,7 +114,10 @@ pub async fn settle_run(
     if admission_withdrawn {
         db.provider_admission_changed();
     }
-    let change = cairn_db::changes::run_db_change_for_id(db, run_id, "update").await;
+    let mut change = cairn_db::changes::run_db_change_for_id(db, run_id, "update").await;
+    if to.is_terminal() {
+        change["priority"] = serde_json::Value::from("urgent");
+    }
     Ok((from, change))
 }
 

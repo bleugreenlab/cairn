@@ -395,7 +395,14 @@ pub fn resume_with_goal_paused(
             deadline,
         )?;
     }
-    let resumed = client.send_request_within("thread/resume", resume_params, deadline)?;
+    let resumed = retry_resume(
+        client,
+        thread_id,
+        resume_params,
+        Instant::now(),
+        deadline,
+        None,
+    )?;
     let resumed_id = resumed
         .get("thread")
         .and_then(|thread| thread.get("id"))
@@ -454,7 +461,7 @@ fn retry_resume(
                 None => "Codex resume start budget exhausted".into(),
             });
         }
-        let reply = match client.request_reply_until(
+        let error = match client.request_reply_until(
             "thread/resume",
             params.clone(),
             limit,
@@ -469,15 +476,16 @@ fn retry_resume(
                     None => error,
                 });
             }
-            other => other?,
+            Ok(reply) => return Ok(reply["result"].clone()),
+            Err(error) => error,
         };
-        let Some(error) = reply.get("error") else {
-            return Ok(reply["result"].clone());
-        };
-        if error["code"].as_i64() != Some(-32600)
-            || error["message"].as_str() != Some(message.as_str())
-        {
-            return Err(error.to_string());
+        let is_writer_conflict =
+            serde_json::from_str::<serde_json::Value>(&error).is_ok_and(|rpc| {
+                rpc["code"].as_i64() == Some(-32600)
+                    && rpc["message"].as_str() == Some(message.as_str())
+            });
+        if !is_writer_conflict {
+            return Err(error);
         }
         let (until, last) = contention.get_or_insert_with(|| {
             (
@@ -485,20 +493,10 @@ fn retry_resume(
                 String::new(),
             )
         });
-        *last = error.to_string();
+        *last = error;
         std::thread::sleep(backoff.min(until.saturating_duration_since(Instant::now())));
         backoff = (backoff * 2).min(Duration::from_millis(500));
     }
-}
-
-pub fn resume_thread(
-    client: &AppServerClient,
-    backend_id: &str,
-    resume_params: serde_json::Value,
-    clear_native_goal: bool,
-) -> Result<serde_json::Value, String> {
-    prepare_resume(client, backend_id, clear_native_goal)?;
-    client.send_request("thread/resume", resume_params)
 }
 
 fn prepare_resume(
@@ -711,6 +709,7 @@ mod tests {
             vec![
                 Ok(json!({"result": {"goal": goal("keep going", "active", None)}})),
                 Ok(json!({"result": {}})),
+                Ok(writer_conflict(-32600, "thread-1")),
                 Ok(json!({"result": {"thread": {"id": "thread-1"}}})),
             ],
             Arc::clone(&requests),
@@ -725,7 +724,12 @@ mod tests {
         assert!(paused);
         assert_eq!(
             request_methods(&requests),
-            ["thread/goal/get", "thread/goal/set", "thread/resume"]
+            [
+                "thread/goal/get",
+                "thread/goal/set",
+                "thread/resume",
+                "thread/resume"
+            ]
         );
         assert_eq!(requests.lock().unwrap()[1]["params"]["status"], "paused");
 
@@ -761,11 +765,12 @@ mod tests {
             ],
             Arc::clone(&requests),
         );
-        let error = resume_thread(
+        let error = resume_ordinary_thread(
             &client,
             "thread-gone",
             json!({"threadId": "thread-gone"}),
             true,
+            None,
         )
         .unwrap_err();
         assert!(is_missing_thread_error(&error, "thread-gone"), "{error}");
@@ -901,11 +906,12 @@ mod tests {
             Arc::clone(&requests),
         );
 
-        resume_thread(
+        resume_ordinary_thread(
             &client,
             "standing-thread",
             json!({"threadId": "standing-thread"}),
             true,
+            None,
         )
         .unwrap();
 
@@ -930,7 +936,7 @@ mod tests {
             (Ok(conflict.clone()), true),
             (Ok(writer_conflict(-32600, "other")), false),
             (Ok(writer_conflict(-32601, "t")), false),
-            (Err(conflict["error"].to_string()), false),
+            (Err("thread t already has an active writer".into()), false),
         ] {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let client = AppServerClient::for_test_scripted(

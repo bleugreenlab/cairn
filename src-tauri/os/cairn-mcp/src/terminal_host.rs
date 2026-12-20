@@ -1392,6 +1392,50 @@ pub fn get_pty_buffer(orch: &Orchestrator, session_id: String) -> Result<String,
     }
 }
 
+pub fn get_pty_tail(
+    orch: &Orchestrator,
+    session_id: &str,
+    cursor: Option<u64>,
+    generation: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let session = orch
+        .pty_state
+        .sessions
+        .lock()
+        .map_err(|error| error.to_string())?
+        .get(session_id)
+        .cloned()
+        .ok_or("Session not found")?;
+    let buffer = session
+        .lock()
+        .map_err(|error| error.to_string())?
+        .output_buffer
+        .clone()
+        .ok_or("Session output unavailable")?;
+    let buffer = buffer.lock().map_err(|error| error.to_string())?;
+    let end = buffer.written();
+    let start = end - buffer.iter().len() as u64;
+    let reset = generation != Some(buffer.generation())
+        || cursor.is_none_or(|cursor| !(start..=end).contains(&cursor));
+    let offset = if reset {
+        start
+    } else {
+        cursor.unwrap_or(start)
+    };
+    let bytes = buffer
+        .iter()
+        .skip((offset - start) as usize)
+        .copied()
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "offset": offset,
+        "cursor": end,
+        "generation": buffer.generation(),
+        "reset": reset,
+        "data": String::from_utf8_lossy(&bytes),
+    }))
+}
+
 pub fn get_pty_command_states(
     orch: &Orchestrator,
     session_ids: Vec<String>,

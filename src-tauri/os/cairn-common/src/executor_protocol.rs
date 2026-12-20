@@ -12427,6 +12427,11 @@ pub struct LearnedResourceEstimate {
 ///
 /// The runner announces a committed merge-queue check attachment to its UI.
 /// Older executors already use the same publication identifiers and messages.
+///
+/// Executor attach, machine samples and object-session upkeep run off the
+/// transport workers. The ingest queue still applies frames in order.
+/// The runner still sends Ready after attach and enqueues object updates in
+/// issuance order. Older executors receive the same messages in the same order.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 212;
 
 #[cfg(test)]

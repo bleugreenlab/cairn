@@ -224,25 +224,34 @@ pub async fn run_db_change_for_id(db: &LocalDb, run_id: &str, action: &str) -> V
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT job_id, issue_id, project_id FROM runs WHERE id = ?1 LIMIT 1",
+                        "SELECT job_id, issue_id, project_id, session_id FROM runs WHERE id = ?1 LIMIT 1",
                         (run_id.as_str(),),
                     )
                     .await?;
                 match rows.next().await? {
-                    Some(row) => Ok(Some((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?))),
+                    Some(row) => Ok(Some((
+                        row.opt_text(0)?,
+                        row.opt_text(1)?,
+                        row.opt_text(2)?,
+                        row.opt_text(3)?,
+                    ))),
                     None => Ok(None),
                 }
             })
         })
         .await;
     match scope {
-        Ok(Some((job_id, issue_id, project_id))) => run_db_change_ids(
-            action,
-            run_id,
-            job_id.as_deref(),
-            issue_id.as_deref(),
-            project_id.as_deref(),
-        ),
+        Ok(Some((job_id, issue_id, project_id, session_id))) => {
+            let mut change = run_db_change_ids(
+                action,
+                run_id,
+                job_id.as_deref(),
+                issue_id.as_deref(),
+                project_id.as_deref(),
+            );
+            change["sessionId"] = json!(session_id);
+            change
+        }
         Ok(None) => run_db_change_ids(action, run_id, None, None, None),
         Err(error) => {
             log::warn!("Failed to load run scope for db-change {run_id}: {error}");

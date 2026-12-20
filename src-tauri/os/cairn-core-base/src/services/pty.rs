@@ -353,6 +353,7 @@ impl PtyPair for RealPtyPair {
 
 #[derive(Debug)]
 pub struct OutputRing {
+    generation: String,
     bytes: VecDeque<u8>,
     capacity: usize,
     written: u64,
@@ -374,6 +375,7 @@ impl Default for OutputRing {
 impl OutputRing {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
+            generation: uuid::Uuid::new_v4().to_string(),
             bytes: VecDeque::new(),
             capacity,
             written: 0,
@@ -395,6 +397,10 @@ impl OutputRing {
 
     pub fn to_vec(&self) -> Vec<u8> {
         self.bytes.iter().copied().collect()
+    }
+
+    pub fn generation(&self) -> &str {
+        &self.generation
     }
 
     pub fn written(&self) -> u64 {

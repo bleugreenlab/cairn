@@ -128,12 +128,7 @@ impl AppServerClient {
                                         .ok()
                                         .and_then(|mut map| map.remove(&id))
                                     {
-                                        let outcome = if msg.get("error").is_some() {
-                                            Err(msg["error"].clone().to_string())
-                                        } else {
-                                            Ok(msg)
-                                        };
-                                        let _ = tx.send(outcome);
+                                        let _ = tx.send(Self::normalize_reply(msg));
                                     } else {
                                         log::warn!(
                                             "codex app-server: response {} had no pending waiter",
@@ -363,6 +358,13 @@ impl AppServerClient {
         result
     }
 
+    fn normalize_reply(message: Value) -> Result<Value, String> {
+        match message.get("error") {
+            Some(error) => Err(error.to_string()),
+            None => Ok(message),
+        }
+    }
+
     fn result_of(message: Value) -> Result<Value, String> {
         match message.get("error") {
             Some(error) => Err(error.to_string()),
@@ -579,7 +581,7 @@ impl ScriptedAppServerWriter {
             .unwrap()
             .remove(&id)
             .ok_or_else(|| std::io::Error::other("scripted request had no pending waiter"))?;
-        let response = (self.respond)(&request);
+        let response = (self.respond)(&request).and_then(AppServerClient::normalize_reply);
         let _ = tx.send(response);
         Ok(())
     }

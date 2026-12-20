@@ -9,7 +9,7 @@ use super::params::{
 };
 use super::thread::{
     apply_thread_revert, ensure_mcp_attached, reconcile_goal, resume_ordinary_thread,
-    resume_thread, verify_resumed_thread_binding,
+    verify_resumed_thread_binding,
 };
 use crate::codex::app_server::AppServerClient;
 use crate::interface::rewind::CodexHistoryMode;
@@ -269,8 +269,14 @@ impl SessionProvider for CodexAppServer {
                     ),
                     tool_scope,
                 );
-                let resumed = resume_thread(&client, thread, resume_params, clear_native_goal)
-                    .map_err(SessionError::Protocol)?;
+                let resumed = resume_ordinary_thread(
+                    &client,
+                    thread,
+                    resume_params,
+                    clear_native_goal,
+                    codex.resume_launch.as_ref(),
+                )
+                .map_err(SessionError::Protocol)?;
                 verify_resumed_thread_binding(&start, &thread_id_of(&resumed, "thread/resume")?)
                     .map_err(SessionError::Protocol)?;
                 apply_thread_revert(&client, thread, before_turn).map_err(SessionError::Protocol)?
