@@ -6,7 +6,7 @@ use cairn_core_base::projects::crud::{
     create_db_with_default_branch, get_db, list_db, seed_default_branch_db,
 };
 use cairn_core_base::services::Clock;
-use cairn_core_base::storage::LocalDb;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use std::path::Path;
 
 #[derive(Clone, Copy)]
@@ -461,6 +461,82 @@ pub async fn set_default_branch_db(
     seed_default_branch_db(db, id, branch).await?;
     let _ = cairn_core_base::jj::declare_origin_authority(store.store_path(), branch);
     Ok(())
+}
+
+pub async fn bootstrap_local_workspace(
+    orch: &crate::orchestrator::Orchestrator,
+) -> Result<(), String> {
+    let db = &orch.db.local;
+    let project = get_db(db, "workspace")
+        .await
+        .map_err(|error| format!("read the local Workspace (WS) project: {error}"))?
+        .ok_or("the local Workspace (WS) project row is missing")?;
+    let backing = Path::new(&project.repo_path);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, backing);
+    let action = "Initialize the local workspace coordinate store";
+    let result = async {
+        let default = project
+            .default_branch
+            .as_deref()
+            .filter(|branch| !branch.is_empty())
+            .ok_or("the persisted default branch is missing")?;
+        if project.repo_path.is_empty() {
+            return Err("the persisted repository path is missing".to_string());
+        }
+        let _guard = orch
+            .acquire_jj_store_lock(
+                &store,
+                crate::orchestrator::StoreLockClass::Foreground,
+                action,
+            )
+            .await;
+        if cairn_vcs::jj::workspace_store_loads(&store) {
+            return Ok(());
+        }
+        let protected = crate::orchestrator::branch_recovery::preserved_import_bookmarks(
+            orch,
+            &store,
+            &[],
+            action,
+        )
+        .await?;
+        if !protected.is_empty() {
+            return Err(format!(
+                "workspace branches require recovery: {}",
+                protected.join(", ")
+            ));
+        }
+        let jj = cairn_core_base::jj::environment_with_binary(
+            orch.jj_binary_path.clone(),
+            &orch.config_dir,
+        );
+        let durable_heads = db
+            .query_all(
+                format!(
+                    "SELECT source_branch, head_sha FROM merge_requests
+                     WHERE project_id = 'workspace' AND status NOT IN ('merged', 'closed')
+                     UNION SELECT DISTINCT j.branch, NULL FROM jobs j
+                     WHERE j.project_id = 'workspace' AND TRIM(COALESCE(j.branch, '')) <> ''
+                       AND {}",
+                    cairn_db::db_records::LIVE_JOB_PREDICATE
+                ),
+                (),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .map_err(|error| format!("read durable workspace heads: {error}"))?;
+        cairn_vcs::jj::bootstrap_workspace_store(&jj, &store, backing, default, &durable_heads)
+            .await
+    }
+    .await;
+    result.map_err(|error| {
+        format!(
+            "{action} for {} ({}) at {}: {error}. Check permissions or restore the workspace store from backup, then restart Cairn.",
+            project.name,
+            project.key,
+            store.display()
+        )
+    })
 }
 
 pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orchestrator) {

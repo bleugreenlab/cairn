@@ -377,6 +377,11 @@ fn compose_unix_path(home: &str, shell_path: Option<&str>, inherited_path: &str)
 /// first call, which is the only one that pays for the login-shell probe.
 pub fn user_path() -> &'static str {
     USER_PATH.get_or_init(|| {
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Ok(path) = std::env::var("CAIRN_TEST_USER_PATH") {
+            return path;
+        }
+
         let home = user_home();
 
         #[cfg(windows)]

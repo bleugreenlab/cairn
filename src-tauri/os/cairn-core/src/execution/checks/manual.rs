@@ -498,7 +498,9 @@ pub(super) fn manual_check_branch_refusal(
         }
         BranchRefResolutionError::Conflicted { .. }
         | BranchRefResolutionError::OwnBranchLost { .. }
-        | BranchRefResolutionError::UnsettledStore { .. } => error.to_string(),
+        | BranchRefResolutionError::UnsettledStore { .. }
+        | BranchRefResolutionError::WorkspaceUnavailable { .. }
+        | BranchRefResolutionError::WorkspaceUninitialized { .. } => error.to_string(),
     }
 }
 

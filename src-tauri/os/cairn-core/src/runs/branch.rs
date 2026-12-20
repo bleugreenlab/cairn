@@ -96,7 +96,13 @@ async fn resolve_run_coordinate(
     let commit_id = match resolved {
         Ok(commit_id) => commit_id,
         Err(error) => {
-            let mut error = map_own_coordinate_error(error, &rev, own_branch.as_deref());
+            let mut error = workspace_store_resolution_error(
+                &project.project_id,
+                &project.label,
+                &repository_path,
+                &error,
+            )
+            .unwrap_or_else(|| map_own_coordinate_error(error, &rev, own_branch.as_deref()));
             match &mut error {
                 BranchRefResolutionError::OwnBranchLost { .. } => log::error!(
                     "run {} (job {}) lost its own branch `{rev}`: it no longer resolves in {}",
@@ -796,6 +802,16 @@ pub(crate) async fn capture_revision(
     use crate::orchestrator::base_advance::preparation::{
         prepare_branch, prepare_for_check_request, PreparationRequest,
     };
+    if let Some(diagnostic) = orch
+        .startup_readiness
+        .workspace_store_failure(&revision.project_id)
+    {
+        return Err(RevisionCaptureError::Resolution(
+            BranchRefResolutionError::WorkspaceUnavailable {
+                diagnostic: diagnostic.to_string(),
+            },
+        ));
+    }
     let RevisionAuthority::Managed {
         branch,
         owner_job_id,
@@ -1199,6 +1215,14 @@ pub(crate) async fn unattributed_held_authority(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchRefResolutionError {
+    WorkspaceUnavailable {
+        diagnostic: String,
+    },
+    WorkspaceUninitialized {
+        label: String,
+        store: PathBuf,
+        diagnostic: String,
+    },
     Invalid {
         requested: String,
     },
@@ -1228,6 +1252,16 @@ pub enum BranchRefResolutionError {
 impl std::fmt::Display for BranchRefResolutionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::WorkspaceUnavailable { diagnostic } => f.write_str(diagnostic),
+            Self::WorkspaceUninitialized {
+                label,
+                store,
+                diagnostic,
+            } => write!(
+                f,
+                "Cannot resolve {label} coordinates: no store at {}. Restart Cairn to initialize or recover it. Cause: {diagnostic}",
+                store.display()
+            ),
             Self::Invalid { requested } => write!(f, "Invalid branch ref '{requested}'"),
             Self::Unresolvable {
                 requested,
@@ -1318,6 +1352,7 @@ impl std::fmt::Display for BranchRefResolutionError {
 #[derive(Debug, Clone)]
 struct ProjectBranchContext {
     project_id: String,
+    label: String,
     project_path: Option<PathBuf>,
     default_branch: String,
 }
@@ -1327,6 +1362,35 @@ struct JobBranchContext {
     branch: Option<String>,
     project_id: String,
     job_id: String,
+}
+
+fn workspace_store_resolution_error(
+    project_id: &str,
+    label: &str,
+    store: &Path,
+    error: &cairn_vcs::CoordinateResolutionError,
+) -> Option<BranchRefResolutionError> {
+    if project_id != "workspace"
+        || !matches!(error, cairn_vcs::CoordinateResolutionError::Repository(_))
+    {
+        return None;
+    }
+    let diagnostic = error.to_string();
+    if std::fs::symlink_metadata(store)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Some(BranchRefResolutionError::WorkspaceUninitialized {
+            label: label.to_string(),
+            store: store.to_path_buf(),
+            diagnostic,
+        });
+    }
+    Some(BranchRefResolutionError::WorkspaceUnavailable {
+        diagnostic: format!(
+            "Cannot resolve {label} coordinates at {}. Check permissions or restore the store from backup, then restart Cairn. Cause: {diagnostic}",
+            store.display()
+        ),
+    })
 }
 
 fn map_coordinate_error(
@@ -1517,13 +1581,30 @@ async fn resolve_read_in_project(
         .ok_or_else(|| format!("project '{}' has no local repository", project.project_id))?;
     let repository_path = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_path);
     let requested = branch.to_string();
-    let commit_id = if rev == project.default_branch {
-        read_default_base(orch, &repository_path, &rev).await?
-    } else {
-        cairn_vcs::resolve_coordinate(&repository_path, &rev)
+    let is_default = rev == project.default_branch;
+    let resolved = if is_default {
+        read_default_base(orch, &repository_path, &rev)
             .await
-            .map_err(|error| map_coordinate_error(error, &requested).to_string())?
+            .map_err(cairn_vcs::CoordinateResolutionError::Repository)
+    } else {
+        cairn_vcs::resolve_coordinate(&repository_path, &rev).await
     };
+    let commit_id = resolved.map_err(|error| {
+        if let Some(error) = workspace_store_resolution_error(
+            &project.project_id,
+            &project.label,
+            &repository_path,
+            &error,
+        ) {
+            return error.to_string();
+        }
+        match error {
+            cairn_vcs::CoordinateResolutionError::Repository(diagnostic) if is_default => {
+                diagnostic
+            }
+            error => map_coordinate_error(error, &requested).to_string(),
+        }
+    })?;
     let default_commit_id =
         resolve_default_for_read(orch, &repository_path, &project.default_branch, &commit_id).await;
     Ok(BranchResolution {
@@ -1570,13 +1651,13 @@ async fn project_context_by_id_in_db(
     project_id: &str,
 ) -> Result<ProjectBranchContext, String> {
     let owned_id = project_id.to_string();
-    let (repo_path, stored_default) = db
+    let (repo_path, stored_default, name, key) = db
         .read(move |conn| {
             let project_id = owned_id.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT repo_path, default_branch FROM projects WHERE id = ?1 LIMIT 1",
+                        "SELECT repo_path, default_branch, name, key FROM projects WHERE id = ?1 LIMIT 1",
                         params![project_id.as_str()],
                     )
                     .await?;
@@ -1585,7 +1666,7 @@ async fn project_context_by_id_in_db(
                         "No project found with id '{project_id}'"
                     )));
                 };
-                Ok((row.opt_text(0)?, row.opt_text(1)?))
+                Ok((row.opt_text(0)?, row.opt_text(1)?, row.text(2)?, row.text(3)?))
             })
         })
         .await
@@ -1606,6 +1687,7 @@ async fn project_context_by_id_in_db(
     );
     Ok(ProjectBranchContext {
         project_id: project_id.to_string(),
+        label: format!("{name} ({key})"),
         project_path: repo_path.map(PathBuf::from),
         default_branch,
     })

@@ -3452,6 +3452,13 @@ pub(crate) fn start_agent_session(
 
     // Resolve session DB context early — home_uri is required for the MCP config.
     let db_context = session_db_context(orch, run_id)?;
+    if let Some(error) = db_context
+        .project_id
+        .as_deref()
+        .and_then(|id| orch.startup_readiness.workspace_store_failure(id))
+    {
+        return Err(error.to_string());
+    }
     let mut event = crate::resume_timing::ResumeTimingEvent::new("session_db_context_ready")
         .elapsed(start_time);
     event.run_id = Some(run_id);

@@ -1797,6 +1797,12 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         job_id.to_string(),
         "Job not found",
     ))?;
+    if let Some(error) = orch
+        .startup_readiness
+        .workspace_store_failure(&job.project_id)
+    {
+        return Err(error.to_string());
+    }
     let (repo_path, project_key) = run_db(load_project_repo_and_key(
         orch.db.clone(),
         job.project_id.clone(),

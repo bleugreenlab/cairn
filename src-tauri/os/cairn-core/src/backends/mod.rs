@@ -156,7 +156,16 @@ pub struct SessionConfig {
     pub(crate) held_at_gate: bool,
 }
 
-impl SessionConfig {}
+#[cfg(feature = "test-utils")]
+impl SessionConfig {
+    pub fn test_launch(&self) -> (&str, &str, &str) {
+        (
+            &self.run_id,
+            &self.working_dir,
+            self.session_start.session_id(),
+        )
+    }
+}
 
 pub(crate) fn approval_mode(
     fence: crate::models::Fence,

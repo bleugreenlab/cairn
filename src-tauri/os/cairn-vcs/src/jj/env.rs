@@ -621,6 +621,192 @@ pub fn project_store_dir(config_dir: &Path, repo_path: &Path) -> PathBuf {
         .join(format!("{base}-{:016x}", hasher.finish()))
 }
 
+pub fn workspace_store_loads(store: &Path) -> bool {
+    crate::load_workspace(store).is_ok()
+}
+
+pub async fn bootstrap_workspace_store(
+    jj: &JjEnv,
+    store: &Path,
+    backing: &Path,
+    default_branch: &str,
+    durable_heads: &[(String, Option<String>)],
+) -> Result<(), String> {
+    let existing = path_present(store)?;
+    let backup = store.with_extension("workspace-recovery");
+    let retained = if existing {
+        let coordinate = match crate::load_workspace(store) {
+            Ok(_) => crate::resolve_coordinate(store, default_branch).await,
+            Err(error) => Err(crate::CoordinateResolutionError::Repository(error)),
+        };
+        match coordinate {
+            Ok(_) => return Ok(()),
+            Err(error @ crate::CoordinateResolutionError::Repository(_)) => {
+                if path_present(&backup)? {
+                    return Err(format!(
+                        "{error}; recovery backup already exists at {}",
+                        backup.display()
+                    ));
+                }
+                Some(
+                    recovery_bookmarks(store)
+                        .await
+                        .map_err(|cause| format!("{error}; {cause}"))?,
+                )
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    } else if path_present(&backup)? {
+        Some(recovery_bookmarks(&backup).await?)
+    } else {
+        None
+    };
+
+    let backing_git = backing.join(".git");
+    if !path_present(&backing_git)? {
+        if retained.is_some() || !durable_heads.is_empty() {
+            return Err("workspace history exists but its backing repository is missing".into());
+        }
+        let staged = tempfile::tempdir_in(backing)
+            .map_err(|error| format!("stage workspace backing repository: {error}"))?;
+        crate::init::ensure_repository(staged.path())?;
+        crate::init::ensure_empty_initial_commit(staged.path(), default_branch)?;
+        publish_workspace_directory(&staged.path().join(".git"), &backing_git)?;
+    }
+
+    let heads = super::export::read_branch_heads(backing)?;
+    if !heads.contains_key(default_branch) {
+        return Err(format!(
+            "backing repository has no default branch `{default_branch}`"
+        ));
+    }
+    for (branch, expected) in durable_heads {
+        match heads.get(branch) {
+            Some(actual) if expected.as_ref().is_none_or(|expected| expected == actual) => {}
+            _ => {
+                return Err(format!(
+                    "backing history cannot verify durable head `{branch}`"
+                ))
+            }
+        }
+    }
+    for (branch, target) in retained.into_iter().flatten() {
+        if heads.get(&branch).map(String::as_str) != target.commit() || target.is_conflicted() {
+            return Err(format!(
+                "backing history cannot verify recorded head `{branch}`"
+            ));
+        }
+    }
+    let parent = store
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", store.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("create workspace store parent: {error}"))?;
+    let staged = tempfile::tempdir_in(parent)
+        .map_err(|error| format!("stage workspace coordinate store: {error}"))?;
+    ensure_store_initialized(jj, staged.path(), backing)?;
+    for (branch, expected) in heads {
+        let actual = crate::resolve_coordinate(staged.path(), &branch)
+            .await
+            .map_err(|error| format!("validate staged workspace branch `{branch}`: {error}"))?;
+        if actual != expected {
+            return Err(format!(
+                "staged workspace branch `{branch}` resolved to {actual}, expected {expected}"
+            ));
+        }
+    }
+    if existing {
+        publish_workspace_directory(store, &backup)?;
+    }
+    publish_workspace_directory(staged.path(), store)?;
+    crate::resolve_coordinate(store, default_branch)
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("resolve published workspace default: {error}"))
+}
+
+async fn recovery_bookmarks(
+    store: &Path,
+) -> Result<std::collections::BTreeMap<String, crate::BookmarkState>, String> {
+    let metadata = std::fs::symlink_metadata(store)
+        .map_err(|error| format!("inspect {}: {error}", store.display()))?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "{} is not a workspace store directory",
+            store.display()
+        ));
+    }
+    if directory_empty(store)? {
+        return Ok(Default::default());
+    }
+    let marker = store.join(".jj");
+    if std::fs::symlink_metadata(&marker).is_ok_and(|metadata| metadata.is_dir())
+        && directory_empty(&marker)?
+    {
+        return Ok(Default::default());
+    }
+    let working_copy_type = marker.join("working_copy/type");
+    match std::fs::read_to_string(&working_copy_type) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("read {}: {error}", working_copy_type.display())),
+    }
+    let repo = marker.join("repo");
+    let loader = jj_lib::repo::RepoLoader::init_from_file_system(
+        &crate::jj_settings(None)?,
+        &repo,
+        &jj_lib::repo::StoreFactories::default(),
+    )
+    .map_err(|error| {
+        format!(
+            "cannot open retained workspace history at {}: {}",
+            repo.display(),
+            crate::error_chain(&error)
+        )
+    })?;
+    let crate::OperationHeads::Settled(operation) =
+        crate::settled_head_of(&repo, &loader, crate::AncestorHeads::Keep).await?
+    else {
+        return Err("retained workspace history has multiple operation heads".into());
+    };
+    let view = operation.view().await.map_err(|error| {
+        format!(
+            "cannot read the retained workspace operation: {}",
+            crate::error_chain(&error)
+        )
+    })?;
+    Ok(view
+        .local_bookmarks()
+        .map(|(name, target)| (name.as_str().to_string(), crate::BookmarkState::of(target)))
+        .collect())
+}
+
+fn directory_empty(path: &Path) -> Result<bool, String> {
+    let first = std::fs::read_dir(path)
+        .and_then(|mut entries| entries.next().transpose())
+        .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+    Ok(first.is_none())
+}
+
+fn path_present(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("inspect {}: {error}", path.display())),
+    }
+}
+
+fn publish_workspace_directory(staged: &Path, target: &Path) -> Result<(), String> {
+    if path_present(target)? {
+        return Err(format!(
+            "{} appeared during initialization",
+            target.display()
+        ));
+    }
+    std::fs::rename(staged, target)
+        .map_err(|error| format!("publish {}: {error}", target.display()))
+}
+
 pub fn coordinate_repository(
     jj: &JjEnv,
     config_dir: &Path,

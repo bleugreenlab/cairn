@@ -1167,7 +1167,9 @@ pub fn backing_branch_heads(
     read_branch_heads(&repo)
 }
 
-fn read_branch_heads(repo: &Path) -> Result<std::collections::BTreeMap<String, String>, String> {
+pub(super) fn read_branch_heads(
+    repo: &Path,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
     let dot_git = repo.join(".git");
     if !dot_git.is_dir() || dot_git.join("reftable").exists() {
         return Err(format!(

@@ -21,6 +21,7 @@ pub struct StartupReadiness {
 
 struct Inner {
     ready: watch::Sender<bool>,
+    workspace_store_failure: std::sync::OnceLock<String>,
     /// Blocking-pool waiters (admission promotion runs off the async runtime,
     /// sometimes on a thread with no runtime at all) park here rather than on
     /// the watch channel.
@@ -47,6 +48,7 @@ impl StartupReadiness {
         Self {
             inner: Arc::new(Inner {
                 ready: watch::Sender::new(ready),
+                workspace_store_failure: std::sync::OnceLock::new(),
                 blocking: Mutex::new(()),
                 opened: Condvar::new(),
             }),
@@ -77,6 +79,17 @@ impl StartupReadiness {
         );
         self.inner.opened.notify_all();
         opened
+    }
+
+    pub fn record_workspace_store_failure(&self, failure: String) {
+        let _ = self.inner.workspace_store_failure.set(failure);
+    }
+
+    pub(crate) fn workspace_store_failure(&self, project_id: &str) -> Option<&str> {
+        if project_id != "workspace" {
+            return None;
+        }
+        self.inner.workspace_store_failure.get().map(String::as_str)
     }
 
     pub fn is_ready(&self) -> bool {

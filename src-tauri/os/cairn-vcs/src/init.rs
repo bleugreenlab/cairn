@@ -75,6 +75,30 @@ pub fn ensure_initial_commit(path: &Path) -> Result<(), String> {
         .write(gix::index::write::Options::default())
         .map_err(|error| format!("write the index: {error}"))?;
 
+    write_initial_commit(&repo, tree)
+}
+
+pub(crate) fn ensure_empty_initial_commit(path: &Path, branch: &str) -> Result<(), String> {
+    let repo = gix::open(path).map_err(|error| error.to_string())?;
+    let head = repo.head().map_err(|error| error.to_string())?;
+    if !head.is_unborn() {
+        return Ok(());
+    }
+    let expected = format!("refs/heads/{branch}");
+    if !head
+        .referent_name()
+        .is_some_and(|name| name.as_bstr() == expected.as_str())
+    {
+        return Err(format!("unborn HEAD does not point to {expected}"));
+    }
+    let tree = repo
+        .write_object(gix::objs::Tree::empty())
+        .map_err(|error| format!("write the empty tree: {error}"))?
+        .detach();
+    write_initial_commit(&repo, tree)
+}
+
+fn write_initial_commit(repo: &gix::Repository, tree: ObjectId) -> Result<(), String> {
     let signature = gix::actor::Signature {
         name: INITIAL_COMMIT_NAME.into(),
         email: INITIAL_COMMIT_EMAIL.into(),
