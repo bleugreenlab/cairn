@@ -169,7 +169,16 @@ pub(crate) const NODE_CHAT_TURN_CONTRACT: ResourceContract = ResourceContract {
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/chat/turn/{turn}",
     name: "Transcript turn",
     description: "Turn-scoped transcript slice",
-    read_projections: NO_PROJECTIONS,
+    read_projections: &[
+        ProjectionSpec {
+            key: "messages",
+            values: "full (messages are already unabridged)",
+        },
+        ProjectionSpec {
+            key: "latest",
+            values: "true|false (a single turn has no turn order to change)",
+        },
+    ],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: NO_MUTATIONS,

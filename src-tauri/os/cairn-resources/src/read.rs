@@ -2401,6 +2401,20 @@ fn attachment_metadata_body(file_name: &str, media_type: &str, size: usize, uri:
     )
 }
 
+fn reject_node_chat_turn_query(params: &[QueryParam]) -> Option<String> {
+    let unsupported: Vec<_> = params
+        .iter()
+        .filter(|param| {
+            !matches!(
+                (param.key.as_str(), param.value.as_str()),
+                ("messages", "full") | ("latest", "true" | "false" | "1" | "0")
+            )
+        })
+        .cloned()
+        .collect();
+    reject_query_params("node chat turn", &unsupported)
+}
+
 async fn grep_chat_transcript(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -2434,7 +2448,7 @@ async fn grep_chat_transcript(
             exec_seq,
             node_id,
             turn_seq,
-        } => match reject_query_params("node chat turn", params) {
+        } => match reject_node_chat_turn_query(params) {
             Some(error) => Err(error),
             None => {
                 grep_node_chat_turn(db, &project, number, exec_seq, &node_id, turn_seq, payload)
@@ -3336,7 +3350,7 @@ async fn render_resource_body(
             node_id,
             turn_seq,
         } => off_frame(|| async move {
-            if let Some(error) = reject_query_params("node chat turn", &params) {
+            if let Some(error) = reject_node_chat_turn_query(&params) {
                 Err(error)
             } else {
                 read_node_chat_turn(db, &project, number, exec_seq, &node_id, turn_seq).await
@@ -7097,6 +7111,33 @@ mod transcript_grep_tests {
             assert!(!digest.content.contains(token), "{}", digest.content);
         }
 
+        let turn = produce_cairn_resource(
+            &orch,
+            &request,
+            &format!("{NODE}/chat/turn/1?messages=full&latest=true&offset=-30"),
+        )
+        .await;
+        assert!(
+            turn.content
+                .contains("**User:** Merge and push the protocol file."),
+            "{}",
+            turn.content
+        );
+
+        let refused = produce_cairn_resource(
+            &orch,
+            &request,
+            &format!("{NODE}/chat/turn/1?messages=full&since=1&diffs=true"),
+        )
+        .await;
+        assert!(
+            refused.content.contains(
+                "Query parameters are not supported on node chat turn resources: since, diffs"
+            ),
+            "{}",
+            refused.content
+        );
+
         for surface in ["chat", "chat/turn/1"] {
             for (token, field, line) in [
                 (
@@ -7110,7 +7151,7 @@ mod transcript_grep_tests {
                     "PR head moved: tursodatabase/turso#10992",
                 ),
             ] {
-                let uri = format!("{NODE}/{surface}?grep={token}");
+                let uri = format!("{NODE}/{surface}?grep={token}&messages=full&latest=false");
                 let found = produce_cairn_resource(&orch, &request, &uri).await;
                 let body = &found.content;
                 assert_eq!(found.match_count, Some(1), "{uri}: {body}");
