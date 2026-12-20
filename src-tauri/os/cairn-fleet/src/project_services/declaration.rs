@@ -310,6 +310,7 @@ impl ServiceDeclaration {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServicePackage {
+    pub lease_service_id: Option<String>,
     pub declaration: ServiceDeclaration,
     pub files: Vec<(String, Vec<u8>)>,
     pub source_hash: String,
@@ -1014,6 +1015,7 @@ pub fn package_from_files_in(
     }
     let source_hash = source_hash(&files);
     Ok(ServicePackage {
+        lease_service_id: None,
         declaration,
         files,
         source_hash,

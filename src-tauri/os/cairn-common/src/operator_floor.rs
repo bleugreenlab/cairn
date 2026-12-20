@@ -669,6 +669,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Restores installed reusable definitions",
     ),
     fixed(
+        "mint_capacity_grant",
+        LocalUserVerification,
+        Evidence::Any,
+        "Authorizes bounded capacity leases for one standing service on one executor",
+    ),
+    fixed(
         "revoke_authority_grant",
         OperatorCredential,
         Evidence::Any,

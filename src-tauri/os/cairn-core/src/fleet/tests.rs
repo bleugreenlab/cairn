@@ -62,7 +62,7 @@ fn a_connection_is_refused_when_its_cutover_hold_cannot_be_recorded() {
 
     assert!(fleet
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(entry.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
             entry.sender,
             false
         )
@@ -1992,7 +1992,7 @@ async fn the_supervisors_verdict_that_a_machine_is_gone_resolves_its_held_work()
 fn dial_remote(pool: &Fleet, executor_id: &str) -> u64 {
     let (_, connection) = fleet_entry(executor_id, "linux", 0, &[]);
     pool.attach_advertised_executor(
-        ExecutorHello::current(Arc::unwrap_or_clone(connection.advertisement)),
+        ExecutorHello::simulated(Arc::unwrap_or_clone(connection.advertisement)),
         connection.sender,
         false,
     )
@@ -2174,7 +2174,7 @@ async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() 
         .attach_advertised_executor(
             ExecutorHello {
                 peer_protocol: older,
-                ..ExecutorHello::current(Arc::unwrap_or_clone(connection.advertisement))
+                ..ExecutorHello::simulated(Arc::unwrap_or_clone(connection.advertisement))
             },
             connection.sender,
             false,
@@ -9080,7 +9080,7 @@ fn an_enrolled_machine_is_selected_by_its_enrolled_name_and_follows_a_rename() {
     let (_, entry) = fleet_entry("fedora", "linux", 0, &[]);
     fleet
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(entry.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
             entry.sender,
             false,
         )
@@ -9129,7 +9129,7 @@ fn an_enrolled_machine_is_selected_by_its_enrolled_name_and_follows_a_rename() {
     let (_, stray) = fleet_entry("dialed-in", "linux", 0, &[]);
     fleet
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(stray.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(stray.advertisement)),
             stray.sender,
             false,
         )
@@ -9160,7 +9160,7 @@ fn attach_telemetry_test_executor(
     advertisement.identity.device_id = "fedora-device".into();
     let generation = fleet
         .attach_advertised_executor(
-            ExecutorHello::current(advertisement.clone()),
+            ExecutorHello::simulated(advertisement.clone()),
             entry.sender,
             false,
         )
@@ -10891,6 +10891,7 @@ fn residency_dispatch_fences_the_selected_connection_generation() {
         executor_id: id.clone(),
         device_id: entry.identity.device_id.clone(),
         generation: entry.generation,
+        capacity_revision: entry.capacity_revision,
         sender: entry.sender.clone(),
         colocated: false,
         capabilities: entry.advertisement.capabilities.clone(),
@@ -11581,7 +11582,7 @@ async fn a_refused_machine_is_stranded_only_while_the_runner_has_nothing_for_its
     let (_, entry) = fleet_entry("fedora", "linux", 0, &[]);
     let generation = fleet
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(entry.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
             entry.sender,
             false,
         )
@@ -11625,7 +11626,7 @@ async fn a_later_generation_attaching_during_the_first_dial_wait_ends_it() {
     let (_, first) = fleet_entry("sp1", "linux", 0, &[]);
     let generation = fleet
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(first.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(first.advertisement)),
             first.sender,
             false,
         )
@@ -11652,7 +11653,7 @@ async fn a_later_generation_attaching_during_the_first_dial_wait_ends_it() {
     let (_, second) = fleet_entry("sp1", "linux", 0, &[]);
     let later = fleet
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(second.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(second.advertisement)),
             second.sender,
             false,
         )
@@ -12017,6 +12018,7 @@ fn engine_rank(
         container_id: Some("91debc".into()),
         members: 1,
         membership_complete: true,
+        inside_executor_unit: None,
         usage: EngineLiveUsage {
             measured_at_unix_ms: window.1,
             cpu: Some(EngineCpuWindow {
@@ -13354,7 +13356,7 @@ fn executor_health_separates_the_runner_own_executor_from_enrolled_ones() {
     pool.attach_executor(colocated_sender);
     let (_, managed) = fleet_entry("managed", "linux", 0, &[]);
     pool.attach_advertised_executor(
-        ExecutorHello::current(Arc::unwrap_or_clone(managed.advertisement)),
+        ExecutorHello::simulated(Arc::unwrap_or_clone(managed.advertisement)),
         managed.sender,
         false,
     )
@@ -13492,6 +13494,7 @@ fn a_build_skewed_remote_is_held_then_directed_over_its_link_once_empty() {
     let (executor_id, mut connection) = fleet_entry("bbs", "linux", 0, &[]);
     let (sender, mut executor) = mpsc::unbounded_channel();
     connection.sender = sender;
+    connection.peer_protocol = cairn_common::executor_protocol::PeerProtocol::CURRENT;
     connection.executor_build_id = Some("build-0759".into());
     connection.link_clock.stage(0, 0);
     Arc::make_mut(&mut connection.snapshot).granted_attempts =
@@ -13770,6 +13773,7 @@ async fn work_naming_a_machine_installing_its_update_waits_for_its_return() {
     let (executor_id, mut connection) = fleet_entry_at("bbs", "linux", 0, &[], now);
     let (sender, mut executor) = mpsc::unbounded_channel();
     connection.sender = sender;
+    connection.peer_protocol = cairn_common::executor_protocol::PeerProtocol::CURRENT;
     connection.executor_build_id = Some("build-0759".into());
     connection.snapshots_received = 0;
     pool.lock_connections()
@@ -14107,7 +14111,7 @@ fn empty_first_snapshot_reconciles_stale_persisted_route_without_public_change()
     let (_, connection) = fleet_entry(&executor_id, "macos", 0, &[]);
     let generation = pool
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(connection.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(connection.advertisement)),
             connection.sender,
             false,
         )
@@ -15245,7 +15249,7 @@ async fn a_drain_between_claim_and_grant_releases_the_unstarted_machine_reservat
     let generation = orch
         .fleet
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(advertised.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(advertised.advertisement)),
             sender,
             false,
         )
@@ -17573,7 +17577,7 @@ fn an_unmatched_warm_root_delta_asks_once_for_the_whole_inventory() {
                     revision: 2,
                     repositories: vec![test_warm_roots("repo", &["a1"])],
                 },
-                ..ExecutorHello::current((*entry.advertisement).clone())
+                ..ExecutorHello::simulated((*entry.advertisement).clone())
             },
             sender,
             false,
@@ -19697,7 +19701,7 @@ fn residency_queue_attach_on(
     let (_, advertised) = fleet_entry(id, os, 0, &[]);
     let generation = pool
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(advertised.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(advertised.advertisement)),
             sender,
             id == COLOCATED_EXECUTOR_ID,
         )
@@ -21811,6 +21815,8 @@ fn test_lease(
 ) -> cairn_db::storage::executor_leases::ExecutorLease {
     use cairn_db::storage::executor_leases::{ExecutorLease, LeaseState};
     ExecutorLease {
+        scope: cairn_db::storage::executor_leases::LeaseScope::Whole,
+        capacity_appearance: None,
         id: id.into(),
         executor_id: executor_id.into(),
         executor_name: executor_id.into(),
@@ -22318,7 +22324,7 @@ fn executor_pins_use_enrolled_names_and_remember_advertised_labels() {
         .display_name = "fedora".into();
     let generation = fleet
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(entry.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
             entry.sender,
             false,
         )
@@ -25432,7 +25438,7 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     let generation = orch
         .fleet
         .attach_advertised_executor(
-            ExecutorHello::current(Arc::unwrap_or_clone(advertised.advertisement)),
+            ExecutorHello::simulated(Arc::unwrap_or_clone(advertised.advertisement)),
             sender,
             false,
         )
@@ -27272,4 +27278,215 @@ mod run_batch_stop {
         assert_eq!(told(&mut machine), (false, false));
         assert!(fleet.left_running_at_stop(REQUEST));
     }
+}
+
+#[test]
+fn capacity_lease_keeps_host_floor_and_outstanding_growth_out_of_room() {
+    use cairn_common::executor_protocol::{MachineMemory, ResourceReservation};
+    use cairn_common::wire_vocabulary::Measurement;
+    use cairn_fleet::connection::{capacity_memory_room, capacity_rejection};
+    use cairn_fleet::drain_projection::CapacityReservation;
+
+    const GIB: u64 = 1 << 30;
+    let (_, mut entry) = fleet_entry_at("capacity-lease", "linux", 0, &[], 1);
+    entry.peer_protocol = cairn_common::executor_protocol::PeerProtocol::accept(211).unwrap();
+    entry.capacity_reservation = CapacityReservation {
+        cores: 2,
+        memory_bytes: 8 * GIB,
+    };
+    let health = Arc::make_mut(&mut entry.health);
+    health.machine.memory = Measurement::measured(
+        1,
+        MachineMemory {
+            total_bytes: 32 * GIB,
+            available_bytes: 26 * GIB,
+        },
+    );
+    let demand = ResourceReservation {
+        concurrency_units: 3,
+        memory_bytes: 15 * GIB,
+        ..Default::default()
+    };
+    assert!(capacity_rejection(&entry, &demand, 1).is_some());
+
+    let health = Arc::make_mut(&mut entry.health);
+    health.admission.owed_memory_bytes = Some(GIB);
+    health.allocation.committed_concurrency_units = 3;
+    assert_eq!(
+        capacity_memory_room(&entry),
+        Some((32 * GIB, 22 * GIB, 6 * GIB, 15 * GIB))
+    );
+    assert!(capacity_rejection(&entry, &demand, 1).is_none());
+    assert!(capacity_rejection(
+        &entry,
+        &ResourceReservation {
+            concurrency_units: 4,
+            ..demand.clone()
+        },
+        1
+    )
+    .is_some());
+    assert!(capacity_rejection(
+        &entry,
+        &ResourceReservation {
+            memory_bytes: 16 * GIB,
+            ..demand
+        },
+        1
+    )
+    .is_some());
+}
+
+#[test]
+fn capacity_lease_accounts_for_external_load_and_inference_once() {
+    use cairn_common::executor_protocol::{MachineMemory, PeerProtocol};
+    use cairn_common::wire_vocabulary::Measurement;
+    use cairn_fleet::connection::{capacity_memory_drain_blocker, capacity_memory_room};
+
+    const GIB: u64 = 1 << 30;
+    let now = cairn_fleet::unix_time_ms();
+    let (_, mut entry) = fleet_entry_at("capacity-lease", "linux", 0, &[], now);
+    entry.peer_protocol = PeerProtocol::CURRENT;
+    entry.capacity_reservation.memory_bytes = 16 * GIB;
+    entry.model_residents = vec![model_resident("healthy", 4)];
+    let rank = |inside| {
+        let mut rank = engine_rank("cairn-dsv4f-tp2-r0", (0, now), 0, None);
+        rank.inside_executor_unit = inside;
+        rank.usage.gpu_memory_bytes = Some(4 * GIB);
+        rank
+    };
+
+    for (external, unit, inside, occupied, available, remaining, blocked) in [
+        (14, 40, Some(false), 44, 6, 1, false),
+        (17, 40, Some(false), 44, 3, 0, false),
+        (18, 40, Some(false), 44, 2, 0, true),
+        (14, 43, Some(false), 47, 3, 0, true),
+        (14, 44, Some(true), 44, 6, 1, false),
+        (14, 40, None, 58, 6, 0, true),
+    ] {
+        let health = Arc::make_mut(&mut entry.health);
+        health.machine.memory = Measurement::measured(
+            now,
+            MachineMemory {
+                total_bytes: 64 * GIB,
+                available_bytes: available * GIB,
+            },
+        );
+        health.host.executor_unit_memory = Some(Measurement::measured(now, unit * GIB));
+        health.host.engine_live_usage = Some(Measurement::measured(now, vec![rank(inside)]));
+        health.admission.owed_memory_bytes = Some(GIB);
+        assert_eq!(
+            capacity_memory_room(&entry),
+            Some((64 * GIB, 46 * GIB, occupied * GIB, remaining * GIB)),
+            "external workload {external} GiB, inside={inside:?}",
+        );
+        assert_eq!(capacity_memory_drain_blocker(&entry).is_some(), blocked);
+    }
+
+    let health = Arc::make_mut(&mut entry.health);
+    health.machine.memory = Measurement::measured(
+        now,
+        MachineMemory {
+            total_bytes: 64 * GIB,
+            available_bytes: GIB,
+        },
+    );
+    health.host.engine_live_usage = Some(Measurement::measured(now, vec![rank(Some(false))]));
+    health.admission.owed_memory_bytes = Some(0);
+    assert!(capacity_memory_drain_blocker(&entry).is_some());
+}
+
+#[tokio::test]
+async fn capacity_policy_waits_for_current_revision_after_resize_and_reconnect() {
+    use cairn_common::executor_protocol::{PeerProtocol, WorkPolicyStatus};
+
+    let fleet = Fleet::default();
+    let (id, entry) = fleet_entry_at("policy-host", "linux", 0, &[], 1);
+    let advertisement = (*entry.advertisement).clone();
+    let total = advertisement.capabilities.logical_cores as u32;
+    let attach = || {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let generation = fleet
+            .attach_advertised_executor(
+                super::ExecutorHello::current(advertisement.clone()),
+                sender,
+                false,
+            )
+            .unwrap();
+        (generation, receiver)
+    };
+    let next_policy = |receiver: &mut mpsc::UnboundedReceiver<ExecutorMessage>| loop {
+        if let ExecutorMessage::SetWorkPolicy {
+            generation,
+            revision,
+            max_cpu_cores,
+            lower_priority,
+        } = receiver.try_recv().expect("policy frame")
+        {
+            break (generation, revision, max_cpu_cores, lower_priority);
+        }
+    };
+    let ack = |generation, revision, max_cpu_cores| {
+        fleet.handle_executor_message(
+            &id,
+            generation,
+            ExecutorMessage::WorkPolicyApplied {
+                generation,
+                revision,
+                status: WorkPolicyStatus::Applied {
+                    max_cpu_cores,
+                    priority_pending: false,
+                },
+            },
+        )
+    };
+    let publish = |cores| {
+        let mut projection = fleet.drain_projection.lock().unwrap();
+        projection.set_capacity_reservation(&id, cores, 0);
+        fleet.stamp_drain_projection(&projection);
+    };
+
+    publish(2);
+    for version in [210, 211] {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let hello = ExecutorHello {
+            peer_protocol: PeerProtocol::accept(version).unwrap(),
+            ..ExecutorHello::current(advertisement.clone())
+        };
+        let generation = fleet
+            .attach_advertised_executor(hello, sender, false)
+            .unwrap();
+        assert!(matches!(
+            fleet.executor_work_policy(&id),
+            Some(WorkPolicyStatus::Unsupported { .. })
+        ));
+        while let Ok(message) = receiver.try_recv() {
+            assert!(!matches!(message, ExecutorMessage::SetWorkPolicy { .. }));
+        }
+        assert!(fleet.disconnect_advertised_executor(&id, generation));
+    }
+    let (generation, mut receiver) = attach();
+    let (_, original, _, _) = next_policy(&mut receiver);
+    publish(1);
+    let (_, resized, cores, lower) = next_policy(&mut receiver);
+    assert_eq!((cores, lower), (Some(total - 1), true));
+    assert!(!ack(generation, original, Some(total - 2)));
+    assert_eq!(
+        fleet.executor_work_policy(&id),
+        Some(WorkPolicyStatus::Pending)
+    );
+    assert!(ack(generation, resized, cores));
+
+    assert!(fleet.disconnect_advertised_executor(&id, generation));
+    publish(0);
+    let (new_generation, mut receiver) = attach();
+    assert_ne!(new_generation, generation);
+    let (_, clear, cores, lower) = next_policy(&mut receiver);
+    assert_eq!((cores, lower), (None, false));
+    assert!(!ack(generation, clear, None));
+    assert_eq!(
+        fleet.executor_work_policy(&id),
+        Some(WorkPolicyStatus::Pending)
+    );
+    assert!(ack(new_generation, clear, None));
 }

@@ -208,6 +208,15 @@ pub struct ExecutorHello {
 }
 
 impl ExecutorHello {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn simulated(advertisement: ExecutorAdvertisement) -> Self {
+        use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+        Self {
+            peer_protocol: PeerProtocol::accept(PeerFeature::WorkPolicy.since() - 1).unwrap(),
+            ..Self::current(advertisement)
+        }
+    }
+
     /// A Hello carrying only `advertisement`, from a machine that speaks the
     /// runner's own protocol version and reports no warm roots, build id or
     /// last update.
@@ -416,6 +425,9 @@ impl Fleet {
             drain_blockers: Vec::new(),
             drain_state: Default::default(),
             lease: None,
+            work_policy: None,
+            capacity_reservation: Default::default(),
+            capacity_revision: 0,
             update_hold,
             // Stamped below, under the table lock.
             machine_role: MachineRole::General,
@@ -448,6 +460,10 @@ impl Fleet {
             connection.drain_blockers = connection.drain_state.blockers.clone();
             connection.drained = !connection.drain_blockers.is_empty();
             connection.lease = stamp.lease;
+            connection.capacity_reservation = projection.capacity_reservation(&executor_id);
+            if projection.initialized && !projection.leases_loading {
+                connection.reconcile_work_policy();
+            }
             self.runner_events
                 .record(runner_events::RunnerEvent::drain_changed(
                     &executor_id,

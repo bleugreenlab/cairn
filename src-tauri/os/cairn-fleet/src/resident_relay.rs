@@ -380,7 +380,7 @@ impl ResidentRelays {
             Some(_) => {
                 return Err(
                     "this resident relay is bound to a different link of its executor".into(),
-                )
+                );
             }
             None => return Err(
                 "this resident relay has not been re-announced since its executor's link was lost"
@@ -394,7 +394,7 @@ impl ResidentRelays {
             Some(known) if known != call.process_generation => {
                 return Err(
                     "this resident relay belongs to an earlier start of this process".into(),
-                )
+                );
             }
             Some(_) => {}
             None => context.process_generation = Some(call.process_generation),
@@ -454,6 +454,18 @@ impl ResidentRelays {
                         "run {} does not belong to this incarnation of service `{}`",
                         verified.run_id, incarnation.service
                     ));
+                }
+                if verified.standing {
+                    cairn_core_base::callback_binding::bind_request_to_run(
+                        request,
+                        &verified.run_id,
+                    )?;
+                    request.origin =
+                        Some(cairn_common::protocol::DispatchOrigin::StandingService {
+                            run_id: verified.run_id,
+                            generation: verified.incarnation.generation,
+                        });
+                    return Ok(());
                 }
                 Some(verified.run_id)
             }
@@ -1094,6 +1106,20 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(request.run_id.as_deref(), Some(run));
+            assert_eq!(
+                request.origin,
+                (token == "standing").then(|| {
+                    cairn_common::protocol::DispatchOrigin::StandingService {
+                        run_id: run.to_string(),
+                        generation: 2,
+                    }
+                })
+            );
+            let wire = serde_json::to_value(&request).unwrap();
+            assert!(serde_json::from_value::<CallbackRequest>(wire)
+                .unwrap()
+                .origin
+                .is_none());
         }
         for token in ["previous", "other", "expired"] {
             let auth = bearer(token);

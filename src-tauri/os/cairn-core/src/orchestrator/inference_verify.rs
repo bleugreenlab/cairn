@@ -680,7 +680,10 @@ async fn leased_member(db: &LocalDb, pool: &Pool) -> Result<Option<String>, Stri
         .map_err(|error| format!("read machine leases: {error}"))?;
     Ok(leases
         .into_iter()
-        .find(|lease| pool.has(lease.executor_name.as_str()))
+        .find(|lease| {
+            matches!(lease.scope, cairn_db::storage::executor_leases::LeaseScope::Whole)
+                && pool.has(lease.executor_name.as_str())
+        })
         .map(|lease| {
             format!(
                 "pool {} has {} leased whole to {} (lease {}); verification needs the pool to itself, so it waits for the lease to end",

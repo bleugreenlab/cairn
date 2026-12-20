@@ -258,6 +258,20 @@ pub enum PrincipalRef {
     },
 }
 
+pub fn is_service_principal(node: &str) -> bool {
+    service_principal_ids(node).is_some()
+}
+
+pub fn service_principal_ids(node: &str) -> Option<(&str, &str)> {
+    let (thread, service) = node
+        .strip_prefix("cairn://service-principals/")?
+        .split_once('/')?;
+    [thread, service]
+        .iter()
+        .all(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id))
+        .then_some((thread, service))
+}
+
 fn is_canonical_agent_home(node: &str) -> bool {
     let Some(resource) = parse_uri(node) else {
         return false;
@@ -293,7 +307,7 @@ impl PrincipalRef {
             }
             Self::Agent { node, run_id } => {
                 metadata(node, "node")?;
-                if !is_canonical_agent_home(node) {
+                if !is_canonical_agent_home(node) && !is_service_principal(node) {
                     return Err(IdentityValidationError::InvalidNodeUri);
                 }
                 if let Some(v) = run_id {
@@ -340,6 +354,7 @@ pub enum AppearanceTransport {
     /// A request to an API Cairn serves to outside clients (the models API),
     /// authenticated by the calling client's own credential.
     ServedApi,
+    StandingServiceRelay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

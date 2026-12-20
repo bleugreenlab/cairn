@@ -349,7 +349,22 @@ const LEASE_TTL: KeySpec = KeySpec::new(
     KeyType::Int,
     "minutes the lease stands without renewal; default 30, at most 240",
 );
-const LEASE_ACTION: KeySpec = KeySpec::new("action", KeyType::Str, "renew | release");
+const LEASE_SCOPE: KeySpec = KeySpec::new(
+    "scope",
+    KeyType::Str,
+    "whole | capacity; defaults to capacity when cores or memoryBytes is set, otherwise whole",
+);
+const LEASE_CORES: KeySpec = KeySpec::new(
+    "cores",
+    KeyType::Int,
+    "positive logical cores reserved outside Cairn",
+);
+const LEASE_MEMORY: KeySpec = KeySpec::new(
+    "memoryBytes",
+    KeyType::Int,
+    "positive host RAM bytes reserved outside Cairn",
+);
+const LEASE_ACTION: KeySpec = KeySpec::new("action", KeyType::Str, "renew | resize | release; resize replaces all capacity dimensions and preserves expiry unless ttlMinutes is supplied");
 const LEASE_REVOKE_REASON: KeySpec = KeySpec::new(
     "reason",
     KeyType::Str,
@@ -358,14 +373,14 @@ const LEASE_REVOKE_REASON: KeySpec = KeySpec::new(
 const LEASE_ID: KeySpec = KeySpec::new(
     "leaseId",
     KeyType::Str,
-    "the lease you read; a different lease standing now is refused rather than ended",
+    "the lease you read; required for capacity changes and End Lease on a capacity lease",
 );
 
 pub(crate) const EXECUTOR_LEASE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ExecutorLease,
     uri_template: "cairn://executors/{name}/lease",
     name: "Machine lease",
-    description: "The whole-machine lease on one executor (docs/executor.md, \"Machine leases\"). A lease holds the machine for one holder: the acquiring node, its sub-agent tasks, the fenced_command acts they request, and their terminals and REPLs. Every other caller's new work, check lanes included and the holder's own check lanes too, waits or goes to another machine, and inference placement evicts the machine's unpinned models at once. The read shows the holder, reason, who authorized it, its state (quiescing until no other caller's work or model teardown remains, then active), its expiry, what still blocks quiesce, the models it evicted and the work waiting on it. Start a benchmark only once the state is active. create acquires it behind the operator's approval (once, or always for the project or thread asking) and holds up to about two minutes for it to turn active; patch renews or releases it; delete releases it, or ends any lease as the operator. Running work of the holder's on the machine renews it; it is released when its holder ends, and expires otherwise.",
+    description: "One lease can stand per executor. A whole-machine lease (the default) quiesces other callers and inference, renews on holder activity, and ends with the holder job. A capacity lease reserves positive cores and/or memoryBytes outside Cairn, continues admitting work that fits, and expires at its explicit deadline regardless of batch activity. The read separates placement headroom from acknowledged executor enforcement. Capacity acquire, renew and growth require exact approval or a bounded standing service grant. An authenticated owner can shrink without extending expiry, or release. Capacity changes and operator End Lease require the expected leaseId. See docs/executor.md, Machine leases.",
     read_projections: &[ProjectionSpec {
         key: "format",
         values: "json ({leased:false}, or the lease's id, state, holder, expiresAtMs and the count of work waiting on it)",
@@ -376,8 +391,8 @@ pub(crate) const EXECUTOR_LEASE_CONTRACT: ResourceContract = ResourceContract {
         MutationSpec {
             mode: ChangeMode::Create,
             required: &[LEASE_REASON],
-            optional: &[LEASE_TTL],
-            label: "lease this whole machine",
+            optional: &[LEASE_TTL, LEASE_SCOPE, LEASE_CORES, LEASE_MEMORY],
+            label: "lease this machine or reserve capacity",
             authority: Authority::OperatorApproval {
                 when: ", which",
                 after: " unless a standing grant covers your project or thread",
@@ -387,9 +402,9 @@ pub(crate) const EXECUTOR_LEASE_CONTRACT: ResourceContract = ResourceContract {
         MutationSpec {
             mode: ChangeMode::Patch,
             required: &[LEASE_ACTION],
-            optional: &[LEASE_TTL],
+            optional: &[LEASE_TTL, LEASE_ID, LEASE_CORES, LEASE_MEMORY],
             authority: Authority::Anyone,
-            label: "renew or release the lease you hold",
+            label: "renew, resize or release the lease you hold",
             example: r#"write({changes:[{target:"cairn://executors/bginf-studio/lease",mode:"patch",payload:{action:"renew",ttlMinutes:60}}]})"#,
         },
         MutationSpec {

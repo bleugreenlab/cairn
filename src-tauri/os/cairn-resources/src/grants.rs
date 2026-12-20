@@ -88,6 +88,14 @@ fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> 
         .constraints
         .iter()
         .map(|constraint| match constraint {
+            cairn_common::authorization::AuthorityConstraint::LeaseCapacity {
+                max_cores,
+                max_memory_bytes,
+            } => format!(
+                "maxCores: {}; maxMemoryBytes: {}",
+                max_cores.map_or_else(|| "not granted".to_string(), |value| value.to_string()),
+                max_memory_bytes.map_or_else(|| "not granted".to_string(), |value| value.to_string())
+            ),
             cairn_common::authorization::AuthorityConstraint::SettingsSections { sections } => {
                 format!("sections: {}", sections.join(", "))
             }
@@ -502,7 +510,9 @@ pub async fn read_uses(
         cairn_db::storage::authority::list_grant_uses(&orch.db.local, &project_id, label, 100, 0)
             .await
             .map_err(|error| error.to_string())?;
-    let mut out = String::from("# Grant uses\n\nEvidence of use, never approvals. An empty account means Cairn did not observe the far side (an ssh host).\n\n| Started | Label | Surface | Node | Account | Command |\n|---|---|---|---|---|---|\n");
+    let mut out = String::from(
+        "# Grant uses\n\nEvidence of use, never approvals. An empty account means Cairn did not observe the far side (an ssh host).\n\n| Started | Label | Surface | Node | Account | Command |\n|---|---|---|---|---|---|\n",
+    );
     for row in uses {
         let started = chrono::DateTime::from_timestamp(row.started_at, 0)
             .map(|at| at.to_rfc3339())

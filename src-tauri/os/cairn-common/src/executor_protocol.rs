@@ -12073,9 +12073,6 @@ pub struct LearnedResourceEstimate {
 /// [`NodeScratchGrant`] and a typed pre-shell refusal if the requirement cannot
 /// be met. An older executor would ignore the requirement and could run with
 /// stale or missing input. Ordinary scratch grants are unchanged.
-/// Older executors: raises the minimum to this version, because native dev
-/// home claims would otherwise widen the supported range past
-/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/9356 does not move the number. The executor's storage guard no
 /// longer stops running work on lost capacity accounting (a slow, hung or
@@ -12114,7 +12111,9 @@ pub struct LearnedResourceEstimate {
 /// executor cannot decode the class, ignores the hold so a batch's warm cell is
 /// evicted like any other, and runs a grouped lane alone, serializing the
 /// batch. Merge-queue lanes are placed only on a peer at this version.
-/// Older executors: gated by [`PeerFeature::MergeQueueLanes`].
+/// Older executors: raises the minimum to this version, because adding work
+/// policy would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/9444 does not move the number. Only the executor's test-only batch
 /// helper changed: it now hands a batch's `grant_widening` to each item as the
@@ -12432,7 +12431,13 @@ pub struct LearnedResourceEstimate {
 /// transport workers. The ingest queue still applies frames in order.
 /// The runner still sends Ready after attach and enqueues object updates in
 /// issuance order. Older executors receive the same messages in the same order.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 212;
+///
+/// Version 213 (cairn/10141) adds absolute executor work policy and matching
+/// apply reports, plus optional executor-unit memory and engine membership
+/// telemetry. A runner omits policy frames for a peer that cannot decode them.
+/// Readers ignore unknown telemetry fields; absent readings fall back to host use.
+/// Older executors: gated by [`PeerFeature::WorkPolicy`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 213;
 
 #[cfg(test)]
 #[test]
@@ -12547,10 +12552,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Merge-queue batch lanes: the [`PlacementWorkClass::MergeQueue`] class,
-    /// a sticky cell hold, and companion-group exclusivity. An older peer
-    /// cannot decode the class, so no merge-queue lane is placed there.
-    MergeQueueLanes,
     /// Idle-memory fallback admission ([`AdmissionMode::IdleMemoryFallback`])
     /// and the transient work a room announces. An older peer ignores the
     /// mode and is never judged idle, so no marked offer is sent it.
@@ -12567,11 +12568,11 @@ pub enum PeerFeature {
     AdapterStaging,
     ItemFiles,
     NativeDevHomeClaim,
+    WorkPolicy,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::MergeQueueLanes,
         Self::IdleMemoryFallback,
         Self::ExecutorPrivateRoots,
         Self::KernelFloor,
@@ -12579,6 +12580,7 @@ impl PeerFeature {
         Self::AdapterStaging,
         Self::ItemFiles,
         Self::NativeDevHomeClaim,
+        Self::WorkPolicy,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12589,7 +12591,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::MergeQueueLanes => "MergeQueueLanes",
             Self::IdleMemoryFallback => "IdleMemoryFallback",
             Self::ExecutorPrivateRoots => "ExecutorPrivateRoots",
             Self::KernelFloor => "KernelFloor",
@@ -12597,15 +12598,13 @@ impl PeerFeature {
             Self::AdapterStaging => "AdapterStaging",
             Self::ItemFiles => "ItemFiles",
             Self::NativeDevHomeClaim => "NativeDevHomeClaim",
+            Self::WorkPolicy => "WorkPolicy",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::MergeQueueLanes => {
-                "a merge-queue lane's class, sticky cell and companion exclusivity"
-            }
             Self::IdleMemoryFallback => "admission to an idle machine past its available memory",
             Self::ExecutorPrivateRoots => "cells refused the executor's inference directory",
             Self::KernelFloor => {
@@ -12615,6 +12614,7 @@ impl PeerFeature {
             Self::AdapterStaging => "bucket adapter staging",
             Self::ItemFiles => "per-item input files",
             Self::NativeDevHomeClaim => "executor-side native dev home claims",
+            Self::WorkPolicy => "executor work policy reconciliation",
         }
     }
 }
@@ -12733,7 +12733,7 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v204 executor sends without a containment
+    /// The frames a v205 executor sends without a containment
     /// observation, read by today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -12744,32 +12744,38 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v204/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v205/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v204/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v205/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v204/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v205/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v204 Hello decodes as a Hello");
+            panic!("a v205 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
+        for version in [210, 211, 212] {
+            assert!(!PeerProtocol::accept(version)
+                .unwrap()
+                .supports(PeerFeature::WorkPolicy));
+        }
+        assert!(PeerProtocol::CURRENT.supports(PeerFeature::WorkPolicy));
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v204"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v205"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v204 batch Result decodes as a completed outcome");
+            panic!("a v205 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -24208,6 +24214,8 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_dev_host_eligible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_unit_memory: Option<Measurement<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_memory: Option<SharedMemoryObservation>,
     pub pressure: Option<HostPressureEvidence>,
     /// The host-stall brake's CPU utilisation arm ([`CpuArm::Utilization`]),
@@ -24469,6 +24477,8 @@ pub struct EngineRankUsage {
     /// Whether every member was identified and read. A rank that is not
     /// carries no sums, only what each figure's gap says.
     pub membership_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside_executor_unit: Option<bool>,
     pub usage: EngineLiveUsage,
 }
 
@@ -24639,6 +24649,8 @@ impl InterconnectKind {
 #[serde(rename_all = "camelCase")]
 pub struct MachineSample {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_unit_memory: Option<Measurement<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_memory: Option<SharedMemoryObservation>,
     #[serde(default)]
     pub outside_cpu: Measurement<OutsideCpu>,
@@ -24693,6 +24705,7 @@ impl MachineSample {
     /// The readings `report` carries that a sample carries too.
     pub fn of_report(report: &ExecutorSubstrateReport) -> Self {
         Self {
+            executor_unit_memory: report.host.executor_unit_memory.clone(),
             shared_memory: report.host.shared_memory.clone(),
             outside_cpu: report.machine.outside_cpu.clone(),
             cpu: report.machine.cpu.clone(),
@@ -24960,6 +24973,14 @@ impl ExecutorSubstrateReport {
         adopted |= newer(&mut machine.cpu, &sample.cpu);
         adopted |= newer(&mut machine.outside_cpu, &sample.outside_cpu);
         adopted |= newer(&mut machine.memory, &sample.memory);
+        if let Some(candidate) = &sample.executor_unit_memory {
+            if let Some(current) = &mut host.executor_unit_memory {
+                adopted |= newer(current, candidate);
+            } else {
+                host.executor_unit_memory = Some(candidate.clone());
+                adopted = true;
+            }
+        }
         adopted |= newer(&mut machine.volume, &sample.volume);
         adopted |= match (machine.build_volume.as_mut(), sample.build_volume.as_ref()) {
             (_, None) => false,
@@ -34032,6 +34053,17 @@ pub enum RelayIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ExecutorMessage {
+    SetWorkPolicy {
+        generation: u64,
+        revision: u64,
+        max_cpu_cores: Option<u32>,
+        lower_priority: bool,
+    },
+    WorkPolicyApplied {
+        generation: u64,
+        revision: u64,
+        status: WorkPolicyStatus,
+    },
     Hello {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reach_report: Option<ReachReport>,
@@ -36157,6 +36189,20 @@ mod tests {
                 }],
                 deadline_ms: 120_000,
             },
+            ExecutorMessage::SetWorkPolicy {
+                generation: 3,
+                revision: 2,
+                max_cpu_cores: Some(24),
+                lower_priority: true,
+            },
+            ExecutorMessage::WorkPolicyApplied {
+                generation: 3,
+                revision: 2,
+                status: WorkPolicyStatus::Applied {
+                    max_cpu_cores: Some(24),
+                    priority_pending: true,
+                },
+            },
             ExecutorMessage::AdapterStaged {
                 request_id: "stage-1".into(),
                 outcome: AdapterStageOutcome::Staged {
@@ -36465,7 +36511,7 @@ mod tests {
     /// Every variant, by position. No wildcard arm, so a new variant does not
     /// compile here until it is counted, and `every_message_variant` is held
     /// to it by the tests below.
-    const MESSAGE_VARIANTS: usize = 75;
+    const MESSAGE_VARIANTS: usize = 79;
     fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
         use ExecutorMessage::*;
         match message {
@@ -36546,6 +36592,8 @@ mod tests {
             ExactScratchProbeResult { .. } => 74,
             StageAdapter { .. } => 75,
             AdapterStaged { .. } => 76,
+            SetWorkPolicy { .. } => 77,
+            WorkPolicyApplied { .. } => 78,
         }
     }
 
@@ -38299,6 +38347,7 @@ mod tests {
         };
         let host = HostHealth {
             native_dev_host_eligible: Some(false),
+            executor_unit_memory: None,
             shared_memory: None,
             pressure: Some(HostPressureEvidence {
                 conditions: vec![
@@ -38419,6 +38468,7 @@ mod tests {
                     container_id: None,
                     members: 1,
                     membership_complete: true,
+                    inside_executor_unit: None,
                     usage: EngineLiveUsage {
                         measured_at_unix_ms: 6,
                         cpu: Some(EngineCpuWindow {
@@ -41434,6 +41484,7 @@ mod tests {
             container_id: Some("91debc861b2a".into()),
             members: 3,
             membership_complete: true,
+            inside_executor_unit: None,
             usage: EngineLiveUsage {
                 measured_at_unix_ms: 9,
                 quality: EngineUsageQuality::Sampled,
@@ -43323,4 +43374,28 @@ mod stated_admission_tests {
             "request r1 runs alone: its caller stated exclusive admission for work the executor cannot see; compile-class and unclassified work wait until it ends"
         );
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    tag = "state",
+    rename_all_fields = "camelCase"
+)]
+pub enum WorkPolicyStatus {
+    Pending,
+    Applied {
+        max_cpu_cores: Option<u32>,
+        priority_pending: bool,
+    },
+    PriorityOnly {
+        reason: String,
+        priority_pending: bool,
+    },
+    Unsupported {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
 }

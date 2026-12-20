@@ -1908,9 +1908,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             .and_then(|request| self.attach_object_route(orch, request, &selected, &mut message));
         let sent = if new_admission {
             self.send_new_admission(
-                &selected.executor_id,
-                selected.generation,
-                &selected.sender,
+                &selected,
                 admission_request
                     .as_ref()
                     .expect("new admissions carry placement identity"),
@@ -2101,14 +2099,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         };
         let object_route = self.attach_object_route(orch, request, selected, &mut message);
         if self
-            .send_new_admission(
-                &selected.executor_id,
-                selected.generation,
-                &selected.sender,
-                placement,
-                false,
-                message,
-            )
+            .send_new_admission(selected, placement, false, message)
             .is_err()
         {
             drop(object_route);
@@ -3696,9 +3687,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         let object_route =
             self.attach_object_route(orch.residency(), admission_request, selected, &mut message);
         let admission = self.send_new_admission(
-            &selected.executor_id,
-            selected.generation,
-            &selected.sender,
+            selected,
             admission_request,
             crate::admission_policy::resident_work(admission_request, &selected.executor_id),
             message,

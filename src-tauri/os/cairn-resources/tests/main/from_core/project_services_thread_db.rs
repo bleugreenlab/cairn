@@ -88,6 +88,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
                     service: "judge".into(),
                     generation: 1,
                     default_branch: "main".into(),
+                    lease_service_id: None,
                     role,
                 },
             );

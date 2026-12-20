@@ -288,7 +288,70 @@ pub struct ModelPlacement {
     pub book: tokio::sync::Mutex<Book>,
 }
 
+pub struct CapacityValidationGuard<'a> {
+    _book: tokio::sync::MutexGuard<'a, Book>,
+    _inventory: tokio::sync::MutexGuard<'static, ()>,
+}
+
 impl Fleet {
+    pub async fn lock_capacity_validation(&self) -> CapacityValidationGuard<'_> {
+        let inventory = crate::orchestrator::inference::INVENTORY.lock().await;
+        let book = self.models.book.lock().await;
+        CapacityValidationGuard {
+            _book: book,
+            _inventory: inventory,
+        }
+    }
+
+    pub fn validate_capacity_reservation(
+        &self,
+        executor_id: &str,
+        cores: u32,
+        memory_bytes: u64,
+    ) -> Result<(), String> {
+        use cairn_common::executor_protocol::{
+            ADMISSION_MEMORY_FLOOR_BYTES, EXECUTOR_PROGRESS_FRESHNESS_MS,
+        };
+        use cairn_fleet::connection::{
+            capacity_concurrency_budget, capacity_memory_ceiling, capacity_model_blocker,
+        };
+
+        if cores == 0 && memory_bytes == 0 {
+            return Err("a capacity lease needs a positive core or memory reservation".into());
+        }
+        let connections = self.lock_connections();
+        let entry = connections.get(executor_id).ok_or_else(|| {
+            "capacity reservation requires current facts from an attached executor".to_owned()
+        })?;
+        let now = cairn_fleet::unix_time_ms();
+        if entry.sender.is_closed()
+            || now.saturating_sub(entry.last_progress_unix_ms) > EXECUTOR_PROGRESS_FRESHNESS_MS
+        {
+            return Err("capacity reservation requires fresh executor facts".into());
+        }
+        if cores > 0 {
+            let total = entry.advertisement.capabilities.logical_cores;
+            if capacity_concurrency_budget(entry, cores) == 0 {
+                return Err(format!(
+                    "cannot reserve {cores} cores out of {total}: Cairn needs at least one usable core"
+                ));
+            }
+        }
+        if memory_bytes > 0 {
+            let ceiling = capacity_memory_ceiling(entry, memory_bytes)
+                .ok_or_else(|| "capacity reservation requires a host-memory reading".to_owned())?;
+            if ceiling < ADMISSION_MEMORY_FLOOR_BYTES {
+                return Err(format!(
+                    "cannot reserve {memory_bytes} bytes: the Cairn ceiling would be {ceiling} bytes, below the {ADMISSION_MEMORY_FLOOR_BYTES}-byte schedulable minimum"
+                ));
+            }
+            if let Some(blocker) = capacity_model_blocker(entry, memory_bytes) {
+                return Err(blocker);
+            }
+        }
+        Ok(())
+    }
+
     /// Wake placement's model pass now.
     pub fn wake_model_pass(&self) {
         self.models.wake.notify_one();
@@ -557,11 +620,23 @@ async fn drive(
     // there has yet to take, and what one launched earlier in this pass has
     // not begun to: each holds its need back from the next start beside it.
     let mut held_back: BTreeMap<String, u64> = BTreeMap::new();
-    let hold_back = |held_back: &mut BTreeMap<String, u64>, id: &DeploymentId| {
+    let hold_back = |held_back: &mut BTreeMap<String, u64>, id: &DeploymentId, loading| {
         if let Some(Ok(need)) = needs.get(id) {
             for (machine, bytes) in &need.per_machine {
+                let taken = if loading {
+                    match readings
+                        .get(machine)
+                        .filter(|reading| reading.free_is_host_memory)
+                        .map(|reading| reading.held(id))
+                    {
+                        Some(cairn_fleet::model_room::Attributed::Held(taken)) => taken,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
                 let held = held_back.entry(machine.clone()).or_default();
-                *held = held.saturating_add(*bytes);
+                *held = held.saturating_add(bytes.saturating_sub(taken));
             }
         }
     };
@@ -570,7 +645,7 @@ async fn drive(
             phases.get(&resident.deployment),
             Some(Phase::Starting { .. })
         ) {
-            hold_back(&mut held_back, &resident.deployment);
+            hold_back(&mut held_back, &resident.deployment, true);
         }
     }
     let mut reserving: Vec<&rules::Resident> = state
@@ -619,6 +694,7 @@ async fn drive(
                                 need_bytes: need.per_machine.get(machine).copied(),
                             },
                             shared_with_batches: reading.is_some_and(|r| r.free_is_host_memory),
+                            capacity_limited: reading.is_some_and(|r| r.capacity_limited),
                             batches: running.remove(machine).unwrap_or_default(),
                         },
                     )
@@ -648,7 +724,7 @@ async fn drive(
         };
         let acted = match on {
             None => {
-                hold_back(&mut held_back, id);
+                hold_back(&mut held_back, id, false);
                 inference_control::launch(db, heads, id, now).await
             }
             Some(on) => inference_control::note_waiting(db, id, on, now).await,
@@ -840,6 +916,14 @@ async fn pass_locked(
             (id.clone(), per_machine.unwrap_or_default())
         })
         .collect();
+    host.publish(machine_residents(
+        &inventory,
+        &plan,
+        &phases,
+        &footprints,
+        &pins,
+    ));
+    let readings = heads.readings();
     drive(
         db,
         host,

@@ -347,6 +347,24 @@ impl Fleet {
             ExecutorMessage::SnapshotUpdated { snapshot, health } => {
                 self.apply_executor_snapshot(executor_id, generation, snapshot, health)
             }
+            ExecutorMessage::WorkPolicyApplied {
+                generation: reported,
+                revision,
+                status,
+            } => {
+                let accepted = generation == reported
+                    && self
+                        .lock_connections()
+                        .get_mut(executor_id)
+                        .filter(|entry| entry.generation == generation)
+                        .and_then(|entry| entry.work_policy.as_mut())
+                        .is_some_and(|policy| policy.acknowledge(revision, status));
+                if accepted {
+                    self.runtime.connection_ready.notify_waiters();
+                    self.machine_facts_posted(executor_id);
+                }
+                accepted
+            }
             ExecutorMessage::Heartbeat {
                 advertisement,
                 health,

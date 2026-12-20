@@ -27,7 +27,13 @@ pub trait ServiceBootHost:
         home: &str,
         callback: &super::types::ResidentCallback,
     ) -> Result<(LeaseAudience, String), CallError>;
-    async fn register_standing_run(&self, cell: &Cell, generation: u64, run_id: &str);
+    async fn register_standing_run(
+        &self,
+        cell: &Cell,
+        generation: u64,
+        run_id: &str,
+        lease_service_id: Option<String>,
+    );
     async fn finalize_standing_run(&self, project_id: &str, run_id: &str, reason: &str);
     fn inactive_callback_audience(&self) -> Result<LeaseAudience, CallError>;
     async fn probe_native_service(
@@ -542,7 +548,8 @@ async fn prepare_standing_run(
             return Err(error);
         }
     };
-    host.register_standing_run(cell, generation, &run_id).await;
+    host.register_standing_run(cell, generation, &run_id, package.lease_service_id.clone())
+        .await;
     let mut env: Vec<(String, String)> = package
         .declaration
         .env

@@ -103,6 +103,10 @@ pub enum DispatchOrigin {
     /// what the client profile and its own standing grants admit. Boxed for
     /// the same reason as [`Self::RowWrite`].
     ApiClient(Box<ApiClientOrigin>),
+    StandingService {
+        run_id: String,
+        generation: u64,
+    },
 }
 
 /// The served-API client a request was authenticated as.
@@ -240,7 +244,8 @@ impl CallbackRequest {
                 | DispatchOrigin::RelayedRunLessProcess(_)
                 | DispatchOrigin::RelayedJobProcess(_)
                 | DispatchOrigin::DesktopOperator
-                | DispatchOrigin::ApiClient(_),
+                | DispatchOrigin::ApiClient(_)
+                | DispatchOrigin::StandingService { .. },
             )
             | None => None,
         }

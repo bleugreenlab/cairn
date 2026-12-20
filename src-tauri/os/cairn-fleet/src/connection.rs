@@ -94,6 +94,9 @@ pub struct ExecutorConnectionState {
     /// The whole-machine lease standing on this machine, stamped with the
     /// drain state and under the same lock, for the reason `drained` is.
     pub lease: Option<Arc<LeaseView>>,
+    pub work_policy: Option<WorkPolicyRequest>,
+    pub capacity_reservation: crate::drain_projection::CapacityReservation,
+    pub capacity_revision: u64,
     /// Whether the self-update rollout is emptying this machine so it can be
     /// replaced. Stamped by every rollout pass and on attach, for the reason
     /// `drained` is, and cleared by the pass that ends its turn.
@@ -965,6 +968,286 @@ pub fn idle_fallback(
     }
 }
 
+pub fn capacity_memory_room(entry: &ExecutorConnectionState) -> Option<(u64, u64, u64, u64)> {
+    capacity_memory_room_excluding(entry, 0, true)
+}
+
+pub fn capacity_memory_room_for_inference(entry: &ExecutorConnectionState) -> Option<u64> {
+    capacity_memory_room_excluding(entry, 0, false).map(|(_, _, _, remaining)| remaining)
+}
+
+fn capacity_memory_room_excluding(
+    entry: &ExecutorConnectionState,
+    claim_owed_bytes: u64,
+    reserve_model_growth: bool,
+) -> Option<(u64, u64, u64, u64)> {
+    use cairn_common::executor_protocol::ADMISSION_MEMORY_FLOOR_BYTES as FLOOR;
+
+    let memory = entry.health.machine.memory.value()?;
+    let ceiling = capacity_memory_ceiling(entry, entry.capacity_reservation.memory_bytes)?;
+    let (occupied, model_owed) = capacity_memory_usage(entry, memory.used_bytes());
+    let owed = entry
+        .health
+        .admission
+        .owed_memory_bytes?
+        .saturating_sub(claim_owed_bytes)
+        .saturating_add(if reserve_model_growth { model_owed } else { 0 });
+    let remaining = memory
+        .available_bytes
+        .saturating_sub(FLOOR)
+        .min(ceiling.saturating_sub(occupied))
+        .saturating_sub(owed);
+    Some((memory.total_bytes, ceiling, occupied, remaining))
+}
+
+pub fn capacity_memory_ceiling(entry: &ExecutorConnectionState, reserved: u64) -> Option<u64> {
+    use cairn_common::executor_protocol::ADMISSION_MEMORY_FLOOR_BYTES as FLOOR;
+    Some(
+        entry
+            .health
+            .machine
+            .memory
+            .value()?
+            .total_bytes
+            .saturating_sub(FLOOR)
+            .saturating_sub(reserved)
+            .min(
+                entry
+                    .advertisement
+                    .capabilities
+                    .memory_budget_bytes
+                    .unwrap_or(u64::MAX),
+            ),
+    )
+}
+
+pub fn capacity_memory_drain_blocker(entry: &ExecutorConnectionState) -> Option<String> {
+    use cairn_common::executor_protocol::ADMISSION_MEMORY_FLOOR_BYTES as FLOOR;
+    if entry.capacity_reservation.memory_bytes == 0 {
+        return None;
+    }
+    let (Some(memory), Some(ceiling), Some(owed)) = (
+        entry.health.machine.memory.value(),
+        capacity_memory_ceiling(entry, entry.capacity_reservation.memory_bytes),
+        entry.health.admission.owed_memory_bytes,
+    ) else {
+        return Some("waiting for host memory and outstanding growth measurements".into());
+    };
+    let (occupied, model_owed) = capacity_memory_usage(entry, memory.used_bytes());
+    let owed = owed.saturating_add(model_owed);
+    let available = memory.available_bytes.saturating_sub(FLOOR);
+    if memory.available_bytes >= FLOOR
+        && occupied <= ceiling
+        && owed <= available.min(ceiling.saturating_sub(occupied))
+    {
+        return None;
+    }
+    Some(format!(
+        "waiting for host memory to drain: {occupied} bytes accounted as occupied, {owed} bytes owed, Cairn ceiling {ceiling} bytes, {available} bytes available above the host floor"
+    ))
+}
+
+fn capacity_memory_usage(entry: &ExecutorConnectionState, host_used: u64) -> (u64, u64) {
+    let models = &entry.model_residents;
+    let host = &entry.health.host;
+    if let Some(usage) = measured_capacity_usage(entry) {
+        return usage;
+    }
+    (
+        host_used,
+        crate::model_room::resident_room(models, crate::model_room::model_held_bytes(host, models))
+            .unmet_bytes,
+    )
+}
+
+fn measured_capacity_usage(entry: &ExecutorConnectionState) -> Option<(u64, u64)> {
+    use cairn_common::executor_protocol::MACHINE_READING_STALE_AFTER_MS;
+
+    let host = &entry.health.host;
+    let now = unix_time_ms();
+    let fresh = |at| now.saturating_sub(at) <= MACHINE_READING_STALE_AFTER_MS;
+    let unit = host.executor_unit_memory.as_ref()?;
+    let mut occupied = *unit.value().filter(|_| fresh(unit.measured_at_unix_ms))?;
+    let mut owed = 0_u64;
+    let mut seen = HashSet::new();
+    for model in entry.model_residents.iter().filter(|model| model.unified) {
+        if model.phase == "reserving" {
+            owed = owed.saturating_add(model.held_bytes?);
+            continue;
+        }
+        let reading = host.engine_live_usage.as_ref()?;
+        let ranks = reading
+            .value()
+            .filter(|_| fresh(reading.measured_at_unix_ms))?;
+        if model.engine_names.is_empty() {
+            return None;
+        }
+        let loading = model.phase != "healthy";
+        let mut allocated = 0_u64;
+        for name in &model.engine_names {
+            if !seen.insert(name) {
+                return None;
+            }
+            let rank = ranks.iter().find(|rank| &rank.name == name)?;
+            if !rank.membership_complete {
+                return None;
+            }
+            let inside = rank.inside_executor_unit?;
+            if inside && !loading {
+                continue;
+            }
+            let bytes = rank
+                .usage
+                .unified_footprint_bytes
+                .or(rank.usage.gpu_memory_bytes)?;
+            allocated = allocated.saturating_add(bytes);
+            if !inside {
+                occupied = occupied.saturating_add(bytes);
+            }
+        }
+        if loading {
+            owed = owed.saturating_add(model.held_bytes?.saturating_sub(allocated));
+        }
+    }
+    Some((occupied, owed))
+}
+
+pub fn capacity_model_blocker(entry: &ExecutorConnectionState, reserved: u64) -> Option<String> {
+    if reserved == 0 {
+        return None;
+    }
+    let models: Vec<_> = entry
+        .model_residents
+        .iter()
+        .filter(|model| model.unified)
+        .collect();
+    if models.is_empty() {
+        return None;
+    }
+    let mut required = 0_u64;
+    for model in &models {
+        let Some(bytes) = model.held_bytes else {
+            return Some(format!(
+                "cannot protect {reserved} bytes: {} ({}) has no measured or predicted host-memory footprint",
+                model.deployment, model.phase
+            ));
+        };
+        required = required.saturating_add(bytes);
+    }
+    let Some(ceiling) = capacity_memory_ceiling(entry, reserved) else {
+        return Some("cannot validate resident models without a host-memory reading".into());
+    };
+    if required <= ceiling {
+        return None;
+    }
+    let blockers = models
+        .iter()
+        .map(|model| model.deployment.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("cannot protect {reserved} bytes: resident or loading models ({blockers}) need {required} bytes against a Cairn ceiling of {ceiling} bytes"))
+}
+
+pub fn effective_concurrency_budget(entry: &ExecutorConnectionState) -> u32 {
+    capacity_concurrency_budget(entry, entry.capacity_reservation.cores)
+}
+
+pub fn capacity_concurrency_budget(entry: &ExecutorConnectionState, reserved: u32) -> u32 {
+    use cairn_common::executor_protocol::{admission_concurrency_budget, interactive_cpu_reserve};
+    let capabilities = &entry.advertisement.capabilities;
+    let configured = capabilities.admission_concurrency_budget();
+    if reserved == 0 {
+        return configured;
+    }
+    let remaining = capabilities.logical_cores.saturating_sub(reserved as usize);
+    if remaining == 0 {
+        return 0;
+    }
+    let host_floor = if entry.colocated {
+        interactive_cpu_reserve(capabilities.logical_cores)
+    } else {
+        0
+    };
+    configured.min(admission_concurrency_budget(remaining).saturating_sub(host_floor))
+}
+
+pub fn capacity_rejection(
+    entry: &ExecutorConnectionState,
+    demand: &ResourceReservation,
+    now: u64,
+) -> Option<PlacementRejectionReason> {
+    capacity_rejection_for_claim(entry, demand, now, None)
+}
+
+pub(crate) fn capacity_rejection_for_claim(
+    entry: &ExecutorConnectionState,
+    demand: &ResourceReservation,
+    now: u64,
+    claim: Option<&cairn_common::executor_protocol::CellRequest>,
+) -> Option<PlacementRejectionReason> {
+    if entry.work_policy_pending() {
+        return Some(PlacementRejectionReason::Drained);
+    }
+    let reserved = entry.capacity_reservation;
+    if reserved == Default::default() {
+        return None;
+    }
+    let posted_claim = claim.and_then(|claim| {
+        entry.health.admission.owing.iter().find(|row| {
+            matches!(
+                &row.subject,
+                cairn_common::executor_protocol::LiveUsageSubject::Command {
+                    request_id,
+                    attempt_id,
+                } if *request_id == claim.request_id && *attempt_id == claim.attempt_id
+            )
+        })
+    });
+    let detail = if reserved.memory_bytes > 0 {
+        let requested = demand.memory_charge_bytes().max(1);
+        let own_owed = posted_claim.map_or(0, |row| row.owed_bytes());
+        match capacity_memory_room_excluding(entry, own_owed, true) {
+            Some((total, ceiling, occupied, remaining)) => {
+                if requested > remaining {
+                    Some(format!(
+                        "capacity lease: reserved {} bytes, total {total}, Cairn ceiling {ceiling}, accounted occupied {occupied}, remaining {remaining}, requested {requested}",
+                        reserved.memory_bytes
+                    ))
+                } else {
+                    None
+                }
+            }
+            None => Some(format!(
+                "capacity lease: reserved {} bytes, requested {requested}; host memory or owed growth is not measured",
+                reserved.memory_bytes
+            )),
+        }
+    } else {
+        None
+    };
+    let detail = detail.or_else(|| {
+        if reserved.cores == 0 {
+            return None;
+        }
+        let total = entry.advertisement.capabilities.logical_cores;
+        let effective = effective_concurrency_budget(entry);
+        let occupied = entry.health.allocation.committed_concurrency_units.max(
+            entry.health.admission.active_reservation.concurrency_units,
+        );
+        let requested = demand.concurrency_units.max(1);
+        let additional = if posted_claim.is_some() { 0 } else { requested };
+        (occupied.saturating_add(additional) > effective || requested > effective).then(|| format!(
+            "capacity lease: reserved {} cores out of {total}; effective {effective}, occupied {occupied}, requested {requested} admission units",
+            reserved.cores
+        ))
+    })?;
+    Some(PlacementRejectionReason::Declined {
+        reason: cairn_common::executor_protocol::DeclineReason::Constraint,
+        detail: Some(detail),
+        declined_at_unix_ms: now,
+    })
+}
+
 pub fn executor_memory_bound(entry: &ExecutorConnectionState) -> Option<u64> {
     entry
         .advertisement
@@ -1136,6 +1419,7 @@ pub fn stated_floor_rejection(
 #[derive(Debug)]
 pub struct SelectedExecutor {
     pub executor_id: String,
+    pub capacity_revision: u64,
     pub device_id: String,
     pub generation: u64,
     pub sender: mpsc::UnboundedSender<ExecutorMessage>,
@@ -1157,6 +1441,7 @@ pub fn selected_executor(entry: &ExecutorConnectionState) -> SelectedExecutor {
         executor_id: entry.identity.executor_id.clone(),
         device_id: entry.identity.device_id.clone(),
         generation: entry.generation,
+        capacity_revision: entry.capacity_revision,
         sender: entry.sender.clone(),
         colocated: entry.colocated,
         capabilities: entry.advertisement.capabilities.clone(),
@@ -1433,5 +1718,94 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         } else {
             crate::placement::LinkRestoration::NotRestoring
         }
+    }
+}
+
+use cairn_common::executor_protocol::WorkPolicyStatus;
+
+#[derive(Clone)]
+pub struct WorkPolicyRequest {
+    revision: u64,
+    cores: Option<u32>,
+    lower: bool,
+    status: Option<WorkPolicyStatus>,
+}
+
+impl WorkPolicyRequest {
+    pub fn acknowledge(&mut self, revision: u64, status: WorkPolicyStatus) -> bool {
+        if self.revision != revision || self.status.is_some() || status == WorkPolicyStatus::Pending
+        {
+            return false;
+        }
+        self.status = Some(match status {
+            WorkPolicyStatus::Applied { max_cpu_cores, .. } if max_cpu_cores != self.cores => {
+                WorkPolicyStatus::Failed {
+                    reason: "executor acknowledged a different CPU ceiling".into(),
+                }
+            }
+            status => status,
+        });
+        true
+    }
+}
+
+impl ExecutorConnectionState {
+    fn supports_work_policy(&self) -> bool {
+        use cairn_common::executor_protocol::PeerFeature;
+        !self.colocated && self.peer_protocol.supports(PeerFeature::WorkPolicy)
+    }
+
+    pub fn reconcile_work_policy(&mut self) {
+        if !self.supports_work_policy() {
+            return;
+        }
+        let reserved = self.capacity_reservation;
+        let lower = reserved.cores > 0 || reserved.memory_bytes > 0;
+        let cores = (reserved.cores > 0).then(|| {
+            let total = self.advertisement.capabilities.logical_cores;
+            u32::try_from(total.saturating_sub(reserved.cores as usize)).unwrap_or(u32::MAX)
+        });
+        if self
+            .work_policy
+            .as_ref()
+            .is_some_and(|policy| policy.cores == cores && policy.lower == lower)
+        {
+            return;
+        }
+        let revision = self
+            .work_policy
+            .as_ref()
+            .map_or(1, |policy| policy.revision + 1);
+        self.work_policy = Some(WorkPolicyRequest {
+            revision,
+            cores,
+            lower,
+            status: None,
+        });
+        let _ = self.sender.send(ExecutorMessage::SetWorkPolicy {
+            generation: self.generation,
+            revision,
+            max_cpu_cores: cores,
+            lower_priority: lower,
+        });
+    }
+
+    pub fn work_policy_pending(&self) -> bool {
+        self.supports_work_policy()
+            && self.work_policy.as_ref().is_none_or(|policy| {
+                matches!(policy.status, None | Some(WorkPolicyStatus::Failed { .. }))
+            })
+    }
+
+    pub fn work_policy_status(&self) -> WorkPolicyStatus {
+        if !self.supports_work_policy() {
+            return WorkPolicyStatus::Unsupported {
+                reason: "executor does not negotiate work policy on this link".into(),
+            };
+        }
+        self.work_policy
+            .as_ref()
+            .and_then(|policy| policy.status.clone())
+            .unwrap_or(WorkPolicyStatus::Pending)
     }
 }

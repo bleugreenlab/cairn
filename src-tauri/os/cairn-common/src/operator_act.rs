@@ -31,6 +31,8 @@ pub enum OperatorActType {
     SecurityKeyEnroll,
     #[serde(rename = "security_key.revoke")]
     SecurityKeyRevoke,
+    #[serde(rename = "capacity_grant.mint")]
+    CapacityGrantMint,
     #[serde(rename = "storage.backend.set")]
     StorageBackendSet,
     #[serde(rename = "storage.backup.reduce")]
@@ -78,6 +80,7 @@ impl OperatorActType {
             Self::MacKeyForcedRemovalCancel => "mac_key.forced_removal_cancel",
             Self::SecurityKeyEnroll => "security_key.enroll",
             Self::SecurityKeyRevoke => "security_key.revoke",
+            Self::CapacityGrantMint => "capacity_grant.mint",
             Self::StorageBackendSet => "storage.backend.set",
             Self::StorageBackupReduce => "storage.backup.reduce",
             Self::StorageBackupDestinationAdd => "storage.backup.destination.add",
@@ -141,6 +144,13 @@ pub enum OperatorAct<'a> {
     SecurityKeyRevoke {
         key_id: &'a str,
         key_label: &'a str,
+    },
+    CapacityGrantMint {
+        executor_id: &'a str,
+        service_run_id: &'a str,
+        service_principal: &'a str,
+        max_cores: &'a str,
+        max_memory_bytes: &'a str,
     },
     /// Changing `storage.backend`; `from` and `to` are the in-force and
     /// proposed backend descriptors.
@@ -258,6 +268,22 @@ impl<'a> OperatorAct<'a> {
             Self::SecurityKeyRevoke { key_id, key_label } => (
                 SecurityKeyRevoke,
                 vec![("key_id", Text(key_id)), ("key_label", Text(key_label))],
+            ),
+            Self::CapacityGrantMint {
+                executor_id,
+                service_run_id,
+                service_principal,
+                max_cores,
+                max_memory_bytes,
+            } => (
+                CapacityGrantMint,
+                vec![
+                    ("executor_id", Text(executor_id)),
+                    ("service_run_id", Text(service_run_id)),
+                    ("service_principal", Text(service_principal)),
+                    ("max_cores", Text(max_cores)),
+                    ("max_memory_bytes", Text(max_memory_bytes)),
+                ],
             ),
             Self::StorageBackendSet { from, to } => (
                 StorageBackendSet,

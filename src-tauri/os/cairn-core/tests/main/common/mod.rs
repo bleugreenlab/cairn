@@ -1029,7 +1029,7 @@ pub fn drop_link(orch: &Orchestrator, executor_id: &str) -> u64 {
             .attach_advertised_executor(
                 cairn_core::internal::fleet::ExecutorHello {
                     warm_roots: link.warm_roots.whole(&Arc::new(link.pool.warm_roots())),
-                    ..cairn_core::internal::fleet::ExecutorHello::current(hello)
+                    ..cairn_core::internal::fleet::ExecutorHello::simulated(hello)
                 },
                 link.tx.clone(),
                 link.colocated,
@@ -1217,7 +1217,7 @@ fn attach_executor(
         .attach_advertised_executor(
             cairn_core::internal::fleet::ExecutorHello {
                 warm_roots: warm_roots.whole(&Arc::new(executor_pool.warm_roots())),
-                ..cairn_core::internal::fleet::ExecutorHello::current(hello)
+                ..cairn_core::internal::fleet::ExecutorHello::simulated(hello)
             },
             tx,
             colocated,

@@ -79,6 +79,8 @@ pub struct DrainProjection<const START_OPEN: bool> {
     fences: HashMap<String, (AdmissionFenceToken, DrainBlocker)>,
     /// Active whole-machine leases by executor id.
     pub leases: HashMap<String, Arc<LeaseView>>,
+    pub capacity_leases: HashMap<String, Arc<LeaseView>>,
+    capacity_reservations: HashMap<String, CapacityReservation>,
     /// Set while the runner reads leases back after a restart; admission
     /// stays closed meanwhile, as before the settings load.
     pub leases_loading: bool,
@@ -98,13 +100,42 @@ impl<const START_OPEN: bool> Default for DrainProjection<START_OPEN> {
             committed_drains: Default::default(),
             fences: HashMap::new(),
             leases: HashMap::new(),
+            capacity_leases: HashMap::new(),
+            capacity_reservations: HashMap::new(),
             leases_loading: false,
             lease_admissions: HashMap::new(),
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapacityReservation {
+    pub cores: u32,
+    pub memory_bytes: u64,
+}
+
 impl<const START_OPEN: bool> DrainProjection<START_OPEN> {
+    pub fn set_capacity_reservation(&mut self, executor_id: &str, cores: u32, memory_bytes: u64) {
+        if cores == 0 && memory_bytes == 0 {
+            self.capacity_reservations.remove(executor_id);
+        } else {
+            self.capacity_reservations.insert(
+                executor_id.to_owned(),
+                CapacityReservation {
+                    cores,
+                    memory_bytes,
+                },
+            );
+        }
+    }
+
+    pub fn capacity_reservation(&self, executor_id: &str) -> CapacityReservation {
+        self.capacity_reservations
+            .get(executor_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn evaluate_admission(
         &self,
         executor_id: &str,

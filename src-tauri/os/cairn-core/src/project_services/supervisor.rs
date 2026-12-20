@@ -338,7 +338,13 @@ impl ServiceBootHost for Orchestrator {
         Ok((audience, token))
     }
 
-    async fn register_standing_run(&self, cell: &Cell, generation: u64, run_id: &str) {
+    async fn register_standing_run(
+        &self,
+        cell: &Cell,
+        generation: u64,
+        run_id: &str,
+        lease_service_id: Option<String>,
+    ) {
         self.project_services.runs.insert(
             run_id,
             ServiceRun {
@@ -348,6 +354,7 @@ impl ServiceBootHost for Orchestrator {
                 service: cell.service.clone(),
                 generation,
                 default_branch: default_branch(self, &cell.project_id).await,
+                lease_service_id,
                 role: ServiceRunRole::Standing,
             },
         );
@@ -929,6 +936,7 @@ async fn delegate(
             service: cell.service.clone(),
             generation,
             default_branch: default_branch(orch, &cell.project_id).await,
+            lease_service_id: None,
             role: ServiceRunRole::Delegated {
                 caller_kind: request.caller.kind,
                 acting_for: request.caller.acting_for.clone(),

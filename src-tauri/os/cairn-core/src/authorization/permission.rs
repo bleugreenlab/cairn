@@ -453,7 +453,7 @@ pub(crate) async fn await_permission_decision(
         Err(e) => {
             return PermissionWait::Unavailable(format!(
                 "permission service unavailable: failed to store request: {e}"
-            ))
+            ));
         }
     };
 
@@ -1048,7 +1048,9 @@ impl Drop for InlineChildWithdrawal {
             return;
         };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            log::warn!("permission {request_id} outlived its JavaScript cell with no runtime to withdraw it");
+            log::warn!(
+                "permission {request_id} outlived its JavaScript cell with no runtime to withdraw it"
+            );
             return;
         };
         cairn_common::task::spawn_on(&runtime, async move {
@@ -1348,6 +1350,9 @@ impl AnswerSurface {
             )),
             AppearanceTransport::Ingress => {
                 Err("an ingress delivery never answers a permission".to_string())
+            }
+            AppearanceTransport::StandingServiceRelay => {
+                Err("a standing service callback never answers a permission".to_string())
             }
             AppearanceTransport::ServedApi => {
                 Err("a served-API request never answers a permission".to_string())
@@ -2134,7 +2139,8 @@ async fn apply_allow_all(
     log::info!(
         "permission {request_id}: operator {} ({}) turned off agent '{}' containment fence for execution {}",
         serde_json::to_string(approval.actor()).unwrap_or_else(|_| "<invalid actor>".to_string()),
-        serde_json::to_string(&approval.appearance().evidence().transport).unwrap_or_else(|_| "<invalid transport>".to_string()),
+        serde_json::to_string(&approval.appearance().evidence().transport)
+            .unwrap_or_else(|_| "<invalid transport>".to_string()),
         plan.agent_id,
         plan.execution_id,
     );
@@ -2154,7 +2160,9 @@ fn withdrawn_reply(response: Option<&str>, allow_all: bool) -> String {
 
 fn with_allow_all_note(notice: String, allow_all: bool) -> String {
     if allow_all {
-        format!("{notice} 'Allow all' was not applied either: this agent's containment fence is unchanged.")
+        format!(
+            "{notice} 'Allow all' was not applied either: this agent's containment fence is unchanged."
+        )
     } else {
         notice
     }
@@ -2393,7 +2401,7 @@ async fn resolve_permission_request_impl(
             }
             Approval::NoPath(detail) => {
                 return Err(format!(
-                "{OPERATOR_PENDING_REFUSAL} this prompt names no host path to widen -- either the \
+                    "{OPERATOR_PENDING_REFUSAL} this prompt names no host path to widen -- either the \
                  sandbox blocked a command without reporting which path it touched, or the \
                  prompt was recorded by a \
                  build whose crossing kind ('{}') this one does not recognize. Nothing runs with \
@@ -2401,9 +2409,9 @@ async fn resolve_permission_request_impl(
                  answer to approve, and only an operator may allow it. This answer came from \
                  '{}', which may deny it, or allow a path-scoped crossing. The request is still \
                  pending for the operator.",
-                detail.kind,
-                answer.issuer(),
-            ));
+                    detail.kind,
+                    answer.issuer(),
+                ));
             }
             Approval::SensitiveRead => {
                 return Err(format!(
@@ -4783,7 +4791,7 @@ fn who_binding(
             format!("{provider}/{namespace}/{id}")
         }
         Some(PrincipalRef::Agent { .. }) => {
-            return Err("A standing grant cannot bind an agent appearance".into())
+            return Err("A standing grant cannot bind an agent appearance".into());
         }
     };
     let place = match audience.project_id.as_deref() {

@@ -4316,6 +4316,7 @@ mod tests {
                 },
                 service: "test".into(),
                 generation: 1,
+                lease_service_id: None,
                 default_branch: "main".into(),
                 role: ServiceRunRole::Delegated {
                     caller_kind: cairn_fleet::project_services::protocol::CallerKind::Agent,

@@ -819,6 +819,11 @@ pub fn systemd_unit_contents(spec: &ServiceSpec) -> String {
         Some(secs) => format!("TimeoutStopSec={secs}\n"),
         None => String::new(),
     };
+    let delegation = if spec.unit_name == EXECUTOR_UNIT {
+        "Delegate=cpu\nDelegateSubgroup=supervisor\n"
+    } else {
+        ""
+    };
     let bounds = match spec.bounds {
         Some(bounds) => format!(
             "MemoryMax={}\nMemorySwapMax=0\nTasksMax={}\nWatchdogSec={}\nNotifyAccess=main\n",
@@ -843,7 +848,7 @@ Restart={restart}\n\
 RestartSec={restart_delay}\n\
 {stop_timeout}\
 OOMPolicy=continue\n\
-{bounds}\
+{bounds}{delegation}\
 \n\
 [Install]\n\
 WantedBy=default.target\n",
@@ -875,7 +880,12 @@ fn cgroup_is_unit(proc_self_cgroup: &str, unit_name: &str) -> bool {
             return false;
         };
         (controllers.is_empty() || controllers == "name=systemd")
-            && path.rsplit('/').next() == Some(unit_name)
+            && (path.rsplit('/').next() == Some(unit_name)
+                || (unit_name == EXECUTOR_UNIT
+                    && path
+                        .strip_suffix("/supervisor")
+                        .and_then(|parent| parent.rsplit('/').next())
+                        == Some(unit_name)))
     })
 }
 

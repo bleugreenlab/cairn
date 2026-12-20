@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cairn_common::executor_protocol::ExecutingCellRequest;
-use cairn_db::storage::executor_leases::ExecutorLease;
+use cairn_db::storage::executor_leases::{ExecutorLease, LeaseScope};
 use serde_json::json;
 
 use super::Fleet;
@@ -37,21 +37,21 @@ use cairn_fleet::leases::{
 impl Fleet {
     /// The machine's active lease, if one stands.
     pub fn active_lease(&self, executor_id: &str) -> Option<Arc<LeaseView>> {
-        self.drain_projection
-            .lock()
-            .unwrap()
+        let projection = self.drain_projection.lock().unwrap();
+        projection
             .leases
             .get(executor_id)
+            .or_else(|| projection.capacity_leases.get(executor_id))
             .cloned()
     }
 
     /// Every active lease.
     pub fn active_leases(&self) -> Vec<Arc<LeaseView>> {
-        self.drain_projection
-            .lock()
-            .unwrap()
+        let projection = self.drain_projection.lock().unwrap();
+        projection
             .leases
             .values()
+            .chain(projection.capacity_leases.values())
             .cloned()
             .collect()
     }
@@ -78,15 +78,40 @@ impl Fleet {
     /// waiting work is figured again, as for a drain.
     pub(crate) fn publish_lease(&self, view: LeaseView) {
         let mut projection = self.drain_projection.lock().unwrap();
-        projection
-            .leases
-            .insert(view.lease.executor_id.clone(), Arc::new(view));
+        let executor_id = view.lease.executor_id.clone();
+        match &view.lease.scope {
+            LeaseScope::Whole => {
+                projection.leases.insert(executor_id, Arc::new(view));
+            }
+            LeaseScope::Capacity { reservation, .. } => {
+                projection.set_capacity_reservation(
+                    &executor_id,
+                    reservation.cores.map_or(0, |cores| cores.get()),
+                    reservation.memory_bytes.map_or(0, |bytes| bytes.get()),
+                );
+                projection
+                    .capacity_leases
+                    .insert(executor_id, Arc::new(view));
+                self.wake_model_pass();
+            }
+        }
         self.stamp_drain_projection(&projection);
     }
 
     /// Remove the machine's lease if it is `lease_id`, waking the work it held.
     pub(crate) fn withdraw_lease(&self, executor_id: &str, lease_id: &str) -> bool {
         let mut projection = self.drain_projection.lock().unwrap();
+        if projection
+            .capacity_leases
+            .get(executor_id)
+            .is_some_and(|view| view.lease.id == lease_id)
+        {
+            projection.capacity_leases.remove(executor_id);
+            projection.set_capacity_reservation(executor_id, 0, 0);
+            self.stamp_drain_projection(&projection);
+            self.wake_model_pass();
+            return true;
+        }
         if projection
             .leases
             .get(executor_id)
@@ -195,6 +220,38 @@ pub fn lease_request(
 }
 
 fn record(orch: &Orchestrator, lease: &ExecutorLease, change: &str, principal: Option<&str>) {
+    let (before, after, service_principal) = match &lease.scope {
+        LeaseScope::Whole => (None, None, None),
+        LeaseScope::Capacity {
+            reservation,
+            owner_principal,
+        } => {
+            let before = if lease.is_released() {
+                Some(*reservation)
+            } else {
+                orch.fleet
+                    .active_lease(&lease.executor_id)
+                    .and_then(|view| match view.lease.scope {
+                        LeaseScope::Capacity { reservation, .. } => Some(reservation),
+                        LeaseScope::Whole => None,
+                    })
+            };
+            let after = (!lease.is_released()).then_some(*reservation);
+            (before, after, Some(owner_principal))
+        }
+    };
+    let appearance = lease
+        .capacity_appearance
+        .as_ref()
+        .filter(|_| principal == service_principal.map(String::as_str));
+    let last_appearance = lease
+        .capacity_appearance
+        .as_ref()
+        .filter(|_| appearance.is_none());
+    let run = appearance.and_then(|appearance| match appearance.principal() {
+        cairn_common::identity::PrincipalRef::Agent { run_id, .. } => run_id.as_deref(),
+        _ => None,
+    });
     orch.fleet.runner_events.record(
         RunnerEvent::new(RunnerEventKind::ExecutorLeaseChanged)
             .executor(lease.executor_id.clone())
@@ -208,6 +265,12 @@ fn record(orch: &Orchestrator, lease: &ExecutorLease, change: &str, principal: O
                 "holder": lease.holder_node_uri,
                 "holderJobId": lease.holder_job_id,
                 "principal": principal,
+                "servicePrincipal": service_principal.filter(|owner| cairn_common::identity::is_service_principal(owner)),
+                "runId": run,
+                "appearance": appearance,
+                "lastServiceAppearance": last_appearance,
+                "beforeCapacity": before,
+                "afterCapacity": after,
                 "authorizedByGrantId": lease.authorized_by_grant_id,
                 "expiresAtMs": lease.expires_at_ms,
             })),
@@ -494,5 +557,16 @@ impl Fleet {
                 self.operate_residency(orch.residency_ports().as_ref(), operation),
             )
             .await
+    }
+}
+
+impl Fleet {
+    pub fn executor_work_policy(
+        &self,
+        executor_id: &str,
+    ) -> Option<cairn_common::executor_protocol::WorkPolicyStatus> {
+        self.lock_connections()
+            .get(executor_id)
+            .map(|entry| entry.work_policy_status())
     }
 }

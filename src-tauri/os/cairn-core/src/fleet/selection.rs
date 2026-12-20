@@ -191,10 +191,15 @@ impl Fleet {
         }
         !candidates.is_empty()
             && candidates.iter().all(|id| {
-                self.active_lease(id).is_some()
-                    || self.owned_drain_records(id).iter().any(|record| {
-                        matches!(record.owner, cairn_config::drain::DrainOwner::Operator)
-                    })
+                self.active_lease(id).is_some_and(|view| {
+                    matches!(
+                        view.lease.scope,
+                        cairn_db::storage::executor_leases::LeaseScope::Whole
+                    )
+                }) || self
+                    .owned_drain_records(id)
+                    .iter()
+                    .any(|record| matches!(record.owner, cairn_config::drain::DrainOwner::Operator))
             })
     }
 

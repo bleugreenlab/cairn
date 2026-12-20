@@ -90,6 +90,7 @@ pub struct MachineReading {
     /// (a unified-memory machine, or one with no discrete card), rather than
     /// VRAM no batch touches.
     pub free_is_host_memory: bool,
+    pub capacity_limited: bool,
     /// The whole of the memory `free_bytes` is of, which an engine's memory
     /// share is a share of. `None` when unmeasured.
     pub total_bytes: Option<u64>,
@@ -130,6 +131,7 @@ impl MachineReading {
             gpu_allocated_bytes: gpu_allocated_bytes(&snapshot.host),
             engines: snapshot.host.inference_engines.clone(),
             free_is_host_memory: discrete_free.is_none(),
+            capacity_limited: false,
             free_bytes: discrete_free.or(host_free),
             total_bytes: discrete_total.or(host_total),
             usable_bytes: super::inference_generate::reported_hardware(
@@ -213,10 +215,25 @@ impl Heads for Fleet {
     }
 
     fn readings(&self) -> BTreeMap<String, MachineReading> {
-        self.executor_health(cairn_fleet::unix_time_ms())
+        let mut readings: BTreeMap<_, _> = self
+            .executor_health(cairn_fleet::unix_time_ms())
             .iter()
             .map(|snapshot| (snapshot.public_name.clone(), MachineReading::of(snapshot)))
-            .collect()
+            .collect();
+        for capacity in self.capacity_memory_readings() {
+            if let Some(reading) = readings
+                .get_mut(&capacity.machine)
+                .filter(|r| r.free_is_host_memory)
+            {
+                reading.capacity_limited = true;
+                reading.free_bytes = capacity.remaining_bytes;
+                reading.usable_bytes = reading
+                    .usable_bytes
+                    .zip(capacity.ceiling_bytes)
+                    .map(|(configured, ceiling)| configured.min(ceiling));
+            }
+        }
+        readings
     }
 
     fn running(&self, machines: &BTreeSet<String>) -> BTreeMap<String, Vec<RunningBatch>> {
@@ -1894,6 +1911,7 @@ pub mod testing {
                     engines: Measurement::default(),
                     free_bytes: Some(free_gib << 30),
                     free_is_host_memory: true,
+                    capacity_limited: false,
                     total_bytes: Some(SPARK_TOTAL_GIB << 30),
                     usable_bytes: None,
                 },

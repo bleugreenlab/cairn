@@ -881,10 +881,35 @@ impl Fleet {
     }
 }
 
+pub(crate) struct CapacityMemoryReading {
+    pub machine: String,
+    pub remaining_bytes: Option<u64>,
+    pub ceiling_bytes: Option<u64>,
+}
+
 impl Fleet {
     #[track_caller]
     fn lock_connections(&self) -> ConnectionsGuard<'_> {
         self.connections.lock()
+    }
+
+    pub(crate) fn capacity_memory_readings(&self) -> Vec<CapacityMemoryReading> {
+        use cairn_fleet::connection::{
+            capacity_memory_ceiling, capacity_memory_room_for_inference,
+        };
+
+        self.lock_connections()
+            .values()
+            .filter(|entry| entry.capacity_reservation.memory_bytes > 0)
+            .map(|entry| CapacityMemoryReading {
+                machine: cairn_fleet::connection::executor_public_name(entry),
+                remaining_bytes: capacity_memory_room_for_inference(entry),
+                ceiling_bytes: capacity_memory_ceiling(
+                    entry,
+                    entry.capacity_reservation.memory_bytes,
+                ),
+            })
+            .collect()
     }
 
     fn occupancy_for_at(
@@ -1125,12 +1150,9 @@ impl Fleet {
             facts_stale_refresh_blocked: None,
             last_refresh: None,
         };
+        let hello = listener::ExecutorHello::simulated(advertisement);
         let generation = self
-            .attach_advertised_executor(
-                listener::ExecutorHello::current(advertisement),
-                sender,
-                false,
-            )
+            .attach_advertised_executor(hello, sender, false)
             .expect("a test machine attaches");
         self.set_executor_snapshot(id, generation, Default::default(), Default::default());
         assert_eq!(

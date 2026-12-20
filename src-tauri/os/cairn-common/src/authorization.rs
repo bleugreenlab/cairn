@@ -72,10 +72,7 @@ pub const FOLLOW_ON_ADAPTERS: &[(&str, &str)] = &[
         "executor/project or credential audience expansion",
         "a trusted machine gains a broader data or host domain; placement and routine Run stay direct",
     ),
-    (
-        "ExternalAccount + Run",
-        "operator identity misuse",
-    ),
+    ("ExternalAccount + Run", "operator identity misuse"),
     (
         "Resource + Write (irreversible, outside actor ownership)",
         "unrecoverable cross-boundary loss",
@@ -713,6 +710,10 @@ where
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthorityFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_capacity: Option<LeaseCapacity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_operation: Option<LeaseOperation>,
     /// A queue move requires one exact approval, never a lifetime grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_move: Option<QueueMovePreview>,
@@ -1004,7 +1005,7 @@ impl SlotUseRecord {
         match (self.phase, &self.window) {
             (SlotUsePhase::Window, None) => return Some("a window row carries its counts"),
             (SlotUsePhase::Open | SlotUsePhase::Act, Some(_)) => {
-                return Some("only a window row carries counts")
+                return Some("only a window row carries counts");
             }
             _ => {}
         }
@@ -1028,7 +1029,7 @@ impl SlotUseRecord {
             match &self.recipient {
                 None => return Some("a presign names its recipient"),
                 Some(recipient) if recipient.validate().is_err() => {
-                    return Some("a presign's recipient is invalid")
+                    return Some("a presign's recipient is invalid");
                 }
                 Some(_) => {}
             }
@@ -1308,6 +1309,11 @@ impl AuthorityRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "constraint", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthorityConstraint {
+    #[serde(rename_all = "camelCase")]
+    LeaseCapacity {
+        max_cores: Option<u32>,
+        max_memory_bytes: Option<u64>,
+    },
     /// Only these exact settings sections.
     SettingsSections { sections: Vec<String> },
     /// Only these exact mutation modes.
@@ -1355,12 +1361,68 @@ pub enum AuthorityConstraint {
     Widening { fingerprint: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeaseCapacity {
+    pub cores: Option<u32>,
+    pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LeaseOperation {
+    Acquire,
+    Renew,
+    Resize,
+}
+
+impl LeaseOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Acquire => "acquire",
+            Self::Renew => "renew",
+            Self::Resize => "resize",
+        }
+    }
+
+    pub fn requires_standing(self) -> bool {
+        self == Self::Renew
+    }
+}
+
+impl LeaseCapacity {
+    pub fn valid(self) -> bool {
+        self.fits(Some(u32::MAX), Some(u64::MAX))
+    }
+
+    fn fits(self, max_cores: Option<u32>, max_memory_bytes: Option<u64>) -> bool {
+        (self.cores.is_some() || self.memory_bytes.is_some())
+            && self
+                .cores
+                .is_none_or(|cores| cores > 0 && max_cores.is_some_and(|max| cores <= max))
+            && self
+                .memory_bytes
+                .is_none_or(|bytes| bytes > 0 && max_memory_bytes.is_some_and(|max| bytes <= max))
+    }
+}
+
 impl AuthorityConstraint {
     /// Whether this constraint permits `request`. A constraint that does not
     /// apply to the request's place is vacuously satisfied; narrowing happens
     /// where the constraint is meaningful.
     pub fn covers(&self, request: &AuthorityRequest) -> bool {
         match self {
+            AuthorityConstraint::LeaseCapacity {
+                max_cores,
+                max_memory_bytes,
+            } => {
+                request.scope.action == AuthorityAction::Lease
+                    && matches!(&request.scope.place, AuthorityPlace::Executor { .. })
+                    && request
+                        .facts
+                        .lease_capacity
+                        .is_some_and(|capacity| capacity.fits(*max_cores, *max_memory_bytes))
+            }
             AuthorityConstraint::SettingsSections { sections } => match &request.scope.place {
                 AuthorityPlace::WorkspaceSettings { section, .. } => sections.contains(section),
                 _ => true,
@@ -1595,6 +1657,9 @@ impl AuthorityConstraintSet {
             match lifetime {
                 AuthorityLifetimeKind::Once => {}
                 AuthorityLifetimeKind::Standing => {
+                    if request.facts.lease_capacity.is_some() {
+                        return Err("capacity lease standing grants require explicit operator-set bounds and a service holder".to_string());
+                    }
                     let facts = request.facts.holder.as_ref().ok_or_else(|| {
                         "this machine lease approval does not name the holder it would authorize"
                             .to_string()
@@ -1614,7 +1679,7 @@ impl AuthorityConstraintSet {
                     return Err(
                         "a machine lease is approved once or always, never for a turn or a session"
                             .to_string(),
-                    )
+                    );
                 }
             }
         }
@@ -1718,7 +1783,10 @@ impl AuthorityConstraintSet {
         // authorizes no lease, whoever minted it.
         if request.requires_holder_binding()
             && !self.binds_exact_act()
-            && !self.constraints.iter().any(AuthorityConstraint::is_holder)
+            && !self.constraints.iter().any(|constraint| {
+                constraint.is_holder()
+                    || matches!(constraint, AuthorityConstraint::LeaseCapacity { .. })
+            })
         {
             return false;
         }
@@ -2063,6 +2131,25 @@ impl AuthorityGrant {
         if !self.principal_matches(context) {
             return Err(GrantMismatch::Principal);
         }
+        if request.facts.lease_capacity.is_some()
+            && match self.lifetime {
+                AuthorityLifetime::Once { .. } => request
+                    .facts
+                    .lease_operation
+                    .is_some_and(LeaseOperation::requires_standing),
+                AuthorityLifetime::Standing => {
+                    !matches!(&self.principal.actor,
+                    Some(crate::identity::PrincipalRef::Agent { node, run_id: None })
+                    if crate::identity::is_service_principal(node))
+                        || !self.constraints.constraints.iter().any(|constraint| {
+                            matches!(constraint, AuthorityConstraint::LeaseCapacity { .. })
+                        })
+                }
+                _ => true,
+            }
+        {
+            return Err(GrantMismatch::Constraints);
+        }
         if (request.is_queue_move() && !matches!(self.lifetime, AuthorityLifetime::Once { .. }))
             || !self.constraints.covers(request)
         {
@@ -2120,11 +2207,6 @@ impl AuthorityGrant {
     /// matches only that actor, and a bound actor that is not a valid durable
     /// subject matches nothing.
     fn principal_matches(&self, context: &AuthorityContext) -> bool {
-        // An Agent actor's `node` is a thread address, which changes on a
-        // rename or move while a former address may later name another thread
-        // (tenet 1517). A standing grant bound to an agent must therefore be
-        // keyed by thread id, never by node URI; no agent context carries an
-        // actor today, so none is minted.
         if matches!(self.lifetime, AuthorityLifetime::Standing) {
             return match &self.principal.actor {
                 None => true,
@@ -3769,6 +3851,107 @@ mod lease_tests {
         assert!(thread.covers(&lease("r2", Some("t1"), "its task")));
         assert!(!thread.covers(&lease("r2", Some("t2"), "another thread")));
         assert!(!thread.covers(&lease("r2", None, "no thread fact")));
+    }
+
+    #[test]
+    fn standing_capacity_is_machine_and_service_bound_and_denies_unlisted_dimensions() {
+        let service = crate::identity::PrincipalRef::Agent {
+            node: "cairn://service-principals/55aaf172-091d-4bae-be85-b50403d147e6/d9ce62d3-096f-45b6-bead-8711490cd9f0".into(),
+            run_id: None,
+        };
+        let whole = lease("run-before", Some("t"), "fixture");
+        let audience = AuthorityAudience::workspace("default");
+        let mut context = AuthorityContext {
+            run_id: Some("run-after".into()),
+            audience: Some(audience.clone()),
+            actor: Some(service.clone()),
+            ..Default::default()
+        };
+        let mut grant = AuthorityGrant {
+            id: "g".into(),
+            scope: whole.scope.clone(),
+            principal: AuthorityPrincipal {
+                actor: Some(service),
+                ..Default::default()
+            },
+            audience,
+            lifetime: AuthorityLifetime::Standing,
+            constraints: AuthorityConstraintSet::for_approval(
+                &whole,
+                None,
+                AuthorityLifetimeKind::Standing,
+            )
+            .unwrap(),
+            provenance: AuthorityProvenance::default(),
+            created_at: 0,
+            expires_at: None,
+            consumed_at: None,
+            revoked_at: None,
+            lapsed_at: None,
+        };
+        let mut request = whole.clone();
+        request.facts.lease_capacity = Some(LeaseCapacity {
+            cores: Some(8),
+            memory_bytes: None,
+        });
+        assert_eq!(
+            grant.check(&request, &context, 1),
+            Err(GrantMismatch::Constraints)
+        );
+        grant.constraints = AuthorityConstraintSet::new(vec![AuthorityConstraint::LeaseCapacity {
+            max_cores: Some(8),
+            max_memory_bytes: None,
+        }]);
+        assert!(grant.check(&request, &context, 1).is_ok());
+        assert_eq!(
+            grant.check(&whole, &context, 1),
+            Err(GrantMismatch::Constraints)
+        );
+        for capacity in [
+            LeaseCapacity {
+                cores: Some(9),
+                memory_bytes: None,
+            },
+            LeaseCapacity {
+                cores: Some(8),
+                memory_bytes: Some(1),
+            },
+        ] {
+            let mut other = request.clone();
+            other.facts.lease_capacity = Some(capacity);
+            assert_eq!(
+                grant.check(&other, &context, 1),
+                Err(GrantMismatch::Constraints)
+            );
+        }
+        let mut other_machine = request.clone();
+        let AuthorityPlace::Executor { executor_id, .. } = &mut other_machine.scope.place else {
+            unreachable!()
+        };
+        *executor_id = "other".into();
+        assert_eq!(
+            grant.check(&other_machine, &context, 1),
+            Err(GrantMismatch::Scope)
+        );
+        grant.revoked_at = Some(1);
+        assert_eq!(
+            grant.check(&request, &context, 1),
+            Err(GrantMismatch::Revoked)
+        );
+        grant.revoked_at = None;
+        context.actor = None;
+        assert_eq!(
+            grant.check(&request, &context, 1),
+            Err(GrantMismatch::Principal)
+        );
+        context.actor = Some(crate::identity::PrincipalRef::Agent {
+            node: "cairn://service-principals/55aaf172-091d-4bae-be85-b50403d147e6/39caafa3-5612-4be5-b9fb-f3b8db8db42e".into(),
+            run_id: None,
+        });
+        assert_eq!(
+            grant.check(&request, &context, 1),
+            Err(GrantMismatch::Principal)
+        );
     }
 
     #[test]

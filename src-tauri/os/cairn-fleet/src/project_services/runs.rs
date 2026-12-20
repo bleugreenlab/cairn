@@ -112,6 +112,7 @@ pub struct ServiceRun {
     pub service: String,
     pub generation: u64,
     pub default_branch: String,
+    pub lease_service_id: Option<String>,
     pub role: ServiceRunRole,
 }
 

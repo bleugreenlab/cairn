@@ -11,9 +11,8 @@
 //! bounded by the owning thread's own authority: a thread cannot mint a
 //! service that outranks it.
 //!
-//! - The **standing** run is the incarnation. Its startup code, timers, and
-//!   background loops act through it, and it may only read its own home. A
-//!   service cannot do anything in Cairn on its own account.
+//! - The **standing** run is the incarnation used by startup code, timers, and
+//!   background loops.
 //! - A **delegated** run is minted for one call and finalized when the call
 //!   ends. Its authority is the service's intersected with the caller's, and
 //!   every Cairn request the service makes while serving that call carries it.
@@ -98,6 +97,342 @@ async fn run_belongs_to_a_service(orch: &Orchestrator, run_id: &str) -> Result<b
     Ok(config.as_deref() == Some(cairn_fleet::project_services::SERVICE_AGENT_CONFIG))
 }
 
+pub struct StandingLeaseActor {
+    pub actor: crate::authorization::AuthorityActor,
+    pub appearance: cairn_common::identity::AppearanceSnapshot,
+    pub owner: String,
+    pub thread_id: String,
+    pub project_id: String,
+    pub job_id: String,
+}
+
+pub struct CapacityLeaseAct<'a> {
+    pub executor_id: &'a str,
+    pub machine: &'a str,
+    pub operation: cairn_common::authorization::LeaseOperation,
+    pub lease_id: Option<&'a str>,
+    pub capacity: cairn_common::authorization::LeaseCapacity,
+    pub ttl_minutes: Option<u64>,
+    pub reason: &'a str,
+}
+
+fn capacity_lease_scope(
+    orch: &Orchestrator,
+    executor_id: &str,
+) -> cairn_common::authorization::AuthorityScope {
+    use cairn_common::authorization::{AuthorityAction, AuthorityPlace, AuthorityScope};
+    AuthorityScope::new(
+        AuthorityPlace::Executor {
+            runner_device_id: orch.anon_device_manager.device_id(),
+            executor_id: executor_id.into(),
+            device_id: crate::fleet::management::executor_device_id(orch, executor_id),
+        },
+        AuthorityAction::Lease,
+    )
+}
+
+pub fn capacity_lease_request(
+    orch: &Orchestrator,
+    actor: &crate::authorization::AuthorityActor,
+    act: CapacityLeaseAct<'_>,
+) -> cairn_common::authorization::AuthorityRequest {
+    use cairn_common::authorization::{
+        ActDigest, AuthorityMutation, AuthorityPlace, AuthorityRequest, LeaseOperation,
+    };
+    let scope = capacity_lease_scope(orch, act.executor_id);
+    let AuthorityPlace::Executor {
+        runner_device_id: runner,
+        device_id: device,
+        ..
+    } = &scope.place
+    else {
+        unreachable!()
+    };
+    let digest = ActDigest::of("executor.capacity-lease", |enc| {
+        enc.field("runner", runner);
+        enc.field("executor", act.executor_id);
+        enc.field("device", device);
+        enc.field("actor", actor.principal.node_uri.as_deref().unwrap_or(""));
+        enc.field("run", actor.context.run_id.as_deref().unwrap_or(""));
+        enc.json("holder", &serde_json::json!(actor.context.actor));
+        enc.field("scope", "capacity");
+        enc.field("operation", act.operation.as_str());
+        enc.field("lease", act.lease_id.unwrap_or(""));
+        enc.json("capacity", &serde_json::json!(act.capacity));
+        enc.json("ttlMinutes", &serde_json::json!(act.ttl_minutes));
+        enc.field("reason", act.reason);
+    });
+    let quantity = |value: Option<u64>| value.map_or_else(|| "none".into(), |v| v.to_string());
+    let ttl = act
+        .ttl_minutes
+        .map_or_else(|| "unchanged".into(), |ttl| format!("{ttl} minutes"));
+    let mut request = AuthorityRequest::new(
+        scope,
+        match act.operation {
+            LeaseOperation::Acquire => AuthorityMutation::Create,
+            _ => AuthorityMutation::Update,
+        },
+        format!(
+            "{} capacity lease on {}: cores {}, memoryBytes {}, TTL {} ({}): {}",
+            act.operation.as_str(),
+            act.machine,
+            quantity(act.capacity.cores.map(u64::from)),
+            quantity(act.capacity.memory_bytes),
+            ttl,
+            actor
+                .principal
+                .node_uri
+                .as_deref()
+                .unwrap_or("unidentified"),
+            act.reason
+        ),
+    )
+    .with_act(digest);
+    request.facts.lease_capacity = Some(act.capacity);
+    request.facts.lease_operation = Some(act.operation);
+    request
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CapacityGrantApproval {
+    pub executor_id: String,
+    pub service_run_id: String,
+    pub service_principal: String,
+    pub max_cores: String,
+    pub max_memory_bytes: String,
+}
+
+pub async fn mint_capacity_grant(
+    orch: &Orchestrator,
+    approval: CapacityGrantApproval,
+    operator: cairn_common::identity::AppearanceSnapshot,
+) -> Result<cairn_common::authorization::AuthorityGrant, String> {
+    use crate::authorization::{issue_grant, GrantIssue};
+    use cairn_common::authorization::{
+        AuthorityConstraint, AuthorityConstraintSet, AuthorityLifetimeKind, AuthorityPlace,
+        AuthorityPrincipal, AuthorityProvenance, LeaseCapacity,
+    };
+    use cairn_common::identity::PrincipalPosition;
+
+    let CapacityGrantApproval {
+        executor_id,
+        service_run_id,
+        service_principal,
+        max_cores,
+        max_memory_bytes,
+    } = approval;
+    let cores = (!max_cores.is_empty())
+        .then(|| {
+            max_cores
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0 && n.to_string() == max_cores)
+                .ok_or("maxCores must be a positive decimal integer")
+        })
+        .transpose()?;
+    let bytes = (!max_memory_bytes.is_empty())
+        .then(|| {
+            max_memory_bytes
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0 && n.to_string() == max_memory_bytes)
+                .ok_or(
+                    "maxMemoryBytes must be a positive decimal integer within the lease byte range",
+                )
+        })
+        .transpose()?;
+    if cores.is_none() && bytes.is_none() {
+        return Err("approve at least one capacity bound".into());
+    }
+    operator.validate().map_err(|error| error.to_string())?;
+    operator
+        .principal()
+        .validate_at(PrincipalPosition::DecisionActor)
+        .map_err(|error| error.to_string())?;
+
+    let (resolved, machine) = crate::fleet::leases::machine_of(orch, &executor_id)?;
+    if resolved != executor_id {
+        return Err("approval requires the stable executor ID, not its name".into());
+    }
+    let run = orch
+        .project_services
+        .runs
+        .get(&service_run_id)
+        .ok_or("the standing service run is no longer live")?;
+    let (owner, _) = live_standing_service_identity(orch, &run, &service_run_id).await?;
+    if owner != service_principal {
+        return Err("the standing run does not match the approved service principal".into());
+    }
+    let capacity = LeaseCapacity {
+        cores,
+        memory_bytes: bytes.map(|n| n as u64),
+    };
+    let request = cairn_common::authorization::AuthorityRequest::new(
+        capacity_lease_scope(orch, &executor_id),
+        cairn_common::authorization::AuthorityMutation::Create,
+        format!("Capacity grant on {machine} for {owner}"),
+    );
+    if !matches!(&request.scope.place, AuthorityPlace::Executor { device_id, .. } if !device_id.is_empty())
+    {
+        return Err("the executor has no verified device identity".into());
+    }
+    issue_grant(
+        &orch.db.local,
+        GrantIssue {
+            request,
+            principal: AuthorityPrincipal {
+                actor: Some(cairn_common::identity::PrincipalRef::Agent {
+                    node: owner.clone(),
+                    run_id: None,
+                }),
+                ..Default::default()
+            },
+            audience: cairn_common::authorization::AuthorityAudience::workspace(
+                crate::authorization::WORKSPACE_ID,
+            ),
+            lifetime: AuthorityLifetimeKind::Standing,
+            request_id: None,
+            turn_id: None,
+            session_id: None,
+            expires_at: None,
+            provenance: AuthorityProvenance {
+                issuer: "operator_capacity_grant".into(),
+                decision_actor: Some(operator.principal().clone()),
+                appearance_snapshot: Some(operator),
+                node_uri: Some(owner),
+                ..Default::default()
+            },
+            constraints: AuthorityConstraintSet::new(vec![AuthorityConstraint::LeaseCapacity {
+                max_cores: capacity.cores,
+                max_memory_bytes: capacity.memory_bytes,
+            }]),
+        },
+    )
+    .await
+}
+
+async fn live_standing_service_identity(
+    orch: &Orchestrator,
+    run: &ServiceRun,
+    run_id: &str,
+) -> Result<(String, String), String> {
+    if !matches!(
+        run.role,
+        cairn_fleet::project_services::runs::ServiceRunRole::Standing
+    ) {
+        return Err("only a standing service can hold a service lease".into());
+    }
+    let thread_id = run
+        .owner
+        .thread_id()
+        .ok_or("only a thread-owned service can hold a service lease")?;
+    let record_id = run
+        .lease_service_id
+        .as_deref()
+        .ok_or("the service has no stored lease identity")?;
+    // WHY: Version 1 is immutable across updates and freshly minted after deletion.
+    let owner = format!("cairn://service-principals/{thread_id}/{record_id}");
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &run.project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let job_id = cairn_db::storage::executor_leases::standing_service_job_id(&db, &owner, run_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("the run ended, the owning thread closed, or the service was replaced or deleted")?;
+    Ok((owner, job_id))
+}
+
+pub async fn standing_lease_actor(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+) -> Result<Option<StandingLeaseActor>, String> {
+    use cairn_common::authorization::{AuthorityAudience, AuthorityContext, AuthorityPrincipal};
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalRef,
+        VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
+    };
+    use cairn_common::protocol::DispatchOrigin;
+
+    let Some(run) = orch.project_services.runs.for_request(request) else {
+        if matches!(request.origin, Some(DispatchOrigin::StandingService { .. })) {
+            return Err("this standing service incarnation is no longer live".into());
+        }
+        if let Some(run_id) = request.run_id.as_deref() {
+            if run_belongs_to_a_service(orch, run_id).await? {
+                return Err("this service run is no longer live".into());
+            }
+        }
+        return Ok(None);
+    };
+    let Some(DispatchOrigin::StandingService { run_id, generation }) = &request.origin else {
+        return Err("only an authenticated standing service can hold a service lease".into());
+    };
+    if request.run_id.as_ref() != Some(run_id) || run.generation != *generation {
+        return Err("the callback does not belong to this standing service incarnation".into());
+    }
+    let (owner, job_id) = live_standing_service_identity(orch, &run, run_id).await?;
+    let thread_id = run
+        .owner
+        .thread_id()
+        .ok_or("a lease service needs an owning thread")?;
+    let durable = PrincipalRef::Agent {
+        node: owner.clone(),
+        run_id: None,
+    };
+    let principal = PrincipalRef::Agent {
+        node: owner.clone(),
+        run_id: Some(run_id.clone()),
+    };
+    let at = chrono::Utc::now().timestamp();
+    let verification = VerificationRecord::new(
+        VerificationMethod::NodeSession,
+        VerificationStatus::Verified,
+        None,
+        None,
+        Some(run_id.clone()),
+        None,
+        VerificationStrength::new("service-relay-bound").map_err(|error| error.to_string())?,
+        at,
+        Vec::new(),
+    )
+    .map_err(|error| error.to_string())?;
+    let evidence = AppearanceEvidence::new(
+        AppearanceTransport::StandingServiceRelay,
+        Address::Resource { node: run.home() },
+        verification,
+        at,
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    let appearance = AppearanceSnapshot::new(principal.clone(), evidence, Vec::new(), None)
+        .map_err(|error| error.to_string())?;
+    let audience = AuthorityAudience::workspace(crate::authorization::WORKSPACE_ID);
+    Ok(Some(StandingLeaseActor {
+        actor: crate::authorization::AuthorityActor {
+            principal: AuthorityPrincipal {
+                node_uri: Some(run.home()),
+                run_id: Some(run_id.clone()),
+                actor: Some(principal),
+                ..Default::default()
+            },
+            context: AuthorityContext {
+                audience: Some(audience.clone()),
+                run_id: Some(run_id.clone()),
+                actor: Some(durable),
+                ..Default::default()
+            },
+            audience,
+            db: orch.db.local.clone(),
+        },
+        appearance,
+        owner,
+        thread_id: thread_id.to_string(),
+        project_id: run.project_id.clone(),
+        job_id,
+    }))
+}
+
 #[cfg(test)]
 fn classify(run: &ServiceRun, tool: &str, payload: &Value) -> Result<(), String> {
     authority::classify(run, tool, payload, resolve_home_relative_against)
@@ -116,8 +451,142 @@ mod tests {
             service: "judge".into(),
             generation: 1,
             default_branch: "main".into(),
+            lease_service_id: None,
             role,
         }
+    }
+
+    #[tokio::test]
+    async fn lease_actor_is_the_stored_service_not_its_home_or_call() {
+        use cairn_common::protocol::DispatchOrigin;
+
+        let (orch, _config) =
+            crate::fleet::service_placement_testing::tests::attached_orchestrator().await;
+        let db = orch.db.local.clone();
+        cairn_fleet::project_services::testing::seed_project(&db).await;
+        let thread_id = "4e5bea8e-cddb-4afa-9423-17a8bdd99c78";
+        let original = "ef7a3645-608e-41e2-8324-fc88dd54ef42";
+        let replacement = "bb7e515f-50f3-4ccc-a69f-a221740b7e6e";
+        db.execute(
+            "INSERT INTO threads (id, project_id, name, status, created_at, updated_at)
+             VALUES (?1, 'p', 'spanish', 'active', 1, 1)",
+            cairn_db::turso::params![thread_id],
+        )
+        .await
+        .unwrap();
+        for (id, version) in [(original, 1_i64), (replacement, 2)] {
+            db.execute(
+                "INSERT INTO thread_services (id, project_id, thread_id, name, version, data, source_hash, created_at)
+                 VALUES (?1, 'p', ?2, 'judge', ?3, '{}', 'hash', 1)",
+                cairn_db::turso::params![id, thread_id, version],
+            ).await.unwrap();
+        }
+        let standing = |name, record: &str, generation| {
+            let mut standing = run(ServiceRunRole::Standing);
+            standing.owner = cairn_fleet::project_services::ServiceOwner::Thread {
+                id: thread_id.into(),
+                home: cairn_uri::ThreadHome::top(name),
+            };
+            standing.lease_service_id = Some(record.into());
+            standing.generation = generation;
+            standing
+        };
+        let service_job = super::super::rows::ensure_service_job(
+            &db,
+            "p",
+            &standing("spanish", original, 1).owner,
+            "judge",
+        )
+        .await
+        .unwrap();
+        for id in ["standing-1", "standing-2", "standing-3"] {
+            db.execute(
+                "INSERT INTO runs (id, project_id, job_id, status, start_mode, created_at, updated_at)
+                 VALUES (?1, 'p', ?2, 'live', 'service', 1, 1)",
+                cairn_db::turso::params![id, service_job.as_str()],
+            ).await.unwrap();
+        }
+        let request = |id: &str, generation| CallbackRequest {
+            run_id: Some(id.into()),
+            origin: Some(DispatchOrigin::StandingService {
+                run_id: id.into(),
+                generation,
+            }),
+            tool: "write".into(),
+            payload: json!({"changes":[{"target":"cairn://executors/studio/lease","mode":"patch",
+                "payload":{"action":"renew","leaseId":"lease-1"}}]}),
+            ..Default::default()
+        };
+        orch.project_services
+            .runs
+            .insert("standing-1", standing("spanish", original, 1));
+        let first = request("standing-1", 1);
+        let owner = standing_lease_actor(&orch, &first)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner;
+        assert!(refuse(&orch, &first).await.is_none());
+        let generic = CallbackRequest {
+            origin: None,
+            ..first.clone()
+        };
+        assert!(refuse(&orch, &generic).await.is_some());
+        assert!(standing_lease_actor(&orch, &generic).await.is_err());
+
+        db.execute(
+            "UPDATE threads SET name = 'renamed' WHERE id = ?1",
+            cairn_db::turso::params![thread_id],
+        )
+        .await
+        .unwrap();
+        orch.project_services
+            .runs
+            .insert("standing-2", standing("renamed", original, 2));
+        let second = request("standing-2", 2);
+        assert_eq!(
+            standing_lease_actor(&orch, &second)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner,
+            owner
+        );
+        assert!(standing_lease_actor(&orch, &request("standing-2", 1))
+            .await
+            .is_err());
+
+        db.execute(
+            "DELETE FROM thread_services WHERE thread_id = ?1",
+            cairn_db::turso::params![thread_id],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO thread_services (id, project_id, thread_id, name, version, data, source_hash, created_at)
+             VALUES (?1, 'p', ?2, 'judge', 1, '{}', 'hash', 1)",
+            cairn_db::turso::params![replacement, thread_id],
+        ).await.unwrap();
+        assert!(standing_lease_actor(&orch, &second).await.is_err());
+        orch.project_services
+            .runs
+            .insert("standing-3", standing("renamed", replacement, 3));
+        let third = request("standing-3", 3);
+        assert_ne!(
+            standing_lease_actor(&orch, &third)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner,
+            owner
+        );
+        db.execute(
+            "UPDATE threads SET status = 'closed' WHERE id = ?1",
+            cairn_db::turso::params![thread_id],
+        )
+        .await
+        .unwrap();
+        assert!(standing_lease_actor(&orch, &third).await.is_err());
     }
 
     fn spanish() -> cairn_fleet::project_services::ServiceOwner {

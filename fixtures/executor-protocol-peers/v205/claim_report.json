@@ -1,0 +1,7 @@
+{
+  "description": "Derived from v204: v205 merge-queue lanes add no required fields to these executor frames.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v205"
+  }
+}

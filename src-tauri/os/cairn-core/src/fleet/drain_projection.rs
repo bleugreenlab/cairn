@@ -108,14 +108,8 @@ impl Fleet {
         resident: bool,
         message: ExecutorMessage,
     ) -> Result<(), Box<AdmissionSendError>> {
-        self.runtime.send_new_admission(
-            &selected.executor_id,
-            selected.generation,
-            &selected.sender,
-            request,
-            resident,
-            message,
-        )
+        self.runtime
+            .send_new_admission(selected, request, resident, message)
     }
 
     pub fn is_drained(&self, executor_id: &str) -> bool {
@@ -776,6 +770,43 @@ mod tests {
         let (sender, mut reattached) = mpsc::unbounded_channel();
         fleet.attach_executor(sender);
         assert_eq!(last_drain(&mut reattached), Some(true));
+    }
+
+    #[test]
+    fn a_capacity_change_invalidates_a_previously_selected_resident_link() {
+        let fleet = Fleet::default();
+        let (sender, mut inbox) = mpsc::unbounded_channel();
+        fleet.attach_executor(sender);
+        let selected =
+            selected_executor(fleet.lock_connections().get(COLOCATED_EXECUTOR_ID).unwrap());
+        {
+            let mut projection = fleet.drain_projection.lock().unwrap();
+            projection.set_capacity_reservation(COLOCATED_EXECUTOR_ID, 0, 1);
+            fleet.stamp_drain_projection(&projection);
+            projection.set_capacity_reservation(COLOCATED_EXECUTOR_ID, 0, 0);
+            fleet.stamp_drain_projection(&projection);
+        }
+        let fresh = selected_executor(fleet.lock_connections().get(COLOCATED_EXECUTOR_ID).unwrap());
+        let request = super::super::tests::targeted_request("macos");
+        let frame = |id: &str| ExecutorMessage::DrainModeRequest {
+            correlation_id: id.into(),
+            enabled: false,
+        };
+        let error = fleet
+            .send_new_admission(&selected, &request, true, frame("stale"))
+            .expect_err("a release must not make an old selection fresh again");
+        assert!(error.diagnostic.contains("capacity reservation changed"));
+        assert!(fleet
+            .send_new_admission(&fresh, &request, true, frame("fresh"))
+            .is_ok());
+        let sent: Vec<_> = std::iter::from_fn(|| inbox.try_recv().ok())
+            .filter_map(|message| match message {
+                ExecutorMessage::DrainModeRequest { correlation_id, .. } => Some(correlation_id),
+                _ => None,
+            })
+            .collect();
+        assert!(sent.iter().any(|id| id == "fresh"));
+        assert!(!sent.iter().any(|id| id == "stale"));
     }
 
     /// The admission gate applies the same effect placement does: a resident

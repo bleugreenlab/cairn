@@ -165,20 +165,64 @@ fn all_metric_pushes(run: &ServiceRun, payload: &Value) -> bool {
         })
 }
 
+fn lease_change(change: &Value) -> bool {
+    let Some(target) = change.get("target").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(resource @ CairnResource::ExecutorLease { .. }) = cairn_uri::parse_uri(target) else {
+        return false;
+    };
+    if target != resource.to_uri() {
+        return false;
+    }
+    let payload = &change["payload"];
+    match change.get("mode").and_then(Value::as_str) {
+        Some("create") => match payload.get("scope") {
+            Some(scope) => scope.as_str() == Some("capacity"),
+            None => {
+                payload.get("cores").is_some_and(|v| !v.is_null())
+                    || payload.get("memoryBytes").is_some_and(|v| !v.is_null())
+            }
+        },
+        Some("patch") => {
+            matches!(
+                payload["action"].as_str(),
+                Some("renew" | "resize" | "release")
+            ) && payload["leaseId"].as_str().is_some_and(|id| !id.is_empty())
+        }
+        Some("delete") => payload["leaseId"].as_str().is_some_and(|id| !id.is_empty()),
+        _ => false,
+    }
+}
+
+fn standing_lease_write(run: &ServiceRun, tool: &str, payload: &Value) -> bool {
+    tool == "write"
+        && run.lease_service_id.is_some()
+        && matches!(run.owner, super::ServiceOwner::Thread { .. })
+        && payload.get("js").is_none()
+        && payload.get("commit_msg").is_none()
+        && payload
+            .get("changes")
+            .and_then(Value::as_array)
+            .is_some_and(|changes| !changes.is_empty() && changes.iter().all(lease_change))
+}
+
 fn classify_standing(
     run: &ServiceRun,
     tool: &str,
     payload: &Value,
     resolve_home: impl Fn(&str, &str) -> Option<String>,
 ) -> Result<(), String> {
-    if tool == "write" && all_metric_pushes(run, payload) {
+    if (tool == "write" && all_metric_pushes(run, payload))
+        || standing_lease_write(run, tool, payload)
+    {
         return Ok(());
     }
     let home = run.home();
     let outside = |what: String| {
         format!(
-            "service `{}` acting on its own account may only read its home ({home}/**); {what}. \
-             Anything else happens inside a call, under that call's delegated authority (ctx.cairn).",
+            "service `{}` acting on its own account cannot do this: {what}. \
+             Standing reads are limited to its home ({home}/**); other actions need a standing service allowance or delegated call authority (ctx.cairn).",
             run.service
         )
     };
@@ -451,7 +495,16 @@ pub async fn refuse(
     resolve_home: impl Fn(&str, &str) -> Option<String>,
 ) -> Option<String> {
     if let Some(run) = runs.for_request(request) {
-        match classify(&run, &request.tool, &request.payload, resolve_home) {
+        let classification = if standing_lease_write(&run, &request.tool, &request.payload)
+            && !matches!(&request.origin,
+                Some(cairn_common::protocol::DispatchOrigin::StandingService { run_id, generation })
+                if request.run_id.as_ref() == Some(run_id) && run.generation == *generation)
+        {
+            Err("only a verified standing service relay can mutate an executor lease".to_string())
+        } else {
+            classify(&run, &request.tool, &request.payload, resolve_home)
+        };
+        match classification {
             Ok(()) => {
                 if request.tool == "write" {
                     let run_id = request.run_id.as_deref().unwrap_or_default();

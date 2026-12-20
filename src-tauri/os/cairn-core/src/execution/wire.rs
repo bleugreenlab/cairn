@@ -233,12 +233,7 @@ pub(crate) fn build_check_batch_wire(
                 },
             ),
             publication: batch.publication,
-            // A cadence check's items run in the batch's own mode and carry no
-            // per-item override; only a merge-queue lane's class, pin and
-            // companion group need a newer executor.
-            required_peer_features: merge_queue
-                .map(|_| vec![cairn_common::executor_protocol::PeerFeature::MergeQueueLanes])
-                .unwrap_or_default(),
+            required_peer_features: Vec::new(),
             fenced_spawn: false,
         });
     let items = batch

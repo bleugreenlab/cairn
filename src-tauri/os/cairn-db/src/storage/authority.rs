@@ -91,7 +91,7 @@ fn grant_from_row(row: &crate::turso::Row) -> DbResult<AuthorityGrant> {
             return Err(DbError::internal(format!(
                 "authority grant has lifetime '{kind}' with anchor {anchor:?}, which is not a \
                  lifetime this build understands"
-            )))
+            )));
         }
     };
     let mut provenance = decode::<AuthorityProvenance>("provenance", &row.text(7)?)?;
@@ -704,20 +704,79 @@ pub async fn list_grants(
     .await
 }
 
+#[derive(Debug, Clone)]
+pub struct CapacityGrantUse {
+    pub grant_id: String,
+    pub request: cairn_common::authorization::AuthorityRequest,
+    pub context: cairn_common::authorization::AuthorityContext,
+}
+
+impl CapacityGrantUse {
+    pub async fn check_and_consume(&self, conn: &super::TrackedConnection) -> DbResult<()> {
+        use cairn_common::authorization::{AuthorityAction, AuthorityPlace};
+
+        if self.request.scope.action != AuthorityAction::Lease
+            || !matches!(self.request.scope.place, AuthorityPlace::Executor { .. })
+            || self.request.facts.lease_operation.is_none()
+            || !self
+                .request
+                .facts
+                .lease_capacity
+                .is_some_and(|capacity| capacity.valid())
+        {
+            return Err(DbError::internal(
+                "expected a fully bound capacity lease request",
+            ));
+        }
+        let now = chrono::Utc::now().timestamp();
+        let grant = get_grant_conn(conn, &self.grant_id).await?.ok_or_else(|| {
+            DbError::internal("the selected capacity lease grant no longer exists")
+        })?;
+        grant
+            .check(&self.request, &self.context, now)
+            .map_err(|reason| {
+                DbError::internal(format!(
+                    "the selected capacity lease grant no longer applies ({})",
+                    reason.as_str()
+                ))
+            })?;
+        for id in &grant.provenance.delegated_from {
+            if get_grant_conn(conn, id)
+                .await?
+                .is_none_or(|source| source.is_spent(now))
+            {
+                return Err(DbError::internal(
+                    "the capacity lease grant's source grant ended",
+                ));
+            }
+        }
+        if matches!(grant.lifetime, AuthorityLifetime::Once { .. })
+            && !consume_grant_conn(conn, &self.grant_id, now).await?
+        {
+            return Err(DbError::internal(
+                "the one-time capacity lease approval was already used or revoked",
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn consume_grant_conn(conn: &super::TrackedConnection, id: &str, now: i64) -> DbResult<bool> {
+    let changed = conn
+        .execute(
+            "UPDATE authority_grants SET consumed_at=?2
+             WHERE id=?1 AND consumed_at IS NULL AND revoked_at IS NULL",
+            params![id, now],
+        )
+        .await?;
+    Ok(changed > 0)
+}
+
 pub async fn consume_grant(db: &LocalDb, id: &str, now: i64) -> DbResult<bool> {
     let id = id.to_string();
     db.write(move |conn| {
         let id = id.clone();
-        Box::pin(async move {
-            let changed = conn
-                .execute(
-                    "UPDATE authority_grants SET consumed_at=?2 \
-                     WHERE id=?1 AND consumed_at IS NULL AND revoked_at IS NULL",
-                    params![id, now],
-                )
-                .await?;
-            Ok(changed > 0)
-        })
+        Box::pin(async move { consume_grant_conn(conn, &id, now).await })
     })
     .await
 }
@@ -1587,6 +1646,90 @@ mod tests {
             .await
             .unwrap();
         assert!(elsewhere.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capacity_grant_consumption_rolls_back_with_a_failed_mutation() {
+        use cairn_common::authorization::{ActBinding, ActDigest, LeaseCapacity, LeaseOperation};
+        let db = db().await;
+        let scope = AuthorityScope::new(
+            AuthorityPlace::Executor {
+                runner_device_id: "runner".into(),
+                executor_id: "executor".into(),
+                device_id: "device".into(),
+            },
+            AuthorityAction::Lease,
+        );
+        let mut request =
+            AuthorityRequest::new(scope.clone(), AuthorityMutation::Create, "acquire".into())
+                .with_act(ActDigest::of("fixture", |encoder| {
+                    encoder.field("cores", "2")
+                }));
+        request.facts.lease_capacity = Some(LeaseCapacity {
+            cores: Some(2),
+            memory_bytes: None,
+        });
+        request.facts.lease_operation = Some(LeaseOperation::Acquire);
+        let mut row = grant(
+            "capacity-once",
+            scope,
+            AuthorityLifetime::Once {
+                request_id: "perm".into(),
+            },
+        );
+        row.constraints = AuthorityConstraintSet::new(vec![AuthorityConstraint::ExactAct {
+            digest: ActBinding::fresh(request.facts.act.as_ref().unwrap()),
+        }]);
+        insert_grant(&db, &row).await.unwrap();
+
+        let use_grant = CapacityGrantUse {
+            grant_id: row.id.clone(),
+            request,
+            context: live_context(),
+        };
+        let mut fake_renewal = use_grant.clone();
+        fake_renewal.request.facts.lease_operation = Some(LeaseOperation::Renew);
+        let rejected = db
+            .exclusive(move |conn| {
+                let fake_renewal = fake_renewal.clone();
+                Box::pin(async move { fake_renewal.check_and_consume(conn).await })
+            })
+            .await
+            .unwrap_err();
+        assert!(rejected
+            .to_string()
+            .contains("no longer applies (constraints)"));
+
+        let rolled_back = use_grant.clone();
+        let error = db
+            .exclusive(move |conn| {
+                let rolled_back = rolled_back.clone();
+                Box::pin(async move {
+                    rolled_back.check_and_consume(conn).await?;
+                    Err::<(), _>(DbError::internal("lease row changed"))
+                })
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("lease row changed"));
+        assert!(get_grant(&db, &row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .consumed_at
+            .is_none());
+        db.exclusive(move |conn| {
+            let use_grant = use_grant.clone();
+            Box::pin(async move { use_grant.check_and_consume(conn).await })
+        })
+        .await
+        .unwrap();
+        assert!(get_grant(&db, &row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .consumed_at
+            .is_some());
     }
 
     #[test]

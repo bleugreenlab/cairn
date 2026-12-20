@@ -350,6 +350,7 @@ async fn a_services_push_follows_its_owner_by_id_not_by_name() {
             },
             service: "puller".into(),
             generation: 1,
+            lease_service_id: None,
             default_branch: "main".into(),
             role: ServiceRunRole::Standing,
         },

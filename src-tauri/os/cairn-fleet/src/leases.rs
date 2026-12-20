@@ -2,7 +2,8 @@ use crate::drain_projection::{LeaseView, SnapshotReceipt};
 use cairn_common::executor_protocol::{DrainBlocker, ExecutingCellRequest, PlacementWorkClass};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::executor_leases::{
-    self as store, ExecutorLease, Inserted, LeaseState, ReleaseCause,
+    self as store, CapacityReservation, ExecutorLease, Inserted, LeaseScope, LeaseState,
+    ReleaseCause,
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -362,6 +363,32 @@ async fn tick_one(host: &impl LeaseMaintenance, executor_id: &str, now: u64) -> 
     };
     let view = (*view).clone();
     let db = host.db();
+    if matches!(view.lease.scope, LeaseScope::Capacity { .. }) {
+        if view.expires_at_ms() <= now {
+            if let Some(released) = store::expire(db, &view.lease.id, now as i64)
+                .await
+                .map_err(|error| format!("expire the capacity lease: {error}"))?
+            {
+                finish_release(host, &released, ReleaseCause::Expired, None, None).await;
+            }
+        } else if !view.warned && view.expires_at_ms() - now <= EXPIRY_WARNING_MS {
+            host.notify_holder(
+                &view.lease,
+                &format!("expiring:{}:{}", view.lease.id, view.lease.expires_at_ms),
+                &format!(
+                    "Your capacity lease {} on {} expires {}. Renew it explicitly with its lease ID.",
+                    view.lease.id,
+                    view.lease.executor_name,
+                    cairn_common::executor_protocol::describe_remaining(view.expires_at_ms()),
+                ),
+            ).await;
+            host.publish_lease(LeaseView {
+                warned: true,
+                ..view
+            });
+        }
+        return Ok(());
+    }
     if !holder_live(db, &view.lease.holder_job_id).await? {
         if let Some(released) = store::release(
             db,
@@ -485,6 +512,24 @@ pub async fn rehydrate(host: &impl LeaseMaintenance) -> Result<(), String> {
         .await
         .map_err(|error| format!("read machine leases: {error}"))?
     {
+        if matches!(lease.scope, LeaseScope::Capacity { .. }) {
+            if lease.expires_at_ms <= now as i64 {
+                if let Some(released) = store::expire(db, &lease.id, now as i64)
+                    .await
+                    .map_err(|error| format!("expire a rehydrated capacity lease: {error}"))?
+                {
+                    finish_release(host, &released, ReleaseCause::Expired, None, None).await;
+                }
+            } else {
+                host.publish_lease(LeaseView {
+                    lease,
+                    family: HashSet::new(),
+                    baseline: None,
+                    warned: false,
+                });
+            }
+            continue;
+        }
         if !holder_live(db, &lease.holder_job_id).await? {
             store::release(db, &lease.id, ReleaseCause::RestartOrphan, None, now as i64)
                 .await
@@ -576,6 +621,9 @@ pub async fn renew(
         .active_lease(executor_id)
         .filter(|view| view.lease.id == lease_id)
         .ok_or_else(|| format!("lease {lease_id} is not active"))?;
+    if !matches!(view.lease.scope, LeaseScope::Whole) {
+        return Err("capacity renewal requires capacity authority".into());
+    }
     let ttl = match ttl_minutes {
         Some(minutes) => ttl_ms(Some(minutes))?,
         None => last_ttl_ms(&view.lease),
@@ -608,13 +656,26 @@ pub async fn release(
     principal: Option<&str>,
     reason: Option<&str>,
 ) -> Result<Option<ExecutorLease>, String> {
-    let _transition = hold_transitions().await;
-    let released = store::release(
+    let transition = hold_transitions().await;
+    release_locked(&transition, host, lease_id, cause, principal, reason, None).await
+}
+
+async fn release_locked(
+    _transition: &tokio::sync::MutexGuard<'static, ()>,
+    host: &impl LeaseMaintenance,
+    lease_id: &str,
+    cause: ReleaseCause,
+    principal: Option<&str>,
+    reason: Option<&str>,
+    appearance: Option<&cairn_common::identity::AppearanceSnapshot>,
+) -> Result<Option<ExecutorLease>, String> {
+    let released = store::release_with_appearance(
         host.db(),
         lease_id,
         cause,
         principal,
         crate::unix_time_ms() as i64,
+        appearance,
     )
     .await
     .map_err(|error| format!("release the lease: {error}"))?;
@@ -633,7 +694,9 @@ async fn finish_release(
     reason: Option<&str>,
 ) {
     host.withdraw_lease(&released.executor_id, &released.id);
-    host.release_inference(released).await;
+    if matches!(released.scope, LeaseScope::Whole) {
+        host.release_inference(released).await;
+    }
     host.record_transition(released, cause.as_str(), principal);
     let said = match cause {
         ReleaseCause::HolderRelease | ReleaseCause::HolderEnded | ReleaseCause::RestartOrphan => {
@@ -659,7 +722,7 @@ async fn finish_release(
 /// job's settlement; the tick catches any terminal status it misses.
 pub async fn release_for_holder(host: &impl LeaseMaintenance, job_id: &str) {
     for view in host.active_leases() {
-        if view.lease.holder_job_id == job_id {
+        if matches!(view.lease.scope, LeaseScope::Whole) && view.lease.holder_job_id == job_id {
             if let Err(error) =
                 release(host, &view.lease.id, ReleaseCause::HolderEnded, None, None).await
             {
@@ -717,6 +780,8 @@ pub async fn acquire(
     let family = family_of(db, &holder.job_id).await?;
     let now = crate::unix_time_ms();
     let lease = ExecutorLease {
+        scope: cairn_db::storage::executor_leases::LeaseScope::Whole,
+        capacity_appearance: None,
         id: uuid::Uuid::new_v4().to_string(),
         executor_id: request.executor_id.clone(),
         executor_name: request.executor_name.clone(),
@@ -777,6 +842,180 @@ pub async fn acquire(
         .active_lease(&request.executor_id)
         .ok_or_else(|| "the lease was released as it was acquired".to_string())?;
     Ok(Acquired::New(view))
+}
+
+pub enum CapacityReleaseActor<'a> {
+    Owner(&'a str),
+    Operator,
+}
+
+pub async fn release_capacity(
+    transition: &tokio::sync::MutexGuard<'static, ()>,
+    host: &impl LeaseMaintenance,
+    executor_id: &str,
+    lease_id: &str,
+    actor: CapacityReleaseActor<'_>,
+    reason: Option<&str>,
+    appearance: Option<&cairn_common::identity::AppearanceSnapshot>,
+) -> Result<Option<ExecutorLease>, String> {
+    let view = host
+        .active_lease(executor_id)
+        .filter(|view| view.id() == lease_id)
+        .ok_or_else(|| format!("capacity lease {lease_id} no longer stands"))?;
+    let LeaseScope::Capacity {
+        owner_principal, ..
+    } = &view.lease.scope
+    else {
+        return Err("expected a capacity lease".into());
+    };
+    let (cause, owner) = match actor {
+        CapacityReleaseActor::Owner(owner) if owner_principal == owner => {
+            (ReleaseCause::HolderRelease, owner)
+        }
+        CapacityReleaseActor::Owner(_) => {
+            return Err("only the capacity lease owner may release it".into())
+        }
+        CapacityReleaseActor::Operator => (ReleaseCause::OperatorRevoke, "operator"),
+    };
+    if view.expires_at_ms() <= crate::unix_time_ms() {
+        return Err("the capacity lease has expired".into());
+    }
+    release_locked(
+        transition,
+        host,
+        lease_id,
+        cause,
+        Some(owner),
+        reason,
+        appearance,
+    )
+    .await
+}
+
+pub async fn publish_capacity_acquire(
+    _transition: &tokio::sync::MutexGuard<'static, ()>,
+    host: &impl LeaseMaintenance,
+    lease: ExecutorLease,
+    grant: &cairn_db::storage::authority::CapacityGrantUse,
+) -> Result<Arc<LeaseView>, String> {
+    if !host.is_enrolled(&lease.executor_id) {
+        return Err(format!("{} is no longer enrolled", lease.executor_name));
+    }
+    if let Some(view) = host.active_lease(&lease.executor_id) {
+        return Err(held_by_another(&view));
+    }
+    match store::insert_capacity(host.db(), &lease, grant)
+        .await
+        .map_err(|error| format!("write the capacity lease: {error}"))?
+    {
+        Inserted::Inserted => {}
+        Inserted::Held(other) => {
+            return Err(format!(
+                "{} already has lease {}",
+                other.executor_name, other.id
+            ));
+        }
+    }
+    host.record_transition(&lease, "acquired", Some(&lease.acquired_by_principal));
+    let view = LeaseView {
+        lease,
+        baseline: None,
+        family: HashSet::new(),
+        warned: false,
+    };
+    host.publish_lease(view.clone());
+    Ok(Arc::new(view))
+}
+
+pub struct CapacityChange {
+    pub resize: Option<CapacityReservation>,
+    pub ttl_minutes: Option<u64>,
+}
+
+pub async fn publish_capacity_update(
+    _transition: &tokio::sync::MutexGuard<'static, ()>,
+    host: &impl LeaseMaintenance,
+    view: &LeaseView,
+    owner: &str,
+    CapacityChange {
+        resize,
+        ttl_minutes,
+    }: CapacityChange,
+    grant: Option<&cairn_db::storage::authority::CapacityGrantUse>,
+    appearance: Option<&cairn_common::identity::AppearanceSnapshot>,
+) -> Result<Arc<LeaseView>, String> {
+    let LeaseScope::Capacity {
+        reservation,
+        owner_principal,
+    } = &view.lease.scope
+    else {
+        return Err("expected a capacity lease".into());
+    };
+    if owner_principal != owner {
+        return Err("only the capacity lease owner may update it".into());
+    }
+    if let Some(grant) = grant {
+        use cairn_common::authorization::LeaseOperation;
+        let expected_operation = if resize.is_some() {
+            LeaseOperation::Resize
+        } else {
+            LeaseOperation::Renew
+        };
+        if grant.request.facts.lease_operation != Some(expected_operation) {
+            return Err("the approval does not cover this lease operation".into());
+        }
+    }
+    let now = crate::unix_time_ms();
+    let reservation = resize.unwrap_or(*reservation);
+    let ttl = match (resize, ttl_minutes) {
+        (_, Some(minutes)) => Some(ttl_ms(Some(minutes))?),
+        (None, None) => Some(last_ttl_ms(&view.lease)),
+        (Some(_), None) => None,
+    };
+    let renewed = ttl.map_or(view.lease.renewed_at_ms, |_| now as i64);
+    let expires = ttl.map_or(view.lease.expires_at_ms, |ttl| (now + ttl) as i64);
+    if !store::update_capacity(
+        host.db(),
+        &view.lease,
+        reservation,
+        now as i64,
+        store::CapacityDeadline {
+            renewed_at_ms: renewed,
+            expires_at_ms: expires,
+        },
+        grant,
+        appearance,
+    )
+    .await
+    .map_err(|error| format!("write the capacity lease update: {error}"))?
+    {
+        return Err("capacity lease expired or changed before the update committed".into());
+    }
+    let mut next = view.clone();
+    next.lease.scope = LeaseScope::Capacity {
+        reservation,
+        owner_principal: owner.to_owned(),
+    };
+    next.lease.renewed_at_ms = renewed;
+    if let Some(appearance) = appearance {
+        next.lease.capacity_appearance = Some(appearance.clone());
+    }
+    if let Some(grant) = grant {
+        next.lease.authorized_by_grant_id = Some(grant.grant_id.clone());
+    }
+    next.lease.expires_at_ms = expires;
+    next.warned = ttl.is_none() && view.warned;
+    host.record_transition(
+        &next.lease,
+        if resize.is_some() {
+            "resized"
+        } else {
+            "renewed"
+        },
+        Some(owner),
+    );
+    host.publish_lease(next.clone());
+    Ok(Arc::new(next))
 }
 
 #[cfg(test)]

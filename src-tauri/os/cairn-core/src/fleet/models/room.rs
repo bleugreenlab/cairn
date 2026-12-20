@@ -109,6 +109,7 @@ pub struct GangMachine {
     /// card, whose VRAM no batch touches, so stopping a batch frees none of
     /// what the deployment is short of.
     pub shared_with_batches: bool,
+    pub capacity_limited: bool,
     pub batches: Vec<RunningBatch>,
 }
 
@@ -173,6 +174,14 @@ pub fn drain(
         ),
         None => format!("memory: {}", Fit::Short(short.clone()).describe()),
     };
+    if short.iter().any(|(machine, _, _)| {
+        gang.get(machine)
+            .is_some_and(|state| state.capacity_limited)
+    }) {
+        return Drain::Wait(format!(
+            "{memory}; work on the capacity-leased host must drain without preemption"
+        ));
+    }
     let elapsed_ms = now_ms.saturating_sub(reserving_since_ms).max(0) as u64;
     let bound_ms = DRAIN_BOUND_SECS * 1_000;
     if elapsed_ms < bound_ms {
@@ -713,6 +722,7 @@ mod tests {
                 need_bytes: need_gib.map(|gib| gib * GIB),
             },
             shared_with_batches: true,
+            capacity_limited: false,
             batches,
         }
     }
@@ -881,6 +891,12 @@ mod tests {
             waiting.contains("preempted 2 checks measured at 55.0 GiB"),
             "{waiting}"
         );
+        let mut leased = gang;
+        leased.get_mut("sp1").unwrap().capacity_limited = true;
+        assert!(matches!(
+            drain(&leased, None, T0, PAST_BOUND),
+            Drain::Wait(reason) if reason.contains("drain without preemption")
+        ));
     }
 
     #[test]

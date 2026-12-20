@@ -351,13 +351,15 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     /// selected machine, which a `refuse_new_environments` hold admits.
     pub fn send_new_admission(
         &self,
-        executor_id: &str,
-        generation: u64,
-        sender: &tokio::sync::mpsc::UnboundedSender<ExecutorMessage>,
+        selected: &crate::connection::SelectedExecutor,
         request: &CellRequest,
         resident: bool,
         message: ExecutorMessage,
     ) -> Result<(), Box<AdmissionSendError>> {
+        let executor_id = selected.executor_id.as_str();
+        let generation = selected.generation;
+        let sender = &selected.sender;
+        let capacity_revision = selected.capacity_revision;
         if let Err(diagnostic) = validate_launch_frame(&message) {
             return Err(Box::new(AdmissionSendError {
                 invalid_launch: true,
@@ -412,6 +414,44 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 }));
             }
         }
+        if entry.capacity_revision != capacity_revision {
+            let diagnostic = "executor capacity reservation changed before admission";
+            return Err(Box::new(AdmissionSendError {
+                invalid_launch: false,
+                diagnostic: diagnostic.into(),
+                reason: PlacementRejectionReason::Declined {
+                    reason: cairn_common::executor_protocol::DeclineReason::Constraint,
+                    detail: Some(diagnostic.into()),
+                    declined_at_unix_ms: unix_time_ms(),
+                },
+                blockers: Vec::new(),
+            }));
+        }
+        let (demand, claim) = match &message {
+            ExecutorMessage::Offer { summary, .. } => (&summary.reservation, None),
+            ExecutorMessage::Granted { request, .. } => {
+                (&request.resource_reservation, Some(request))
+            }
+            ExecutorMessage::ResidencyRequest {
+                granted_entry_id: Some(_),
+                ..
+            } => (&request.resource_reservation, Some(request)),
+            _ => (&request.resource_reservation, None),
+        };
+        if let Some(reason) =
+            crate::connection::capacity_rejection_for_claim(entry, demand, unix_time_ms(), claim)
+        {
+            let error = Box::new(AdmissionSendError {
+                invalid_launch: false,
+                diagnostic: reason.describe(),
+                reason,
+                blockers: Vec::new(),
+            });
+            drop(connections);
+            drop(projection);
+            self.record_admission_refusal(executor_id, request, &error);
+            return Err(error);
+        }
         sender.send(message).map_err(|_| {
             Box::new(AdmissionSendError {
                 invalid_launch: false,
@@ -445,6 +485,14 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             entry.drain_blockers = entry.drain_state.blockers.clone();
             entry.drained = !entry.drain_blockers.is_empty();
             entry.lease = stamp.lease;
+            let reservation = projection.capacity_reservation(executor_id);
+            if entry.capacity_reservation != reservation {
+                entry.capacity_reservation = reservation;
+                entry.capacity_revision = entry.capacity_revision.wrapping_add(1);
+            }
+            if projection.initialized && !projection.leases_loading {
+                entry.reconcile_work_policy();
+            }
             if entry.drain_state != previous {
                 self.runner_events
                     .record(runner_events::RunnerEvent::drain_changed(

@@ -153,6 +153,17 @@ pub async fn versions(
 
 /// The newest version of every service the thread owns, by name.
 pub async fn list_latest(db: &LocalDb, thread_id: &str) -> Result<Vec<ThreadServiceRow>, String> {
+    Ok(list_latest_with_identity(db, thread_id)
+        .await?
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect())
+}
+
+async fn list_latest_with_identity(
+    db: &LocalDb,
+    thread_id: &str,
+) -> Result<Vec<(ThreadServiceRow, Option<String>)>, String> {
     let thread_id = thread_id.to_string();
     db.read(move |conn| {
         let thread_id = thread_id.clone();
@@ -160,19 +171,26 @@ pub async fn list_latest(db: &LocalDb, thread_id: &str) -> Result<Vec<ThreadServ
             let mut rows = conn
                 .query(
                     &format!(
-                        "SELECT {COLUMNS} FROM thread_services WHERE thread_id = ?1
+                        "SELECT {COLUMNS},
+                         (SELECT first.id FROM thread_services first
+                          WHERE first.thread_id = versioned.thread_id
+                            AND first.name = versioned.name AND first.version = 1)
+                         FROM thread_services versioned WHERE thread_id = ?1
                          ORDER BY name, version DESC"
                     ),
                     params![thread_id.as_str()],
                 )
                 .await?;
-            let mut out: Vec<ThreadServiceRow> = Vec::new();
+            let mut out: Vec<(ThreadServiceRow, Option<String>)> = Vec::new();
             while let Some(row) = rows.next().await? {
-                let row = row_of(&row)?;
-                if out.last().is_some_and(|last| last.name == row.name) {
+                let service = row_of(&row)?;
+                if out
+                    .last()
+                    .is_some_and(|(last, _)| last.name == service.name)
+                {
                     continue;
                 }
-                out.push(row);
+                out.push((service, row.opt_text(5)?));
             }
             Ok(out)
         })
@@ -398,12 +416,16 @@ impl ThreadSource {
         let ServiceOwner::Thread { id, home } = owner else {
             return Err("a project's services come from its repository".to_string());
         };
-        let rows = list_latest(db, id).await?;
+        let rows = list_latest_with_identity(db, id).await?;
         let packages = rows
-            .iter()
-            .map(|row| {
+            .into_iter()
+            .map(|(row, record_id)| {
                 let uri = owner.home(project_key, &row.name);
-                (row.name.clone(), package(&row.name, &uri, &row.data))
+                let package = package(&row.name, &uri, &row.data).map(|mut package| {
+                    package.lease_service_id = record_id;
+                    package
+                });
+                (row.name, package)
             })
             .collect();
         Ok(Self {

@@ -58,7 +58,9 @@ fn admit_pair(
         refused_on.push(executor_id.to_string());
         return false;
     }
-    match model_room_rejection(machine, Some(demand), pinned_here) {
+    match crate::connection::capacity_rejection(machine, demand, now_unix_ms)
+        .or_else(|| model_room_rejection(machine, Some(demand), pinned_here))
+    {
         None => true,
         Some(reason) => {
             if matches!(
@@ -594,7 +596,28 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         refused: impl FnOnce(Vec<String>),
         room_changed: impl FnOnce(),
     ) -> bool {
-        let (seq, room) = announcement;
+        let (seq, mut room) = announcement;
+        if let Some(machine) = connections.get(executor_id) {
+            let reserved = machine.capacity_reservation;
+            if reserved.cores > 0 {
+                let effective = crate::connection::effective_concurrency_budget(machine);
+                room.cores.limit = room.cores.limit.min(u64::from(effective));
+                let slots = CompileSlots::net(effective, room.standing.cores);
+                room.slots.slots = room.slots.slots.min(slots.slots);
+                room.slots.width = room.slots.width.min(slots.width);
+            }
+            if reserved.memory_bytes > 0 {
+                let remaining = crate::connection::capacity_memory_room(machine)
+                    .map_or(0, |(_, _, _, remaining)| remaining);
+                let budget =
+                    room.memory_budget
+                        .get_or_insert(cairn_common::executor_protocol::Allowance {
+                            limit: u64::MAX,
+                            committed: 0,
+                        });
+                budget.limit = budget.limit.min(budget.committed.saturating_add(remaining));
+            }
+        }
         let mut placing = self.lock_placing();
         if placing.core.generation(executor_id) != Some(generation) {
             placing
@@ -826,6 +849,8 @@ pub fn offered_repository(request: &CellRequest, colocated: bool) -> RepositoryL
 pub fn placement_facts(entry: &ExecutorConnectionState) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entry.capacity_revision.hash(&mut hasher);
+    entry.work_policy_pending().hash(&mut hasher);
     format!(
         "{:?}|{:?}|{}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
         entry.advertisement.capabilities,
@@ -992,10 +1017,7 @@ fn figure_candidate(input: FigureCandidate<'_>) -> FiguredCandidate {
         ),
         provisions: provisions.then_some(request.project_id.as_str()),
         slots: CompileSlots::net(
-            machine
-                .advertisement
-                .capabilities
-                .admission_concurrency_budget(),
+            crate::connection::effective_concurrency_budget(machine),
             machine
                 .room
                 .as_ref()
@@ -1079,12 +1101,15 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                         warmth: candidate_warmth(machine, request, now).for_lookup(),
                         now_unix_ms: now,
                     };
+                    let mut capabilities = machine.advertisement.capabilities.clone();
+                    capabilities.concurrency_capacity =
+                        Some(crate::connection::effective_concurrency_budget(machine));
                     let mut resolved = off_frame(|| {
                         plan.resolve_for(
                             request,
                             &machine.identity.device_id,
                             &executor_id,
-                            &machine.advertisement.capabilities,
+                            &capabilities,
                             machine
                                 .room
                                 .as_ref()
@@ -1810,7 +1835,14 @@ pub fn account_rows<H>(
                                         == Some(executor_id.as_str());
                                     match (
                                         held_off,
-                                        model_room_rejection(machine, Some(demand), pinned_here),
+                                        crate::connection::capacity_rejection(machine, demand, now)
+                                            .or_else(|| {
+                                                model_room_rejection(
+                                                    machine,
+                                                    Some(demand),
+                                                    pinned_here,
+                                                )
+                                            }),
                                     ) {
                                         (Some(better), _) => CheckCandidateStatus::WaitsFor {
                                             executor_name: name_of(better),
@@ -2537,9 +2569,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             .is_some_and(|summary| summary.headroom.is_some());
         let reached = summary.is_some_and(|summary| {
             match self.send_new_admission(
-                &selected.executor_id,
-                selected.generation,
-                &selected.sender,
+                selected,
                 attempt_request,
                 crate::admission_policy::resident_work(attempt_request, &selected.executor_id),
                 ExecutorMessage::Offer {

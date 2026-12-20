@@ -2768,6 +2768,7 @@ mod tests {
                 executor_id: source.executor_id.clone(),
                 device_id: connection.identity.device_id.clone(),
                 generation: connection.generation,
+                capacity_revision: connection.capacity_revision,
                 sender: connection.sender.clone(),
                 colocated: false,
                 capabilities: connection.advertisement.capabilities.clone(),
@@ -3528,6 +3529,7 @@ mod tests {
         {
             let mut connections = fleet.lock_connections();
             let entry = connections.get_mut(&source.executor_id).unwrap();
+            entry.peer_protocol = cairn_common::executor_protocol::PeerProtocol::CURRENT;
             entry.executor_build_id = Some("old".into());
             entry.snapshots_received = 2;
             fleet.executor_artifact_builds.lock().unwrap().insert(
@@ -3643,6 +3645,7 @@ mod tests {
         {
             let mut connections = fleet.lock_connections();
             let entry = connections.get_mut(&source.executor_id).unwrap();
+            entry.peer_protocol = cairn_common::executor_protocol::PeerProtocol::CURRENT;
             entry.executor_build_id = Some("old".into());
             entry.snapshots_received = 2;
             fleet.executor_artifact_builds.lock().unwrap().insert(
