@@ -59,9 +59,7 @@ pub(super) type SnapshotHook = Box<
 
 #[cfg(test)]
 use cairn_fleet::placement_dispatch::room_short_reason;
-use cairn_fleet::placement_dispatch::{
-    account_rows, fallback_awaits_peer_words, standing_shortfall, standing_words,
-};
+use cairn_fleet::placement_dispatch::{account_rows, standing_shortfall, standing_words};
 
 use cairn_fleet::placement_dispatch::{placement_facts, FigureRequest, Figured, PlacementJoinHost};
 
@@ -616,14 +614,11 @@ fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> O
                 return Some(KeptOff::Short(standing_words(&never, judged, &capacity)));
             }
         }
-        let words = describe_room_short(&short, &candidate.need, left);
-        return Some(KeptOff::Short(
-            if core.fallback_awaits_peer(entry_id, executor_id, now) {
-                format!("{words}; {}", fallback_awaits_peer_words())
-            } else {
-                words
-            },
-        ));
+        return Some(KeptOff::Short(describe_room_short(
+            &short,
+            &candidate.need,
+            left,
+        )));
     }
     core.held_off_by(entry_id, executor_id, now)
         .map(|better| KeptOff::Behind(better.to_string()))
@@ -881,6 +876,7 @@ mod room_short_tests {
             disk_budget: None,
             reclaimable_memory_bytes: 0,
             alone: None,
+            cell_room: None,
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),
@@ -903,6 +899,7 @@ mod room_short_tests {
             work: PipeFloorWork::Process,
             needs_build_volume: false,
             provisions: None,
+            warm_repository_key: None,
             companion_group: None,
             admission: Default::default(),
         }
@@ -1102,6 +1099,7 @@ mod candidate_assembly_tests {
             disk_budget: None,
             reclaimable_memory_bytes: 0,
             alone: None,
+            cell_room: None,
             provisioning: vec![],
             holds: vec![],
             closures: vec![],
@@ -1350,6 +1348,7 @@ mod parked_tests {
                 },
                 charge_bytes: 31 * GIB,
             }),
+            cell_room: None,
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),

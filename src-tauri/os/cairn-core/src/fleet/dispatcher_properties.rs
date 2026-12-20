@@ -59,6 +59,7 @@ fn room(free_cores: u64, available_gib: u64) -> AnnouncedRoom {
         disk_budget: None,
         reclaimable_memory_bytes: 0,
         alone: None,
+        cell_room: None,
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),

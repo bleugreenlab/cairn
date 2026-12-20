@@ -3180,6 +3180,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
         disk_budget: None,
         reclaimable_memory_bytes: 0,
         alone: None,
+        cell_room: None,
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),
@@ -4434,6 +4435,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
         disk_budget: None,
         reclaimable_memory_bytes: 0,
         alone: None,
+        cell_room: None,
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),
@@ -6113,6 +6115,7 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
             disk_budget: None,
             reclaimable_memory_bytes: 0,
             alone: None,
+            cell_room: None,
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),
@@ -10256,6 +10259,7 @@ fn sized_room(total_bytes: u64, free_cores: u64) -> cairn_common::executor_proto
         disk_budget: None,
         reclaimable_memory_bytes: 0,
         alone: None,
+        cell_room: None,
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),
@@ -24795,7 +24799,6 @@ fn a_batch_does_not_bind_a_drained_home_or_restore_its_released_route() {
 #[test]
 fn idle_memory_fallback_is_a_macos_machine_at_the_current_protocol() {
     use super::dispatcher::IdleFallback;
-    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
     let machine = |os: &str| {
         let (_, mut entry) = fleet_entry_at("m", os, 0, &[], NOW);
         Arc::make_mut(&mut entry.health).machine.memory = Measurement::measured(
@@ -24811,10 +24814,6 @@ fn idle_memory_fallback_is_a_macos_machine_at_the_current_protocol() {
         |entry: &ExecutorConnectionState| cairn_fleet::connection::idle_fallback(entry, None);
     assert_eq!(eligibility(&machine("macos")), IdleFallback::Eligible);
     assert_eq!(eligibility(&machine("linux")), IdleFallback::Ineligible);
-    let mut older = machine("macos");
-    older.peer_protocol =
-        PeerProtocol::accept(PeerFeature::IdleMemoryFallback.since() - 1).unwrap();
-    assert_eq!(eligibility(&older), IdleFallback::PeerTooOld);
 }
 
 /// A peer feature a batch can require of its executor, which these tests hold

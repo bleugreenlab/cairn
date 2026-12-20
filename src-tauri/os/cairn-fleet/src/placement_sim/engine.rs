@@ -651,6 +651,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             disk_budget: None,
             reclaimable_memory_bytes: 0,
             alone: None,
+            cell_room: None,
             provisioning: vec![],
             holds: vec![],
             closures: vec![],

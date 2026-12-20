@@ -1,0 +1,7 @@
+{
+  "description": "Derived from v205: v206 idle-memory fallback adds no required fields to these frames.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v206"
+  }
+}

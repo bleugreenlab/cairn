@@ -941,7 +941,7 @@ pub fn idle_fallback(
     reservation: Option<&resource_profiles::ResolvedResourceProfile>,
 ) -> crate::dispatcher::IdleFallback {
     use crate::dispatcher::IdleFallback;
-    use cairn_common::executor_protocol::{PeerFeature, ProcessFitWaiverReason};
+    use cairn_common::executor_protocol::ProcessFitWaiverReason;
     if kernel_kills_for_memory(&entry.advertisement.capabilities.os)
         || entry.health.machine.memory.value().is_none()
     {
@@ -958,13 +958,8 @@ pub fn idle_fallback(
     };
     if !passes {
         IdleFallback::Ineligible
-    } else if entry
-        .peer_protocol
-        .supports(PeerFeature::IdleMemoryFallback)
-    {
-        IdleFallback::Eligible
     } else {
-        IdleFallback::PeerTooOld
+        IdleFallback::Eligible
     }
 }
 

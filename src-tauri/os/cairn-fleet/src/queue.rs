@@ -454,6 +454,7 @@ impl QueueEntry {
         );
         OfferSummary {
             shared_memory_grant_id: None,
+            affinity_key: attempt.affinity_key.clone(),
             request_id: attempt.request_id.clone(),
             attempt_id: attempt.attempt_id.clone(),
             project_id: attempt.project_id.clone(),

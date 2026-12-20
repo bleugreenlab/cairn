@@ -12233,7 +12233,8 @@ pub struct LearnedResourceEstimate {
 /// an older executor: that executor ignores the mode, declines a marked offer
 /// on memory, and announces no transient work, so it is never judged idle;
 /// the runner sends it no marked offer and says the work waits for its update.
-/// Older executors: gated by [`PeerFeature::IdleMemoryFallback`].
+/// Older executors: raises the minimum to this version, because warm-cell
+/// admission room would otherwise widen the supported protocol range.
 ///
 /// cairn/9594 does not move the number.
 /// [`crate::executor_shorthand::normalize_executor_shorthand`]
@@ -12437,7 +12438,15 @@ pub struct LearnedResourceEstimate {
 /// telemetry. A runner omits policy frames for a peer that cannot decode them.
 /// Readers ignore unknown telemetry fields; absent readings fall back to host use.
 /// Older executors: gated by [`PeerFeature::WorkPolicy`].
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 213;
+///
+/// Version 214 (cairn/10211)
+/// Room announces compatible idle cells and the unsettled claims already
+/// charged in its figures. Offers carry their checkout affinity so reserving
+/// a warm cell keeps the same selection priority. Older peers ignore affinity.
+/// A runner talking to an older executor has no warm
+/// inventory and treats a non-resident offer as requiring a project ticket.
+/// Older executors: gated by [`PeerFeature::WarmCellRoom`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 214;
 
 #[cfg(test)]
 #[test]
@@ -12552,10 +12561,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Idle-memory fallback admission ([`AdmissionMode::IdleMemoryFallback`])
-    /// and the transient work a room announces. An older peer ignores the
-    /// mode and is never judged idle, so no marked offer is sent it.
-    IdleMemoryFallback,
     /// Cells refused the executor's inference directory, and the
     /// [`EdgeId::ExecutorInferenceRead`] edge that measures it. An older peer
     /// still lets any cell read a running server's keys.
@@ -12569,11 +12574,11 @@ pub enum PeerFeature {
     ItemFiles,
     NativeDevHomeClaim,
     WorkPolicy,
+    WarmCellRoom,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::IdleMemoryFallback,
         Self::ExecutorPrivateRoots,
         Self::KernelFloor,
         Self::ExactScratchContention,
@@ -12581,6 +12586,7 @@ impl PeerFeature {
         Self::ItemFiles,
         Self::NativeDevHomeClaim,
         Self::WorkPolicy,
+        Self::WarmCellRoom,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12591,7 +12597,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::IdleMemoryFallback => "IdleMemoryFallback",
             Self::ExecutorPrivateRoots => "ExecutorPrivateRoots",
             Self::KernelFloor => "KernelFloor",
             Self::ExactScratchContention => "ExactScratchContention",
@@ -12599,13 +12604,13 @@ impl PeerFeature {
             Self::ItemFiles => "ItemFiles",
             Self::NativeDevHomeClaim => "NativeDevHomeClaim",
             Self::WorkPolicy => "WorkPolicy",
+            Self::WarmCellRoom => "WarmCellRoom",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::IdleMemoryFallback => "admission to an idle machine past its available memory",
             Self::ExecutorPrivateRoots => "cells refused the executor's inference directory",
             Self::KernelFloor => {
                 "the Linux kernel floor that refuses kernel TLS attach to every non-operator spawn"
@@ -12615,6 +12620,7 @@ impl PeerFeature {
             Self::ItemFiles => "per-item input files",
             Self::NativeDevHomeClaim => "executor-side native dev home claims",
             Self::WorkPolicy => "executor work policy reconciliation",
+            Self::WarmCellRoom => "warm-cell admission room",
         }
     }
 }
@@ -12733,7 +12739,7 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a v205 executor sends without a containment
+    /// The frames a v206 executor sends without a containment
     /// observation, read by today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -12744,19 +12750,19 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v205/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v206/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v205/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v206/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v205/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v206/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v205 Hello decodes as a Hello");
+            panic!("a v206 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
@@ -12768,14 +12774,14 @@ mod peer_protocol_tests {
         assert!(PeerProtocol::CURRENT.supports(PeerFeature::WorkPolicy));
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v205"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v206"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v205 batch Result decodes as a completed outcome");
+            panic!("a v206 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -14630,7 +14636,29 @@ pub enum RepositoryLocator {
     },
 }
 
+impl RepositoryIdentity {
+    pub fn managed_cache_key(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.project_id.as_bytes());
+        hash.update([0]);
+        hash.update(self.repository_id.as_bytes());
+        hash.update([0]);
+        hash.update(format!("{:?}", self.object_format).as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+}
+
 impl RepositoryLocator {
+    pub fn warm_repository_key(&self) -> Option<String> {
+        match self {
+            Self::ColocatedPath { absolute_path, .. } => Some(format!("path:{absolute_path}")),
+            Self::ManagedObjects { .. } => {
+                Some(format!("managed:{}", self.identity().managed_cache_key()))
+            }
+            _ => None,
+        }
+    }
+
     pub fn identity(&self) -> RepositoryIdentity {
         match self {
             Self::ScratchOnly { owner_id } => RepositoryIdentity {
@@ -16194,6 +16222,8 @@ pub struct OfferSummary {
     /// Only the one machine selected by the runner may protect this entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headroom: Option<HeadroomAuthorization>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_key: Option<String>,
     pub request_id: String,
     pub attempt_id: String,
     pub project_id: String,
@@ -16467,6 +16497,7 @@ pub struct Need {
     /// The project whose provisioning hold this work would take, when it
     /// provisions a cell.
     pub provisions: Option<String>,
+    pub warm_repository_key: Option<String>,
     /// How the work is admitted, read from its reservation
     /// ([`ResourceReservation::admission`]).
     pub admission: AdmissionMode,
@@ -16521,6 +16552,7 @@ impl Need {
             work,
             needs_build_volume,
             provisions: provisions.map(str::to_string),
+            warm_repository_key: None,
             admission: reservation.admission,
         }
     }
@@ -16788,6 +16820,8 @@ pub struct AnnouncedRoom {
     pub alone: Option<AloneRoom>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provisioning: Vec<ProvisioningRoomHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_room: Option<CellAdmissionRoom>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<HeadroomRoomHold>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -16799,6 +16833,21 @@ pub struct AnnouncedRoom {
     /// ([`AdmissionMode::IdleMemoryFallback`]); `None` is never idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient_work: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CellAdmissionRoom {
+    pub warm: Vec<WarmCellRoom>,
+    pub claims: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmCellRoom {
+    pub project_id: String,
+    pub repository_key: String,
+    pub available: u32,
 }
 
 /// The figure [`fits`] found short, in the order it looks: a refusal, a
@@ -16868,7 +16917,11 @@ fn fits_ordinarily(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
     {
         return Err(RoomShort::Closed(closure.clone()));
     }
-    if let Some(project) = &need.provisions {
+    if let Some(project) = need
+        .provisions
+        .as_ref()
+        .filter(|_| room.warm_cell_index(need).is_none())
+    {
         if let Some(hold) = room
             .provisioning
             .iter()
@@ -16981,6 +17034,16 @@ impl CapacityShort {
 }
 
 impl AnnouncedRoom {
+    pub fn warm_cell_index(&self, need: &Need) -> Option<usize> {
+        let project_id = need.provisions.as_ref()?;
+        let repository_key = need.warm_repository_key.as_ref()?;
+        self.cell_room.as_ref()?.warm.iter().position(|pool| {
+            pool.available > 0
+                && &pool.project_id == project_id
+                && &pool.repository_key == repository_key
+        })
+    }
+
     /// Whether this machine holds no transient work, so an idle-memory
     /// fallback ([`AdmissionMode::IdleMemoryFallback`]) may be admitted: it
     /// announced its transient work and that is none, it has a memory reading
@@ -17205,6 +17268,7 @@ impl AnnouncedRoom {
             reclaimable_memory_bytes: 0,
             alone: None,
             provisioning: self.provisioning.clone(),
+            cell_room: self.cell_room.clone(),
             holds: Vec::new(),
             closures: self.closures.clone(),
             transient_work: None,
@@ -17232,6 +17296,7 @@ impl AnnouncedRoom {
                 ..memory
             }),
             disk: None,
+            cell_room: None,
             provisioning: Vec::new(),
             closures: Vec::new(),
             ..drained
@@ -17333,6 +17398,7 @@ impl AnnouncedRoom {
             || self.disk_budget != before.disk_budget
             || self.alone != before.alone
             || self.provisioning != before.provisioning
+            || self.cell_room != before.cell_room
             || self.holds != before.holds
             || closures(self) != closures(before)
             || self.transient_work.map(|work| work == 0)
@@ -17425,6 +17491,7 @@ mod room_tests {
             disk_budget: None,
             reclaimable_memory_bytes: 0,
             alone: None,
+            cell_room: None,
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),
@@ -35868,6 +35935,7 @@ mod tests {
                 entry_id: "entry".into(),
                 summary: OfferSummary {
                     shared_memory_grant_id: None,
+                    affinity_key: None,
                     headroom: None,
                     request_id: request.request_id.clone(),
                     attempt_id: request.attempt_id.clone(),
@@ -36499,6 +36567,7 @@ mod tests {
                     disk_budget: None,
                     reclaimable_memory_bytes: 0,
                     alone: None,
+                    cell_room: None,
                     provisioning: Vec::new(),
                     holds: Vec::new(),
                     closures: Vec::new(),
@@ -37094,6 +37163,7 @@ mod tests {
         let request = sample_request();
         let fresh = OfferSummary {
             shared_memory_grant_id: None,
+            affinity_key: None,
             headroom: None,
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),

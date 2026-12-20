@@ -1,5 +1,5 @@
 {
-  "description": "Derived from v203: the v204 exact scratch head requirement changes neither these frames nor their successful batch outcome.",
+  "description": "Derived from v205: v206 idle-memory fallback adds no required fields to these frames.",
   "frame": {
     "type": "result",
     "request_id": "request-v198",

@@ -60,7 +60,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cairn_common::executor_protocol::{
     fits, fits_offer, passes_protected_hold, queue_rank, AdmissionMode, AnnouncedRoom,
-    HeadroomRoomHold, Need, Precedence, QueueRank, RoomShort,
+    HeadroomRoomHold, Need, Precedence, ProvisioningRoomHold, QueueRank, RoomShort,
 };
 use cairn_common::wire_vocabulary::CellPriority;
 
@@ -124,9 +124,6 @@ pub enum IdleFallback {
     /// A macOS machine whose single-process verdict passed or was waived,
     /// speaking a protocol that admits the fallback.
     Eligible,
-    /// It would be eligible, but its executor predates the fallback: it is
-    /// never sent a marked offer, and a wait there says so.
-    PeerTooOld,
 }
 
 /// Affinities among machines whose room fits. Smaller is better. These do
@@ -332,6 +329,8 @@ struct Announced {
     /// with neither a claim nor a refusal gives its share back: the machine
     /// never ran it, and never said its room could not.
     offered: HashMap<EntryId, Taken>,
+    pending_cells: HashMap<EntryId, CellDebit>,
+    claimed_cells: Vec<CellDebit>,
     /// The shares of offers the machine claimed under these figures: it runs
     /// them. Figures that count them replace this whole.
     claimed: Vec<Taken>,
@@ -360,6 +359,8 @@ impl Announced {
             left: room.clone(),
             room,
             offered: HashMap::new(),
+            pending_cells: HashMap::new(),
+            claimed_cells: Vec::new(),
             claimed: Vec::new(),
             refused: Vec::new(),
             refusals: 0,
@@ -372,6 +373,13 @@ impl Announced {
         without.refused.clear();
         without.recharge();
         without.left
+    }
+
+    fn accounts_for_claim(&self, entry: &str) -> bool {
+        self.room
+            .cell_room
+            .as_ref()
+            .is_some_and(|cells| cells.claims.iter().any(|id| id == entry))
     }
 
     /// Work `left` out from the room and the shares taken from it: each
@@ -393,6 +401,14 @@ impl Announced {
         }
         for share in shares() {
             left.charge(&share.need);
+        }
+        for (entry, debit) in &self.pending_cells {
+            if !self.accounts_for_claim(entry) {
+                debit.charge(&mut left);
+            }
+        }
+        for debit in &self.claimed_cells {
+            debit.charge(&mut left);
         }
         self.left = left;
     }
@@ -423,6 +439,44 @@ enum Standing {
 struct Taken {
     need: Need,
     hold: Option<(HeadroomRoomHold, Need)>,
+}
+
+#[derive(Clone, Debug)]
+enum CellDebit {
+    Warm {
+        project_id: String,
+        repository_key: String,
+    },
+    Cold(ProvisioningRoomHold),
+}
+
+impl CellDebit {
+    fn charge(&self, room: &mut AnnouncedRoom) {
+        match self {
+            Self::Warm {
+                project_id,
+                repository_key,
+            } => {
+                let pool = room.cell_room.as_mut().and_then(|cells| {
+                    cells.warm.iter_mut().find(|pool| {
+                        &pool.project_id == project_id && &pool.repository_key == repository_key
+                    })
+                });
+                if let Some(pool) = pool {
+                    pool.available = pool.available.saturating_sub(1);
+                }
+            }
+            Self::Cold(hold) => {
+                if !room
+                    .provisioning
+                    .iter()
+                    .any(|held| held.project_id == hold.project_id)
+                {
+                    room.provisioning.push(hold.clone());
+                }
+            }
+        }
+    }
 }
 
 /// A machine an entry could hold room on, in the order [`Dispatcher::reserve`]
@@ -712,49 +766,6 @@ impl Dispatcher {
             .room
             .as_ref()
             .map(|announced| announced.since_unix_ms)
-    }
-
-    /// Whether `entry_id` waits on `executor_id` only for its executor to
-    /// speak the protocol that admits idle-memory fallback: the machine
-    /// would be eligible ([`IdleFallback::PeerTooOld`]), the entry does not
-    /// fit its room ordinarily, and the room, were the machine to announce
-    /// its transient work as none, would admit it as a fallback. An older
-    /// executor announces no transient work, so that much is assumed.
-    pub fn fallback_awaits_peer(
-        &self,
-        entry_id: &str,
-        executor_id: &str,
-        now_unix_ms: u64,
-    ) -> bool {
-        let Some(entry) = self.entries.get(entry_id) else {
-            return false;
-        };
-        let Some(candidate) = entry.waiting.candidates.get(executor_id) else {
-            return false;
-        };
-        let Some(announced) = self.machines.get(executor_id).and_then(|m| m.room.as_ref()) else {
-            return false;
-        };
-        if candidate.idle_fallback != IdleFallback::PeerTooOld
-            || self.fits_left(
-                entry,
-                executor_id,
-                &announced.left,
-                &candidate.need,
-                now_unix_ms,
-            )
-        {
-            return false;
-        }
-        let mut assumed = announced.left.clone();
-        assumed.transient_work.get_or_insert(0);
-        self.fits_left(
-            entry,
-            executor_id,
-            &assumed,
-            &candidate.need.as_idle_fallback(),
-            now_unix_ms,
-        )
     }
 
     /// The need `entry` would be offered `executor_id` at as an idle-memory
@@ -1434,7 +1445,7 @@ impl Dispatcher {
                     .push((entry_id.clone(), executor_id.to_string(), generation));
             }
         }
-        let announced = Announced::new(seq, room, now_unix_ms);
+        let mut announced = Announced::new(seq, room, now_unix_ms);
         let machine = self
             .machines
             .get_mut(executor_id)
@@ -1443,6 +1454,10 @@ impl Dispatcher {
             .room
             .as_ref()
             .is_none_or(|held| held.capacity != announced.capacity);
+        if let Some(previous) = &mut machine.room {
+            announced.pending_cells = std::mem::take(&mut previous.pending_cells);
+            announced.recharge();
+        }
         machine.room = Some(announced);
         self.ask_admit_again(executor_id, admit);
         effects.absorb(self.reconsider_compile_holds(executor_id, now_unix_ms, admit));
@@ -2178,10 +2193,17 @@ impl Dispatcher {
             .filter(|machine| machine.generation == generation)?
             .room
             .as_mut()?;
-        let share = announced.offered.remove(entry_id)?;
+        let removed = announced.pending_cells.remove(entry_id).is_some();
+        let Some(share) = announced.offered.remove(entry_id) else {
+            return removed.then(|| {
+                announced.recharge();
+                executor_id
+            });
+        };
         announced.refusals = announced.refusals.saturating_add(1);
         if announced.refusals > 1 {
             announced.refused.push(share);
+            announced.recharge();
             return None;
         }
         announced.recharge();
@@ -2214,6 +2236,11 @@ impl Dispatcher {
             .and_then(|machine| machine.room.as_mut())
         {
             announced.refusals = 0;
+            if let Some(debit) = announced.pending_cells.remove(entry_id) {
+                if !announced.accounts_for_claim(entry_id) {
+                    announced.claimed_cells.push(debit);
+                }
+            }
             if let Some(share) = announced.offered.remove(entry_id) {
                 announced.claimed.push(share);
             }
@@ -2276,7 +2303,10 @@ impl Dispatcher {
             .filter(|machine| machine.generation == generation)?
             .room
             .as_mut()?;
-        announced.offered.remove(entry_id)?;
+        let removed = announced.pending_cells.remove(entry_id).is_some();
+        if announced.offered.remove(entry_id).is_none() && !removed {
+            return None;
+        }
         announced.recharge();
         Some(executor_id)
     }
@@ -3074,7 +3104,7 @@ impl Dispatcher {
                     &candidate.need,
                     now_unix_ms,
                 ))
-                || fits(&announced.room.drained(), &candidate.need).is_err()
+                || fits(&announced.left.drained(), &candidate.need).is_err()
                 || hosts(&announced.capacity, candidate).is_err()
             {
                 continue;
@@ -3170,15 +3200,31 @@ impl Dispatcher {
                         .map(|(hold, hold_need)| (hold.clone(), hold_need.clone())),
                 })
         };
-        if let Some(share) = share {
-            if let Some(announced) = self
-                .machines
-                .get_mut(executor_id)
-                .and_then(|machine| machine.room.as_mut())
-            {
+        if let Some(announced) = self
+            .machines
+            .get_mut(executor_id)
+            .and_then(|machine| machine.room.as_mut())
+        {
+            if let Some(share) = share {
                 announced.offered.insert(entry_id.to_string(), share);
-                announced.recharge();
             }
+            if let Some(project_id) = &need.provisions {
+                let debit = if let Some(pool) = announced.left.warm_cell_index(need) {
+                    let pool = &announced.left.cell_room.as_ref().unwrap().warm[pool];
+                    CellDebit::Warm {
+                        project_id: pool.project_id.clone(),
+                        repository_key: pool.repository_key.clone(),
+                    }
+                } else {
+                    CellDebit::Cold(ProvisioningRoomHold {
+                        project_id: project_id.clone(),
+                        request_id: entry_id.to_string(),
+                        since_unix_ms: now_unix_ms,
+                    })
+                };
+                announced.pending_cells.insert(entry_id.to_string(), debit);
+            }
+            announced.recharge();
         }
         let entry = &self.entries[entry_id];
         let authorized_from_unix_ms = (reserve || entry.reserved_here(executor_id))
@@ -3558,6 +3604,7 @@ mod tests {
             disk_budget: None,
             reclaimable_memory_bytes: 0,
             alone: None,
+            cell_room: None,
             provisioning: Vec::new(),
             holds: Vec::new(),
             closures: Vec::new(),
@@ -3614,6 +3661,97 @@ mod tests {
             warm_home: None,
             may_spill: true,
         }
+    }
+
+    #[test]
+    fn provisioning_offers_hold_project_room_until_the_executor_posts_it() {
+        let mut d = Dispatcher::default();
+        d.attach("machine", 1);
+        d.set_room("machine", 1, 1, room(8, 8), 0, &mut yes());
+
+        let mut cold = need(1, 1);
+        cold.provisions = Some("p".into());
+        let first = d.enqueue(waiting(0, &["machine"], &cold), 1, &mut yes());
+        assert_eq!(assigned_to(&first), [("e0", "machine")]);
+        let second = d.enqueue(waiting(1, &["machine"], &cold), 2, &mut yes());
+        assert!(second.assigned.is_empty());
+        let warm = d.enqueue(waiting(2, &["machine"], &need(1, 1)), 3, &mut yes());
+        assert_eq!(assigned_to(&warm), [("e2", "machine")]);
+
+        let intervening = d.set_room("machine", 1, 2, room(9, 8), 4, &mut yes());
+        assert!(intervening.assigned.is_empty());
+        d.claimed("e0", "machine", 5, &mut yes());
+        let mut held = room(8, 8);
+        held.provisioning.push(ProvisioningRoomHold {
+            project_id: "p".into(),
+            request_id: "request-0".into(),
+            since_unix_ms: 4,
+        });
+        let update = d.set_room("machine", 1, 3, held, 6, &mut yes());
+        assert!(update.assigned.is_empty());
+        let released = d.set_room("machine", 1, 4, room(8, 8), 7, &mut yes());
+        assert_eq!(assigned_to(&released), [("e1", "machine")]);
+    }
+
+    #[test]
+    fn warm_inventory_is_debited_per_offer_and_reconciled_by_claim_id() {
+        use cairn_common::executor_protocol::{CellAdmissionRoom, WarmCellRoom};
+
+        let mut d = Dispatcher::default();
+        d.attach("machine", 1);
+        let announced = |available, claims| {
+            let mut figures = room(8, 8);
+            figures.cell_room = Some(CellAdmissionRoom {
+                warm: vec![WarmCellRoom {
+                    project_id: "p".into(),
+                    repository_key: "path:/repo".into(),
+                    available,
+                }],
+                claims,
+            });
+            figures
+        };
+        let mut figures = announced(2, Vec::new());
+        figures.provisioning.push(ProvisioningRoomHold {
+            project_id: "p".into(),
+            request_id: "cold".into(),
+            since_unix_ms: 0,
+        });
+        d.set_room("machine", 1, 1, figures.clone(), 0, &mut yes());
+        let mut work = need(1, 1);
+        work.provisions = Some("p".into());
+        work.warm_repository_key = Some("path:/repo".into());
+
+        for id in 0..2 {
+            assert_eq!(
+                d.enqueue(waiting(id, &["machine"], &work), 1, &mut yes())
+                    .assigned
+                    .len(),
+                1
+            );
+        }
+        assert!(d
+            .enqueue(waiting(2, &["machine"], &work), 2, &mut yes())
+            .assigned
+            .is_empty());
+
+        figures.cores.limit += 1;
+        assert!(d
+            .set_room("machine", 1, 2, figures.clone(), 3, &mut yes())
+            .assigned
+            .is_empty());
+        let cell_room = figures.cell_room.as_mut().unwrap();
+        cell_room.warm[0].available = 1;
+        cell_room.claims.push("e0".into());
+        assert!(d
+            .set_room("machine", 1, 3, figures, 4, &mut yes())
+            .assigned
+            .is_empty());
+        d.claimed("e0", "machine", 5, &mut yes());
+        assert_eq!(
+            assigned_to(&d.withdraw("e1", 6, &mut yes())),
+            [("e2", "machine")]
+        );
     }
 
     fn check_preference(favoured: Preference, disfavoured: Preference) {
@@ -4367,25 +4505,6 @@ mod tests {
             woken.assigned[0].admission,
             AdmissionMode::IdleMemoryFallback
         );
-    }
-
-    #[test]
-    fn an_outdated_mac_is_never_offered_a_fallback_and_says_why() {
-        let mut d = mac_dispatcher(&[("mac", idle_mac())]);
-        let parked = d.enqueue(
-            on_mac(0, &["mac"], INCIDENT, IdleFallback::PeerTooOld),
-            0,
-            &mut yes(),
-        );
-        assert!(parked.assigned.is_empty());
-        assert!(d.fallback_awaits_peer("e0", "mac", 0));
-        // It still takes ordinary work that fits.
-        let small = d.enqueue(
-            on_mac(1, &["mac"], 4 * GIB, IdleFallback::PeerTooOld),
-            0,
-            &mut yes(),
-        );
-        assert_eq!(small.assigned[0].admission, AdmissionMode::Ordinary);
     }
 
     /// `room`, net of a protected hold for entry `entry` needing `need`, as

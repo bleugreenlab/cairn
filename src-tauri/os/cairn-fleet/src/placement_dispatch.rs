@@ -951,7 +951,7 @@ pub struct FigureCandidate<'a> {
 enum FiguredCandidate {
     Excluded(Box<cairn_common::executor_protocol::PlacementRejection>),
     Away,
-    Candidate(crate::dispatcher::Candidate),
+    Candidate(Box<crate::dispatcher::Candidate>),
 }
 
 fn figure_candidate(input: FigureCandidate<'_>) -> FiguredCandidate {
@@ -1006,7 +1006,7 @@ fn figure_candidate(input: FigureCandidate<'_>) -> FiguredCandidate {
         resident_here,
     );
     let idle_fallback = idle_fallback(machine, resolved);
-    FiguredCandidate::Candidate(assemble_candidate(CandidateInputs {
+    let mut candidate = assemble_candidate(CandidateInputs {
         reservation,
         command_class: request.command_class,
         admission_kind: crate::eligibility::admission_kind(request),
@@ -1038,7 +1038,15 @@ fn figure_candidate(input: FigureCandidate<'_>) -> FiguredCandidate {
         work_class: request.placement_work_class,
         machine_role: machine.machine_role,
         hosted: hosted_work,
-    }))
+    });
+    if machine
+        .peer_protocol
+        .supports(cairn_common::executor_protocol::PeerFeature::WarmCellRoom)
+    {
+        candidate.need.warm_repository_key =
+            offered_repository(request, machine.colocated).warm_repository_key();
+    }
+    FiguredCandidate::Candidate(Box::new(candidate))
 }
 
 #[derive(Default)]
@@ -1150,7 +1158,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                     continue;
                 }
                 FiguredCandidate::Candidate(candidate) => {
-                    figured.candidates.insert(executor_id.clone(), candidate);
+                    figured.candidates.insert(executor_id.clone(), *candidate);
                 }
             }
             if let Some(resolved) = resolved {
@@ -1812,12 +1820,6 @@ pub fn account_rows<H>(
                                         }
                                         None => needs,
                                     };
-                                    let needs =
-                                        if core.fallback_awaits_peer(entry_id, executor_id, now) {
-                                            format!("{needs}; {}", fallback_awaits_peer_words())
-                                        } else {
-                                            needs
-                                        };
                                     CheckCandidateStatus::NoRoomFits {
                                         needs,
                                         never_fits,
@@ -1937,15 +1939,6 @@ pub fn account_rows<H>(
         rows,
         pinned_elsewhere,
     })
-}
-
-pub fn fallback_awaits_peer_words() -> String {
-    let feature = cairn_common::executor_protocol::PeerFeature::IdleMemoryFallback;
-    format!(
-        "idle, this machine would take it alone past its memory, but its executor must speak v{} for {}",
-        feature.since(),
-        feature.describe()
-    )
 }
 
 impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {

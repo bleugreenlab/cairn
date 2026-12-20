@@ -218,6 +218,14 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 21] = [
         retired_by: "cairn://p/cairn/10141",
         minimum_raised_to: 205,
     },
+    RetiredPeerFeature {
+        name: "IdleMemoryFallback",
+        since: 206,
+        retired_in: PeerFeature::WarmCellRoom.since(),
+        gated_at: "cairn://p/cairn/9596",
+        retired_by: "cairn://p/cairn/10211",
+        minimum_raised_to: 206,
+    },
 ];
 
 /// What a recorded requirement means under an era.
@@ -826,6 +834,14 @@ mod tests {
                     "cairn://p/cairn/9431",
                     "cairn://p/cairn/10141",
                     205
+                ),
+                (
+                    "IdleMemoryFallback",
+                    206,
+                    PeerFeature::WarmCellRoom.since(),
+                    "cairn://p/cairn/9596",
+                    "cairn://p/cairn/10211",
+                    206
                 ),
             ]
         );

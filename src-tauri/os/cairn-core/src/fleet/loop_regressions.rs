@@ -81,6 +81,7 @@ fn room(full: bool) -> AnnouncedRoom {
         disk_budget: None,
         reclaimable_memory_bytes: 0,
         alone: None,
+        cell_room: None,
         provisioning: Vec::new(),
         holds: Vec::new(),
         closures: Vec::new(),

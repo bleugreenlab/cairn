@@ -202,6 +202,7 @@ async fn execute_on_machine(
     .await;
     let summary = cairn_common::executor_protocol::OfferSummary {
         shared_memory_grant_id: None,
+        affinity_key: None,
         headroom: None,
         command_class: Default::default(),
         request_id: request.request_id.clone(),
