@@ -821,6 +821,20 @@ async fn recover_recorded_bookmarks(
             ),
         ] {
             if branch == publication.target_branch && branch == subject.default_branch {
+                cairn_core_base::jj::in_place_blocking(|| {
+                    cairn_core_base::jj::record_default_landing_push(
+                        &store.jj,
+                        &store.path,
+                        branch,
+                        &cairn_core_base::jj::AcceptedHeads {
+                            refs: vec![cairn_core_base::jj::AcceptedRef {
+                                branch: branch.to_string(),
+                                expected_old: Some(before.to_string()),
+                                commit: Some(after.to_string()),
+                            }],
+                        },
+                    )
+                })?;
                 heads.push((branch, after.to_string()));
                 continue;
             }

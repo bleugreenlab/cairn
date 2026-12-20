@@ -20,6 +20,13 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
     let origin_before = git(repo._origin.path(), &["rev-parse", "main"]);
     let store = jj::project_store_dir(repo.config.path(), repo.project.path());
     let env = jj::environment(&repo.jj_bin, repo.config.path());
+    jj::import_git_with_remote_authority(&env, &store, "main").unwrap();
+    assert_eq!(
+        jj::default_base_commit(&env, &store, "main")
+            .unwrap()
+            .as_deref(),
+        Some(origin_before.as_str())
+    );
     let store_main_before = jj::bookmark_commit(&env, &store, "main").unwrap();
     assert_eq!(store_main_before, main_before);
     assert_eq!(main_before, origin_before);
@@ -35,6 +42,12 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
         assert_eq!(
             jj::bookmark_commit(&env, &store, "main").unwrap(),
             store_main_before
+        );
+        assert_eq!(
+            jj::default_base_commit(&env, &store, "main")
+                .unwrap()
+                .as_deref(),
+            Some(origin_before.as_str())
         );
         assert!(!repo
             .project

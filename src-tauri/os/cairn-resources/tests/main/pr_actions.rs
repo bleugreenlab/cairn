@@ -5,7 +5,16 @@ use cairn_core_base::services::testing::{MockGitClient, MockHttpClient};
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_pr::actions;
+use std::path::Path;
 use std::process::Command;
+
+fn jj_default_base_commit(bin: &str, config_dir: &Path, repo: &Path, branch: &str) -> String {
+    let env = jj::environment(bin, config_dir);
+    let store = jj::project_store_dir(config_dir, repo);
+    jj::default_base_commit(&env, &store, branch)
+        .unwrap()
+        .unwrap()
+}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -100,7 +109,7 @@ async fn composed_public_merge(disable_cancel: bool) {
     let (cfg, orch) = orchestrator_with_http_and_git(db, http, git).await;
     let config_dir = cfg.path().join("config");
     provision_jj_merge(&config_dir, repo.path());
-    let base_before = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
+    let base_before = jj_default_base_commit(&bin, &config_dir, repo.path(), "main");
     assert_eq!(git_rev_parse(&origin, "main"), base_before);
 
     let marker = jj::project_store_dir(&config_dir, repo.path())
@@ -150,9 +159,9 @@ async fn composed_public_merge(disable_cancel: bool) {
     let landed = git_rev_parse(&origin, "main");
     assert_ne!(landed, base_before, "origin's `main` holds the landing");
     assert_eq!(
-        jj_bookmark_commit(&bin, &config_dir, repo.path(), "main"),
+        jj_default_base_commit(&bin, &config_dir, repo.path(), "main"),
         base_before,
-        "the store's `main` is stale: recording the landing locally failed"
+        "the store's `main@origin` is stale: recording the landing locally failed"
     );
     assert!(reply.contains("PR merged successfully"), "{reply}");
     assert!(
@@ -284,9 +293,19 @@ async fn composed_public_merge(disable_cancel: bool) {
     std::fs::remove_file(&marker).unwrap();
     let outcomes = actions::reconcile_pending_landings(&orch).await;
     assert_eq!(
-        jj_bookmark_commit(&bin, &config_dir, repo.path(), "main"),
+        jj_default_base_commit(&bin, &config_dir, repo.path(), "main"),
         landed,
         "recovery records origin's landing in the store: {outcomes:?}"
+    );
+    assert_eq!(
+        jj_bookmark_commit(&bin, &config_dir, repo.path(), "main"),
+        base_before,
+        "recovery leaves the local default bookmark unchanged"
+    );
+    assert_eq!(
+        outcomes,
+        [actions::LandingRecovery::Recorded(landed.clone())],
+        "recovery records the accepted publication"
     );
     assert_eq!(
         intent_state().await.as_deref(),
@@ -880,7 +899,7 @@ async fn remote_default_branch_merge() {
     let (cfg, orch) = orchestrator_with_http_and_git(db, http, MockGitClient::new()).await;
     let config_dir = cfg.path().join("config");
     provision_jj_merge(&config_dir, repo.path());
-    let base_before = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
+    let base_before = jj_default_base_commit(&bin, &config_dir, repo.path(), "main");
 
     actions::merge_pr_for_job(&orch, &job, None, None, None)
         .await
@@ -888,10 +907,10 @@ async fn remote_default_branch_merge() {
     assert_merge_live_work_settled(&orch.db.local, &job, &task, &queued).await;
     assert_eq!(mr_status(&orch.db.local, &mr).await, "merged");
     assert_eq!(issue_status(&orch.db.local, &issue).await, "merged");
-    let landed = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
+    let landed = jj_default_base_commit(&bin, &config_dir, repo.path(), "main");
     assert_ne!(
         landed, base_before,
-        "the landing advanced the store's `main`"
+        "the landing advanced the store's `main@origin`"
     );
     assert_eq!(
         git_rev_parse(&origin, "main"),
@@ -901,7 +920,7 @@ async fn remote_default_branch_merge() {
     let cache = actions::refresh_pr_for_job(&orch, &job).await.unwrap();
     assert_eq!(cache.state.to_string(), "MERGED");
     assert_eq!(
-        jj_bookmark_commit(&bin, &config_dir, repo.path(), "main"),
+        jj_default_base_commit(&bin, &config_dir, repo.path(), "main"),
         landed,
         "refresh retries cleanup without landing a second time",
     );
