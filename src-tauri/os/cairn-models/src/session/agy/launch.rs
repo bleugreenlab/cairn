@@ -94,6 +94,59 @@ pub fn resolve_acp_model(
     Ok((model.to_string(), None))
 }
 
+pub const LOGIN_STATUS_ARGS: &[&str] = &["login", "--status"];
+
+pub fn status_email(success: bool, stdout: &str) -> Result<String, String> {
+    let (email, method) = signed_in_identity(success, stdout)?;
+    if method != "Google OAuth" {
+        return Err(unverified_identity());
+    }
+    Ok(email)
+}
+
+pub fn login_identity(success: bool, stdout: &str) -> Result<(String, Option<&str>), String> {
+    use cairn_models_types::subscription::{resolve, PlanResolution, SubscriptionProvider};
+
+    let (email, plan) = signed_in_identity(success, stdout)?;
+    let recognized = matches!(
+        resolve(SubscriptionProvider::Agy, Some(plan), None),
+        PlanResolution::Known(_) | PlanResolution::Ambiguous { .. }
+    );
+    Ok((email, recognized.then_some(plan)))
+}
+
+fn unverified_identity() -> String {
+    "Antigravity did not confirm a signed-in email".to_string()
+}
+
+fn signed_in_identity(success: bool, stdout: &str) -> Result<(String, &str), String> {
+    let unverified = unverified_identity;
+    if !success {
+        return Err(unverified());
+    }
+    let mut identities = stdout
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Signed in as "));
+    let identity = identities.next().ok_or_else(unverified)?;
+    if identities.next().is_some() {
+        return Err(unverified());
+    }
+    let (email, method) = identity
+        .strip_suffix(").")
+        .and_then(|identity| identity.rsplit_once(" ("))
+        .ok_or_else(unverified)?;
+    let email = email.trim();
+    let (local, domain) = email.split_once('@').ok_or_else(unverified)?;
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || email.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(unverified());
+    }
+    Ok((email.to_lowercase(), method))
+}
+
 pub fn build_acp_args() -> Vec<String> {
     vec![
         "acp".to_string(),
@@ -178,7 +231,33 @@ pub fn residence_files(
     ])
 }
 
-pub fn prepare_private_home(home: &Path) -> Result<(), String> {
+#[cfg(unix)]
+pub fn create_isolated_home(account_id: uuid::Uuid) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let home = cairn_common::paths::agy_profile_home(account_id);
+    let root = home.parent().ok_or("Antigravity profile root is missing")?;
+    let mut private_dir = std::fs::DirBuilder::new();
+    private_dir.mode(0o700);
+    match private_dir.create(root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(format!("Could not create profile root: {error}")),
+    }
+    validate_private_dir(root)?;
+    private_dir
+        .create(&home)
+        .map_err(|error| format!("Could not create Antigravity profile home: {error}"))?;
+    validate_private_dir(&home)?;
+    Ok(home)
+}
+
+#[cfg(unix)]
+pub use cairn_common::paths::resolve_agy_profile_home as resolve_isolated_home;
+#[cfg(unix)]
+use cairn_common::paths::validate_agy_profile_dir as validate_private_dir;
+
+pub fn prepare_legacy_home(home: &Path) -> Result<(), String> {
     std::fs::create_dir_all(home)
         .map_err(|error| format!("Could not create Antigravity's home {home:?}: {error}"))?;
     #[cfg(unix)]
@@ -229,8 +308,12 @@ pub fn link_login_keychains(home: &Path, keychains: &Path) -> Result<(), String>
     })
 }
 
-pub fn prepare_dirs(home: &Path, residence: &Path) -> Result<(), String> {
-    prepare_private_home(home)?;
+pub fn prepare_legacy_dirs(home: &Path, residence: &Path) -> Result<(), String> {
+    prepare_legacy_home(home)?;
+    prepare_residence(residence)
+}
+
+pub fn prepare_residence(residence: &Path) -> Result<(), String> {
     prepare_tools_listed_dir(residence)?;
     let git = residence.join(".git");
     if !git.exists() {
@@ -458,6 +541,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn login_status_verifies_one_normalized_email_without_alias_rewriting() {
+        let valid = "Signed in as Person.Name+Tag@Example.test (Google OAuth).";
+        assert_eq!(
+            status_email(true, valid).unwrap(),
+            "person.name+tag@example.test"
+        );
+        assert_eq!(login_identity(true, valid).unwrap().1, None);
+        let paid = "Signed in as Person@Example.test (Google AI Ultra).";
+        assert_eq!(
+            login_identity(true, paid).unwrap(),
+            ("person@example.test".to_string(), Some("Google AI Ultra"))
+        );
+        assert!(status_email(false, valid).is_err());
+        assert!(status_email(true, "Signed in as someone (Google OAuth).").is_err());
+        assert!(status_email(true, &format!("{valid}\n{valid}")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_home_validation_rejects_symlinks_and_public_directories() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("profile");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_private_dir(&home).is_err());
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validate_private_dir(&home).is_ok());
+        let link = root.path().join("link");
+        symlink(&home, &link).unwrap();
+        assert!(validate_private_dir(&link).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn prepared_dirs_are_private_bounded_and_idempotent() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
@@ -471,7 +590,7 @@ mod tests {
         std::fs::write(tools_listed.join("earlier-cairn"), "").unwrap();
 
         for _ in 0..2 {
-            prepare_dirs(&home, &residence).unwrap();
+            prepare_legacy_dirs(&home, &residence).unwrap();
             let mode = std::fs::metadata(&home).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
             let mode = std::fs::metadata(&tools_listed)
@@ -542,7 +661,7 @@ mod tests {
     fn prepared_home_links_the_os_homes_keychains() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("agy-home");
-        prepare_private_home(&home).unwrap();
+        prepare_legacy_home(&home).unwrap();
         let expected = cairn_common::paths::os_home_dir()
             .unwrap()
             .join("Library/Keychains");

@@ -33,6 +33,10 @@ pub struct SignInInitiator {
 }
 
 impl SignInInitiator {
+    pub(super) fn principal(&self) -> Option<&PrincipalRef> {
+        self.attribution.as_ref().map(|(principal, _)| principal)
+    }
+
     /// An initiator the door authenticated. The principal must be valid as a
     /// decision actor (an agent carries its run) and be the one the
     /// appearance names.
@@ -273,6 +277,11 @@ impl Orchestrator {
         initiator: SignInInitiator,
     ) -> Result<SignInStart, SignInError> {
         let sign_in_ref = uuid::Uuid::new_v4().to_string();
+        if provider == RoutedProvider::Agy {
+            return self
+                .start_agy_sign_in(sign_in_ref, target, project_id, initiator)
+                .await;
+        }
         append_started(
             &self.db.local,
             &sign_in_ref,

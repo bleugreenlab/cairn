@@ -12,7 +12,9 @@ pub fn provider_usage_pool(
     now: i64,
 ) -> ProviderPoolSnapshot {
     let snapshots = book.all();
-    let shared = snapshots.get(&(backend.to_string(), None)).cloned();
+    let shared = (backend != cairn_models_types::catalog::AGY_BACKEND_KEY)
+        .then(|| snapshots.get(&(backend.to_string(), None)).cloned())
+        .flatten();
 
     let Some(store) = store else {
         let inputs = shared
@@ -220,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn rosterless_cli_provider_surfaces_shared_snapshot_windows_in_pool() {
+    fn antigravity_legacy_snapshot_does_not_supply_pool_capacity() {
         let book = UsageBook::new();
         book.record(
             None,
@@ -264,9 +266,22 @@ mod tests {
             config_dir: std::path::PathBuf::from("/test-config-root"),
         };
         let pool = provider_usage_pool(&book, Some(&store), "agy", None, NOW);
+        assert!(pool.accounts.is_empty());
+        assert!(pool.families.is_empty());
+        assert!(provider_usage_pool(&book, None, "agy", None, NOW)
+            .accounts
+            .is_empty());
+
+        let mut store = store;
+        store.accounts.push(ProviderAccount {
+            api_provider: ApiProvider::Agy,
+            auth: ProviderAuth::AgyProfile,
+            health: None,
+            ..claude_account("dedicated", None)
+        });
+        let pool = provider_usage_pool(&book, Some(&store), "agy", None, NOW);
         assert_eq!(pool.accounts.len(), 1);
-        assert_eq!(pool.accounts[0].account_id, "agy");
-        assert_eq!(pool.accounts[0].label, "Antigravity");
-        assert_eq!(pool.families.len(), 2);
+        assert_eq!(pool.accounts[0].account_id, "dedicated");
+        assert!(pool.families.is_empty());
     }
 }

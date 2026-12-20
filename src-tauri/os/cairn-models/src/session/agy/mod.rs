@@ -44,6 +44,14 @@ pub const FOREIGN_IDENTITY_ENV: [&str; 5] = [
     "GOOGLE_CLOUD_PROJECT",
 ];
 
+pub const ISOLATED_CONFIG_OVERRIDES: &[&str] = &[
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "CLOUDSDK_CONFIG",
+];
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const WARMUP_SETTLE_DELAY: Duration = Duration::from_millis(200);
 const WARMUP_CEILING: Duration = Duration::from_secs(10);
@@ -123,6 +131,11 @@ impl AgyCli {
         }
         for name in FOREIGN_IDENTITY_ENV {
             config = config.env_remove(name);
+        }
+        if spec.account_id.is_some() {
+            for &name in ISOLATED_CONFIG_OVERRIDES {
+                config = config.env_remove(name);
+            }
         }
         Ok(AgyLaunch {
             config,
@@ -212,7 +225,10 @@ impl SessionProvider for AgyCli {
         }
         let cli_path = host.resolve_agy()?;
         let launch = Self::plan(&cli_path, &spec)?;
-        host.prepare_agy(&launch.home, &spec.cwd)?;
+        match spec.account_id.as_deref() {
+            Some(id) => host.prepare_isolated_agy(id, &launch.home, &spec.cwd)?,
+            None => host.prepare_agy(&launch.home, &spec.cwd)?,
+        }
         for file in &launch.files {
             host.place_file(&file.dir, &file.name, file.contents.as_bytes())
                 .map_err(SessionError::Setup)?;
@@ -370,7 +386,7 @@ impl SessionProvider for AgyCli {
             facts: SessionFacts {
                 provider: AGY_PROVIDER.to_string(),
                 backend_session_id: Some(session_id),
-                account_id: None,
+                account_id: spec.account_id.clone(),
                 host: host.name().to_string(),
                 model: Some(launch.model),
             },

@@ -3743,10 +3743,139 @@ fn continue_job_launch_locked_inner(
     let step_started = std::time::Instant::now();
     let mut session_boundary: Option<SessionBoundary> = None;
     let mut cache_decision: Option<CacheDecision> = None;
-    let (session_id, session_start, run_start_mode) = match run_db(load_session_optional(
+    let source_session = run_db(load_session_optional(
         owning_db.clone(),
         current_session_id.clone(),
-    ))? {
+    ))?;
+    let agy_successor = match source_session.as_ref() {
+        Some(session)
+            if session.backend == "agy"
+                && session.status == SessionStatus::Open
+                && desired_backend
+                    .as_deref()
+                    .is_none_or(|backend| backend == "agy")
+                && replacement.is_none()
+                && !forced_reseed
+                && !answers_open_tool_call
+                && identity_override.is_none() =>
+        {
+            match session.account_id.as_deref() {
+                Some(source) => {
+                    let source_refused = if let Some(turn) = preclaimed_successor_turn_id.as_deref()
+                    {
+                        run_db_borrowed(crate::orchestrator::wakes::agy_successor_source_refused(
+                            orch,
+                            &owning_db,
+                            turn,
+                            Some(&project_id),
+                            job.model.as_deref(),
+                            source,
+                            i64::from(now),
+                        ))?
+                    } else {
+                        false
+                    };
+                    use crate::orchestrator::session::{agy_residence, AgyResidence};
+                    match agy_residence(
+                        orch,
+                        job_id,
+                        Some(&project_id),
+                        job.model.as_deref(),
+                        source,
+                        source_refused,
+                        i64::from(now),
+                    )? {
+                        AgyResidence::Resume => None,
+                        AgyResidence::Replace(account) => Some(account),
+                        AgyResidence::Wait => {
+                            let reason = "The Antigravity conversation cannot resume on an available account yet.";
+                            if let Some(turn) = precreated_turn_id.as_deref() {
+                                let held = HeldContinuation::capture(
+                                    message,
+                                    prompt_resume.as_ref(),
+                                    &continuation_intent,
+                                    cause,
+                                );
+                                let json =
+                                    serde_json::to_string(&held).map_err(|e| e.to_string())?;
+                                let refusal = cairn_models::supply::CapacityRefusal {
+                                    subject: format!(
+                                        "agy/{}",
+                                        job.model.as_deref().unwrap_or("the requested model")
+                                    ),
+                                    reason: reason.into(),
+                                    retry_at: None,
+                                    retry_account: None,
+                                };
+                                super::hold_refused_launch(
+                                    &owning_db,
+                                    job_id,
+                                    crate::orchestrator::wakes::HoldKind::Resume,
+                                    None,
+                                    Some(turn),
+                                    &refusal,
+                                    Some(&json),
+                                )?;
+                                pending_launch_turn.turn_id = None;
+                                pending_launch_turn.wrote_running_job_id = None;
+                            }
+                            return Err(reason.into());
+                        }
+                    }
+                }
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    let (session_id, session_start, run_start_mode) = match source_session {
+        Some(session) if agy_successor.is_some() => {
+            let seed = match compose_forced_reseed(orch, &owning_db, &job, &session) {
+                Ok(composed) => composed.framed().to_string(),
+                Err(ComposeRefusal::NoTranscript) if session.backend_id.is_none() => {
+                    run_db_borrowed(compose_launch_inputs(
+                        owning_db.clone(),
+                        job_id.to_string(),
+                        None,
+                    ))?
+                    .0
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let launching_turn = precreated_turn_id
+                .as_deref()
+                .or(preclaimed_successor_turn_id.as_deref())
+                .or(preclaimed_retry_turn_id.as_deref())
+                .ok_or("Antigravity account rollover has no launching turn")?;
+            let new_id = rotate_job_onto_pinned_successor(
+                orch,
+                &owning_db,
+                &job,
+                &session,
+                Rotation {
+                    reason: RotationReason::Reseed,
+                    target_backend: None,
+                    boundary: None,
+                },
+                seed.len(),
+                Some(launching_turn),
+                agy_successor,
+            )?;
+            turn_adopted_in_rotation = true;
+            session_boundary = Some(
+                SessionBoundary::digest_reseed(session.backend.clone(), seed.len())
+                    .with_reason("Antigravity account changed"),
+            );
+            reseed_outcome = Some(ReseedOutcome {
+                new_session_id: new_id.clone(),
+                seed_content: seed,
+            });
+            let start = crate::backends::SessionStart::New {
+                session_id: new_id.clone(),
+            };
+            let mode = run_start_mode(&start).to_string();
+            (new_id, start, mode)
+        }
         Some(session) if recovered_replacement && session.status == SessionStatus::Open => {
             let Some(continuation) = replacement_continuation.take() else {
                 unreachable!("a recovered replacement carries its continuation");
@@ -4242,12 +4371,12 @@ fn continue_job_launch_locked_inner(
     let step_started = std::time::Instant::now();
     crate::runs::reap::reap_stale_runs_for_job(orch, &owning_db, job_id);
     emit_resume_step("resume_step_reap_runs", step_started, resume_id, job_id);
-    let desired_account_id = cairn_core_base::storage::run_db_blocking({
+    let launch_session = cairn_core_base::storage::run_db_blocking({
         let db = owning_db.clone();
         let session_id = session_id.clone();
         move || async move { crate::sessions::queries::get(&db, &session_id).await }
-    })?
-    .account_id;
+    })?;
+    let desired_account_id = launch_session.account_id;
     let mut restarted_for_model_change = false;
     let found_process = match orch.process_state.find_process_by_session(&session_id) {
         Some(found_run_id) if run_row_is_closed(&owning_db, &found_run_id)? => {
@@ -4263,6 +4392,21 @@ fn continue_job_launch_locked_inner(
         found => found,
     };
     let existing_run_id = match found_process {
+        Some(found_run_id)
+            if launch_session.backend == "agy"
+                && desired_account_id.as_deref().is_some_and(|id| {
+                    orch.resolve_available_routed_account(
+                        crate::credentials::RoutedProvider::Agy,
+                        Some(&project_id),
+                        id,
+                        job.model.as_deref(),
+                    )
+                    .is_none()
+                }) =>
+        {
+            retire_process_before_resume(orch, job_id, &found_run_id)?;
+            None
+        }
         Some(found_run_id) => {
             let account_decision = ensure_reused_process_account(
                 &orch.process_state,
@@ -6381,6 +6525,29 @@ fn rotate_job_onto_successor_adopting(
     seed_bytes: usize,
     adopt_pending_turn: Option<&str>,
 ) -> Result<String, String> {
+    rotate_job_onto_pinned_successor(
+        orch,
+        owning_db,
+        job,
+        session,
+        rotation,
+        seed_bytes,
+        adopt_pending_turn,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rotate_job_onto_pinned_successor(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    session: &Session,
+    rotation: Rotation<'_>,
+    seed_bytes: usize,
+    adopt_pending_turn: Option<&str>,
+    successor_account: Option<String>,
+) -> Result<String, String> {
     if let Some(run_id) = orch.claimed_launch_run(&job.id) {
         let on_session = run_db({
             let db = owning_db.clone();
@@ -6433,13 +6600,14 @@ fn rotate_job_onto_successor_adopting(
             .initiated_by_operator()
             .raw(),
     });
-    let commit = (boundary_commit.is_some() || adopt_pending_turn.is_some()).then(|| {
-        crate::sessions::queries::RotationCommit {
-            model: None,
-            boundary: boundary_commit,
-            adopt_pending_turn: adopt_pending_turn.map(str::to_string),
-        }
-    });
+    let commit =
+        (boundary_commit.is_some() || adopt_pending_turn.is_some() || successor_account.is_some())
+            .then(|| crate::sessions::queries::RotationCommit {
+                model: None,
+                successor_account,
+                boundary: boundary_commit,
+                adopt_pending_turn: adopt_pending_turn.map(str::to_string),
+            });
     if let Some(old_run) = orch.process_state.find_process_by_session(&session.id) {
         if !crate::orchestrator::lifecycle::release_and_stop_process(orch, &old_run) {
             return Err(format!(

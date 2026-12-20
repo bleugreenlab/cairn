@@ -38,7 +38,6 @@ pub(crate) const PREF_KEYS: &[&str] = &[
     "embeddingModel",
     "defaultRecipe",
     "openrouterRouting",
-    "agyPlanChoice",
     "routeCallsViaOpenRouter",
     "privateDedicatedProcessCapacity",
     "channels",

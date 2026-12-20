@@ -128,7 +128,7 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         key: Cow::Borrowed(AGY_BACKEND_KEY),
         display_name: Cow::Borrowed("Antigravity"),
         category: ProviderCategory::Subscription,
-        api_provider: None,
+        api_provider: Some(ApiProvider::Agy),
         summary: "Gemini agents through Google's Antigravity CLI, on your own Google sign-in. Agent sessions only: no responses, decisions or embeddings.",
         setup_action: "Sign in with agy",
         setup_requirement: "Sign in by running `agy`.",
@@ -1346,10 +1346,10 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_is_an_opt_in_accountless_provider_never_inferred_from_a_name() {
+    fn antigravity_is_an_opt_in_subscription_never_inferred_from_a_name() {
         let agy = descriptor(AGY_BACKEND_KEY).expect("shipped");
         assert_eq!(agy.display_name, "Antigravity");
-        assert_eq!(agy.api_provider, None);
+        assert_eq!(agy.api_provider, Some(ApiProvider::Agy));
         assert!(agy.opt_in && !agy.built_in && !agy.supports_mcp_install);
         assert_eq!(agy.effort, AGY_EFFORT);
         for slug in [

@@ -288,6 +288,16 @@ const CLAUDE_API_KEY_CHILDREN: &[HomeEntry] = &[dir(
 
 /// Every top-level entry Cairn writes under its home.
 pub const HOME_RETENTION: &[HomeEntry] = &[
+    dir(
+        "agy-profiles",
+        "cairn-models session::agy::launch::create_isolated_home",
+        "models",
+        Lifecycle {
+            keyed_on: "the isolated Antigravity account or staged sign-in",
+            enforcer: "cairn-core orchestrator::agy_profiles journals and retries cleanup of \
+                       abandoned staging homes and removed accounts",
+        },
+    ),
     // Executor state: cells, caches, scratch.
     HomeEntry {
         children: BUILD_SLOTS_CHILDREN,

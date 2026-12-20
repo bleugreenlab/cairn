@@ -990,49 +990,48 @@ async fn report_on(orch: &Orchestrator, backend: &str) {
 /// and the delivery fence finds no grant to refuse it on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn work_on_a_backend_without_a_subscription_is_never_paced() {
-    for backend in ["agy", "openrouter"] {
-        let (orch, _) = paced_fixture(10.0).await;
-        report_on(&orch, backend).await;
-        let state = crate::execution::queue::read(&orch).await.unwrap();
-        let report = state.item("report").unwrap();
-        assert!(!report.paced && !report.runs, "{backend}: {state:?}");
-        assert_eq!(state.held_label("report").as_deref(), Some("Queued 1"));
-        assert_eq!(grant_of(&orch, "report").await, None, "{backend}");
-        let (note, _) = note_of(&orch, "report").await;
-        assert_eq!(
-            note.as_deref(),
-            Some(
-                format!("the work runs on {backend}, which has no subscription account to pace")
-                    .as_str()
-            )
-        );
+    let backend = "openrouter";
+    let (orch, _) = paced_fixture(10.0).await;
+    report_on(&orch, backend).await;
+    let state = crate::execution::queue::read(&orch).await.unwrap();
+    let report = state.item("report").unwrap();
+    assert!(!report.paced && !report.runs, "{backend}: {state:?}");
+    assert_eq!(state.held_label("report").as_deref(), Some("Queued 1"));
+    assert_eq!(grant_of(&orch, "report").await, None, "{backend}");
+    let (note, _) = note_of(&orch, "report").await;
+    assert_eq!(
+        note.as_deref(),
+        Some(
+            format!("the work runs on {backend}, which has no subscription account to pace")
+                .as_str()
+        )
+    );
 
-        // Within the cool-down a settle leaves the note as it is.
-        orch.db
-            .local
-            .execute(
-                "UPDATE run_queue SET paced_note_at = paced_note_at - 60 WHERE execution_id = 'report'",
-                (),
-            )
-            .await
-            .unwrap();
-        let (_, noted_at) = note_of(&orch, "report").await;
-        crate::execution::queue::read(&orch).await.unwrap();
-        assert_eq!(note_of(&orch, "report").await.1, noted_at, "{backend}");
+    // Within the cool-down a settle leaves the note as it is.
+    orch.db
+        .local
+        .execute(
+            "UPDATE run_queue SET paced_note_at = paced_note_at - 60 WHERE execution_id = 'report'",
+            (),
+        )
+        .await
+        .unwrap();
+    let (_, noted_at) = note_of(&orch, "report").await;
+    crate::execution::queue::read(&orch).await.unwrap();
+    assert_eq!(note_of(&orch, "report").await.1, noted_at, "{backend}");
 
-        assert_eq!(
-            crate::execution::queue::paced_delivery_fence(
-                &orch,
-                "report",
-                "j-report",
-                Some("t-report"),
-                None,
-            )
-            .await,
-            Ok(Admitted::Unseated),
-            "{backend}"
-        );
-    }
+    assert_eq!(
+        crate::execution::queue::paced_delivery_fence(
+            &orch,
+            "report",
+            "j-report",
+            Some("t-report"),
+            None,
+        )
+        .await,
+        Ok(Admitted::Unseated),
+        "{backend}"
+    );
 }
 
 /// A cold start with nothing stored is paced on what its launch would choose:
@@ -1074,7 +1073,8 @@ async fn a_cold_start_is_paced_on_the_backend_its_launch_would_choose() {
 /// launch would choose.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_unbound_grant_for_unsubscribed_work_is_revoked() {
-    for (cold, backend) in [(false, "agy"), (true, "openrouter")] {
+    let backend = "openrouter";
+    for cold in [false, true] {
         let (orch, _) = paced_fixture(10.0).await;
         crate::execution::queue::read(&orch).await.unwrap();
         if cold {

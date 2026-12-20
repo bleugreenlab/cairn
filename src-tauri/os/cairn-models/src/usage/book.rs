@@ -18,8 +18,19 @@ impl UsageBook {
     pub fn record(
         &self,
         account_id: Option<&str>,
-        snapshot: ProviderUsageSnapshot,
+        mut snapshot: ProviderUsageSnapshot,
     ) -> Option<ProviderUsageSnapshot> {
+        if snapshot.backend == cairn_models_types::catalog::AGY_BACKEND_KEY {
+            for window in &mut snapshot.windows {
+                if window.resets_at == Some(0)
+                    && window.used_percent == 0.0
+                    && window.remaining_percent == 100.0
+                {
+                    window.resets_at = None;
+                    window.reset_at_text = None;
+                }
+            }
+        }
         let key = (snapshot.backend.clone(), account_id.map(str::to_string));
         let mut guard = self.snapshots.write().ok()?;
         let outranked_by = guard

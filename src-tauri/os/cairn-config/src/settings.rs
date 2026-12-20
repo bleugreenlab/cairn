@@ -412,6 +412,8 @@ pub struct SettingsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agy_plan_choice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_agy_billing: Option<LegacyAgyBilling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_data_retention_providers: Option<Vec<String>>,
     #[serde(
         default,
@@ -858,8 +860,6 @@ impl SettingsFile {
                 .max(1),
             updates: self.updates.unwrap_or_default(),
             openrouter_routing: self.openrouter_routing.clone().unwrap_or_default(),
-            agy_subscription_tier: self.agy_subscription_tier.clone(),
-            agy_plan_choice: self.agy_plan_choice.clone(),
             route_calls_via_openrouter: self.route_calls_via_openrouter.unwrap_or(false),
             private_dedicated_process_capacity: self
                 .private_dedicated_process_capacity
@@ -920,7 +920,8 @@ impl SettingsFile {
             channels: (settings.channels != ChannelsConfig::default())
                 .then(|| settings.channels.clone()),
             agy_subscription_tier: None,
-            agy_plan_choice: settings.agy_plan_choice.clone(),
+            agy_plan_choice: None,
+            legacy_agy_billing: None,
             sandbox_deny_read: None,
             mcp: None,
             browser_network_sensitive_names: None,
@@ -1424,7 +1425,6 @@ const SETTINGS_DTO_KEYS: &[&str] = &[
     "seedEras",
     "externalReplies",
     "openrouterRouting",
-    "agyPlanChoice",
     "routeCallsViaOpenRouter",
     "channels",
     "privateDedicatedProcessCapacity",
@@ -1462,49 +1462,53 @@ fn merge_settings_keys(
     Ok(())
 }
 
-pub fn observe_agy_subscription_tier(
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyAgyBilling {
+    pub tier: Option<crate::models::AgySubscriptionTier>,
+    pub plan_choice: Option<String>,
+}
+
+pub fn migrate_legacy_agy_billing(
     config_dir: &std::path::Path,
-    tier: Option<(&str, &str)>,
-    now: i64,
-) -> Result<(), String> {
-    if tier.is_some_and(|(id, name)| id.trim().is_empty() || name.trim().is_empty()) {
-        return Err("Antigravity tier id and name must not be blank".into());
+    dedicated_billing: bool,
+) -> Result<Option<LegacyAgyBilling>, String> {
+    let file = load_settings_file(config_dir)?;
+    if file.agy_subscription_tier.is_none()
+        && file.agy_plan_choice.is_none()
+        && (!dedicated_billing || file.legacy_agy_billing.is_none())
+    {
+        return Ok(file.legacy_agy_billing);
     }
+
     mutate_workspace_settings(
         config_dir,
-        "cairn: observe Antigravity subscription tier",
+        "cairn: migrate legacy Antigravity billing",
         |root| {
-            let key = serde_yaml::Value::String("agySubscriptionTier".into());
-            let previous: Option<crate::models::AgySubscriptionTier> = root
-                .get(&key)
-                .cloned()
-                .map(serde_yaml::from_value)
-                .transpose()
-                .map_err(|error| format!("Failed to parse Antigravity tier: {error}"))?;
-            let next = tier.map(|(id, name)| crate::models::AgySubscriptionTier {
-                id: id.into(),
-                name: name.into(),
-                observed_at: previous
-                    .as_ref()
-                    .filter(|old| old.id == id && old.name == name)
-                    .map_or(now, |old| old.observed_at),
+            let file: SettingsFile =
+                serde_yaml::from_value(serde_yaml::Value::Mapping(root.clone()))
+                    .map_err(|error| format!("Failed to parse settings: {error}"))?;
+            root.remove(serde_yaml::Value::String("agySubscriptionTier".into()));
+            root.remove(serde_yaml::Value::String("agyPlanChoice".into()));
+            if dedicated_billing {
+                root.remove(serde_yaml::Value::String("legacyAgyBilling".into()));
+                return Ok(None);
+            }
+            let billing = file.legacy_agy_billing.or_else(|| {
+                (file.agy_subscription_tier.is_some() || file.agy_plan_choice.is_some()).then_some(
+                    LegacyAgyBilling {
+                        tier: file.agy_subscription_tier,
+                        plan_choice: file.agy_plan_choice,
+                    },
+                )
             });
-            if previous.as_ref().map(|old| &old.id) != next.as_ref().map(|new| &new.id)
-                || previous.as_ref().map(|old| &old.name) != next.as_ref().map(|new| &new.name)
-            {
-                root.remove(serde_yaml::Value::String("agyPlanChoice".into()));
-            }
-            if let Some(next) = next {
+            if let Some(billing) = &billing {
                 root.insert(
-                    key,
-                    serde_yaml::to_value(next).map_err(|error| {
-                        format!("Failed to serialize Antigravity tier: {error}")
-                    })?,
+                    serde_yaml::Value::String("legacyAgyBilling".into()),
+                    serde_yaml::to_value(billing).map_err(|error| error.to_string())?,
                 );
-            } else {
-                root.remove(&key);
             }
-            Ok(())
+            Ok(billing)
         },
     )
 }
@@ -1599,16 +1603,6 @@ fn validate_settings_update(
     let models_changed = input.models.is_some();
     let default_recipe_changed = input.default_recipe.is_some();
     let enabled_before = current.enabled_providers.clone();
-    if let Some(Some(choice)) = &input.agy_plan_choice {
-        if !matches!(choice.as_str(), "ultra_5x" | "ultra_20x")
-            || !current.agy_subscription_tier.as_ref().is_some_and(|tier| {
-                tier.name.eq_ignore_ascii_case("Google AI Ultra")
-                    || tier.name.eq_ignore_ascii_case("ultra")
-            })
-        {
-            return Err("Choose an option of the reported Antigravity Ultra plan".into());
-        }
-    }
     apply_settings_update(&mut current, input);
     drop_removed_providers(&mut current, &enabled_before);
     place_added_providers(&mut current, &enabled_before, &file.legacy_grid());
@@ -2103,9 +2097,6 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
     if let Some(value) = input.updates {
         current.updates = value;
     }
-    if let Some(value) = input.agy_plan_choice {
-        current.agy_plan_choice = value;
-    }
     if let Some(value) = input.openrouter_routing {
         current.openrouter_routing = value;
     }
@@ -2583,7 +2574,9 @@ mod tests {
             "hand-edited YAML (load_zero_data_retention_providers)",
         ),
         ("acceptedFenceCommands", "set_accepted_fence_command"),
-        ("agySubscriptionTier", "observe_agy_subscription_tier"),
+        ("agySubscriptionTier", "migrate_legacy_agy_billing"),
+        ("agyPlanChoice", "migrate_legacy_agy_billing"),
+        ("legacyAgyBilling", "migrate_legacy_agy_billing"),
         ("eventLog", "hand-edited YAML (load_event_log_settings)"),
         ("archive", "hand-edited YAML (load_archive_settings)"),
         ("storage", "set_storage_settings"),
@@ -2596,6 +2589,8 @@ mod tests {
         "activeWebFetch",
         "activeWebSearch",
         "agySubscriptionTier",
+        "agyPlanChoice",
+        "legacyAgyBilling",
         "archive",
         "autoStartJobs",
         "branchPrefix",
@@ -2850,25 +2845,26 @@ mod tests {
     }
 
     #[test]
-    fn agy_tier_observation_survives_settings_save_and_clears_stale_choice() {
+    fn legacy_agy_billing_migration_is_idempotent() {
         let temp = TempDir::new().unwrap();
-        observe_agy_subscription_tier(temp.path(), Some(("ultra", "Google AI Ultra")), 100)
+        std::fs::write(
+            get_settings_path(temp.path()),
+            "agySubscriptionTier: {id: ultra, name: Google AI Ultra, observedAt: 100}\nagyPlanChoice: ultra_5x\n",
+        )
+        .unwrap();
+        save_settings(temp.path(), &load_settings(temp.path())).unwrap();
+        let migrated = migrate_legacy_agy_billing(temp.path(), false)
+            .unwrap()
             .unwrap();
-        let mut settings = load_settings(temp.path());
-        settings.agy_plan_choice = Some("ultra_5x".into());
-        save_settings(temp.path(), &settings).unwrap();
-        observe_agy_subscription_tier(temp.path(), Some(("ultra", "Google AI Ultra")), 200)
-            .unwrap();
-        let restored = load_settings(temp.path());
-        assert_eq!(restored.agy_subscription_tier.unwrap().observed_at, 100);
-        assert_eq!(restored.agy_plan_choice.as_deref(), Some("ultra_5x"));
-        observe_agy_subscription_tier(temp.path(), Some(("pro", "Google AI Pro")), 300).unwrap();
-        let restored = load_settings(temp.path());
-        assert_eq!(restored.agy_subscription_tier.unwrap().observed_at, 300);
-        assert!(restored.agy_plan_choice.is_none());
-        observe_agy_subscription_tier(temp.path(), None, 400).unwrap();
-        assert!(load_settings(temp.path()).agy_subscription_tier.is_none());
-        assert!(observe_agy_subscription_tier(temp.path(), Some(("", "Pro")), 500).is_err());
+        assert_eq!(migrated.tier.as_ref().unwrap().observed_at, 100);
+        assert_eq!(migrated.plan_choice.as_deref(), Some("ultra_5x"));
+        let file = load_settings_file(temp.path()).unwrap();
+        assert!(file.agy_subscription_tier.is_none());
+        assert!(file.agy_plan_choice.is_none());
+        assert_eq!(
+            migrate_legacy_agy_billing(temp.path(), false).unwrap(),
+            Some(migrated)
+        );
     }
 
     #[test]

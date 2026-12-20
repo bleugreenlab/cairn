@@ -666,6 +666,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("account", IDENTITY),
     keep("anon_device", IDENTITY),
     keep("account_credential_events", IDENTITY),
+    keep("agy_profile_operations", IDENTITY),
     keep("authority_grants", IDENTITY),
     keep("authorization_events", IDENTITY),
     keep("grant_uses", SECURITY),

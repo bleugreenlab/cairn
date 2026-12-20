@@ -248,7 +248,12 @@ impl Orchestrator {
         assignments: &[(String, i64)],
         diagnose: bool,
     ) -> Option<(String, UserIdentity)> {
-        let store = self.get_credential_store()?;
+        let mut store = self.get_credential_store()?;
+        if provider == RoutedProvider::Agy {
+            store
+                .accounts
+                .retain(|account| !self.agy_profile_removal_pending(&account.id));
+        }
         let account = store.select_routed_account(
             provider,
             project_id,
@@ -307,6 +312,9 @@ impl Orchestrator {
         account_id: &str,
         requested_model: Option<&str>,
     ) -> Option<UserIdentity> {
+        if provider == RoutedProvider::Agy && self.agy_profile_removal_pending(account_id) {
+            return None;
+        }
         let store = self.get_credential_store()?;
         store
             .routed_account_is_available(
@@ -387,6 +395,9 @@ impl Orchestrator {
         let mut store = self.get_credential_store().unwrap_or_else(|| {
             cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
         });
+        if api_provider == ApiProvider::Agy || matches!(auth, ProviderAuth::AgyProfile) {
+            return Err("Use Antigravity sign-in to register a local profile".into());
+        }
         let info = store.add_account(
             api_provider,
             label,
@@ -518,6 +529,38 @@ impl Orchestrator {
         Ok(label)
     }
 
+    pub(crate) fn record_agy_quota_block(
+        &self,
+        id: &str,
+        reset: i64,
+        now: i64,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .credential_store
+            .lock()
+            .map_err(|_| "Identity store lock poisoned".to_string())?;
+        let store = guard.as_mut().ok_or("No identity store")?;
+        let account = store
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == id && matches!(account.auth, ProviderAuth::AgyProfile))
+            .ok_or("Antigravity profile is unavailable")?;
+        let initial = crate::credentials::ProviderAccountHealth {
+            captured_at: now,
+            ..Default::default()
+        };
+        let health = account.health.get_or_insert(initial);
+        if health.blocked_until_declared && health.blocked_until.is_some_and(|at| at >= reset) {
+            return Ok(());
+        }
+        health.blocked_until = Some(reset);
+        health.blocked_until_declared = true;
+        self.credential_store.persist_locked(store)?;
+        drop(guard);
+        self.emit_config_changed();
+        Ok(())
+    }
+
     /// Hold an account out of rotation for a refusal no clock heals: credit
     /// exhaustion, or terms its owner has not accepted. Unlike a rolling
     /// provider block, it stays unavailable until an operator acts.
@@ -577,7 +620,13 @@ impl Orchestrator {
         let lifted = account
             .health
             .as_mut()
-            .and_then(|health| health.held.take_if(|hold| lifts(hold)))
+            .and_then(|health| {
+                health.held.take_if(|hold| {
+                    !(matches!(account.auth, ProviderAuth::AgyProfile)
+                        && hold.kind == crate::credentials::AccountHoldKind::SignInExpired)
+                        && lifts(hold)
+                })
+            })
             .is_some();
         let info = AccountInfo::from(&*account);
         if lifted {
@@ -673,9 +722,33 @@ impl Orchestrator {
     /// Re-probe Antigravity's quota windows in the background after a session
     /// starts or settles, throttled so active sessions keep model-pool supply
     /// fresh without hammering `agy usage`.
-    pub(crate) fn capture_agy_usage_after_launch(&self) {
+    pub(crate) fn capture_agy_usage_after_launch(&self, account_id: Option<&str>) {
         const REPROBE_INTERVAL_SECS: i64 = 5 * 60;
         let backend = crate::backends::agy::AGY_BACKEND_KEY;
+        if let Some(id) = account_id {
+            let now = chrono::Utc::now().timestamp();
+            if self
+                .provider_usage_snapshots
+                .get(backend, Some(id))
+                .is_some_and(|snapshot| {
+                    snapshot.error.is_none()
+                        && snapshot.captured_at > 0
+                        && now.saturating_sub(snapshot.captured_at) < REPROBE_INTERVAL_SECS
+                })
+            {
+                return;
+            }
+            let id = id.to_string();
+            let orch = self.clone();
+            self.spawn_detached(async move {
+                orch.refresh_provider_usage(
+                    backend,
+                    super::usage_refresh::UsageRefreshTarget::Account(Some(&id)),
+                )
+                .await;
+            });
+            return;
+        }
         let now = chrono::Utc::now().timestamp();
         let snapshot = self
             .provider_usage_snapshots
@@ -744,12 +817,42 @@ impl Orchestrator {
             .iter_mut()
             .find(|account| account.id == account_id)
             .ok_or_else(|| format!("Account not found: {account_id}"))?;
-        if !snapshot.windows.is_empty() {
+        if matches!(account.auth, ProviderAuth::AgyProfile)
+            && snapshot.error_kind
+                == Some(
+                    cairn_models::types::usage::ProviderUsageErrorKind::UsageProbeAuthentication,
+                )
+        {
+            if account
+                .health
+                .as_ref()
+                .and_then(|health| health.held.as_ref())
+                .is_none()
+            {
+                store.hold_account(
+                    account_id,
+                    crate::credentials::AccountHoldKind::SignInExpired,
+                    "Reconnect this Antigravity account to use it again".into(),
+                    chrono::Utc::now().timestamp(),
+                )?;
+                self.credential_store.persist_locked(store)?;
+            }
+        } else if !snapshot.windows.is_empty() {
             let now = chrono::Utc::now().timestamp();
+            let declared_block = if matches!(account.auth, ProviderAuth::AgyProfile) {
+                account
+                    .health
+                    .as_ref()
+                    .filter(|health| health.blocked_until_declared)
+                    .and_then(|health| health.blocked_until)
+                    .filter(|at| *at > now)
+            } else {
+                None
+            };
             account.health = Some(crate::credentials::ProviderAccountHealth {
                 windows: snapshot.windows.clone(),
-                blocked_until: None,
-                blocked_until_declared: false,
+                blocked_until: declared_block,
+                blocked_until_declared: declared_block.is_some(),
                 held: account
                     .health
                     .as_ref()
@@ -813,6 +916,9 @@ impl Orchestrator {
             .into_iter()
             .find(|account| account.id == id)
             .ok_or_else(|| format!("Account not found: {id}"))?;
+        if matches!(account.auth, ProviderAuth::AgyProfile) {
+            return Err("Use isolated home cleanup to remove an Antigravity profile".into());
+        }
         // Released before the store lock is taken: releasing reads the store
         // itself, and a managed home is signed out before its row goes.
         if matches!(account.auth, ProviderAuth::ClaudeProfile { .. }) {
@@ -2306,5 +2412,50 @@ done"#,
                 .and_then(|snapshot| snapshot.error.as_deref()),
             Some("usage probe could not authenticate")
         );
+
+        use cairn_models::types::usage::{ProviderUsageErrorKind, ProviderUsageSnapshot};
+
+        let expired = format!("acc_{}", uuid::Uuid::new_v4());
+        let other = format!("acc_{}", uuid::Uuid::new_v4());
+        let mut store = orch.get_credential_store().unwrap();
+        store
+            .register_agy_profile(expired.clone(), "expired@example.com", None, 1)
+            .unwrap();
+        store
+            .register_agy_profile(other.clone(), "other@example.com", None, 1)
+            .unwrap();
+        orch.save_credential_store(store).unwrap();
+        for id in [&expired, &other] {
+            orch.record_account_health(id, windows.clone(), None)
+                .unwrap();
+        }
+        let mut refusal = ProviderUsageSnapshot::error("agy", "agy_usage", "signed out", None);
+        refusal.error_kind = Some(ProviderUsageErrorKind::UsageProbeAuthentication);
+        orch.apply_captured_account_usage(&expired, refusal)
+            .unwrap();
+        orch.apply_captured_account_usage(
+            &expired,
+            ProviderUsageSnapshot {
+                backend: "agy".into(),
+                windows,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let store = orch.get_credential_store().unwrap();
+        for (id, expected) in [(expired, true), (other, false)] {
+            let hold = store
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .unwrap()
+                .health
+                .as_ref()
+                .and_then(|health| health.held.as_ref());
+            assert_eq!(
+                hold.map(|hold| hold.kind),
+                expected.then_some(crate::credentials::AccountHoldKind::SignInExpired)
+            );
+        }
     }
 }

@@ -274,10 +274,10 @@ checks:
     - scripts/lib/pinned-download.ts
     - package.json
   # The Antigravity CLI pin, over the same managed-tool engine. It has no
-  # contract lane and no `pinBumps` entry: agy-contract runs only on the
+  # contract lane and no `pinBumps` entry: the live contract runs only on the
   # operator's signed-in Mac and spends real quota, so no unattended lane can
   # prove a bump, and an agy bump merges by review after the operator runs
-  # `bun run agy:contract`.
+  # `bun run agy:contract --live`.
   agy-pin:
     command: bun run agy:pin:check
     when: main

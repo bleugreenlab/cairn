@@ -257,6 +257,7 @@ address given.
 | Skill prompts and configurations | `cairn://skills/ID` | Never here: derived from skill files. |
 | Supersession reasons and run errors | the execution or run | Never: audit and machine error text shown on its own surface. |
 | Credentials | none | Never: secrets or credential-bearing rows. |
+| Antigravity profile operations | none | Never: `agy_profile_operations` journals sign-in and removal phases for recovery, with no authored text. |
 | Executor, fleet and model records | `cairn://executors`, `cairn://models` | Never: machine state, read live. |
 | Embeddings, history tiers and caches | none | Never: indexes, catalogs or blob stores of content indexed elsewhere. |
 | Everything else | `cairn://db?sql=` | Never: scheduler, queue, cursor, ledger and configuration state with no authored text. This includes `thread_db_grants`, whose current authority is shown in the owning thread’s database overview. Each table is named in the registry. |

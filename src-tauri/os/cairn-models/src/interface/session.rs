@@ -360,6 +360,17 @@ pub trait SessionHost: Send + Sync {
             self.name()
         )))
     }
+    fn prepare_isolated_agy(
+        &self,
+        _account_id: &str,
+        _home: &str,
+        _residence: &str,
+    ) -> Result<(), SessionError> {
+        Err(SessionError::Setup(
+            "Isolated Antigravity accounts are unavailable on this host".into(),
+        ))
+    }
+
     fn prepare_agy(&self, home: &str, residence: &str) -> Result<(), SessionError> {
         let _ = (home, residence);
         Err(SessionError::CliNotFound(format!(

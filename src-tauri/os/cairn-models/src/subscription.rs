@@ -947,6 +947,11 @@ pub mod testing {
                                 Err(error) => return fail(error),
                             }
                         }
+                        (RoutedProvider::Agy, _) => {
+                            return fail(
+                                "Antigravity sign-in requires its local CLI profile".into(),
+                            )
+                        }
                         (RoutedProvider::Codex, account_id) => {
                             (account_id.map(ToString::to_string), false)
                         }

@@ -2839,14 +2839,14 @@ async fn render_resource_body(
             )?,
         },
         CairnResource::ModelsAccounts => {
-            crate::models::render_accounts(orch, &params, &orch.subscriptions().pending_sign_ins())?
+            crate::models::render_accounts(orch, &params, &orch.pending_provider_sign_ins())?
         }
         CairnResource::ModelsAccount { id } => off_frame(|| async move {
             match reject_query_params("cairn://models/accounts/{id}", &params) {
                 Some(error) => Err(error),
                 None => {
                     let sign_ins = crate::models::AccountSignIns {
-                        pending: orch.subscriptions().pending_sign_ins(),
+                        pending: orch.pending_provider_sign_ins(),
                         history: orch.account_sign_in_history(&id).await,
                     };
                     crate::models::render_account(orch, &id, &sign_ins)

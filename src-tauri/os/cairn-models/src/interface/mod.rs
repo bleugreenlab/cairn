@@ -155,6 +155,10 @@ impl CatalogProvider {
         declared
             .unwrap_or(&self.serves)
             .iter()
+            .filter(|served| {
+                self.descriptor.key != cairn_models_types::catalog::AGY_BACKEND_KEY
+                    || served.verb.kind() == VerbKind::Session
+            })
             .filter(|served| self.unable_to(model, served.verb.kind()).is_none())
             .cloned()
             .collect()
@@ -1826,6 +1830,18 @@ mod tests {
     #[test]
     fn an_agy_slug_at_the_default_effort_pins_the_base_model() {
         let catalog = antigravity();
+        for verb in [VerbKind::Complete, VerbKind::Decide, VerbKind::Embed] {
+            assert!(catalog
+                .offer_for(OfferQuery {
+                    requested: Some("agy/gemini-4-neon"),
+                    ..OfferQuery::new(verb)
+                })
+                .is_err());
+            assert!(catalog
+                .offers_serving(verb)
+                .iter()
+                .all(|offer| offer.provider != "agy"));
+        }
         let neon = Ok(("agy".to_string(), "gemini-4-neon".to_string()));
         assert_eq!(pin(&catalog, "gemini-4-neon-high", Some("agy")), neon);
         assert_eq!(pin(&catalog, "agy/gemini-4-neon-high", None), neon);

@@ -8,7 +8,7 @@ use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackR
 use cairn_core::internal::orchestrator::account_events::SignInInitiator;
 use cairn_core::internal::orchestrator::Orchestrator;
 
-pub(crate) const SIGN_IN_PROVIDERS: &str = "claude | codex";
+pub(crate) const SIGN_IN_PROVIDERS: &str = "claude | codex | agy";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModelAccountChange {
@@ -74,6 +74,7 @@ fn sign_in_provider(value: &str) -> Result<RoutedProvider, String> {
     match value {
         "claude" => Ok(RoutedProvider::Claude),
         "codex" => Ok(RoutedProvider::Codex),
+        "agy" => Ok(RoutedProvider::Agy),
         other => Err(format!(
             "payload.provider '{other}' cannot be signed in here; a sign-in is for a subscription: {SIGN_IN_PROVIDERS}. Add an API key, host, or custom endpoint through cairn://settings `accounts` or Settings → Providers."
         )),
@@ -97,6 +98,7 @@ fn credential_kind(account: &AccountInfo) -> String {
 fn subscription_of(account: &AccountInfo) -> Result<RoutedProvider, String> {
     match (account.auth_type.as_str(), account.api_provider) {
         ("claude_profile", _) => Ok(RoutedProvider::Claude),
+        ("agy_profile", ApiProvider::Agy) => Ok(RoutedProvider::Agy),
         ("oauth_token", ApiProvider::OpenAI) => Ok(RoutedProvider::Codex),
         _ => Err(format!(
             "Account `{}` holds {}, not a subscription sign-in, so there is nothing to sign in to. Change its credential through cairn://settings `accounts` or Settings → Providers.",
@@ -266,9 +268,19 @@ fn account_change(
     id: &str,
     payload: Option<&Value>,
 ) -> Result<ModelAccountChange, String> {
+    let action = payload_text(payload, "action");
+    if action == Some("cancel_sign_in")
+        && orch.pending_provider_sign_ins().iter().any(|pending| {
+            pending.provider == RoutedProvider::Agy && pending.account_id.as_deref() == Some(id)
+        })
+    {
+        return Ok(ModelAccountChange::CancelSignIn {
+            account_id: id.to_string(),
+        });
+    }
     let account = workspace_account(orch, id)?;
     let account_id = account.id.clone();
-    match payload_text(payload, "action") {
+    match action {
         Some("sign_in") => subscription_of(&account)
             .map(|provider| ModelAccountChange::ReSignIn { account_id, provider }),
         Some("submit_code") => match payload_text(payload, "code") {

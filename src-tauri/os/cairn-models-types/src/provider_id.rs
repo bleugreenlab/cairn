@@ -7,6 +7,8 @@ pub enum ApiProvider {
     OpenAI,
     #[serde(rename = "google")]
     Google,
+    #[serde(rename = "agy")]
+    Agy,
     #[serde(rename = "openrouter", alias = "open_router")]
     OpenRouter,
     #[serde(rename = "opencode", alias = "open_code")]
@@ -29,6 +31,7 @@ impl ApiProvider {
             ApiProvider::Anthropic => "anthropic",
             ApiProvider::OpenAI => "openai",
             ApiProvider::Google => "google",
+            ApiProvider::Agy => "agy",
             ApiProvider::OpenRouter => "openrouter",
             ApiProvider::OpenCode => "opencode",
             ApiProvider::TypeSafe => "typesafe",
@@ -44,6 +47,7 @@ impl ApiProvider {
             ApiProvider::Anthropic,
             ApiProvider::OpenAI,
             ApiProvider::Google,
+            ApiProvider::Agy,
             ApiProvider::OpenRouter,
             ApiProvider::OpenCode,
             ApiProvider::TypeSafe,
@@ -61,6 +65,7 @@ impl std::fmt::Display for ApiProvider {
             ApiProvider::Anthropic => write!(f, "Anthropic"),
             ApiProvider::OpenAI => write!(f, "OpenAI"),
             ApiProvider::Google => write!(f, "Google"),
+            ApiProvider::Agy => write!(f, "Antigravity"),
             ApiProvider::OpenRouter => write!(f, "OpenRouter"),
             ApiProvider::OpenCode => write!(f, "OpenCode"),
             ApiProvider::TypeSafe => write!(f, "TypeSafe"),

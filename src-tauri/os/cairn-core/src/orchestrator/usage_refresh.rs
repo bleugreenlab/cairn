@@ -126,6 +126,27 @@ fn reset_failed(error: String) -> ProviderUsageResetResult {
 }
 
 impl Orchestrator {
+    pub(super) fn spawn_agy_usage_refresh(&self) {
+        if !self.agy_profiles_available() {
+            return;
+        }
+        let orch = self.clone();
+        self.spawn_detached(async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(5 * 60));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                if orch.provider_enabled(AGY_BACKEND_KEY) {
+                    orch.refresh_provider_usage(
+                        AGY_BACKEND_KEY,
+                        UsageRefreshTarget::Pool { project_id: None },
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+
     /// Spend one of `account_id`'s usage resets, and keep the usage the
     /// provider reports after it as that account's measurement.
     ///
@@ -207,10 +228,7 @@ impl Orchestrator {
             }];
         }
 
-        // Antigravity holds a single ambient CLI sign-in (`account_id: None`),
-        // probed via `agy usage --output-format stream-json` under the same
-        // freshness floor and single-flight reservation as Claude and Codex.
-        if backend == AGY_BACKEND_KEY {
+        if backend == AGY_BACKEND_KEY && target == UsageRefreshTarget::Account(None) {
             return vec![self.refresh_agy_usage().await];
         }
 
@@ -326,6 +344,21 @@ impl Orchestrator {
             };
         };
 
+        let _profile_lease = if provider == RoutedProvider::Agy {
+            match self.try_acquire_agy_profile(&account_id) {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    return UsageRefresh {
+                        account_id: Some(account_id),
+                        snapshot: ProviderUsageSnapshot::unsupported(backend, "agy_usage", error),
+                        measurement: UsageMeasurement::Discarded,
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
         // An explicit refresh is how an operator says they accepted the
         // provider's terms. Admitted before the freshness floor, because the
         // admission is the point of the refresh and the measurement is not.
@@ -363,6 +396,46 @@ impl Orchestrator {
                 measurement: UsageMeasurement::AlreadyMeasuring,
             };
         };
+
+        if provider == RoutedProvider::Agy {
+            use crate::backends::agy::{
+                parse_usage_output, run_isolated_operation, IsolatedOperation,
+            };
+
+            let probe = run_isolated_operation(self, &account_id, IsolatedOperation::Usage);
+            let mut snapshot = match tokio::time::timeout_at(deadline, probe).await {
+                Ok(Ok(output)) => parse_usage_output(output, chrono::Utc::now().timestamp()),
+                Ok(Err(error)) => ProviderUsageSnapshot::error(backend, "agy_usage", error, None),
+                Err(_) => timed_out(backend),
+            };
+            if snapshot.error_kind
+                == Some(
+                    cairn_models::types::usage::ProviderUsageErrorKind::UsageProbeAuthentication,
+                )
+            {
+                snapshot.error =
+                    Some("Reconnect this Antigravity account to refresh usage.".into());
+            }
+            let measurement = if self
+                .apply_captured_account_usage_if_current(
+                    provider,
+                    &account_id,
+                    None,
+                    snapshot.clone(),
+                )
+                .is_ok_and(|applied| applied)
+            {
+                UsageMeasurement::Probed
+            } else {
+                UsageMeasurement::Discarded
+            };
+            drop(reservation);
+            return UsageRefresh {
+                account_id: Some(account_id),
+                snapshot,
+                measurement,
+            };
+        }
 
         // Orchestrator: Clone, so the probe owns what it needs and outlives
         // this frame. On timeout the orphaned blocking task runs to completion,

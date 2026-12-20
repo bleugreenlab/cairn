@@ -150,6 +150,7 @@ const COPY: &[&str] = &[
 const CREDENTIAL: &[&str] = &[
     "account",
     "account_credential_events",
+    "agy_profile_operations",
     "anon_device",
     "authority_grants",
     "authorization_events",
@@ -717,6 +718,7 @@ mod tests {
     fn the_named_credential_and_evidence_tables_are_never_copied() {
         for table in [
             "account",
+            "agy_profile_operations",
             "anon_device",
             "secret_slots",
             "served_api_clients",

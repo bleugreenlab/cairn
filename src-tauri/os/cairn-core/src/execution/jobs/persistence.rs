@@ -1473,7 +1473,7 @@ mod child_agent_snapshot_tests {
     async fn assert_child_task_and_call_sessions_keep_the_selected_backend(fx: &Fixture) {
         std::fs::write(
             fx.orch.config_dir.join("settings.yaml"),
-            "enabledProviders: [agy]\nprivateDedicatedProcessCapacity: 1\n",
+            "enabledProviders: [codex]\nprivateDedicatedProcessCapacity: 1\n",
         )
         .unwrap();
         fx.db.execute_script(
@@ -1487,7 +1487,7 @@ mod child_agent_snapshot_tests {
              );",
         ).await.unwrap();
         let allotment =
-            || Some(cairn_config::allotment::parse_allotment(&["agy/gemini-4-neon"]).unwrap());
+            || Some(cairn_config::allotment::parse_allotment(&["codex/gpt-5.6-sol"]).unwrap());
         let task = crate::execution::jobs::create_child_task(
             &fx.orch,
             CreateChildTaskInput {
@@ -1525,15 +1525,15 @@ mod child_agent_snapshot_tests {
         assert_eq!(
             call.agent_config.selection.as_ref(),
             Some(&crate::models::ModelSelection::new(
-                "agy",
-                Model::new("gemini-4-neon")
+                "codex",
+                Model::new("gpt-5.6-sol")
             ))
         );
         for job_id in [task.job_id, call.job_id] {
             let job = load_job(fx.db.clone(), job_id, "created child")
                 .await
                 .unwrap();
-            assert_eq!(job.model.as_deref(), Some("gemini-4-neon"));
+            assert_eq!(job.model.as_deref(), Some("gpt-5.6-sol"));
             let session = load_session_optional(
                 fx.db.clone(),
                 job.current_session_id.expect("creation binds a session"),
@@ -1541,11 +1541,11 @@ mod child_agent_snapshot_tests {
             .await
             .unwrap()
             .expect("the session exists");
-            assert_eq!(session.backend, "agy");
+            assert_eq!(session.backend, "codex");
             let spawning_backend = crate::backends::effective_backend_name(
                 Some(&crate::models::ModelSelection::new(
-                    "agy",
-                    Model::new("gemini-4-neon"),
+                    "codex",
+                    Model::new("gpt-5.6-sol"),
                 )),
                 job.model.as_deref(),
             )

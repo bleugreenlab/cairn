@@ -133,6 +133,7 @@ pub(crate) async fn list_unconfirmed_spawned_launch_sessions(
 #[derive(Clone, Default)]
 pub(crate) struct RotationCommit {
     pub model: Option<String>,
+    pub successor_account: Option<String>,
     pub boundary: Option<BoundaryCommit>,
     pub adopt_pending_turn: Option<String>,
 }
@@ -164,6 +165,7 @@ impl RotationCommit {
                 }),
             }),
             adopt_pending_turn: None,
+            successor_account: None,
         }
     }
 }
@@ -279,7 +281,7 @@ pub(crate) async fn rotate_session_conn(
 ) -> Result<Session, DbError> {
     let new_id = ids::mint_session_id().into_string();
     let now = chrono::Utc::now().timestamp();
-    let session = create_with_id_and_lineage_conn(
+    let mut session = create_with_id_and_lineage_conn(
         conn,
         &new_id,
         Some(job_id),
@@ -325,6 +327,14 @@ pub(crate) async fn rotate_session_conn(
     .await?;
 
     if let Some(commit) = commit {
+        if let Some(account) = commit.successor_account.as_deref() {
+            conn.execute(
+                "UPDATE sessions SET account_id = ?1 WHERE id = ?2",
+                params![account, new_id.as_str()],
+            )
+            .await?;
+            session.account_id = Some(account.to_string());
+        }
         if let Some(model) = commit.model.as_deref() {
             conn.execute(
                 "UPDATE jobs SET model = ?1, updated_at = ?2 WHERE id = ?3",
@@ -518,7 +528,45 @@ mod tests {
                 }),
             }),
             adopt_pending_turn: None,
+            successor_account: None,
         })
+    }
+
+    #[tokio::test]
+    async fn agy_successor_keeps_its_own_pin_and_no_provider_id() {
+        let db = seed_provider_change("agy-account-rotation.db").await;
+        db.execute_script(
+            "UPDATE sessions SET backend='agy', account_id='first', backend_id='old-acp'
+             WHERE id='sess-pc-1';",
+        )
+        .await
+        .unwrap();
+        let source = get(&db, "sess-pc-1").await.unwrap();
+        let successor = rotate_job_session_with_backend(
+            &db,
+            &source,
+            "job-pc",
+            "agy",
+            RotationReason::Reseed,
+            Some(RotationCommit {
+                successor_account: Some("second".into()),
+                ..Default::default()
+            }),
+            &CapturingEmitter::new(),
+        )
+        .await
+        .unwrap();
+
+        let stored = get(&db, &successor.id).await.unwrap();
+        assert_eq!(stored.account_id.as_deref(), Some("second"));
+        assert_eq!(stored.backend_id, None);
+        let predecessor = get(&db, &source.id).await.unwrap();
+        assert_eq!(predecessor.account_id.as_deref(), Some("first"));
+        assert_eq!(predecessor.backend_id.as_deref(), Some("old-acp"));
+        assert_eq!(
+            current_session(&db).await.as_deref(),
+            Some(successor.id.as_str())
+        );
     }
 
     #[tokio::test]

@@ -121,6 +121,7 @@ fn map_bucket(bucket: QuotaBucket) -> Option<ProviderUsageWindow> {
         .as_deref()
         .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
         .map(|parsed| parsed.timestamp());
+    let unused = remaining_fraction == 1.0 && resets_at == Some(0);
 
     Some(ProviderUsageWindow {
         id: bucket.id,
@@ -129,7 +130,7 @@ fn map_bucket(bucket: QuotaBucket) -> Option<ProviderUsageWindow> {
         scope_target: None,
         used_percent,
         remaining_percent,
-        resets_at,
+        resets_at: resets_at.filter(|_| !unused),
         reset_at_text: match resets_at {
             Some(_) => None,
             None => bucket.reset_time,
@@ -184,6 +185,19 @@ mod tests {
         assert!((windows[1].remaining_percent - 85.5).abs() < 1e-6);
         assert!((windows[1].used_percent - 14.5).abs() < 1e-6);
         assert_eq!(windows[1].resets_at, Some(1_796_759_616));
+
+        let unused_stream = CAPTURED_USAGE_STREAM
+            .replace("2026-12-08T19:53:36Z", "1970-01-01T00:00:00Z")
+            .replace("2026-12-03T22:59:10Z", "1970-01-01T00:00:00Z")
+            .replace("0.855", "1")
+            .replace("0.974", "1");
+        let unused = parse_agy_usage_stream(&unused_stream, "", Some(0)).unwrap();
+        assert_eq!(unused.len(), 2);
+        for window in unused {
+            assert_eq!(window.remaining_percent, 100.0);
+            assert_eq!(window.resets_at, None);
+            assert_eq!(window.reset_at_text, None);
+        }
     }
 
     #[test]

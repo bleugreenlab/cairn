@@ -148,6 +148,7 @@ impl CredentialStoreExt for CredentialStore {
         match provider {
             RoutedProvider::Claude => overrides.anthropic_account_id = Some(account_id.to_string()),
             RoutedProvider::Codex => overrides.openai_account_id = Some(account_id.to_string()),
+            RoutedProvider::Agy => overrides.agy_account_id = Some(account_id.to_string()),
         }
         self.resolve(project_id, Some(&overrides))
     }

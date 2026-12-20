@@ -287,6 +287,7 @@ fn provider_name(provider: cairn_models::accounts::RoutedProvider) -> &'static s
     match provider {
         cairn_models::accounts::RoutedProvider::Claude => "Claude",
         cairn_models::accounts::RoutedProvider::Codex => "Codex (ChatGPT)",
+        cairn_models::accounts::RoutedProvider::Agy => "Antigravity",
     }
 }
 

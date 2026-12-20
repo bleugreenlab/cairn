@@ -477,7 +477,13 @@ mod tests {
             .unwrap_err()
             .contains("both an action and options"));
 
-        for provider in ["gemini", "openrouter", "agy"] {
+        let mut antigravity = question("Sign in to Antigravity?");
+        antigravity.action = Some(QuestionAction::SignIn {
+            provider: "agy".into(),
+        });
+        assert_eq!(validate_questions(&[antigravity]), Ok(()));
+
+        for provider in ["gemini", "openrouter"] {
             let mut unknown = question("Sign in?");
             unknown.action = Some(QuestionAction::SignIn {
                 provider: provider.into(),

@@ -32,7 +32,6 @@ pub enum SettingsSection {
     EmbeddingModel,
     DefaultRecipe,
     OpenrouterRouting,
-    AgyPlanChoice,
     RouteCallsViaOpenRouter,
     PrivateDedicatedProcessCapacity,
     Channels,
@@ -48,7 +47,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 36] = [
         Self::MaxThinkingTokens,
         Self::MergeType,
         Self::OrphanCleanupDays,
@@ -73,7 +72,6 @@ impl SettingsSection {
         Self::EmbeddingModel,
         Self::DefaultRecipe,
         Self::OpenrouterRouting,
-        Self::AgyPlanChoice,
         Self::RouteCallsViaOpenRouter,
         Self::PrivateDedicatedProcessCapacity,
         Self::Channels,
@@ -114,7 +112,6 @@ impl SettingsSection {
             Self::EmbeddingModel => "embeddingModel",
             Self::DefaultRecipe => "defaultRecipe",
             Self::OpenrouterRouting => "openrouterRouting",
-            Self::AgyPlanChoice => "agyPlanChoice",
             Self::RouteCallsViaOpenRouter => "routeCallsViaOpenRouter",
             Self::PrivateDedicatedProcessCapacity => "privateDedicatedProcessCapacity",
             Self::Channels => "channels",

@@ -356,6 +356,11 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         ],
     ),
     never(
+        "Antigravity profile operations",
+        Reason::Bookkeeping,
+        &["agy_profile_operations"],
+    ),
+    never(
         "Executor, fleet and model records",
         Reason::Bookkeeping,
         &[

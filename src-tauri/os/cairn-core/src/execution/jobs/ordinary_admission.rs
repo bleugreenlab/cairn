@@ -472,15 +472,33 @@ pub(super) fn enqueue_or_start(
     let mut routed_identity = None;
     if identity_override.is_none() {
         if let Some(provider) = routed_provider {
-            let routed = crate::orchestrator::session::resolve_routed_session_identity(
-                orch,
-                provider,
-                &prepared.session_id,
-                Some(&prepared.project_id),
-                prepared.job_model.as_ref().map(Model::as_str),
-                crate::orchestrator::session::snapshot_account_override(orch, &prepared.run_id)?
+            let requested_model = prepared.job_model.as_ref().map(Model::as_str);
+            let routed = match (provider, &prepared.session_start) {
+                (
+                    crate::credentials::RoutedProvider::Agy,
+                    crate::backends::SessionStart::Fork {
+                        source_backend_id, ..
+                    },
+                ) => crate::orchestrator::session::resolve_agy_fork_identity(
+                    orch,
+                    &prepared.session_id,
+                    source_backend_id,
+                    Some(&prepared.project_id),
+                    requested_model,
+                ),
+                _ => crate::orchestrator::session::resolve_routed_session_identity(
+                    orch,
+                    provider,
+                    &prepared.session_id,
+                    Some(&prepared.project_id),
+                    requested_model,
+                    crate::orchestrator::session::snapshot_account_override(
+                        orch,
+                        &prepared.run_id,
+                    )?
                     .as_deref(),
-            );
+                ),
+            };
             match routed {
                 Ok(identity) => routed_identity = identity,
                 Err(crate::orchestrator::session::RouteRefusal::NoSupply(refusal)) => {
@@ -1135,6 +1153,9 @@ fn reroute_unserved_pin(
     requested_model: Option<&str>,
     pinned: &str,
 ) -> Result<Option<(Option<String>, cairn_core_base::identity::UserIdentity)>, String> {
+    if matches!(provider, crate::credentials::RoutedProvider::Agy) {
+        return Ok(None);
+    }
     let snapshot_account = crate::orchestrator::session::snapshot_account_override(orch, run_id)?;
     let Ok(Some(identity)) = crate::orchestrator::session::resolve_routed_session_identity(
         orch,
@@ -1147,6 +1168,7 @@ fn reroute_unserved_pin(
         return Ok(None);
     };
     let api_key = match provider {
+        crate::credentials::RoutedProvider::Agy => return Ok(None),
         crate::credentials::RoutedProvider::Claude => match &identity.claude_auth {
             None => return Ok(None),
             Some(auth) => matches!(auth, crate::credentials::ClaudeAuth::ApiKey(_)),

@@ -17,6 +17,7 @@ use cairn_core_base::storage::{DbError, RowExt};
 use cairn_models::interface::session::{
     AgyHome, AgySpec, ProviderSpec, SecretEnv, SessionError, SessionSpec, SessionStart,
 };
+use cairn_models::session::agy::{AGY_LAUNCH_ENV, FOREIGN_IDENTITY_ENV};
 use cairn_models::types::catalog::{
     is_agy_model, DiscoveredModel, DiscoveredReasoningEffort, ServedVerb, Verb, Wire,
     AGY_MODEL_SPECS,
@@ -30,6 +31,9 @@ use std::thread;
 
 pub const AGY_BACKEND_KEY: &str = cairn_models::session::agy::AGY_PROVIDER;
 
+#[cfg(target_os = "macos")]
+mod keychain;
+
 pub struct AgyBackend;
 
 pub(crate) fn register_launched_process(
@@ -40,6 +44,8 @@ pub(crate) fn register_launched_process(
     facts: cairn_models::interface::session::SessionFacts,
 ) -> Result<(), String> {
     process.model = selected_model.map(str::to_string);
+    process.backend = Some(AGY_BACKEND_KEY.to_string());
+    process.account_id = facts.account_id.clone();
     let reported_model = facts.model.clone();
     process.facts = Some(facts);
     state.register_process(run_id.to_string(), process)?;
@@ -131,7 +137,6 @@ impl AgentBackend for AgyBackend {
                     .to_string(),
             );
         }
-        refuse_account_pin(config.account_id.as_deref())?;
         let run_id = config.run_id.clone();
         let session_id = Some(config.session_start.session_id().to_string());
         let run_db = resolve_run_db(AGY_BACKEND_NAME, orch, &run_id)?;
@@ -190,15 +195,21 @@ impl AgentBackend for AgyBackend {
             ),
             mcp: Some(super::cairn_servers(&config.mcp)),
             secrets: SecretEnv::new(),
-            account_id: None,
+            account_id: config.account_id.clone(),
             provider: ProviderSpec::Agy(AgySpec {
                 instructions: flatten_prompt_segments(&segments),
-                home: agy_home().inspect_err(|message| {
+                home: agy_home(config.account_id.as_deref()).inspect_err(|message| {
                     insert_error_event(orch, &run_id, session_id.as_deref(), message)
                 })?,
             }),
         };
 
+        let profile_lease = config
+            .account_id
+            .as_deref()
+            .map(|id| orch.try_acquire_agy_profile(id))
+            .transpose()?
+            .map(|guard| Box::new(guard) as Box<dyn Send + Sync>);
         let runtime = orch.models_runtime();
         let root = orch.run_bearers.pending_root(&config.mcp, scope);
         orch.start_attempts.handshake_began(&run_id);
@@ -212,12 +223,15 @@ impl AgentBackend for AgyBackend {
                     log::warn!("Failed to transition Antigravity run {run_id} to live: {error}");
                 }
                 let job_id = run_job_id(AGY_BACKEND_NAME, &run_db, &run_id);
-                let process = crate::agent_process::process::ActiveProcess::new(
+                let mut process = crate::agent_process::process::ActiveProcess::new(
                     Arc::new(Mutex::new(None)),
                     Arc::new(Mutex::new(None)),
                     session_id.clone(),
                     job_id.clone(),
                 );
+                process.profile_lease = profile_lease;
+                process.account_id = config.account_id.clone();
+                process.backend = Some(AGY_BACKEND_KEY.to_string());
                 orch.process_state
                     .register_process(run_id.clone(), process)?;
                 let orch = orch.clone();
@@ -283,12 +297,13 @@ impl AgentBackend for AgyBackend {
 
         let control = Arc::new(Mutex::new(Some(launched.control)));
         {
-            let process = crate::agent_process::process::ActiveProcess::new(
+            let mut process = crate::agent_process::process::ActiveProcess::new(
                 launched.process,
                 control.clone(),
                 session_id.clone(),
                 run_job_id(AGY_BACKEND_NAME, &run_db, &run_id),
             );
+            process.profile_lease = profile_lease;
             register_launched_process(
                 &orch.process_state,
                 &run_id,
@@ -316,7 +331,7 @@ impl AgentBackend for AgyBackend {
             config.session_start,
             SessionStart::New { .. } | SessionStart::Fork { .. }
         );
-        orch.capture_agy_usage_after_launch();
+        orch.capture_agy_usage_after_launch(config.account_id.as_deref());
         let orch = orch.clone();
         let emitter = orch.services.emitter.clone();
         crate::execution::jobs::spawn_reports_first_output(&orch, &run_id);
@@ -350,15 +365,6 @@ impl AgentBackend for AgyBackend {
 
     fn takes_input_only_between_turns(&self) -> bool {
         true
-    }
-}
-
-fn refuse_account_pin(account_id: Option<&str>) -> Result<(), String> {
-    match account_id {
-        Some(account) => Err(format!(
-            "Antigravity runs only on the Google account signed in to agy on this machine; Cairn does not choose an account for it, so the pinned account {account} cannot be used. Remove the account pin, or switch accounts by signing in to agy yourself."
-        )),
-        None => Ok(()),
     }
 }
 
@@ -405,14 +411,19 @@ fn check_residence(
     Ok(())
 }
 
-fn agy_home() -> Result<AgyHome, String> {
+fn agy_home(account_id: Option<&str>) -> Result<AgyHome, String> {
+    let private = match account_id {
+        Some(id) => cairn_common::paths::resolve_agy_profile_home(id)?,
+        None => cairn_common::paths::agy_home(),
+    };
     let runner_home = cairn_common::paths::os_home_dir().ok_or_else(|| {
         "Cairn could not determine this machine's home directory, which Antigravity's MCP attachment needs".to_string()
     })?;
     Ok(AgyHome {
-        private: cairn_common::paths::agy_home()
-            .to_string_lossy()
-            .into_owned(),
+        private: private
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Antigravity requires a UTF-8 home path".to_string())?,
         runner_home: runner_home.to_string_lossy().into_owned(),
         cairn_home: cairn_common::paths::cairn_home()
             .to_string_lossy()
@@ -484,12 +495,14 @@ fn hold_run_for_refusal(
     };
     let db = run_db.clone();
     let run = run_id.to_string();
-    let (job_id, turn_id) = run_backend_db(AGY_BACKEND_NAME, async move {
+    let (job_id, turn_id, account_id) = run_backend_db(AGY_BACKEND_NAME, async move {
         db.read(|conn| {
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT r.job_id, t.id FROM runs r JOIN turns t ON t.run_id = r.id
+                        "SELECT r.job_id, t.id, s.account_id FROM runs r
+                         JOIN turns t ON t.run_id = r.id
+                         LEFT JOIN sessions s ON s.id = r.session_id
                          WHERE r.id = ?1 ORDER BY t.sequence DESC LIMIT 1",
                         (run.as_str(),),
                     )
@@ -498,23 +511,30 @@ fn hold_run_for_refusal(
                     .next()
                     .await?
                     .ok_or_else(|| DbError::internal("provider hold has no owning turn"))?;
-                Ok((row.text(0)?, row.text(1)?))
+                Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?))
             })
         })
         .await
         .map_err(|error| error.to_string())
     })?;
+    if let (Some(id), Some(reset)) = (account_id.as_deref(), hold.retry_not_before) {
+        if let Err(error) = orch.record_agy_quota_block(id, reset, now) {
+            log::warn!("Could not record Antigravity account quota block: {error}");
+        }
+    }
+    let recheck_supply =
+        account_id.is_some() && !tool_in_flight && matches!(refusal, ProviderRefusal::Quota { .. });
     let observation = ProviderLimitObservation {
         job_id: job_id.clone(),
         run_id: run_id.to_string(),
         turn_id: turn_id.clone(),
         backend: AGY_BACKEND_KEY.to_string(),
-        account_id: None,
+        account_id: account_id.clone(),
         retry_not_before: hold.retry_not_before,
         boundary_source: hold.boundary_source.to_string(),
         observed_text: Some(evidence.to_string()),
         resume_gate: gate,
-        boundary_account_id: None,
+        boundary_account_id: hold.retry_not_before.and(account_id),
         now,
     };
     let db = run_db.clone();
@@ -532,6 +552,9 @@ fn hold_run_for_refusal(
         }
     }
     crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
+    if recheck_supply {
+        orch.supply_changed().notify_one();
+    }
     Ok(())
 }
 
@@ -583,7 +606,9 @@ impl AgyReaderHost {
 
 impl AgyHost for AgyReaderHost {
     fn subscription_tier(&self, id: Option<&str>, name: Option<&str>) {
-        self.orch.observe_agy_subscription_tier(id.zip(name));
+        let account_id = self.orch.process_state.get_account_id(&self.run_id);
+        self.orch
+            .observe_agy_subscription_tier(account_id.as_deref(), id.zip(name));
     }
 
     fn transcripts(&self) -> &dyn cairn_session::transcripts::TranscriptHost {
@@ -610,7 +635,9 @@ impl AgyHost for AgyReaderHost {
     fn complete(&self, end: AgyTurnEnd, terminal_tool_called: bool) {
         match end {
             AgyTurnEnd::Completed => {
-                self.orch.capture_agy_usage_after_launch();
+                let account_id = self.orch.process_state.get_account_id(&self.run_id);
+                self.orch
+                    .capture_agy_usage_after_launch(account_id.as_deref());
                 apply_claude_turn_completion(
                     &self.orch,
                     &self.emitter,
@@ -811,14 +838,143 @@ fn refusal_hold(refusal: &ProviderRefusal, now: i64) -> RefusalHold {
     }
 }
 
+async fn run_agy_command(
+    agy_path: &str,
+    home: &std::path::Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+    isolated: bool,
+) -> Result<std::process::Output, String> {
+    let mut command = cairn_common::spawn::tokio_command(agy_path);
+    command
+        .current_dir(home)
+        .env("HOME", home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    command.envs(AGY_LAUNCH_ENV.iter().copied());
+    for name in FOREIGN_IDENTITY_ENV {
+        command.env_remove(name);
+    }
+    if isolated {
+        for name in cairn_models::session::agy::ISOLATED_CONFIG_OVERRIDES {
+            command.env_remove(name);
+        }
+    }
+    tokio::time::timeout(timeout, command.args(args).output())
+        .await
+        .map_err(|_| "Antigravity CLI command timed out".to_string())?
+        .map_err(|error| format!("Could not run Antigravity CLI: {error}"))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IsolatedOperation {
+    Login,
+    Status,
+    Logout,
+    Usage,
+}
+
+pub(crate) async fn run_isolated_operation(
+    orch: &Orchestrator,
+    account_id: &str,
+    operation: IsolatedOperation,
+) -> Result<std::process::Output, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (orch, account_id, operation);
+        Err("Isolated Antigravity usage is unavailable on this host".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::time::Duration;
+
+        let home = cairn_common::paths::resolve_agy_profile_home(account_id)?;
+        let host = orch.models_runtime().host.clone();
+        let id = account_id.to_string();
+        let program = tokio::task::spawn_blocking(move || {
+            let path = host.resolve_agy().map_err(|error| error.to_string())?;
+            unlock_isolated_home(&id)?;
+            Ok::<_, String>(path)
+        })
+        .await
+        .map_err(|_| "Could not prepare isolated Antigravity command")??;
+        let (args, timeout): (&[&str], _) = match operation {
+            IsolatedOperation::Login => (&["login"], Duration::from_secs(300)),
+            IsolatedOperation::Status => (
+                cairn_models::session::agy::launch::LOGIN_STATUS_ARGS,
+                Duration::from_secs(30),
+            ),
+            IsolatedOperation::Logout => (&["logout"], Duration::from_secs(30)),
+            IsolatedOperation::Usage => (
+                cairn_models::usage::agy::AGY_USAGE_ARGS,
+                crate::orchestrator::usage_refresh::USAGE_REFRESH_TIMEOUT,
+            ),
+        };
+        run_agy_command(&program, &home, args, timeout, true).await
+    }
+}
+
+pub(crate) fn unlock_isolated_home(account_id: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        keychain::unlock(account_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = account_id;
+        Err("Isolated Antigravity accounts are unavailable on this host".into())
+    }
+}
+
+pub(crate) fn initialize_isolated_home(
+    account_id: &str,
+    writer: cairn_common::identity::PrincipalRef,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (account_id, writer);
+        Err("Isolated Antigravity sign-in is unavailable on this host".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let id = cairn_common::paths::parse_agy_account_id(account_id)
+            .ok_or("Invalid Antigravity profile ID")?;
+        cairn_models::session::agy::launch::create_isolated_home(id)?;
+        keychain::initialize(account_id, writer)
+    }
+}
+
+pub(crate) fn finish_isolated_cleanup(account_id: &str) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = account_id;
+        Err("Isolated Antigravity cleanup is unavailable on this host".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let id = cairn_common::paths::parse_agy_account_id(account_id)
+            .ok_or("Invalid Antigravity profile ID")?;
+        let path = cairn_common::paths::agy_profile_home(id);
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                let validated = cairn_common::paths::resolve_agy_profile_home(account_id)?;
+                std::fs::remove_dir_all(validated)
+                    .map_err(|error| format!("Could not remove profile home: {error}"))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Could not inspect profile home: {error}")),
+        }
+        keychain::forget_password(account_id)
+    }
+}
+
 pub async fn collect_agy_usage_snapshot(
     orch: &Orchestrator,
 ) -> cairn_models::types::usage::ProviderUsageSnapshot {
-    use cairn_models::session::agy::{AGY_LAUNCH_ENV, FOREIGN_IDENTITY_ENV};
-    use cairn_models::types::usage::{ProviderUsageErrorKind, ProviderUsageSnapshot};
-    use cairn_models::usage::agy::{
-        parse_agy_usage_stream, AgyUsageError, AGY_USAGE_ARGS, AGY_USAGE_SOURCE,
-    };
+    use cairn_models::types::usage::ProviderUsageSnapshot;
+    use cairn_models::usage::agy::{AGY_USAGE_ARGS, AGY_USAGE_SOURCE};
 
     let now = chrono::Utc::now().timestamp();
     let host = orch.models_runtime().host.clone();
@@ -843,37 +999,34 @@ pub async fn collect_agy_usage_snapshot(
     };
 
     let home = cairn_common::paths::agy_home();
-    if let Err(error) = cairn_models::session::agy::launch::prepare_private_home(&home) {
+    if let Err(error) = cairn_models::session::agy::launch::prepare_legacy_home(&home) {
         return ProviderUsageSnapshot::error(AGY_BACKEND_KEY, AGY_USAGE_SOURCE, error, None);
     }
 
-    let mut command = cairn_common::spawn::tokio_command(&agy_path);
-    command
-        .args(AGY_USAGE_ARGS)
-        .current_dir(&home)
-        .env("HOME", &home)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    for (name, value) in AGY_LAUNCH_ENV {
-        command.env(name, value);
-    }
-    for name in FOREIGN_IDENTITY_ENV {
-        command.env_remove(name);
-    }
-
-    let output = match command.output().await {
+    let output = match run_agy_command(
+        &agy_path,
+        &home,
+        AGY_USAGE_ARGS,
+        crate::orchestrator::usage_refresh::USAGE_REFRESH_TIMEOUT,
+        false,
+    )
+    .await
+    {
         Ok(output) => output,
         Err(error) => {
-            return ProviderUsageSnapshot::error(
-                AGY_BACKEND_KEY,
-                AGY_USAGE_SOURCE,
-                format!("Failed to run agy usage: {error}"),
-                None,
-            );
+            return ProviderUsageSnapshot::error(AGY_BACKEND_KEY, AGY_USAGE_SOURCE, error, None);
         }
     };
+
+    parse_usage_output(output, now)
+}
+
+pub(crate) fn parse_usage_output(
+    output: std::process::Output,
+    captured_at: i64,
+) -> cairn_models::types::usage::ProviderUsageSnapshot {
+    use cairn_models::types::usage::{ProviderUsageErrorKind, ProviderUsageSnapshot};
+    use cairn_models::usage::agy::{parse_agy_usage_stream, AgyUsageError, AGY_USAGE_SOURCE};
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -881,7 +1034,7 @@ pub async fn collect_agy_usage_snapshot(
         Ok(windows) => ProviderUsageSnapshot {
             backend: AGY_BACKEND_KEY.to_string(),
             source: AGY_USAGE_SOURCE.to_string(),
-            captured_at: now,
+            captured_at,
             windows,
             ..Default::default()
         },
@@ -898,6 +1051,22 @@ pub async fn collect_agy_usage_snapshot(
 }
 
 impl Orchestrator {
+    pub(crate) fn retire_idle_agy_profile_processes(&self, account_id: &str) {
+        use crate::orchestrator::lifecycle::{retire_unowned_idle, RetireGrounds};
+
+        for process in self.process_state.warm_processes() {
+            let id = &process.run_id;
+            if self
+                .process_state
+                .get_backend(id)
+                .is_some_and(|backend| backend.eq_ignore_ascii_case(AGY_BACKEND_KEY))
+                && self.process_state.get_account_id(id).as_deref() == Some(account_id)
+            {
+                let _ = retire_unowned_idle(self, id, RetireGrounds::ProfileDraining);
+            }
+        }
+    }
+
     pub fn open_cli_sign_in(&self, backend: &str) -> Result<(), String> {
         if backend != AGY_BACKEND_KEY {
             return Err(format!("{backend} has no CLI sign-in to open"));
@@ -908,7 +1077,7 @@ impl Orchestrator {
             .resolve_agy()
             .map_err(|error| error.to_string())?;
         let home = cairn_common::paths::agy_home();
-        cairn_models::session::agy::launch::prepare_private_home(&home)?;
+        cairn_models::session::agy::launch::prepare_legacy_home(&home)?;
         open_terminal_running(&sign_in_script(&agy, &home.to_string_lossy()))
     }
 }
@@ -918,7 +1087,7 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn sign_in_command(agy: &str, home: &str) -> String {
-    let env: Vec<String> = cairn_models::session::agy::AGY_LAUNCH_ENV
+    let env: Vec<String> = AGY_LAUNCH_ENV
         .iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
@@ -931,8 +1100,9 @@ fn sign_in_command(agy: &str, home: &str) -> String {
 }
 
 fn sign_in_script(agy: &str, home: &str) -> String {
+    let foreign_identity = FOREIGN_IDENTITY_ENV.join(" ");
     format!(
-        "#!/bin/sh\n# Opened by Cairn. Sign in to Antigravity here, then continue the held work in Cairn.\n{}\n",
+        "#!/bin/sh\n# Opened by Cairn. Sign in to Antigravity here, then continue the held work in Cairn.\nunset {foreign_identity}\n{}\n",
         sign_in_command(agy, home)
     )
 }
@@ -978,6 +1148,7 @@ mod tests {
             "/Users/o'neil/My Cairn/agy-home",
         );
         assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains(&format!("\nunset {}\n", FOREIGN_IDENTITY_ENV.join(" "))));
         assert!(script.ends_with(
             "\ncd '/Users/o'\\''neil/My Cairn/agy-home' && exec env HOME='/Users/o'\\''neil/My Cairn/agy-home' AGY_CLI_DISABLE_AUTO_UPDATE=true '/Users/o'\\''neil/tools/agy/1.5.22-mac_arm64/agy'\n"
         ));
@@ -1113,11 +1284,8 @@ mod tests {
     }
 
     #[test]
-    fn a_second_account_is_refused_by_name() {
-        assert!(refuse_account_pin(None).is_ok());
-        let refused = refuse_account_pin(Some("acc_google_2")).unwrap_err();
-        assert!(refused.contains("acc_google_2"), "{refused}");
-        assert!(refused.contains("signing in to agy yourself"), "{refused}");
+    fn an_invalid_profile_never_resolves_to_the_legacy_home() {
+        assert!(agy_home(Some("acc_google_2")).is_err());
     }
 
     #[test]

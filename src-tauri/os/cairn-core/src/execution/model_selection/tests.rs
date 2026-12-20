@@ -627,17 +627,16 @@ fn a_signed_out_claude_gives_way_to_ollama_in_its_band_and_alone_refuses() {
 #[test]
 fn excluded_providers_roll_selection_onto_next_cross_provider_model_and_stop_when_exhausted() {
     let mut catalog = catalog();
-    catalog.providers.push(provider(
-        "agy",
-        vec![discovered("gemini-4-neon", &[], Some("google"))],
-    ));
+    catalog
+        .providers
+        .push(provider("ollama", vec![discovered("qwen3:32b", &[], None)]));
     let models = ModelsConfig {
         pools: vec![band("lg")],
         ladder: vec![
             rung("codex/gpt-5.6-sol", "lg"),
             rung("codex/gpt-5.6-terra", "lg"),
             rung("claude/opus", "lg"),
-            rung("agy/gemini-4-neon", "lg"),
+            rung("ollama/qwen3:32b", "lg"),
         ],
         ..ModelsConfig::default()
     };
@@ -670,7 +669,7 @@ fn excluded_providers_roll_selection_onto_next_cross_provider_model_and_stop_whe
     let first = pick(&[]).unwrap();
     let first_provider = first.chosen.backend.clone();
     assert!(
-        ["claude", "codex", "agy"].contains(&first_provider.as_str()),
+        ["claude", "codex", "ollama"].contains(&first_provider.as_str()),
         "unexpected initial provider: {}",
         chosen(&first)
     );
@@ -701,5 +700,8 @@ fn excluded_providers_roll_selection_onto_next_cross_provider_model_and_stop_whe
         exhausted.contains("claude refused this turn"),
         "{exhausted}"
     );
-    assert!(exhausted.contains("agy refused this turn"), "{exhausted}");
+    assert!(
+        exhausted.contains("ollama refused this turn"),
+        "{exhausted}"
+    );
 }

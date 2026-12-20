@@ -1557,7 +1557,7 @@ pub(crate) fn render_accounts(
         let _ = writeln!(out, "{headline}\n");
     }
     out.push_str(
-        "Grouped by installed provider, in priority order. A credential is described, never shown. Append {provider: claude|codex} here to start a subscription sign-in, or use Settings → Providers, or `cairn auth login claude` for a managed Claude account.\n",
+        "Grouped by installed provider, in priority order. A credential is described, never shown. Append {provider: claude|codex|agy} here to start a subscription sign-in, or use Settings → Providers, or `cairn auth login claude` for a managed Claude account.\n",
     );
     let mut placed = vec![false; accounts.len()];
     let mut shown = 0;
@@ -1581,9 +1581,13 @@ pub(crate) fn render_accounts(
         for index in mine {
             account_block(&accounts[index], now, pending, &resets, &mut out);
         }
-        // A new Codex account has no row until its sign-in completes.
         for sign_in in pending.iter().filter(|sign_in| {
-            sign_in.account_id.is_none() && sign_in.provider.backend() == provider.descriptor.key
+            sign_in.provider.backend() == provider.descriptor.key
+                && sign_in.account_id.as_ref().is_none_or(|id| {
+                    !accounts
+                        .iter()
+                        .any(|account| account["id"].as_str() == Some(id.as_str()))
+                })
         }) {
             let _ = writeln!(
                 out,
@@ -1694,12 +1698,16 @@ pub(crate) fn render_account(
     }
 
     out.push_str("\n## Sign-in\n");
-    if sign_ins
+    if let Some(sign_in) = sign_ins
         .pending
         .iter()
-        .any(|sign_in| sign_in.account_id.as_deref() == Some(id))
+        .find(|sign_in| sign_in.account_id.as_deref() == Some(id))
     {
-        out.push_str("A sign-in is in progress: finish it in the browser, patch {action:\"submit_code\", code} with the code#state Claude's manual path shows, or patch {action:\"cancel_sign_in\"} to end it.\n");
+        if sign_in.provider == cairn_models::accounts::RoutedProvider::Agy {
+            out.push_str("An Antigravity sign-in is in progress. Use this account's email in the browser, or patch {action:\"cancel_sign_in\"} to end it.\n");
+        } else {
+            out.push_str("A sign-in is in progress: finish it in the browser, patch {action:\"submit_code\", code} with the code#state Claude's manual path shows, or patch {action:\"cancel_sign_in\"} to end it.\n");
+        }
     }
     match &sign_ins.history {
         Ok(history) if history.is_empty() => {
@@ -1714,7 +1722,9 @@ pub(crate) fn render_account(
             let _ = writeln!(out, "Sign-in history unavailable: {error}");
         }
     }
-    if matches!(
+    if account["authType"].as_str() == Some("agy_profile") {
+        out.push_str("\nReconnect in Settings → Providers or patch {action:\"sign_in\"} with the `workspace/default/settings/accounts:write` grant.\n");
+    } else if matches!(
         account["authType"].as_str(),
         Some("claude_profile" | "oauth_token")
     ) {

@@ -42,6 +42,7 @@ pub enum RetireCause {
     TaskReturned,
     IdlePastHorizon,
     CliReplaced,
+    ProfileDraining,
     PipePressure,
     PipeBudget,
     MemoryPressure,
@@ -55,6 +56,7 @@ impl RetireCause {
             Self::TaskReturned => "task_returned",
             Self::IdlePastHorizon => "cache_horizon_idle",
             Self::CliReplaced => crate::orchestrator::models::MANAGED_CLI_SWAP_EXIT_REASON,
+            Self::ProfileDraining => "provider_profile_draining",
             Self::PipePressure => "pipe_pressure_release",
             Self::PipeBudget => "pipe_budget_idle",
             Self::MemoryPressure => "warm_evict",
@@ -66,6 +68,7 @@ impl RetireCause {
 pub enum RetireGrounds {
     Lifetime { now: i64 },
     CliReplaced,
+    ProfileDraining,
     PipePressure,
     PipeBudget,
     MemoryPressure,
@@ -239,6 +242,7 @@ pub fn sweep_process_lifetimes(orch: &Orchestrator) {
                 RetireCause::TaskReturned => task_returned += 1,
                 RetireCause::IdlePastHorizon => cache_horizon_idle += 1,
                 RetireCause::CliReplaced
+                | RetireCause::ProfileDraining
                 | RetireCause::PipePressure
                 | RetireCause::PipeBudget
                 | RetireCause::MemoryPressure => {}
@@ -315,6 +319,7 @@ pub fn retire_unowned_idle(
             lifetime_verdict(&facts, idle_secs, now).ok_or(NotRetired::NoCause)?
         }
         RetireGrounds::CliReplaced => RetireCause::CliReplaced,
+        RetireGrounds::ProfileDraining => RetireCause::ProfileDraining,
         RetireGrounds::PipePressure | RetireGrounds::PipeBudget | RetireGrounds::MemoryPressure => {
             if warm_collector_protects(orch, run_id, &job_id) {
                 return Err(NotRetired::Protected);

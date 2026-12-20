@@ -35,15 +35,19 @@ impl Orchestrator {
         project_id: Option<&str>,
     ) -> ProviderPoolSnapshot {
         let mut pool = self.provider_usage_pool(backend, project_id);
-        pool.provider_holds = self.provider_holds(backend).await;
+        let (holds, legacy_authentication_required) = self.provider_holds(backend).await;
+        pool.provider_holds = holds;
+        pool.legacy_authentication_required = legacy_authentication_required.then_some(true);
         pool
     }
 
     /// The active holds on `backend`, on any of its accounts or none, across
     /// every open database. A database that fails to answer is skipped, in the
     /// log.
-    async fn provider_holds(&self, backend: &str) -> Vec<ProviderHold> {
+    async fn provider_holds(&self, backend: &str) -> (Vec<ProviderHold>, bool) {
         let mut rows = Vec::new();
+        let mut legacy_authentication_required = false;
+        let is_agy = backend == cairn_models::types::catalog::AGY_BACKEND_KEY;
         for db in self.db.all_dbs().await {
             let backend = backend.to_string();
             let read = db
@@ -52,7 +56,7 @@ impl Orchestrator {
                     Box::pin(async move {
                         let mut found = conn
                             .query(
-                                "SELECT resume_gate, retry_not_before FROM provider_limit_holds
+                                "SELECT resume_gate, retry_not_before, account_id IS NULL FROM provider_limit_holds
                                  WHERE backend = ?1 AND state = 'active'
                                    AND boundary_source <> 'queue'",
                                 (backend.as_str(),),
@@ -60,18 +64,26 @@ impl Orchestrator {
                             .await?;
                         let mut rows = Vec::new();
                         while let Some(row) = found.next().await? {
-                            rows.push((row.opt_text(0)?, row.opt_i64(1)?));
+                            rows.push((row.opt_text(0)?, row.opt_i64(1)?, row.opt_i64(2)? == Some(1)));
                         }
                         Ok(rows)
                     })
                 })
                 .await;
             match read {
-                Ok(found) => rows.extend(found),
+                Ok(found) => {
+                    for (gate, reset, unassigned) in found {
+                        legacy_authentication_required |= is_agy
+                            && unassigned
+                            && hold_reason(gate.as_deref())
+                                == ProviderHoldReason::AuthenticationRequired;
+                        rows.push((gate, reset));
+                    }
+                }
                 Err(error) => log::warn!("Could not read provider holds: {error}"),
             }
         }
-        summarize_holds(&rows)
+        (summarize_holds(&rows), legacy_authentication_required)
     }
 
     /// `job_id`'s active hold on its provider, if it has one. Held queue

@@ -180,6 +180,15 @@ pub fn account_cost(
     requested_model: Option<&str>,
     now: i64,
 ) -> Option<Cost> {
+    account_cost_for_backend("", windows, requested_model, now)
+}
+
+pub fn account_cost_for_backend(
+    backend: &str,
+    windows: Option<(&[ProviderUsageWindow], i64)>,
+    requested_model: Option<&str>,
+    now: i64,
+) -> Option<Cost> {
     let Some((windows, captured_at)) = windows else {
         return Some(Cost::HeadroomUnknown {
             measured_before: false,
@@ -202,6 +211,12 @@ pub fn account_cost(
         .iter()
         .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
         .expect("non-empty");
+    if backend == crate::catalog::AGY_BACKEND_KEY {
+        return Some(Cost::Headroom {
+            percent: tightest.remaining_percent,
+            window: reading(tightest, now),
+        });
+    }
     let projections: Option<Vec<(f64, &ProviderUsageWindow)>> = live
         .iter()
         .map(|window| projected_unused(window, now).map(|x| (x, *window)))

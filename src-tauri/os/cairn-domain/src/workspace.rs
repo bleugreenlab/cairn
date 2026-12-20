@@ -290,10 +290,6 @@ pub struct Settings {
     pub updates: cairn_common::update_channel::UpdatesSettings,
     #[serde(default)]
     pub openrouter_routing: OpenRouterRouting,
-    #[serde(default)]
-    pub agy_subscription_tier: Option<AgySubscriptionTier>,
-    #[serde(default)]
-    pub agy_plan_choice: Option<String>,
     #[serde(default, rename = "routeCallsViaOpenRouter")]
     pub route_calls_via_openrouter: bool,
     #[serde(default)]
@@ -342,8 +338,6 @@ pub struct UpdateSettings {
     pub log_retention_days: Option<u64>,
     pub updates: Option<cairn_common::update_channel::UpdatesSettings>,
     pub openrouter_routing: Option<OpenRouterRouting>,
-    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
-    pub agy_plan_choice: Option<Option<String>>,
     #[serde(rename = "routeCallsViaOpenRouter")]
     pub route_calls_via_openrouter: Option<bool>,
     pub private_dedicated_process_capacity: Option<u32>,

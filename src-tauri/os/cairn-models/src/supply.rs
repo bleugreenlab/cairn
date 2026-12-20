@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use cairn_credentials::{CredentialStore, RoutedAvailability, RoutedProvider};
-use cairn_models_types::supply::{account_cost, metered_cost, Cost};
+use cairn_models_types::supply::{account_cost_for_backend, metered_cost, Cost};
 use cairn_models_types::usage::ProviderUsageWindow;
 use serde::{Deserialize, Serialize};
 
@@ -84,7 +84,16 @@ pub fn supply_for(
 ) -> Result<Supply, Shortfall> {
     let key = provider.descriptor.key.as_ref();
     let name = provider.descriptor.display_name.as_ref();
-    if let (Some(routed), Some(store)) = (RoutedProvider::for_backend(key), inputs.store) {
+    let routed = RoutedProvider::for_backend(key);
+    if routed == Some(RoutedProvider::Agy) && inputs.store.is_none() {
+        return Err(Shortfall {
+            reason: format!("no {name} account is signed in"),
+            supply: false,
+            resets_at: None,
+            reset_account: None,
+        });
+    }
+    if let (Some(routed), Some(store)) = (routed, inputs.store) {
         if !store.routes_any(routed, inputs.project_id)
             && store
                 .routed_api_key_fallback(routed, inputs.project_id)
@@ -177,8 +186,9 @@ pub fn supply_for(
         }
     }
     if let Some((windows, captured_at)) = (inputs.provider_windows)(key) {
-        let cost = account_cost(Some((&windows, captured_at)), Some(model), inputs.now)
-            .ok_or_else(|| Shortfall {
+        let cost =
+            account_cost_for_backend(key, Some((&windows, captured_at)), Some(model), inputs.now)
+                .ok_or_else(|| Shortfall {
                 reason: format!("{name} is out of usage for {model}"),
                 supply: true,
                 resets_at: windows
@@ -363,10 +373,67 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_uses_subscription_windows_and_never_falls_to_metered_unpriced() {
-        use cairn_models_types::catalog::{descriptor, AGY_BACKEND_KEY};
-        use cairn_models_types::supply::CostClass;
+    fn antigravity_account_cost_uses_subscription_windows() {
+        use cairn_models_types::catalog::AGY_BACKEND_KEY;
         use cairn_models_types::usage::ProviderUsageScope;
+
+        let now = 1_796_322_000;
+        let cost = |windows| {
+            account_cost_for_backend(AGY_BACKEND_KEY, windows, Some("gemini-4-neon"), now)
+        };
+        assert_eq!(
+            cost(None),
+            Some(Cost::HeadroomUnknown {
+                measured_before: false
+            })
+        );
+
+        let window = ProviderUsageWindow {
+            id: "gemini-5h".into(),
+            label: "5-hour".into(),
+            scope: ProviderUsageScope::RollingWindow,
+            scope_target: None,
+            used_percent: 14.0,
+            remaining_percent: 86.0,
+            resets_at: Some(now + 3600),
+            reset_at_text: None,
+            window_duration_mins: Some(300),
+        };
+        let measured = cost(Some((std::slice::from_ref(&window), now - 10))).unwrap();
+        assert!(matches!(measured, Cost::Headroom { percent: 86.0, .. }));
+
+        let window = ProviderUsageWindow {
+            used_percent: 100.0,
+            remaining_percent: 0.0,
+            ..window.clone()
+        };
+        assert_eq!(cost(Some((std::slice::from_ref(&window), now - 10))), None);
+
+        let expired = ProviderUsageWindow {
+            resets_at: Some(now),
+            ..window.clone()
+        };
+        assert_eq!(
+            cost(Some((std::slice::from_ref(&expired), now - 10))),
+            Some(Cost::HeadroomUnknown {
+                measured_before: true
+            })
+        );
+
+        let full = ProviderUsageWindow {
+            used_percent: 0.0,
+            remaining_percent: 100.0,
+            resets_at: None,
+            ..window.clone()
+        };
+        let full = cost(Some((std::slice::from_ref(&full), 0))).unwrap();
+        assert!(matches!(full, Cost::Headroom { percent: 100.0, .. }));
+        assert_eq!(full.compare(&measured), Ordering::Less);
+    }
+
+    #[test]
+    fn antigravity_requires_routable_profile_supply() {
+        use cairn_models_types::catalog::{descriptor, AGY_BACKEND_KEY};
 
         let provider = CatalogProvider {
             descriptor: descriptor(AGY_BACKEND_KEY).expect("agy shipped").clone(),
@@ -376,105 +443,16 @@ mod tests {
             unable: Vec::new(),
             alias_resolutions: Default::default(),
         };
-        let now = 1_796_322_000;
-
-        let no_windows = |_key: &str| None;
         let inputs = SupplyInputs {
             store: None,
             project_id: None,
             assignments: &[],
-            provider_windows: &no_windows,
-            now,
+            provider_windows: &|_| panic!("provider-wide windows cannot replace profile supply"),
+            now: 1_796_322_000,
         };
-        let unmeasured = supply_for(&provider, "gemini-4-neon", &inputs).unwrap();
-        assert_eq!(
-            unmeasured.cost,
-            Cost::HeadroomUnknown {
-                measured_before: false
-            }
-        );
-        assert_eq!(unmeasured.cost.class(), CostClass::Headroom);
-
-        let live_windows = |key: &str| {
-            (key == AGY_BACKEND_KEY).then(|| {
-                (
-                    vec![
-                        ProviderUsageWindow {
-                            id: "gemini-5h".into(),
-                            label: "5-hour".into(),
-                            scope: ProviderUsageScope::RollingWindow,
-                            scope_target: None,
-                            used_percent: 3.0,
-                            remaining_percent: 97.0,
-                            resets_at: Some(now + 4 * 3600),
-                            reset_at_text: None,
-                            window_duration_mins: Some(300),
-                        },
-                        ProviderUsageWindow {
-                            id: "gemini-weekly".into(),
-                            label: "Week".into(),
-                            scope: ProviderUsageScope::Weekly,
-                            scope_target: None,
-                            used_percent: 14.0,
-                            remaining_percent: 86.0,
-                            resets_at: Some(now + 5 * 86_400),
-                            reset_at_text: None,
-                            window_duration_mins: Some(7 * 24 * 60),
-                        },
-                    ],
-                    now - 10,
-                )
-            })
-        };
-        let measured = supply_for(
-            &provider,
-            "gemini-4-neon",
-            &SupplyInputs {
-                store: None,
-                project_id: None,
-                assignments: &[],
-                provider_windows: &live_windows,
-                now,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            measured.cost.class(),
-            CostClass::Expiring | CostClass::Headroom
-        ));
-
-        let reset_at = now + 3600;
-        let empty_windows = |key: &str| {
-            (key == AGY_BACKEND_KEY).then(|| {
-                (
-                    vec![ProviderUsageWindow {
-                        id: "gemini-5h".into(),
-                        label: "5-hour".into(),
-                        scope: ProviderUsageScope::RollingWindow,
-                        scope_target: None,
-                        used_percent: 100.0,
-                        remaining_percent: 0.0,
-                        resets_at: Some(reset_at),
-                        reset_at_text: None,
-                        window_duration_mins: Some(300),
-                    }],
-                    now - 10,
-                )
-            })
-        };
-        let shortfall = supply_for(
-            &provider,
-            "gemini-4-neon",
-            &SupplyInputs {
-                store: None,
-                project_id: None,
-                assignments: &[],
-                provider_windows: &empty_windows,
-                now,
-            },
-        )
-        .unwrap_err();
-        assert!(shortfall.supply);
-        assert_eq!(shortfall.resets_at, Some(reset_at));
+        let shortfall = supply_for(&provider, "gemini-4-neon", &inputs).unwrap_err();
+        assert_eq!(shortfall.reason, "no Antigravity account is signed in");
+        assert!(!shortfall.supply);
+        assert_eq!(shortfall.resets_at, None);
     }
 }

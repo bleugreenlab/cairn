@@ -604,7 +604,7 @@ mod tests {
             ladder: vec![
                 rung("codex/gpt-5.6-sol", "lg"),
                 rung("claude/opus", "lg"),
-                rung("agy/gemini-4-neon", "lg"),
+                rung("ollama/qwen3:32b", "lg"),
             ],
             default_models: parse_allotment(&["lg"]).unwrap(),
             ..ModelsConfig::default()
@@ -631,7 +631,7 @@ mod tests {
         for (backend, catalog_models) in [
             ("claude", claude_models()),
             ("codex", vec![chat_model("gpt-5.6-sol")]),
-            ("agy", vec![chat_model("gemini-4-neon")]),
+            ("ollama", vec![chat_model("qwen3:32b")]),
         ] {
             if providers.contains(&backend) {
                 orch.seed_model_catalog_for_test(ProviderModelCatalog {
@@ -715,7 +715,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn autonomous_issue_job_fails_over_with_notice_and_digest_preserving_tool_history() {
         let (orch, db) =
-            seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "agy"]).await;
+            seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "ollama"]).await;
         seed_job_with_run(
             &orch,
             &db,
@@ -830,7 +830,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn interactive_thread_does_not_fail_over_while_delegated_task_from_thread_does() {
         let (orch, db) =
-            seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "agy"]).await;
+            seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "ollama"]).await;
         seed_job_with_run(
             &orch,
             &db,
@@ -942,7 +942,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn loop_guard_excludes_all_prior_refused_providers_and_stops_cleanly() {
         let (orch, db) =
-            seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "agy"]).await;
+            seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "ollama"]).await;
         seed_job_with_run(
             &orch,
             &db,
@@ -1075,7 +1075,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn continue_provider_refusal_failover_adopts_retry_turn_records_boundary_and_overrides_stale_snapshot(
     ) {
-        let codex_and_agy = ModelsConfig {
+        let codex_and_claude = ModelsConfig {
             pools: vec![Pool {
                 id: "lg".into(),
                 name: None,
@@ -1089,7 +1089,7 @@ mod tests {
                     options: Default::default(),
                 },
                 Rung {
-                    model: parse_model_ref("agy/gemini-4-neon").unwrap(),
+                    model: parse_model_ref("claude/opus").unwrap(),
                     band: Some("lg".into()),
                     options: Default::default(),
                 },
@@ -1097,7 +1097,7 @@ mod tests {
             default_models: parse_allotment(&["lg"]).unwrap(),
             ..ModelsConfig::default()
         };
-        let (mut orch, db) = seeded_orchestrator(codex_and_agy, &["codex", "agy"]).await;
+        let (mut orch, db) = seeded_orchestrator(codex_and_claude, &["codex", "claude"]).await;
         let runtime = crate::orchestrator::models::ModelRuntime {
             host: Arc::new(NoSpawnHost),
             ..orch.models_runtime().clone()
@@ -1165,11 +1165,8 @@ mod tests {
         ) else {
             panic!("autonomous issue job must prepare cross-provider failover");
         };
-        assert_eq!(prepared.plan.next_selection.chosen.backend, "agy");
-        assert_eq!(
-            prepared.plan.next_selection.chosen.model.as_str(),
-            "gemini-4-neon"
-        );
+        assert_eq!(prepared.plan.next_selection.chosen.backend, "claude");
+        assert_eq!(prepared.plan.next_selection.chosen.model.as_str(), "opus");
 
         let updated_job = load_job(db.clone(), "j-launch".into(), "missing")
             .await
@@ -1180,8 +1177,8 @@ mod tests {
         assert_eq!(
             loaded_agent.selection.as_ref(),
             Some(&crate::models::ModelSelection::new(
-                "agy",
-                crate::models::Model::new("gemini-4-neon"),
+                "claude",
+                crate::models::Model::new("opus"),
             ))
         );
 
@@ -1210,12 +1207,12 @@ mod tests {
             .await
             .unwrap()
             .as_deref(),
-            Some("agy")
+            Some("claude")
         );
 
         assert_eq!(
-            refused_providers_for_turn_chain(&db, &prepared.retry_turn_id, "agy").unwrap(),
-            BTreeSet::from(["codex".to_string(), "agy".to_string()])
+            refused_providers_for_turn_chain(&db, &prepared.retry_turn_id, "claude").unwrap(),
+            BTreeSet::from(["codex".to_string(), "claude".to_string()])
         );
 
         let boundary_json = db
@@ -1240,11 +1237,11 @@ mod tests {
         );
         assert_eq!(
             raw.get("toBackend").and_then(serde_json::Value::as_str),
-            Some("agy")
+            Some("claude")
         );
         assert_eq!(
             raw.get("model").and_then(serde_json::Value::as_str),
-            Some("gemini-4-neon")
+            Some("opus")
         );
         assert_eq!(
             raw.get("reason").and_then(serde_json::Value::as_str),
@@ -1273,9 +1270,9 @@ mod tests {
         .expect("prepared ordinary launch for failover run");
         assert_eq!(
             prepared_launch.runtime_capability.provider.as_deref(),
-            Some("agy")
+            Some("claude")
         );
-        assert_eq!(prepared_launch.model, "gemini-4-neon");
+        assert_eq!(prepared_launch.model, "opus");
         assert_eq!(prepared_launch.session_id, adopted_session_id);
         assert_eq!(prepared_launch.turn_id, prepared.retry_turn_id);
         assert!(prepared_launch
@@ -1289,7 +1286,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn abandoning_refusal_failover_settles_delegated_child_without_stranding() {
         let (orch, db) =
-            seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "agy"]).await;
+            seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "ollama"]).await;
         seed_job_with_run(
             &orch,
             &db,

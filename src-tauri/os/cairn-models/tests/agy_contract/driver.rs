@@ -43,7 +43,7 @@ fn required(name: &str) -> Result<String, String> {
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
             format!(
-                "prerequisite missing: {name} is not set. Run the suite with `bun run agy:contract` on the operator's signed-in Mac; a run without its prerequisites proves nothing and fails."
+                "prerequisite missing: {name} is not set. Run the suite with `bun run agy:contract --live` on the operator's signed-in Mac; a run without its prerequisites proves nothing and fails."
             )
         })
 }
@@ -56,7 +56,7 @@ fn managed_agy() -> Result<PathBuf, String> {
         .join((AGY.download_file_name)(target, &pinned_version()));
     if !staged.is_file() {
         return Err(format!(
-            "{} is missing: `bun run agy:contract` stages it",
+            "{} is missing: `bun run agy:contract --live` stages it",
             staged.display()
         ));
     }
@@ -218,7 +218,18 @@ impl Write for SharedInput {
     }
 }
 
+#[cfg(unix)]
+#[path = "isolated.rs"]
+mod isolated;
+
+struct FakeIsolation {
+    account_id: String,
+    home: String,
+    refuse: bool,
+}
+
 struct ContractHost {
+    isolated: Option<FakeIsolation>,
     binary: PathBuf,
     signed_out: bool,
     transcript: PathBuf,
@@ -239,6 +250,10 @@ impl SessionHost for ContractHost {
     }
 
     fn prepare_agy(&self, home: &str, residence: &str) -> Result<(), SessionError> {
+        assert!(
+            self.isolated.is_none(),
+            "fake contract fell back to legacy preparation"
+        );
         if self.signed_out {
             let home_path = Path::new(home);
             std::fs::create_dir_all(home_path).map_err(|e| SessionError::Setup(e.to_string()))?;
@@ -260,7 +275,26 @@ impl SessionHost for ContractHost {
             return launch::prepare_tools_listed_dir(Path::new(residence))
                 .map_err(SessionError::Setup);
         }
-        launch::prepare_dirs(Path::new(home), Path::new(residence)).map_err(SessionError::Setup)
+        launch::prepare_legacy_dirs(Path::new(home), Path::new(residence))
+            .map_err(SessionError::Setup)
+    }
+
+    fn prepare_isolated_agy(
+        &self,
+        id: &str,
+        home: &str,
+        residence: &str,
+    ) -> Result<(), SessionError> {
+        let fixture = self
+            .isolated
+            .as_ref()
+            .expect("isolated preparation requires a fixture");
+        assert_eq!(id, fixture.account_id);
+        assert_eq!(home, fixture.home);
+        if fixture.refuse {
+            return Err(SessionError::Setup("fixture unlock refused".into()));
+        }
+        launch::prepare_residence(Path::new(residence)).map_err(SessionError::Setup)
     }
 
     fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {
@@ -271,6 +305,14 @@ impl SessionHost for ContractHost {
             .stderr(Stdio::piped());
         if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
+        }
+        #[cfg(unix)]
+        if let Some(fixture) = &self.isolated {
+            assert!(!fixture.refuse, "unlock refusal must precede spawn");
+            cmd.env_clear();
+            for key in isolated::TAINT {
+                cmd.env(key, "synthetic-foreign-value");
+            }
         }
         for key in &config.env_remove {
             cmd.env_remove(key);
@@ -386,7 +428,7 @@ impl Contract {
 
     fn cairn_run(&self) -> Result<&CairnRun, String> {
         self.run.as_ref().ok_or_else(|| {
-            "prerequisite missing: this case calls Cairn's real tools and needs the identity of the Cairn run it was started in (CAIRN_AGY_CONTRACT_RUN_ENV and CAIRN_AGY_CONTRACT_CAIRN_BIN, which `bun run agy:contract` forwards from a Cairn run)".to_string()
+            "prerequisite missing: this case calls Cairn's real tools and needs the identity of the Cairn run it was started in (CAIRN_AGY_CONTRACT_RUN_ENV and CAIRN_AGY_CONTRACT_CAIRN_BIN, which `bun run agy:contract --live` forwards from a Cairn run)".to_string()
         })
     }
 
@@ -504,6 +546,7 @@ impl Contract {
             input: Arc::clone(&input),
             binary: self.binary.clone(),
             signed_out: signed_out_home.is_some(),
+            isolated: None,
         };
 
         let launched = AgyCli.open(&host, spec)?;

@@ -8,6 +8,7 @@ use cairn_common::task::spawn_onto;
 pub mod account_events;
 pub mod account_manager;
 pub mod agents;
+mod agy_profiles;
 pub mod attention;
 pub mod attention_delivery;
 pub mod attention_push;
@@ -903,6 +904,7 @@ impl OrchestratorBuilder {
             ),
             credential_store,
             subscriptions: self.subscriptions,
+            agy_profiles: Arc::default(),
             models_runtime,
             decision_observations: Arc::default(),
             decision_segment_ids: Arc::default(),
@@ -1767,6 +1769,7 @@ pub struct Orchestrator {
     /// The facet implementations every launch goes through. See
     /// [`models::ModelRuntime`].
     models_runtime: models::ModelRuntime,
+    agy_profiles: Arc<agy_profiles::AgyProfiles>,
     /// Which logprobs offers were seen to answer decisions, and which could
     /// not. See [`decide::DecisionObservations`].
     decision_observations: Arc<decide::DecisionObservations>,
@@ -4727,6 +4730,14 @@ impl Orchestrator {
     pub fn spawn_process_sweep(&self) {
         const SWEEP_INTERVAL: std::time::Duration =
             std::time::Duration::from_secs(PROCESS_SWEEP_INTERVAL_SECS);
+        let recover = self.clone();
+        cairn_common::task::spawn(async move {
+            if let Err(error) = recover.recover_agy_profiles().await {
+                log::warn!("Could not recover Antigravity profile operations: {error}");
+            } else {
+                recover.spawn_agy_usage_refresh();
+            }
+        });
         let orch = self.clone();
         let sign_in_notices = Arc::new(sign_in_notices::SignInExpiryNotices::new(
             self.credential_store.clone(),

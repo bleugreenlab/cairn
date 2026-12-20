@@ -303,6 +303,22 @@ fn fresh_residence() -> String {
         .into_owned()
 }
 
+#[test]
+fn account_pinned_launch_does_not_fall_back_to_legacy_preparation() {
+    let host = MockAcpHost::new(|_, _, _| panic!("unsupported profile spawned Antigravity"));
+    let mut spec = base_spec(SessionStart::New {
+        session_id: "isolated-session".into(),
+    });
+    spec.account_id = Some("acc_00000000-0000-4000-8000-000000000001".into());
+    let result = AgyCli.open(&host, spec);
+    assert!(matches!(
+        result,
+        Err(SessionError::Setup(message))
+            if message == "Isolated Antigravity accounts are unavailable on this host"
+    ));
+    assert!(host.spawned.lock().unwrap().is_empty());
+}
+
 fn base_spec(start: SessionStart) -> SessionSpec {
     spec_in(start, &fresh_residence())
 }

@@ -1,0 +1,1223 @@
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::process::Output;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use cairn_common::identity::PrincipalRef;
+use cairn_core_base::storage::RowExt;
+use cairn_db::turso::params;
+use cairn_models::accounts::{AccountInfo, ProviderAccount, ProviderAuth, RoutedProvider};
+use cairn_models::session::agy::launch::{login_identity, status_email};
+use cairn_models::subscription::{
+    PendingSignIn, SignInError, SignInFailureKind, SignInOutcome, SignInStart, SignInStatus,
+    SignInTarget,
+};
+use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+use super::{account_events, Orchestrator};
+use crate::backends::agy::{self, IsolatedOperation};
+use crate::credentials::AccountHoldKind;
+
+#[cfg(not(target_os = "macos"))]
+const UNQUALIFIED: &str =
+    "Isolated Antigravity profiles are unavailable until this host platform is qualified.";
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
+const RESULT_RETENTION: Duration = Duration::from_secs(300);
+
+#[async_trait::async_trait]
+trait ProfileCli: Send + Sync {
+    fn qualify(&self) -> Result<(), String>;
+    async fn initialize(&self, id: &str, writer: PrincipalRef) -> Result<(), String>;
+    async fn run(
+        &self,
+        orch: &Orchestrator,
+        id: &str,
+        op: IsolatedOperation,
+    ) -> Result<Output, String>;
+    async fn purge(&self, id: &str) -> Result<(), String>;
+}
+
+struct IsolatedCli;
+
+#[async_trait::async_trait]
+impl ProfileCli for IsolatedCli {
+    fn qualify(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(UNQUALIFIED.into())
+        }
+    }
+
+    async fn initialize(&self, id: &str, writer: PrincipalRef) -> Result<(), String> {
+        let id = id.to_string();
+        blocking(move || agy::initialize_isolated_home(&id, writer)).await
+    }
+
+    async fn run(
+        &self,
+        orch: &Orchestrator,
+        id: &str,
+        op: IsolatedOperation,
+    ) -> Result<Output, String> {
+        agy::run_isolated_operation(orch, id, op).await
+    }
+
+    async fn purge(&self, id: &str) -> Result<(), String> {
+        let id = id.to_string();
+        blocking(move || agy::finish_isolated_cleanup(&id)).await
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| "Antigravity profile worker stopped".to_string())?
+}
+
+#[derive(Default)]
+pub(super) struct AgyProfiles {
+    operations: Arc<tokio::sync::Mutex<()>>,
+    leases: Mutex<HashMap<String, Weak<RwLock<()>>>>,
+    attempts: Mutex<HashMap<String, Attempt>>,
+    pending_removals: Mutex<Option<HashSet<String>>>,
+}
+
+struct Attempt {
+    pending: PendingSignIn,
+    expected_email: Option<String>,
+    cancel: watch::Sender<bool>,
+    publishing: bool,
+    result: Option<Result<SignInStatus, SignInError>>,
+}
+
+impl AgyProfiles {
+    fn lease(&self, id: &str) -> Arc<RwLock<()>> {
+        let mut leases = self.leases.lock().unwrap();
+        leases.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = leases.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(RwLock::new(()));
+        leases.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[derive(Debug)]
+enum Failure {
+    Cancelled,
+    Failed(SignInFailureKind, String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Failed(SignInFailureKind::Other, message)
+    }
+}
+
+async fn cancellable<T>(
+    cancel: &watch::Receiver<bool>,
+    future: impl Future<Output = T>,
+) -> Result<T, Failure> {
+    let mut cancel = cancel.clone();
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|cancelled| *cancelled) => Err(Failure::Cancelled),
+        result = future => Ok(result),
+    }
+}
+
+fn verified_login(login: Output, status: Output) -> Result<(String, Option<String>), Failure> {
+    let login_text = String::from_utf8_lossy(&login.stdout);
+    let (email, plan) = login_identity(login.status.success(), &login_text)?;
+    let verified = status_email(
+        status.status.success(),
+        &String::from_utf8_lossy(&status.stdout),
+    )?;
+    if email != verified {
+        return Err(Failure::Failed(
+            SignInFailureKind::WrongAccount,
+            "Antigravity reported inconsistent sign-in identities".into(),
+        ));
+    }
+    Ok((email, plan.map(str::to_string)))
+}
+
+impl Orchestrator {
+    fn agy_account(&self, id: &str) -> Option<ProviderAccount> {
+        self.get_credential_store()?
+            .accounts
+            .iter()
+            .find(|account| account.id == id && matches!(account.auth, ProviderAuth::AgyProfile))
+            .cloned()
+    }
+
+    pub fn agy_profiles_available(&self) -> bool {
+        IsolatedCli.qualify().is_ok()
+    }
+
+    pub(super) fn agy_profile_removal_pending(&self, id: &str) -> bool {
+        self.agy_profiles
+            .pending_removals
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|pending| pending.contains(id))
+    }
+
+    pub(crate) fn try_acquire_agy_profile(
+        &self,
+        id: &str,
+    ) -> Result<OwnedRwLockReadGuard<()>, String> {
+        IsolatedCli.qualify()?;
+        self.acquire_agy_profile(id)
+    }
+
+    pub(super) fn agy_routing_recovered(&self) -> bool {
+        self.agy_profiles.pending_removals.lock().unwrap().is_some()
+    }
+
+    pub(super) fn acquire_agy_profile(&self, id: &str) -> Result<OwnedRwLockReadGuard<()>, String> {
+        let guard = self
+            .agy_profiles
+            .lease(id)
+            .try_read_owned()
+            .map_err(|_| "Antigravity profile is undergoing maintenance".to_string())?;
+        {
+            let pending = self.agy_profiles.pending_removals.lock().unwrap();
+            let pending = pending
+                .as_ref()
+                .ok_or("Antigravity profile recovery is not ready")?;
+            if pending.contains(id) {
+                return Err("Antigravity profile removal is pending".into());
+            }
+        }
+        let account = self
+            .agy_account(id)
+            .ok_or("Antigravity profile is unavailable")?;
+        if account
+            .health
+            .as_ref()
+            .and_then(|health| health.held.as_ref())
+            .is_some_and(|hold| hold.kind == AccountHoldKind::SignInExpired)
+        {
+            return Err("Antigravity profile must be reconnected".into());
+        }
+        Ok(guard)
+    }
+
+    pub(super) async fn drain_agy_profile(
+        &self,
+        id: &str,
+    ) -> Result<OwnedRwLockWriteGuard<()>, String> {
+        let writer = self.agy_profiles.lease(id).write_owned();
+        tokio::pin!(writer);
+        tokio::time::timeout(DRAIN_TIMEOUT, async {
+            let mut retry = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    biased;
+                    guard = &mut writer => break guard,
+                    _ = retry.tick() => self.retire_idle_agy_profile_processes(id),
+                }
+            }
+        })
+        .await
+        .map_err(|_| "Antigravity profile is still in use; retry when active work finishes".into())
+    }
+
+    pub(super) async fn start_agy_sign_in(
+        &self,
+        sign_in_ref: String,
+        target: SignInTarget,
+        project_id: Option<String>,
+        initiator: account_events::SignInInitiator,
+    ) -> Result<SignInStart, SignInError> {
+        self.start_agy_sign_in_with(
+            Arc::new(IsolatedCli),
+            sign_in_ref,
+            target,
+            project_id,
+            initiator,
+        )
+        .await
+    }
+
+    async fn start_agy_sign_in_with(
+        &self,
+        cli: Arc<dyn ProfileCli>,
+        sign_in_ref: String,
+        target: SignInTarget,
+        project_id: Option<String>,
+        initiator: account_events::SignInInitiator,
+    ) -> Result<SignInStart, SignInError> {
+        cli.qualify().map_err(SignInError::Failed)?;
+        if project_id.is_some() {
+            return Err(SignInError::BadRequest(
+                "Antigravity profiles are host-local, not project accounts".into(),
+            ));
+        }
+        let operation = self
+            .agy_profiles
+            .operations
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| {
+                SignInError::Failed("Another Antigravity account operation is in progress".into())
+            })?;
+        let id = target
+            .account_id()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("acc_{}", uuid::Uuid::new_v4()));
+        let expected_email = if target.account_id().is_some() {
+            Some(self.agy_account(&id).and_then(|a| a.email).ok_or_else(|| {
+                SignInError::BadRequest("Antigravity profile does not exist".into())
+            })?)
+        } else {
+            None
+        };
+        if self
+            .agy_phase(&id)
+            .await
+            .map_err(SignInError::Failed)?
+            .is_some()
+        {
+            return Err(SignInError::Failed(
+                "Finish pending Antigravity profile cleanup first".into(),
+            ));
+        }
+        let writer = initiator
+            .principal()
+            .cloned()
+            .unwrap_or_else(|| PrincipalRef::Machine {
+                device_id: self.anon_device_manager.device_id(),
+            });
+        account_events::append_started(
+            &self.db.local,
+            &sign_in_ref,
+            RoutedProvider::Agy,
+            target.account_id(),
+            &initiator,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .map_err(SignInError::Failed)?;
+        let (cancel, cancelled) = watch::channel(false);
+        self.agy_profiles.attempts.lock().unwrap().insert(
+            sign_in_ref.clone(),
+            Attempt {
+                pending: PendingSignIn {
+                    sign_in_ref: sign_in_ref.clone(),
+                    provider: RoutedProvider::Agy,
+                    account_id: Some(id.clone()),
+                    started_at: chrono::Utc::now().timestamp(),
+                },
+                expected_email,
+                cancel,
+                publishing: false,
+                result: None,
+            },
+        );
+
+        let orch = self.clone();
+        let reference = sign_in_ref.clone();
+        let pending_id = id.clone();
+        cairn_common::task::spawn(async move {
+            let existing = target.account_id().is_some();
+            let result = if existing {
+                orch.agy_reconnect(&*cli, &id, &reference, &cancelled).await
+            } else {
+                orch.agy_register(&*cli, &id, &reference, writer, &cancelled)
+                    .await
+            };
+            let account_id = orch
+                .agy_profiles
+                .attempts
+                .lock()
+                .unwrap()
+                .get(&reference)
+                .and_then(|attempt| attempt.pending.account_id.clone());
+            if result.is_ok() {
+                orch.reconcile_subscription_periods();
+            }
+            let (outcome, status) = match result {
+                Ok(account) => {
+                    let profile = orch.agy_account(&account.id);
+                    (
+                        SignInOutcome::Completed {
+                            account_id: account.id.clone(),
+                            email: profile.as_ref().and_then(|profile| profile.email.clone()),
+                            plan: profile.and_then(|profile| profile.plan),
+                        },
+                        Ok(SignInStatus::Connected {
+                            account: Box::new(account),
+                        }),
+                    )
+                }
+                Err(Failure::Cancelled) => (
+                    SignInOutcome::Cancelled { account_id },
+                    Err(SignInError::Failed("Antigravity sign-in cancelled".into())),
+                ),
+                Err(Failure::Failed(kind, message)) => (
+                    SignInOutcome::Failed { kind, account_id },
+                    Err(SignInError::Failed(message)),
+                ),
+            };
+            if let Err(error) = account_events::append_settled(
+                &orch.db.local,
+                &reference,
+                RoutedProvider::Agy,
+                &outcome,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            {
+                log::warn!("{error}");
+            } else if matches!(&outcome, SignInOutcome::Completed { account_id, .. } if !existing && account_id == &id)
+            {
+                if let Err(error) = orch.forget_agy_operation(&id).await {
+                    log::warn!("{error}");
+                }
+            }
+            if let Some(attempt) = orch
+                .agy_profiles
+                .attempts
+                .lock()
+                .unwrap()
+                .get_mut(&reference)
+            {
+                attempt.result = Some(status);
+            }
+            drop(operation);
+            tokio::time::sleep(RESULT_RETENTION).await;
+            orch.agy_profiles
+                .attempts
+                .lock()
+                .unwrap()
+                .remove(&reference);
+        });
+        Ok(SignInStart::Pending {
+            sign_in_ref,
+            account_id: Some(pending_id),
+            open_url: None,
+        })
+    }
+
+    pub fn provider_sign_in_status(&self, reference: &str) -> Result<SignInStatus, SignInError> {
+        if let Some(attempt) = self.agy_profiles.attempts.lock().unwrap().get(reference) {
+            return attempt
+                .result
+                .clone()
+                .unwrap_or_else(|| match &attempt.expected_email {
+                    Some(email) => Ok(SignInStatus::Reconnecting {
+                        email: email.clone(),
+                    }),
+                    None => Ok(SignInStatus::Pending),
+                });
+        }
+        self.subscriptions.sign_in_status(reference)
+    }
+
+    pub fn cancel_provider_sign_in(&self, reference: &str) -> bool {
+        if let Some(attempt) = self.agy_profiles.attempts.lock().unwrap().get(reference) {
+            return attempt.result.is_none()
+                && !attempt.publishing
+                && attempt.cancel.send(true).is_ok();
+        }
+        self.subscriptions.cancel_sign_in(self, reference)
+    }
+
+    pub fn pending_provider_sign_ins(&self) -> Vec<PendingSignIn> {
+        let mut pending = self.subscriptions.pending_sign_ins();
+        pending.extend(
+            self.agy_profiles
+                .attempts
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|attempt| attempt.result.is_none())
+                .map(|attempt| attempt.pending.clone()),
+        );
+        pending
+    }
+
+    fn begin_agy_publish(&self, reference: &str) -> Result<(), Failure> {
+        let mut attempts = self.agy_profiles.attempts.lock().unwrap();
+        let attempt = attempts.get_mut(reference).ok_or(Failure::Cancelled)?;
+        if *attempt.cancel.borrow() {
+            return Err(Failure::Cancelled);
+        }
+        attempt.publishing = true;
+        Ok(())
+    }
+
+    async fn agy_register(
+        &self,
+        cli: &dyn ProfileCli,
+        id: &str,
+        reference: &str,
+        writer: PrincipalRef,
+        cancelled: &watch::Receiver<bool>,
+    ) -> Result<AccountInfo, Failure> {
+        self.set_agy_phase(id, Some(reference), "staging").await?;
+        let result = async {
+            cli.initialize(id, writer).await?;
+            if *cancelled.borrow() {
+                return Err(Failure::Cancelled);
+            }
+            self.set_agy_phase(id, Some(reference), "staging_login")
+                .await?;
+            let (email, plan) = self.agy_login(cli, id, cancelled).await?;
+            let found = self.edit_agy_store(|store| {
+                if let Some(existing) = store.agy_account_by_email(&email) {
+                    Ok(Err(existing.id.clone()))
+                } else {
+                    self.begin_agy_publish(reference)
+                        .map_err(|_| "Antigravity sign-in cancelled")?;
+                    store
+                        .register_agy_profile(
+                            id.to_string(),
+                            &email,
+                            plan,
+                            chrono::Utc::now().timestamp(),
+                        )
+                        .map(Ok)
+                }
+            })?;
+            Ok(found)
+        }
+        .await;
+        let result = match result {
+            Err(_) if *cancelled.borrow() => Err(Failure::Cancelled),
+            result => result,
+        };
+
+        match result {
+            Ok(Ok(account)) => {
+                self.emit_config_changed();
+                Ok(account)
+            }
+            other => {
+                let phase = self
+                    .agy_phase(id)
+                    .await?
+                    .ok_or("Missing staging operation".to_string())?;
+                self.agy_cleanup(cli, id, Some(reference), &phase).await?;
+                let existing = other?.expect_err("a registered profile returned above");
+                let email = self
+                    .agy_account(&existing)
+                    .and_then(|account| account.email)
+                    .ok_or("The matching Antigravity account is no longer available".to_string())?;
+                if let Some(attempt) = self
+                    .agy_profiles
+                    .attempts
+                    .lock()
+                    .unwrap()
+                    .get_mut(reference)
+                {
+                    attempt.pending.account_id = Some(existing.clone());
+                    attempt.expected_email = Some(email);
+                }
+                self.agy_reconnect(cli, &existing, reference, cancelled)
+                    .await
+            }
+        }
+    }
+
+    async fn agy_login(
+        &self,
+        cli: &dyn ProfileCli,
+        id: &str,
+        cancelled: &watch::Receiver<bool>,
+    ) -> Result<(String, Option<String>), Failure> {
+        let login = cancellable(cancelled, cli.run(self, id, IsolatedOperation::Login)).await??;
+        let status = cancellable(cancelled, cli.run(self, id, IsolatedOperation::Status)).await??;
+        if *cancelled.borrow() {
+            return Err(Failure::Cancelled);
+        }
+        verified_login(login, status)
+    }
+
+    async fn agy_reconnect(
+        &self,
+        cli: &dyn ProfileCli,
+        id: &str,
+        reference: &str,
+        cancelled: &watch::Receiver<bool>,
+    ) -> Result<AccountInfo, Failure> {
+        if self.agy_phase(id).await?.is_some() {
+            return Err("Finish pending Antigravity profile cleanup first"
+                .to_string()
+                .into());
+        }
+        let expected = self
+            .agy_account(id)
+            .and_then(|a| a.email)
+            .ok_or("Antigravity profile does not have a verified email".to_string())?;
+        let _lease = cancellable(cancelled, self.drain_agy_profile(id)).await??;
+        self.disable_agy_profile(id, "Reconnect this Antigravity profile to use it again")?;
+        self.clear_provider_account_usage_snapshot("agy", id);
+        let logout = cancellable(cancelled, cli.run(self, id, IsolatedOperation::Logout)).await??;
+        if !logout.status.success() {
+            return Err("Antigravity could not sign out before reconnecting"
+                .to_string()
+                .into());
+        }
+        let login = match self.agy_login(cli, id, cancelled).await {
+            Ok((email, plan)) if expected.trim().to_lowercase() == email => Ok((email, plan)),
+            Ok(_) => Err(Failure::Failed(
+                SignInFailureKind::WrongAccount,
+                format!("Sign in as {expected}; a different Antigravity identity was not accepted"),
+            )),
+            Err(error) => Err(error),
+        };
+        if matches!(
+            &login,
+            Err(Failure::Failed(SignInFailureKind::WrongAccount, _))
+        ) {
+            match cli.run(self, id, IsolatedOperation::Logout).await {
+                Ok(output) if output.status.success() => {}
+                _ => log::warn!("Antigravity could not sign out the rejected identity"),
+            }
+        }
+        let (_, plan) = login?;
+        self.begin_agy_publish(reference)?;
+        let info = self.edit_agy_store(|store| {
+            let account = store
+                .accounts
+                .iter_mut()
+                .find(|account| {
+                    account.id == id && matches!(account.auth, ProviderAuth::AgyProfile)
+                })
+                .ok_or("Antigravity profile no longer exists")?;
+            if let Some(plan) = plan
+                .as_deref()
+                .and_then(cairn_models::types::subscription::recognized_agy_plan)
+            {
+                account.plan = Some(plan.to_string());
+            }
+            account.health = None;
+            store.clear_stale_plan_choices();
+            store
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .map(AccountInfo::from)
+                .ok_or_else(|| "Antigravity profile no longer exists".to_string())
+        })?;
+        self.emit_config_changed();
+        Ok(info)
+    }
+
+    pub async fn remove_provider_account(&self, id: &str) -> Result<(), String> {
+        if self.agy_account(id).is_none() {
+            return self.remove_account(id);
+        }
+        let orch = self.clone();
+        let id = id.to_string();
+        cairn_common::task::spawn(async move { orch.remove_agy_profile(&IsolatedCli, &id).await })
+            .await
+            .map_err(|_| "Antigravity removal worker stopped".to_string())?
+    }
+
+    async fn remove_agy_profile(&self, cli: &dyn ProfileCli, id: &str) -> Result<(), String> {
+        cli.qualify()?;
+        let _operation = self
+            .agy_profiles
+            .operations
+            .try_lock()
+            .map_err(|_| "Another Antigravity account operation is in progress")?;
+        let phase = self.journal_agy_removal(id).await?;
+        self.agy_cleanup(cli, id, None, &phase).await
+    }
+
+    async fn journal_agy_removal(&self, id: &str) -> Result<String, String> {
+        let phase = self.agy_phase(id).await?;
+        if phase
+            .as_deref()
+            .is_some_and(|phase| !matches!(phase, "remove_logout" | "purge"))
+        {
+            return Err("Unexpected Antigravity profile operation".into());
+        }
+        if phase.is_none() && self.agy_account(id).is_none() {
+            return Err("Antigravity profile does not exist".into());
+        }
+        if let Some(pending) = self.agy_profiles.pending_removals.lock().unwrap().as_mut() {
+            pending.insert(id.to_string());
+        }
+        if let Some(phase) = phase {
+            return Ok(phase);
+        }
+        if let Err(error) = self.set_agy_phase(id, None, "remove_logout").await {
+            if matches!(self.agy_phase(id).await, Ok(None)) {
+                self.clear_agy_removal_fence(id);
+            }
+            return Err(error);
+        }
+        Ok("remove_logout".to_string())
+    }
+
+    pub(crate) async fn recover_agy_profiles(&self) -> Result<(), String> {
+        self.recover_agy_profiles_with(&IsolatedCli).await
+    }
+
+    async fn recover_agy_profiles_with(&self, cli: &dyn ProfileCli) -> Result<(), String> {
+        let _operation = self.agy_profiles.operations.lock().await;
+        let pending = self
+            .db
+            .local
+            .query_all(
+                "SELECT account_id, sign_in_ref, phase FROM agy_profile_operations",
+                (),
+                |row| Ok((row.text(0)?, row.opt_text(1)?, row.text(2)?)),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+
+        *self.agy_profiles.pending_removals.lock().unwrap() = Some(
+            pending
+                .iter()
+                .filter(|(_, reference, _)| reference.is_none())
+                .map(|(id, _, _)| id.clone())
+                .collect(),
+        );
+
+        let qualified = cli.qualify().is_ok();
+        for (id, reference, phase) in pending {
+            let account = self.agy_account(&id);
+            if let (Some(reference), Some(account)) = (reference.as_deref(), account) {
+                self.settle_abandoned_agy_sign_in(
+                    reference,
+                    SignInOutcome::Completed {
+                        account_id: account.id,
+                        email: account.email,
+                        plan: account.plan,
+                    },
+                )
+                .await?;
+                self.forget_agy_operation(&id).await?;
+            } else if qualified {
+                if let Err(error) = self
+                    .agy_cleanup(cli, &id, reference.as_deref(), &phase)
+                    .await
+                {
+                    log::warn!("Antigravity profile cleanup is still pending: {error}");
+                }
+            } else if reference.is_none() {
+                self.disable_agy_profile_for_removal(&id)?;
+            }
+        }
+        let unsettled = self
+            .db
+            .local
+            .query_all(
+                "SELECT start.sign_in_ref, start.account_id FROM account_credential_events start
+             WHERE start.provider = 'agy' AND start.kind = 'sign_in_started'
+               AND NOT EXISTS (SELECT 1 FROM account_credential_events done
+                   WHERE done.sign_in_ref = start.sign_in_ref AND done.kind <> 'sign_in_started')",
+                (),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        for (reference, account_id) in unsettled {
+            self.settle_abandoned_agy_sign_in(
+                &reference,
+                SignInOutcome::Failed {
+                    kind: SignInFailureKind::Abandoned,
+                    account_id,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn settle_abandoned_agy_sign_in(
+        &self,
+        reference: &str,
+        outcome: SignInOutcome,
+    ) -> Result<(), String> {
+        let settled = self
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT 1 FROM account_credential_events WHERE sign_in_ref = ?1
+             AND kind <> 'sign_in_started'",
+                (reference.to_string(),),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if settled.is_none() {
+            account_events::append_settled(
+                &self.db.local,
+                reference,
+                RoutedProvider::Agy,
+                &outcome,
+                chrono::Utc::now().timestamp(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn agy_cleanup(
+        &self,
+        cli: &dyn ProfileCli,
+        id: &str,
+        staging: Option<&str>,
+        phase: &str,
+    ) -> Result<(), String> {
+        if cairn_common::paths::parse_agy_account_id(id).is_none() {
+            return Err("Invalid Antigravity profile ID".into());
+        }
+        if staging.is_none() {
+            self.disable_agy_profile_for_removal(id)?;
+        }
+        let _lease = self.drain_agy_profile(id).await?;
+        if staging.is_some() && self.agy_account(id).is_some() {
+            return Err("Refusing to clean up a published Antigravity home as staging".into());
+        }
+        if matches!(phase, "staging_login" | "remove_logout") {
+            let output = cli.run(self, id, IsolatedOperation::Logout).await?;
+            if !output.status.success() {
+                return Err("Antigravity logout failed; cleanup remains pending for retry".into());
+            }
+        }
+        self.set_agy_phase(id, staging, "purge").await?;
+        cli.purge(id).await?;
+        self.clear_provider_account_usage_snapshot("agy", id);
+        if staging.is_none() && self.agy_account(id).is_some() {
+            self.edit_agy_store(|store| store.remove_account(id))?;
+            self.reconcile_subscription_periods();
+            self.emit_config_changed();
+        }
+        self.forget_agy_operation(id).await?;
+        if staging.is_none() {
+            self.clear_agy_removal_fence(id);
+        }
+        Ok(())
+    }
+
+    fn clear_agy_removal_fence(&self, id: &str) {
+        if let Some(pending) = self.agy_profiles.pending_removals.lock().unwrap().as_mut() {
+            pending.remove(id);
+        }
+    }
+
+    fn disable_agy_profile_for_removal(&self, id: &str) -> Result<(), String> {
+        if self.agy_account(id).is_some() {
+            self.disable_agy_profile(id, "Antigravity profile removal is pending")?;
+        }
+        Ok(())
+    }
+
+    fn disable_agy_profile(&self, id: &str, detail: &str) -> Result<(), String> {
+        if self.agy_account(id).is_none() {
+            return Err("Antigravity profile does not exist".into());
+        }
+        self.edit_agy_store(|store| {
+            store.hold_account(
+                id,
+                AccountHoldKind::SignInExpired,
+                detail.to_string(),
+                chrono::Utc::now().timestamp(),
+            )
+        })?;
+        self.emit_config_changed();
+        Ok(())
+    }
+
+    fn edit_agy_store<T>(
+        &self,
+        edit: impl FnOnce(&mut crate::credentials::CredentialStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self
+            .credential_store
+            .lock()
+            .map_err(|_| "Identity store lock poisoned")?;
+        let mut updated = guard.clone().unwrap_or_else(|| {
+            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
+        });
+        let result = edit(&mut updated)?;
+        self.credential_store.persist_locked(&mut updated)?;
+        *guard = Some(updated);
+        Ok(result)
+    }
+
+    async fn agy_phase(&self, id: &str) -> Result<Option<String>, String> {
+        self.db
+            .local
+            .query_opt_text(
+                "SELECT phase FROM agy_profile_operations WHERE account_id = ?1",
+                (id.to_string(),),
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn set_agy_phase(
+        &self,
+        id: &str,
+        reference: Option<&str>,
+        phase: &str,
+    ) -> Result<(), String> {
+        self.db.local.execute(
+            "INSERT INTO agy_profile_operations (account_id, sign_in_ref, phase) VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id) DO UPDATE SET phase = excluded.phase",
+            params![id, reference, phase],
+        ).await.map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    async fn forget_agy_operation(&self, id: &str) -> Result<(), String> {
+        self.db
+            .local
+            .execute(
+                "DELETE FROM agy_profile_operations WHERE account_id = ?1",
+                (id.to_string(),),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const EMAIL: &str = "owner@example.invalid";
+
+    struct FakeCli {
+        calls: Mutex<Vec<(String, &'static str)>>,
+        fail_purge: AtomicBool,
+        wrong_status: AtomicBool,
+        pause_login: AtomicBool,
+    }
+
+    impl FakeCli {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::default(),
+                fail_purge: AtomicBool::new(false),
+                wrong_status: AtomicBool::new(false),
+                pause_login: AtomicBool::new(false),
+            })
+        }
+
+        fn record(&self, id: &str, action: &'static str) {
+            self.calls.lock().unwrap().push((id.to_string(), action));
+        }
+
+        fn actions(&self, id: &str) -> Vec<&'static str> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(held, _)| held == id)
+                .map(|(_, action)| *action)
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProfileCli for FakeCli {
+        fn qualify(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn initialize(&self, id: &str, _: PrincipalRef) -> Result<(), String> {
+            self.record(id, "initialize");
+            Ok(())
+        }
+
+        async fn run(
+            &self,
+            _: &Orchestrator,
+            id: &str,
+            operation: IsolatedOperation,
+        ) -> Result<Output, String> {
+            let (action, identity, plan) = match operation {
+                IsolatedOperation::Login => ("login", EMAIL, "Google AI Ultra"),
+                IsolatedOperation::Status => (
+                    "status",
+                    if self.wrong_status.load(Ordering::Relaxed) {
+                        "wrong@example.invalid"
+                    } else {
+                        EMAIL
+                    },
+                    "Google OAuth",
+                ),
+                IsolatedOperation::Logout => ("logout", EMAIL, "Google OAuth"),
+                IsolatedOperation::Usage => panic!("account operation must not query usage"),
+            };
+            self.record(id, action);
+            if action == "login" && self.pause_login.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+            tokio::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf 'Signed in as %s (%s).\\n' \"$1\" \"$2\"",
+                    "fake-agy",
+                    identity,
+                    plan,
+                ])
+                .output()
+                .await
+                .map_err(|error| error.to_string())
+        }
+
+        async fn purge(&self, id: &str) -> Result<(), String> {
+            self.record(id, "purge");
+            if self.fail_purge.load(Ordering::Relaxed) {
+                return Err("purge failed".into());
+            }
+            Ok(())
+        }
+    }
+
+    async fn fixture() -> Orchestrator {
+        super::super::models::testing::bare_orchestrator().await
+    }
+
+    async fn begin(
+        orch: &Orchestrator,
+        cli: Arc<FakeCli>,
+        target: SignInTarget,
+    ) -> (String, String) {
+        let reference = uuid::Uuid::new_v4().to_string();
+        let started = orch
+            .start_agy_sign_in_with(
+                cli,
+                reference.clone(),
+                target,
+                None,
+                account_events::SignInInitiator::unattributed(),
+            )
+            .await
+            .unwrap();
+        let SignInStart::Pending {
+            account_id: Some(id),
+            ..
+        } = started
+        else {
+            panic!("expected a pending login");
+        };
+        (reference, id)
+    }
+
+    async fn finish(orch: &Orchestrator, reference: &str) -> Result<AccountInfo, SignInError> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match orch.provider_sign_in_status(reference)? {
+                    SignInStatus::Connected { account } => return Ok(*account),
+                    SignInStatus::Pending | SignInStatus::Reconnecting { .. } => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                }
+            }
+        })
+        .await
+        .expect("sign-in should settle")
+    }
+
+    #[tokio::test]
+    async fn duplicate_sign_in_reconnects_original_home_and_refuses_unverified_identity() {
+        let orch = fixture().await;
+        let cli = FakeCli::new();
+        let (first, id) = begin(&orch, cli.clone(), SignInTarget::New).await;
+        assert_eq!(finish(&orch, &first).await.unwrap().id, id);
+        let (second, staging) = begin(&orch, cli.clone(), SignInTarget::New).await;
+        assert_ne!(id, staging);
+        assert_eq!(finish(&orch, &second).await.unwrap().id, id);
+        assert_eq!(
+            cli.actions(&staging),
+            ["initialize", "login", "status", "logout", "purge"]
+        );
+        assert_eq!(
+            cli.actions(&id),
+            ["initialize", "login", "status", "logout", "login", "status"]
+        );
+        assert!(orch.agy_account(&staging).is_none());
+
+        cli.wrong_status.store(true, Ordering::Relaxed);
+        let (third, _) = begin(&orch, cli.clone(), SignInTarget::Account(id.clone())).await;
+        assert!(finish(&orch, &third).await.is_err());
+        assert!(cli
+            .actions(&id)
+            .ends_with(&["logout", "login", "status", "logout"]));
+        assert_eq!(orch.agy_account(&id).unwrap().email.as_deref(), Some(EMAIL));
+        assert!(!orch.clear_account_hold(&id).unwrap().id.is_empty());
+        assert_eq!(
+            orch.agy_account(&id)
+                .unwrap()
+                .health
+                .unwrap()
+                .held
+                .unwrap()
+                .kind,
+            AccountHoldKind::SignInExpired
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_restart_do_not_purge_committed_homes() {
+        let orch = fixture().await;
+        let cli = FakeCli::new();
+        cli.pause_login.store(true, Ordering::Relaxed);
+        let (reference, staged) = begin(&orch, cli.clone(), SignInTarget::New).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cli.actions(&staged).contains(&"login") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(orch.cancel_provider_sign_in(&reference));
+        assert!(finish(&orch, &reference)
+            .await
+            .unwrap_err()
+            .message()
+            .contains("cancelled"));
+        assert_eq!(
+            cli.actions(&staged),
+            ["initialize", "login", "logout", "purge"]
+        );
+        assert!(orch.agy_phase(&staged).await.unwrap().is_none());
+
+        let committed = format!("acc_{}", uuid::Uuid::new_v4());
+        let abandoned = format!("acc_{}", uuid::Uuid::new_v4());
+        for (sign_in_ref, id) in [("committed", &committed), ("abandoned", &abandoned)] {
+            account_events::append_started(
+                &orch.db.local,
+                sign_in_ref,
+                RoutedProvider::Agy,
+                None,
+                &account_events::SignInInitiator::unattributed(),
+                1,
+            )
+            .await
+            .unwrap();
+            orch.set_agy_phase(id, Some(sign_in_ref), "staging_login")
+                .await
+                .unwrap();
+        }
+        orch.edit_agy_store(|store| store.register_agy_profile(committed.clone(), EMAIL, None, 1))
+            .unwrap();
+        orch.recover_agy_profiles_with(&*cli).await.unwrap();
+        assert!(cli.actions(&committed).is_empty());
+        assert_eq!(cli.actions(&abandoned), ["logout", "purge"]);
+        assert!(orch.agy_phase(&committed).await.unwrap().is_none());
+        assert_eq!(
+            orch.account_sign_in_history(&committed).await.unwrap()[1].kind,
+            account_events::CredentialEventKind::Completed,
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_blocks_admission_for_journaled_removal_before_the_hold() {
+        let orch = fixture().await;
+        let cli = FakeCli::new();
+        let id = format!("acc_{}", uuid::Uuid::new_v4());
+        let other = format!("acc_{}", uuid::Uuid::new_v4());
+        orch.edit_agy_store(|store| {
+            store.register_agy_profile(id.clone(), EMAIL, None, 1)?;
+            store.register_agy_profile(other.clone(), "other@example.invalid", None, 1)
+        })
+        .unwrap();
+        orch.recover_agy_profiles_with(&*cli).await.unwrap();
+        assert!(orch.acquire_agy_profile(&id).is_ok());
+        assert_eq!(
+            orch.journal_agy_removal(&id).await.unwrap(),
+            "remove_logout"
+        );
+        assert!(orch.agy_account(&id).unwrap().health.is_none());
+        assert!(orch.acquire_agy_profile(&id).is_err());
+        assert!(orch.acquire_agy_profile(&other).is_ok());
+
+        let restarted = super::super::OrchestratorBuilder::new(
+            orch.db.clone(),
+            orch.services.clone(),
+            orch.config_dir.clone(),
+            crate::surface_testing::surface_ports(),
+        )
+        .credential_store(orch.credential_store.durable())
+        .build();
+        drop(orch);
+        let orch = restarted;
+        assert!(orch.agy_account(&id).unwrap().health.is_none());
+        assert!(orch.acquire_agy_profile(&id).is_err());
+        let reconnect = orch
+            .start_agy_sign_in_with(
+                cli.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                SignInTarget::Account(id.clone()),
+                None,
+                account_events::SignInInitiator::unattributed(),
+            )
+            .await;
+        assert!(reconnect.unwrap_err().message().contains("cleanup"));
+        cli.fail_purge.store(true, Ordering::Relaxed);
+        orch.recover_agy_profiles_with(&*cli).await.unwrap();
+
+        assert_eq!(cli.actions(&id), ["logout", "purge"]);
+        assert!(orch.acquire_agy_profile(&id).is_err());
+        assert!(orch.acquire_agy_profile(&other).is_ok());
+        assert_eq!(
+            orch.agy_account(&id)
+                .unwrap()
+                .health
+                .unwrap()
+                .held
+                .unwrap()
+                .kind,
+            AccountHoldKind::SignInExpired
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_waits_for_profile_readers_and_retries_after_logout() {
+        let orch = fixture().await;
+        let cli = FakeCli::new();
+        let id = format!("acc_{}", uuid::Uuid::new_v4());
+        orch.edit_agy_store(|store| store.register_agy_profile(id.clone(), EMAIL, None, 1))
+            .unwrap();
+        orch.recover_agy_profiles_with(&*cli).await.unwrap();
+        let lease = orch.acquire_agy_profile(&id).unwrap();
+        cli.fail_purge.store(true, Ordering::Relaxed);
+        let removing = {
+            let orch = orch.clone();
+            let cli = cli.clone();
+            let id = id.clone();
+            cairn_common::task::spawn(async move { orch.remove_agy_profile(&*cli, &id).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while orch.agy_phase(&id).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(cli.actions(&id).is_empty());
+        assert!(orch.acquire_agy_profile(&id).is_err());
+        drop(lease);
+        assert!(removing.await.unwrap().is_err());
+        assert_eq!(orch.agy_phase(&id).await.unwrap().as_deref(), Some("purge"));
+        assert_eq!(cli.actions(&id), ["logout", "purge"]);
+
+        cli.fail_purge.store(false, Ordering::Relaxed);
+        orch.recover_agy_profiles_with(&*cli).await.unwrap();
+        assert_eq!(cli.actions(&id), ["logout", "purge", "purge"]);
+        assert!(orch.agy_account(&id).is_none());
+        assert!(orch.agy_phase(&id).await.unwrap().is_none());
+    }
+}

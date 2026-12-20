@@ -118,11 +118,14 @@ impl ModelRuntime {
             claude: Arc::new(ClaudeCli),
             codex: Arc::new(CodexAppServer),
             agy: Arc::new(cairn_models::session::agy::AgyCli),
-            host: Arc::new(cairn_models::session::local::LocalSessionHost::new(
-                process,
-                crate::backends::codex::cairn_codex_home(),
-                managed.clone(),
-            )),
+            host: Arc::new(
+                cairn_models::session::local::LocalSessionHost::new(
+                    process,
+                    crate::backends::codex::cairn_codex_home(),
+                    managed.clone(),
+                )
+                .with_agy_profile_unlock(crate::backends::agy::unlock_isolated_home),
+            ),
             managed,
             relay: Arc::new(HttpComplete),
             openrouter_zdr: Arc::new(cairn_models::openrouter::ZdrDirectory::http()),

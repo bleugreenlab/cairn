@@ -2278,12 +2278,13 @@ pub(super) fn teardown_process(
                 &run_id[..run_id.len().min(8)]
             );
         }
-        let resolution = resolution_for_exit_reason(exit_reason).is_some();
+        let require_reap =
+            resolution_for_exit_reason(exit_reason).is_some() || handle.profile_lease.is_some();
         let pending = match handle.child.lock() {
             Ok(mut child_guard) => {
                 if let Some(mut child) = child_guard.take() {
                     crate::agent_process::process::graceful_stop(&mut *child);
-                    if resolution && !matches!(child.try_wait(), Ok(Some(_))) {
+                    if require_reap && !matches!(child.try_wait(), Ok(Some(_))) {
                         *child_guard = Some(child);
                         true
                     } else {
@@ -2294,7 +2295,7 @@ pub(super) fn teardown_process(
                     false
                 }
             }
-            Err(_) => resolution,
+            Err(_) => require_reap,
         };
         if pending {
             orch.process_state

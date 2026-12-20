@@ -11,7 +11,8 @@
 use std::sync::{Arc, Mutex};
 
 use cairn_analytics::subscriptions::{reconcile_periods, HeldSubscription};
-use cairn_models::accounts::CredentialStore;
+use cairn_models::accounts::{ApiProvider, CredentialStore, ProviderAuth};
+use cairn_models::types::subscription::{resolve, settle, SubscriptionProvider};
 
 use super::Orchestrator;
 
@@ -43,20 +44,43 @@ pub(crate) fn held_subscriptions(store: &CredentialStore) -> Vec<HeldSubscriptio
 }
 
 impl Orchestrator {
-    pub(crate) fn observe_agy_subscription_tier(&self, tier: Option<(&str, &str)>) {
-        if let Err(error) = crate::config::settings::observe_agy_subscription_tier(
-            &self.config_dir,
-            tier,
-            chrono::Utc::now().timestamp(),
-        ) {
+    pub(crate) fn observe_agy_subscription_tier(
+        &self,
+        account_id: Option<&str>,
+        tier: Option<(&str, &str)>,
+    ) {
+        let (Some(account_id), Some((_, name))) = (account_id, tier) else {
+            return;
+        };
+        let Some(plan) = cairn_models::types::subscription::recognized_agy_plan(name) else {
+            return;
+        };
+        let Ok(mut guard) = self.credential_store.lock() else {
+            return;
+        };
+        let Some(mut store) = guard.as_ref().cloned() else {
+            return;
+        };
+        let Some(account) = store.accounts.iter_mut().find(|account| {
+            account.id == account_id
+                && account.api_provider == ApiProvider::Agy
+                && matches!(account.auth, ProviderAuth::AgyProfile)
+        }) else {
+            return;
+        };
+        if account.plan.as_deref() == Some(plan) {
+            return;
+        }
+        account.plan = Some(plan.into());
+        store.clear_stale_plan_choices();
+        if let Err(error) = self.credential_store.persist_locked(&mut store) {
             log::warn!("Could not persist Antigravity tier: {error}");
             return;
         }
+        *guard = Some(store);
+        drop(guard);
         self.reconcile_subscription_periods();
-        let _ = self.services.emitter.emit(
-            "config-changed",
-            serde_json::json!({"entity_type": "settings"}),
-        );
+        self.emit_config_changed();
     }
 
     /// Bring `subscription_periods` in line with what the store holds now.
@@ -64,6 +88,9 @@ impl Orchestrator {
     /// logged and retried by the next call, since the memo is only advanced
     /// on success.
     pub(crate) fn reconcile_subscription_periods(&self) {
+        let Ok(mut reconciled) = self.reconciled_subscriptions.lock() else {
+            return;
+        };
         let now = chrono::Utc::now().timestamp();
         let mut held = {
             let Ok(mut guard) = self.credential_store.lock() else {
@@ -82,32 +109,46 @@ impl Orchestrator {
                 Vec::new()
             }
         };
-        let settings = self.get_settings();
-        if let Some(tier) = settings.agy_subscription_tier {
-            use cairn_models::types::subscription::{resolve, settle, SubscriptionProvider};
-            let provider = SubscriptionProvider::Agy;
-            let plan = settle(
-                provider,
-                &resolve(provider, Some(&tier.name), Some(&tier.id)),
-                settings.agy_plan_choice.as_deref(),
-            );
-            held.push(HeldSubscription {
-                account_id: "agy".into(),
-                account_label: "Antigravity".into(),
-                provider: plan.provider,
-                plan_key: plan.key,
-                plan_label: plan.label,
-                created_at: tier.observed_at,
-            });
-        }
-        let Ok(mut reconciled) = self.reconciled_subscriptions.lock() else {
-            return;
+        let dedicated_billing = held.iter().any(|account| account.provider == "agy");
+        let billing = match crate::config::settings::migrate_legacy_agy_billing(
+            &self.config_dir,
+            dedicated_billing,
+        ) {
+            Ok(billing) => billing,
+            Err(error) => {
+                log::warn!("Could not migrate legacy Antigravity billing: {error}");
+                return;
+            }
         };
+        if let Some(billing) = billing {
+            if let Some(tier) = billing.tier {
+                let provider = SubscriptionProvider::Agy;
+                let plan = settle(
+                    provider,
+                    &resolve(provider, Some(&tier.name), Some(&tier.id)),
+                    billing.plan_choice.as_deref(),
+                );
+                held.push(HeldSubscription {
+                    account_id: "agy".into(),
+                    account_label: "Antigravity".into(),
+                    provider: plan.provider,
+                    plan_key: plan.key,
+                    plan_label: plan.label,
+                    created_at: tier.observed_at,
+                });
+            }
+        }
         if reconciled.as_ref() == Some(&held) {
             return;
         }
         let db = self.db.local.clone();
-        let pending = held.clone();
+        let mut pending = held.clone();
+        for account in pending
+            .iter_mut()
+            .filter(|account| account.provider == "agy")
+        {
+            account.created_at = now;
+        }
         let written = cairn_core_base::storage::run_db_blocking(move || async move {
             reconcile_periods(&db, &pending, now)
                 .await
@@ -141,7 +182,7 @@ mod tests {
     use cairn_core_base::storage::{LocalDb, SearchIndex};
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn agy_observations_reconcile_without_credentials_and_never_backdate() {
+    async fn legacy_agy_migration_keeps_periods_separate_from_profiles() {
         let root = tempfile::tempdir().unwrap();
         let config_dir = root.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -154,43 +195,101 @@ mod tests {
         let orch = OrchestratorBuilder::new(
             Arc::new(DbState::new(local.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
-            config_dir,
+            config_dir.clone(),
             crate::surface_testing::surface_ports(),
         )
         .build();
-        assert!(orch.credential_store.lock().unwrap().is_none());
-        let before = chrono::Utc::now().timestamp();
-        orch.observe_agy_subscription_tier(Some(("g1-ultra-lite-tier", "Google AI Ultra")));
-        let initial = plan_periods(&local).await.unwrap();
-        assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].account_id, "agy");
-        assert_eq!(initial[0].account_label, "Antigravity");
-        assert_eq!(initial[0].provider, "agy");
-        assert!(initial[0].plan_key.is_none());
-        assert!((before..=chrono::Utc::now().timestamp()).contains(&initial[0].started_at));
-        orch.observe_agy_subscription_tier(Some(("g1-ultra-lite-tier", "Google AI Ultra")));
-        assert_eq!(plan_periods(&local).await.unwrap(), initial);
-        orch.update_settings(crate::models::UpdateSettings {
-            agy_plan_choice: Some(Some("ultra_5x".into())),
-            ..Default::default()
-        })
+        std::fs::write(
+            config_dir.join("settings.yaml"),
+            "agySubscriptionTier: {id: ultra, name: Google AI Ultra, observedAt: 100}\nagyPlanChoice: ultra_5x\n",
+        )
         .unwrap();
-        let chosen = plan_periods(&local).await.unwrap();
-        assert_eq!(chosen.len(), 2);
-        assert_eq!(chosen[0].ended_at, Some(chosen[1].started_at));
-        assert_eq!(chosen[1].plan_key.as_deref(), Some("ultra_5x"));
-        orch.observe_agy_subscription_tier(Some(("pro", "Google AI Pro")));
-        let changed = plan_periods(&local).await.unwrap();
-        assert_eq!(changed.len(), 3);
-        assert_eq!(changed[1].ended_at, Some(changed[2].started_at));
-        assert_eq!(changed[2].plan_key.as_deref(), Some("pro"));
-        assert!(orch.get_settings().agy_plan_choice.is_none());
-        orch.observe_agy_subscription_tier(None);
-        let removed = plan_periods(&local).await.unwrap();
-        assert_eq!(removed.len(), 3);
-        assert!(removed.iter().all(|period| period.ended_at.is_some()));
+        let plan = settle(
+            SubscriptionProvider::Agy,
+            &resolve(SubscriptionProvider::Agy, Some("ultra"), None),
+            Some("ultra_5x"),
+        );
+        reconcile_periods(
+            &local,
+            &[HeldSubscription {
+                account_id: "agy".into(),
+                account_label: "Antigravity".into(),
+                provider: plan.provider,
+                plan_key: plan.key,
+                plan_label: plan.label,
+                created_at: 200,
+            }],
+            200,
+        )
+        .await
+        .unwrap();
+        let original = plan_periods(&local).await.unwrap();
+        assert_eq!(original.len(), 1);
         orch.reconcile_subscription_periods();
-        assert_eq!(plan_periods(&local).await.unwrap(), removed);
+        assert_eq!(plan_periods(&local).await.unwrap(), original);
+        *orch.reconciled_subscriptions.lock().unwrap() = None;
+        orch.reconcile_subscription_periods();
+        assert_eq!(plan_periods(&local).await.unwrap(), original);
+
+        let mut store = CredentialStore {
+            user_id: "agy-billing-test".into(),
+            accounts: Vec::new(),
+            git_identities: Vec::new(),
+            project_overrides: Default::default(),
+            retired_logins: Vec::new(),
+            config_dir,
+        };
+        let first = "acc_00000000-0000-4000-8000-000000000001";
+        let second = "acc_00000000-0000-4000-8000-000000000002";
+        for (id, email) in [(first, "one@example.com"), (second, "two@example.com")] {
+            store
+                .register_agy_profile(id.into(), email, Some("Google OAuth".into()), 100)
+                .unwrap();
+        }
+        ModelHost::store(&orch).save(store).unwrap();
+        ModelHost::credentials_published(&orch);
+        assert_eq!(plan_periods(&local).await.unwrap(), original);
+
+        let detected_at = chrono::Utc::now().timestamp();
+        orch.observe_agy_subscription_tier(Some(first), Some(("ultra", "Google AI Ultra")));
+        orch.set_account_plan(first, Some("ultra_20x".into()))
+            .unwrap();
+        let chosen = plan_periods(&local).await.unwrap();
+        assert_eq!(chosen.len(), 3);
+        let mut closed_legacy = original[0].clone();
+        closed_legacy.ended_at = Some(chosen[1].started_at);
+        assert_eq!(chosen[0], closed_legacy);
+        assert!(chosen[1..]
+            .iter()
+            .all(|period| { period.account_id == first && period.started_at >= detected_at }));
+        assert_eq!(chosen[1].ended_at, Some(chosen[2].started_at));
+        assert_eq!(chosen[2].plan_key.as_deref(), Some("ultra_20x"));
+
+        orch.observe_agy_subscription_tier(Some(first), None);
+        orch.observe_agy_subscription_tier(Some(first), Some(("oauth", "Google OAuth")));
+        assert_eq!(plan_periods(&local).await.unwrap(), chosen);
+
+        orch.observe_agy_subscription_tier(Some(second), Some(("pro", "Google AI Pro")));
+        let both = plan_periods(&local).await.unwrap();
+        assert_eq!(both.len(), 4);
+        assert!(chosen.iter().all(|period| both.contains(period)));
+        assert!(both.iter().any(|period| {
+            period.account_id == second && period.plan_key.as_deref() == Some("pro")
+        }));
+
+        ModelHost::store(&orch)
+            .update(|store| {
+                store.accounts.clear();
+                Ok(())
+            })
+            .unwrap();
+        ModelHost::credentials_published(&orch);
+        *orch.reconciled_subscriptions.lock().unwrap() = None;
+        orch.reconcile_subscription_periods();
+        let removed = plan_periods(&local).await.unwrap();
+        assert_eq!(removed.len(), both.len());
+        assert_eq!(removed[0], closed_legacy);
+        assert!(removed.iter().all(|period| period.ended_at.is_some()));
     }
 
     #[tokio::test(flavor = "multi_thread")]

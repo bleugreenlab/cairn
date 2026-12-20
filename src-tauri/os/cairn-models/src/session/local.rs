@@ -9,10 +9,13 @@ use crate::interface::LOCAL_HOST;
 use crate::managed::{InstallProgress, ManagedTool, ManagedTools};
 use crate::session::codex::{home, models};
 
+type AgyProfileUnlock = fn(&str) -> Result<(), String>;
+
 pub struct LocalSessionHost {
     process: Arc<dyn ProcessSpawner>,
     codex_home: PathBuf,
     managed: ManagedTools,
+    agy_profile_unlock: Option<AgyProfileUnlock>,
 }
 
 impl LocalSessionHost {
@@ -25,7 +28,13 @@ impl LocalSessionHost {
             process,
             codex_home: codex_home.into(),
             managed,
+            agy_profile_unlock: None,
         }
+    }
+
+    pub fn with_agy_profile_unlock(mut self, unlock: AgyProfileUnlock) -> Self {
+        self.agy_profile_unlock = Some(unlock);
+        self
     }
 
     pub fn codex_home(&self) -> &Path {
@@ -85,7 +94,28 @@ impl SessionHost for LocalSessionHost {
 
     #[cfg(not(windows))]
     fn prepare_agy(&self, home: &str, residence: &str) -> Result<(), SessionError> {
-        crate::session::agy::launch::prepare_dirs(Path::new(home), Path::new(residence))
+        crate::session::agy::launch::prepare_legacy_dirs(Path::new(home), Path::new(residence))
+            .map_err(SessionError::Setup)
+    }
+
+    fn prepare_isolated_agy(
+        &self,
+        account_id: &str,
+        home: &str,
+        residence: &str,
+    ) -> Result<(), SessionError> {
+        let unlock = self.agy_profile_unlock.ok_or_else(|| {
+            SessionError::Setup("Isolated Antigravity accounts are unavailable on this host".into())
+        })?;
+        let resolved = cairn_common::paths::resolve_agy_profile_home(account_id)
+            .map_err(SessionError::Setup)?;
+        if resolved != Path::new(home) {
+            return Err(SessionError::Setup(
+                "Antigravity profile home does not match its account".into(),
+            ));
+        }
+        unlock(account_id).map_err(SessionError::Setup)?;
+        crate::session::agy::launch::prepare_residence(Path::new(residence))
             .map_err(SessionError::Setup)
     }
 

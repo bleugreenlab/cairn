@@ -174,6 +174,8 @@ enum AuthFile {
     },
     #[serde(rename = "local_cli")]
     LocalCli,
+    #[serde(rename = "agy_profile", rename_all = "camelCase")]
+    AgyProfile { host_id: String },
     #[serde(rename = "claude_profile", rename_all = "camelCase")]
     ClaudeProfile {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,6 +462,12 @@ fn store_from_v2_file(
                 continue;
             }
         };
+        match (&api_provider, &acc_file.auth, &acc_file.source) {
+            (ApiProvider::Agy, AuthFile::AgyProfile { host_id }, SourceFile::Configured)
+                if host_id == machine_id => {}
+            (ApiProvider::Agy, _, _) | (_, AuthFile::AgyProfile { .. }, _) => continue,
+            _ => {}
+        }
         let is_anthropic = api_provider == ApiProvider::Anthropic;
         let retired_shape = match &acc_file.auth {
             _ if acc_file.source == SourceFile::LocalCli => Some("local_cli"),
@@ -543,6 +551,7 @@ fn store_from_v2_file(
                     images,
                 }
             }
+            AuthFile::AgyProfile { .. } => ProviderAuth::AgyProfile,
             AuthFile::ClaudeProfile { encrypted_oauth } => ProviderAuth::ClaudeProfile {
                 oauth: encrypted_oauth
                     .map(|encrypted| decrypt_credential(&encrypted, machine_id))
@@ -605,7 +614,16 @@ fn store_to_v2_file(
     let mut accounts = Vec::new();
 
     for account in &store.accounts {
+        if (account.api_provider == ApiProvider::Agy
+            || matches!(account.auth, ProviderAuth::AgyProfile))
+            && !account.serves_backend("agy")
+        {
+            return Err("Antigravity requires a local profile, not a stored credential".into());
+        }
         let auth = match &account.auth {
+            ProviderAuth::AgyProfile => AuthFile::AgyProfile {
+                host_id: machine_id.to_string(),
+            },
             ProviderAuth::ApiKey { value } => AuthFile::ApiKey {
                 encrypted: encrypt_credential(value, machine_id)?,
             },
@@ -803,6 +821,80 @@ mod tests {
             project_overrides: Default::default(),
             retired_logins: Vec::new(),
             config_dir: std::path::PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn agy_registry_is_host_local_and_credential_free() {
+        let mut store = credential_store("local-user", Vec::new(), Vec::new());
+        let id = format!("acc_{}", uuid::Uuid::new_v4());
+        let info = store
+            .register_agy_profile(id.clone(), " Alice@example.com ", Some("ultra".into()), 1)
+            .unwrap();
+        assert_eq!(info.auth_type, "agy_profile");
+        assert_eq!(info.email.as_deref(), Some("Alice@example.com"));
+        assert!(store
+            .register_agy_profile(
+                format!("acc_{}", uuid::Uuid::new_v4()),
+                "alice@EXAMPLE.COM",
+                None,
+                2,
+            )
+            .is_err());
+        store.project_overrides.insert(
+            "project".into(),
+            store.provider_account_overrides("agy", &id).unwrap(),
+        );
+
+        let saved = store_to_v2_file(&store, "local-host").unwrap();
+        let json = serde_json::to_string(&saved).unwrap();
+        let public = serde_json::to_string(&info).unwrap();
+        assert!(json.contains("local-host"));
+        assert!(!public.contains("local-host"));
+        assert!(!public.contains("apiKey"));
+        let (remote, _) =
+            store_from_v2_file(serde_json::from_str(&json).unwrap(), "other-host").unwrap();
+        assert!(!remote.routes_any(crate::RoutedProvider::Agy, Some("project")));
+
+        let (mut local, _) =
+            store_from_v2_file(serde_json::from_str(&json).unwrap(), "local-host").unwrap();
+        assert_eq!(
+            local.routed_project_override(crate::RoutedProvider::Agy, Some("project")),
+            Some(id.as_str())
+        );
+        assert!(local.accounts.iter().any(|account| account.id == id));
+        assert!(!local.routes_any(crate::RoutedProvider::Agy, Some("project")));
+        assert!(local
+            .select_routed_account(
+                crate::RoutedProvider::Agy,
+                Some("project"),
+                Some(&id),
+                None,
+                None,
+                &[],
+                2,
+            )
+            .is_none());
+        assert!(local
+            .routed_api_key_fallback(crate::RoutedProvider::Agy, None)
+            .is_none());
+        local.remove_account(&id).unwrap();
+        assert_eq!(
+            local.routed_project_override(crate::RoutedProvider::Agy, Some("project")),
+            None
+        );
+
+        for auth in [
+            ProviderAuth::ApiKey {
+                value: "fake".into(),
+            },
+            ProviderAuth::OAuthToken {
+                value: "fake".into(),
+            },
+        ] {
+            local.add_account(ApiProvider::Agy, "Invalid".into(), auth, None, 2);
+            assert!(store_to_v2_file(&local, "local-host").is_err());
+            local.accounts.clear();
         }
     }
 

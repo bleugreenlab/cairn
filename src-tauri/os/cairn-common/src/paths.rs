@@ -110,19 +110,50 @@ pub fn cairn_home() -> PathBuf {
         .join(suffix)
 }
 
-/// The directory, inside `cairn_home()`, Antigravity sessions run with as
-/// their `HOME`.
 pub const AGY_HOME_DIR: &str = "agy-home";
 
-/// The private home every Antigravity process this Cairn installation starts
-/// runs with, and the one its Open agy sign-in uses: the operator's personal
-/// agy rules, skills, settings and MCP servers never load into a session.
-/// agy keeps its configuration and conversations here, so the path is stable
-/// per installation (production and each dev home have their own) and is
-/// never moved or rebuilt. On macOS the sign-in token is not here: it lives in
-/// the login keychain, shared with the operator's own `agy`.
+// WHY: Existing provider conversation IDs are resident here. On macOS this
+// home links to the operator's login keychains, unlike isolated profile homes.
 pub fn agy_home() -> PathBuf {
     cairn_home().join(AGY_HOME_DIR)
+}
+
+pub fn parse_agy_account_id(account_id: &str) -> Option<uuid::Uuid> {
+    let encoded = account_id.strip_prefix("acc_")?;
+    let id = uuid::Uuid::parse_str(encoded).ok()?;
+    (id.to_string() == encoded).then_some(id)
+}
+
+pub fn agy_profile_home(account_id: uuid::Uuid) -> PathBuf {
+    cairn_home()
+        .join("agy-profiles")
+        .join(account_id.to_string())
+}
+
+#[cfg(unix)]
+pub fn resolve_agy_profile_home(account_id: &str) -> Result<PathBuf, String> {
+    let id = parse_agy_account_id(account_id).ok_or("Invalid Antigravity profile ID")?;
+    let home = agy_profile_home(id);
+    validate_agy_profile_dir(home.parent().ok_or("Antigravity profile root is missing")?)?;
+    validate_agy_profile_dir(&home)?;
+    Ok(home)
+}
+
+#[cfg(unix)]
+pub fn validate_agy_profile_dir(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Antigravity profile directory is unavailable: {error}"))?;
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err("Antigravity profile directory must be private and must not be a link".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn resolve_agy_profile_home(_account_id: &str) -> Result<PathBuf, String> {
+    Err("Isolated Antigravity profiles are unavailable on this host".into())
 }
 
 /// The database filename inside `cairn_home()` that the runner owns.

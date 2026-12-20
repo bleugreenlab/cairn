@@ -532,52 +532,6 @@ async fn only_a_sign_in_start_crosses_the_accounts_boundary() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_can_set_the_agy_plan_choice_without_a_grant() {
-    use cairn_core::authorization::prepare::{prepare_batch, Prepared};
-    use cairn_core::internal::authorization::authority_prompt::{raise_authority, AuthorityGate};
-
-    let f = fixture().await;
-    cairn_core::config::settings::observe_agy_subscription_tier(
-        &f.orch.config_dir,
-        Some(("g1-ultra-lite-tier", "Google AI Ultra")),
-        chrono::Utc::now().timestamp(),
-    )
-    .unwrap();
-
-    let target = "cairn://settings";
-    let payload = json!({"agyPlanChoice": "ultra_5x"});
-    let callback = as_run(&f.run_id);
-    let actor = resolve_actor(&f.orch, &callback).await.unwrap();
-    let item = change_item(target, ChangeMode::Patch, Some(payload.clone()));
-    let prepared = prepare_batch(&f.orch, &callback, &[item], &[]).await;
-    let [(0, Prepared::Authority(request))] = prepared.as_slice() else {
-        panic!("expected one settings authority request, got {prepared:?}");
-    };
-    assert_eq!(
-        request.scope.shorthand(),
-        "workspace/default/settings/agyPlanChoice:write"
-    );
-    assert!(matches!(
-        raise_authority(
-            &f.orch,
-            &actor,
-            cairn_core::models::Fence::Deny,
-            &callback,
-            "write",
-            request,
-        )
-        .await,
-        AuthorityGate::Allow
-    ));
-
-    act(&f, target, ChangeMode::Patch, payload).await.unwrap();
-    assert_eq!(
-        f.orch.get_settings().agy_plan_choice.as_deref(),
-        Some("ultra_5x")
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_deny_run_is_refused_with_the_scope_named() {
     use cairn_core::internal::authorization::authority_prompt::{raise_authority, AuthorityGate};
     let f = fixture().await;

@@ -216,6 +216,14 @@ pub fn resolve(
     }
 }
 
+pub fn recognized_agy_plan(name: &str) -> Option<&'static str> {
+    match resolve(Agy, Some(name), None) {
+        PlanResolution::Known(key) => Some(key),
+        PlanResolution::Ambiguous { .. } => Some("ultra"),
+        PlanResolution::Unpriced(_) => None,
+    }
+}
+
 fn unpriced_label(provider: SubscriptionProvider, raw: &str) -> String {
     if raw.is_empty() {
         return "Unknown".to_string();

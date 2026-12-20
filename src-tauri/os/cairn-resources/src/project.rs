@@ -2121,6 +2121,7 @@ pub(super) async fn read_project_settings(
             let fields = [
                 ("anthropicAccountId", &overrides.anthropic_account_id),
                 ("openaiAccountId", &overrides.openai_account_id),
+                ("agyAccountId", &overrides.agy_account_id),
                 ("githubAccountId", &overrides.github_account_id),
                 ("gitIdentityId", &overrides.git_identity_id),
                 ("gitName", &overrides.git_name),

@@ -18,6 +18,8 @@ pub struct ProviderPoolSnapshot {
     pub captured_at: Option<i64>,
     #[serde(default)]
     pub provider_holds: Vec<ProviderHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_authentication_required: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -331,6 +333,7 @@ pub fn build_provider_pool(
 
     ProviderPoolSnapshot {
         provider_holds: Vec::new(),
+        legacy_authentication_required: None,
         backend: backend.to_string(),
         accounts,
         families,

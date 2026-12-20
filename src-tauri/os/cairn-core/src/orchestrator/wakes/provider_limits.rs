@@ -166,6 +166,8 @@ impl ProviderLimitHold {
                 (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
             });
             at.checked_add((hash % 121) as i64)?
+        } else if self.backend == "agy" && !self.is_provider_outage() {
+            return None;
         } else {
             self.updated_at.checked_add(SUPPLY_RECHECK_SECS)?
         };
@@ -184,8 +186,15 @@ impl ProviderLimitHold {
         self.state == "active" && self.resume_gate.is_none()
     }
 
-    /// Whether this hold waits on the run queue rather than on supply. The
-    /// queue releases it when it admits the execution; it has no clock.
+    fn allows_agy_quota_rollover(&self) -> bool {
+        self.state == "active"
+            && self.backend == "agy"
+            && self.kind == HoldKind::Yield
+            && self.account_id.is_some()
+            && self.resume_gate.as_deref() == Some(RESUME_GATE_UNDECLARED_RESET)
+    }
+
+    /// Whether this hold waits on the run queue rather than on supply.
     pub fn is_queue_held(&self) -> bool {
         self.boundary_source == "queue"
     }
@@ -883,7 +892,9 @@ pub async fn release_holds_on_supply_change(orch: &Orchestrator, now: i64) -> us
         }
         match load_active_provider_limit_holds(&db).await {
             Ok(loaded) => held.extend(loaded.into_iter().filter(|hold| {
-                hold.releasable() && !hold.is_queue_held() && !hold.is_provider_outage()
+                (hold.releasable() || hold.allows_agy_quota_rollover())
+                    && !hold.is_queue_held()
+                    && !hold.is_provider_outage()
             })),
             Err(error) => log::error!("Failed to load provider limit holds: {error}"),
         }
@@ -1527,7 +1538,7 @@ async fn claim(
         let id = id.clone();
         Box::pin(async move {
             let Some(hold) = load_conn(conn, &id).await? else { return Ok(None) };
-            let ready = if forced { hold.releasable() } else { hold.due_at(now).is_some() };
+            let ready = if forced { hold.releasable() || hold.allows_agy_quota_rollover() } else { hold.due_at(now).is_some() };
             if !ready || hold.launch_backoff_until().is_some_and(|at| at > now) { return Ok(None) }
             let Some(turn_id) = hold.turn_id.clone() else { return Ok(None) };
             let mut rows = conn.query(
@@ -2132,6 +2143,87 @@ async fn rearm(
     .map_err(|error| error.to_string())
 }
 
+fn agy_source_refused(
+    orch: &Orchestrator,
+    hold: &ProviderLimitHold,
+    project_id: Option<&str>,
+    model: Option<&str>,
+    source: &str,
+    now: i64,
+) -> bool {
+    if hold.account_id.as_deref() != Some(source) {
+        return false;
+    }
+    if hold.boundary_account_id.as_deref() == Some(source)
+        && hold.retry_not_before.is_some_and(|at| at > now)
+    {
+        return true;
+    }
+    if hold.resume_gate.as_deref() != Some(RESUME_GATE_UNDECLARED_RESET) {
+        return false;
+    }
+    !orch.get_credential_store().is_some_and(|store| {
+        store.routed_account_is_available(
+            crate::credentials::RoutedProvider::Agy,
+            project_id,
+            source,
+            model,
+            now,
+        ) && store.accounts.iter().any(|account| {
+            account.id == source
+                && account
+                    .health
+                    .as_ref()
+                    .is_some_and(|health| newer_positive_quota(health, hold.created_at, model, now))
+        })
+    })
+}
+
+fn newer_positive_quota(
+    health: &crate::credentials::ProviderAccountHealth,
+    refused_at: i64,
+    model: Option<&str>,
+    now: i64,
+) -> bool {
+    let Some(measured_at) = health.windows_captured_at.filter(|at| *at > refused_at) else {
+        return false;
+    };
+    let mut windows = health
+        .windows
+        .iter()
+        .filter(|window| window.is_live_at(measured_at, now) && window.matches_model(model))
+        .peekable();
+    windows.peek().is_some()
+        && windows
+            .all(|window| window.remaining_percent.is_finite() && window.remaining_percent > 0.0)
+}
+
+pub(crate) async fn agy_successor_source_refused(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    turn: &str,
+    project_id: Option<&str>,
+    model: Option<&str>,
+    source: &str,
+    now: i64,
+) -> Result<bool, String> {
+    let hold = db
+        .query_opt(
+            format!(
+                "SELECT {COLUMNS} FROM provider_limit_holds
+                 WHERE turn_id=(SELECT predecessor_id FROM turns WHERE id=?1)
+                   AND state='resolved' AND kind='yield' AND backend='agy'
+                   AND account_id=?2
+                 ORDER BY resolved_at DESC LIMIT 1"
+            ),
+            (turn.to_owned(), source.to_owned()),
+            from_row,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(hold.is_some_and(|hold| agy_source_refused(orch, &hold, project_id, model, source, now)))
+}
+
 /// Whether a hold's work has something to run on now. A boundary is a reading
 /// taken when the hold was armed; by the time it comes due, supply may have
 /// moved either way. Launching anyway would only spend a launch on a refusal,
@@ -2184,7 +2276,8 @@ async fn hold_can_launch(
     let Some(provider) = RoutedProvider::for_backend(&hold.backend) else {
         return Ok(true);
     };
-    if provider_left_empty(orch, db, hold, &hold.backend).await? {
+    if provider != RoutedProvider::Agy && provider_left_empty(orch, db, hold, &hold.backend).await?
+    {
         rearm(db, hold, None, None, None, now).await?;
         return Ok(false);
     }
@@ -2205,6 +2298,71 @@ async fn hold_can_launch(
     };
     let snapshot =
         crate::orchestrator::session::snapshot_account_override_for_job(orch, &hold.job_id)?;
+    if provider == RoutedProvider::Agy {
+        let policy = crate::orchestrator::session::AccountPolicy::resolve(
+            orch,
+            provider,
+            project_id.as_deref(),
+            snapshot.as_deref(),
+        );
+        if hold.kind == HoldKind::Yield && hold.account_id.is_none() && pinned.is_none() {
+            return Ok(hold.is_queue_held() || hold.retry_not_before.is_some_and(|at| at <= now));
+        }
+        if let Some(source) = pinned.as_deref() {
+            let source_refused = agy_source_refused(
+                orch,
+                hold,
+                project_id.as_deref(),
+                model.as_deref(),
+                source,
+                now,
+            );
+            use crate::orchestrator::session::{agy_residence, AgyResidence};
+            match agy_residence(
+                orch,
+                &hold.job_id,
+                project_id.as_deref(),
+                model.as_deref(),
+                source,
+                source_refused,
+                now,
+            )? {
+                AgyResidence::Resume | AgyResidence::Replace(_) => return Ok(true),
+                AgyResidence::Wait => {
+                    let future = hold.retry_not_before.filter(|at| *at > now);
+                    if hold.is_queue_held() || future.is_none() {
+                        let boundary = future.and(hold.boundary_account_id.clone());
+                        rearm(db, hold, future, boundary, None, now).await?;
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+        let account = policy.explicit_id();
+        let availability = orch.routed_availability(
+            provider,
+            project_id.as_deref(),
+            account,
+            model.as_deref(),
+            now,
+        );
+        match availability {
+            RoutedAvailability::Now(id)
+                if !(hold.retry_not_before.is_some_and(|at| at > now)
+                    && hold.boundary_account_id.as_deref() == Some(id.as_str())) =>
+            {
+                return Ok(true)
+            }
+            RoutedAvailability::At(at, id) if at > now => {
+                rearm(db, hold, Some(at), Some(id), None, now).await?;
+            }
+            _ if hold.retry_not_before.is_none_or(|at| at <= now) => {
+                rearm(db, hold, None, None, None, now).await?;
+            }
+            _ => {}
+        }
+        return Ok(false);
+    }
     if crate::orchestrator::session::routed_session_can_launch(
         orch,
         provider,
@@ -2345,7 +2503,9 @@ async fn resolve(
     }
     let ready = match trigger {
         Trigger::Timer => hold.due_at(now).is_some(),
-        Trigger::SupplyChanged | Trigger::Queue => hold.releasable() && !hold.is_provider_outage(),
+        Trigger::SupplyChanged | Trigger::Queue => {
+            (hold.releasable() || hold.allows_agy_quota_rollover()) && !hold.is_provider_outage()
+        }
         Trigger::ProviderAnswered => hold.is_provider_outage() && hold.state == "active",
     };
     if !ready || hold.launch_backoff_until().is_some_and(|at| at > now) {
@@ -2743,6 +2903,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agy_holds_only_schedule_declared_resets() {
+        for kind in [HoldKind::Yield, HoldKind::Launch, HoldKind::Resume] {
+            let mut hold = hold();
+            hold.backend = "agy".into();
+            hold.kind = kind;
+            hold.retry_not_before = None;
+            assert_eq!(hold.next_due_at(), None);
+            assert!(hold.releasable());
+            hold.retry_not_before = Some(1000);
+            assert!((1000..=1120).contains(&hold.next_due_at().unwrap()));
+        }
+    }
+
     const NOW: i64 = 10_000;
 
     async fn loaded(db: &LocalDb, id: &str) -> ProviderLimitHold {
@@ -2884,6 +3058,102 @@ mod tests {
             .await
             .unwrap();
         assert_activity(&db, "e1", "dormant", "cancel the job's holds").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agy_quota_hold_recovers_on_newer_positive_pinned_usage() {
+        use crate::execution::queue::tests::{seed_project, seed_turn_job};
+        use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+        let db = orch.db.local.clone();
+        seed_project(&db).await;
+        seed_turn_job(&db, 1, "running", "running").await;
+
+        let uuid = uuid::Uuid::new_v4();
+        let source = format!("acc_{uuid}");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(cairn_common::paths::agy_profile_home(uuid))
+            .unwrap();
+        let mut store =
+            cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
+        store
+            .register_agy_profile(source.clone(), "pinned@example.test", None, NOW)
+            .unwrap();
+        let mut publish = |measured_at, remaining_percent| {
+            store.accounts[0].health = Some(crate::credentials::ProviderAccountHealth {
+                windows: vec![ProviderUsageWindow {
+                    id: "weekly".into(),
+                    label: "Week".into(),
+                    scope: ProviderUsageScope::Weekly,
+                    scope_target: None,
+                    used_percent: 100.0 - remaining_percent,
+                    remaining_percent,
+                    resets_at: None,
+                    reset_at_text: None,
+                    window_duration_mins: None,
+                }],
+                blocked_until: None,
+                blocked_until_declared: false,
+                held: None,
+                captured_at: measured_at,
+                windows_captured_at: Some(measured_at),
+            });
+            orch.save_credential_store(store.clone()).unwrap();
+        };
+        publish(NOW, 50.0);
+        orch.recover_agy_profiles().await.unwrap();
+        db.execute(
+            "UPDATE sessions SET backend='agy', account_id=?1 WHERE id='s-j1'",
+            (source.clone(),),
+        )
+        .await
+        .unwrap();
+        db.execute_script("UPDATE jobs SET current_session_id='s-j1' WHERE id='j1'")
+            .await
+            .unwrap();
+
+        let hold = yield_and_arm_provider_limit_hold(
+            &db,
+            ProviderLimitObservation {
+                job_id: "j1".into(),
+                run_id: "r-j1".into(),
+                turn_id: "t1".into(),
+                backend: "agy".into(),
+                account_id: Some(source.clone()),
+                retry_not_before: None,
+                boundary_source: "unknown".into(),
+                observed_text: None,
+                resume_gate: Some(RESUME_GATE_UNDECLARED_RESET),
+                boundary_account_id: None,
+                now: NOW,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!hold_can_launch(&orch, &db, &hold, NOW + 1).await.unwrap());
+        publish(NOW + 1, 0.0);
+        assert!(!hold_can_launch(&orch, &db, &hold, NOW + 1).await.unwrap());
+        publish(NOW + 2, 50.0);
+        assert!(hold_can_launch(&orch, &db, &hold, NOW + 2).await.unwrap());
+
+        let (_, successor, session) = claim(&db, &hold.id, NOW + 2, true).await.unwrap().unwrap();
+        assert_eq!(session, "s-j1");
+        assert!(!agy_successor_source_refused(
+            &orch,
+            &db,
+            &successor,
+            None,
+            None,
+            &source,
+            NOW + 2,
+        )
+        .await
+        .unwrap());
     }
 
     /// Every gate a provider's refusal arms holds on the operator: a lapsed

@@ -158,6 +158,8 @@ impl ActualTargetKind {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ProviderAuth {
+    #[serde(rename = "agy_profile")]
+    AgyProfile,
     #[serde(rename = "api_key")]
     ApiKey { value: String },
     #[serde(rename = "oauth_token", alias = "o_auth_token")]
@@ -213,6 +215,7 @@ impl std::fmt::Debug for ProviderAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted = |secret: &Option<String>| secret.as_ref().map(|_| REDACTED);
         match self {
+            ProviderAuth::AgyProfile => f.write_str("AgyProfile"),
             ProviderAuth::ApiKey { .. } => {
                 f.debug_struct("ApiKey").field("value", &REDACTED).finish()
             }
@@ -604,12 +607,15 @@ impl ProviderAuth {
             ProviderAuth::ApiKey { value } | ProviderAuth::OAuthToken { value } => Some(value),
             ProviderAuth::ActualTarget { api_key, .. } => api_key.as_deref(),
             ProviderAuth::CustomEndpoint { api_key, .. } => api_key.as_deref(),
-            ProviderAuth::BaseUrl { .. } | ProviderAuth::ClaudeProfile { .. } => None,
+            ProviderAuth::BaseUrl { .. }
+            | ProviderAuth::ClaudeProfile { .. }
+            | ProviderAuth::AgyProfile => None,
         }
     }
 
     fn auth_type_label(&self) -> &'static str {
         match self {
+            ProviderAuth::AgyProfile => "agy_profile",
             ProviderAuth::ApiKey { .. } => "api_key",
             ProviderAuth::OAuthToken { .. } => "oauth_token",
             ProviderAuth::BaseUrl { .. } => "base_url",
@@ -727,21 +733,35 @@ pub struct ProviderAccount {
 
 impl ProviderAccount {
     pub fn is_routed_subscription(&self) -> bool {
-        [RoutedProvider::Claude, RoutedProvider::Codex]
-            .into_iter()
-            .any(|provider| {
-                provider.api_provider() == self.api_provider && provider.routes(&self.auth)
-            })
+        [
+            RoutedProvider::Claude,
+            RoutedProvider::Codex,
+            RoutedProvider::Agy,
+        ]
+        .into_iter()
+        .any(|provider| {
+            provider.api_provider() == self.api_provider
+                && provider.routes(&self.auth)
+                && self.serves_backend(provider.backend())
+        })
+    }
+
+    pub fn quota_blocks_model(&self, requested_model: Option<&str>, now: i64) -> bool {
+        self.health.as_ref().is_some_and(|health| {
+            health.blocked_until.is_some_and(|until| until > now)
+                || health
+                    .live_headroom(requested_model, now)
+                    .is_some_and(|headroom| headroom <= 0.0)
+        })
     }
 
     fn is_available_for_model(&self, requested_model: Option<&str>, now: i64) -> bool {
         !self.sign_in_lapsed(now)
-            && self.health.as_ref().is_none_or(|health| {
-                !health.is_blocked(now)
-                    && health
-                        .live_headroom(requested_model, now)
-                        .is_none_or(|headroom| headroom > 0.0)
-            })
+            && !self
+                .health
+                .as_ref()
+                .is_some_and(|health| health.held.is_some())
+            && !self.quota_blocks_model(requested_model, now)
     }
 
     pub fn compatible_backends(&self) -> Vec<String> {
@@ -751,6 +771,11 @@ impl ProviderAccount {
             }
             (ApiProvider::Anthropic, ProviderAuth::ApiKey { .. }) => vec!["claude", "native"],
             (ApiProvider::OpenAI, ProviderAuth::ApiKey { .. }) => vec!["codex", "native"],
+            (ApiProvider::Agy, ProviderAuth::AgyProfile)
+                if self.source == AccountSource::Configured =>
+            {
+                vec!["agy"]
+            }
             (ApiProvider::Google, ProviderAuth::ApiKey { .. }) => vec!["native"],
             (ApiProvider::OpenRouter, ProviderAuth::ApiKey { .. }) => vec!["openrouter"],
             (ApiProvider::OpenCode, ProviderAuth::ApiKey { .. }) => vec!["opencode-go"],
@@ -798,6 +823,7 @@ pub struct RoutedCost<'a> {
 pub enum RoutedProvider {
     Claude,
     Codex,
+    Agy,
 }
 
 impl RoutedProvider {
@@ -805,6 +831,7 @@ impl RoutedProvider {
         match backend {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
+            "agy" => Some(Self::Agy),
             _ => None,
         }
     }
@@ -813,6 +840,7 @@ impl RoutedProvider {
         match self {
             Self::Claude => ApiProvider::Anthropic,
             Self::Codex => ApiProvider::OpenAI,
+            Self::Agy => ApiProvider::Agy,
         }
     }
 
@@ -820,6 +848,7 @@ impl RoutedProvider {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Agy => "agy",
         }
     }
 
@@ -827,6 +856,7 @@ impl RoutedProvider {
         match self {
             Self::Claude => matches!(auth, ProviderAuth::ClaudeProfile { .. }),
             Self::Codex => matches!(auth, ProviderAuth::OAuthToken { .. }),
+            Self::Agy => matches!(auth, ProviderAuth::AgyProfile),
         }
     }
 }
@@ -1041,6 +1071,59 @@ impl CredentialStore {
         info
     }
 
+    pub fn agy_account_by_email(&self, email: &str) -> Option<&ProviderAccount> {
+        let email = email.trim().to_lowercase();
+        self.accounts.iter().find(|account| {
+            account.serves_backend("agy")
+                && account
+                    .email
+                    .as_deref()
+                    .is_some_and(|known| known.trim().to_lowercase() == email)
+        })
+    }
+
+    pub fn register_agy_profile(
+        &mut self,
+        id: String,
+        email: &str,
+        plan: Option<String>,
+        now: i64,
+    ) -> Result<AccountInfo, String> {
+        let email = email.trim();
+        if email.is_empty() {
+            return Err("Antigravity sign-in did not verify an email".into());
+        }
+        if self.agy_account_by_email(email).is_some() {
+            return Err("Reconnect the existing Antigravity account".into());
+        }
+        if cairn_common::paths::parse_agy_account_id(&id).is_none()
+            || self.accounts.iter().any(|account| account.id == id)
+        {
+            return Err("Invalid or duplicate Antigravity account ID".into());
+        }
+        let account = ProviderAccount {
+            id,
+            label: email.to_string(),
+            api_provider: ApiProvider::Agy,
+            source: AccountSource::Configured,
+            auth: ProviderAuth::AgyProfile,
+            project_id: None,
+            sort_order: self.next_sort_order(ApiProvider::Agy, None),
+            created_at: now,
+            last_used_at: None,
+            email: Some(email.to_string()),
+            plan: plan
+                .as_deref()
+                .and_then(cairn_models_types::subscription::recognized_agy_plan)
+                .map(str::to_string),
+            plan_choice: None,
+            health: None,
+        };
+        let info = AccountInfo::from(&account);
+        self.accounts.push(account);
+        Ok(info)
+    }
+
     pub fn held_oauth_account(
         &self,
         api_provider: ApiProvider,
@@ -1171,14 +1254,15 @@ impl CredentialStore {
             if overrides.github_account_id.as_deref() == Some(id) {
                 overrides.github_account_id = None;
             }
+            if overrides.agy_account_id.as_deref() == Some(id) {
+                overrides.agy_account_id = None;
+            }
         }
         Ok(removed)
     }
 
     pub fn has_routed_accounts(&self, provider: RoutedProvider, project_id: Option<&str>) -> bool {
-        self.accounts_for_provider(provider.api_provider(), project_id)
-            .into_iter()
-            .any(|account| provider.routes(&account.auth))
+        self.routes_any(provider, project_id)
     }
 
     pub fn accounts_for_provider(
@@ -1264,14 +1348,9 @@ impl CredentialStore {
         requested_model: Option<&str>,
         now: i64,
     ) -> bool {
-        self.accounts_for_provider(provider.api_provider(), project_id)
-            .into_iter()
-            .any(|account| {
-                account.id == account_id
-                    && provider.routes(&account.auth)
-                    && account.serves_backend(provider.backend())
-                    && account.is_available_for_model(requested_model, now)
-            })
+        self.routed_candidates(provider, project_id).any(|account| {
+            account.id == account_id && account.is_available_for_model(requested_model, now)
+        })
     }
 
     #[allow(
@@ -1295,6 +1374,7 @@ impl CredentialStore {
                 account.id == id
                     && excluded_id != Some(account.id.as_str())
                     && account.serves_backend(backend)
+                    && Self::routed_profile_is_available(provider, account)
                     && account.is_available_for_model(requested_model, now)
             });
         }
@@ -1330,7 +1410,8 @@ impl CredentialStore {
                 if health.is_some_and(|health| health.is_blocked(now)) {
                     return None;
                 }
-                let cost = cairn_models_types::supply::account_cost(
+                let cost = cairn_models_types::supply::account_cost_for_backend(
+                    provider.backend(),
                     health.map(|health| (health.windows.as_slice(), health.captured_at)),
                     requested_model,
                     now,
@@ -1365,6 +1446,7 @@ impl CredentialStore {
         match provider {
             RoutedProvider::Claude => overrides.anthropic_account_id.as_deref(),
             RoutedProvider::Codex => overrides.openai_account_id.as_deref(),
+            RoutedProvider::Agy => overrides.agy_account_id.as_deref(),
         }
     }
 
@@ -1373,6 +1455,9 @@ impl CredentialStore {
         provider: RoutedProvider,
         project_id: Option<&str>,
     ) -> Option<&ProviderAccount> {
+        if provider == RoutedProvider::Agy {
+            return None;
+        }
         self.accounts_for_provider(provider.api_provider(), project_id)
             .into_iter()
             .find(|account| {
@@ -1396,8 +1481,16 @@ impl CredentialStore {
         self.accounts_for_provider(provider.api_provider(), project_id)
             .into_iter()
             .filter(move |account| {
-                provider.routes(&account.auth) && account.serves_backend(backend)
+                provider.routes(&account.auth)
+                    && account.serves_backend(backend)
+                    && Self::routed_profile_is_available(provider, account)
             })
+    }
+
+    fn routed_profile_is_available(provider: RoutedProvider, account: &ProviderAccount) -> bool {
+        provider != RoutedProvider::Agy
+            || (cfg!(target_os = "macos")
+                && cairn_common::paths::resolve_agy_profile_home(&account.id).is_ok())
     }
 
     pub fn routed_availability(
@@ -1442,6 +1535,13 @@ impl CredentialStore {
         account_id: &str,
     ) -> Option<AccountOverrides> {
         let (provider, overrides) = match backend {
+            "agy" => (
+                ApiProvider::Agy,
+                AccountOverrides {
+                    agy_account_id: Some(account_id.to_string()),
+                    ..Default::default()
+                },
+            ),
             "claude" => (
                 ApiProvider::Anthropic,
                 AccountOverrides {
@@ -1488,7 +1588,8 @@ impl CredentialStore {
                 ProviderAuth::OAuthToken { .. }
                 | ProviderAuth::BaseUrl { .. }
                 | ProviderAuth::ActualTarget { .. }
-                | ProviderAuth::CustomEndpoint { .. } => None,
+                | ProviderAuth::CustomEndpoint { .. }
+                | ProviderAuth::AgyProfile => None,
             });
 
         let codex_auth = self
@@ -1499,7 +1600,8 @@ impl CredentialStore {
                 ProviderAuth::BaseUrl { .. }
                 | ProviderAuth::ActualTarget { .. }
                 | ProviderAuth::CustomEndpoint { .. }
-                | ProviderAuth::ClaudeProfile { .. } => None,
+                | ProviderAuth::ClaudeProfile { .. }
+                | ProviderAuth::AgyProfile => None,
             });
 
         let github_token = self
@@ -1529,6 +1631,8 @@ pub struct AccountOverrides {
     pub anthropic_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

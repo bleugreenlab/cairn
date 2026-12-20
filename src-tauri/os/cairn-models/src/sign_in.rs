@@ -142,6 +142,7 @@ pub enum SignInStart {
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum SignInStatus {
     Pending,
+    Reconnecting { email: String },
     Connected { account: Box<AccountInfo> },
 }
 

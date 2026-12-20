@@ -160,11 +160,10 @@ pub(crate) struct ExplicitAccount {
 /// The account policy a launch routes under: the execution snapshot's explicit
 /// account, else the project's, else Automatic.
 ///
-/// An explicit account the credential store no longer holds at all is a policy
-/// nothing can satisfy, so it is set aside and the next policy applies; the
-/// launch's provenance says so. An account that exists but cannot serve now
-/// (exhausted, held, signed out, out of scope) stays the policy, and routing
-/// keeps it exclusive: it holds or refuses rather than falling back.
+/// Claude and Codex can set aside a removed account and record that fallback
+/// in launch provenance. Antigravity keeps the explicit selection exclusive
+/// across removal. An existing explicit account that cannot serve remains
+/// exclusive for every routed provider.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AccountPolicy {
     pub(crate) explicit: Option<ExplicitAccount>,
@@ -204,7 +203,7 @@ impl AccountPolicy {
                     .iter()
                     .any(|account| account.id == candidate.id)
             });
-            if exists {
+            if exists || provider == crate::credentials::RoutedProvider::Agy {
                 policy.explicit = Some(candidate);
                 break;
             }
@@ -276,6 +275,7 @@ fn provider_name(provider: crate::credentials::RoutedProvider) -> &'static str {
     match provider {
         crate::credentials::RoutedProvider::Claude => "Claude",
         crate::credentials::RoutedProvider::Codex => "Codex",
+        crate::credentials::RoutedProvider::Agy => "Antigravity",
     }
 }
 
@@ -316,6 +316,25 @@ pub(crate) fn routing_refusal(
     text: String,
 ) -> RouteRefusal {
     use crate::credentials::{RejectionCause, RoutedAvailability};
+    if provider == crate::credentials::RoutedProvider::Agy {
+        let now = chrono::Utc::now().timestamp();
+        let (retry_at, retry_account) = match orch.routed_availability(
+            provider,
+            project_id,
+            explicit_account,
+            requested_model,
+            now,
+        ) {
+            RoutedAvailability::At(at, account) if at > now => (Some(at), Some(account)),
+            _ => (None, None),
+        };
+        return RouteRefusal::NoSupply(cairn_models::supply::CapacityRefusal {
+            subject: format!("agy/{}", requested_model.unwrap_or("the requested model")),
+            reason: text,
+            retry_at,
+            retry_account,
+        });
+    }
     let Some(store) = orch.get_credential_store() else {
         return RouteRefusal::Refused(text);
     };
@@ -427,6 +446,9 @@ pub(crate) fn select_routed_serving_identity(
     mode: SelectionMode,
 ) -> Result<RoutedSelection, String> {
     use crate::credentials::RoutedProvider;
+    if provider == RoutedProvider::Agy {
+        return Err("Antigravity supports sessions only".into());
+    }
     let policy = AccountPolicy::resolve(orch, provider, project_id, None);
     let selection = route(
         orch,
@@ -439,11 +461,13 @@ pub(crate) fn select_routed_serving_identity(
     let no_credential = match provider {
         RoutedProvider::Claude => crate::backends::claude::NO_CLAUDE_CREDENTIAL,
         RoutedProvider::Codex => crate::backends::codex::NO_CODEX_CREDENTIAL,
+        RoutedProvider::Agy => "Antigravity supports sessions only",
     };
     selection
         .filter(|selection| match provider {
             RoutedProvider::Claude => selection.identity.claude_auth.is_some(),
             RoutedProvider::Codex => selection.identity.codex_auth.is_some(),
+            RoutedProvider::Agy => false,
         })
         .ok_or_else(|| no_credential.to_string())
 }
@@ -521,6 +545,123 @@ pub(crate) fn routed_session_can_launch(
     .is_ok()
 }
 
+pub(crate) fn resolve_agy_fork_identity(
+    orch: &Orchestrator,
+    session_id: &str,
+    source_backend_id: &str,
+    project_id: Option<&str>,
+    requested_model: Option<&str>,
+) -> Result<Option<cairn_core_base::identity::UserIdentity>, RouteRefusal> {
+    let (session, parent) = cairn_core_base::storage::run_db_blocking({
+        let db = orch.db.local.clone();
+        let session_id = session_id.to_string();
+        move || async move {
+            let session = crate::sessions::queries::get(&db, &session_id).await?;
+            let parent = match session.parent_session_id.as_deref() {
+                Some(parent_id) => Some(crate::sessions::queries::get(&db, parent_id).await?),
+                None => None,
+            };
+            Ok((session, parent))
+        }
+    })?;
+    let parent = parent
+        .filter(|row| row.backend.eq_ignore_ascii_case("agy"))
+        .filter(|row| row.backend_id.as_deref() == Some(source_backend_id))
+        .ok_or_else(|| RouteRefusal::Refused("Antigravity fork source is unavailable".into()))?;
+    if session.account_id.is_some() && session.account_id != parent.account_id {
+        return Err(RouteRefusal::Refused(
+            "Antigravity fork cannot change the source account".into(),
+        ));
+    }
+    let Some(account_id) = parent.account_id else {
+        return Ok(orch.resolve_identity_for_project(project_id, None));
+    };
+    let provider = crate::credentials::RoutedProvider::Agy;
+    let identity = orch
+        .resolve_available_routed_account(provider, project_id, &account_id, requested_model)
+        .ok_or_else(|| {
+            RouteRefusal::Refused(
+                "The Antigravity profile that owns the fork source is unavailable".into(),
+            )
+        })?;
+    Ok(persist_routed_account_and_resolve_identity(
+        orch,
+        provider,
+        session_id,
+        project_id,
+        requested_model,
+        session.account_id,
+        account_id,
+        identity,
+    )?)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AgyResidence {
+    Resume,
+    Wait,
+    Replace(String),
+}
+
+pub(crate) fn agy_residence(
+    orch: &Orchestrator,
+    job_id: &str,
+    project_id: Option<&str>,
+    model: Option<&str>,
+    source: &str,
+    source_refused: bool,
+    now: i64,
+) -> Result<AgyResidence, String> {
+    let provider = crate::credentials::RoutedProvider::Agy;
+    let Some(mut store) = orch.get_credential_store() else {
+        return Ok(AgyResidence::Wait);
+    };
+    if !orch.agy_routing_recovered() {
+        return Ok(AgyResidence::Wait);
+    }
+    if !orch.agy_profile_removal_pending(source) {
+        if let Some(account) = store.accounts.iter().find(|account| account.id == source) {
+            if orch.acquire_agy_profile(source).is_err()
+                || account
+                    .health
+                    .as_ref()
+                    .is_some_and(|health| health.held.is_some())
+            {
+                return Ok(AgyResidence::Wait);
+            }
+            if !source_refused && !account.quota_blocks_model(model, now) {
+                return Ok(
+                    if store.routed_account_is_available(provider, project_id, source, model, now) {
+                        AgyResidence::Resume
+                    } else {
+                        AgyResidence::Wait
+                    },
+                );
+            }
+        }
+    }
+    let snapshot = snapshot_account_override_for_job(orch, job_id)?;
+    let policy = AccountPolicy::resolve(orch, provider, project_id, snapshot.as_deref());
+    store.accounts.retain(|account| {
+        account.serves_backend("agy")
+            && cairn_common::paths::resolve_agy_profile_home(&account.id).is_ok()
+            && orch.acquire_agy_profile(&account.id).is_ok()
+    });
+    Ok(store
+        .select_routed_account(
+            provider,
+            project_id,
+            policy.explicit_id(),
+            Some(source),
+            model,
+            &[],
+            now,
+        )
+        .map_or(AgyResidence::Wait, |account| {
+            AgyResidence::Replace(account.id.clone())
+        }))
+}
+
 pub(crate) fn resolve_routed_session_identity(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -534,6 +675,30 @@ pub(crate) fn resolve_routed_session_identity(
         let session_id = session_id.to_string();
         move || async move { crate::sessions::queries::get(&db, &session_id).await }
     })?;
+    if provider == crate::credentials::RoutedProvider::Agy {
+        if let Some(account_id) = session.account_id.as_deref() {
+            return orch
+                .resolve_available_routed_account(provider, project_id, account_id, requested_model)
+                .map(Some)
+                .ok_or_else(|| {
+                    routing_refusal(
+                        orch,
+                        provider,
+                        project_id,
+                        Some(account_id),
+                        requested_model,
+                        "The Antigravity profile that owns this session is unavailable.".into(),
+                    )
+                });
+        }
+        if session
+            .backend_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+        {
+            return Ok(orch.resolve_identity_for_project(project_id, None));
+        }
+    }
     let policy = AccountPolicy::resolve(orch, provider, project_id, snapshot_account_id);
     // What this launch set aside before routing chose, each said in the job's
     // provenance with where it routed instead.
@@ -543,7 +708,12 @@ pub(crate) fn resolve_routed_session_identity(
     // execution's explicit account is the more specific policy and wins. An
     // account that became unavailable since selection falls back to routing,
     // and the job's provenance says so.
-    if session.account_id.is_none() && !policy.names_execution_account() {
+    let policy_names_account = if provider == crate::credentials::RoutedProvider::Agy {
+        policy.explicit_id().is_some()
+    } else {
+        policy.names_execution_account()
+    };
+    if session.account_id.is_none() && !policy_names_account {
         if let Some(account) = selected_account(orch, &session, provider)? {
             match orch.resolve_available_routed_account(
                 provider,
@@ -738,6 +908,8 @@ fn persist_routed_account_and_resolve_identity(
     })?;
     if pinned.account_id.as_deref() == Some(account_id.as_str()) {
         Ok(Some(identity))
+    } else if provider == crate::credentials::RoutedProvider::Agy {
+        Err("Antigravity account pin changed before launch".into())
     } else if let Some(winner) = pinned.account_id.as_deref() {
         orch.resolve_available_routed_account(provider, project_id, winner, requested_model)
             .map(Some)
@@ -920,6 +1092,15 @@ fn resolve_routed_fallback(
         ));
     }
 
+    if provider == crate::credentials::RoutedProvider::Agy {
+        return Err(RouteRefusal::NoSupply(cairn_models::supply::CapacityRefusal {
+            subject: format!("{}/{model_name}", provider.backend()),
+            reason: "No isolated Antigravity account is available on this host. Add or reconnect one in Settings → Providers.".into(),
+            retry_at: None,
+            retry_account: None,
+        }));
+    }
+
     // Preserve identity metadata while leaving provider auth absent. The
     // backend owns the concise no-credential refusal at the process boundary.
     Ok(orch
@@ -928,6 +1109,7 @@ fn resolve_routed_fallback(
             match provider {
                 crate::credentials::RoutedProvider::Claude => identity.claude_auth = None,
                 crate::credentials::RoutedProvider::Codex => identity.codex_auth = None,
+                crate::credentials::RoutedProvider::Agy => {}
             }
             RoutedSelection {
                 account_id: None,
@@ -3878,6 +4060,21 @@ pub(crate) fn start_agent_session(
     let requested_model = effective_model.as_ref().map(|model| model.as_str());
     let resolved_identity = if let Some(identity) = identity_override {
         Some(identity)
+    } else if let (
+        Some(crate::credentials::RoutedProvider::Agy),
+        SessionStart::Fork {
+            session_id,
+            source_backend_id,
+        },
+    ) = (routed_provider, &session_start)
+    {
+        resolve_agy_fork_identity(
+            orch,
+            session_id,
+            source_backend_id,
+            session_project_id.as_deref(),
+            requested_model,
+        )?
     } else if let Some(provider) = routed_provider {
         let session_id = session_start.session_id().to_string();
         resolve_routed_session_identity(
@@ -6489,6 +6686,160 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() {
+        let db = Arc::new(migrated_db().await);
+        seed_session(&db).await;
+        let orch = test_orchestrator(db.clone());
+        let provider = crate::credentials::RoutedProvider::Agy;
+        let missing = "acc_00000000-0000-0000-0000-000000000001";
+        let policy = AccountPolicy::resolve(&orch, provider, Some("p"), Some(missing));
+        assert_eq!(policy.explicit_id(), Some(missing));
+        assert_eq!(
+            agy_residence(&orch, "j", Some("p"), None, missing, true, 0).unwrap(),
+            AgyResidence::Wait,
+        );
+
+        db.execute_script("UPDATE sessions SET backend='agy', backend_id='legacy' WHERE id='sess'")
+            .await
+            .unwrap();
+        assert!(resolve_routed_session_identity(
+            &orch,
+            provider,
+            "sess",
+            Some("p"),
+            None,
+            Some(missing),
+        )
+        .is_ok());
+        assert_eq!(
+            crate::sessions::queries::get(&db, "sess")
+                .await
+                .unwrap()
+                .account_id,
+            None
+        );
+
+        db.execute_script(format!(
+            "UPDATE sessions SET account_id='{missing}' WHERE id='sess'",
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_routed_session_identity(&orch, provider, "sess", Some("p"), None, None),
+            Err(RouteRefusal::NoSupply(refusal)) if refusal.retry_at.is_none()
+        ));
+
+        use std::os::unix::fs::DirBuilderExt;
+        let mut store =
+            cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
+        let now = chrono::Utc::now().timestamp();
+        let [first, second, third] = [
+            "first@example.test",
+            "second@example.test",
+            "third@example.test",
+        ]
+        .map(|email| {
+            let uuid = uuid::Uuid::new_v4();
+            let id = format!("acc_{uuid}");
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(cairn_common::paths::agy_profile_home(uuid))
+                .unwrap();
+            store
+                .register_agy_profile(id.clone(), email, None, now)
+                .unwrap();
+            id
+        });
+        orch.save_credential_store(store).unwrap();
+        let residence =
+            |refused| agy_residence(&orch, "j", Some("p"), None, &first, refused, now).unwrap();
+        assert_eq!(residence(false), AgyResidence::Wait);
+        orch.recover_agy_profiles().await.unwrap();
+        assert_eq!(residence(false), AgyResidence::Resume);
+        assert!(matches!(residence(true), AgyResidence::Replace(_)));
+
+        let mut store = orch.get_credential_store().unwrap();
+        store
+            .project_overrides
+            .entry("p".into())
+            .or_default()
+            .agy_account_id = Some(second.clone());
+        orch.save_credential_store(store).unwrap();
+        assert_eq!(residence(false), AgyResidence::Resume);
+
+        db.execute(
+            "UPDATE sessions SET account_id=?1 WHERE id='sess'",
+            (first.clone(),),
+        )
+        .await
+        .unwrap();
+        let maintenance = orch.drain_agy_profile(&first).await.unwrap();
+        assert_eq!(residence(false), AgyResidence::Wait);
+        assert_eq!(residence(true), AgyResidence::Wait);
+        let healthy = orch.get_credential_store().unwrap();
+        let mut store = healthy.clone();
+        store
+            .hold_account(
+                &first,
+                crate::credentials::AccountHoldKind::SignInExpired,
+                "Reconnect".into(),
+                now,
+            )
+            .unwrap();
+        orch.save_credential_store(store).unwrap();
+        drop(maintenance);
+        assert_eq!(residence(false), AgyResidence::Wait);
+        assert_eq!(residence(true), AgyResidence::Wait);
+        orch.save_credential_store(healthy).unwrap();
+        assert_eq!(residence(false), AgyResidence::Resume);
+        assert_eq!(
+            crate::sessions::queries::get(&db, "sess")
+                .await
+                .unwrap()
+                .account_id
+                .as_deref(),
+            Some(first.as_str())
+        );
+
+        orch.record_agy_quota_block(&first, now + 3600, now)
+            .unwrap();
+        assert_eq!(residence(false), AgyResidence::Replace(second.clone()));
+        let mut store = orch.get_credential_store().unwrap();
+        store.remove_account(&first).unwrap();
+        orch.save_credential_store(store).unwrap();
+        assert_eq!(residence(false), AgyResidence::Replace(second.clone()));
+        orch.record_agy_quota_block(&second, now + 3600, now)
+            .unwrap();
+        assert!(orch
+            .resolve_available_routed_account(provider, Some("p"), &third, None)
+            .is_some());
+        assert_eq!(residence(false), AgyResidence::Wait);
+
+        db.execute_script("UPDATE sessions SET account_id=NULL WHERE id='sess'")
+            .await
+            .unwrap();
+        resolve_routed_session_identity(&orch, provider, "sess", Some("p"), None, None).unwrap();
+        assert_eq!(
+            crate::sessions::queries::get(&db, "sess")
+                .await
+                .unwrap()
+                .account_id,
+            None
+        );
+
+        let mut store = orch.get_credential_store().unwrap();
+        store
+            .project_overrides
+            .entry("p".into())
+            .or_default()
+            .agy_account_id = Some(first.clone());
+        orch.save_credential_store(store).unwrap();
+        assert_eq!(residence(false), AgyResidence::Wait);
     }
 
     #[allow(clippy::too_many_arguments)]

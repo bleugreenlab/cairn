@@ -18,6 +18,7 @@ fn provider_name(provider: RoutedProvider) -> &'static str {
     match provider {
         RoutedProvider::Claude => "Claude",
         RoutedProvider::Codex => "Codex (ChatGPT)",
+        RoutedProvider::Agy => "Antigravity",
     }
 }
 
@@ -26,8 +27,7 @@ fn account_uri(account_id: &str) -> String {
 }
 
 fn pending_sign_in(orch: &Orchestrator, account_id: &str) -> Result<String, String> {
-    orch.subscriptions()
-        .pending_sign_ins()
+    orch.pending_provider_sign_ins()
         .into_iter()
         .find(|pending| pending.account_id.as_deref() == Some(account_id))
         .map(|pending| pending.sign_in_ref)
@@ -51,6 +51,17 @@ fn started(provider: RoutedProvider, re_auth: Option<&str>, start: SignInStart) 
             open_url,
             ..
         } => {
+            if provider == RoutedProvider::Agy {
+                let cancel = account_id.as_deref().map_or_else(String::new, |id| {
+                    format!(
+                        " To cancel, patch {} with {{action:\"cancel_sign_in\"}}.",
+                        account_uri(id)
+                    )
+                });
+                return format!(
+                    "Started Antigravity sign-in. Finish in the browser on this machine. Watch cairn://models/accounts?provider=agy for the result.{cancel}"
+                );
+            }
             let mut out = format!(
                 "Started a {} sign-in. A browser opened on this machine; the sign-in finishes there.",
                 provider_name(provider)
@@ -216,9 +227,9 @@ pub(super) async fn dispatch(
                     "Would end account `{account_id}`'s pending sign-in."
                 )));
             }
-            if orch.subscriptions().cancel_sign_in(orch, &sign_in_ref) {
+            if orch.cancel_provider_sign_in(&sign_in_ref) {
                 format!(
-                    "Cancelled the pending sign-in for `{account_id}`. A new account's provisional row is discarded; an existing account keeps the credential it had."
+                    "Cancelled the pending sign-in for `{account_id}`. An unfinished new account is not published."
                 )
             } else {
                 format!(
