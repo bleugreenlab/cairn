@@ -3889,26 +3889,26 @@ async fn attach_manual_check_observation_conn(
     let Some(handle) = handle else {
         return Ok(HandleAttachment::NoHandle);
     };
-    let changed = conn
-        .execute(
-            "UPDATE check_requests
+    let changed = cairn_db::storage::merge_queue::check_request_change_conn(
+        conn,
+        "UPDATE check_requests
          SET observation_id=?3,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition=?7
          WHERE project_id=?1 AND id=?2
            AND (outcome_json IS NULL OR
                 (observation_id IS NULL AND commit_sha=?4 AND tree_hash=?5 AND input_hash=?6))
            AND (observation_id IS NULL OR observation_id=?3)
            AND EXISTS (SELECT 1 FROM check_result_observations WHERE project_id=?1 AND id=?3)",
-            params![
-                project_id,
-                handle,
-                observation_id,
-                commit_sha,
-                tree_hash,
-                input_hash,
-                disposition
-            ],
-        )
-        .await?;
+        params![
+            project_id,
+            handle,
+            observation_id,
+            commit_sha,
+            tree_hash,
+            input_hash,
+            disposition
+        ],
+    )
+    .await?;
     if changed == 1 {
         return Ok(HandleAttachment::Attached);
     }

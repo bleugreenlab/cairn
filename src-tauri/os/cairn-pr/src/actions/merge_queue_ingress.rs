@@ -143,6 +143,7 @@ async fn check_in(
     Ok(ingress::checked_in_reply(&outcome, &head))
 }
 
+#[derive(Clone, Copy)]
 pub enum WithdrawalActor<'a> {
     Operator,
     Job(&'a str),
@@ -156,7 +157,6 @@ pub async fn withdraw_pr_for_job(
 ) -> Result<String, String> {
     use cairn_core::merge_requests::context::{load_mr_branches, try_resolve_mr_context_for_job};
     use cairn_core_base::routing::routing_db_for_id;
-    use cairn_db::turso::params;
 
     let db = routing_db_for_id(&orch.db, job_id)
         .await
@@ -167,38 +167,15 @@ pub async fn withdraw_pr_for_job(
     let (source_branch, _) = load_mr_branches(&db, &context.mr_id)
         .await?
         .ok_or("The pull request is no longer recorded.")?;
-    use cairn_core::internal::orchestrator::merge_queue::check_in;
-    use cairn_db::storage::merge_queue::{self, Withdrawal};
-
     let issue_id = context
         .issue_id
         .as_deref()
         .ok_or("The pull request belongs to no issue.")?;
     let project_id = &context.project_id;
+    authorize_withdrawal(&db, project_id, issue_id, Some(&context.job_id), actor).await?;
     let reason = match actor {
         WithdrawalActor::Operator => WithdrawReason::OperatorRequested,
-        WithdrawalActor::Job(caller) => {
-            let allowed = db
-                .query_opt(
-                    "SELECT 1 FROM issues i JOIN jobs j ON j.id = ?1
-                 WHERE i.id = ?2 AND i.project_id = ?3
-                   AND (j.id = ?4 OR j.id = i.parent_job_id OR j.thread_id = i.parent_thread_id)",
-                    params![
-                        caller,
-                        issue_id,
-                        project_id.as_str(),
-                        context.job_id.as_str()
-                    ],
-                    |row| row.i64(0),
-                )
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some();
-            if !allowed {
-                return Err("Only the operator, the issue's current parent, or the pull request's owning job can withdraw it.".into());
-            }
-            WithdrawReason::FilerRequested
-        }
+        WithdrawalActor::Job(_) => WithdrawReason::FilerRequested,
     };
     let Some(entry) = ingress::matching_active_entry(
         &db,
@@ -212,12 +189,98 @@ pub async fn withdraw_pr_for_job(
             "No active merge-queue entry matches this pull request. Nothing was withdrawn.".into(),
         );
     };
+    withdraw_entry(orch, &db, &entry, reason, preview).await
+}
+
+async fn authorize_withdrawal(
+    db: &LocalDb,
+    project_id: &str,
+    issue_id: &str,
+    owner_job_id: Option<&str>,
+    actor: WithdrawalActor<'_>,
+) -> Result<(), String> {
+    let WithdrawalActor::Job(caller) = actor else {
+        return Ok(());
+    };
+    let allowed = db
+        .query_opt(
+            "SELECT 1 FROM issues i JOIN jobs j ON j.id = ?1
+         WHERE i.id = ?2 AND i.project_id = ?3
+           AND (j.id = ?4 OR j.id = i.parent_job_id OR j.thread_id = i.parent_thread_id)",
+            cairn_db::turso::params![
+                caller,
+                issue_id,
+                project_id,
+                owner_job_id.map_or(cairn_db::turso::Value::Null, |id| {
+                    cairn_db::turso::Value::Text(id.to_string())
+                })
+            ],
+            |row| row.i64(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some();
+    if !allowed {
+        return Err("Only the operator, the issue's current parent, or the pull request's owning job can withdraw it.".into());
+    }
+    Ok(())
+}
+
+pub async fn withdraw_queue_issue(
+    orch: &Orchestrator,
+    project: &str,
+    issue_number: i32,
+    actor: WithdrawalActor<'_>,
+    preview: bool,
+) -> Result<String, String> {
+    use cairn_db::storage::merge_queue;
+    let project_db = orch.db.for_project(project).await;
+    let project_id = cairn_core_base::run_context::project_id_by_key(&project_db, project).await?;
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let issue_id = db
+        .query_opt(
+            "SELECT id FROM issues WHERE project_id = ?1 AND number = ?2",
+            cairn_db::turso::params![project_id.as_str(), i64::from(issue_number)],
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("No such issue in this project.")?;
+    let entry = merge_queue::active_entry_for_issue(&db, &issue_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let owner_job_id = match entry.as_ref().and_then(|entry| entry.submission_id.as_deref()) {
+        Some(submission_id) => db.query_opt(
+            "SELECT job_id FROM pr_submissions WHERE id = ?1 AND issue_id = ?2 AND project_id = ?3",
+            cairn_db::turso::params![submission_id, issue_id.as_str(), project_id.as_str()],
+            |row| row.text(0),
+        ).await.map_err(|error| error.to_string())?,
+        None => None,
+    };
+    authorize_withdrawal(&db, &project_id, &issue_id, owner_job_id.as_deref(), actor).await?;
+    let Some(entry) = entry else {
+        return Ok("No active merge-queue entry matches this issue. Nothing was withdrawn.".into());
+    };
+    withdraw_entry(orch, &db, &entry, WithdrawReason::FilerRequested, preview).await
+}
+
+async fn withdraw_entry(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    entry: &cairn_db::storage::merge_queue::QueueEntry,
+    reason: WithdrawReason,
+    preview: bool,
+) -> Result<String, String> {
+    use cairn_core::internal::orchestrator::merge_queue::check_in;
+    use cairn_db::storage::merge_queue::{self, Withdrawal};
     let outcome = if preview {
-        merge_queue::assess_withdrawal(&db, &entry.id)
+        merge_queue::assess_withdrawal(db, &entry.id)
             .await
             .map_err(|error| error.to_string())?
     } else {
-        check_in::withdraw(orch, project_id, &entry.id, reason).await?
+        check_in::withdraw(orch, &entry.project_id, &entry.id, reason).await?
     };
     match outcome {
         Withdrawal::Withdrawn { live_batch } => {
@@ -377,6 +440,33 @@ mod tests {
             refused.contains("No review verdict was recorded for head `h1`"),
             "{refused}"
         );
+
+        assert!(
+            withdraw_queue_issue(&orch, "proj", 3, WithdrawalActor::Job("unrelated"), false)
+                .await
+                .unwrap_err()
+                .contains("owning job")
+        );
+        let preview =
+            withdraw_queue_issue(&orch, "proj", 3, WithdrawalActor::Job("builder-job"), true)
+                .await
+                .unwrap();
+        assert!(preview.contains("Would withdraw"), "{preview}");
+        assert_eq!(
+            queue::get_entry(db, &entry.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            queue::EntryState::Queued
+        );
+        let withdrawn = withdraw_queue_issue(&orch, "proj", 3, WithdrawalActor::Operator, false)
+            .await
+            .unwrap();
+        assert!(withdrawn.starts_with("Withdrew"), "{withdrawn}");
+        let entry = queue::get_entry(db, &entry.id).await.unwrap().unwrap();
+        assert_eq!(entry.state, queue::EntryState::Withdrawn);
+        assert_eq!(entry.state_reason.as_deref(), Some("filer_requested"));
     }
 
     #[test]

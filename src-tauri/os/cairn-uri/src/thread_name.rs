@@ -37,6 +37,7 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "search",
     "services",
     "settings",
+    "merge-queue",
     "skills",
     "symbols",
     "t",

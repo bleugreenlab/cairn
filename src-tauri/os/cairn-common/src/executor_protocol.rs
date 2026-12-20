@@ -12424,6 +12424,9 @@ pub struct LearnedResourceEstimate {
 /// placement or sends the existing Cancel for the granted attempt, then uses
 /// existing executor result and account messages to confirm settlement. Older
 /// executors receive the same grants and cancellation messages.
+///
+/// The runner announces a committed merge-queue check attachment to its UI.
+/// Older executors already use the same publication identifiers and messages.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 212;
 
 #[cfg(test)]

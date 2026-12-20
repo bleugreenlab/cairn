@@ -652,6 +652,10 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 id: (*id).to_string(),
             })
         }
+        [PROJECT_SCOPE, project, "merge-queue"] => Some(CairnResource::MergeQueue {
+            project: canonical_project(project),
+        }),
+        [PROJECT_SCOPE, _, "merge-queue", ..] => None,
         [PROJECT_SCOPE, project, "settings"] => Some(CairnResource::ProjectSettings {
             project: canonical_project(project),
         }),

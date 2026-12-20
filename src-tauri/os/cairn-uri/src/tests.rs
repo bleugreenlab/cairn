@@ -2815,3 +2815,12 @@ fn scoped_tools_round_trip_at_their_owner() {
     assert!(validate_tool_name(&"a".repeat(63)).is_ok());
     assert!(validate_tool_name(&"a".repeat(64)).is_err());
 }
+
+#[test]
+fn merge_queue_is_a_single_project_address() {
+    let uri = build_merge_queue_uri("cairn");
+    assert_eq!(uri, "cairn://p/cairn/merge-queue");
+    assert_eq!(parse_uri(&uri).unwrap().kind(), ResourceKind::MergeQueue);
+    assert!(parse_uri(&format!("{uri}/entry")).is_none());
+    assert!(parse_uri(&format!("{uri}/batches/1")).is_none());
+}

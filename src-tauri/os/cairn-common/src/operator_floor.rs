@@ -756,7 +756,7 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "write_channel_resource",
         OperatorCredential,
         Evidence::Any,
-        "Changes channel resources or answers an operator message",
+        "Changes allowlisted resources as the operator, including channel resources and the merge queue",
     ),
     fixed(
         "set_human_base_merge_policy",

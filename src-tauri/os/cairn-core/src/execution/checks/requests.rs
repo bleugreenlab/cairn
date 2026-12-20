@@ -1110,8 +1110,8 @@ async fn accept_row(
                 let open_key = open_key.clone();
                 let filing_sha = accepted_filing_sha.clone();
                 Box::pin(async move {
-                    let inserted = conn
-                        .execute(
+                    let inserted = cairn_db::storage::merge_queue::check_request_change_conn(
+                            conn,
                             "INSERT INTO check_requests(id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,
                                 consumer,requester_ref,requester_job_id,priority,state,commit_sha,pinned_executor,
                                 open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection,filing_sha,
@@ -1131,7 +1131,8 @@ async fn accept_row(
                         attach_transport(conn, &project_id, &id, transport).await?;
                     }
                     if inserted == 0 && !paced_origin {
-                        conn.execute(
+                        cairn_db::storage::merge_queue::check_request_change_conn(
+                            conn,
                             "UPDATE check_requests SET paced_origin = 0
                               WHERE open_key = ?1 AND paced_origin <> 0",
                             (open_key.as_str(),),
@@ -1333,8 +1334,8 @@ async fn conclude(
 }
 
 pub(super) async fn leave_for_next_boot(orch: &Orchestrator, db: &LocalDb, id: &str) {
-    let written = db
-        .execute(
+    let written = cairn_db::storage::merge_queue::write_check_request_change(
+            db,
             format!(
                 "UPDATE check_requests SET state=CASE WHEN state='accepted' THEN 'accepted' ELSE 'queued' END,
                     waiting_to_learn=?2,updated_ms=?3
@@ -1372,8 +1373,8 @@ async fn leave_running(
         left.machine,
         clock(left.stopped_at_ms as i64),
     );
-    let written = db
-        .execute(
+    let written = cairn_db::storage::merge_queue::write_check_request_change(
+            db,
             format!(
                 "UPDATE check_requests SET state='running',executor=COALESCE(executor,?2),
                     request_id=COALESCE(request_id,?3),attempt_id=?4,waiting_to_learn=?5,updated_ms=?6
@@ -1768,7 +1769,8 @@ pub(crate) async fn record_progress(
     let now = now_ms();
     let state = progress_state(update);
     let since = update.since_unix_ms.map(|ms| ms as i64).unwrap_or(now);
-    db.execute(
+    cairn_db::storage::merge_queue::write_check_request_change(
+        db,
         format!(
             "UPDATE check_requests SET
                 state_since_ms=CASE WHEN ?2 IS NOT NULL AND state<>?2 THEN ?3 ELSE state_since_ms END,
@@ -1856,7 +1858,8 @@ async fn settle_row(
                 let (outcome, evidence, observation_id) =
                     (outcome.clone(), evidence.clone(), observation_id.clone());
                 Box::pin(async move {
-                    let settled = conn.execute(
+                    let settled = cairn_db::storage::merge_queue::check_request_change_conn(
+                        conn,
                         format!(
                             "UPDATE check_requests SET state=?2,outcome_json=?3,evidence=?4,open_key=NULL,
                                 context_json={},
@@ -1978,7 +1981,8 @@ async fn cancel_row(
             row.evidence.as_deref().unwrap_or(&row.state)
         ));
     }
-    db.execute(
+    cairn_db::storage::merge_queue::write_check_request_change(
+        db,
         format!(
             "UPDATE check_requests SET cancel_requested_by=COALESCE(cancel_requested_by,?2),updated_ms=?3
               WHERE id=?1 AND state IN {OPEN_STATES} AND queued_replacement_reason IS NULL"
@@ -2405,22 +2409,22 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
                 clock(claim.granted_at_ms),
                 clock(last.max(row.updated_ms)),
             );
-            let _ = db
-                .execute(
-                    format!(
-                        "UPDATE check_requests SET state='running',executor=COALESCE(executor,?2),
+            let _ = cairn_db::storage::merge_queue::write_check_request_change(
+                db,
+                format!(
+                    "UPDATE check_requests SET state='running',executor=COALESCE(executor,?2),
                             waiting_to_learn=?3,attempt_id=?4,updated_ms=?5
                           WHERE id=?1 AND state IN {OPEN_STATES}"
-                    ),
-                    cairn_db::turso::params![
-                        row.id.as_str(),
-                        claim.machine.as_str(),
-                        waiting,
-                        claim.attempt_id.as_str(),
-                        now_ms()
-                    ],
-                )
-                .await;
+                ),
+                cairn_db::turso::params![
+                    row.id.as_str(),
+                    claim.machine.as_str(),
+                    waiting,
+                    claim.attempt_id.as_str(),
+                    now_ms()
+                ],
+            )
+            .await;
             spawn(
                 orch,
                 db.clone(),

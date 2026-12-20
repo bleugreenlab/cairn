@@ -1373,6 +1373,10 @@ fn build_projects_uri() -> String {
     "cairn://projects".to_string()
 }
 
+pub fn build_merge_queue_uri(project: &str) -> String {
+    format!("{}/merge-queue", build_project_uri(project))
+}
+
 fn build_project_settings_uri(project: &str) -> String {
     format!("{}/settings", build_project_uri(project))
 }
@@ -2176,6 +2180,7 @@ impl CairnResource {
             Self::SettingsSection { section } => format!("{}/{section}", build_settings_uri()),
             Self::Projects => build_projects_uri(),
             Self::ProjectSettings { project } => build_project_settings_uri(project),
+            Self::MergeQueue { project } => build_merge_queue_uri(project),
         }
     }
 }

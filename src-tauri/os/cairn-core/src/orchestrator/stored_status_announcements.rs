@@ -3,7 +3,7 @@
 //! `cairn_db::stored_status` setters schedule an announcement on the
 //! transaction that changed a stored value; once it commits, the database's
 //! announcement route, which this host points at its own emitter, emits the
-//! projection's `db-change` frame for that project, and the frontend maps it to
+//! projection's transport event for that project, and the frontend maps it to
 //! the query that reads it. A rolled back or retried transaction announces
 //! nothing. Each database routes to the host that owns it, so a process
 //! running several hosts never hands one host's change to another.
@@ -46,6 +46,13 @@ pub(crate) fn announce(projection: &str, project_id: &str) {
 }
 
 fn emit(emitter: &dyn EventEmitter, projection: &str, project_id: &str) {
+    if projection == cairn_db::storage::merge_queue::CHANGED_PROJECTION {
+        let _ = emitter.emit(
+            "merge-queue-changed",
+            serde_json::json!({ "projectId": project_id }),
+        );
+        return;
+    }
     let _ = emitter.emit(
         "db-change",
         crate::notify::projection_published_db_change(projection, project_id),

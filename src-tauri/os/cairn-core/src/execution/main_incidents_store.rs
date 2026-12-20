@@ -1109,6 +1109,10 @@ async fn file_conn(
             ],
         )
         .await?;
+        conn.announce_on_commit(
+            cairn_db::storage::merge_queue::CHANGED_PROJECTION,
+            project_id,
+        );
     }
     let issue_uri = relations::issue_uri_for_id(conn, &issue_id).await?;
     let comment_id = ids::mint_child(&issue_id);
@@ -1252,6 +1256,14 @@ mod tests {
     #[tokio::test]
     async fn concurrent_deliveries_create_one_issue_and_one_comment() {
         let (_temp, db) = fixture().await;
+        let projects = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = projects.clone();
+        db.announcements()
+            .set(std::sync::Arc::new(move |projection, project_id| {
+                if projection == cairn_db::storage::merge_queue::CHANGED_PROJECTION {
+                    captured.lock().unwrap().push(project_id.to_owned());
+                }
+            }));
         let (a, b) = tokio::join!(
             ingest(&db, "p", vec![draft("a", "e")], author(), 2),
             ingest(&db, "p", vec![draft("a", "e")], author(), 2)
@@ -1260,6 +1272,7 @@ mod tests {
         assert_eq!(count(&db, "issues").await, 1);
         assert_eq!(count(&db, "comments").await, 1);
         assert_eq!(count(&db, "main_incidents").await, 1);
+        assert_eq!(*projects.lock().unwrap(), ["p"]);
         // The store files the incident only; which recipe fixes it is the
         // owning thread's to choose.
         assert_eq!(count(&db, "executions").await, 0);

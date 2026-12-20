@@ -452,18 +452,14 @@ async fn register_manual_check_publications(
             for (handle, publication_id) in publications {
                 // An unfinished request can retry on a new shared execution.
                 // Once its source or response is attached, admission cannot move it.
-                let changed = conn
-                    .execute(
-                        "UPDATE check_requests SET publication_id=?3
+                let changed = cairn_db::storage::merge_queue::check_request_change_conn(
+                    conn,
+                    "UPDATE check_requests SET publication_id=?3
                      WHERE project_id=?1 AND id=?2
                        AND observation_id IS NULL AND outcome_json IS NULL",
-                        cairn_db::turso::params![
-                            project_id.as_str(),
-                            handle.as_str(),
-                            publication_id
-                        ],
-                    )
-                    .await?;
+                    cairn_db::turso::params![project_id.as_str(), handle.as_str(), publication_id],
+                )
+                .await?;
                 if changed != 1 {
                     return Err(cairn_core_base::storage::DbError::internal(format!(
                         "manual check publication registration failed for {handle}"

@@ -250,6 +250,10 @@ pub(crate) fn queue_settings_at(
     Ok(file.merge_queue.unwrap_or_default())
 }
 
+pub fn queue_enabled_at(git_dir: &Path, rev: &str) -> bool {
+    queue_settings_at(git_dir, rev).is_ok_and(|settings| settings.enabled)
+}
+
 /// Why [`queue_settings_at`] has no settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettingsReadError {

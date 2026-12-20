@@ -346,15 +346,15 @@ enum Noted {
 }
 
 async fn write_note(db: &LocalDb, id: &str, note: &str) -> Noted {
-    let written = db
-        .execute(
-            format!(
-                "UPDATE check_requests SET reuse_note=?2, reuse_note_ms=?3, updated_ms=?3
+    let written = cairn_db::storage::merge_queue::write_check_request_change(
+        db,
+        format!(
+            "UPDATE check_requests SET reuse_note=?2, reuse_note_ms=?3, updated_ms=?3
                   WHERE id=?1 AND state IN {OPEN_STATES} AND reuse_note IS NOT ?2"
-            ),
-            cairn_db::turso::params![id, note, now_ms()],
-        )
-        .await;
+        ),
+        cairn_db::turso::params![id, note, now_ms()],
+    )
+    .await;
     match written {
         Ok(count) if count > 0 => {
             SETTLED.send_modify(|generation| *generation += 1);
@@ -593,7 +593,8 @@ async fn settle_from_record(
     observation_id: &str,
 ) {
     let attach = |db: Arc<LocalDb>, id: String, observation_id: String| async move {
-        db.execute(
+        cairn_db::storage::merge_queue::write_check_request_change(
+            &db,
             "UPDATE check_requests SET observation_id=?2, disposition='cached', updated_ms=?3
               WHERE id=?1 AND state IN ('accepted','queued') AND observation_id IS NULL
                 AND cancel_requested_by IS NULL AND queued_replacement_reason IS NULL",

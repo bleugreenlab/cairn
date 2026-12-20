@@ -342,6 +342,7 @@ impl CairnResource {
             | Self::ProjectCheckResults { .. }
             | Self::ProjectCheckObservation { .. }
             | Self::ProjectCheckRequest { .. }
+            | Self::MergeQueue { .. }
             | Self::ProjectRequest { .. }
             | Self::ProjectVcsDiff { .. }
             | Self::ProjectVcsAncestry { .. }

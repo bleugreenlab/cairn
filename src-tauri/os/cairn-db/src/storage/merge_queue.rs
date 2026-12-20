@@ -590,6 +590,89 @@ fn opt_text(value: Option<&str>) -> Value {
     value.map_or(Value::Null, text)
 }
 
+pub const CHANGED_PROJECTION: &str = "merge_queue";
+
+pub(super) fn announce_changed(conn: &TrackedConnection, project_id: &str) {
+    conn.announce_on_commit(CHANGED_PROJECTION, project_id);
+}
+
+pub async fn announce_main_incident_issue(
+    conn: &TrackedConnection,
+    issue_id: &str,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "SELECT m.project_id FROM main_incidents m
+             JOIN issues i ON i.id = m.issue_id AND +i.project_id = m.project_id
+             WHERE m.issue_id = ?1 LIMIT 1",
+            (issue_id,),
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        announce_changed(conn, &row.text(0)?);
+    }
+    Ok(())
+}
+
+pub(super) async fn write_project_change(
+    db: &LocalDb,
+    sql: &str,
+    params: Vec<Value>,
+) -> DbResult<u64> {
+    write_returning_projects(db, sql.to_owned(), params, "project_id").await
+}
+
+pub async fn write_check_request_change(
+    db: &LocalDb,
+    sql: impl Into<String>,
+    params: impl crate::turso::IntoParams,
+) -> DbResult<u64> {
+    write_returning_projects(db, sql.into(), params, CHECK_REQUEST_PROJECT).await
+}
+
+const CHECK_REQUEST_PROJECT: &str =
+    "CASE WHEN merge_queue_batch_id IS NOT NULL AND merge_queue_lane IS NOT NULL THEN project_id END";
+
+async fn write_returning_projects(
+    db: &LocalDb,
+    sql: String,
+    params: impl crate::turso::IntoParams,
+    project_column: &str,
+) -> DbResult<u64> {
+    let sql = format!("{sql} RETURNING {project_column}");
+    let params = params.into_params()?;
+    db.write(move |conn| {
+        let (sql, params) = (sql.clone(), params.clone());
+        Box::pin(async move { announce_returned_projects(conn, &sql, params).await })
+    })
+    .await
+}
+
+pub async fn check_request_change_conn(
+    conn: &TrackedConnection,
+    sql: impl AsRef<str>,
+    params: impl crate::turso::IntoParams,
+) -> DbResult<u64> {
+    let sql = format!("{} RETURNING {CHECK_REQUEST_PROJECT}", sql.as_ref());
+    announce_returned_projects(conn, &sql, params).await
+}
+
+async fn announce_returned_projects(
+    conn: &TrackedConnection,
+    sql: &str,
+    params: impl crate::turso::IntoParams,
+) -> DbResult<u64> {
+    let mut rows = conn.query(sql, params).await?;
+    let mut changed = 0;
+    while let Some(row) = rows.next().await? {
+        changed += 1;
+        if let Some(project_id) = row.opt_text(0)? {
+            announce_changed(conn, &project_id);
+        }
+    }
+    Ok(changed)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn record_event_conn(
     conn: &TrackedConnection,
@@ -618,6 +701,7 @@ async fn record_event_conn(
         ],
     )
     .await?;
+    announce_changed(conn, project_id);
     Ok(())
 }
 
@@ -1681,6 +1765,7 @@ pub async fn seal_candidate(
                 ],
             )
             .await?;
+            announce_changed(conn, &batch.project_id);
             Ok(Fenced::Applied { generation })
         })
     })
@@ -1756,6 +1841,58 @@ pub async fn get_batch(db: &LocalDb, batch_id: &str) -> DbResult<Option<QueueBat
     .await
 }
 
+pub struct TerminalEvent {
+    pub is_batch: bool,
+    pub subject_id: String,
+    pub outcome: String,
+    pub reason: Option<String>,
+    pub at_ms: i64,
+    pub batch_id: Option<String>,
+}
+
+pub async fn recent_terminal_events(
+    db: &LocalDb,
+    project_id: &str,
+) -> DbResult<Vec<TerminalEvent>> {
+    db.query_all(
+        "SELECT subject_kind, subject_id, to_state, reason, at_ms,
+                (SELECT m.batch_id FROM merge_queue_batch_members m
+                   WHERE m.entry_id = ev.subject_id AND m.batch_id = ev.reason),
+                (SELECT b.state_reason FROM merge_queue_batches b WHERE b.id = ev.reason AND b.project_id = ev.project_id)
+           FROM merge_queue_events ev
+          WHERE project_id = ?1
+            AND ((subject_kind = 'entry' AND to_state IN ('landed', 'ejected', 'withdrawn'))
+              OR (subject_kind = 'batch' AND to_state = 'aborted'))
+          ORDER BY at_ms DESC, id DESC LIMIT 12",
+        vec![text(project_id)],
+        |row| {
+            let batch_id = row.opt_text(5)?;
+            Ok(TerminalEvent {
+                is_batch: row.text(0)? == "batch",
+                subject_id: row.text(1)?,
+                outcome: row.text(2)?,
+                reason: if batch_id.is_none() {
+                    row.opt_text(3)?
+                } else {
+                    row.opt_text(6)?
+                },
+                at_ms: row.i64(4)?,
+                batch_id,
+            })
+        },
+    )
+    .await
+}
+
+pub async fn active_incidents(db: &LocalDb, project_id: &str) -> DbResult<Vec<QueueIncident>> {
+    db.query_all(
+        format!("SELECT {INCIDENT_COLUMNS} FROM merge_queue_incidents
+                 WHERE project_id = ?1 AND state IN ('open', 'escalated') ORDER BY opened_at_ms, id"),
+        vec![text(project_id)],
+        map_incident,
+    ).await
+}
+
 /// A project's live batches, oldest first.
 pub async fn live_batches(db: &LocalDb, project_id: &str) -> DbResult<Vec<QueueBatch>> {
     db.query_all(
@@ -1827,6 +1964,7 @@ pub async fn record_lane_request(
                 ],
             )
             .await?;
+            announce_changed(conn, &batch.project_id);
             Ok(request)
         })
     })
@@ -1842,19 +1980,19 @@ pub async fn settle_lane(
     observation_id: &str,
     now_ms: i64,
 ) -> DbResult<bool> {
-    let changed = db
-        .execute(
-            "UPDATE merge_queue_batch_lanes SET observation_id = ?1, settled_at_ms = ?2 \
+    let changed = write_project_change(
+        db,
+        "UPDATE merge_queue_batch_lanes SET observation_id = ?1, settled_at_ms = ?2 \
              WHERE batch_id = ?3 AND lane_key = ?4 AND check_request_id IS NOT NULL \
                AND (observation_id IS NULL OR observation_id = ?1)",
-            vec![
-                text(observation_id),
-                Value::Integer(now_ms),
-                text(batch_id),
-                text(lane_key),
-            ],
-        )
-        .await?;
+        vec![
+            text(observation_id),
+            Value::Integer(now_ms),
+            text(batch_id),
+            text(lane_key),
+        ],
+    )
+    .await?;
     Ok(changed == 1)
 }
 
@@ -1981,6 +2119,7 @@ async fn set_batch_cap_conn(
         ],
     )
     .await?;
+    announce_changed(conn, project_id);
     Ok(())
 }
 
@@ -2154,8 +2293,8 @@ pub async fn set_entry_scope(
     protected_risk: bool,
     now_ms: i64,
 ) -> DbResult<bool> {
-    let changed = db
-        .execute(
+    let changed = write_project_change(
+        db,
             "UPDATE merge_queue_entries SET scope_json = ?1, updated_ms = ?2, \
              risk_reason = CASE WHEN ?4 = 1 AND risk_tier = 'ordinary' THEN ?5 ELSE risk_reason END, \
              risk_tier = CASE WHEN ?4 = 1 THEN 'high' ELSE risk_tier END \
@@ -2289,9 +2428,10 @@ pub async fn attach_incident(
         let (entry_ids, incident_id) = (entry_ids.clone(), incident_id.clone());
         Box::pin(async move {
             for entry_id in &entry_ids {
-                conn.execute(
+                announce_returned_projects(
+                    conn,
                     "UPDATE merge_queue_entries SET incident_ref = ?1, updated_ms = ?2 \
-                     WHERE id = ?3",
+                     WHERE id = ?3 RETURNING project_id",
                     vec![text(&incident_id), Value::Integer(now_ms), text(entry_id)],
                 )
                 .await?;
@@ -2310,12 +2450,12 @@ pub async fn mark_wait_notified(
     wait: EntryWait,
     now_ms: i64,
 ) -> DbResult<bool> {
-    let changed = db
-        .execute(
-            "UPDATE merge_queue_entries SET wait_notified_ms = ?1 WHERE id = ?2 AND wait = ?3",
-            vec![Value::Integer(now_ms), text(entry_id), text(wait.as_str())],
-        )
-        .await?;
+    let changed = write_project_change(
+        db,
+        "UPDATE merge_queue_entries SET wait_notified_ms = ?1 WHERE id = ?2 AND wait = ?3",
+        vec![Value::Integer(now_ms), text(entry_id), text(wait.as_str())],
+    )
+    .await?;
     Ok(changed == 1)
 }
 
@@ -2364,7 +2504,8 @@ pub async fn open_incident(
     now_ms: i64,
 ) -> DbResult<String> {
     let id = uuid::Uuid::new_v4().to_string();
-    db.execute(
+    write_project_change(
+        db,
         "INSERT INTO merge_queue_incidents (id, project_id, signature_json, opened_at_ms, rounds, \
          state, updated_ms) VALUES (?1, ?2, ?3, ?4, 0, 'open', ?4)",
         vec![
@@ -2408,17 +2549,17 @@ pub async fn set_incident_suspects(
     suspects_json: &str,
     now_ms: i64,
 ) -> DbResult<bool> {
-    let changed = db
-        .execute(
-            "UPDATE merge_queue_incidents SET suspects_json = ?1, updated_ms = ?2 \
+    let changed = write_project_change(
+        db,
+        "UPDATE merge_queue_incidents SET suspects_json = ?1, updated_ms = ?2 \
              WHERE id = ?3 AND state = 'open'",
-            vec![
-                text(suspects_json),
-                Value::Integer(now_ms),
-                text(incident_id),
-            ],
-        )
-        .await?;
+        vec![
+            text(suspects_json),
+            Value::Integer(now_ms),
+            text(incident_id),
+        ],
+    )
+    .await?;
     Ok(changed == 1)
 }
 
@@ -2450,11 +2591,15 @@ pub async fn record_incident_round(
             }
             let mut rows = conn
                 .query(
-                    "SELECT rounds FROM merge_queue_incidents WHERE id = ?1",
+                    "SELECT rounds, project_id FROM merge_queue_incidents WHERE id = ?1",
                     vec![text(&incident_id)],
                 )
                 .await?;
-            rows.next().await?.map(|row| row.i64(0)).transpose()
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            announce_changed(conn, &row.text(1)?);
+            Ok(Some(row.i64(0)?))
         })
     })
     .await
@@ -2473,12 +2618,12 @@ pub async fn settle_incident(
             "an incident is opened, never settled open",
         ));
     }
-    let changed = db
-        .execute(
-            INCIDENT_SETTLE_SQL,
-            vec![text(to.as_str()), Value::Integer(now_ms), text(incident_id)],
-        )
-        .await?;
+    let changed = write_project_change(
+        db,
+        INCIDENT_SETTLE_SQL,
+        vec![text(to.as_str()), Value::Integer(now_ms), text(incident_id)],
+    )
+    .await?;
     Ok(changed == 1)
 }
 

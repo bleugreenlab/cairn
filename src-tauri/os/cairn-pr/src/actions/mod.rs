@@ -9,7 +9,7 @@ mod landing_record;
 mod merge;
 mod merge_lanes;
 mod merge_queue_ingress;
-pub use merge_queue_ingress::{withdraw_pr_for_job, WithdrawalActor};
+pub use merge_queue_ingress::{withdraw_pr_for_job, withdraw_queue_issue, WithdrawalActor};
 pub mod merge_queue_outcomes;
 pub(crate) use cairn_core::merge_requests::merge_metrics;
 mod pin_bump;

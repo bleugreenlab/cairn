@@ -720,6 +720,9 @@ pub async fn update(
                 ],
             )
             .await?;
+            if title.is_some() {
+                cairn_db::storage::merge_queue::announce_main_incident_issue(conn, &id).await?;
+            }
             if let Some(labels) = label_ids {
                 attach::replace_issue_labels(conn, &id, &labels, now)
                     .await
@@ -1185,6 +1188,7 @@ pub async fn delete_db(db: &LocalDb, issue_id: &str, device_id: &str) -> Result<
                 &issue_id,
             )
             .await?;
+            cairn_db::storage::merge_queue::announce_main_incident_issue(conn, &issue_id).await?;
             conn.execute(
                 "DELETE FROM issues WHERE id = ?1",
                 params![issue_id.as_str()],

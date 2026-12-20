@@ -1,0 +1,945 @@
+use std::path::Path;
+
+use cairn_core::internal::orchestrator::{
+    merge_queue::{scope::CandidateScope, seal::SealedCandidate},
+    Orchestrator,
+};
+use cairn_db::storage::{merge_queue as store, DbResult, LocalDb, RowExt};
+use serde::Serialize;
+use store::{
+    BatchPurpose, BatchState, BatchWait, EntryState, EntryWait, Pool, QueueBatch, QueueEntry,
+};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    enabled: bool,
+    main_tip: Option<String>,
+    incidents: Vec<Incident>,
+    recovery_incidents: Vec<Incident>,
+    breaker: Option<Breaker>,
+    active_batch_count: usize,
+    queued_count: usize,
+    blocked_count: usize,
+    attention_state: Attention,
+    active_batches: Vec<Batch>,
+    queued_entries: Vec<Queued>,
+    recent_outcomes: Vec<Outcome>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Attention {
+    Idle,
+    Running,
+    Warning,
+    #[serde(rename = "attention")]
+    ActionRequired,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Incident {
+    #[serde(rename = "ref")]
+    reference: String,
+    signature: serde_json::Value,
+    reason: String,
+    opened_at_ms: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Breaker {
+    status: &'static str,
+    incident_ref: String,
+    escalated_at_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Member {
+    entry_id: String,
+    issue_uri: Option<String>,
+    issue_number: Option<i32>,
+    issue_title: Option<String>,
+    pr_number: Option<i64>,
+    pr_url: Option<String>,
+    branch: String,
+    head_sha: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Batch {
+    id: String,
+    pool: &'static str,
+    purpose: &'static str,
+    state: &'static str,
+    base_sha: String,
+    candidate_sha: Option<String>,
+    started_at_ms: Option<i64>,
+    members: Vec<Member>,
+    lanes: Vec<Lane>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Lane {
+    request_uri: String,
+    number: u64,
+    suite: String,
+    platform: Option<String>,
+    state: String,
+    executor: Option<String>,
+    wait_summary: Option<String>,
+    diagnostic: Option<String>,
+    observation_uri: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Wait {
+    AwaitingPlacement,
+    AwaitingPlatform,
+    IncidentPaused,
+    BehindBatch,
+    None,
+}
+
+impl Wait {
+    fn label(self) -> &'static str {
+        match self {
+            Self::AwaitingPlacement => "awaiting placement",
+            Self::AwaitingPlatform => "awaiting platform",
+            Self::IncidentPaused => "incident paused",
+            Self::BehindBatch => "behind batch",
+            Self::None => "ready",
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Queued {
+    #[serde(flatten)]
+    member: Member,
+    pool: &'static str,
+    risk_tier: &'static str,
+    required_platforms: Option<Vec<String>>,
+    checked_in_at_ms: i64,
+    wait_state: Wait,
+    wait_reason: Option<&'static str>,
+    wait_since_ms: Option<i64>,
+    incident_ref: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Outcome {
+    timestamp_ms: i64,
+    outcome: String,
+    reason: Option<String>,
+    batch_id: Option<String>,
+    members: Vec<Member>,
+    repair_node_uri: Option<String>,
+    repair_state: Option<String>,
+}
+
+pub(super) async fn read(orch: &Orchestrator, project: &str, json: bool) -> Result<String, String> {
+    let db = orch.db.for_project(project).await;
+    let (project_id, repo, branch) = db
+        .query_opt(
+            "SELECT id, repo_path, default_branch FROM projects WHERE key = ?1",
+            (project.to_owned(),),
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Unknown project {project}"))?;
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let config_dir = orch.config_dir.clone();
+    let (main_tip, enabled) = tokio::task::spawn_blocking(move || {
+        let (Some(repo), Some(branch)) = (repo.filter(|path| !path.is_empty()), branch) else {
+            return (None, false);
+        };
+        let repo = Path::new(&repo);
+        let store = cairn_core_base::jj::project_store_dir(&config_dir, repo);
+        let tip = cairn_core_base::jj::bookmark_commit(&jj, &store, &branch);
+        let enabled = tip.as_deref().is_some_and(|tip| {
+            cairn_core::internal::orchestrator::merge_queue::scope::queue_enabled_at(
+                &repo.join(".git"),
+                tip,
+            )
+        });
+        (tip, enabled)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let snapshot = snapshot(&db, project, &project_id, main_tip, enabled)
+        .await
+        .map_err(|e| format!("Unable to read merge queue: {e}"))?;
+    if json {
+        serde_json::to_string(&snapshot).map_err(|e| e.to_string())
+    } else {
+        Ok(render(&snapshot))
+    }
+}
+
+fn pool_label(pool: Pool) -> &'static str {
+    match pool {
+        Pool::H => "H",
+        Pool::M => "M",
+    }
+}
+
+async fn member(db: &LocalDb, project: &str, entry: &QueueEntry) -> DbResult<Member> {
+    let metadata = db
+        .query_opt(
+            "SELECT i.number, i.title, mr.github_pr_number, mr.github_pr_url
+           FROM merge_queue_entries e
+           LEFT JOIN issues i ON i.id = e.issue_id AND i.project_id = e.project_id
+           LEFT JOIN pr_submissions s ON s.id = e.submission_id
+           LEFT JOIN merge_requests mr ON mr.id = s.merge_request_id
+          WHERE e.id = ?1",
+            (entry.id.clone(),),
+            |row| {
+                Ok((
+                    row.opt_i64(0)?,
+                    row.opt_text(1)?,
+                    row.opt_i64(2)?,
+                    row.opt_text(3)?,
+                ))
+            },
+        )
+        .await?
+        .unwrap_or_default();
+    let issue_number = metadata.0.and_then(|n| i32::try_from(n).ok());
+    Ok(Member {
+        entry_id: entry.id.clone(),
+        issue_uri: issue_number.map(|n| cairn_uri::build_issue_uri(project, n)),
+        issue_number,
+        issue_title: metadata.1,
+        pr_number: metadata.2,
+        pr_url: metadata.3,
+        branch: entry.branch.clone(),
+        head_sha: entry.head_sha.clone(),
+    })
+}
+
+async fn members(db: &LocalDb, project: &str, batch: &str) -> DbResult<Vec<Member>> {
+    let mut result = Vec::new();
+    for id in store::batch_members(db, batch).await? {
+        if let Some(entry) = store::get_entry(db, &id).await? {
+            result.push(member(db, project, &entry).await?);
+        }
+    }
+    Ok(result)
+}
+
+async fn lanes(db: &LocalDb, project: &str, batch: &QueueBatch) -> DbResult<Vec<Lane>> {
+    let project = project.to_owned();
+    db.query_all(
+        "SELECT r.number, r.suite, r.merge_queue_lane, r.state, r.executor,
+                COALESCE(r.held_by, r.waiting_to_learn), r.diagnostic, o.number
+           FROM check_requests r
+           LEFT JOIN check_result_observations o ON o.id = r.observation_id AND o.project_id = r.project_id
+          WHERE r.project_id = ?1 AND r.merge_queue_batch_id = ?2
+          ORDER BY r.merge_queue_lane, r.number",
+        (batch.project_id.clone(), batch.id.clone()),
+        move |row| {
+            let number = row.i64(0)? as u64;
+            let suite = row.text(1)?;
+            let lane = row.text(2)?;
+            let platform = lane.strip_prefix(suite.as_str()).and_then(|s| s.strip_prefix('@')).map(str::to_owned);
+            Ok(Lane {
+                request_uri: cairn_uri::build_project_check_request_uri(&project, number),
+                number, suite, platform, state: row.text(3)?, executor: row.opt_text(4)?,
+                wait_summary: row.opt_text(5)?, diagnostic: row.opt_text(6)?,
+                observation_uri: row.opt_i64(7)?.map(|n| cairn_uri::build_project_check_observation_uri(&project, n as u64)),
+            })
+        },
+    ).await
+}
+
+async fn batch(db: &LocalDb, project: &str, batch: &QueueBatch) -> DbResult<Batch> {
+    let state = if batch.wait == Some(BatchWait::Publishing) {
+        "publishing"
+    } else if batch.state == BatchState::Queued {
+        "queued"
+    } else {
+        "running"
+    };
+    let started_at_ms = db
+        .query_opt(
+            "SELECT at_ms FROM merge_queue_events
+          WHERE project_id = ?1 AND subject_id = ?2 AND subject_kind = 'batch'
+            AND from_state = 'queued' AND to_state = 'running'
+          ORDER BY id LIMIT 1",
+            (batch.project_id.clone(), batch.id.clone()),
+            |row| row.i64(0),
+        )
+        .await?;
+    Ok(Batch {
+        id: batch.id.clone(),
+        pool: pool_label(batch.pool),
+        purpose: match batch.purpose {
+            BatchPurpose::Ordinary => "ordinary",
+            BatchPurpose::MainRedFix => "main_red_fix",
+            BatchPurpose::Survivor => "bisect",
+            BatchPurpose::RecoveryProbe => "probe",
+        },
+        state,
+        base_sha: batch.base_sha.clone(),
+        candidate_sha: batch.candidate_sha.clone(),
+        started_at_ms,
+        members: members(db, project, &batch.id).await?,
+        lanes: lanes(db, project, batch).await?,
+    })
+}
+
+async fn repair(
+    db: &LocalDb,
+    project: &str,
+    entry: &QueueEntry,
+) -> DbResult<(Option<String>, Option<String>)> {
+    let row = db
+        .query_opt(
+            "SELECT f.state, i.number, x.seq, j.uri_segment
+           FROM merge_queue_fixes f
+           LEFT JOIN issues i ON i.id = f.issue_id
+           LEFT JOIN executions x ON x.id = f.execution_id AND x.issue_id = f.issue_id
+           LEFT JOIN jobs j ON j.execution_id = x.id AND j.parent_job_id IS NULL AND j.branch = ?2
+          WHERE f.entry_id = ?1 ORDER BY j.created_at, j.rowid LIMIT 1",
+            (entry.id.clone(), entry.branch.clone()),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.opt_i64(1)?,
+                    row.opt_i64(2)?,
+                    row.opt_text(3)?,
+                ))
+            },
+        )
+        .await?;
+    Ok(match row {
+        Some((state, Some(number), Some(seq), Some(segment))) => (
+            Some(cairn_uri::build_node_uri(
+                project,
+                number as i32,
+                seq as i32,
+                &segment,
+            )),
+            Some(state),
+        ),
+        Some((state, ..)) => (None, Some(state)),
+        None => (None, None),
+    })
+}
+
+async fn outcomes(db: &LocalDb, project: &str, project_id: &str) -> DbResult<Vec<Outcome>> {
+    let mut result = Vec::new();
+    for event in store::recent_terminal_events(db, project_id).await? {
+        let (batch_id, members, (repair_node_uri, repair_state)) = if event.is_batch {
+            let members = members(db, project, &event.subject_id).await?;
+            (Some(event.subject_id), members, (None, None))
+        } else if let Some(entry) = store::get_entry(db, &event.subject_id).await? {
+            (
+                event.batch_id,
+                vec![member(db, project, &entry).await?],
+                repair(db, project, &entry).await?,
+            )
+        } else {
+            (event.batch_id, Vec::new(), (None, None))
+        };
+        result.push(Outcome {
+            timestamp_ms: event.at_ms,
+            outcome: event.outcome,
+            reason: event.reason,
+            batch_id,
+            members,
+            repair_node_uri,
+            repair_state,
+        });
+    }
+    Ok(result)
+}
+
+async fn main_incidents(db: &LocalDb, project: &str, project_id: &str) -> DbResult<Vec<Incident>> {
+    let project = project.to_owned();
+    db.query_all(
+        concat!(
+            "SELECT i.number, m.signature, i.title, m.created_at
+               FROM main_incidents m JOIN issues i ON i.id = m.issue_id AND +i.project_id = m.project_id
+              WHERE m.project_id = ?1 AND i.closed_at IS NULL AND i.merged_at IS NULL
+                AND i.done_at IS NULL AND i.status NOT IN (",
+            cairn_db::resolved_issue_statuses_sql!(),
+            ") ORDER BY m.created_at, m.fingerprint, m.generation",
+        ),
+        (project_id.to_owned(),),
+        move |row| Ok(Incident {
+            reference: cairn_uri::build_issue_uri(&project, row.i64(0)? as i32),
+            signature: serde_json::Value::String(row.text(1)?),
+            reason: row.text(2)?,
+            opened_at_ms: row.i64(3)? * 1_000,
+        }),
+    ).await
+}
+
+fn classify_wait(
+    wait: Option<EntryWait>,
+    wait_base: Option<&str>,
+    main_tip: Option<&str>,
+    behind_batch: bool,
+) -> Wait {
+    match wait {
+        Some(EntryWait::AwaitingPlacement) => Wait::AwaitingPlacement,
+        Some(EntryWait::AwaitingPlatform) => Wait::AwaitingPlatform,
+        Some(EntryWait::BaseRed) if main_tip.is_some() && wait_base == main_tip => {
+            Wait::IncidentPaused
+        }
+        Some(EntryWait::IdentifierRules) if behind_batch => Wait::BehindBatch,
+        _ => Wait::None,
+    }
+}
+
+fn wait_warns(state: Wait, wait: Option<EntryWait>) -> bool {
+    match state {
+        Wait::AwaitingPlatform | Wait::IncidentPaused => true,
+        Wait::None => matches!(
+            wait,
+            Some(EntryWait::PolicyBlocked | EntryWait::Infrastructure)
+        ),
+        Wait::AwaitingPlacement | Wait::BehindBatch => false,
+    }
+}
+
+fn classify_attention(action_required: bool, warning: bool, work: bool) -> Attention {
+    if action_required {
+        Attention::ActionRequired
+    } else if warning {
+        Attention::Warning
+    } else if work {
+        Attention::Running
+    } else {
+        Attention::Idle
+    }
+}
+
+async fn snapshot(
+    db: &LocalDb,
+    project: &str,
+    project_id: &str,
+    main_tip: Option<String>,
+    enabled: bool,
+) -> DbResult<Snapshot> {
+    let rows = store::live_batches(db, project_id).await?;
+    let mut active_batches = Vec::new();
+    for row in &rows {
+        active_batches.push(batch(db, project, row).await?);
+    }
+    let incidents = main_incidents(db, project, project_id).await?;
+    let mut recovery_incidents = Vec::new();
+    let mut breaker = None;
+    for row in store::active_incidents(db, project_id).await? {
+        let escalated = row.state == store::IncidentState::Escalated;
+        if escalated {
+            breaker = Some(Breaker {
+                status: "escalated",
+                incident_ref: row.id.clone(),
+                escalated_at_ms: row.escalated_at_ms,
+            });
+        }
+        recovery_incidents.push(Incident {
+            reference: row.id,
+            signature: serde_json::from_str(&row.signature_json)
+                .unwrap_or(serde_json::Value::String(row.signature_json)),
+            reason: if escalated {
+                "Recovery requires operator attention"
+            } else {
+                "Batch recovery is open"
+            }
+            .into(),
+            opened_at_ms: row.opened_at_ms,
+        });
+    }
+
+    let busy_identifier_rules = rows
+        .iter()
+        .filter_map(|row| serde_json::from_str::<SealedCandidate>(row.sealed_json.as_deref()?).ok())
+        .flat_map(|sealed| sealed.scope.identifier_rules)
+        .collect();
+    let mut queued_entries = Vec::new();
+    let mut blocked_count = 0;
+    for entry in store::active_entries(db, project_id).await? {
+        if entry.state != EntryState::Queued {
+            continue;
+        }
+        let scope: Option<CandidateScope> = entry
+            .scope_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let pool = scope.as_ref().and_then(|s| s.pool).unwrap_or(Pool::H);
+        let behind_batch = scope
+            .as_ref()
+            .is_some_and(|scope| !scope.identifier_rules.is_disjoint(&busy_identifier_rules));
+        let wait_state = classify_wait(
+            entry.wait,
+            entry.wait_base_sha.as_deref(),
+            main_tip.as_deref(),
+            behind_batch,
+        );
+        blocked_count += usize::from(wait_warns(wait_state, entry.wait));
+        queued_entries.push(Queued {
+            member: member(db, project, &entry).await?,
+            pool: pool_label(pool),
+            risk_tier: entry.risk_tier.as_str(),
+            required_platforms: scope.map(|s| {
+                s.lanes
+                    .into_iter()
+                    .filter_map(|l| l.platform)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            }),
+            checked_in_at_ms: entry.checked_in_at_ms,
+            wait_state,
+            wait_reason: entry.wait.map(EntryWait::as_str),
+            wait_since_ms: entry.wait_since_ms,
+            incident_ref: entry.incident_ref,
+        });
+    }
+    let action_required = db.query_opt(
+        "SELECT 1 FROM merge_queue_fixes f JOIN issues i ON i.id = f.issue_id AND i.project_id = f.project_id
+         WHERE f.project_id = ?1 AND f.state = 'escalated' AND i.closed_at IS NULL
+           AND i.merged_at IS NULL AND i.done_at IS NULL LIMIT 1",
+        (project_id.to_owned(),), |row| row.i64(0),
+    ).await?.is_some();
+    let attention_state = classify_attention(
+        breaker.is_some() || action_required,
+        !incidents.is_empty() || !recovery_incidents.is_empty() || blocked_count > 0,
+        !active_batches.is_empty() || !queued_entries.is_empty(),
+    );
+    Ok(Snapshot {
+        enabled,
+        main_tip,
+        incidents,
+        recovery_incidents,
+        breaker,
+        active_batch_count: active_batches.len(),
+        queued_count: queued_entries.len(),
+        blocked_count,
+        attention_state,
+        active_batches,
+        queued_entries,
+        recent_outcomes: outcomes(db, project, project_id).await?,
+    })
+}
+
+fn member_label(member: &Member) -> String {
+    let issue = match (&member.issue_uri, member.issue_number) {
+        (Some(uri), Some(n)) => format!("[#{n}]({uri})"),
+        _ => member.entry_id.clone(),
+    };
+    let title = member
+        .issue_title
+        .as_deref()
+        .map(|title| format!(" {}", title.replace('\n', " ")))
+        .unwrap_or_default();
+    let pr = match (member.pr_number, &member.pr_url) {
+        (Some(n), Some(url)) => format!(" ([PR #{n}]({url}))"),
+        (Some(n), None) => format!(" (PR #{n})"),
+        _ => String::new(),
+    };
+    format!(
+        "{issue}{title}{pr} — {} @ {}",
+        member.branch, member.head_sha
+    )
+}
+
+fn render(snapshot: &Snapshot) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("# Merge queue\n\nOpt-in: {}. Main tip: {}.\n\n{} active batches, {} queued entries, {} blocked.\n",
+        if snapshot.enabled { "enabled" } else { "disabled" },
+        snapshot.main_tip.as_deref().unwrap_or("unavailable"),
+        snapshot.active_batch_count, snapshot.queued_count, snapshot.blocked_count);
+    if !snapshot.incidents.is_empty() || !snapshot.recovery_incidents.is_empty() {
+        out.push_str("\n## Incidents\n\n");
+        for incident in snapshot
+            .incidents
+            .iter()
+            .chain(&snapshot.recovery_incidents)
+        {
+            let link = if incident.reference.starts_with("cairn://") {
+                format!("[Incident issue]({})", incident.reference)
+            } else {
+                incident.reference.clone()
+            };
+            let _ = writeln!(
+                out,
+                "- {link}: {} ({}).",
+                incident.reason, incident.signature
+            );
+        }
+    }
+    out.push_str("\n## Active batches\n\n");
+    if snapshot.active_batches.is_empty() {
+        out.push_str("None.\n");
+    }
+    for batch in &snapshot.active_batches {
+        let _ = writeln!(
+            out,
+            "### Pool {} · {} · {}\n\nBatch {} on {}{}\n",
+            batch.pool,
+            batch.purpose,
+            batch.state,
+            batch.id,
+            batch.base_sha,
+            batch
+                .candidate_sha
+                .as_deref()
+                .map(|sha| format!(", candidate {sha}"))
+                .unwrap_or_default()
+        );
+        for member in &batch.members {
+            let _ = writeln!(out, "- {}", member_label(member));
+        }
+        for lane in &batch.lanes {
+            let _ = write!(
+                out,
+                "- [{}]({}): {}",
+                lane.suite, lane.request_uri, lane.state
+            );
+            if let Some(platform) = &lane.platform {
+                let _ = write!(out, " on {platform}");
+            }
+            if let Some(executor) = &lane.executor {
+                let _ = write!(out, " · {executor}");
+            }
+            if let Some(wait) = lane.wait_summary.as_ref().or(lane.diagnostic.as_ref()) {
+                let _ = write!(out, " · {wait}");
+            }
+            if let Some(uri) = &lane.observation_uri {
+                let _ = write!(out, " · [observation]({uri})");
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str("\n## Queued entries (oldest first)\n\n");
+    if snapshot.queued_entries.is_empty() {
+        out.push_str("None.\n");
+    }
+    for entry in &snapshot.queued_entries {
+        let wait = if entry.wait_state == Wait::None {
+            entry.wait_reason.unwrap_or("no recorded wait")
+        } else {
+            entry.wait_state.label()
+        };
+        let _ = writeln!(
+            out,
+            "- {} · Pool {} · {wait}",
+            member_label(&entry.member),
+            entry.pool
+        );
+    }
+    out.push_str("\n## Recent outcomes\n\n");
+    if snapshot.recent_outcomes.is_empty() {
+        out.push_str("None.\n");
+    }
+    for event in &snapshot.recent_outcomes {
+        let at = chrono::DateTime::from_timestamp_millis(event.timestamp_ms)
+            .map(|at| at.to_rfc3339())
+            .unwrap_or_else(|| event.timestamp_ms.to_string());
+        let _ = write!(out, "- {at}: {}", event.outcome);
+        if let Some(reason) = &event.reason {
+            let _ = write!(out, " · {reason}");
+        }
+        if let Some(batch_id) = &event.batch_id {
+            let _ = write!(out, " · batch {batch_id}");
+        }
+        if let Some(uri) = &event.repair_node_uri {
+            let _ = write!(out, " · [queue fix]({uri})");
+        }
+        if let Some(state) = &event.repair_state {
+            let _ = write!(out, " · repair {state}");
+        }
+        out.push('\n');
+        for member in &event.members {
+            let _ = writeln!(out, "  - {}", member_label(member));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queue_projection_links_use_numbered_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("queue.db"))
+            .await
+            .unwrap();
+        db.execute_script(r#"
+            INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+            INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+                VALUES('p','w','P','proj','',1,1);
+            INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+                VALUES('i','p',7,'Queued change','active','active','none',1,1);
+            INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+                VALUES('x','queue-fix','i','p','complete',1,2);
+            INSERT INTO jobs(id,execution_id,issue_id,project_id,status,uri_segment,node_name,branch,created_at,updated_at)
+                VALUES('j','x','i','p','complete','builder','builder','topic',1,1);
+        "#).await.unwrap();
+        let new_entry = |issue: &str, at| store::NewEntry {
+            project_id: "p".into(),
+            issue_id: issue.into(),
+            branch: "topic".into(),
+            head_sha: format!("head-{at}"),
+            authorization_ref: format!("auth-{at}"),
+            priority: store::EntryPriority::Ordinary,
+            risk_tier: store::RiskTier::Ordinary,
+            risk_reason: None,
+            scope_json: None,
+            reentry_of: None,
+            fix_round: 0,
+            publication_id: None,
+            execution_id: None,
+            node_id: None,
+            submission_id: None,
+            precondition: None,
+            now_ms: at,
+        };
+        let store::CheckIn::Inserted(ejected) =
+            store::check_in(&db, &new_entry("i", 1)).await.unwrap()
+        else {
+            panic!("expected check-in")
+        };
+        db.execute(
+            "INSERT INTO merge_queue_events(project_id,subject_kind,subject_id,from_state,to_state,reason,at_ms)
+               VALUES('p','entry',?1,'queued','ejected','merge_conflict',2)",
+            (ejected.clone(),),
+        ).await.unwrap();
+        db.execute(
+            "UPDATE merge_queue_entries SET state='ejected' WHERE id=?1",
+            (ejected.clone(),),
+        )
+        .await
+        .unwrap();
+        db.execute("INSERT INTO merge_queue_fixes(entry_id,project_id,issue_id,ejection,landed_sha,original_head,
+                           diagnostics,fix_round,execution_id,opened_at_ms,deadline_ms,state)
+                       VALUES(?1,'p','i','merge_conflict','base','head-1','conflict',1,'x',2,100,'open')",
+            (ejected.clone(),)).await.unwrap();
+        let store::CheckIn::Inserted(active) =
+            store::check_in(&db, &new_entry("i", 3)).await.unwrap()
+        else {
+            panic!("expected check-in")
+        };
+        let store::BatchAssembly::Created(batch_id) = store::create_batch(
+            &db,
+            &store::NewBatch {
+                project_id: "p".into(),
+                pool: Pool::H,
+                purpose: BatchPurpose::Ordinary,
+                parent_batch_id: None,
+                incident_ref: None,
+                base_sha: "base".into(),
+                entry_ids: vec![active],
+                now_ms: 4,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected batch")
+        };
+        db.execute(OBSERVATION, ()).await.unwrap();
+        db.execute(
+            "INSERT INTO check_requests(id,project_id,suite,consumer,requester_ref,priority,state,accepted_at_ms,
+              state_since_ms,updated_ms,number,merge_queue_batch_id,merge_queue_lane,observation_id)
+              VALUES('request','p','test','merge_queue','queue','interactive','recorded',4,5,5,23,?1,'test@linux','ledger-id')",
+            (batch_id.clone(),),
+        ).await.unwrap();
+        let mut live = store::get_batch(&db, &batch_id).await.unwrap().unwrap();
+        for (purpose, state, wait, purpose_label, state_label) in [
+            (
+                BatchPurpose::Ordinary,
+                BatchState::Queued,
+                None,
+                "ordinary",
+                "queued",
+            ),
+            (
+                BatchPurpose::MainRedFix,
+                BatchState::Running,
+                Some(BatchWait::Publishing),
+                "main_red_fix",
+                "publishing",
+            ),
+            (
+                BatchPurpose::Survivor,
+                BatchState::Running,
+                None,
+                "bisect",
+                "running",
+            ),
+            (
+                BatchPurpose::RecoveryProbe,
+                BatchState::VerifyingSurvivors,
+                None,
+                "probe",
+                "running",
+            ),
+        ] {
+            live.purpose = purpose;
+            live.state = state;
+            live.wait = wait;
+            let projected = batch(&db, "proj", &live).await.unwrap();
+            assert_eq!(projected.purpose, purpose_label);
+            assert_eq!(projected.state, state_label);
+        }
+        db.execute(
+            "UPDATE merge_queue_entries SET wait='awaiting_platform' WHERE owner_batch_id=?1",
+            (batch_id.clone(),),
+        )
+        .await
+        .unwrap();
+        let snapshot = snapshot(&db, "proj", "p", Some("base".into()), true)
+            .await
+            .unwrap();
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(value["activeBatchCount"], 1);
+        assert_eq!(value["queuedCount"], 0);
+        assert_eq!(value["blockedCount"], 0);
+        assert_eq!(value["attentionState"], "running");
+        assert_eq!(value["activeBatches"][0]["lanes"][0]["platform"], "linux");
+        assert_eq!(value["recentOutcomes"][0]["reason"], "merge_conflict");
+        assert_eq!(value["recentOutcomes"][0]["repairState"], "open");
+
+        fn links(value: &serde_json::Value, found: &mut Vec<String>) {
+            match value {
+                serde_json::Value::String(s) if s.starts_with("cairn://") => found.push(s.clone()),
+                serde_json::Value::Array(rows) => rows.iter().for_each(|row| links(row, found)),
+                serde_json::Value::Object(row) => {
+                    row.values().for_each(|value| links(value, found))
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        links(&value, &mut found);
+        found.sort_unstable();
+        found.dedup();
+        assert_eq!(
+            found,
+            [
+                "cairn://p/proj/7",
+                "cairn://p/proj/7/2/builder",
+                "cairn://p/proj/check-observations/57",
+                "cairn://p/proj/check-requests/23",
+            ]
+        );
+        let markdown = render(&snapshot);
+        for uri in found {
+            assert_eq!(cairn_uri::parse_uri(&uri).unwrap().to_uri(), uri);
+            assert!(markdown.contains(&uri), "{uri} missing in Markdown");
+        }
+
+        for timestamp in 7..=20 {
+            db.execute(
+                "INSERT INTO merge_queue_events(project_id,subject_kind,subject_id,from_state,to_state,reason,at_ms)
+                   VALUES('p','entry',?1,'queued','withdrawn','filer_requested',?2)",
+                (ejected.clone(), timestamp),
+            ).await.unwrap();
+        }
+        db.execute(
+            "INSERT INTO merge_queue_events(project_id,subject_kind,subject_id,from_state,to_state,reason,at_ms)
+               VALUES('p','batch',?1,'running','aborted','stale',20)",
+            (batch_id.clone(),),
+        ).await.unwrap();
+        let history = outcomes(&db, "proj", "p").await.unwrap();
+        assert_eq!(history.len(), 12);
+        assert_eq!(history[0].outcome, "aborted");
+        assert_eq!(history[0].reason.as_deref(), Some("stale"));
+        assert_eq!(history[0].members[0].issue_number, Some(7));
+        assert_eq!(history[1].outcome, "withdrawn");
+        assert_eq!(history[1].timestamp_ms, 20);
+        assert_eq!(history[11].timestamp_ms, 10);
+    }
+
+    #[test]
+    fn queue_wait_and_indicator_match_the_display_contract() {
+        use EntryWait::*;
+        for (wait, wait_base, tip, behind, expected, warns) in [
+            (
+                AwaitingPlacement,
+                Some("main"),
+                Some("main"),
+                true,
+                Wait::AwaitingPlacement,
+                false,
+            ),
+            (
+                AwaitingPlatform,
+                Some("main"),
+                Some("main"),
+                true,
+                Wait::AwaitingPlatform,
+                true,
+            ),
+            (
+                BaseRed,
+                Some("main"),
+                Some("main"),
+                true,
+                Wait::IncidentPaused,
+                true,
+            ),
+            (BaseRed, Some("old"), Some("main"), true, Wait::None, false),
+            (BaseRed, None, None, false, Wait::None, false),
+            (
+                IdentifierRules,
+                None,
+                Some("main"),
+                true,
+                Wait::BehindBatch,
+                false,
+            ),
+            (
+                IdentifierRules,
+                None,
+                Some("main"),
+                false,
+                Wait::None,
+                false,
+            ),
+            (Coalescing, None, Some("main"), true, Wait::None, false),
+            (PolicyBlocked, None, Some("main"), true, Wait::None, true),
+            (Infrastructure, None, Some("main"), true, Wait::None, true),
+        ] {
+            let actual = classify_wait(Some(wait), wait_base, tip, behind);
+            assert_eq!(actual, expected, "{wait:?}");
+            assert_eq!(wait_warns(actual, Some(wait)), warns, "{wait:?}");
+        }
+        for (action, warning, work, expected) in [
+            (true, true, true, "attention"),
+            (true, false, false, "attention"),
+            (false, true, true, "warning"),
+            (false, true, false, "warning"),
+            (false, false, true, "running"),
+            (false, false, false, "idle"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(classify_attention(action, warning, work)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    const OBSERVATION: &str = "INSERT INTO check_result_observations
+        (id, project_id, commit_sha, tree_hash, check_name, input_hash, environment_fingerprint,
+         exit_code, verdict, complete, reusable, parser_version, result_schema_version, ran_at,
+         duration_ms, cadence, output_tail, number)
+        VALUES ('ledger-id', 'p', 'candidate', 'tree', 'test', 'input', 'env', 0, 'passed',
+                1, 1, 1, 1, 5, 1, 'manual', 'ok', 57)";
+}

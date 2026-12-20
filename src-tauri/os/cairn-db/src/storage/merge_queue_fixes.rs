@@ -188,6 +188,7 @@ pub async fn open_conn(conn: &TrackedConnection, new: &NewFix) -> DbResult<Opene
             new.entry_id
         ))
     })?;
+    super::merge_queue::announce_changed(conn, &new.project_id);
     Ok(Opened::Inserted(inserted))
 }
 
@@ -303,7 +304,8 @@ pub async fn unnotified_escalations(db: &LocalDb) -> DbResult<Vec<QueueFix>> {
 
 /// Record that the filer was told of `entry_id`'s escalation. Once only.
 pub async fn mark_notified(db: &LocalDb, entry_id: &str, now_ms: i64) -> DbResult<()> {
-    db.execute(
+    super::merge_queue::write_project_change(
+        db,
         "UPDATE merge_queue_fixes SET notified_at_ms = ?2 \
          WHERE entry_id = ?1 AND notified_at_ms IS NULL",
         vec![text(entry_id), Value::Integer(now_ms)],
@@ -345,7 +347,11 @@ pub async fn settle_conn(
     if changed == 0 {
         return Ok(None);
     }
-    get_conn(conn, entry_id).await
+    let settled = get_conn(conn, entry_id).await?;
+    if let Some(fix) = &settled {
+        super::merge_queue::announce_changed(conn, &fix.project_id);
+    }
+    Ok(settled)
 }
 
 pub async fn settle(

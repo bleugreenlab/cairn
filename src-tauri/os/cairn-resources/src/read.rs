@@ -1383,6 +1383,7 @@ pub async fn produce_cairn_resource(
             | CairnResource::TaskArtifact { .. }
             | CairnResource::NodePage { .. }
             | CairnResource::ThreadService { .. }
+            | CairnResource::MergeQueue { .. }
             | CairnResource::ProjectCheckRequest { .. }
             | CairnResource::ProjectRequest { .. }
             | CairnResource::Request { .. }
@@ -3129,6 +3130,16 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
+        }).await?,
+        CairnResource::MergeQueue { project } => off_frame(|| async move {
+            if let Some(param) = params.iter().find(|param| param.key != "format") {
+                return Err(format!("Unsupported merge queue query parameter: {}", param.key));
+            }
+            match find_query_value(&params, "format") {
+                None => crate::merge_queue::read(orch, &project, false).await,
+                Some("json") => crate::merge_queue::read(orch, &project, true).await,
+                Some(other) => Err(format!("Unsupported merge queue format `{other}`: expected format=json")),
+            }
         }).await?,
         CairnResource::ProjectCheckRequest { project, id } => off_frame(|| async move {
             match params.iter().find(|param| param.key != "format") {

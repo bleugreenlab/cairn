@@ -142,6 +142,7 @@ impl CairnResource {
             | ProjectActions { project, .. }
             | ProjectAction { project, .. }
             | ProjectSettings { project, .. }
+            | MergeQueue { project, .. }
             | ProjectBrowserNetworkRequest { project, .. }
             | NodeBrowserNetworkRequest { project, .. }
             | TaskBrowserNetworkRequest { project, .. } => Some(project.as_str()),
@@ -158,7 +159,7 @@ impl CairnResource {
                 | OutputOwner::NodeBatchItem { project, .. }
                 | OutputOwner::TaskBatchItem { project, .. } => Some(project),
             },
-            Self::ProjectSettings { project } => Some(project),
+            Self::ProjectSettings { project } | Self::MergeQueue { project } => Some(project),
             Self::Settings | Self::SettingsSection { .. } | Self::Projects => None,
             Self::Project { project }
             | Self::ProjectImage { project, .. }
@@ -428,7 +429,8 @@ impl CairnResource {
             Self::Settings
             | Self::SettingsSection { .. }
             | Self::Projects
-            | Self::ProjectSettings { .. } => None,
+            | Self::ProjectSettings { .. }
+            | Self::MergeQueue { .. } => None,
             Self::Issue { number, .. }
             | Self::Node { number, .. }
             | Self::NodeChat { number, .. }

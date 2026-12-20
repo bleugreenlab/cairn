@@ -1274,8 +1274,8 @@ pub(super) async fn record_request_resolution(
     } else {
         String::new()
     };
-    let updated = db
-        .execute(
+    let updated = cairn_db::storage::merge_queue::write_check_request_change(
+            db,
             format!(
                 "UPDATE check_requests SET context_json=?1,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition='fresh',
                     reuse_environment_hash=?9,seat=COALESCE(?10,seat),seat_reason=COALESCE(?11,seat_reason),
@@ -1709,12 +1709,12 @@ async fn recorded_whole_suite_green_at_tree(
 }
 
 async fn note_recorded_disposition(db: &LocalDb, handle: &str, project_id: &str) {
-    if let Err(error) = db
-        .execute(
-            "UPDATE check_requests SET disposition=?3 WHERE project_id=?1 AND id=?2",
-            cairn_db::turso::params![project_id, handle, RECORDED_DISPOSITION],
-        )
-        .await
+    if let Err(error) = cairn_db::storage::merge_queue::write_check_request_change(
+        db,
+        "UPDATE check_requests SET disposition=?3 WHERE project_id=?1 AND id=?2",
+        cairn_db::turso::params![project_id, handle, RECORDED_DISPOSITION],
+    )
+    .await
     {
         log::warn!(
             "check request {handle} was answered from the ledger but could not say so: {error}"

@@ -258,6 +258,7 @@ pub enum ResourceKind {
     SettingsSection,
     Projects,
     ProjectSettings,
+    MergeQueue,
 }
 
 impl ResourceKind {
@@ -520,6 +521,7 @@ impl ResourceKind {
         ResourceKind::SettingsSection,
         ResourceKind::Projects,
         ResourceKind::ProjectSettings,
+        ResourceKind::MergeQueue,
     ];
 
     pub fn slug(self) -> String {

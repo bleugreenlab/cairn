@@ -287,6 +287,7 @@ pub fn lookup(kind: K) -> Lookup {
         K::InferenceTemplate => {
             Lookup::Computed("the pinned inference templates, held in memory by id")
         }
+        K::MergeQueue => Lookup::Computed("the live queue snapshot for a project"),
         K::ProjectRequest => Lookup::Computed(
             "a request's lifecycle gathered by its correlation id across the project, local and checks stores; each store is probed by its own key",
         ),
