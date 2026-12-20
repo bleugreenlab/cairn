@@ -18,6 +18,7 @@ struct Snapshot {
     incidents: Vec<Incident>,
     recovery_incidents: Vec<Incident>,
     breaker: Option<Breaker>,
+    escalated_issues: Vec<String>,
     active_batch_count: usize,
     queued_count: usize,
     blocked_count: usize,
@@ -508,14 +509,21 @@ async fn snapshot(
             incident_ref: entry.incident_ref,
         });
     }
-    let action_required = db.query_opt(
-        "SELECT 1 FROM merge_queue_fixes f JOIN issues i ON i.id = f.issue_id AND i.project_id = f.project_id
-         WHERE f.project_id = ?1 AND f.state = 'escalated' AND i.closed_at IS NULL
-           AND i.merged_at IS NULL AND i.done_at IS NULL LIMIT 1",
-        (project_id.to_owned(),), |row| row.i64(0),
-    ).await?.is_some();
+    let escalated_issues = db
+        .query_all(
+            "SELECT DISTINCT i.number FROM merge_queue_fixes f
+             JOIN issues i ON i.id = f.issue_id AND i.project_id = f.project_id
+             WHERE f.project_id = ?1 AND f.state = 'escalated' AND i.closed_at IS NULL
+               AND i.merged_at IS NULL AND i.done_at IS NULL ORDER BY i.number",
+            (project_id.to_owned(),),
+            |row| row.i64(0),
+        )
+        .await?
+        .into_iter()
+        .map(|number| cairn_uri::build_issue_uri(project, number as i32))
+        .collect::<Vec<_>>();
     let attention_state = classify_attention(
-        breaker.is_some() || action_required,
+        breaker.is_some() || !escalated_issues.is_empty(),
         !incidents.is_empty() || !recovery_incidents.is_empty() || blocked_count > 0,
         !active_batches.is_empty() || !queued_entries.is_empty(),
     );
@@ -525,6 +533,7 @@ async fn snapshot(
         incidents,
         recovery_incidents,
         breaker,
+        escalated_issues,
         active_batch_count: active_batches.len(),
         queued_count: queued_entries.len(),
         blocked_count,
@@ -579,6 +588,12 @@ fn render(snapshot: &Snapshot) -> String {
                 "- {link}: {} ({}).",
                 incident.reason, incident.signature
             );
+        }
+    }
+    if !snapshot.escalated_issues.is_empty() {
+        out.push_str("\n## Escalated queue fixes\n\n");
+        for issue in &snapshot.escalated_issues {
+            let _ = writeln!(out, "- [Issue]({issue})");
         }
     }
     out.push_str("\n## Active batches\n\n");
@@ -845,6 +860,12 @@ mod tests {
             assert!(markdown.contains(&uri), "{uri} missing in Markdown");
         }
 
+        db.execute(
+            "UPDATE merge_queue_fixes SET state='escalated' WHERE entry_id=?1",
+            (ejected.clone(),),
+        )
+        .await
+        .unwrap();
         for timestamp in 7..=20 {
             db.execute(
                 "INSERT INTO merge_queue_events(project_id,subject_kind,subject_id,from_state,to_state,reason,at_ms)
@@ -852,6 +873,14 @@ mod tests {
                 (ejected.clone(), timestamp),
             ).await.unwrap();
         }
+        let escalated = super::snapshot(&db, "proj", "p", Some("base".into()), true)
+            .await
+            .unwrap();
+        assert_eq!(escalated.escalated_issues, ["cairn://p/proj/7"]);
+        assert!(matches!(
+            escalated.attention_state,
+            Attention::ActionRequired
+        ));
         db.execute(
             "INSERT INTO merge_queue_events(project_id,subject_kind,subject_id,from_state,to_state,reason,at_ms)
                VALUES('p','batch',?1,'running','aborted','stale',20)",
