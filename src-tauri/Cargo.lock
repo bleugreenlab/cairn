@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-analytics"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-common",
  "cairn-db",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-attention"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "cairn-common",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-build-id"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-checkenv",
  "serde_json",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-cell"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "globset",
  "serde",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-cfg-gates"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "regex",
  "serde",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-channels"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "cairn-common",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-checkenv"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-common",
  "sha2 0.10.9",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-cmd"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-codec"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-common",
  "gix-features",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-common"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-config"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-common",
  "cairn-domain",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-core"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-core-base"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-credentials"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "base64 0.22.1",
  "cairn-common",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-db"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1370,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-domain"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-cell",
  "cairn-common",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-export-project"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-build-id",
  "cairn-core-base",
@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-fleet"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1430,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-image-wire"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "base64 0.22.1",
  "cairn-tls",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-inference"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-common",
  "cairn-models-types",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-llm-wire"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "base64 0.22.1",
  "cairn-tls",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-mcp"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-mcp-server"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-models"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "base64 0.22.1",
  "cairn-common",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-models-types"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-object-serve"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "axum",
  "cairn-codec",
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-packs"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-platform"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-common",
  "cairn-sandbox",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-pr"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-procmem"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "libc",
  "tracing",
@@ -1693,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-resources"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-sandbox"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-common",
  "chrono",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-secret-store"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "base64 0.22.1",
  "cairn-common",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-session"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-analytics",
  "cairn-attention",
@@ -1825,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-speech-wire"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "base64 0.22.1",
  "cairn-tls",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-storage"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -1869,7 +1869,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-symbols"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "ast-grep-core",
  "ast-grep-language",
@@ -1887,7 +1887,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-tls"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "log",
  "reqwest 0.12.28",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-tokenize"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -1908,7 +1908,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-toks"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-models",
  "serde",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-vcs"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-common",
  "cairn-platform",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-web"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "cairn-tls",
  "chrono",
@@ -1979,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-workflow"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "async-trait",
  "cairn-attention",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-workspace-hack"
-version = "0.14.7"
+version = "0.14.8"
 dependencies = [
  "aho-corasick",
  "arrayvec",
