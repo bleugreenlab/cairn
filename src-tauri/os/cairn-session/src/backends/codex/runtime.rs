@@ -70,6 +70,13 @@ pub trait CodexHost: Send + Sync {
         now: i64,
     ) -> Result<(), String>;
     fn capacity_failure(&self, owner: Option<&ProcessTurnOwner>) -> bool;
+    fn provider_refusal(
+        &self,
+        _owner: Option<&ProcessTurnOwner>,
+        _refusal: &cairn_models::wire::ProviderRefusal,
+    ) -> bool {
+        false
+    }
     fn complete(&self, completion: SessionTurnCompletion, context: CodexTurnContext);
 
     fn reader_closed(&self);
@@ -140,10 +147,10 @@ use cairn_models::interface::session::InterruptCause;
 use cairn_models::usage::codex_rate_limits::codex_rate_limit_snapshot_from_value;
 use cairn_models::wire::claude_stream::Usage;
 use cairn_models::wire::codex_app_server::{
-    context_usage, extract_command_execution, is_selected_model_capacity_error,
-    normalize_capacity_error, notification_turn_id, summarize_command_result,
-    summarize_file_change_result, summarize_mcp_tool_call, CodexErrorInfo,
-    CodexTurnUsageAccumulator, Notification, ProviderTurnStatus,
+    classify_codex_refusal, context_usage, extract_command_execution,
+    is_selected_model_capacity_error, normalize_capacity_error, notification_turn_id,
+    summarize_command_result, summarize_file_change_result, summarize_mcp_tool_call,
+    CodexErrorInfo, CodexTurnUsageAccumulator, Notification, ProviderTurnStatus,
 };
 use serde_json::Value;
 use std::borrow::Cow;
@@ -2239,6 +2246,7 @@ impl CodexRuntime {
                     turn_id,
                     status,
                     error_info,
+                    error_message,
                 } => {
                     let typed_overload = turn_id.is_some()
                         && status.is_failed()
@@ -2358,9 +2366,22 @@ impl CodexRuntime {
                             && status.is_failed()
                             && !typed_overload
                             && !state.terminalized
-                            && state.capacity_message.is_some()
                         {
-                            state.terminalized = host.host.capacity_failure(owner.as_ref());
+                            if state.capacity_message.is_some() {
+                                state.terminalized = host.host.capacity_failure(owner.as_ref());
+                            } else if let Some(refusal) =
+                                classify_codex_refusal(error_info, error_message)
+                            {
+                                finalize_streaming(
+                                    host,
+                                    &run_db,
+                                    emitter,
+                                    &mut streaming_state,
+                                    session_id.as_deref(),
+                                );
+                                state.terminalized =
+                                    host.host.provider_refusal(owner.as_ref(), &refusal);
+                            }
                         }
                         if state.terminalized {
                             TurnFailureDisposition::AlreadyHandled
@@ -2738,6 +2759,42 @@ impl CodexRuntime {
                                     state.capacity_message =
                                         Some(normalize_capacity_error(message));
                                     state.terminalized = true;
+                                }
+                                if ephemeral {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(refusal) = classify_codex_refusal(error_info, Some(message)) {
+                            finalize_streaming(
+                                host,
+                                &run_db,
+                                emitter,
+                                &mut streaming_state,
+                                session_id.as_deref(),
+                            );
+                            if host.host.provider_refusal(owner.as_ref(), &refusal) {
+                                host.host.complete(
+                                    codex_turn_completion(
+                                        ProviderTurnStatus::Other("error"),
+                                        usage_accumulator.take_turn_usage(),
+                                        ephemeral,
+                                        ProviderInterruption::default(),
+                                    ),
+                                    CodexTurnContext {
+                                        accounting_only: false,
+                                        owner,
+                                        process_identity: registration.clone(),
+                                        failure_disposition: TurnFailureDisposition::AlreadyHandled,
+                                        fatal_cause: None,
+                                    },
+                                );
+                                if let Some(turn_id) = error_provider_turn_id {
+                                    provider_turn_failures
+                                        .entry(turn_id)
+                                        .or_default()
+                                        .terminalized = true;
                                 }
                                 if ephemeral {
                                     break;

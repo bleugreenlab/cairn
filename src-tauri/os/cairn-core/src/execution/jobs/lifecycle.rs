@@ -152,6 +152,8 @@ const UNCONFIRMED_FIRST_LAUNCH_BOUNDARY_REASON: &str = "unconfirmed_first_launch
 
 const SESSION_UNRESOLVABLE_BOUNDARY_REASON: &str = "session_unresolvable";
 
+const PROVIDER_REFUSAL_BOUNDARY_REASON: &str = "provider_refusal";
+
 const CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON: &str = "transcript_missing";
 
 impl SessionBoundary {
@@ -2810,6 +2812,30 @@ fn validate_preclaimed_successor(
     Ok(())
 }
 
+pub(crate) fn continue_provider_refusal_failover(
+    orch: &Orchestrator,
+    job_id: &str,
+    retry_turn_id: &str,
+    continuation_note: &str,
+) -> Result<Run, String> {
+    continue_job_impl_with_intent(
+        crate::execution::jobs::WakeCause::System,
+        orch,
+        job_id,
+        Some(ResumeMessage::cairn(continuation_note)),
+        None,
+        Some(ResumeContext {
+            suppress_user_event: true,
+            suppress_self_suspend_note: true,
+            preclaimed_retry_turn_id: Some(retry_turn_id.to_string()),
+            ..Default::default()
+        }),
+        ContinuationIntent::ForceDigestReseed {
+            reason: Some(PROVIDER_REFUSAL_BOUNDARY_REASON.to_string()),
+        },
+    )
+}
+
 pub(crate) fn continue_automatic_retry(
     orch: &Orchestrator,
     job_id: &str,
@@ -3856,8 +3882,14 @@ fn continue_job_launch_locked_inner(
         Some(session) => match session.status {
             SessionStatus::Open => {
                 if forced_reseed {
+                    let switching_backend = desired_backend
+                        .as_deref()
+                        .filter(|want| !want.eq_ignore_ascii_case(&session.backend));
                     let (reason, rotation_boundary) = match operator_compact.as_ref() {
                         Some(boundary) => (RotationReason::OperatorCompact, boundary.as_ref()),
+                        None if switching_backend.is_some() => {
+                            (RotationReason::BackendChange, None)
+                        }
                         None => (RotationReason::Reseed, None),
                     };
                     let outcome = force_session_reseed(
@@ -3877,10 +3909,18 @@ fn continue_job_launch_locked_inner(
                     if operator_compact.is_some() {
                         boundary_in_rotation = true;
                     } else {
-                        let boundary = SessionBoundary::digest_reseed(
-                            session.backend.clone(),
-                            outcome.seed_content.len(),
-                        );
+                        let boundary = match switching_backend {
+                            Some(to_backend) => SessionBoundary::provider_change(
+                                session.backend.clone(),
+                                to_backend.to_string(),
+                                job.model.as_deref(),
+                                outcome.seed_content.len(),
+                            ),
+                            None => SessionBoundary::digest_reseed(
+                                session.backend.clone(),
+                                outcome.seed_content.len(),
+                            ),
+                        };
                         session_boundary = Some(match reseed_reason {
                             Some(reason) => boundary.with_reason(reason),
                             None => boundary,
@@ -6103,7 +6143,8 @@ fn compose_forced_reseed(
     job: &DbJob,
     session: &Session,
 ) -> Result<ComposedReseed, ComposeRefusal> {
-    if thread_compaction_capability(owning_db, &job.id).is_enabled() {
+    if job.parent_job_id.is_none() && thread_compaction_capability(owning_db, &job.id).is_enabled()
+    {
         let seed = compose_thread_seed_blocking(orch, owning_db, job).map_err(|error| {
             thread_seed_refusal(error, job_event_rows_exist(owning_db, &job.id))
         })?;

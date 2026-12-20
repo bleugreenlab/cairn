@@ -3337,6 +3337,34 @@ impl ClaudeHost for ClaudeReaderHost {
             }
         }
     }
+    fn provider_refusal(&self, refusal: &cairn_models::wire::ProviderRefusal) -> bool {
+        if was_host_interrupted(&self.orch, &self.run_id) {
+            return false;
+        }
+        let Some(identity) = self
+            .orch
+            .process_state
+            .capture_process_identity(&self.run_id)
+        else {
+            return false;
+        };
+        let Some(owner) = self
+            .orch
+            .process_state
+            .capture_turn_owner_for_identity(&identity)
+        else {
+            return false;
+        };
+        crate::execution::jobs::handle_provider_refusal(
+            &self.orch,
+            &self.run_db,
+            &self.run_id,
+            self.session_id.as_deref(),
+            CLAUDE_BACKEND_NAME,
+            &owner,
+            refusal,
+        )
+    }
     fn context_snapshot(&self, snapshot: ContextTokenState) {
         self.orch.store_context_token_snapshot(snapshot);
     }

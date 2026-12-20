@@ -186,6 +186,8 @@ pub enum DeltaContent {
 pub struct ClaudeMessage {
     pub role: String,
     pub content: MessageContentInner,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
 }
 
 impl ClaudeMessage {

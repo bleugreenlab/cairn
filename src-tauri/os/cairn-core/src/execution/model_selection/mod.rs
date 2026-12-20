@@ -285,19 +285,27 @@ pub fn select(
         let key = candidate.model.backend.as_str();
         let model = candidate.model.model.as_str();
         let installed = ctx.provider(key);
-        let why = match (installed, &constraints.fork_provider) {
-            (_, Some(fork)) if fork != key => Some(format!(
-                "not on {fork}, where the session this launch forks lives"
-            )),
-            (None, _) => Some(format!("{key} is not installed")),
-            (Some((_, provider)), _) => match provider.admit(model, verb) {
-                Ok(served) => ctx.requirements.unready(key, served.wire),
-                Err(refusal) => Some(
-                    refusal
-                        .detail
-                        .unwrap_or_else(|| format!("does not serve {}", verb.as_str())),
-                ),
-            },
+        let excluded = constraints
+            .excluded_providers
+            .iter()
+            .any(|provider| provider.eq_ignore_ascii_case(key));
+        let why = if excluded {
+            Some(format!("{key} refused this turn"))
+        } else {
+            match (installed, &constraints.fork_provider) {
+                (_, Some(fork)) if fork != key => Some(format!(
+                    "not on {fork}, where the session this launch forks lives"
+                )),
+                (None, _) => Some(format!("{key} is not installed")),
+                (Some((_, provider)), _) => match provider.admit(model, verb) {
+                    Ok(served) => ctx.requirements.unready(key, served.wire),
+                    Err(refusal) => Some(
+                        refusal
+                            .detail
+                            .unwrap_or_else(|| format!("does not serve {}", verb.as_str())),
+                    ),
+                },
+            }
         };
         match (why, installed) {
             (None, Some((order, provider))) => {

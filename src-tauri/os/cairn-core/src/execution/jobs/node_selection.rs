@@ -314,6 +314,130 @@ fn resolve_constraints(
     Ok(resolved)
 }
 
+pub(crate) fn reselect_for_provider_refusal(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    excluded_providers: &std::collections::BTreeSet<String>,
+) -> Result<Option<SelectionRecord>, String> {
+    let snapshot = match job.execution_id.as_deref() {
+        Some(execution_id) => load_snapshot(owning_db, execution_id)?,
+        None => None,
+    };
+    let node_config = snapshot
+        .as_ref()
+        .zip(job.recipe_node_id.as_deref())
+        .and_then(|(snapshot, node_id)| {
+            snapshot
+                .recipe
+                .nodes
+                .iter()
+                .find(|node| node.id == node_id)
+                .and_then(|node| node.agent_config.as_ref())
+        });
+    let allotment = match orch.job_selection(&job.id)? {
+        Some(record) if !record.allotment.is_empty() => record.allotment,
+        _ => {
+            let agent_models = match (snapshot.as_ref(), job.agent_config_id.as_deref()) {
+                (Some(snapshot), Some(agent_id)) if snapshot.agents.contains_key(agent_id) => {
+                    snapshot.agents[agent_id].models.clone()
+                }
+                (_, Some(agent_id)) => orch
+                    .library_roots(Some(&job.project_id))
+                    .ok()
+                    .and_then(|roots| {
+                        crate::config::agents::get_agent(&roots, agent_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .map(|agent| agent.models)
+                    .unwrap_or_default(),
+                (_, None) => Vec::new(),
+            };
+            let defaults = orch.effective_models(Some(&job.project_id))?.default_models;
+            effective_allotment(
+                node_config.and_then(|config| config.models.as_deref()),
+                &agent_models,
+                &defaults,
+            )
+        }
+    };
+    if allotment.is_empty() {
+        return Ok(None);
+    }
+    let mut constraints = match (snapshot.as_ref(), job.execution_id.as_deref(), node_config) {
+        (Some(snapshot), Some(execution_id), Some(config)) => {
+            resolve_constraints(orch, execution_id, snapshot, &config.constraints)
+                .unwrap_or_default()
+        }
+        _ => ResolvedConstraints::default(),
+    };
+    constraints.fork_provider = None;
+    constraints.excluded_providers = excluded_providers
+        .iter()
+        .map(|provider| provider.to_ascii_lowercase())
+        .collect();
+    let subject = SelectionSubject {
+        issue_id: job.issue_id.clone(),
+        execution_id: job.execution_id.clone(),
+        node_id: job.recipe_node_id.clone(),
+        job_id: Some(job.id.clone()),
+    };
+    match orch.select_models(
+        Some(&job.project_id),
+        &allotment,
+        VerbKind::Session,
+        &constraints,
+        subject,
+    ) {
+        Ok(record) => {
+            let still_excluded = constraints
+                .excluded_providers
+                .iter()
+                .any(|provider| provider.eq_ignore_ascii_case(record.chosen.backend.as_str()));
+            if still_excluded {
+                return Ok(None);
+            }
+            Ok(Some(record))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn store_job_model_selection(
+    owning_db: &Arc<LocalDb>,
+    job_id: &str,
+    record: &SelectionRecord,
+) -> Result<(), String> {
+    let json = serde_json::to_string(record)
+        .map_err(|error| format!("a selection does not serialize: {error}"))?;
+    let model = record.chosen.model.as_str().to_string();
+    let job_id = job_id.to_string();
+    run_db({
+        let db = owning_db.clone();
+        async move {
+            db.write(move |conn| {
+                let (job_id, json, model) = (job_id.clone(), json.clone(), model.clone());
+                Box::pin(async move {
+                    conn.execute(
+                        "UPDATE jobs SET model = ?1, selection = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![
+                            model.as_str(),
+                            json.as_str(),
+                            chrono::Utc::now().timestamp(),
+                            job_id.as_str()
+                        ],
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| db_error("Failed to store the job's selection", e))
+        }
+    })
+}
+
 fn store_node_model(
     owning_db: &Arc<LocalDb>,
     job_id: &str,

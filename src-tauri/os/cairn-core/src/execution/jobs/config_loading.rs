@@ -59,6 +59,13 @@ pub(super) fn load_agent_config(
                     agent.extras = Some(record.extras);
                 }
             }
+            Some(selection)
+                if selection.model != record.chosen.model
+                    && job.model.as_deref() == Some(record.chosen.model.as_str()) =>
+            {
+                agent.selection = Some(record.chosen);
+                agent.extras = Some(record.extras);
+            }
             Some(_) => {}
         }
     }

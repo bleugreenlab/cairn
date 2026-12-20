@@ -301,6 +301,7 @@ fn turn_completed_status_defaults_to_completed_and_keeps_unknown_names() {
             turn_id: Some("t"),
             status: ProviderTurnStatus::Completed,
             error_info: None,
+            error_message: None,
         }
     );
     for (wire, status) in [
@@ -623,5 +624,85 @@ mod image_generation {
     fn another_item_kind_is_not_an_image() {
         let message = json!({"type": "agentMessage", "id": "m", "text": "DONE"});
         assert_eq!(ImageGenerationItem::parse(&message), None);
+    }
+}
+
+mod provider_refusal_tests {
+    use super::*;
+    use crate::refusal::ProviderRefusalKind;
+
+    #[test]
+    fn classifies_codex_cybersecurity_daybreak_and_policy_refusals() {
+        let cyber_msg = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
+        assert_eq!(
+            classify_codex_refusal(None, Some(cyber_msg)).map(|refusal| refusal.kind),
+            Some(ProviderRefusalKind::CodexCyberPolicy)
+        );
+        assert_eq!(
+            classify_codex_refusal(Some(CodexErrorInfo::CyberPolicy), Some("blocked"))
+                .map(|refusal| refusal.kind),
+            Some(ProviderRefusalKind::CodexCyberPolicy)
+        );
+        assert_eq!(
+            classify_codex_refusal(
+                Some(CodexErrorInfo::MisalignmentPolicyViolation),
+                Some("refused"),
+            )
+            .map(|refusal| refusal.kind),
+            Some(ProviderRefusalKind::CodexPolicyViolation)
+        );
+        for apostrophe in ["\u{2019}", "'"] {
+            let daybreak = format!(
+                "You{apostrophe}re approved for Daybreak Blue, but this response cannot be shown as this session was not authenticated with one of your authorized hardware keys."
+            );
+            assert_eq!(
+                classify_codex_refusal(None, Some(&daybreak)).map(|refusal| refusal.kind),
+                Some(ProviderRefusalKind::CodexDaybreakHardwareKey)
+            );
+        }
+
+        let completed = json!({
+            "method": "turn/completed",
+            "params": {
+                "turn": {
+                    "id": "turn-cyber",
+                    "status": "failed",
+                    "error": {
+                        "message": cyber_msg,
+                        "codexErrorInfo": "cyberPolicy"
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            Notification::parse(&completed),
+            Notification::TurnCompleted {
+                turn_id: Some("turn-cyber"),
+                status: ProviderTurnStatus::Other("failed"),
+                error_info: Some(CodexErrorInfo::CyberPolicy),
+                error_message: Some(cyber_msg),
+            }
+        );
+    }
+
+    #[test]
+    fn does_not_classify_codex_rate_limits_capacity_or_transient_errors_as_refusals() {
+        assert_eq!(
+            classify_codex_refusal(Some(CodexErrorInfo::ServerOverloaded), Some("overloaded")),
+            None
+        );
+        for message in [
+            "HTTP 429 Too Many Requests: rate limit exceeded",
+            "Selected model is at capacity. Please try a different model.",
+            "stream disconnected, retrying",
+            "unexpected status 401 Unauthorized",
+            "network timeout waiting for response",
+        ] {
+            assert_eq!(
+                classify_codex_refusal(None, Some(message)),
+                None,
+                "{message}"
+            );
+        }
     }
 }

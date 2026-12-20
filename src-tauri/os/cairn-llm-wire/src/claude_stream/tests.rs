@@ -799,3 +799,100 @@ fn a_failed_result_stating_the_terms_refusal_is_terminal() {
         serde_json::json!({"api_error_status": 400, "result": "API Error: 400 prompt is too long"});
     assert_eq!(terminal_provider_depletion(true, &unrelated, None), None);
 }
+
+#[test]
+fn classifies_claude_stop_reason_and_safeguard_refusals_narrowly() {
+    use crate::refusal::ProviderRefusalKind;
+
+    let assistant_refusal = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a-refusal",
+        "session_id": "s1",
+        "message": {
+            "role": "assistant",
+            "stop_reason": "refusal",
+            "content": [{"type": "text", "text": "I cannot assist with this request."}]
+        }
+    })
+    .to_string();
+    let (event, _) = parse_event(&assistant_refusal).unwrap();
+    let pending = event.provider_refusal().expect("stop_reason refusal");
+    assert_eq!(pending.kind, ProviderRefusalKind::ClaudeStopReasonRefusal);
+    assert_eq!(pending.message, "I cannot assist with this request.");
+
+    let terminal = terminal_claude_refusal(false, None, &serde_json::json!({}), Some(pending));
+    assert_eq!(
+        terminal.as_ref().map(|refusal| refusal.kind),
+        Some(ProviderRefusalKind::ClaudeStopReasonRefusal)
+    );
+
+    let delta_refusal = serde_json::json!({
+        "type": "stream_event",
+        "session_id": "s1",
+        "event": {
+            "type": "message_delta",
+            "delta": {"stop_reason": "refusal"}
+        }
+    })
+    .to_string();
+    let (delta_event, _) = parse_event(&delta_refusal).unwrap();
+    assert_eq!(
+        delta_event.provider_refusal().map(|refusal| refusal.kind),
+        Some(ProviderRefusalKind::ClaudeStopReasonRefusal)
+    );
+
+    let api_block = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a-block",
+        "session_id": "s1",
+        "is_api_error_message": true,
+        "api_error_status": 400,
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "API Error: 400 Output blocked by content filtering policy"}]
+        }
+    })
+    .to_string();
+    let (block_event, _) = parse_event(&api_block).unwrap();
+    assert_eq!(
+        block_event.provider_refusal().map(|refusal| refusal.kind),
+        Some(ProviderRefusalKind::ClaudePolicySafeguard)
+    );
+
+    assert_eq!(
+        terminal_claude_refusal(
+            true,
+            Some("You've hit your session limit"),
+            &serde_json::json!({"api_error_status": 429}),
+            None,
+        ),
+        None
+    );
+    assert_eq!(
+        terminal_claude_refusal(
+            true,
+            Some(TERMS_REFUSAL),
+            &serde_json::json!({"api_error_status": 400}),
+            None,
+        ),
+        None
+    );
+    assert_eq!(
+        terminal_claude_refusal(
+            true,
+            Some("API Error: 529 Overloaded"),
+            &serde_json::json!({"api_error_status": 529}),
+            None,
+        ),
+        None
+    );
+    assert_eq!(
+        terminal_claude_refusal(
+            true,
+            Some("API Error: 400 prompt is too long"),
+            &serde_json::json!({"api_error_status": 400}),
+            None,
+        ),
+        None
+    );
+}

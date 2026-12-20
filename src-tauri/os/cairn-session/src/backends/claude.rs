@@ -20,9 +20,11 @@ use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageSnapshot, Prov
 use cairn_models::wire::claude_stream::{
     extract_tool_start, init::missing_core_verbs, message_start_usage,
     parse_thinking_tokens_estimate, result_is_rate_limited, stderr_failure,
-    terminal_provider_depletion, ClaudeEvent, ControlResponseInner, DeltaContent, Init,
-    ProviderDepletion, RateLimitInfo, StderrFailure, StreamEventInner, StreamEvidence, Usage,
+    terminal_claude_refusal, terminal_provider_depletion, ClaudeEvent, ControlResponseInner,
+    DeltaContent, Init, ProviderDepletion, RateLimitInfo, StderrFailure, StreamEventInner,
+    StreamEvidence, Usage,
 };
+use cairn_models::wire::ProviderRefusal;
 use cairn_platform::services::emitter::EventEmitter;
 use std::{
     collections::HashSet,
@@ -46,6 +48,9 @@ pub trait ClaudeHost: Send + Sync {
     fn capture_output(&self, output: serde_json::Value);
     fn rate_limit(&self, snapshot: ProviderUsageSnapshot, info: Option<&RateLimitInfo>) -> bool;
     fn provider_limit_result(&self, report: ProviderLimitReport<'_>) -> bool;
+    fn provider_refusal(&self, _refusal: &ProviderRefusal) -> bool {
+        false
+    }
     fn context_snapshot(&self, snapshot: ContextTokenState);
     fn native_compaction(&self, compaction: NativeCompaction);
     fn complete(&self, outcome: ClaudeTurnOutcome, context: ClaudeTurnContext);
@@ -806,6 +811,8 @@ pub fn emit_streaming_delta(
 #[derive(Default)]
 pub struct ClaudeResultContext {
     pub pending_depletion: Option<ProviderDepletion>,
+    pub pending_refusal: Option<ProviderRefusal>,
+    pub result_text: Option<String>,
     pub block_recorded: bool,
     pub terminal_interrupt_ack_pending: bool,
     pub blocking_reset: Option<i64>,
@@ -819,17 +826,38 @@ pub fn dispatch_claude_result(
     context: ClaudeResultContext,
     now: i64,
 ) -> bool {
+    let result_text = context
+        .result_text
+        .as_deref()
+        .or_else(|| data.get("result").and_then(serde_json::Value::as_str));
     // WHY: completion can flush a queued reply into a launch that must see this depletion.
     if let Some(depletion) = terminal_provider_depletion(is_error, data, context.pending_depletion)
     {
         return host.provider_limit_result(ProviderLimitReport {
-            result_text: data.get("result").and_then(serde_json::Value::as_str),
+            result_text,
             depletion,
             block_recorded: context.block_recorded,
             blocking_reset: context.blocking_reset,
             tool_in_flight: context.tool_in_flight,
             now,
         });
+    }
+    if let Some(refusal) =
+        terminal_claude_refusal(is_error, result_text, data, context.pending_refusal)
+    {
+        if !context.terminal_interrupt_ack_pending && host.provider_refusal(&refusal) {
+            return false;
+        }
+        host.complete(
+            ClaudeTurnOutcome::Failed {
+                message: refusal.message,
+            },
+            ClaudeTurnContext {
+                terminal_tool_completed: false,
+                terminal_interrupt_ack_pending: context.terminal_interrupt_ack_pending,
+            },
+        );
+        return false;
     }
     host.complete(
         claude_result_outcome(is_error, data),
@@ -1330,6 +1358,7 @@ impl ClaudeRuntime {
         let mut persisted_rate_limit_quarantine = false;
         // WHY: the CLI reports credit exhaustion as an assistant error before a generic result.
         let mut pending_depletion: Option<ProviderDepletion> = None;
+        let mut pending_refusal: Option<ProviderRefusal> = None;
         let mut depletion_handled = false;
         let mut turn_block_recorded = false;
         let mut blocking_reset = None;
@@ -1387,12 +1416,16 @@ impl ClaudeRuntime {
                     evidence.observe(&event);
                     if matches!(&event, ClaudeEvent::User { .. }) {
                         pending_depletion = None;
+                        pending_refusal = None;
                         depletion_handled = false;
                         turn_block_recorded = false;
                         blocking_reset = None;
                     }
                     if let Some(depletion) = event.provider_depletion() {
                         pending_depletion = Some(depletion);
+                    }
+                    if let Some(refusal) = event.provider_refusal() {
+                        pending_refusal = Some(refusal);
                     }
                     if let Ok(mut watchdog) = progress_watchdog.lock() {
                         let now = Instant::now();
@@ -2144,7 +2177,13 @@ impl ClaudeRuntime {
                         }
                     }
 
-                    if let ClaudeEvent::Result { is_error, data, .. } = &event {
+                    if let ClaudeEvent::Result {
+                        is_error,
+                        result,
+                        data,
+                        ..
+                    } = &event
+                    {
                         let depletion =
                             terminal_provider_depletion(*is_error, data, pending_depletion);
                         let terminal_rate_limit = depletion.is_some();
@@ -2169,6 +2208,8 @@ impl ClaudeRuntime {
                             data,
                             ClaudeResultContext {
                                 pending_depletion,
+                                pending_refusal: pending_refusal.take(),
+                                result_text: result.clone(),
                                 block_recorded: turn_block_recorded,
                                 terminal_interrupt_ack_pending: ack_pending,
                                 blocking_reset,
@@ -2594,6 +2635,7 @@ mod depletion_order_tests {
         calls: Mutex<Vec<String>>,
         snapshots: Mutex<Vec<ContextTokenState>>,
         events: Mutex<Vec<EventInsert>>,
+        handle_refusals: bool,
     }
 
     impl RecordingHost {
@@ -2656,6 +2698,10 @@ mod depletion_order_tests {
                 self.record("tool_in_flight".to_string());
             }
             true
+        }
+        fn provider_refusal(&self, refusal: &ProviderRefusal) -> bool {
+            self.record(format!("provider_refusal:{}", refusal.kind.as_str()));
+            self.handle_refusals
         }
         fn context_snapshot(&self, snapshot: ContextTokenState) {
             self.snapshots.lock().unwrap().push(snapshot);
@@ -3080,6 +3126,68 @@ mod depletion_order_tests {
             );
         }
         assert_eq!(*host.calls.lock().unwrap(), ["complete", "complete"]);
+    }
+
+    #[test]
+    fn claude_refusal_dispatches_to_provider_refusal_and_rate_limits_stay_on_hold_path() {
+        let handled = RecordingHost {
+            handle_refusals: true,
+            ..Default::default()
+        };
+        dispatch_claude_result(
+            &handled,
+            false,
+            &serde_json::json!({}),
+            ClaudeResultContext {
+                pending_refusal: Some(ProviderRefusal::new(
+                    cairn_models::wire::ProviderRefusalKind::ClaudeStopReasonRefusal,
+                    "I cannot help with that.",
+                )),
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(
+            *handled.calls.lock().unwrap(),
+            ["provider_refusal:claude_stop_reason_refusal"]
+        );
+
+        let unhandled = RecordingHost::default();
+        dispatch_claude_result(
+            &unhandled,
+            true,
+            &serde_json::json!({"api_error_status": 400}),
+            ClaudeResultContext {
+                result_text: Some(
+                    "API Error: 400 Output blocked by content filtering policy".to_string(),
+                ),
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(
+            *unhandled.calls.lock().unwrap(),
+            ["provider_refusal:claude_policy_safeguard", "complete"]
+        );
+
+        let rate_limited = RecordingHost {
+            handle_refusals: true,
+            ..Default::default()
+        };
+        dispatch_claude_result(
+            &rate_limited,
+            true,
+            &serde_json::json!({"api_error_status": 429}),
+            ClaudeResultContext {
+                result_text: Some("You've hit your session limit".to_string()),
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(
+            *rate_limited.calls.lock().unwrap(),
+            ["provider_limit:RollingWindow { resets_at: None }:false:None"]
+        );
     }
 
     #[tokio::test]

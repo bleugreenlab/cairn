@@ -37,6 +37,8 @@ mod ordinary_admission;
 pub(crate) use ordinary_admission::start_leased_for_test;
 pub mod persistence;
 mod private_lane;
+pub(crate) mod refusal_failover;
+pub(crate) use refusal_failover::handle_provider_refusal;
 pub(crate) mod replacement;
 pub use private_lane::{
     boot_ramp_active, call_lane_budgets, describe_call_lane, describe_job_launch, describe_lane,
@@ -107,8 +109,9 @@ pub use lifecycle::{
     reconcile_stale_active_turn_for_continue_for_test,
 };
 pub(crate) use lifecycle::{
-    current_session_refuses_turns, recover_unresolvable_session_from_digest,
-    warn_native_thread_compaction, GoalReactivation, GoalReconciliation, JobRunnable,
+    continue_provider_refusal_failover, current_session_refuses_turns,
+    recover_unresolvable_session_from_digest, warn_native_thread_compaction, GoalReactivation,
+    GoalReconciliation, JobRunnable,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::{select_job_coordinate, CoordinateRequest, ParentCoordinate};

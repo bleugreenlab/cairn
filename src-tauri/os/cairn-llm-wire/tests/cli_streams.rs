@@ -147,6 +147,7 @@ fn a_recorded_codex_turn_classifies_in_order_and_ends_exactly_once() {
             turn_id: Some("turn-1"),
             status: ProviderTurnStatus::Completed,
             error_info: None,
+            error_message: None,
         })
     );
 
@@ -206,6 +207,7 @@ fn codex_overload_is_typed_on_retry_and_terminal_notifications() {
             turn_id: Some("turn-overload"),
             status,
             error_info: Some(CodexErrorInfo::ServerOverloaded),
+            ..
         } if status.is_failed()
     ));
 }

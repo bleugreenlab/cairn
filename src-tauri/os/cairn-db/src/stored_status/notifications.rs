@@ -947,6 +947,7 @@ pub async fn child_dead_air_lapsed(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryOwner {
     CapacityRetry,
+    ProviderRefusalFailover,
     UnownedRunning,
 }
 
@@ -954,6 +955,7 @@ impl RecoveryOwner {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CapacityRetry => "capacity_retry",
+            Self::ProviderRefusalFailover => "provider_refusal_failover",
             Self::UnownedRunning => "unowned_running",
         }
     }

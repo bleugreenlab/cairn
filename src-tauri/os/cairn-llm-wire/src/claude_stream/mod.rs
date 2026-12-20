@@ -17,7 +17,8 @@ pub use event::{
     MessageContentInner, OutputTokensDetails, RateLimitInfo, StreamEventInner, Usage,
 };
 pub use evidence::{
-    result_is_rate_limited, stderr_failure, terminal_provider_depletion, terms_acceptance_refusal,
+    classify_claude_policy_refusal_text, result_is_rate_limited, stderr_failure,
+    terminal_claude_refusal, terminal_provider_depletion, terms_acceptance_refusal,
     ProviderDepletion, StderrFailure, StreamEvidence,
 };
 pub use init::Init;

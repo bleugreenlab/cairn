@@ -11,6 +11,7 @@ pub mod decisions;
 pub mod embeddings;
 pub mod openai_compat;
 pub mod openai_responses;
+pub mod refusal;
 pub mod repair;
 pub mod replay;
 pub mod schema_order;
@@ -20,6 +21,7 @@ pub mod systemone;
 pub mod tool_defs;
 pub mod withdrawal;
 
+pub use refusal::{ProviderRefusal, ProviderRefusalKind};
 pub use replay::{MessageContent, MessageImage, ReplayEvent, ToolUseInfo};
 pub use stream_end::require_terminal_event;
 pub use tool_defs::{cairn_tool_definitions, ToolDefinition};

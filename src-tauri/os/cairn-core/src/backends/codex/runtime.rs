@@ -908,6 +908,24 @@ impl CodexHost for CodexReaderHost {
             owner,
         )
     }
+    fn provider_refusal(
+        &self,
+        owner: Option<&crate::agent_process::process::ProcessTurnOwner>,
+        refusal: &cairn_models::wire::ProviderRefusal,
+    ) -> bool {
+        let Some(owner) = owner else {
+            return false;
+        };
+        crate::execution::jobs::handle_provider_refusal(
+            &self.session.orch,
+            &self.session.run_db,
+            &self.session.run_id,
+            self.session.session_id.as_deref(),
+            super::CODEX_BACKEND_NAME,
+            owner,
+            refusal,
+        )
+    }
     fn complete(&self, completion: SessionTurnCompletion, mut context: CodexTurnContext) {
         if !context.accounting_only
             && context.process_identity.run_id() == self.session.run_id

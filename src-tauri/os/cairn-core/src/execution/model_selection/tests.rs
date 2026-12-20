@@ -310,6 +310,7 @@ fn reviewing(record: SelectionRecord) -> ResolvedConstraints {
         same_band_as: Some(("builder-1".into(), record.clone())),
         different_maker_from: Some(("builder-1".into(), record)),
         fork_provider: None,
+        ..Default::default()
     }
 }
 #[test]
@@ -621,4 +622,84 @@ fn a_signed_out_claude_gives_way_to_ollama_in_its_band_and_alone_refuses() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains("account is signed in"), "{refused}");
+}
+
+#[test]
+fn excluded_providers_roll_selection_onto_next_cross_provider_model_and_stop_when_exhausted() {
+    let mut catalog = catalog();
+    catalog.providers.push(provider(
+        "agy",
+        vec![discovered("gemini-4-neon", &[], Some("google"))],
+    ));
+    let models = ModelsConfig {
+        pools: vec![band("lg")],
+        ladder: vec![
+            rung("codex/gpt-5.6-sol", "lg"),
+            rung("codex/gpt-5.6-terra", "lg"),
+            rung("claude/opus", "lg"),
+            rung("agy/gemini-4-neon", "lg"),
+        ],
+        ..ModelsConfig::default()
+    };
+    let allotment = parse_allotment(&["lg"]).unwrap();
+    let pick = |excluded: &[&str]| {
+        let constraints = ResolvedConstraints {
+            excluded_providers: excluded.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        };
+        select(
+            &SelectionContext {
+                models: &models,
+                catalog: &catalog,
+                requirements: &NoLaunchRequirements,
+                supply: SupplyInputs {
+                    store: None,
+                    project_id: None,
+                    assignments: &[],
+                    provider_windows: &no_windows,
+                    now: NOW,
+                },
+            },
+            &allotment,
+            VerbKind::Session,
+            &constraints,
+            &TopOfAllotment,
+        )
+    };
+
+    let first = pick(&[]).unwrap();
+    let first_provider = first.chosen.backend.clone();
+    assert!(
+        ["claude", "codex", "agy"].contains(&first_provider.as_str()),
+        "unexpected initial provider: {}",
+        chosen(&first)
+    );
+
+    let second = pick(&[first_provider.as_str()]).unwrap();
+    let second_provider = second.chosen.backend.clone();
+    assert_ne!(second_provider, first_provider);
+    assert!(second.candidates.iter().any(|c| {
+        c.model.starts_with(&format!("{first_provider}/"))
+            && c.note
+                .contains(&format!("{first_provider} refused this turn"))
+    }));
+
+    let third = pick(&[first_provider.as_str(), second_provider.as_str()]).unwrap();
+    let third_provider = third.chosen.backend.clone();
+    assert_ne!(third_provider, first_provider);
+    assert_ne!(third_provider, second_provider);
+
+    let exhausted = pick(&[
+        first_provider.as_str(),
+        second_provider.as_str(),
+        third_provider.as_str(),
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(exhausted.contains("codex refused this turn"), "{exhausted}");
+    assert!(
+        exhausted.contains("claude refused this turn"),
+        "{exhausted}"
+    );
+    assert!(exhausted.contains("agy refused this turn"), "{exhausted}");
 }

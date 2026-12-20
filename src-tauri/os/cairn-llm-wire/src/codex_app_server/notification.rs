@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use super::items::extract_app_server_delta;
+use crate::refusal::{ProviderRefusal, ProviderRefusalKind};
 
 pub const AUTH_TOKENS_REFRESH_METHOD: &str = "account/chatgptAuthTokens/refresh";
 
@@ -57,12 +58,16 @@ impl<'a> ProviderTurnStatus<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexErrorInfo {
     ServerOverloaded,
+    CyberPolicy,
+    MisalignmentPolicyViolation,
 }
 
 impl CodexErrorInfo {
     fn from_wire(tag: Option<&str>) -> Option<Self> {
         match tag {
             Some("serverOverloaded") => Some(Self::ServerOverloaded),
+            Some("cyberPolicy") => Some(Self::CyberPolicy),
+            Some("misalignmentPolicyViolation") => Some(Self::MisalignmentPolicyViolation),
             _ => None,
         }
     }
@@ -97,6 +102,7 @@ pub enum Notification<'a> {
         turn_id: Option<&'a str>,
         status: ProviderTurnStatus<'a>,
         error_info: Option<CodexErrorInfo>,
+        error_message: Option<&'a str>,
     },
     TurnAborted {
         turn_id: Option<&'a str>,
@@ -170,6 +176,11 @@ impl<'a> Notification<'a> {
                     status,
                     error_info: if status.is_failed() {
                         CodexErrorInfo::from_wire(str_at("/params/turn/error/codexErrorInfo"))
+                    } else {
+                        None
+                    },
+                    error_message: if status.is_failed() {
+                        str_at("/params/turn/error/message")
                     } else {
                         None
                     },
@@ -251,4 +262,79 @@ pub fn normalize_capacity_error(message: &str) -> String {
 pub fn is_selected_model_capacity_error(message: &str) -> bool {
     normalize_capacity_error(message)
         == "selected model is at capacity please try a different model"
+}
+
+pub fn classify_codex_refusal(
+    error_info: Option<CodexErrorInfo>,
+    message: Option<&str>,
+) -> Option<ProviderRefusal> {
+    let raw = message.map(str::trim).filter(|text| !text.is_empty());
+    if let Some(text) = raw {
+        let lower = text.replace('\u{2019}', "'").to_ascii_lowercase();
+        if lower.contains("approved for daybreak")
+            && (lower.contains("hardware key")
+                || lower.contains("not authenticated with one of your authorized"))
+        {
+            return Some(ProviderRefusal::new(
+                ProviderRefusalKind::CodexDaybreakHardwareKey,
+                text,
+            ));
+        }
+    }
+    match error_info {
+        Some(CodexErrorInfo::CyberPolicy) => {
+            return Some(ProviderRefusal::new(
+                ProviderRefusalKind::CodexCyberPolicy,
+                raw.unwrap_or("This content was flagged for possible cybersecurity risk."),
+            ));
+        }
+        Some(CodexErrorInfo::MisalignmentPolicyViolation) => {
+            return Some(ProviderRefusal::new(
+                ProviderRefusalKind::CodexPolicyViolation,
+                raw.unwrap_or("Codex refused the turn due to a safety policy violation."),
+            ));
+        }
+        Some(CodexErrorInfo::ServerOverloaded) => return None,
+        None => {}
+    }
+    let text = raw?;
+    if is_selected_model_capacity_error(text) {
+        return None;
+    }
+    let lower = text.replace('\u{2019}', "'").to_ascii_lowercase();
+    if [
+        "429",
+        "rate limit",
+        "usage limit",
+        "too many requests",
+        "401 unauthorized",
+        "stream disconnected",
+        "server overloaded",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    if lower.contains("flagged for possible cybersecurity risk") {
+        return Some(ProviderRefusal::new(
+            ProviderRefusalKind::CodexCyberPolicy,
+            text,
+        ));
+    }
+    if lower.contains("violates our usage polic")
+        || lower.contains("violating our usage polic")
+        || lower.contains("flagged as potentially violating")
+        || (lower.contains("content policy")
+            && (lower.contains("flagged")
+                || lower.contains("blocked")
+                || lower.contains("refused")
+                || lower.contains("cannot be shown")))
+    {
+        return Some(ProviderRefusal::new(
+            ProviderRefusalKind::CodexPolicyViolation,
+            text,
+        ));
+    }
+    None
 }

@@ -1,6 +1,7 @@
 use serde_json::Value;
 
-use super::event::ClaudeEvent;
+use super::event::{ClaudeEvent, StreamEventInner};
+use crate::refusal::{ProviderRefusal, ProviderRefusalKind};
 
 impl ClaudeEvent {
     pub fn is_terminal(&self) -> bool {
@@ -59,6 +60,133 @@ impl ClaudeEvent {
             Some(ProviderDepletion::RollingWindow { resets_at: None })
         }
     }
+    pub fn provider_refusal(&self) -> Option<ProviderRefusal> {
+        match self {
+            ClaudeEvent::Assistant {
+                message,
+                parent_tool_use_id: None,
+                is_api_error_message,
+                api_error_status,
+                ..
+            } => {
+                if message.stop_reason.as_deref() == Some("refusal") {
+                    let text = message.text();
+                    let trimmed = text.trim();
+                    return Some(ProviderRefusal::new(
+                        ProviderRefusalKind::ClaudeStopReasonRefusal,
+                        if trimmed.is_empty() {
+                            "Claude ended the turn with stop_reason: refusal"
+                        } else {
+                            trimmed
+                        },
+                    ));
+                }
+                if *is_api_error_message && *api_error_status != Some(429) {
+                    return classify_claude_policy_refusal_text(&message.text());
+                }
+                None
+            }
+            ClaudeEvent::StreamEvent {
+                parent_tool_use_id: None,
+                inner:
+                    StreamEventInner::MessageDelta {
+                        delta: Some(delta), ..
+                    },
+                ..
+            } if delta.get("stop_reason").and_then(Value::as_str) == Some("refusal") => {
+                Some(ProviderRefusal::new(
+                    ProviderRefusalKind::ClaudeStopReasonRefusal,
+                    "Claude ended the turn with stop_reason: refusal",
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn classify_claude_policy_refusal_text(text: &str) -> Option<ProviderRefusal> {
+    if terms_acceptance_refusal(text).is_some() {
+        return None;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.replace('\u{2019}', "'").to_ascii_lowercase();
+    if [
+        "429",
+        "rate limit",
+        "session limit",
+        "usage limit",
+        "cc_cli_limit_message",
+        "/usage-credits",
+        "credit balance",
+        "overloaded",
+        "529",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    if lower.contains("output blocked by content filtering policy")
+        || lower.contains("blocked by anthropic's content filtering")
+        || lower.contains("blocked by content filtering")
+        || lower.contains("violates anthropic's usage policy")
+        || lower.contains("violates our usage policy")
+        || lower.contains("blocked by our safeguard")
+        || lower.contains("flagged by our safeguard")
+        || lower.contains("blocked by safety")
+    {
+        return Some(ProviderRefusal::new(
+            ProviderRefusalKind::ClaudePolicySafeguard,
+            trimmed,
+        ));
+    }
+    None
+}
+
+// WHY: Anthropic returns `stop_reason: "refusal"` with HTTP 200 so `is_error` may be false, while
+// API-level safeguard blocks arrive as `is_api_error_message` before a generic failed result.
+pub fn terminal_claude_refusal(
+    is_error: bool,
+    result_text: Option<&str>,
+    data: &Value,
+    pending: Option<ProviderRefusal>,
+) -> Option<ProviderRefusal> {
+    if result_is_rate_limited(data) {
+        return None;
+    }
+    let text = result_text
+        .or_else(|| data.get("result").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if text.and_then(terms_acceptance_refusal).is_some() {
+        return None;
+    }
+    let explicit_stop_refusal = data.get("stop_reason").and_then(Value::as_str) == Some("refusal")
+        || data.get("terminal_reason").and_then(Value::as_str) == Some("refusal");
+    if explicit_stop_refusal {
+        let message = pending
+            .filter(|refusal| refusal.kind == ProviderRefusalKind::ClaudeStopReasonRefusal)
+            .map(|refusal| refusal.message)
+            .filter(|msg| msg != "Claude ended the turn with stop_reason: refusal")
+            .or_else(|| text.map(str::to_string))
+            .unwrap_or_else(|| "Claude ended the turn with stop_reason: refusal".to_string());
+        return Some(ProviderRefusal::new(
+            ProviderRefusalKind::ClaudeStopReasonRefusal,
+            message,
+        ));
+    }
+    if let Some(refusal) = pending {
+        if refusal.kind == ProviderRefusalKind::ClaudeStopReasonRefusal || is_error {
+            return Some(refusal);
+        }
+    }
+    if is_error {
+        return text.and_then(classify_claude_policy_refusal_text);
+    }
+    None
 }
 
 // WHY: the CLI reports credit exhaustion as a structured assistant error

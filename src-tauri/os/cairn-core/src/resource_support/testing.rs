@@ -246,3 +246,265 @@ impl ResourcePort for ResourceTripwire {
         tripped("install_library_entry")
     }
 }
+
+#[cfg(test)]
+pub(crate) struct EventSeedResourcePort;
+
+#[cfg(test)]
+impl ResourcePort for EventSeedResourcePort {
+    fn read_resource<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        uri: &'a str,
+    ) -> BoxFuture<'a, String> {
+        ResourceTripwire.read_resource(orch, req, uri)
+    }
+    fn produce_resource<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        uri: &'a str,
+    ) -> BoxFuture<'a, RenderedResource> {
+        ResourceTripwire.produce_resource(orch, req, uri)
+    }
+    fn read_statuses<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        targets: &'a [&'a str],
+    ) -> BoxFuture<'a, Vec<Result<String, String>>> {
+        ResourceTripwire.read_statuses(orch, req, targets)
+    }
+    fn normalize_payloads<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        items: &'a mut [ChangeItem],
+    ) -> BoxFuture<'a, NormalizedPayloads> {
+        ResourceTripwire.normalize_payloads(orch, req, items)
+    }
+    fn dispatch_change<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        index: usize,
+        item: &'a ChangeItem,
+        preview: bool,
+        guard: Option<&'a JjStoreGuard>,
+    ) -> BoxFuture<'a, ResourceMutationResult<ResourceAppliedChange>> {
+        ResourceTripwire.dispatch_change(orch, req, index, item, preview, guard)
+    }
+    fn hash_target<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        item: &'a ChangeItem,
+    ) -> BoxFuture<'a, Result<ResourceTargetHash, String>> {
+        ResourceTripwire.hash_target(orch, req, item)
+    }
+    fn project_write_crossing<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        item: &'a ChangeItem,
+    ) -> BoxFuture<'a, Option<ProjectCrossing>> {
+        ResourceTripwire.project_write_crossing(orch, item)
+    }
+    fn run_blocking_group<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        items: &'a [ChangeItem],
+        indices: &'a [usize],
+        kind: BlockingKind,
+    ) -> BoxFuture<'a, BlockingGroupOutcome> {
+        ResourceTripwire.run_blocking_group(orch, req, items, indices, kind)
+    }
+    fn item_authorities<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        item: &'a ChangeItem,
+    ) -> BoxFuture<'a, Vec<Prepared>> {
+        ResourceTripwire.item_authorities(orch, req, item)
+    }
+    fn asking_thread_id<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+    ) -> BoxFuture<'a, Option<String>> {
+        ResourceTripwire.asking_thread_id(orch, req)
+    }
+    fn references_block<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        text: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        ResourceTripwire.references_block(orch, text)
+    }
+    fn resolve_reference<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Option<ReferenceEntry>> {
+        ResourceTripwire.resolve_reference(orch, uri)
+    }
+    fn run_condition_sql<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        sql: &'a str,
+    ) -> BoxFuture<'a, DbResult<(String, usize, Option<usize>)>> {
+        ResourceTripwire.run_condition_sql(db, sql)
+    }
+    fn agent_sql_read<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        query: &'a [QueryParam],
+    ) -> BoxFuture<'a, AdHocRead> {
+        ResourceTripwire.agent_sql_read(orch, req, query)
+    }
+    fn open_thread_store<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        project_id: &'a str,
+        home: &'a cairn_uri::ThreadHome,
+    ) -> BoxFuture<'a, Result<Option<Arc<LocalDb>>, String>> {
+        ResourceTripwire.open_thread_store(orch, project_id, home)
+    }
+    fn read_typed_sql<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        req: &'a McpCallbackRequest,
+        read: &'a crate::resource_support::sql_values::TypedSqlRead,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            crate::resource_support::sql_values::TypedSqlRows,
+            crate::resource_support::sql_values::TypedSqlError,
+        >,
+    > {
+        ResourceTripwire.read_typed_sql(orch, req, read)
+    }
+    fn configured_conversations<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+    ) -> BoxFuture<'a, Vec<ConversationRow>> {
+        ResourceTripwire.configured_conversations(orch)
+    }
+    fn operator_read<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        ResourceTripwire.operator_read(orch, target)
+    }
+    fn operator_write<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        target: &'a str,
+        mode: ChangeMode,
+        payload: Option<serde_json::Value>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        ResourceTripwire.operator_write(orch, target, mode, payload)
+    }
+    fn compose_node_seed<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job: &'a DbJob,
+        _budget_tokens: usize,
+    ) -> BoxFuture<'a, Result<Option<NodeSeed>, String>> {
+        let job_id = job.id.clone();
+        Box::pin(async move {
+            let lines: Vec<String> = db
+                .read(move |conn| {
+                    let job_id = job_id.clone();
+                    Box::pin(async move {
+                        let mut rows = conn
+                            .query(
+                                "SELECT e.event_type, e.data
+                                   FROM events e
+                                   JOIN runs r ON r.id = e.run_id
+                                  WHERE r.job_id = ?1
+                                  ORDER BY e.sequence ASC, e.rowid ASC",
+                                (job_id.as_str(),),
+                            )
+                            .await?;
+                        let mut out = Vec::new();
+                        while let Some(row) = rows.next().await? {
+                            let kind: String = row.get(0)?;
+                            let data: String = row.get(1)?;
+                            out.push(format!("[{kind}] {data}"));
+                        }
+                        Ok(out)
+                    })
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            if lines.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(NodeSeed {
+                content: lines.join("\n"),
+                verbatim: super::values::VerbatimTurns {
+                    kept: vec![0],
+                    total: 1,
+                },
+            }))
+        })
+    }
+    fn compose_thread_seed_with_policy<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job_id: &'a str,
+        now: i64,
+        policy: SeedPolicy,
+        observer: &'a WorkObserver,
+    ) -> BoxFuture<'a, Result<ThreadSeed, String>> {
+        ResourceTripwire.compose_thread_seed_with_policy(db, job_id, now, policy, observer)
+    }
+    fn compose_replacement_seed<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job: &'a DbJob,
+        cut: &'a crate::resource_support::values::ReplacementCut,
+        now: i64,
+        policy: SeedPolicy,
+        observer: &'a WorkObserver,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        ResourceTripwire.compose_replacement_seed(db, job, cut, now, policy, observer)
+    }
+    fn reseed_verbatim_baseline_bytes<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<i64>, String>> {
+        ResourceTripwire.reseed_verbatim_baseline_bytes(db, job_id)
+    }
+    fn era_source_digest<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job_id: &'a str,
+        from: i64,
+        to: i64,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        ResourceTripwire.era_source_digest(db, job_id, from, to)
+    }
+    fn question_view<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        question: QuestionRef<'a>,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        ResourceTripwire.question_view(orch, question)
+    }
+    fn install_library_entry(
+        &self,
+        orch: &Orchestrator,
+        source: &pack::library::LibrarySource,
+        index: &pack::library::VerifiedIndex,
+        id: &str,
+        lock: Option<&pack::PackLock>,
+    ) -> Result<PackMutationResult, String> {
+        ResourceTripwire.install_library_entry(orch, source, index, id, lock)
+    }
+}
