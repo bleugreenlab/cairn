@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use cairn_platform::stack::BoxFuture;
 
 use super::candidates::{prepare, retirement_detail, without_retired, Merge};
 use super::digest::MergeDigest;
@@ -29,45 +29,52 @@ pub const REFUSAL_MIN: i64 = 3;
 pub const REFUSAL_RATE: f64 = 0.1;
 pub const REFUSAL_REPEAT_SECS: i64 = 3600;
 
-#[async_trait]
 pub trait EvidenceDeps: Send + Sync {
     fn this_device(&self) -> String;
     fn now(&self) -> i64;
-    async fn dbs(&self) -> Vec<Arc<LocalDb>>;
-    async fn embed(&self, purpose: Purpose, texts: Vec<String>) -> Result<Embedded, EmbedFailure>;
-    async fn embed_at(
-        &self,
+    fn dbs<'a>(&'a self) -> BoxFuture<'a, Vec<Arc<LocalDb>>>;
+    fn embed<'a>(
+        &'a self,
+        purpose: Purpose,
+        texts: Vec<String>,
+    ) -> BoxFuture<'a, Result<Embedded, EmbedFailure>>;
+    fn embed_at<'a>(
+        &'a self,
         generation: u64,
         purpose: Purpose,
         texts: Vec<String>,
-    ) -> Result<Embedded, EmbedFailure> {
-        let _ = generation;
-        self.embed(purpose, texts).await
+    ) -> BoxFuture<'a, Result<Embedded, EmbedFailure>> {
+        Box::pin(async move {
+            let _ = generation;
+            self.embed(purpose, texts).await
+        })
     }
     fn embedding_generation(&self) -> u64 {
         0
     }
-    async fn guard_embeddings(
-        &self,
+    fn guard_embeddings<'a>(
+        &'a self,
         generation: u64,
-    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, EmbedFailure> {
-        let _ = generation;
-        Ok(None)
+    ) -> BoxFuture<'a, Result<Option<tokio::sync::OwnedMutexGuard<()>>, EmbedFailure>> {
+        Box::pin(async move {
+            let _ = generation;
+            Ok(None)
+        })
     }
     fn vector_key(&self) -> Option<VectorKey>;
-    async fn judge(
-        &self,
-        project_id: &str,
-        decision: &DecisionNode,
-        input: &str,
-    ) -> Result<Decision, DecisionFailure>;
-    async fn decision_inputs(&self, project_id: &str) -> Result<String, String>;
-    async fn merge_digest(
-        &self,
-        project_id: &str,
-        commit: &str,
-        anchors: &std::collections::HashSet<String>,
-    ) -> Result<Option<MergeDigest>, String>;
+    fn judge<'a>(
+        &'a self,
+        project_id: &'a str,
+        decision: &'a DecisionNode,
+        input: &'a str,
+    ) -> BoxFuture<'a, Result<Decision, DecisionFailure>>;
+    fn decision_inputs<'a>(&'a self, project_id: &'a str) -> BoxFuture<'a, Result<String, String>>;
+    fn merge_digest<'a>(
+        &'a self,
+        project_id: &'a str,
+        commit: &'a str,
+        anchors: &'a std::collections::HashSet<String>,
+    ) -> BoxFuture<'a, Result<Option<MergeDigest>, String>>;
     fn nudge(&self, job_id: &str);
     fn emitter(&self) -> &dyn EventEmitter;
 }
@@ -78,7 +85,6 @@ struct OrchestratorDeps {
     device: String,
 }
 
-#[async_trait]
 impl EvidenceDeps for OrchestratorDeps {
     fn this_device(&self) -> String {
         self.device.clone()
@@ -88,82 +94,99 @@ impl EvidenceDeps for OrchestratorDeps {
         self.orch.services.clock.now()
     }
 
-    async fn dbs(&self) -> Vec<Arc<LocalDb>> {
-        self.orch.db.all_dbs().await
+    fn dbs<'a>(&'a self) -> BoxFuture<'a, Vec<Arc<LocalDb>>> {
+        Box::pin(async move { self.orch.db.all_dbs().await })
     }
 
-    async fn embed(&self, purpose: Purpose, texts: Vec<String>) -> Result<Embedded, EmbedFailure> {
-        self.embedder
-            .embed(Lane::Background, Corpus::Resources, purpose, texts)
-            .await
+    fn embed<'a>(
+        &'a self,
+        purpose: Purpose,
+        texts: Vec<String>,
+    ) -> BoxFuture<'a, Result<Embedded, EmbedFailure>> {
+        Box::pin(async move {
+            self.embedder
+                .embed(Lane::Background, Corpus::Resources, purpose, texts)
+                .await
+        })
     }
 
-    async fn embed_at(
-        &self,
+    fn embed_at<'a>(
+        &'a self,
         generation: u64,
         purpose: Purpose,
         texts: Vec<String>,
-    ) -> Result<Embedded, EmbedFailure> {
-        self.embedder
-            .embed_at(
-                generation,
-                Lane::Background,
-                Corpus::Resources,
-                purpose,
-                texts,
-            )
-            .await
+    ) -> BoxFuture<'a, Result<Embedded, EmbedFailure>> {
+        Box::pin(async move {
+            self.embedder
+                .embed_at(
+                    generation,
+                    Lane::Background,
+                    Corpus::Resources,
+                    purpose,
+                    texts,
+                )
+                .await
+        })
     }
 
     fn embedding_generation(&self) -> u64 {
         self.embedder.generation()
     }
 
-    async fn guard_embeddings(
-        &self,
+    fn guard_embeddings<'a>(
+        &'a self,
         generation: u64,
-    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, EmbedFailure> {
-        self.embedder.guard_generation(generation).await
+    ) -> BoxFuture<'a, Result<Option<tokio::sync::OwnedMutexGuard<()>>, EmbedFailure>> {
+        Box::pin(async move { self.embedder.guard_generation(generation).await })
     }
 
     fn vector_key(&self) -> Option<VectorKey> {
         self.embedder.active(Corpus::Resources)
     }
 
-    async fn judge(
-        &self,
-        project_id: &str,
-        decision: &DecisionNode,
-        input: &str,
-    ) -> Result<Decision, DecisionFailure> {
-        self.orch
-            .decide(Some(project_id), decision, input.to_string())
-            .await
+    fn judge<'a>(
+        &'a self,
+        project_id: &'a str,
+        decision: &'a DecisionNode,
+        input: &'a str,
+    ) -> BoxFuture<'a, Result<Decision, DecisionFailure>> {
+        Box::pin(async move {
+            self.orch
+                .decide(Some(project_id), decision, input.to_string())
+                .await
+        })
     }
 
-    async fn decision_inputs(&self, project_id: &str) -> Result<String, String> {
-        let orch = self.orch.clone();
-        let project_id = project_id.to_string();
-        tokio::task::spawn_blocking(move || orch.decision_inputs(Some(&project_id)))
-            .await
-            .map_err(|error| format!("the decision inputs read failed: {error}"))?
+    fn decision_inputs<'a>(&'a self, project_id: &'a str) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let orch = self.orch.clone();
+            let project_id = project_id.to_string();
+            tokio::task::spawn_blocking(move || orch.decision_inputs(Some(&project_id)))
+                .await
+                .map_err(|error| format!("the decision inputs read failed: {error}"))?
+        })
     }
 
-    async fn merge_digest(
-        &self,
-        project_id: &str,
-        commit: &str,
-        anchors: &std::collections::HashSet<String>,
-    ) -> Result<Option<MergeDigest>, String> {
-        let store =
-            crate::runs::branch::resolve_for_project_read(&self.orch, project_id, "main").await?;
-        let objects = store.object_repository_path;
-        let commit = commit.to_string();
-        let anchors = anchors.clone();
-        tokio::task::spawn_blocking(move || super::digest::digest_at(&objects, &commit, &anchors))
+    fn merge_digest<'a>(
+        &'a self,
+        project_id: &'a str,
+        commit: &'a str,
+        anchors: &'a std::collections::HashSet<String>,
+    ) -> BoxFuture<'a, Result<Option<MergeDigest>, String>> {
+        Box::pin(async move {
+            let store =
+                crate::runs::branch::resolve_for_project_read(&self.orch, project_id, "main")
+                    .await?;
+            let objects = store.object_repository_path;
+            let commit = commit.to_string();
+            let anchors = anchors.clone();
+            tokio::task::spawn_blocking(move || {
+                super::digest::digest_at(&objects, &commit, &anchors)
+            })
             .await
             .map_err(|error| format!("the merge digest read failed: {error}"))?
             .map(Some)
+        })
     }
 
     fn nudge(&self, job_id: &str) {

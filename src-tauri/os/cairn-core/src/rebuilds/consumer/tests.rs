@@ -94,85 +94,97 @@ impl FakeLaunchd {
     }
 }
 
-#[async_trait]
 impl Launchd for FakeLaunchd {
-    async fn state(&self) -> ActorJob {
-        self.job.lock().unwrap().clone()
+    fn state<'a>(&'a self) -> BoxFuture<'a, ActorJob> {
+        Box::pin(async move { self.job.lock().unwrap().clone() })
     }
-    async fn bootstrap(&self, plist: &Path) -> Result<(), String> {
-        self.bootstraps.lock().unwrap().push(plist.to_path_buf());
-        self.set(ActorState::Running);
-        Ok(())
+    fn bootstrap<'a>(&'a self, plist: &'a Path) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.bootstraps.lock().unwrap().push(plist.to_path_buf());
+            self.set(ActorState::Running);
+            Ok(())
+        })
     }
-    async fn bootout(&self) -> Result<(), String> {
-        *self.bootouts.lock().unwrap() += 1;
-        let answer = self.bootout.lock().unwrap().clone();
-        match answer {
-            Bootout::Removes => {
-                self.set(ActorState::Absent);
-                Ok(())
+    fn bootout<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            *self.bootouts.lock().unwrap() += 1;
+            let answer = self.bootout.lock().unwrap().clone();
+            match answer {
+                Bootout::Removes => {
+                    self.set(ActorState::Absent);
+                    Ok(())
+                }
+                Bootout::Fails(text) => Err(text),
+                Bootout::LeavesLoaded => Ok(()),
             }
-            Bootout::Fails(text) => Err(text),
-            Bootout::LeavesLoaded => Ok(()),
-        }
+        })
     }
 }
 
 struct FixedSource;
 
-#[async_trait]
 impl SourceStore for FixedSource {
-    async fn resolve(&self, _: &Orchestrator) -> Result<Source, String> {
-        Ok(Source {
-            project_id: "project".into(),
-            project_key: "project".into(),
-            checkout: PathBuf::from("/nonexistent/checkout"),
-            main_commit: commit('b'),
+    fn resolve<'a>(&'a self, _: &'a Orchestrator) -> BoxFuture<'a, Result<Source, String>> {
+        Box::pin(async move {
+            Ok(Source {
+                project_id: "project".into(),
+                project_key: "project".into(),
+                checkout: PathBuf::from("/nonexistent/checkout"),
+                main_commit: commit('b'),
+            })
         })
     }
-    async fn resolve_commit(
-        &self,
-        _: &Orchestrator,
-        _: &Source,
-        revision: &str,
-    ) -> Result<String, CommitRefusal> {
-        [commit('a'), commit('b'), commit('c')]
-            .into_iter()
-            .find(|known| known.starts_with(revision))
-            .ok_or_else(|| CommitRefusal::Unresolvable(format!("unknown commit {revision}")))
+    fn resolve_commit<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+        revision: &'a str,
+    ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
+        Box::pin(async move {
+            [commit('a'), commit('b'), commit('c')]
+                .into_iter()
+                .find(|known| known.starts_with(revision))
+                .ok_or_else(|| CommitRefusal::Unresolvable(format!("unknown commit {revision}")))
+        })
     }
-    async fn contains(
-        &self,
-        _: &Orchestrator,
-        _: &Source,
-        ancestor: &str,
-        descendant: &str,
-    ) -> Result<bool, String> {
-        let history = [commit('a'), commit('b'), commit('c')];
-        let position = |c: &str| history.iter().position(|h| h == c);
-        match (position(ancestor), position(descendant)) {
-            (Some(a), Some(d)) => Ok(a <= d),
-            _ => Err("unknown commit".into()),
-        }
+    fn contains<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let history = [commit('a'), commit('b'), commit('c')];
+            let position = |c: &str| history.iter().position(|h| h == c);
+            match (position(ancestor), position(descendant)) {
+                (Some(a), Some(d)) => Ok(a <= d),
+                _ => Err("unknown commit".into()),
+            }
+        })
     }
-    async fn commits_since(
-        &self,
-        _: &Orchestrator,
-        _: &Source,
-        _: &str,
-    ) -> Result<CommitsSince, String> {
-        Ok(CommitsSince::default())
+    fn commits_since<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<CommitsSince, String>> {
+        Box::pin(async move { Ok(CommitsSince::default()) })
     }
-    async fn signing_identity(
-        &self,
-        _: &Orchestrator,
-        _: &Source,
-        _: &str,
-    ) -> Result<String, String> {
-        Ok("Developer ID Application: Test".into())
+    fn signing_identity<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move { Ok("Developer ID Application: Test".into()) })
     }
-    async fn object_repository(&self, _: &Orchestrator, _: &Source) -> Result<PathBuf, String> {
-        Ok(PathBuf::from("/nonexistent/store"))
+    fn object_repository<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+    ) -> BoxFuture<'a, Result<PathBuf, String>> {
+        Box::pin(async move { Ok(PathBuf::from("/nonexistent/store")) })
     }
 }
 
@@ -1272,46 +1284,51 @@ async fn a_runner_outside_an_installed_bundle_cannot_offer_rebuilds() {
 
 struct NoSource;
 
-#[async_trait]
 impl SourceStore for NoSource {
-    async fn resolve(&self, _: &Orchestrator) -> Result<Source, String> {
-        panic!("an update install never resolves a source project")
+    fn resolve<'a>(&'a self, _: &'a Orchestrator) -> BoxFuture<'a, Result<Source, String>> {
+        Box::pin(async move { panic!("an update install never resolves a source project") })
     }
-    async fn resolve_commit(
-        &self,
-        _: &Orchestrator,
-        _: &Source,
-        _: &str,
-    ) -> Result<String, CommitRefusal> {
-        panic!("an update install never resolves a commit")
+    fn resolve_commit<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
+        Box::pin(async move { panic!("an update install never resolves a commit") })
     }
-    async fn contains(
-        &self,
-        _: &Orchestrator,
-        _: &Source,
-        _: &str,
-        _: &str,
-    ) -> Result<bool, String> {
-        panic!("an update install never reads history")
+    fn contains<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move { panic!("an update install never reads history") })
     }
-    async fn commits_since(
-        &self,
-        _: &Orchestrator,
-        _: &Source,
-        _: &str,
-    ) -> Result<CommitsSince, String> {
-        panic!("an update install never reads history")
+    fn commits_since<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<CommitsSince, String>> {
+        Box::pin(async move { panic!("an update install never reads history") })
     }
-    async fn signing_identity(
-        &self,
-        _: &Orchestrator,
-        _: &Source,
-        _: &str,
-    ) -> Result<String, String> {
-        panic!("an update install never reads a checkout's signing identity")
+    fn signing_identity<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(
+            async move { panic!("an update install never reads a checkout's signing identity") },
+        )
     }
-    async fn object_repository(&self, _: &Orchestrator, _: &Source) -> Result<PathBuf, String> {
-        panic!("an update install never names a repository")
+    fn object_repository<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a Source,
+    ) -> BoxFuture<'a, Result<PathBuf, String>> {
+        Box::pin(async move { panic!("an update install never names a repository") })
     }
 }
 
@@ -1556,7 +1573,6 @@ impl FakeAdopter {
     }
 }
 
-#[async_trait]
 impl TreeAdopter for FakeAdopter {
     fn generation(&self, _: &Orchestrator) -> Option<u64> {
         *self.generation.lock().unwrap()
@@ -1571,84 +1587,92 @@ impl TreeAdopter for FakeAdopter {
             .map(|(_, key)| key.clone())
             .collect()
     }
-    async fn reservation(
-        &self,
-        _: &Orchestrator,
-        identity: &CommandResourceIdentity,
-    ) -> Option<ResourceReservation> {
-        self.reserved.lock().unwrap().push(identity.key.clone());
-        Some(ResourceReservation {
-            memory_bytes: 14 << 30,
-            concurrency_units: 0,
-            ..ResourceReservation::default()
+    fn reservation<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        identity: &'a CommandResourceIdentity,
+    ) -> BoxFuture<'a, Option<ResourceReservation>> {
+        Box::pin(async move {
+            self.reserved.lock().unwrap().push(identity.key.clone());
+            Some(ResourceReservation {
+                memory_bytes: 14 << 30,
+                concurrency_units: 0,
+                ..ResourceReservation::default()
+            })
         })
     }
-    async fn change(
-        &self,
-        _: &Orchestrator,
+    fn change<'a>(
+        &'a self,
+        _: &'a Orchestrator,
         generation: u64,
         change: ProcessTreeAdoptionChange,
-    ) -> Result<ProcessTreeAdoptionOutcome, String> {
-        if let ProcessTreeAdoptionChange::Adopt { adoption } = &change {
-            if let Some(took) = *self.unanswered.lock().unwrap() {
-                if took {
-                    self.adopted
-                        .lock()
-                        .unwrap()
-                        .push((generation, adoption.key.clone()));
-                }
-                self.changes.lock().unwrap().push((generation, change));
-                return Err("the adoption's answer timed out".into());
-            }
-        }
-        {
-            let mut adopted = self.adopted.lock().unwrap();
-            match &change {
-                ProcessTreeAdoptionChange::Adopt { adoption } => {
-                    adopted.push((generation, adoption.key.clone()))
-                }
-                ProcessTreeAdoptionChange::Release { key } => {
-                    adopted.retain(|(_, held)| held != key)
+    ) -> BoxFuture<'a, Result<ProcessTreeAdoptionOutcome, String>> {
+        Box::pin(async move {
+            if let ProcessTreeAdoptionChange::Adopt { adoption } = &change {
+                if let Some(took) = *self.unanswered.lock().unwrap() {
+                    if took {
+                        self.adopted
+                            .lock()
+                            .unwrap()
+                            .push((generation, adoption.key.clone()));
+                    }
+                    self.changes.lock().unwrap().push((generation, change));
+                    return Err("the adoption's answer timed out".into());
                 }
             }
-        }
-        let outcome = match &change {
-            ProcessTreeAdoptionChange::Adopt { .. } => ProcessTreeAdoptionOutcome::Adopted {
-                leader_start: "1:0".into(),
-            },
-            ProcessTreeAdoptionChange::Release { .. } => ProcessTreeAdoptionOutcome::Released {
-                measured: Some(AdoptedTreeMeasurement {
-                    started_at_unix_ms: 1,
-                    finished_at_unix_ms: 2,
-                    duration_ms: 1,
-                    peak_rss_bytes: Some(12 << 30),
-                    peak_process: None,
-                    measurement_quality:
-                        cairn_common::executor_protocol::ExecutionMeasurementQuality {
-                            duration:
-                                cairn_common::executor_protocol::MeasurementQuality::Approximate,
-                            memory: cairn_common::executor_protocol::MeasurementQuality::Sampled,
-                            disk: cairn_common::executor_protocol::MeasurementQuality::Unavailable,
-                            memory_platform: None,
-                            disk_boundary: "unavailable-outside-a-cell".into(),
-                        },
-                }),
-            },
-        };
-        self.changes.lock().unwrap().push((generation, change));
-        Ok(outcome)
+            {
+                let mut adopted = self.adopted.lock().unwrap();
+                match &change {
+                    ProcessTreeAdoptionChange::Adopt { adoption } => {
+                        adopted.push((generation, adoption.key.clone()))
+                    }
+                    ProcessTreeAdoptionChange::Release { key } => {
+                        adopted.retain(|(_, held)| held != key)
+                    }
+                }
+            }
+            let outcome = match &change {
+                ProcessTreeAdoptionChange::Adopt { .. } => ProcessTreeAdoptionOutcome::Adopted {
+                    leader_start: "1:0".into(),
+                },
+                ProcessTreeAdoptionChange::Release { .. } => ProcessTreeAdoptionOutcome::Released {
+                    measured: Some(AdoptedTreeMeasurement {
+                        started_at_unix_ms: 1,
+                        finished_at_unix_ms: 2,
+                        duration_ms: 1,
+                        peak_rss_bytes: Some(12 << 30),
+                        peak_process: None,
+                        measurement_quality:
+                            cairn_common::executor_protocol::ExecutionMeasurementQuality {
+                                duration:
+                                    cairn_common::executor_protocol::MeasurementQuality::Approximate,
+                                memory:
+                                    cairn_common::executor_protocol::MeasurementQuality::Sampled,
+                                disk:
+                                    cairn_common::executor_protocol::MeasurementQuality::Unavailable,
+                                memory_platform: None,
+                                disk_boundary: "unavailable-outside-a-cell".into(),
+                            },
+                    }),
+                },
+            };
+            self.changes.lock().unwrap().push((generation, change));
+            Ok(outcome)
+        })
     }
-    async fn observe(
-        &self,
-        _: &Orchestrator,
-        identity: &CommandResourceIdentity,
-        _: &AdoptedTreeMeasurement,
+    fn observe<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        identity: &'a CommandResourceIdentity,
+        _: &'a AdoptedTreeMeasurement,
         succeeded: bool,
-    ) {
-        self.observed
-            .lock()
-            .unwrap()
-            .push((identity.key.clone(), succeeded));
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.observed
+                .lock()
+                .unwrap()
+                .push((identity.key.clone(), succeeded));
+        })
     }
 }
 

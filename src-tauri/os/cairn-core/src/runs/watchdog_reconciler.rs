@@ -1,4 +1,4 @@
-use async_trait::async_trait;
+use cairn_platform::stack::BoxFuture;
 
 use crate::runs::watchdog_ledger::{list_open_watchdog_leases, WatchdogLease};
 use cairn_core_base::storage::{DbResult, LocalDb};
@@ -11,30 +11,34 @@ pub enum ReconcileScope<'a> {
     Startup { current_boot_id: &'a str },
 }
 
-#[async_trait]
 impl WatchdogRecovery for crate::orchestrator::Orchestrator {
-    async fn recover(&self, lease: &WatchdogLease) -> Result<RecoveryOutcome, String> {
-        use crate::orchestrator::lifecycle::{
-            recover_provider_watchdog_at_deadline, ProviderWatchdogRecovery,
-        };
+    fn recover<'a>(
+        &'a self,
+        lease: &'a WatchdogLease,
+    ) -> BoxFuture<'a, Result<RecoveryOutcome, String>> {
+        Box::pin(async move {
+            use crate::orchestrator::lifecycle::{
+                recover_provider_watchdog_at_deadline, ProviderWatchdogRecovery,
+            };
 
-        match recover_provider_watchdog_at_deadline(
-            self,
-            &lease.identity,
-            chrono::Utc::now().timestamp(),
-            Some(lease.phase_deadline_at),
-        )? {
-            ProviderWatchdogRecovery::LostClaim => Ok(RecoveryOutcome::LostClaim),
-            ProviderWatchdogRecovery::PreservedUncertain { reason } => {
-                Ok(RecoveryOutcome::PreservedUncertain { reason })
+            match recover_provider_watchdog_at_deadline(
+                self,
+                &lease.identity,
+                chrono::Utc::now().timestamp(),
+                Some(lease.phase_deadline_at),
+            )? {
+                ProviderWatchdogRecovery::LostClaim => Ok(RecoveryOutcome::LostClaim),
+                ProviderWatchdogRecovery::PreservedUncertain { reason } => {
+                    Ok(RecoveryOutcome::PreservedUncertain { reason })
+                }
+                ProviderWatchdogRecovery::Recovered { reason, successor } => {
+                    Ok(RecoveryOutcome::Recovered { reason, successor })
+                }
+                ProviderWatchdogRecovery::Queued { reason, successor } => {
+                    Ok(RecoveryOutcome::Queued { reason, successor })
+                }
             }
-            ProviderWatchdogRecovery::Recovered { reason, successor } => {
-                Ok(RecoveryOutcome::Recovered { reason, successor })
-            }
-            ProviderWatchdogRecovery::Queued { reason, successor } => {
-                Ok(RecoveryOutcome::Queued { reason, successor })
-            }
-        }
+        })
     }
 }
 
@@ -55,9 +59,11 @@ pub enum RecoveryOutcome {
 }
 
 #[allow(clippy::double_must_use)]
-#[async_trait]
 pub trait WatchdogRecovery: Send + Sync {
-    async fn recover(&self, lease: &WatchdogLease) -> Result<RecoveryOutcome, String>;
+    fn recover<'a>(
+        &'a self,
+        lease: &'a WatchdogLease,
+    ) -> BoxFuture<'a, Result<RecoveryOutcome, String>>;
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -169,30 +175,34 @@ mod tests {
         db: Arc<LocalDb>,
     }
 
-    #[async_trait]
     impl WatchdogRecovery for CountingRecovery {
-        async fn recover(&self, lease: &WatchdogLease) -> Result<RecoveryOutcome, String> {
-            if !claim_watchdog_recovery(&self.db, &lease.identity, 300)
+        fn recover<'a>(
+            &'a self,
+            lease: &'a WatchdogLease,
+        ) -> BoxFuture<'a, Result<RecoveryOutcome, String>> {
+            Box::pin(async move {
+                if !claim_watchdog_recovery(&self.db, &lease.identity, 300)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    return Ok(RecoveryOutcome::LostClaim);
+                }
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                finish_watchdog_recovery(
+                    &self.db,
+                    &lease.identity,
+                    300,
+                    true,
+                    "provider_watchdog_recovery",
+                    None,
+                    300,
+                )
                 .await
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(RecoveryOutcome::LostClaim);
-            }
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            finish_watchdog_recovery(
-                &self.db,
-                &lease.identity,
-                300,
-                true,
-                "provider_watchdog_recovery",
-                None,
-                300,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            Ok(RecoveryOutcome::Recovered {
-                reason: "provider_watchdog_recovery".into(),
-                successor: None,
+                .map_err(|error| error.to_string())?;
+                Ok(RecoveryOutcome::Recovered {
+                    reason: "provider_watchdog_recovery".into(),
+                    successor: None,
+                })
             })
         }
     }

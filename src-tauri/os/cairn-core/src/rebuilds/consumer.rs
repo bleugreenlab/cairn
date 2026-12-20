@@ -20,6 +20,7 @@ use cairn_db::storage::rebuilds::{
     UpdateLaunch, UpdateSettlement,
 };
 use cairn_db::storage::requests as request_store;
+use cairn_platform::stack::BoxFuture;
 use serde_json::{json, Value};
 
 use super::{ActorJob, ActorState};
@@ -72,11 +73,10 @@ fn full_commit(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-#[async_trait]
 pub(crate) trait Launchd: Send + Sync {
-    async fn state(&self) -> ActorJob;
-    async fn bootstrap(&self, plist: &Path) -> Result<(), String>;
-    async fn bootout(&self) -> Result<(), String>;
+    fn state<'a>(&'a self) -> BoxFuture<'a, ActorJob>;
+    fn bootstrap<'a>(&'a self, plist: &'a Path) -> BoxFuture<'a, Result<(), String>>;
+    fn bootout<'a>(&'a self) -> BoxFuture<'a, Result<(), String>>;
 }
 
 #[cfg(target_os = "macos")]
@@ -105,22 +105,23 @@ async fn launchctl(verb: &str, args: &[std::ffi::OsString]) -> Result<(), String
 }
 
 #[cfg(target_os = "macos")]
-#[async_trait]
 impl Launchd for GuiDomain {
-    async fn state(&self) -> ActorJob {
-        super::actor_state().await
+    fn state<'a>(&'a self) -> BoxFuture<'a, ActorJob> {
+        Box::pin(super::actor_state())
     }
 
-    async fn bootstrap(&self, plist: &Path) -> Result<(), String> {
-        launchctl("bootstrap", &[gui_domain().into(), plist.into()]).await
+    fn bootstrap<'a>(&'a self, plist: &'a Path) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move { launchctl("bootstrap", &[gui_domain().into(), plist.into()]).await })
     }
 
-    async fn bootout(&self) -> Result<(), String> {
-        launchctl(
-            "bootout",
-            &[format!("{}/{ACTOR_LABEL}", gui_domain()).into()],
-        )
-        .await
+    fn bootout<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            launchctl(
+                "bootout",
+                &[format!("{}/{ACTOR_LABEL}", gui_domain()).into()],
+            )
+            .await
+        })
     }
 }
 
@@ -139,39 +140,38 @@ pub(crate) struct CommitsSince {
     pub recent: Vec<(String, String)>,
 }
 
-#[async_trait]
 pub(crate) trait SourceStore: Send + Sync {
-    async fn resolve(&self, orch: &Orchestrator) -> Result<Source, String>;
-    async fn resolve_commit(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-        revision: &str,
-    ) -> Result<String, CommitRefusal>;
-    async fn contains(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-        ancestor: &str,
-        descendant: &str,
-    ) -> Result<bool, String>;
-    async fn commits_since(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-        running: &str,
-    ) -> Result<CommitsSince, String>;
-    async fn signing_identity(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-        commit: &str,
-    ) -> Result<String, String>;
-    async fn object_repository(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-    ) -> Result<PathBuf, String>;
+    fn resolve<'a>(&'a self, orch: &'a Orchestrator) -> BoxFuture<'a, Result<Source, String>>;
+    fn resolve_commit<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+        revision: &'a str,
+    ) -> BoxFuture<'a, Result<String, CommitRefusal>>;
+    fn contains<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, Result<bool, String>>;
+    fn commits_since<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+        running: &'a str,
+    ) -> BoxFuture<'a, Result<CommitsSince, String>>;
+    fn signing_identity<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>>;
+    fn object_repository<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+    ) -> BoxFuture<'a, Result<PathBuf, String>>;
 }
 
 struct ProjectStores;
@@ -208,136 +208,152 @@ pub(crate) fn builds_cairn(tauri_conf: &str) -> bool {
         .is_ok_and(|value| value["identifier"].as_str() == Some(CAIRN_BUNDLE_IDENTIFIER))
 }
 
-#[async_trait]
 impl SourceStore for ProjectStores {
-    async fn resolve(&self, orch: &Orchestrator) -> Result<Source, String> {
-        let projects = orch
-            .db
-            .local
-            .query_all(
-                "SELECT id,key,repo_path FROM projects WHERE is_workspace=0 ORDER BY key"
-                    .to_string(),
-                (),
-                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+    fn resolve<'a>(&'a self, orch: &'a Orchestrator) -> BoxFuture<'a, Result<Source, String>> {
+        Box::pin(async move {
+            let projects = orch
+                .db
+                .local
+                .query_all(
+                    "SELECT id,key,repo_path FROM projects WHERE is_workspace=0 ORDER BY key"
+                        .to_string(),
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+                )
+                .await
+                .map_err(|error| format!("projects are unreadable: {error}"))?;
+            let mut found = Vec::new();
+            for (id, key, repo) in projects {
+                let conf = Path::new(&repo).join("src-tauri").join("tauri.conf.json");
+                let Ok(text) = tokio::fs::read_to_string(&conf).await else {
+                    continue;
+                };
+                if builds_cairn(&text) {
+                    found.push((id, key, PathBuf::from(repo)));
+                }
+            }
+            let (project_id, project_key, checkout) = match found.len() {
+                1 => found.remove(0),
+                0 => return Err(format!("no project on this install builds Cairn (no checkout's src-tauri/tauri.conf.json has identifier {CAIRN_BUNDLE_IDENTIFIER:?})")),
+                _ => return Err(format!(
+                    "several projects build Cairn ({}); the rebuild source is ambiguous",
+                    found.iter().map(|(_, key, _)| key.as_str()).collect::<Vec<_>>().join(", ")
+                )),
+            };
+            let main =
+                crate::runs::branch::resolve_for_project_read(orch, &project_id, "main").await?;
+            Ok(Source {
+                project_id,
+                project_key,
+                checkout,
+                main_commit: main.commit_id,
+            })
+        })
+    }
+
+    fn resolve_commit<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+        revision: &'a str,
+    ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
+        Box::pin(async move {
+            crate::runs::branch::resolve_project_commit(orch, &source.project_id, revision).await
+        })
+    }
+
+    fn contains<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let store =
+                crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main")
+                    .await?;
+            cairn_vcs::history::contains(&store.repository_path, ancestor, descendant)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn commits_since<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+        running: &'a str,
+    ) -> BoxFuture<'a, Result<CommitsSince, String>> {
+        Box::pin(async move {
+            let store =
+                crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main")
+                    .await?;
+            let limit = Duration::from_secs(5);
+            let ancestry = cairn_vcs::history::ancestry(
+                &store.repository_path,
+                running,
+                &source.main_commit,
+                500,
+                limit,
             )
             .await
-            .map_err(|error| format!("projects are unreadable: {error}"))?;
-        let mut found = Vec::new();
-        for (id, key, repo) in projects {
-            let conf = Path::new(&repo).join("src-tauri").join("tauri.conf.json");
-            let Ok(text) = tokio::fs::read_to_string(&conf).await else {
-                continue;
-            };
-            if builds_cairn(&text) {
-                found.push((id, key, PathBuf::from(repo)));
-            }
-        }
-        let (project_id, project_key, checkout) = match found.len() {
-            1 => found.remove(0),
-            0 => return Err(format!("no project on this install builds Cairn (no checkout's src-tauri/tauri.conf.json has identifier {CAIRN_BUNDLE_IDENTIFIER:?})")),
-            _ => return Err(format!(
-                "several projects build Cairn ({}); the rebuild source is ambiguous",
-                found.iter().map(|(_, key, _)| key.as_str()).collect::<Vec<_>>().join(", ")
-            )),
-        };
-        let main = crate::runs::branch::resolve_for_project_read(orch, &project_id, "main").await?;
-        Ok(Source {
-            project_id,
-            project_key,
-            checkout,
-            main_commit: main.commit_id,
-        })
-    }
-
-    async fn resolve_commit(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-        revision: &str,
-    ) -> Result<String, CommitRefusal> {
-        crate::runs::branch::resolve_project_commit(orch, &source.project_id, revision).await
-    }
-
-    async fn contains(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-        ancestor: &str,
-        descendant: &str,
-    ) -> Result<bool, String> {
-        let store =
-            crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main").await?;
-        cairn_vcs::history::contains(&store.repository_path, ancestor, descendant)
+            .map_err(|error| error.to_string())?;
+            let page = cairn_vcs::history::log(
+                &store.repository_path,
+                cairn_vcs::history::LogQuery {
+                    to: source.main_commit.clone(),
+                    from: Some(running.to_string()),
+                    path: None,
+                    limit: 20,
+                    offset: 0,
+                },
+                limit,
+            )
             .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn commits_since(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-        running: &str,
-    ) -> Result<CommitsSince, String> {
-        let store =
-            crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main").await?;
-        let limit = Duration::from_secs(5);
-        let ancestry = cairn_vcs::history::ancestry(
-            &store.repository_path,
-            running,
-            &source.main_commit,
-            500,
-            limit,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        let page = cairn_vcs::history::log(
-            &store.repository_path,
-            cairn_vcs::history::LogQuery {
-                to: source.main_commit.clone(),
-                from: Some(running.to_string()),
-                path: None,
-                limit: 20,
-                offset: 0,
-            },
-            limit,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        Ok(CommitsSince {
-            count: ancestry.ahead.count,
-            capped: ancestry.ahead.capped,
-            recent: page
-                .entries
-                .iter()
-                .map(|entry| (entry.commit_id.clone(), entry.subject().to_string()))
-                .collect(),
+            .map_err(|error| error.to_string())?;
+            Ok(CommitsSince {
+                count: ancestry.ahead.count,
+                capped: ancestry.ahead.capped,
+                recent: page
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.commit_id.clone(), entry.subject().to_string()))
+                    .collect(),
+            })
         })
     }
 
-    async fn signing_identity(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-        commit: &str,
-    ) -> Result<String, String> {
-        let store =
-            crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main").await?;
-        let commit = commit.to_string();
-        tokio::task::spawn_blocking(move || {
-            signing_identity_at(&store.object_repository_path, &commit)
+    fn signing_identity<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let store =
+                crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main")
+                    .await?;
+            let commit = commit.to_string();
+            tokio::task::spawn_blocking(move || {
+                signing_identity_at(&store.object_repository_path, &commit)
+            })
+            .await
+            .map_err(|error| format!("reading tauri.conf.json did not finish: {error}"))?
         })
-        .await
-        .map_err(|error| format!("reading tauri.conf.json did not finish: {error}"))?
     }
 
-    async fn object_repository(
-        &self,
-        orch: &Orchestrator,
-        source: &Source,
-    ) -> Result<PathBuf, String> {
-        let store =
-            crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main").await?;
-        Ok(store.object_repository_path)
+    fn object_repository<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        source: &'a Source,
+    ) -> BoxFuture<'a, Result<PathBuf, String>> {
+        Box::pin(async move {
+            let store =
+                crate::runs::branch::resolve_for_project_read(orch, &source.project_id, "main")
+                    .await?;
+            Ok(store.object_repository_path)
+        })
     }
 }
 
@@ -783,33 +799,31 @@ fn release_build_identity() -> CommandResourceIdentity {
     }
 }
 
-#[async_trait]
 pub(crate) trait TreeAdopter: Send + Sync {
     fn generation(&self, orch: &Orchestrator) -> Option<u64>;
     fn adopted_keys(&self, orch: &Orchestrator) -> Vec<String>;
-    async fn reservation(
-        &self,
-        orch: &Orchestrator,
-        identity: &CommandResourceIdentity,
-    ) -> Option<ResourceReservation>;
-    async fn change(
-        &self,
-        orch: &Orchestrator,
+    fn reservation<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        identity: &'a CommandResourceIdentity,
+    ) -> BoxFuture<'a, Option<ResourceReservation>>;
+    fn change<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
         generation: u64,
         change: ProcessTreeAdoptionChange,
-    ) -> Result<ProcessTreeAdoptionOutcome, String>;
-    async fn observe(
-        &self,
-        orch: &Orchestrator,
-        identity: &CommandResourceIdentity,
-        measured: &AdoptedTreeMeasurement,
+    ) -> BoxFuture<'a, Result<ProcessTreeAdoptionOutcome, String>>;
+    fn observe<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        identity: &'a CommandResourceIdentity,
+        measured: &'a AdoptedTreeMeasurement,
         succeeded: bool,
-    );
+    ) -> BoxFuture<'a, ()>;
 }
 
 struct ColocatedExecutor;
 
-#[async_trait]
 impl TreeAdopter for ColocatedExecutor {
     fn generation(&self, orch: &Orchestrator) -> Option<u64> {
         orch.fleet.colocated_generation()
@@ -817,35 +831,41 @@ impl TreeAdopter for ColocatedExecutor {
     fn adopted_keys(&self, orch: &Orchestrator) -> Vec<String> {
         orch.fleet.colocated_adopted_keys(ACTOR_LABEL)
     }
-    async fn reservation(
-        &self,
-        orch: &Orchestrator,
-        identity: &CommandResourceIdentity,
-    ) -> Option<ResourceReservation> {
-        orch.fleet
-            .colocated_release_build_reservation(orch.db.local.clone(), identity)
-            .await
+    fn reservation<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        identity: &'a CommandResourceIdentity,
+    ) -> BoxFuture<'a, Option<ResourceReservation>> {
+        Box::pin(async move {
+            orch.fleet
+                .colocated_release_build_reservation(orch.db.local.clone(), identity)
+                .await
+        })
     }
-    async fn change(
-        &self,
-        orch: &Orchestrator,
+    fn change<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
         generation: u64,
         change: ProcessTreeAdoptionChange,
-    ) -> Result<ProcessTreeAdoptionOutcome, String> {
-        orch.fleet
-            .change_process_tree_adoption(generation, change)
-            .await
+    ) -> BoxFuture<'a, Result<ProcessTreeAdoptionOutcome, String>> {
+        Box::pin(async move {
+            orch.fleet
+                .change_process_tree_adoption(generation, change)
+                .await
+        })
     }
-    async fn observe(
-        &self,
-        orch: &Orchestrator,
-        identity: &CommandResourceIdentity,
-        measured: &AdoptedTreeMeasurement,
+    fn observe<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+        identity: &'a CommandResourceIdentity,
+        measured: &'a AdoptedTreeMeasurement,
         succeeded: bool,
-    ) {
-        orch.fleet
-            .observe_adopted_release(orch.db.local.clone(), identity, measured, succeeded)
-            .await;
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            orch.fleet
+                .observe_adopted_release(orch.db.local.clone(), identity, measured, succeeded)
+                .await;
+        })
     }
 }
 

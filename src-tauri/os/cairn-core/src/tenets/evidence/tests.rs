@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
+use cairn_platform::stack::BoxFuture;
 use serde_json::{json, Value};
 
 use super::events::{self, NewEvent, PendingEvent};
@@ -242,7 +242,6 @@ impl Fake {
     }
 }
 
-#[async_trait]
 impl EvidenceDeps for Fake {
     fn this_device(&self) -> String {
         self.device.clone()
@@ -250,32 +249,40 @@ impl EvidenceDeps for Fake {
     fn now(&self) -> i64 {
         self.now.load(Ordering::SeqCst)
     }
-    async fn dbs(&self) -> Vec<Arc<LocalDb>> {
-        self.dbs.clone()
+    fn dbs<'a>(&'a self) -> BoxFuture<'a, Vec<Arc<LocalDb>>> {
+        Box::pin(async move { self.dbs.clone() })
     }
-    async fn embed(&self, purpose: Purpose, texts: Vec<String>) -> Result<Embedded, Outcome> {
-        let index = {
-            let mut calls = self.embed_calls.lock().unwrap();
-            calls.push((texts.clone(), purpose));
-            calls.len() - 1
-        };
-        match self.failures.lock().unwrap().get(&index) {
-            Some(EmbedFailure::NoToken) => return Err(Outcome::Unconfigured),
-            Some(EmbedFailure::Paused) => {
-                return Err(Outcome::Paused {
-                    retry_at: std::time::SystemTime::now(),
-                })
+    fn embed<'a>(
+        &'a self,
+        purpose: Purpose,
+        texts: Vec<String>,
+    ) -> BoxFuture<'a, Result<Embedded, Outcome>> {
+        Box::pin(async move {
+            let index = {
+                let mut calls = self.embed_calls.lock().unwrap();
+                calls.push((texts.clone(), purpose));
+                calls.len() - 1
+            };
+            match self.failures.lock().unwrap().get(&index) {
+                Some(EmbedFailure::NoToken) => return Err(Outcome::Unconfigured),
+                Some(EmbedFailure::Paused) => {
+                    return Err(Outcome::Paused {
+                        retry_at: std::time::SystemTime::now(),
+                    })
+                }
+                Some(EmbedFailure::Gateway) => {
+                    return Err(Outcome::Failed("embed gateway returned 503".into()))
+                }
+                Some(EmbedFailure::Refused) => {
+                    return Err(Outcome::Rejected("text 0 is empty".into()))
+                }
+                None => {}
             }
-            Some(EmbedFailure::Gateway) => {
-                return Err(Outcome::Failed("embed gateway returned 503".into()))
-            }
-            Some(EmbedFailure::Refused) => return Err(Outcome::Rejected("text 0 is empty".into())),
-            None => {}
-        }
-        Ok(Embedded {
-            vectors: texts.iter().map(|text| self.vector(text)).collect(),
-            model: "fake-embed".into(),
-            dims: 4,
+            Ok(Embedded {
+                vectors: texts.iter().map(|text| self.vector(text)).collect(),
+                model: "fake-embed".into(),
+                dims: 4,
+            })
         })
     }
     fn vector_key(&self) -> Option<VectorKey> {
@@ -284,46 +291,53 @@ impl EvidenceDeps for Fake {
             dims: Some(4),
         })
     }
-    async fn judge(
-        &self,
-        project_id: &str,
-        decision: &DecisionNode,
-        input: &str,
-    ) -> Result<Decision, DecisionFailure> {
-        self.judge_calls.lock().unwrap().push(JudgeCall {
-            project_id: project_id.into(),
-            questions: decision.questions.clone(),
-            input: input.into(),
-        });
-        let other = self.during_judge.lock().unwrap().take();
-        if let Some(other) = other {
-            wake::recheck_contradictions(other.as_ref()).await;
-        }
-        self.now
-            .fetch_add(self.judge_advance.load(Ordering::SeqCst), Ordering::SeqCst);
-        if let Some(failure) = self.judge_failure.lock().unwrap().clone() {
-            return Err(failure);
-        }
-        let verdicts = self.verdicts.lock().unwrap().clone();
-        Ok(Decision {
-            provider: "custom:fake".into(),
-            model: "fake-decider".into(),
-            answers: fake_answers(&decision.questions, &verdicts),
-            prompt_tokens: None,
-            usage: Default::default(),
+    fn judge<'a>(
+        &'a self,
+        project_id: &'a str,
+        decision: &'a DecisionNode,
+        input: &'a str,
+    ) -> BoxFuture<'a, Result<Decision, DecisionFailure>> {
+        Box::pin(async move {
+            self.judge_calls.lock().unwrap().push(JudgeCall {
+                project_id: project_id.into(),
+                questions: decision.questions.clone(),
+                input: input.into(),
+            });
+            let other = self.during_judge.lock().unwrap().take();
+            if let Some(other) = other {
+                wake::recheck_contradictions(other.as_ref()).await;
+            }
+            self.now
+                .fetch_add(self.judge_advance.load(Ordering::SeqCst), Ordering::SeqCst);
+            if let Some(failure) = self.judge_failure.lock().unwrap().clone() {
+                return Err(failure);
+            }
+            let verdicts = self.verdicts.lock().unwrap().clone();
+            Ok(Decision {
+                provider: "custom:fake".into(),
+                model: "fake-decider".into(),
+                answers: fake_answers(&decision.questions, &verdicts),
+                prompt_tokens: None,
+                usage: Default::default(),
+            })
         })
     }
-    async fn decision_inputs(&self, _project_id: &str) -> Result<String, String> {
-        Ok(self.inputs.lock().unwrap().clone())
+    fn decision_inputs<'a>(
+        &'a self,
+        _project_id: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move { Ok(self.inputs.lock().unwrap().clone()) })
     }
-    async fn merge_digest(
-        &self,
-        _project_id: &str,
-        commit: &str,
-        _anchors: &std::collections::HashSet<String>,
-    ) -> Result<Option<digest::MergeDigest>, String> {
-        self.digest_calls.lock().unwrap().push(commit.into());
-        self.digest.lock().unwrap().clone()
+    fn merge_digest<'a>(
+        &'a self,
+        _project_id: &'a str,
+        commit: &'a str,
+        _anchors: &'a std::collections::HashSet<String>,
+    ) -> BoxFuture<'a, Result<Option<digest::MergeDigest>, String>> {
+        Box::pin(async move {
+            self.digest_calls.lock().unwrap().push(commit.into());
+            self.digest.lock().unwrap().clone()
+        })
     }
     fn nudge(&self, job_id: &str) {
         self.nudges.lock().unwrap().push(job_id.into());
