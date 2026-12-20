@@ -33,6 +33,8 @@ const PROCESS_KEY: &str = "dev-instance";
 /// to that checkout's root.
 const RUNTIME_ENTRYPOINT: &str = "scripts/dev-instance-runtime.ts";
 const READY_MARKER: &str = "CAIRN_DEV_INSTANCE_READY=";
+// WHY: The 14.15 GiB cold process-tree peak on a 24 GiB Mac needs build headroom.
+const NATIVE_DEV_MEMORY_BYTES: u64 = 18 * 1024 * 1024 * 1024;
 const LEASE_TIMEOUT_MS: u64 = 30_000;
 const RECLAIM_GRACE_MS: u64 = 10_000;
 const RENEW_INTERVAL: Duration = Duration::from_secs(10);
@@ -300,7 +302,21 @@ fn parse_dev_runner_processes(output: &str) -> Vec<DevRunnerProcess> {
 
 /// Reconcile dev residencies left behind by issues that reached a terminal
 /// state before deterministic teardown was introduced.
-pub async fn sweep_terminal_issue_instances(orch: &Orchestrator) -> Result<usize, String> {
+pub async fn sweep_terminal_issue_instances(
+    orch: &Orchestrator,
+    executor_id: &str,
+    generation: u64,
+    mut inventory: cairn_common::executor_protocol::FleetSnapshot,
+    active: impl Fn(&str) -> bool,
+) -> Result<usize, String> {
+    inventory.cells.retain(|cell| {
+        cell.residency.as_ref().is_some_and(|residency| {
+            matches!(residency.holder, ResidencyHolder::DevInstance { .. })
+        })
+    });
+    if inventory.cells.is_empty() {
+        return Ok(0);
+    }
     let mut targets: std::collections::BTreeMap<String, (Vec<String>, Vec<String>)> =
         std::collections::BTreeMap::new();
     for db in orch.db.all_dbs().await {
@@ -344,13 +360,23 @@ pub async fn sweep_terminal_issue_instances(orch: &Orchestrator) -> Result<usize
 
     let mut released = 0;
     for (project_id, (job_ids, branches)) in targets {
-        let fences = issue_instance_fences(orch.fleet.snapshot(), &project_id, &job_ids, &branches);
-        released += fences.len();
+        let fences = issue_instance_fences(inventory.clone(), &project_id, &job_ids, &branches);
         let mut failures = Vec::new();
         for fence in fences {
+            let ResidencyHolder::DevInstance { instance_id } = &fence.holder else {
+                continue;
+            };
+            if active(instance_id)
+                || !orch
+                    .fleet
+                    .dev_sweep_can_release(executor_id, generation, &fence)
+            {
+                continue;
+            }
             let holder = fence.holder.clone();
-            if let Err(diagnostic) = crate::fleet::residency::release(orch, &fence).await {
-                failures.push(format!("{holder:?}: {diagnostic}"));
+            match crate::fleet::residency::release(orch, &fence).await {
+                Ok(()) => released += 1,
+                Err(diagnostic) => failures.push(format!("{holder:?}: {diagnostic}")),
             }
         }
         if !failures.is_empty() {
@@ -1124,72 +1150,29 @@ impl EventForwarder {
     }
 }
 
-/// Run one launch for `actor`, the requester the runner admitted. The instance
-/// home is claimed for `actor` before anything else happens (see
-/// [`home_owner`]): a home an agent's job did not create is refused there,
-/// before a lease is taken or the runtime is started, so none of the runtime's
-/// stop-runner, seeding, backup or migration paths is ever reached.
 pub async fn run_launch_session(
     orch: Orchestrator,
     request: DevInstanceLaunchRequest,
     events: mpsc::UnboundedSender<DevInstanceLaunchEvent>,
     resolution: DevInstanceResolution,
     actor: home_owner::LaunchActor,
-    controls: mpsc::UnboundedReceiver<DevInstanceLaunchControl>,
-) {
-    // Instance homes live under the real OS home, as the runtime derives them,
-    // whatever CAIRN_HOME this runner itself runs with.
-    let home_root = cairn_common::paths::os_home_dir();
-    run_launch_session_from(
-        orch,
-        request,
-        events,
-        resolution,
-        actor,
-        home_root.as_deref(),
-        controls,
-    )
-    .await;
-}
-
-async fn run_launch_session_from(
-    orch: Orchestrator,
-    request: DevInstanceLaunchRequest,
-    events: mpsc::UnboundedSender<DevInstanceLaunchEvent>,
-    resolution: DevInstanceResolution,
-    actor: home_owner::LaunchActor,
-    home_root: Option<&Path>,
     mut controls: mpsc::UnboundedReceiver<DevInstanceLaunchControl>,
 ) {
     let _ = events.send(DevInstanceLaunchEvent::Resolved {
         selector: resolution.selector.clone(),
         commit_id: resolution.commit_id.clone(),
     });
-    let claimed = match home_root {
-        Some(root) => home_owner::claim_instance_home(
-            root,
-            &resolution.selector,
-            &resolution.commit_id,
-            &actor,
-        ),
-        None => Err(
-            "Refused: the OS home directory cannot be determined, so the instance home this launch would use cannot be checked. Nothing was changed."
-                .to_string(),
-        ),
-    };
-    if let Err(diagnostic) = claimed {
+
+    let overrides: Vec<_> = request
+        .env
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    if let Err(diagnostic) = crate::fleet::residency::refuse_runner_credentials(&orch, &overrides) {
         fail(
             &events,
-            DevInstanceLaunchFailure::InstanceHomeRefused { diagnostic },
+            DevInstanceLaunchFailure::InvalidRequest { diagnostic },
         );
-        return;
-    }
-    if orch.fleet.executor_generation().is_none() {
-        let _ = events.send(DevInstanceLaunchEvent::Failed {
-            failure: DevInstanceLaunchFailure::ColocatedExecutorUnavailable {
-                diagnostic: "the colocated executor is not connected".into(),
-            },
-        });
         return;
     }
 
@@ -1197,6 +1180,11 @@ async fn run_launch_session_from(
     let holder = ResidencyHolder::DevInstance {
         instance_id: format!("{}:{branch_key}", resolution.project_id),
     };
+    let previous = orch
+        .fleet
+        .residency_route_executor(&holder)
+        .and_then(|executor_id| orch.fleet.routed_cell(&executor_id, &holder))
+        .map(|cell| (cell.residency.incarnation_id, cell.cell_epoch));
     let _ = events.send(DevInstanceLaunchEvent::Acquiring);
     let acquire = orch
         .fleet
@@ -1204,7 +1192,9 @@ async fn run_launch_session_from(
             orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(ResidencyAcquireRequest {
-                    explicit_executor_name: None,
+                    dev_setup_memory_bytes: NATIVE_DEV_MEMORY_BYTES,
+                    dev_home_actor: Some(actor),
+                    explicit_executor_name: request.executor.clone(),
                     holder: holder.clone(),
                     owner_ref: resolution.owner_ref.clone(),
                     selector: Some(resolution.selector.clone()),
@@ -1220,7 +1210,7 @@ async fn run_launch_session_from(
                     // concurrency its server holds is declared on the server
                     // process, not here.
                     footprint: ResidencyFootprint {
-                        memory_bytes: 2 * 1024 * 1024 * 1024,
+                        memory_bytes: 0,
                         disk_growth_bytes: 8 * 1024 * 1024 * 1024,
                     },
                     death_policy: OwnerDeathPolicy {
@@ -1236,13 +1226,25 @@ async fn run_launch_session_from(
             },
         )
         .await;
-    let fence = match acquire {
+    let (fence, executor) = match acquire {
+        ResidencyResult::State { ref cell } if cell.occupancy.live_processes().next().is_some() => {
+            fail(
+                &events,
+                DevInstanceLaunchFailure::ConflictingLaunch {
+                    diagnostic: "the native dev residency already has a live process".into(),
+                },
+            );
+            return;
+        }
         ResidencyResult::State { ref cell } => match cell.residency.as_ref() {
-            Some(residency) => cairn_common::executor_protocol::ResidencyFence {
-                holder,
-                incarnation_id: residency.incarnation_id.clone(),
-                cell_epoch: cell.cell_epoch,
-            },
+            Some(residency) => (
+                cairn_common::executor_protocol::ResidencyFence {
+                    holder,
+                    incarnation_id: residency.incarnation_id.clone(),
+                    cell_epoch: cell.cell_epoch,
+                },
+                orch.fleet.executor_name_for_text(&cell.executor_id),
+            ),
             None => {
                 fail(
                     &events,
@@ -1279,7 +1281,10 @@ async fn run_launch_session_from(
             return;
         }
     };
-    let _ = events.send(DevInstanceLaunchEvent::Acquired);
+    let acquired_new = previous.as_ref().is_none_or(|(incarnation, epoch)| {
+        *incarnation != fence.incarnation_id || *epoch != fence.cell_epoch
+    });
+    let _ = events.send(DevInstanceLaunchEvent::Acquired { executor });
     if let Err(diagnostic) =
         crate::fleet::residency::refresh(&orch, &fence, &resolution.commit_id).await
     {
@@ -1287,7 +1292,9 @@ async fn run_launch_session_from(
             &events,
             DevInstanceLaunchFailure::LeaseUnavailable { diagnostic },
         );
-        let _ = crate::fleet::residency::release(&orch, &fence).await;
+        if acquired_new {
+            let _ = crate::fleet::residency::release(&orch, &fence).await;
+        }
         return;
     }
 
@@ -1324,12 +1331,9 @@ async fn run_launch_session_from(
                 kind: ResidentProcessKind::DevInstance {
                     source_terminal_session_id: request.source_terminal_session_id.clone(),
                 },
-                // The dev server is the thing that works, so it is the thing
-                // that is charged. Its memory and disk are the residency's
-                // footprint, declared at acquire.
                 reservation: Some(ResourceReservation {
                     stated: None,
-                    memory_bytes: 0,
+                    memory_bytes: NATIVE_DEV_MEMORY_BYTES,
                     disk_growth_bytes: 0,
                     concurrency_units: 1,
                     source: ResourceReservationSource::Declared,
@@ -1390,7 +1394,9 @@ async fn run_launch_session_from(
         }
     };
     let Some(process_generation) = process_generation else {
-        crate::fleet::residency::rollback(&orch, &fence, PROCESS_KEY).await;
+        if acquired_new {
+            let _ = crate::fleet::residency::release(&orch, &fence).await;
+        }
         forwarder.close();
         return;
     };
@@ -1706,6 +1712,7 @@ mod tests {
             last_affinity_key: None,
             preparation_fingerprint: None,
             residency: holder.map(|holder| cairn_common::executor_protocol::CellResidency {
+                dev_setup_memory_bytes: 0,
                 shared_memory_acquisitions: Vec::new(),
                 retirement: None,
                 holder,
@@ -1791,6 +1798,7 @@ mod tests {
             project_id: "proj-1".into(),
             selector: selector.map(str::to_string),
             checkout: checkout.map(|path| path.to_string_lossy().into_owned()),
+            executor: None,
             source_terminal_session_id: None,
             seed: "empty".into(),
             env: Default::default(),
@@ -2536,9 +2544,11 @@ mod tests {
     }
 
     #[test]
-    fn dev_instance_placement_is_colocated() {
-        let acquisition = ResidencyAcquireRequest {
-            explicit_executor_name: None,
+    fn dev_instance_placement_is_transferable() {
+        let mut acquisition = ResidencyAcquireRequest {
+            dev_setup_memory_bytes: NATIVE_DEV_MEMORY_BYTES,
+            dev_home_actor: Some(home_owner::LaunchActor::Operator),
+            explicit_executor_name: Some("mac".into()),
             holder: ResidencyHolder::DevInstance {
                 instance_id: "p:main".into(),
             },
@@ -2561,7 +2571,25 @@ mod tests {
             waiting_since_unix_ms: 0,
         };
         let request = crate::fleet::residency_placement_request_for_test(&acquisition);
-        assert_eq!(request.pinned_executor_id, Some("colocated".into()));
+        assert_eq!(request.pinned_executor_id, None);
+        assert!(matches!(
+            request.repository,
+            RepositoryLocator::ManagedObjects { .. }
+        ));
+        assert_eq!(request.base_commit, "abc");
+        assert_eq!(request.executor.unwrap().name.as_deref(), Some("mac"));
+        assert_eq!(
+            request.resource_reservation.memory_bytes,
+            NATIVE_DEV_MEMORY_BYTES
+        );
+        acquisition.dev_setup_memory_bytes = 0;
+        acquisition.dev_home_actor = None;
+        acquisition.explicit_executor_name = None;
+        acquisition.holder = ResidencyHolder::BranchPreview {
+            preview_id: "preview".into(),
+        };
+        let preview = crate::fleet::residency_placement_request_for_test(&acquisition);
+        assert_eq!(preview.pinned_executor_id.as_deref(), Some("colocated"));
     }
 
     #[test]

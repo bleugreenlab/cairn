@@ -253,10 +253,16 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn reserve_pending_residency_route(&self, route: ResidencyRoute) -> Result<(), String> {
         debug_assert!(route.pending);
         self.update_residency_routes(|routes| {
-            routes.insert(
-                (route.executor_id.clone(), route.holder.storage_key()),
-                route,
-            );
+            use std::collections::hash_map::Entry;
+            match routes.entry((route.executor_id.clone(), route.holder.storage_key())) {
+                Entry::Vacant(entry) => {
+                    entry.insert(route);
+                }
+                Entry::Occupied(mut entry) if entry.get().pending => {
+                    entry.insert(route);
+                }
+                Entry::Occupied(_) => {}
+            }
         })
     }
 
@@ -683,6 +689,8 @@ pub const RUNTIME_CONFIG_WAIT_MS: u64 = 30_000;
 
 pub fn residency_runtime_config_request(residency: &CellResidency) -> CellRequest {
     residency_placement_request(&ResidencyAcquireRequest {
+        dev_setup_memory_bytes: 0,
+        dev_home_actor: None,
         explicit_executor_name: None,
         holder: residency.holder.clone(),
         repository: residency.repository.clone(),
@@ -710,21 +718,16 @@ pub struct HomePrices {
 impl HomePrices {
     pub fn placement(&self, acquisition: &ResidencyAcquireRequest) -> CellRequest {
         let mut request = residency_placement_request(acquisition);
-        request.required_peer_features = self.required_peer_features.clone();
+        request
+            .required_peer_features
+            .extend(self.required_peer_features.iter().copied());
         request.fenced_spawn = self.fenced_spawn;
         request
     }
 }
 
-fn serves_operator_localhost(holder: &ResidencyHolder) -> bool {
-    matches!(
-        holder,
-        ResidencyHolder::DevInstance { .. } | ResidencyHolder::BranchPreview { .. }
-    )
-}
-
 pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> CellRequest {
-    let colocated = serves_operator_localhost(&acquisition.holder);
+    let colocated = matches!(acquisition.holder, ResidencyHolder::BranchPreview { .. });
     CellRequest {
         request_id: residency_queue_entry_id(&acquisition.holder),
         attempt_id: RESIDENCY_ACQUIRE_ATTEMPT_ID.into(),
@@ -775,7 +778,15 @@ pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> Cel
         mutation_policy: MutationPolicy::PureVerdict,
         requesting_job_id: None,
         affinity_key: Some(format!("residency:{}", acquisition.holder.storage_key())),
-        executor: acquisition.executor.clone(),
+        executor: acquisition
+            .explicit_executor_name
+            .as_ref()
+            .filter(|_| acquisition.dev_home_actor.is_some())
+            .map(|name| cairn_common::executor_protocol::ExecutorSelector {
+                name: Some(name.clone()),
+                ..Default::default()
+            })
+            .or_else(|| acquisition.executor.clone()),
         pinned_executor_id: colocated.then(|| COLOCATED_EXECUTOR_ID.to_string()),
         placement_mobility: if colocated {
             PlacementMobility::PinnedOrColocated
@@ -787,7 +798,7 @@ pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> Cel
         project_requirements: Default::default(),
         sealed_workspace_check: None,
         command_resource_identity: None,
-        resource_reservation: acquisition.footprint.reservation(),
+        resource_reservation: acquisition.admission_reservation(),
         learned_estimate: None,
         scratch_sync: None,
         pin_basis: None,
@@ -795,7 +806,12 @@ pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> Cel
         resident_executor_id: None,
         home_affinity: None,
         publication: None,
-        required_peer_features: Vec::new(),
+        required_peer_features: acquisition
+            .dev_home_actor
+            .as_ref()
+            .map(|_| cairn_common::executor_protocol::PeerFeature::NativeDevHomeClaim)
+            .into_iter()
+            .collect(),
         fenced_spawn: false,
     }
 }
@@ -807,6 +823,8 @@ pub fn residency_refresh_request(
     base_commit: &str,
 ) -> CellRequest {
     let mut request = residency_placement_request(&ResidencyAcquireRequest {
+        dev_setup_memory_bytes: 0,
+        dev_home_actor: None,
         explicit_executor_name: None,
         holder: residency.holder.clone(),
         repository: residency.repository.clone(),

@@ -25,7 +25,7 @@ pub use approved_crossing::{
 };
 pub use executor_private::{
     activate_inference, held_executor_private_roots, hold_executor_private_roots,
-    EXECUTOR_PRIVATE_REFUSAL, SANDBOX_HOST_REFUSED,
+    native_dev_host_eligible, EXECUTOR_PRIVATE_REFUSAL, SANDBOX_HOST_REFUSED,
 };
 pub use here::{
     nested_sandbox_here, skip_without_nested_sandbox, CrossCheck, LaneNestedSandboxRecord,

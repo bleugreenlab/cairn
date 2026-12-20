@@ -12073,7 +12073,9 @@ pub struct LearnedResourceEstimate {
 /// [`NodeScratchGrant`] and a typed pre-shell refusal if the requirement cannot
 /// be met. An older executor would ignore the requirement and could run with
 /// stale or missing input. Ordinary scratch grants are unchanged.
-/// Older executors: gated by [`PeerFeature::HeldScratchInput`].
+/// Older executors: raises the minimum to this version, because native dev
+/// home claims would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/9356 does not move the number. The executor's storage guard no
 /// longer stops running work on lost capacity accounting (a slow, hung or
@@ -12404,7 +12406,25 @@ pub struct LearnedResourceEstimate {
 /// The runner closes a link when its ingest task fails. It does not change
 /// any message or reattach handshake; older executors use the same reconnect
 /// and snapshot reconciliation they already use after a link loss.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 211;
+///
+/// Version 212 (cairn/10117) adds a live native dev host eligibility reading to
+/// HostHealth. An older executor does not report this reading, so a current
+/// runner cannot establish its eligibility and excludes it from native dev
+/// placement. Older runners ignore the reading. A dev residency acquire
+/// can also carry the verified actor for an executor-side home claim. Older
+/// executors would omit the claim, so the runner may send it only to peers
+/// that enforce it. Native dev acquisition also carries a transient memory
+/// hold, transferred to the resident when its Starting record is registered.
+/// A refused claim returns [`ResidencyFailureKind::DevHomeRefused`]. A routed
+/// relaunch without a current hold requests a new queue grant with
+/// [`ResidencyFailureKind::DevSetupAdmissionRequired`].
+/// Older executors: gated by [`PeerFeature::NativeDevHomeClaim`].
+///
+/// Candidate regeneration pins are runner-owned. On deadline the runner stops
+/// placement or sends the existing Cancel for the granted attempt, then uses
+/// existing executor result and account messages to confirm settlement. Older
+/// executors receive the same grants and cancellation messages.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 212;
 
 #[cfg(test)]
 #[test]
@@ -12519,8 +12539,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// A batch can refuse to start unless its accepted scratch head is available.
-    HeldScratchInput,
     /// Merge-queue batch lanes: the [`PlacementWorkClass::MergeQueue`] class,
     /// a sticky cell hold, and companion-group exclusivity. An older peer
     /// cannot decode the class, so no merge-queue lane is placed there.
@@ -12540,11 +12558,11 @@ pub enum PeerFeature {
     ExactScratchContention,
     AdapterStaging,
     ItemFiles,
+    NativeDevHomeClaim,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::HeldScratchInput,
         Self::MergeQueueLanes,
         Self::IdleMemoryFallback,
         Self::ExecutorPrivateRoots,
@@ -12552,6 +12570,7 @@ impl PeerFeature {
         Self::ExactScratchContention,
         Self::AdapterStaging,
         Self::ItemFiles,
+        Self::NativeDevHomeClaim,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12562,7 +12581,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::HeldScratchInput => "HeldScratchInput",
             Self::MergeQueueLanes => "MergeQueueLanes",
             Self::IdleMemoryFallback => "IdleMemoryFallback",
             Self::ExecutorPrivateRoots => "ExecutorPrivateRoots",
@@ -12570,15 +12588,13 @@ impl PeerFeature {
             Self::ExactScratchContention => "ExactScratchContention",
             Self::AdapterStaging => "AdapterStaging",
             Self::ItemFiles => "ItemFiles",
+            Self::NativeDevHomeClaim => "NativeDevHomeClaim",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::HeldScratchInput => {
-                "verification of an accepted scratch head before starting work"
-            }
             Self::MergeQueueLanes => {
                 "a merge-queue lane's class, sticky cell and companion exclusivity"
             }
@@ -12590,6 +12606,7 @@ impl PeerFeature {
             Self::ExactScratchContention => "exact scratch contention checks",
             Self::AdapterStaging => "bucket adapter staging",
             Self::ItemFiles => "per-item input files",
+            Self::NativeDevHomeClaim => "executor-side native dev home claims",
         }
     }
 }
@@ -12708,7 +12725,7 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v203 executor sends without a containment
+    /// The frames a deployed v204 executor sends without a containment
     /// observation, read by today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -12719,32 +12736,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v203/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v204/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v203/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v204/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v203/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v204/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v203 Hello decodes as a Hello");
+            panic!("a v204 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v203"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v204"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v203 batch Result decodes as a completed outcome");
+            panic!("a v204 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -21426,6 +21443,8 @@ pub struct ResidencyEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellResidency {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dev_setup_memory_bytes: u64,
     /// Exact admission grants carried by this physical footprint until its retirement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_memory_acquisitions: Vec<SharedMemoryAcquisition>,
@@ -24178,6 +24197,8 @@ pub struct SharedHostMemory {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HostHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_dev_host_eligible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_memory: Option<SharedMemoryObservation>,
     pub pressure: Option<HostPressureEvidence>,
@@ -31803,6 +31824,10 @@ pub struct SubstrateHealthSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResidencyAcquireRequest {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dev_setup_memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_home_actor: Option<crate::dev_instance_home::LaunchActor>,
     #[serde(skip)]
     pub explicit_executor_name: Option<String>,
     pub holder: ResidencyHolder,
@@ -31825,6 +31850,16 @@ pub struct ResidencyAcquireRequest {
     /// [`CellRequest::waiting_since_unix_ms`].
     #[serde(default)]
     pub waiting_since_unix_ms: u64,
+}
+
+impl ResidencyAcquireRequest {
+    pub fn admission_reservation(&self) -> ResourceReservation {
+        let mut reservation = self.footprint.reservation();
+        reservation.memory_bytes = reservation
+            .memory_bytes
+            .saturating_add(self.dev_setup_memory_bytes);
+        reservation
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -32087,6 +32122,8 @@ pub struct ConflictMaterializationOutcome {
 #[serde(rename_all = "camelCase")]
 pub enum ResidencyFailureKind {
     InvalidDeclaration,
+    DevHomeRefused,
+    DevSetupAdmissionRequired,
     ConflictingDeclaration,
     NotFound,
     /// The runner cannot currently route the operation to the executor that may
@@ -36642,6 +36679,7 @@ mod tests {
     #[test]
     fn a_residency_is_its_holder_and_its_repository_and_nothing_else() {
         let residency = CellResidency {
+            dev_setup_memory_bytes: 0,
             shared_memory_acquisitions: Vec::new(),
             retirement: None,
             holder: ResidencyHolder::Job {
@@ -37388,6 +37426,8 @@ mod tests {
 
     fn sample_acquire_request() -> ResidencyAcquireRequest {
         ResidencyAcquireRequest {
+            dev_setup_memory_bytes: 0,
+            dev_home_actor: None,
             explicit_executor_name: None,
             holder: sample_holder(),
             repository: sample_request().repository,
@@ -38022,6 +38062,7 @@ mod tests {
         PersistentCellState {
             cell_id: cell_id.into(),
             residency: Some(CellResidency {
+                dev_setup_memory_bytes: 0,
                 shared_memory_acquisitions: Vec::new(),
                 retirement: None,
                 holder: ResidencyHolder::DevInstance {
@@ -38064,6 +38105,7 @@ mod tests {
         PersistentCellState {
             cell_id: cell_id.into(),
             residency: Some(CellResidency {
+                dev_setup_memory_bytes: 0,
                 shared_memory_acquisitions: Vec::new(),
                 retirement: None,
                 holder: ResidencyHolder::Service {
@@ -38248,6 +38290,7 @@ mod tests {
             last_reclaimed_bytes: Some(5),
         };
         let host = HostHealth {
+            native_dev_host_eligible: Some(false),
             shared_memory: None,
             pressure: Some(HostPressureEvidence {
                 conditions: vec![
@@ -38721,6 +38764,7 @@ mod tests {
             subscriber_count: 1,
         };
         let residency = CellResidency {
+            dev_setup_memory_bytes: 0,
             shared_memory_acquisitions: Vec::new(),
             retirement: None,
             holder: ResidencyHolder::Job {

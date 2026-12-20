@@ -749,6 +749,24 @@ fn no_matching_executor_diagnostic_inner(
                     && serves_project(entry, &request.project_id)
             })
     };
+    if request.placement_work_class
+        == cairn_common::executor_protocol::PlacementWorkClass::DevInstances
+        && named.is_none()
+    {
+        let names = rejected
+            .iter()
+            .filter_map(|rejection| match &rejection.reason {
+                PlacementRejectionReason::ExplicitExecutorRequired { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !names.is_empty() {
+            return format!(
+                "No automatic native dev executor is available. Name an explicit-only Mac with --executor: {}.{account}",
+                names.join(", "),
+            );
+        }
+    }
     let drained_target = rejected.iter().find(|rejection| {
         matches!(rejection.reason, PlacementRejectionReason::Drained) && would_serve(rejection)
     });

@@ -43,7 +43,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 19] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 20] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -201,6 +201,14 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 19] = [
         gated_at: "fda1bec7b1f0",
         retired_by: "cairn://p/cairn/10113",
         minimum_raised_to: 203,
+    },
+    RetiredPeerFeature {
+        name: "HeldScratchInput",
+        since: 204,
+        retired_in: 212,
+        gated_at: "cairn://p/cairn/9344",
+        retired_by: "cairn://p/cairn/10117",
+        minimum_raised_to: 204,
     },
 ];
 
@@ -795,6 +803,14 @@ mod tests {
                     "cairn://p/cairn/10113",
                     203
                 ),
+                (
+                    "HeldScratchInput",
+                    204,
+                    212,
+                    "cairn://p/cairn/9344",
+                    "cairn://p/cairn/10117",
+                    204
+                ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
@@ -842,10 +858,8 @@ mod tests {
         assert_eq!(corpus.header.peer_protocol_basis, HISTORICAL);
         let mut resident = corpus.traces[0].arrivals[0].clone();
         resident.id = "retired-resident".into();
-        resident.required_peer_features = vec![
-            "BranchPreviewResidency".into(),
-            "ResidencyBesideAlone".into(),
-        ];
+        resident.required_peer_features =
+            vec!["BranchPreviewResidency".into(), "HeldScratchInput".into()];
         corpus.traces[0].initial_running.push(InitialRunning {
             arrival: resident,
             machine: "m01".into(),
@@ -855,8 +869,7 @@ mod tests {
         let bytes = corpus.to_jsonl().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         let arrival = r#""required_peer_features":["BranchPreviewResidency"]"#;
-        let seeded =
-            r#""required_peer_features":["BranchPreviewResidency","ResidencyBesideAlone"]"#;
+        let seeded = r#""required_peer_features":["BranchPreviewResidency","HeldScratchInput"]"#;
         assert!(text.contains(arrival) && text.contains(seeded));
         let parsed = Corpus::parse_jsonl(&bytes, Split::Tuning).unwrap();
         assert_eq!(parsed.to_jsonl().unwrap(), bytes);
@@ -878,9 +891,10 @@ mod tests {
                     "OperatorUnsandboxed": {"arrivals": 0, "seeded_occupants": 0},
                     "PreviewSandbox": {"arrivals": 0, "seeded_occupants": 0},
                     "PreviewTemp": {"arrivals": 0, "seeded_occupants": 0},
-                    "ResidencyBesideAlone": {"arrivals": 0, "seeded_occupants": 1},
+                    "ResidencyBesideAlone": {"arrivals": 0, "seeded_occupants": 0},
                     "ResidencySupersededRefusal": {"arrivals": 0, "seeded_occupants": 0},
                     "StandingGrants": {"arrivals": 0, "seeded_occupants": 0},
+                    "HeldScratchInput": {"arrivals": 0, "seeded_occupants": 1},
                     "StatedAdmission": {"arrivals": 0, "seeded_occupants": 0},
                     "WholeMemoryCharge": {"arrivals": 0, "seeded_occupants": 0},
                     "WithheldLogins": {"arrivals": 0, "seeded_occupants": 0}},

@@ -8611,6 +8611,39 @@ fn fleet_entry(
 }
 
 #[test]
+fn native_dev_sweep_claims_only_reconciled_inventory_once_per_link() {
+    let fleet = Fleet::default();
+    let _link = fleet.attach_unreported_machine_for_test("mac");
+    let generation = fleet.link_generation("mac").unwrap();
+    assert!(fleet.take_dev_sweep_snapshot("mac", generation).is_none());
+
+    fleet.apply_executor_snapshot("mac", generation, Default::default(), Default::default());
+    assert!(fleet
+        .take_dev_sweep_snapshot("mac", generation + 1)
+        .is_none());
+    assert!(fleet.take_dev_sweep_snapshot("mac", generation).is_some());
+    assert!(fleet.take_dev_sweep_snapshot("mac", generation).is_none());
+
+    let (_, mut reconnected) = fleet_entry("mac", "macos", 0, &[]);
+    reconnected.generation = generation + 1;
+    fleet.lock_connections().insert("mac".into(), reconnected);
+    fleet.apply_executor_snapshot("mac", generation, Default::default(), Default::default());
+    assert!(fleet
+        .take_dev_sweep_snapshot("mac", generation + 1)
+        .is_none());
+
+    fleet.apply_executor_snapshot(
+        "mac",
+        generation + 1,
+        Default::default(),
+        Default::default(),
+    );
+    assert!(fleet
+        .take_dev_sweep_snapshot("mac", generation + 1)
+        .is_some());
+}
+
+#[test]
 fn maintenance_reads_only_current_colocated_machine_samples() {
     use cairn_common::executor_protocol::{CpuPressure, MachineSample};
     use cairn_common::wire_vocabulary::Measurement;
@@ -10831,31 +10864,24 @@ fn unpinned_job_residency_uses_transferable_placement_identity() {
     ));
 }
 
-/// A dev instance and a branch preview both serve the operator's localhost, so
-/// neither may spill: a preview placed on another machine had its cell read
-/// from a path that does not exist here.
 #[test]
-fn localhost_residencies_remain_colocated_and_nontransferable() {
-    for acquisition in [
-        dev_instance_request("dev"),
-        fleet_residency_request(ResidencyHolder::BranchPreview {
-            preview_id: "preview".into(),
-        }),
-    ] {
-        let placement = residency_placement_request(&acquisition);
-        assert!(matches!(
-            placement.repository,
-            RepositoryLocator::ColocatedPath { .. }
-        ));
-        assert_eq!(
-            placement.pinned_executor_id.as_deref(),
-            Some(COLOCATED_EXECUTOR_ID)
-        );
-        assert_eq!(
-            placement.placement_mobility,
-            PlacementMobility::PinnedOrColocated
-        );
-    }
+fn branch_previews_remain_colocated_and_nontransferable() {
+    let acquisition = fleet_residency_request(ResidencyHolder::BranchPreview {
+        preview_id: "preview".into(),
+    });
+    let placement = residency_placement_request(&acquisition);
+    assert!(matches!(
+        placement.repository,
+        RepositoryLocator::ColocatedPath { .. }
+    ));
+    assert_eq!(
+        placement.pinned_executor_id.as_deref(),
+        Some(COLOCATED_EXECUTOR_ID)
+    );
+    assert_eq!(
+        placement.placement_mobility,
+        PlacementMobility::PinnedOrColocated
+    );
 }
 
 #[test]
@@ -12345,6 +12371,102 @@ fn a_pin_by_name_onto_an_excluding_role_is_refused_naming_role_and_class() {
 
     connections.get_mut("sp1").unwrap().drained = true;
     place(&connections, &request).expect_err("still refused");
+}
+
+#[test]
+fn native_dev_selection_requires_live_eligibility_and_private_root_evidence() {
+    let (_, mut entry) = fleet_entry("mac", "macos", 0, &[]);
+    let mut request = spillable_request();
+    request.placement_work_class = PlacementWorkClass::DevInstances;
+    request.explicit_executor_name = Some("mac".into());
+    request.executor = Some(ExecutorSelector {
+        name: Some("mac".into()),
+        ..Default::default()
+    });
+    let rejection = |entry: &ExecutorConnectionState| {
+        candidate_rejection(entry, PlacementScope::of(&request), NOW)
+            .expect("a named machine cannot bypass native dev eligibility")
+            .describe()
+    };
+    assert!(rejection(&entry).contains("not reported native dev host eligibility"));
+    Arc::make_mut(&mut entry.health)
+        .host
+        .native_dev_host_eligible = Some(false);
+    assert!(rejection(&entry).contains("refuses to host native dev instances"));
+    Arc::make_mut(&mut entry.health)
+        .host
+        .native_dev_host_eligible = Some(true);
+    assert!(rejection(&entry).contains("no edge has evidence"));
+
+    let (_, mut linux) = fleet_entry("mac", "linux", 0, &[]);
+    Arc::make_mut(&mut linux.health)
+        .host
+        .native_dev_host_eligible = Some(true);
+    assert!(rejection(&linux).contains("require macOS"));
+
+    use cairn_common::executor_protocol::{
+        ContainmentObservations, EdgeDisposition, EdgeFingerprint, EdgeId, EdgeObservation,
+        EffectClass, Fingerprint, FingerprintAlgorithm, ObservedEffect, PositiveScope,
+        ProbeVersion, RemotePlatform,
+    };
+    let edge = EdgeId::ExecutorInferenceRead;
+    let definition = edge.definition();
+    let fingerprint = Fingerprint {
+        algorithm: FingerprintAlgorithm::Sha256,
+        digest: "test".into(),
+        inputs: definition.invalidation_inputs.to_vec(),
+    };
+    Arc::make_mut(&mut entry.advertisement)
+        .capabilities
+        .containment = Some(ContainmentObservations {
+        executor_build_id: "build".into(),
+        boot_generation: "boot".into(),
+        platform: Some(RemotePlatform::DarwinArm64),
+        current_fingerprints: vec![EdgeFingerprint {
+            edge,
+            fingerprint: Some(fingerprint.clone()),
+        }],
+        observations: vec![EdgeObservation {
+            edge,
+            disposition: EdgeDisposition::Refused {
+                scope: PositiveScope {
+                    executor_build_id: "build".into(),
+                    boot_generation: "boot".into(),
+                    platform: RemotePlatform::DarwinArm64,
+                    process_class: definition.key.process_class,
+                    carrier: definition.key.carrier,
+                    policy_mode: definition.key.policy_mode,
+                    probe_version: ProbeVersion::V1,
+                    claim_revision: definition.claim_revision,
+                    invalidation_fingerprint: fingerprint,
+                },
+                observed: ObservedEffect {
+                    effect: EffectClass::Read,
+                    positive_control_passed: true,
+                    detail: "refused".into(),
+                },
+            },
+            observed_at_unix_ms: NOW,
+        }],
+        signed_in_accounts: Vec::new(),
+    });
+
+    entry.machine_role = MachineRole::ExplicitOnly;
+    assert_eq!(
+        candidate_rejection(&entry, PlacementScope::of(&request), NOW),
+        None
+    );
+    request.explicit_executor_name = None;
+    request.executor = None;
+    assert!(matches!(
+        candidate_rejection(&entry, PlacementScope::of(&request), NOW),
+        Some(PlacementRejectionReason::ExplicitExecutorRequired { .. })
+    ));
+    entry.machine_role = MachineRole::General;
+    assert_eq!(
+        candidate_rejection(&entry, PlacementScope::of(&request), NOW),
+        None
+    );
 }
 
 #[test]
@@ -16602,6 +16724,57 @@ fn a_pending_route_binds_its_owner_only_while_that_executor_answers() {
         .unwrap()
         .is_none());
     assert!(pool.residency_routes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn interrupted_dev_readmission_preserves_the_established_route() {
+    let pool = Fleet::default();
+    pool.lock_connections().extend([
+        answering_fleet_entry("first", "macos", 0, &[]),
+        answering_fleet_entry("second", "macos", 0, &[]),
+    ]);
+    let mut request = dev_instance_request("lease");
+    let established = ResidencyRoute {
+        holder: request.holder.clone(),
+        repository: request.repository.clone(),
+        executor_id: "first".into(),
+        pending: false,
+    };
+    pool.update_residency_routes(|routes| {
+        routes.insert(
+            (
+                established.executor_id.clone(),
+                established.holder.storage_key(),
+            ),
+            established.clone(),
+        );
+    })
+    .unwrap();
+
+    let pending = ResidencyRoute {
+        pending: true,
+        ..established
+    };
+    pool.reserve_pending_residency_route(pending.clone())
+        .unwrap();
+    pool.clear_pending_residency_route(&pending);
+
+    assert_eq!(
+        pool.resolve_residency_acquire_route(&mut request)
+            .unwrap()
+            .unwrap()
+            .executor_id,
+        "first"
+    );
+    request.dev_home_actor = Some(cairn_common::dev_instance_home::LaunchActor::Operator);
+    request.explicit_executor_name = Some("second".into());
+    assert!(matches!(
+        pool.resolve_residency_acquire_route(&mut request),
+        Err(ResidencyResult::Failed {
+            kind: ResidencyFailureKind::ConflictingDeclaration,
+            ..
+        })
+    ));
 }
 
 /// Put an executor's link outage far enough in the past that the runner has
@@ -22459,55 +22632,6 @@ fn a_fresh_home_hosts_at_least_a_unit_and_is_charged_none() {
         0,
         "the home itself is never charged what it hosts"
     );
-    // A dev instance serves the operator's localhost: it goes where it is
-    // pinned, full or not, whatever its caller priced.
-    let dev = residency_placement_request_for_test(&dev_instance_request("dev"));
-    assert_eq!(
-        dev.pinned_executor_id.as_deref(),
-        Some(COLOCATED_EXECUTOR_ID)
-    );
-    assert_eq!(
-        HostedWork::of_acquisition(prices.hosted_work.as_ref(), &dev),
-        None
-    );
-}
-
-/// A dev instance serves the operator's localhost, so it is offered its
-/// colocated machine though standing residents fill it, and never the
-/// healthy remote beside it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_dev_instance_is_offered_only_its_colocated_machine_though_residents_fill_it() {
-    residency_queue_scenario(async {
-        let temp = tempfile::tempdir().unwrap();
-        let orch = test_orchestrator(temp.path()).await;
-        let (local_generation, mut local) =
-            residency_queue_attach(&orch.fleet, COLOCATED_EXECUTOR_ID);
-        announce_standing_full_room(&orch.fleet, COLOCATED_EXECUTOR_ID, local_generation);
-        let (_, mut remote) = residency_queue_attach(&orch.fleet, "z-remote");
-        let mut request = dev_instance_request("dev");
-        // The holder, not the repository, pins a dev instance to its machine;
-        // a scratch repository keeps acquisition clear of the project lookup
-        // a colocated path needs, which this orchestrator has no project for.
-        request.repository = RepositoryLocator::ScratchOnly {
-            owner_id: "p".into(),
-        };
-        request.waiting_since_unix_ms = unix_time_ms();
-        request.wait_horizon_unix_ms = unix_time_ms() + 10_000;
-        let acquisition = orch.fleet.operate_residency(
-            orch.residency_ports().as_ref(),
-            ResidencyOperation::Acquire {
-                request: Box::new(request.clone()),
-            },
-        );
-        tokio::select! {
-            result = acquisition => {
-                panic!("the dev instance is offered its machine before any answer: {result:?}")
-            }
-            _ = residency_queue_offer(&mut local) => {}
-        }
-        assert_never_offered(&mut remote, "a machine a dev instance never runs on");
-    })
-    .await;
 }
 
 /// An untargeted home no announced machine can ever host is refused when it

@@ -397,6 +397,8 @@ pub fn service_acquire_request(
 ) -> ResidencyAcquireRequest {
     let now = unix_time_ms();
     ResidencyAcquireRequest {
+        dev_setup_memory_bytes: 0,
+        dev_home_actor: None,
         explicit_executor_name: None,
         holder: ResidencyHolder::Service {
             service_id: service_id.to_string(),
@@ -1018,6 +1020,8 @@ fn acquire_refusal(refusal: PlacementRefusal) -> ServicePlacementError {
         ) => ServicePlacementError::Ungranted(diagnostic),
         Some(
             ResidencyFailureKind::InvalidDeclaration
+            | ResidencyFailureKind::DevHomeRefused
+            | ResidencyFailureKind::DevSetupAdmissionRequired
             | ResidencyFailureKind::ConflictingDeclaration
             | ResidencyFailureKind::StaleEpoch
             | ResidencyFailureKind::InvalidState

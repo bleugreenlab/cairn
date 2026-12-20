@@ -5527,6 +5527,7 @@ mod terminal_finalize_tests {
 
     fn test_terminal_slot(fence: &ResidencyFence) -> PersistentCellState {
         let residency = CellResidency {
+            dev_setup_memory_bytes: 0,
             shared_memory_acquisitions: Vec::new(),
             retirement: None,
             holder: fence.holder.clone(),
@@ -10417,6 +10418,7 @@ pub mod terminal_testing {
             last_affinity_key: None,
             preparation_fingerprint: None,
             residency: Some(CellResidency {
+                dev_setup_memory_bytes: 0,
                 shared_memory_acquisitions: Vec::new(),
                 retirement: None,
                 holder: ResidencyHolder::Job { job_id: job.into() },

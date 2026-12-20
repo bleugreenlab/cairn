@@ -318,6 +318,8 @@ pub fn classify_residency_failure(
     let admission = match kind {
         ResidencyFailureKind::Admission => true,
         ResidencyFailureKind::InvalidDeclaration
+        | ResidencyFailureKind::DevHomeRefused
+        | ResidencyFailureKind::DevSetupAdmissionRequired
         | ResidencyFailureKind::ConflictingDeclaration
         | ResidencyFailureKind::NotFound
         | ResidencyFailureKind::Unavailable
@@ -346,6 +348,8 @@ pub fn residency_failure_withdraws_home(kind: &ResidencyFailureKind) -> bool {
     match kind {
         ResidencyFailureKind::Persistence | ResidencyFailureKind::Cleanup => true,
         ResidencyFailureKind::InvalidDeclaration
+        | ResidencyFailureKind::DevHomeRefused
+        | ResidencyFailureKind::DevSetupAdmissionRequired
         | ResidencyFailureKind::ConflictingDeclaration
         | ResidencyFailureKind::NotFound
         | ResidencyFailureKind::Unavailable

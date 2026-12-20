@@ -24,6 +24,7 @@ pub mod cow;
 pub mod deliberate_exits;
 pub mod delivery;
 pub mod desktop_protocol;
+pub mod dev_instance_home;
 pub mod dev_instance_protocol;
 pub mod executor_generation;
 pub mod executor_paths;

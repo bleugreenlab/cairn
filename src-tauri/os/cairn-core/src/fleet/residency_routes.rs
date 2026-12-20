@@ -37,6 +37,7 @@ pub(super) enum Reattached {
     /// The route named an environment its executor no longer holds and is
     /// gone; place the acquisition again.
     RouteForgotten,
+    DevSetupAdmissionRequired,
 }
 
 use cairn_fleet::residency_store::HomePrices;
@@ -171,6 +172,15 @@ impl Fleet {
             )
             .await;
         drop(reattaching);
+        if matches!(
+            result,
+            ResidencyResult::Failed {
+                kind: ResidencyFailureKind::DevSetupAdmissionRequired,
+                ..
+            }
+        ) {
+            return Reattached::DevSetupAdmissionRequired;
+        }
         if !matches!(
             result,
             ResidencyResult::Failed {
@@ -246,6 +256,7 @@ impl Fleet {
                 continue;
             }
             let mut acquisition = original.clone();
+            let mut readmit_executor_id = None;
             match self.resolve_residency_acquire_route(&mut acquisition) {
                 Ok(Some(selected)) => {
                     // A winner may have entered between the first check and
@@ -272,11 +283,19 @@ impl Fleet {
                         continue;
                     }
                     match self
-                        .reattach_residency(orch, acquisition, &selected.executor_id, original)
+                        .reattach_residency(
+                            orch,
+                            acquisition.clone(),
+                            &selected.executor_id,
+                            original,
+                        )
                         .await
                     {
                         Reattached::Answered(result) => return *result,
                         Reattached::RouteForgotten => continue,
+                        Reattached::DevSetupAdmissionRequired => {
+                            readmit_executor_id = Some(selected.executor_id);
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -293,6 +312,9 @@ impl Fleet {
                 );
             }
             let mut placement = prices.placement(&acquisition);
+            if let Some(executor_id) = readmit_executor_id.as_ref() {
+                placement.pinned_executor_id = Some(executor_id.clone());
+            }
             let prepared = match self.prepare_execution(orch, &mut placement).await {
                 Ok(prepared) => prepared,
                 Err(outcome) => {
@@ -338,7 +360,9 @@ impl Fleet {
             // leave the queue. Recheck authority under our new identity hold.
             let mut acquisition = original.clone();
             let routed = self.resolve_residency_acquire_route(&mut acquisition);
-            if !matches!(routed, Ok(None)) {
+            if !matches!(routed, Ok(None))
+                && !matches!(&routed, Ok(Some(selected)) if Some(&selected.executor_id) == readmit_executor_id.as_ref())
+            {
                 self.queue
                     .take(&identity, queue::TerminalState::Cancelled, unix_time_ms());
                 match routed {
@@ -348,7 +372,9 @@ impl Fleet {
                             .await
                         {
                             Reattached::Answered(result) => return *result,
-                            Reattached::RouteForgotten => continue,
+                            Reattached::RouteForgotten | Reattached::DevSetupAdmissionRequired => {
+                                continue
+                            }
                         }
                     }
                     Err(failure) => return failure,
@@ -807,6 +833,38 @@ impl Fleet {
             self.evict_lost_environment(&request.holder, &unanswered)?;
             return Ok(None);
         };
+        if request.dev_home_actor.is_some() {
+            let machine = self.executor_name_for_text(&selected.executor_id);
+            if let Some(wanted) = request.explicit_executor_name.as_ref().filter(|wanted| {
+                !cairn_common::executor_protocol::executor_names_match(wanted, &machine)
+            }) {
+                return Err(residency_core_failure(
+                    ResidencyFailureKind::ConflictingDeclaration,
+                    format!("the dev instance already resides on '{machine}', not '{wanted}'"),
+                    None,
+                ));
+            }
+            let placement = residency_placement_request(request);
+            let connections = self.lock_connections();
+            let refusal = connections.get(&selected.executor_id).map_or_else(
+                || Some("the existing executor disconnected".into()),
+                |entry| {
+                    cairn_fleet::connection::candidate_rejection(
+                        entry,
+                        cairn_fleet::eligibility::PlacementScope::of(&placement),
+                        now,
+                    )
+                    .map(|reason| reason.describe())
+                },
+            );
+            if let Some(reason) = refusal {
+                return Err(residency_core_failure(
+                    ResidencyFailureKind::Admission,
+                    format!("{machine}: {reason}"),
+                    None,
+                ));
+            }
+        }
         if route.repository.identity() != request.repository.identity() {
             return Err(residency_core_failure(
                 ResidencyFailureKind::ConflictingDeclaration,

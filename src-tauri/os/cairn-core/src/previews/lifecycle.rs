@@ -1690,6 +1690,8 @@ async fn acquire_residency(
     footprint: ResidencyFootprint,
 ) -> Result<(ResidencyFence, PersistentCellState), Failure> {
     let request = ResidencyAcquireRequest {
+        dev_setup_memory_bytes: 0,
+        dev_home_actor: None,
         explicit_executor_name: None,
         holder,
         repository: RepositoryLocator::ColocatedPath {

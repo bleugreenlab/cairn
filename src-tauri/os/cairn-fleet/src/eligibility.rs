@@ -748,6 +748,38 @@ pub fn containment_deficiency(
     }
 }
 
+pub fn native_dev_host_deficiency(
+    capabilities: &ExecutorCapabilities,
+    eligible: Option<bool>,
+) -> Option<String> {
+    use cairn_common::executor_protocol::{
+        EdgeId, EdgeRequirement, MaximumDisposition, WorkloadEnvelope,
+    };
+
+    if capabilities.os != "macos" {
+        return Some("native dev instances require macOS".into());
+    }
+    match eligible {
+        Some(true) => {}
+        Some(false) => return Some("the executor refuses to host native dev instances".into()),
+        None => return Some("this connection has not reported native dev host eligibility".into()),
+    }
+    let edge = EdgeId::ExecutorInferenceRead;
+    containment_deficiency(
+        capabilities,
+        &ExecutorSelector {
+            containment: Some(WorkloadEnvelope {
+                process_class: edge.definition().key.process_class,
+                edges: vec![EdgeRequirement {
+                    edge,
+                    maximum_disposition: MaximumDisposition::Refused,
+                }],
+            }),
+            ..Default::default()
+        },
+    )
+}
+
 /// Whether a machine satisfies the nested-Seatbelt part of a selector.
 pub fn matches_sandbox_capability(
     capabilities: &ExecutorCapabilities,
@@ -1023,7 +1055,13 @@ pub(crate) fn explicit_only_rejection(
         || scope
             .explicit_executor_name
             .is_some_and(|wanted| executor_names_match(wanted, &name)));
-    (!authorized).then_some(PlacementRejectionReason::ExplicitExecutorRequired { name })
+    let named_dev = scope.work_class == PlacementWorkClass::DevInstances
+        && scope.mobility == PlacementMobility::SpillEligible
+        && scope
+            .explicit_executor_name
+            .is_some_and(|wanted| executor_names_match(wanted, &name));
+    (!(authorized || named_dev))
+        .then_some(PlacementRejectionReason::ExplicitExecutorRequired { name })
 }
 
 pub fn structural_candidate_rejection(

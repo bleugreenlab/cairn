@@ -668,9 +668,7 @@ impl Confinement {
             Self::Fenced(policy) => crate::install_pre_exec(command, policy),
             Self::SandboxHost => {
                 #[cfg(target_os = "macos")]
-                if crate::executor_private::inference_activated()
-                    || crate::executor_private::holds_content(private_roots)
-                {
+                if !crate::executor_private::sandbox_host_eligible(private_roots) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         crate::SANDBOX_HOST_REFUSED,

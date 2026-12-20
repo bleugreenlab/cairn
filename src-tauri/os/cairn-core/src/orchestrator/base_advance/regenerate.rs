@@ -15,6 +15,7 @@ use crate::execution::checks::{
     PlannedCheckBatchOutcome, PlannedCheckBatchRequest,
 };
 use crate::execution::wire::CheckResourceIdentityInput;
+use crate::fleet::purpose::RegenerationLease;
 use crate::fleet::{CellPriority, MutationPolicy};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::merge_queue::seal::RegeneratedPaths;
@@ -1916,12 +1917,12 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
     }
 }
 
-pub(crate) async fn regenerate_at(
+pub(crate) async fn prepare_candidate_lease(
     orch: &Orchestrator,
     job: &CandidateRegenerationJob,
     rule: &LandingRegenerateRule,
     commit: &str,
-) -> Result<RegeneratedPaths, String> {
+) -> Result<PlannedCheckBatchRequest, String> {
     let requester = candidate_requester(rule);
     let lease = LeaseAt {
         requester: &requester,
@@ -1929,7 +1930,17 @@ pub(crate) async fn regenerate_at(
         config_commit: commit,
         rule,
     };
-    let ran = run_lease(orch, job, &lease).await?;
+    prepare_lease(orch, job, &lease).await
+}
+
+pub(crate) async fn regenerate_at(
+    orch: &Orchestrator,
+    lease: PlannedCheckBatchRequest,
+    rule: &LandingRegenerateRule,
+    stop: Arc<RegenerationLease>,
+) -> Result<RegeneratedPaths, String> {
+    let commit = lease.sealed_commit.clone();
+    let ran = finish_lease(orch, lease, Some(stop)).await?;
     for (command, ending) in [
         (&rule.regenerate, &ran.regenerate),
         (&rule.check, &ran.check),
@@ -1987,6 +1998,15 @@ async fn run_lease(
     job: &CandidateRegenerationJob,
     lease: &LeaseAt<'_>,
 ) -> Result<LeaseRan, String> {
+    let batch = prepare_lease(orch, job, lease).await?;
+    finish_lease(orch, batch, None).await
+}
+
+async fn prepare_lease(
+    orch: &Orchestrator,
+    job: &CandidateRegenerationJob,
+    lease: &LeaseAt<'_>,
+) -> Result<PlannedCheckBatchRequest, String> {
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &job.project_id)
         .await
         .map_err(|error| {
@@ -2031,43 +2051,47 @@ async fn run_lease(
             command,
         )
     };
-    let submitted = submit_lease(
-        orch,
-        PlannedCheckBatchRequest {
-            producer: crate::execution::checks::CheckProducer::new(
-                crate::execution::checks::CheckConsumer::Requested,
-                lease.requester,
-            ),
+    Ok(PlannedCheckBatchRequest {
+        producer: crate::execution::checks::CheckProducer::new(
+            crate::execution::checks::CheckConsumer::Requested,
+            lease.requester,
+        ),
+        project_id: job.project_id.clone(),
+        repository: job.repository.to_string_lossy().into_owned(),
+        store_dir: job.store.clone(),
+        sealed_commit: lease.commit.to_string(),
+        requesting_job_id: lease.requester.to_string(),
+        owner: CellOwnerRef {
             project_id: job.project_id.clone(),
-            repository: job.repository.to_string_lossy().into_owned(),
-            store_dir: job.store.clone(),
-            sealed_commit: lease.commit.to_string(),
-            requesting_job_id: lease.requester.to_string(),
-            owner: CellOwnerRef {
-                project_id: job.project_id.clone(),
-                project_key: Some(job.project_key.clone()),
-                issue_number: None,
-                job_id: job.owner_job_id.clone(),
-                execution_seq: None,
-                node_kind: Some("regenerate".to_string()),
-            },
-            priority: CellPriority::WriteCheck,
-            env: Vec::new(),
-            items: vec![
-                item(0, "regenerate", &lease.rule.regenerate),
-                item(1, "regenerate check", &lease.rule.check),
-            ],
-            run_context: None,
-            mutation_policy: MutationPolicy::AllowDelta,
-            status_board: None,
-            on_group_complete: None,
-            seat: cairn_fleet::seat::CheckSeat::Ordinary,
-            publication: None,
+            project_key: Some(job.project_key.clone()),
+            issue_number: None,
+            job_id: job.owner_job_id.clone(),
+            execution_seq: None,
+            node_kind: Some("regenerate".to_string()),
         },
-    )
-    .await;
-    let mut outcome =
-        submitted.map_err(|error| format!("the batch could not be submitted: {error}"))?;
+        priority: CellPriority::WriteCheck,
+        env: Vec::new(),
+        items: vec![
+            item(0, "regenerate", &lease.rule.regenerate),
+            item(1, "regenerate check", &lease.rule.check),
+        ],
+        run_context: None,
+        mutation_policy: MutationPolicy::AllowDelta,
+        status_board: None,
+        on_group_complete: None,
+        seat: cairn_fleet::seat::CheckSeat::Ordinary,
+        publication: None,
+    })
+}
+
+async fn finish_lease(
+    orch: &Orchestrator,
+    batch: PlannedCheckBatchRequest,
+    stop: Option<Arc<RegenerationLease>>,
+) -> Result<LeaseRan, String> {
+    let mut outcome = submit_lease(orch, batch, stop)
+        .await
+        .map_err(|error| format!("the batch could not be submitted: {error}"))?;
     let mut ending = |index: usize| match outcome.results.remove(&index) {
         Some(Ok(ran)) => Ok(CommandEnding {
             exit: ran.exit_code,
@@ -2108,7 +2132,10 @@ async fn run_lease(
 }
 
 #[cfg(test)]
-pub(crate) type ScriptedLease = dyn Fn(PlannedCheckBatchRequest) -> BoxFuture<'static, Result<PlannedCheckBatchOutcome, String>>
+pub(crate) type ScriptedLease = dyn Fn(
+        PlannedCheckBatchRequest,
+        Option<Arc<RegenerationLease>>,
+    ) -> BoxFuture<'static, Result<PlannedCheckBatchOutcome, String>>
     + Send
     + Sync;
 
@@ -2130,6 +2157,7 @@ pub(crate) fn install_test_lease(store: &Path, lease: Arc<ScriptedLease>) {
 async fn submit_lease(
     orch: &Orchestrator,
     lease: PlannedCheckBatchRequest,
+    stop: Option<Arc<RegenerationLease>>,
 ) -> Result<PlannedCheckBatchOutcome, String> {
     #[cfg(test)]
     {
@@ -2139,10 +2167,10 @@ async fn submit_lease(
             .get(&store_key(&lease.store_dir))
             .cloned();
         if let Some(scripted) = scripted {
-            return scripted(lease).await;
+            return scripted(lease, stop).await;
         }
     }
-    submit_regeneration_lease(orch, lease).await
+    submit_regeneration_lease(orch, lease, stop.as_deref()).await
 }
 
 #[cfg(test)]

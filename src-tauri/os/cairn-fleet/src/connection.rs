@@ -59,6 +59,7 @@ pub struct ExecutorConnectionState {
     /// received after any moment was built after that moment: this count is
     /// how a reader proves an advertisement is causally fresh.
     pub snapshots_received: u64,
+    pub dev_inventory_sweep_claimed: bool,
     /// Grants observed on this connection's ordered stream, kept through
     /// completion-only accounts until the attempt is fully absent.
     pub witnessed_grants: HashSet<RequestIdentity>,
@@ -478,6 +479,9 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
                 entry.health.machine.storage_guard.as_ref(),
                 health.machine.storage_guard.as_ref(),
             );
+            // WHY: Heartbeats can replay a cached report after the ordered inventory stream
+            // has already published inference activation.
+            health.host.native_dev_host_eligible = entry.health.host.native_dev_host_eligible;
             entry.health = Arc::new(entry.carry_sampled_readings(health));
             entry.last_update = last_update;
         })
@@ -633,6 +637,16 @@ pub fn candidate_rejection(
     now_unix_ms: u64,
 ) -> Option<PlacementRejectionReason> {
     let pinned_here = scope.pinned_executor_id == Some(entry.identity.executor_id.as_str());
+    if scope.work_class == PlacementWorkClass::DevInstances
+        && scope.mobility == cairn_common::executor_protocol::PlacementMobility::SpillEligible
+    {
+        if let Some(requested) = crate::eligibility::native_dev_host_deficiency(
+            &entry.advertisement.capabilities,
+            entry.health.host.native_dev_host_eligible,
+        ) {
+            return Some(PlacementRejectionReason::SelectorMismatch { requested });
+        }
+    }
     if let Some(reason) = crate::eligibility::structural_candidate_rejection(
         crate::eligibility::CandidateFacts {
             executor_id: &entry.identity.executor_id,

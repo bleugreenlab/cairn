@@ -131,6 +131,7 @@ pub(super) fn fleet_entry_at(
             snapshot: Arc::default(),
             posted_account: None,
             snapshots_received: 0,
+            dev_inventory_sweep_claimed: false,
             witnessed_grants: HashSet::new(),
             last_progress_unix_ms: observed_at_unix_ms,
             health: Arc::new(ExecutorSubstrateReport {
@@ -160,6 +161,8 @@ pub(super) fn fleet_entry_at(
 
 pub(super) fn fleet_residency_request(holder: ResidencyHolder) -> ResidencyAcquireRequest {
     ResidencyAcquireRequest {
+        dev_setup_memory_bytes: 0,
+        dev_home_actor: None,
         explicit_executor_name: None,
         holder,
         executor: None,
@@ -188,6 +191,7 @@ pub(super) fn fleet_residency(
 ) -> CellResidency {
     let request = fleet_residency_request(holder.clone());
     CellResidency {
+        dev_setup_memory_bytes: 0,
         shared_memory_acquisitions: Vec::new(),
         retirement: None,
         holder,

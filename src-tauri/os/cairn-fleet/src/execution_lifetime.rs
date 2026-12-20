@@ -1751,6 +1751,18 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         Some(pending)
     }
 
+    fn address_residency_result(
+        &self,
+        executor_id: &str,
+        mut result: ResidencyResult,
+    ) -> ResidencyResult {
+        if let ResidencyResult::State { cell } = &mut result {
+            cell.executor_id = executor_id.to_string();
+            cell.executor_display_name = Some(self.executor_name_for_text(executor_id));
+        }
+        result
+    }
+
     pub async fn dispatch_prepared_residency(
         &self,
         orch: &dyn crate::host::ResidencyHost,
@@ -1963,6 +1975,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 )
             }
         };
+        let result = self.address_residency_result(&selected.executor_id, result);
         self.record_residency_result(&selected.executor_id, selected.generation, &result);
         if let Some((relay_id, process_key)) = relayed_start {
             let started = match &result {
@@ -2279,6 +2292,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                             && !another_remains,
                         *result,
                     );
+                    let result = self.address_residency_result(&selected.executor_id, result);
                     self.record_residency_result(
                         &selected.executor_id,
                         dispatched_generation,

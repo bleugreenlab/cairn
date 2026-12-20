@@ -399,6 +399,53 @@ impl Fleet {
         snapshot_changed
     }
 
+    pub fn take_dev_sweep_snapshot(
+        &self,
+        executor_id: &str,
+        generation: u64,
+    ) -> Option<FleetSnapshot> {
+        let mut connections = self.lock_connections();
+        let entry = connections.get_mut(executor_id)?;
+        if entry.generation != generation
+            || entry.posted_account.is_none()
+            || entry.dev_inventory_sweep_claimed
+        {
+            return None;
+        }
+        entry.dev_inventory_sweep_claimed = true;
+        Some((*entry.snapshot).clone())
+    }
+
+    pub(crate) fn dev_sweep_can_release(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        fence: &ResidencyFence,
+    ) -> bool {
+        if self
+            .queue
+            .with_entry_by_identity(
+                &(
+                    cairn_fleet::execution_lifetime::residency_queue_entry_id(&fence.holder),
+                    cairn_common::executor_protocol::RESIDENCY_ACQUIRE_ATTEMPT_ID.into(),
+                ),
+                |_| (),
+            )
+            .is_some()
+        {
+            return false;
+        }
+        let connections = self.lock_connections();
+        connections.get(executor_id).is_some_and(|entry| {
+            entry.generation == generation
+                && entry
+                    .snapshot
+                    .cells
+                    .iter()
+                    .any(|cell| fence.is_active_among(&cell.project_id, std::iter::once(cell)))
+        })
+    }
+
     /// How many snapshots each connected executor's current link has delivered.
     pub fn snapshot_receipts(&self) -> HashMap<String, SnapshotReceipt> {
         self.lock_connections()

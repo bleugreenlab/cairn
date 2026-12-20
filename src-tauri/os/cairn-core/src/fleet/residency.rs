@@ -52,6 +52,8 @@ pub async fn job_residency_request(
     } = job_residence(db, job_id).await?;
     let project_id = owner_ref.project_id.clone();
     Ok(ResidencyAcquireRequest {
+        dev_setup_memory_bytes: 0,
+        dev_home_actor: None,
         explicit_executor_name: None,
         holder: ResidencyHolder::Job {
             job_id: job_id.to_string(),
@@ -190,6 +192,8 @@ pub async fn live_checkout_residency_request(
     .map_err(|error| format!("live checkout head resolution task failed: {error}"))??;
 
     Ok(ResidencyAcquireRequest {
+        dev_setup_memory_bytes: 0,
+        dev_home_actor: None,
         explicit_executor_name: None,
         holder: ResidencyHolder::ProjectTerminals {
             project_id: owner_id.to_string(),

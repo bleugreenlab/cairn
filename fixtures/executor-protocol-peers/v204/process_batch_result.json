@@ -1,5 +1,5 @@
 {
-  "description": "Derived from the v202 frame: v203 adds standing-grant widening on runner frames and reportable signed-in accounts to containment observations. This executor advertises no containment observations.",
+  "description": "Derived from v203: the v204 exact scratch head requirement changes neither these frames nor their successful batch outcome.",
   "frame": {
     "type": "result",
     "request_id": "request-v198",

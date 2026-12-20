@@ -21,6 +21,8 @@ pub struct DevInstanceLaunchRequest {
     /// When absent, the runner must prove a managed-workspace coordinate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
     /// Absolute path of the checkout the caller launched from. An implicit
     /// launch names "the commit this checkout is on", and only the caller knows
     /// which checkout that is — the runner cannot infer it from a connection.
@@ -57,6 +59,19 @@ impl DevInstanceLaunchRequest {
             if !portable {
                 return Err(format!(
                     "env override '{name}' is not an environment variable name (letters, digits, and _; not starting with a digit)"
+                ));
+            }
+            let upper = name.to_ascii_uppercase();
+            if upper.split('_').any(|part| {
+                matches!(
+                    part,
+                    "TOKEN" | "SECRET" | "PASSWORD" | "CREDENTIAL" | "AUTHORIZATION"
+                )
+            }) || upper.ends_with("_API_KEY")
+                || upper.ends_with("_PRIVATE_KEY")
+            {
+                return Err(format!(
+                    "env override '{name}' may carry a credential; configure credentials on the runtime host"
                 ));
             }
             if value.contains('\0') {
@@ -96,7 +111,9 @@ pub enum DevInstanceLaunchEvent {
         commit_id: String,
     },
     Acquiring,
-    Acquired,
+    Acquired {
+        executor: String,
+    },
     Starting,
     Running,
     Output {
@@ -254,6 +271,7 @@ impl DevInstanceLaunchFailure {
             },
             None => match kind {
                 ResidencyFailureKind::InvalidDeclaration => Self::InvalidRequest { diagnostic },
+                ResidencyFailureKind::DevHomeRefused => Self::InstanceHomeRefused { diagnostic },
                 ResidencyFailureKind::ConflictingDeclaration => {
                     Self::ConflictingLaunch { diagnostic }
                 }
@@ -261,7 +279,8 @@ impl DevInstanceLaunchFailure {
                 | ResidencyFailureKind::StaleEpoch
                 | ResidencyFailureKind::InvalidState => Self::LeaseLost { diagnostic },
                 ResidencyFailureKind::Unavailable => Self::LeaseUnavailable { diagnostic },
-                ResidencyFailureKind::Admission => Self::AdmissionRefused {
+                ResidencyFailureKind::Admission
+                | ResidencyFailureKind::DevSetupAdmissionRequired => Self::AdmissionRefused {
                     diagnostic,
                     reason: None,
                 },
@@ -286,6 +305,7 @@ mod tests {
             project_id: "p".into(),
             selector: None,
             checkout: None,
+            executor: None,
             source_terminal_session_id: None,
             seed: "empty".into(),
             env: BTreeMap::new(),
@@ -310,6 +330,7 @@ mod tests {
             project_id: "p".into(),
             selector: None,
             checkout: None,
+            executor: None,
             source_terminal_session_id: None,
             seed: "empty".into(),
             env: BTreeMap::from([(name.to_string(), value.to_string())]),
@@ -326,6 +347,11 @@ mod tests {
             );
         }
         assert!(with("OK", "nul\0byte").validate_env().is_err());
+        for name in ["CAIRN_MCP_SECRET", "OPENAI_API_KEY", "operator_token"] {
+            let refusal = with(name, "credential-value").validate_env().unwrap_err();
+            assert!(refusal.contains(name));
+            assert!(!refusal.contains("credential-value"));
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::fleet::purpose::RegenerationLease;
 use cairn_config::project_source::ConfigRevision;
 
 #[cfg(test)]
@@ -1053,6 +1054,7 @@ pub(crate) async fn submit_planned_fix(
 pub(crate) async fn submit_regeneration_lease(
     orch: &Orchestrator,
     lease: PlannedCheckBatchRequest,
+    regeneration: Option<&RegenerationLease>,
 ) -> Result<PlannedCheckBatchOutcome, String> {
     if lease.mutation_policy == MutationPolicy::PureVerdict {
         return Err(
@@ -1060,12 +1062,20 @@ pub(crate) async fn submit_regeneration_lease(
                 .into(),
         );
     }
-    submit_admitted_check_batch(orch, lease).await
+    submit_check_batch(orch, lease, regeneration).await
 }
 
 pub(super) async fn submit_admitted_check_batch(
     orch: &Orchestrator,
+    batch: PlannedCheckBatchRequest,
+) -> Result<PlannedCheckBatchOutcome, String> {
+    submit_check_batch(orch, batch, None).await
+}
+
+async fn submit_check_batch(
+    orch: &Orchestrator,
     mut batch: PlannedCheckBatchRequest,
+    regeneration: Option<&RegenerationLease>,
 ) -> Result<PlannedCheckBatchOutcome, String> {
     use crate::execution::impact_slice::{run_lanes, runner_globs};
     batch.on_group_complete = batch
@@ -1128,8 +1138,13 @@ pub(super) async fn submit_admitted_check_batch(
             .collect::<Vec<_>>()
             .join(", ");
         loop {
-            let presented =
-                off_frame(|| submit_reserved_check_batch(orch, batch.clone(), &patience)).await?;
+            if regeneration.is_some_and(|lease| lease.stop.is_stopped()) {
+                return Err("regeneration lease cancelled before dispatch".into());
+            }
+            let presented = off_frame(|| {
+                submit_reserved_check_batch(orch, batch.clone(), &patience, regeneration)
+            })
+            .await?;
             let CapacityRetry::Again { backoff } = capacity_retry_decision(&presented.outcome)
             else {
                 break Ok::<_, String>(presented.outcome);
@@ -1138,7 +1153,11 @@ pub(super) async fn submit_admitted_check_batch(
                 "check batch [{names}] retained no executor queue entry after a capacity response; re-presenting for placement — {}",
                 describe_capacity_waits(&presented.outcome)
             );
-            tokio::time::sleep(backoff).await;
+            if let Some(lease) = regeneration {
+                let _ = lease.stop.until(tokio::time::sleep(backoff)).await;
+            } else {
+                tokio::time::sleep(backoff).await;
+            }
         }
     };
     let (slice_results, outcome) = tokio::join!(slice_run, cell_run);
@@ -1238,10 +1257,11 @@ pub(super) struct PresentedBatch {
     pub(super) outcome: PlannedCheckBatchOutcome,
 }
 
-pub(super) async fn submit_reserved_check_batch(
+async fn submit_reserved_check_batch(
     orch: &Orchestrator,
     batch: PlannedCheckBatchRequest,
     patience: &CheckPatience,
+    regeneration: Option<&RegenerationLease>,
 ) -> Result<PresentedBatch, String> {
     let (forecast_selector, forecast_verdict_platforms) =
         merge_batch_selector(&batch.items).unwrap_or_default();
@@ -1255,7 +1275,8 @@ pub(super) async fn submit_reserved_check_batch(
     );
     let complete = batch.on_group_complete.clone();
     let mut outcome =
-        off_frame(|| submit_single_planned_check_batch(orch, batch, &wait, patience)).await?;
+        off_frame(|| submit_single_planned_check_batch(orch, batch, &wait, patience, regeneration))
+            .await?;
     attribute_capacity_wait(&mut outcome, &wait);
     if capacity_retry_decision(&outcome) == CapacityRetry::Surface {
         if let Some(complete) = complete {
@@ -1377,11 +1398,12 @@ pub(super) fn planned_batch_wire(
     Ok(wire)
 }
 
-pub(super) async fn submit_single_planned_check_batch(
+async fn submit_single_planned_check_batch(
     orch: &Orchestrator,
     batch: PlannedCheckBatchRequest,
     wait: &GroupWait,
     patience: &CheckPatience,
+    regeneration: Option<&RegenerationLease>,
 ) -> Result<PlannedCheckBatchOutcome, String> {
     let request_id = uuid::Uuid::new_v4().to_string();
     let wire =
@@ -1579,6 +1601,7 @@ pub(super) async fn submit_single_planned_check_batch(
                 batch
                     .status_board
                     .map(|board| Arc::new(board) as Arc<dyn cairn_fleet::CheckProgress>),
+                regeneration,
             )
         });
         let executed = match board {

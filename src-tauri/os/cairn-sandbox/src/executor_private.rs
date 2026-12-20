@@ -27,8 +27,19 @@ pub fn activate_inference() {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn inference_activated() -> bool {
-    INFERENCE_ACTIVATED.load(std::sync::atomic::Ordering::SeqCst)
+pub(crate) fn sandbox_host_eligible(roots: &[PathBuf]) -> bool {
+    !INFERENCE_ACTIVATED.load(std::sync::atomic::Ordering::SeqCst) && !holds_content(roots)
+}
+
+pub fn native_dev_host_eligible() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        HELD.get().map(|roots| sandbox_host_eligible(roots))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(false)
+    }
 }
 
 pub fn hold_executor_private_roots(roots: impl IntoIterator<Item = PathBuf>) -> Result<(), String> {

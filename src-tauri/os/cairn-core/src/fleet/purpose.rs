@@ -404,6 +404,8 @@ pub(crate) enum Admission {
 #[derive(Default)]
 pub(crate) struct PurposeRegistry {
     items: HashMap<PurposeKey, PurposeState>,
+    regeneration_owners: HashSet<String>,
+    regeneration_warnings: HashMap<String, u64>,
     /// Where changes to placed items are sent to be made durable. Absent on a
     /// registry with no store, which is every bare `Fleet::default()`.
     journal: Option<mpsc::UnboundedSender<DebtChange>>,
@@ -412,6 +414,29 @@ pub(crate) struct PurposeRegistry {
     /// reloaded row naming one of them settles as it arrives, because the
     /// evidence that settles it landed before the row did.
     lost_before_reload: Option<HashSet<String>>,
+}
+
+pub(crate) struct RegenerationLease {
+    pub owner: String,
+    pub stop: cairn_fleet::execution_lifetime::PlacementStop,
+}
+
+pub(crate) struct RegenerationOwner {
+    fleet: Fleet,
+    owner: String,
+}
+
+impl Drop for RegenerationOwner {
+    fn drop(&mut self) {
+        lock_through_poison(&self.fleet.purposes)
+            .regeneration_owners
+            .remove(&self.owner);
+    }
+}
+
+pub(crate) fn is_regeneration_owner(id: &str) -> bool {
+    id.strip_prefix("regen-")
+        .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
 }
 
 const MERGE_QUEUE_LANE_PURPOSE_PREFIX: &str = "merge-queue-lane:";
@@ -1595,6 +1620,57 @@ impl Fleet {
         }
     }
 
+    pub(crate) fn hold_regeneration_owner(&self, owner: &str) -> RegenerationOwner {
+        assert!(is_regeneration_owner(owner));
+        assert!(self
+            .purposes
+            .lock()
+            .unwrap()
+            .regeneration_owners
+            .insert(owner.to_owned()));
+        RegenerationOwner {
+            fleet: self.clone(),
+            owner: owner.to_owned(),
+        }
+    }
+
+    pub(crate) async fn orphaned_regeneration_drained(&self, owner: &str) -> Result<bool, String> {
+        self.await_restart_adoptions_loaded().await;
+        let key = merge_queue_lane_purpose(owner);
+        let now = unix_time_ms();
+        let (active, warnings) = {
+            let mut registry = self.purposes.lock().unwrap();
+            let active = registry.regeneration_owners.contains(owner);
+            let debts = registry.debts_for(&key);
+            let warnings = if debts.is_empty() {
+                registry.regeneration_warnings.remove(owner);
+                Vec::new()
+            } else {
+                let next = registry
+                    .regeneration_warnings
+                    .entry(owner.to_owned())
+                    .or_default();
+                if now >= *next {
+                    *next = now.saturating_add(300_000);
+                    debts
+                } else {
+                    Vec::new()
+                }
+            };
+            (active, warnings)
+        };
+        for debt in warnings {
+            log::warn!(
+                "regeneration pin {owner} still holds request {} attempt {} {} until executor settlement",
+                debt.request.0, debt.request.1, self.purpose_debt_machine(&debt)
+            );
+        }
+        if active {
+            return Ok(false);
+        }
+        self.cancel_and_check_merge_queue_lane(owner)
+    }
+
     pub(crate) fn cancel_and_check_merge_queue_lane(&self, lane_id: &str) -> Result<bool, String> {
         if let Some(error) = self.purpose_debt_journal_error() {
             return Err(error);
@@ -2255,6 +2331,27 @@ mod tests {
 
     fn request(id: &str) -> RequestIdentity {
         (id.to_string(), format!("{id}-attempt"))
+    }
+
+    #[tokio::test]
+    async fn orphaned_regeneration_waits_for_reloaded_grant() {
+        let owner = format!("regen-{}", uuid::Uuid::new_v4());
+        let fleet = Fleet::default();
+        let hold = fleet.hold_regeneration_owner(&owner);
+        assert!(!fleet.orphaned_regeneration_drained(&owner).await.unwrap());
+        drop(hold);
+        assert!(fleet.orphaned_regeneration_drained(&owner).await.unwrap());
+
+        let key = merge_queue_lane_purpose(&owner);
+        let attempt = request("regeneration");
+        let (mut registry, mut journal) = journaled();
+        registry.admit(key, attempt.clone(), 10);
+        registry.dispatched(&attempt, "machine", 3, 11);
+        fleet.reload_purpose_debts_for_test(rows_of(drain(&mut journal)), 20);
+        fleet.settle_purpose_debts_for_lost_machine("machine", "link removed");
+        assert!(!fleet.orphaned_regeneration_drained(&owner).await.unwrap());
+        fleet.confirm_merge_queue_attempt(&attempt, Some("machine"));
+        assert!(fleet.orphaned_regeneration_drained(&owner).await.unwrap());
     }
 
     #[test]

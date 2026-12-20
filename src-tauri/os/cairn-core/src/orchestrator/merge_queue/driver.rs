@@ -769,6 +769,13 @@ impl<'a> Driver<'a> {
     }
 
     async fn retire_terminal_pin(&self, id: &str) -> Result<bool, String> {
+        if crate::fleet::purpose::is_regeneration_owner(id) {
+            if !self.orch.fleet.orphaned_regeneration_drained(id).await? {
+                return Ok(false);
+            }
+            landing::retire_merge_queue_pin(self.orch, &self.repo_path, id, None).await?;
+            return Ok(true);
+        }
         let Some(batch) = store::get_batch(&self.db, id)
             .await
             .map_err(|error| error.to_string())?
