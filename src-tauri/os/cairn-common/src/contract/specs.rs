@@ -1025,6 +1025,7 @@ pub(crate) const RECIPE_CROSS_ACTIONS: &[CrossActionSpec] = &[CrossActionSpec {
     kind: ResourceKind::IssueExecutions,
     mode: ChangeMode::Append,
     label: "start an execution with this recipe",
+    presentation: None,
 }];
 pub(crate) const PROJECT_RELATED: &[RelatedSpec] = &[
     RelatedSpec {

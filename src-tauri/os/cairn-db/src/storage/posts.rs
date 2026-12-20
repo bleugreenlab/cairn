@@ -93,6 +93,19 @@ impl LocalDb {
         .await
     }
 
+    pub async fn post_is_visible_to(&self, id: i64, project_id: &str) -> DbResult<bool> {
+        self.query_opt(
+            format!(
+                "SELECT 1 FROM posts WHERE id = ?1 AND {}",
+                visible_to_project(2)
+            ),
+            params![id, project_id.to_string()],
+            |row| row.i64(0),
+        )
+        .await
+        .map(|row| row.is_some())
+    }
+
     pub async fn list_posts(
         &self,
         scope: PostScope<'_>,

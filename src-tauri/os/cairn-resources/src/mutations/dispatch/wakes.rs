@@ -198,11 +198,15 @@ pub(super) async fn dispatch(
                     )
                 }
             } else if let Some(value) = payload.get("subscribe") {
-                let filter = normalize_posts_filter(
-                    index,
-                    item,
-                    parse_wake_filter(index, item, value, "subscribe")?,
-                )?;
+                let input = parse_wake_filter(index, item, value, "subscribe")?;
+                let filter = normalize_posts_filter(index, item, input.clone())?;
+                if input.kind == "post" {
+                    if let Some(CairnResource::Post { id }) =
+                        input.reference.as_deref().and_then(cairn_uri::parse_uri)
+                    {
+                        validate_post_watch(orch, index, item, project, id).await?;
+                    }
+                }
                 if filter.kind == "terminal" {
                     let summary = subscribe_terminal_wake(
                         orch, index, item, &job_id, &filter, created_by, dry_run, project, *number,
@@ -840,56 +844,87 @@ async fn addressed_check_request(
         })
 }
 
-/// Compile the agent-facing `kind:"posts"` watch to the fact clause it is:
-/// `{fact: post_created}`, persisted as a `fact` subscription on that clause's
-/// canonical reference.
-///
-/// A Posts watch is then an ordinary consumer of the fact log, matched by the
-/// index lane with the one jurisdiction rule every consumer gets (a workspace
-/// post reaches any home, a project post only homes in its project), so there
-/// is no second scope rule for posts. Subscribe, mute, unmute, and unsubscribe
-/// all compile to the same kind, reference, and fact kinds, so they address one
-/// row. A `ref` is refused: the watch covers the whole corpus, and accepting a
-/// caller-supplied reference would either do nothing or look like a way to name
-/// a destination the subscription does not govern. Comments are not feed
-/// events, so a fact kind other than `post_created` is refused too.
+async fn validate_post_watch(
+    orch: &Orchestrator,
+    index: usize,
+    item: &ChangeItem,
+    project: &str,
+    id: i64,
+) -> ResourceMutationResult<()> {
+    let db = &orch.db.local;
+    let owner_project = cairn_core_base::run_context::project_id_by_key(db, project)
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
+    let visible = db
+        .post_is_visible_to(id, &owner_project)
+        .await
+        .map_err(|error| build_failure(index, item, format!("Failed to read post: {error}")))?;
+    if !visible {
+        return Err(build_failure(index, item, format!("Post {id} not found.")));
+    }
+    Ok(())
+}
+
+const POSTS_WATCH_EXAMPLE: &str = r#"{subscribe:{kind:"posts"}}"#;
+const POST_COMMENT_WATCH_EXAMPLE: &str = r#"{subscribe:{kind:"post",ref:"cairn://posts/1"}}"#;
+
 pub(super) fn normalize_posts_filter(
     index: usize,
     item: &ChangeItem,
     mut filter: WakeFilterPayload,
 ) -> ResourceMutationResult<WakeFilterPayload> {
     use cairn_core::internal::orchestrator::wakes::{
-        fact_clause_ref, POST_CREATED, SOURCE_KIND_FACT,
+        fact_clause_ref, POST_COMMENTED, POST_CREATED, SOURCE_KIND_FACT,
     };
     if !matches!(filter.kind.as_str(), "posts" | "post") {
         return Ok(filter);
     }
-    if filter.reference.is_some() {
-        return Err(build_failure(
-            index,
-            item,
-            "a posts wake watches the whole Posts corpus and does not accept ref",
-        ));
-    }
+    let feed_example = POSTS_WATCH_EXAMPLE;
+    let comment_example = POST_COMMENT_WATCH_EXAMPLE;
+    let mut clause = std::collections::BTreeMap::new();
+    let (fact, example) = match (filter.kind.as_str(), filter.reference.as_deref()) {
+        ("post", Some(reference)) => {
+            let Some(post @ CairnResource::Post { .. }) = cairn_uri::parse_uri(reference) else {
+                return Err(build_failure(
+                    index,
+                    item,
+                    format!("a comment watch requires an individual post URI: {comment_example}"),
+                ));
+            };
+            clause.insert(
+                "postUri".to_string(),
+                serde_json::Value::String(post.to_uri()),
+            );
+            (POST_COMMENTED, comment_example)
+        }
+        (_, Some(_)) => {
+            return Err(build_failure(
+                index,
+                item,
+                format!("a posts wake watches new posts and does not accept ref: {feed_example}; for comments use {comment_example}"),
+            ));
+        }
+        (_, None) => (POST_CREATED, feed_example),
+    };
     if filter
         .fact_kinds
         .as_deref()
-        .is_some_and(|kinds| kinds.iter().any(|kind| kind != POST_CREATED))
+        .is_some_and(|kinds| kinds.iter().any(|kind| kind != fact))
     {
         return Err(build_failure(
             index,
             item,
-            "a posts wake watches new posts (post_created) only; a comment reaches its post's author and whoever it names",
+            format!("this watch accepts only {fact}: {example}"),
         ));
     }
-    let clause = std::collections::BTreeMap::from([(
+    clause.insert(
         "fact".to_string(),
-        serde_json::Value::String(POST_CREATED.to_string()),
-    )]);
+        serde_json::Value::String(fact.to_string()),
+    );
     filter.kind = SOURCE_KIND_FACT.to_string();
     filter.reference =
         Some(fact_clause_ref(&clause).map_err(|error| build_failure(index, item, error))?);
-    filter.fact_kinds = Some(vec![POST_CREATED.to_string()]);
+    filter.fact_kinds = Some(vec![fact.to_string()]);
     Ok(filter)
 }
 
@@ -1396,7 +1431,13 @@ pub(super) fn parse_wake_filter(
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
         Some(_) => {
-            let message = format!("payload.{field}.ref {MALFORMED_REF}");
+            let message = match kind.as_str() {
+                "post" => {
+                    format!("payload.{field}.ref must name a post: {POST_COMMENT_WATCH_EXAMPLE}")
+                }
+                "posts" => format!("payload.{field}.ref does not apply: {POSTS_WATCH_EXAMPLE}"),
+                _ => format!("payload.{field}.ref {MALFORMED_REF}"),
+            };
             return Err(build_failure(index, item, message));
         }
     };

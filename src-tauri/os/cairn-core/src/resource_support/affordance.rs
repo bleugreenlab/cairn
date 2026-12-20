@@ -63,7 +63,22 @@ pub fn affordance_spec_for_kind(
     for cross in contract.cross_actions {
         if let Some(target) = contract_for(cross.kind) {
             if let Some(mutation) = target.mutation(cross.mode) {
-                actions.push(action_spec(cross.label, target, mutation, current));
+                let mut action = action_spec(cross.label, target, mutation, current);
+                if let Some(presentation) = cross.presentation {
+                    let uri = current
+                        .map(CairnResource::to_uri)
+                        .unwrap_or_else(|| contract.uri_template.to_string());
+                    action.uri_template = presentation.target.to_string();
+                    action.uri = None;
+                    action
+                        .required
+                        .retain(|key| presentation.keys.contains(&key.key.as_str()));
+                    action
+                        .optional
+                        .retain(|key| presentation.keys.contains(&key.key.as_str()));
+                    action.example = presentation.example.replace("{uri}", &uri);
+                }
+                actions.push(action);
             }
         }
     }

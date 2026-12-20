@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use cairn_core::internal::callback::read_policy::target_refusal;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::home::{
@@ -338,21 +339,164 @@ pub(crate) async fn read_statuses(
     let at = chrono::Utc::now();
     let observed =
         cairn_core::internal::clock::stamp(at.timestamp()).unwrap_or_else(|| at.to_rfc3339());
-    let mut replies = Vec::with_capacity(identities.len());
+    let outcomes = lookup_statuses(
+        request,
+        orch,
+        identities
+            .iter()
+            .map(|uri| {
+                normalize(uri, &home)
+                    .and_then(|resource| target_refusal(request, uri).map_or(Ok(resource), Err))
+            })
+            .collect(),
+    )
+    .await;
+    outcomes
+        .into_iter()
+        .map(|outcome| outcome.map(|status| status.explicit(&observed)))
+        .collect()
+}
+
+pub(super) async fn pointer_suffix(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    source_home: Option<&str>,
+    source_project: Option<&str>,
+    pointers: super::db_rows::RowPointers,
+) -> String {
+    const LOOKUP_LIMIT: usize = 16;
+    let home = source_home
+        .map(str::to_owned)
+        .ok_or_else(|| "Relative pointer has no source home.".to_owned());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut spellings = Vec::new();
+    let mut resources = Vec::new();
+    let mut omitted = pointers.incomplete;
+    for spelling in pointers.spellings {
+        let base = if cairn_uri::project_relative_suffix(&spelling).is_some() {
+            source_project
+                .map(str::to_owned)
+                .map_or_else(|| home.clone(), Ok)
+        } else {
+            home.clone()
+        };
+        let resource = normalize(&spelling, &base);
+        let identity = match &resource {
+            Ok(resource) => match status_source(resource.kind()) {
+                StatusSource::NoStatus => continue,
+                StatusSource::Provider(provider) => {
+                    let (project, key) = scoped_address(resource.clone(), provider);
+                    (
+                        Some((provider, project.to_ascii_lowercase(), key)),
+                        String::new(),
+                    )
+                }
+                StatusSource::Unavailable(_) => (None, resource.to_uri()),
+            },
+            Err(_) => (None, spelling.clone()),
+        };
+        if !seen.insert(identity) {
+            continue;
+        }
+        if resources.len() == LOOKUP_LIMIT {
+            omitted = true;
+            break;
+        }
+        resources.push(resource);
+        spellings.push(spelling);
+    }
+    let observed = chrono::Utc::now().format("%Y-%m-%d %H:%M");
+    let statuses = if resources.is_empty() {
+        Vec::new()
+    } else {
+        let started = std::time::Instant::now();
+        let statuses = lookup_statuses(request, orch, resources).await;
+        cairn_core::internal::callback::answer_timeline::record_phase(
+            "pointer_status_batch",
+            started.elapsed(),
+        );
+        statuses
+    };
+    let mut lines = Vec::new();
+    for (spelling, status) in spellings.into_iter().zip(statuses) {
+        let fact = match status {
+            Ok(Status::Fixed) => continue,
+            Ok(Status::Fact(fact)) => fact,
+            _ => "Status unavailable.".to_owned(),
+        };
+        let spelling = spelling.replace(|c: char| c.is_control() || c == '`', "�");
+        lines.push(format!("\n- `{spelling}` · {fact}"));
+    }
+    render_pointer_suffix(&observed.to_string(), lines, omitted)
+}
+
+fn render_pointer_suffix(observed: &str, mut lines: Vec<String>, mut omitted: bool) -> String {
+    if lines.is_empty() && !omitted {
+        return String::new();
+    }
+    let head = format!("\n\n**Pointer statuses · read {observed} UTC**");
+    loop {
+        let mut suffix = head.clone();
+        for line in &lines {
+            suffix.push_str(line);
+        }
+        if omitted {
+            suffix.push_str("\n- More pointers omitted by scan or output limits.");
+        }
+        if cairn_tokenize::count(&suffix, cairn_tokenize::Family::V5) <= 400 {
+            return suffix;
+        }
+        if lines.pop().is_none() {
+            return String::new();
+        }
+        omitted = true;
+    }
+}
+
+#[derive(Clone)]
+enum Status {
+    Fixed,
+    Unsupported(UnavailableReason),
+    Fact(String),
+    Missing,
+    Failed,
+    Denied,
+}
+
+impl Status {
+    fn explicit(self, observed: &str) -> String {
+        match self {
+            Self::Fixed => "No status: this address has no independent state.".into(),
+            Self::Unsupported(reason) => format!("Status unavailable: {}.", reason.message()),
+            Self::Fact(value) => format!("{value} · read {observed}"),
+            Self::Missing | Self::Denied => format!("No record at this address. · read {observed}"),
+            Self::Failed => format!("Status unavailable: store lookup failed. · read {observed}"),
+        }
+    }
+}
+
+async fn lookup_statuses(
+    request: &McpCallbackRequest,
+    orch: &Orchestrator,
+    resources: Vec<Result<CairnResource, String>>,
+) -> Vec<Result<Status, String>> {
+    let mut replies = Vec::with_capacity(resources.len());
     let mut projects = BTreeMap::<String, ProjectInputs>::new();
-    for (index, uri) in identities.iter().enumerate() {
-        let resource = match normalize(uri, &home) {
+    for (index, resource) in resources.into_iter().enumerate() {
+        let resource = match resource {
             Ok(resource) => resource,
             Err(error) => {
                 replies.push(Err(error));
                 continue;
             }
         };
+        if target_refusal(request, &resource.to_uri()).is_some() {
+            replies.push(Ok(Status::Denied));
+            continue;
+        }
         replies.push(Ok(match status_source(resource.kind()) {
-            StatusSource::NoStatus => "No status: this address has no independent state.".into(),
-            StatusSource::Unavailable(reason) => {
-                format!("Status unavailable: {}.", reason.message())
-            }
+            StatusSource::NoStatus => Status::Fixed,
+            StatusSource::Unavailable(reason) => Status::Unsupported(reason),
             StatusSource::Provider(provider) => {
                 let (project, key) = scoped_address(resource, provider);
                 projects
@@ -361,7 +505,7 @@ pub(crate) async fn read_statuses(
                     .entry((provider, key))
                     .or_default()
                     .push(index);
-                String::new()
+                Status::Missing
             }
         }));
     }
@@ -379,7 +523,7 @@ pub(crate) async fn read_statuses(
             .insert(project, inputs);
     }
     for (_, (db, projects)) in stores {
-        read_project_groups(&db, projects, &observed, &mut replies).await;
+        read_project_groups(&db, projects, &mut replies).await;
     }
     replies
 }
@@ -491,22 +635,16 @@ fn numbered_key(segment: String) -> Key {
         .unwrap_or(Key::Text(segment))
 }
 
-fn write_replies(
-    replies: &mut [Result<String, String>],
-    indices: Vec<usize>,
-    value: &str,
-    observed: &str,
-) {
+fn write_replies(replies: &mut [Result<Status, String>], indices: Vec<usize>, value: Status) {
     for index in indices {
-        replies[index] = Ok(format!("{value} · read {observed}"));
+        replies[index] = Ok(value.clone());
     }
 }
 
 async fn read_project_groups(
     db: &LocalDb,
     projects: BTreeMap<String, ProjectInputs>,
-    observed: &str,
-    replies: &mut [Result<String, String>],
+    replies: &mut [Result<Status, String>],
 ) {
     let project_keys: Vec<_> = projects
         .keys()
@@ -533,12 +671,7 @@ async fn read_project_groups(
         Err(error) => {
             log::warn!("Status project lookup failed: {error}");
             for indices in projects.into_values().flat_map(BTreeMap::into_values) {
-                write_replies(
-                    replies,
-                    indices,
-                    "Status unavailable: store lookup failed.",
-                    observed,
-                );
+                write_replies(replies, indices, Status::Failed);
             }
             return;
         }
@@ -557,7 +690,7 @@ async fn read_project_groups(
                     .or_default()
                     .push((project_id.clone(), key, indices));
             } else {
-                write_replies(replies, indices, "No record at this address.", observed);
+                write_replies(replies, indices, Status::Missing);
             }
         }
     }
@@ -572,23 +705,13 @@ async fn read_project_groups(
         match result {
             Ok(facts) => {
                 for ((_, _, indices), fact) in inputs.into_iter().zip(facts) {
-                    write_replies(
-                        replies,
-                        indices,
-                        fact.as_deref().unwrap_or("No record at this address."),
-                        observed,
-                    );
+                    write_replies(replies, indices, fact.map_or(Status::Missing, Status::Fact));
                 }
             }
             Err(error) => {
                 log::warn!("Status lookup failed for {provider:?}: {error}");
                 for (_, _, indices) in inputs {
-                    write_replies(
-                        replies,
-                        indices,
-                        "Status unavailable: store lookup failed.",
-                        observed,
-                    );
+                    write_replies(replies, indices, Status::Failed);
                 }
             }
         }
@@ -986,6 +1109,122 @@ pub(super) fn label(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pointer_authorization_uses_canonical_addresses_and_masks_denial() {
+        use cairn_common::protocol::DispatchOrigin;
+        use cairn_core::internal::callback::api_client;
+        use cairn_db::storage::served_api::ServedApiClient;
+
+        let db = cairn_core_base::storage::migrated_test_db("pointer-admission.db").await;
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                 VALUES ('p', 'default', 'P', 'prj', '/tmp/prj', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at, closed_at)
+                 VALUES ('i', 'p', 2, 'Private fact', 'closed', 1, 1, 1704067200);",
+        )
+        .await
+        .unwrap();
+        let orch = crate::test_support::test_orchestrator(db);
+        let mut viewer = McpCallbackRequest {
+            callback_id: None,
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: String::new(),
+            run_id: None,
+            tool: "read_batch".into(),
+            payload: serde_json::json!({}),
+            tool_use_id: None,
+            origin: None,
+        };
+        let candidates = || {
+            let mut row = super::super::db_rows::RowPointers::default();
+            row.spellings = vec!["cairn:@/2".into(), "cairn:@/3".into()];
+            row
+        };
+        let project = Some("cairn://p/prj");
+        let allowed = pointer_suffix(&orch, &viewer, None, project, candidates()).await;
+        assert!(allowed.contains("Private fact"), "{allowed}");
+        let client = ServedApiClient {
+            id: "cli_00aa".into(),
+            workspace_id: "default".into(),
+            name: "Viewer".into(),
+            key_hash: String::new(),
+            key_hint: None,
+            source: "minted".into(),
+            created_at: 1,
+            revoked_at: None,
+            revoked_by: None,
+        };
+        viewer.origin = Some(DispatchOrigin::ApiClient(Box::new(
+            api_client::origin(&client).unwrap(),
+        )));
+        let mut row = candidates();
+        row.spellings.push("cairn://db/projects/p".into());
+        let suffix = pointer_suffix(&orch, &viewer, None, project, row).await;
+        assert!(suffix.contains("`cairn:@/2` · Private fact"), "{suffix}");
+        let targets = ["cairn://db/projects/p", "cairn://p/prj/3"];
+        assert!(target_refusal(&viewer, targets[0]).is_some());
+        assert!(target_refusal(&viewer, targets[1]).is_none());
+        let statuses = lookup_statuses(
+            &viewer,
+            &orch,
+            targets
+                .iter()
+                .map(|uri| normalize(uri, &Ok(String::new())))
+                .collect(),
+        )
+        .await;
+        assert!(matches!(statuses[0], Ok(Status::Denied)));
+        assert!(matches!(statuses[1], Ok(Status::Missing)));
+        let tails: Vec<_> = suffix
+            .lines()
+            .filter_map(|line| {
+                targets.iter().find_map(|target| {
+                    let spelling = if *target == targets[1] {
+                        "cairn:@/3"
+                    } else {
+                        target
+                    };
+                    line.strip_prefix(&format!("- `{spelling}` · "))
+                })
+            })
+            .collect();
+        assert_eq!(tails, ["Status unavailable.", "Status unavailable."]);
+
+        viewer.origin = None;
+        let mut many = candidates();
+        many.spellings.clear();
+        for number in 10..=26 {
+            many.spellings.push(format!("cairn:@/{number}"));
+            many.spellings.push(format!("cairn://p/prj/{number}"));
+        }
+        let capped = pointer_suffix(&orch, &viewer, None, project, many).await;
+        assert_eq!(
+            capped.matches("Status unavailable.").count(),
+            16,
+            "{capped}"
+        );
+        assert!(capped.contains("`cairn:@/25`"), "{capped}");
+        assert!(!capped.contains("cairn:@/26"), "{capped}");
+        assert!(!capped.contains("cairn://p/prj"), "{capped}");
+        assert!(capped.contains("More pointers omitted"), "{capped}");
+    }
+
+    #[test]
+    fn pointer_suffix_counts_finished_output_and_omits_whole_lines() {
+        let first = "\n- `cairn://p/cairn/1` · closed · changed 2025-01-01".to_owned();
+        let huge = format!(
+            "\n- `cairn://p/cairn/metrics/{}` · Status unavailable.",
+            "測".repeat(2000)
+        );
+        let suffix = render_pointer_suffix("2026-12-20 17:00:00", vec![first.clone(), huge], false);
+        assert!(suffix.contains(&first));
+        assert!(!suffix.contains("測"));
+        assert!(suffix.ends_with("More pointers omitted by scan or output limits."));
+        assert!(cairn_tokenize::count(&suffix, cairn_tokenize::Family::V5) <= 400);
+        assert!(render_pointer_suffix("2026-12-20 17:00:00", vec![], false).is_empty());
+    }
 
     #[test]
     fn providers_use_declared_record_lookups() {

@@ -3,6 +3,7 @@ use cairn_core::models::PostComment;
 use cairn_core::routes::worker::fixture::*;
 use cairn_core::routes::worker::posts_testing::*;
 use cairn_core::routes::worker::*;
+use cairn_db::storage::RowExt;
 
 fn comment_uri(comment: &PostComment) -> String {
     format!("cairn://posts/{}/comments/{}", comment.post_id, comment.id)
@@ -253,4 +254,145 @@ async fn a_comment_reads_at_its_own_uri_under_its_post() {
     assert!(rendered.contains("a considered reply"), "{rendered}");
     let missing = read(&orch, &format!("cairn://posts/{}/comments/999", written.id)).await;
     assert!(missing.starts_with("Comment 999 not found"), "{missing}");
+}
+
+#[tokio::test]
+async fn a_scoped_comment_watch_delivers_once_and_obeys_its_lifecycle() {
+    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+    use cairn_resources::testing::mutations::dispatch_resource_change;
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    homes(&db).await;
+    let request = McpCallbackRequest {
+        answer_bound_ms: None,
+        thread_id: None,
+        cwd: "/tmp".to_string(),
+        run_id: None,
+        tool: "change".to_string(),
+        payload: json!({}),
+        tool_use_id: None,
+        origin: None,
+        callback_id: None,
+    };
+    let hidden = post(&orch, Some("q"), "Hidden", "proposal", human(), None).await;
+    let watched = post(
+        &orch,
+        Some("p"),
+        "Watched",
+        "proposal",
+        agent(WRITER_HOME),
+        Some("writer"),
+    )
+    .await;
+    comment(&orch, &watched, "before the watch", human(), None).await;
+    let uri = post_uri(&watched);
+    let post_help = read(&orch, &format!("{uri}?affordance=full")).await;
+    let watch_payload = format!(r#"subscribe:{{kind:"post",ref:"{uri}"}}"#);
+    assert!(post_help.contains(&watch_payload), "{post_help}");
+    let wakes_help = read(&orch, "cairn://help?kind=node-wakes").await;
+    assert!(wakes_help.contains(r#"subscribe:{kind:"post",ref:"cairn://posts/1"}"#));
+    let change = |key: &str, reference: &str, mode| ChangeItem {
+        target: "cairn://p/cairn/feed/wakes".to_string(),
+        mode,
+        payload: Some(json!({(key): {"kind": "post", "ref": reference}})),
+    };
+    drain_fact_log(&orch).await;
+    for preview in [true, false] {
+        let mut errors = Vec::new();
+        for reference in [post_uri(&hidden), "cairn://posts/99999".to_string()] {
+            let item = change("subscribe", &reference, ChangeMode::Append);
+            let failure = dispatch_resource_change(&orch, &request, 0, &item, preview)
+                .await
+                .unwrap_err();
+            errors.push(failure.error);
+        }
+        assert_eq!(
+            errors,
+            [
+                format!("Post {} not found.", hidden.id),
+                "Post 99999 not found.".to_string(),
+            ]
+        );
+    }
+    let subscribe = change("subscribe", &uri, ChangeMode::Append);
+    dispatch_resource_change(&orch, &request, 0, &subscribe, true)
+        .await
+        .unwrap();
+    dispatch_resource_change(&orch, &request, 0, &subscribe, false)
+        .await
+        .unwrap();
+
+    let other = post(&orch, None, "Other", "new post", human(), None).await;
+    comment(&orch, &other, "unrelated reply", human(), None).await;
+    drain_fact_log(&orch).await;
+    assert!(events_received(&db, "reader-run").await.is_empty());
+
+    let reply = comment(&orch, &watched, "matching reply", human(), None).await;
+    drain_fact_log(&orch).await;
+    let events = events_received(&db, "reader-run").await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains("matching reply"), "{}", events[0]);
+    assert!(events[0].contains(&comment_uri(&reply)), "{}", events[0]);
+    assert_eq!(events_received(&db, "writer-run").await.len(), 2);
+
+    for (action, mode, body, count) in [
+        ("mute", ChangeMode::Append, "muted reply", 2),
+        ("unmute", ChangeMode::Patch, "cc cairn://p/cairn/feed", 3),
+        ("unsubscribe", ChangeMode::Delete, "unsubscribed reply", 3),
+    ] {
+        let item = change(action, &uri, mode);
+        dispatch_resource_change(&orch, &request, 0, &item, false)
+            .await
+            .unwrap();
+        let reply = comment(&orch, &watched, body, human(), None).await;
+        drain_fact_log(&orch).await;
+        if action == "mute" {
+            let action = db
+                .query_opt_text(
+                    "SELECT delivered_action FROM fact_log_wakes WHERE job_id = 'reader' ORDER BY id DESC LIMIT 1",
+                    (),
+                )
+                .await
+                .unwrap();
+            assert_eq!(action.as_deref(), Some("suppressed"));
+        }
+        if action == "unmute" {
+            assert_eq!(
+                woke(&db, &comment_uri(&reply)).await,
+                vec![
+                    job("reader", Some("mentions")),
+                    job("writer", Some("postAuthor"))
+                ]
+            );
+            let measured = db
+                .query_opt(
+                    r#"SELECT count(DISTINCT r.id)
+                         FROM delivery_receipts r, json_each(r.reasons_json) reason
+                        WHERE r.state = 'delivered'
+                          AND r.settled_at >= (unixepoch('now') - 604800) * 1000
+                          AND reason.value ->> '$.kind' = 'trigger'
+                          AND reason.value ->> '$.level' IN ('wake', 'interrupt')
+                          AND EXISTS (
+                              SELECT 1 FROM wake_subscriptions s
+                               WHERE s.job_id = r.delivered_job_id
+                                 AND s.source_kind = 'fact' AND s.state = 'active'
+                                 AND s.source_ref = reason.value ->> '$.consumer'
+                                 AND s.source_ref ->> '$.fact' = 'post_commented'
+                                 AND s.source_ref ->> '$.postUri' IS NOT NULL
+                          )"#,
+                    (),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(measured, Some(2), "exclude automatic author delivery");
+        }
+        assert_eq!(
+            events_received(&db, "reader-run").await.len(),
+            count,
+            "{action}"
+        );
+    }
 }

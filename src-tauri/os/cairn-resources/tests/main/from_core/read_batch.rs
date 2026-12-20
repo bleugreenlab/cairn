@@ -3,6 +3,103 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_mcp::handlers::read::batch::testing::*;
 use cairn_uri::CairnResource;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_pointer_status_replay_keeps_the_captured_provider_prefix() {
+    use cairn_core::internal::backends::replayed_anthropic_context_for_test;
+    use cairn_db::turso::params;
+    use serde_json::json;
+
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    exec(
+        &orch,
+        "CREATE TABLE pointer_replay(id INTEGER PRIMARY KEY, note TEXT)",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO pointer_replay VALUES (1, 'cairn://p/RB/2')",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO issues(id, project_id, number, title, description, status, created_at, updated_at, closed_at)
+             VALUES ('pointer-replay', 'proj-rb', 2, 'Status target', 'Nested cairn://p/RB/3',
+                     'closed', 1, 1, 1704067200)",
+    )
+    .await;
+    exec(
+        &orch,
+        "UPDATE runs SET session_id = 'session-rb' WHERE id = 'run-rb'",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO turns(id, session_id, run_id, sequence, created_at, updated_at)
+             VALUES ('turn-rb', 'session-rb', 'run-rb', 1, 1, 1)",
+    )
+    .await;
+    let path = "cairn://db/pointer_replay/1";
+    let read = || read_batch_envelope_for_run(&orch, json!([path]), Some("run-rb"));
+    let first = read().await.text;
+    assert!(first.contains("Status target · closed"), "{first}");
+    assert!(!first.contains("cairn://p/RB/3"), "{first}");
+    let tool = json!({
+        "eventType": "assistant",
+        "isError": false,
+        "sessionId": "session-rb",
+        "toolUses": [{"id": "toolu_pointer_read", "name": "mcp__cairn__read", "input": {"paths": [path]}}]
+    });
+    let result = json!({
+        "eventType": "tool_result",
+        "isError": false,
+        "sessionId": "session-rb",
+        "toolUseId": "toolu_pointer_read",
+        "toolResult": first
+    });
+    for (sequence, kind, data) in [(1, "assistant", tool), (2, "tool_result", result.clone())] {
+        orch.db.local
+            .execute(
+                "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+                 VALUES (?1,'run-rb','session-rb','turn-rb',?2,1,?3,?4,1)",
+                params![format!("pointer-replay-{sequence}"), sequence, kind, data.to_string()],
+            )
+            .await
+            .unwrap();
+    }
+    let replay = || {
+        replayed_anthropic_context_for_test(&orch, "session-rb", "next-run", "proj-rb", "RB")
+            .unwrap()
+            .to_string()
+    };
+    let before = replay();
+    assert!(before.contains("Status target · closed"), "{before}");
+    exec(
+        &orch,
+        "UPDATE issues SET status = 'done', done_at = 1735689600 WHERE id = 'pointer-replay'",
+    )
+    .await;
+    let fresh = read().await.text;
+    assert!(fresh.contains("Status target · done"), "{fresh}");
+    assert_eq!(replay(), before);
+    exec(&orch, "DELETE FROM issues WHERE id = 'pointer-replay'").await;
+    assert_eq!(replay(), before);
+    let stored = orch
+        .db
+        .local
+        .query_one(
+            "SELECT data FROM events WHERE id = 'pointer-replay-2'",
+            (),
+            |row| {
+                use cairn_core_base::storage::RowExt;
+                row.text(0)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored, result.to_string());
+}
+
 #[tokio::test]
 async fn read_batch_references_a_read_image_in_the_text_it_records() {
     let orch = seeded_orch().await;

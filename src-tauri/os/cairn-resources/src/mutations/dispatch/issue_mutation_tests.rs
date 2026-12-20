@@ -4249,7 +4249,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         ChangeMode::Append,
         Some(serde_json::json!({"title": "Needle", "content": "old match"})),
     );
-    apply_as_run(&orch, &matching, &run_id).await.unwrap();
+    let created = apply_as_run(&orch, &matching, &run_id).await.unwrap();
     let post = orch
         .db
         .local
@@ -4257,6 +4257,12 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         .await
         .unwrap()
         .remove(0);
+
+    let watch = format!(
+        r#"{{subscribe:{{kind:"post",ref:"cairn://posts/{}"}}}}"#,
+        post.id
+    );
+    assert!(created.contains(&watch), "{created}");
 
     for title in ["Newer one", "Newer two"] {
         let item = change_item(
@@ -4305,7 +4311,8 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
             ChangeMode::Append,
             Some(serde_json::json!({"content": content})),
         );
-        apply_as_run(&orch, &comment, &run_id).await.unwrap();
+        let created = apply_as_run(&orch, &comment, &run_id).await.unwrap();
+        assert!(created.contains(&watch), "{created}");
     }
 
     let json_params = vec![cairn_common::query::QueryParam {

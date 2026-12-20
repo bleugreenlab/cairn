@@ -471,6 +471,14 @@ pub struct CrossActionSpec {
     pub mode: ChangeMode,
     /// Action label framed from this resource's perspective.
     pub label: &'static str,
+    pub presentation: Option<CrossActionPresentation>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CrossActionPresentation {
+    pub target: &'static str,
+    pub keys: &'static [&'static str],
+    pub example: &'static str,
 }
 
 /// The full contract for one resource kind.

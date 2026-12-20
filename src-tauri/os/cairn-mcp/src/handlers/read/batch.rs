@@ -1,8 +1,6 @@
 use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
 use cairn_common::read::{NaturalUnit, ReadBatchEnvelope, ReadSegment, SegmentKind, SegmentMeta};
-use cairn_core::internal::callback::read_policy::{
-    is_cairn_resource_target, is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL,
-};
+use cairn_core::internal::callback::read_policy::{is_cairn_resource_target, target_refusal};
 use cairn_uri::{parse_uri, CairnResource};
 use serde::Deserialize;
 
@@ -384,34 +382,27 @@ async fn read_admission_refusal(
     request: &McpCallbackRequest,
     target: &str,
 ) -> Option<String> {
+    let refusal = target_refusal(request, target)?;
     if let Some(origin) = request.api_client() {
-        if let Some(refusal) =
-            cairn_core::internal::callback::api_client::read_target_refusal(request, target)
-        {
-            cairn_core::internal::callback::api_client::journal_refusal(
-                orch,
-                origin,
-                &cairn_core::internal::orchestrator::served_api::clients::read_scope(),
-                &format!(
-                    "client {} ({}): read {}",
-                    origin.label,
-                    cairn_core::internal::callback::api_client::uri(origin),
-                    if target.starts_with("cairn://search/web?") {
-                        "cairn://search/web"
-                    } else {
-                        target
-                    }
-                ),
-                false,
-            )
-            .await;
-            return Some(refusal);
-        }
+        cairn_core::internal::callback::api_client::journal_refusal(
+            orch,
+            origin,
+            &cairn_core::internal::orchestrator::served_api::clients::read_scope(),
+            &format!(
+                "client {} ({}): read {}",
+                origin.label,
+                cairn_core::internal::callback::api_client::uri(origin),
+                if target.starts_with("cairn://search/web?") {
+                    "cairn://search/web"
+                } else {
+                    target
+                }
+            ),
+            false,
+        )
+        .await;
     }
-    if request.speaks_for_no_run() && !is_run_less_readable(target) {
-        return Some(RUN_LESS_HOST_READ_REFUSAL.to_string());
-    }
-    None
+    Some(refusal)
 }
 
 async fn produce_translated_segment(

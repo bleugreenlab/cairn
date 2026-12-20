@@ -131,6 +131,73 @@ fn json_document(rendered: &str) -> Value {
 }
 
 #[tokio::test]
+async fn foreign_thread_row_pointers_use_the_source_project_and_fresh_dated_facts() {
+    let fixture = fixture().await;
+    let reader_project = "pointer-reader";
+    let reader_id =
+        common::insert_project_with_repo(&fixture._db, reader_project, fixture._temp.path()).await;
+    let reader_run = unique_run("pointer-reader");
+    common::seed_authenticated_thread_run(&fixture._db, &reader_id, INTRUDER, &reader_run).await;
+    fixture
+        ._db
+        .execute_script(
+            "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at, closed_at)
+                 SELECT 'pointer-source', id, 91, 'Source target', 'closed', 1, 1, 1704067200
+                 FROM projects WHERE key = 'thread-rows';
+             INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at, done_at)
+                 SELECT 'pointer-reader', id, 91, 'Reader target', 'done', 1, 1, 1735689600
+                 FROM projects WHERE key = 'pointer-reader';",
+        )
+        .await
+        .unwrap();
+    let table = commits_table(&fixture).await;
+    write(
+        &fixture,
+        &table,
+        "append",
+        Some(json!({
+            "sha": "a",
+            "subject": format!("cairn:@/91 cairn://p/{PROJECT}/91 cairn:@/92")
+        })),
+    )
+    .await;
+    let row = format!("{table}/a");
+    let read =
+        || crate::callback_fixtures::read_resource_as_run(&fixture.orch, &row, Some(&reader_run));
+    let first = read().await;
+    let suffix = first.split_once("**Pointer statuses").unwrap().1;
+    let closed_date = cairn_platform::clock::stamp(1704067200).unwrap();
+    assert!(
+        suffix.contains(&format!(
+            "`cairn:@/91` · Source target · closed {closed_date}"
+        )),
+        "{first}"
+    );
+    assert!(
+        suffix.contains("\u{0060}cairn:@/92\u{0060} · Status unavailable."),
+        "{first}"
+    );
+    assert!(
+        !suffix.contains(&format!("cairn://p/{PROJECT}/91")),
+        "{first}"
+    );
+    fixture
+        ._db
+        .execute(
+            "UPDATE issues SET status = 'done', done_at = 1735689600 WHERE id = 'pointer-source'",
+            (),
+        )
+        .await
+        .unwrap();
+    let second = read().await;
+    let done_date = cairn_platform::clock::stamp(1735689600).unwrap();
+    assert!(
+        second.contains(&format!("`cairn:@/91` · Source target · done {done_date}")),
+        "{second}"
+    );
+}
+
+#[tokio::test]
 async fn a_thread_creates_appends_reads_filters_patches_and_deletes_rows_without_sql() {
     let fixture = fixture().await;
     let attempts = format!("{}/attempts", root());

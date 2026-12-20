@@ -103,11 +103,24 @@ pub fn scan_uris(text: &str) -> Vec<UriMatch> {
 }
 
 pub fn scan_reference_uris(text: &str) -> Vec<String> {
+    scan_references(text, false)
+}
+
+pub fn scan_cairn_pointers(text: &str) -> Vec<String> {
+    scan_references(text, true)
+}
+
+fn scan_references(text: &str, pointers: bool) -> Vec<String> {
     let mut found = Vec::new();
     let mut index = 0;
     while index < text.len() {
         let rest = &text[index..];
-        let cairn = rest.find("cairn://");
+        let cairn = rest
+            .find("cairn://")
+            .into_iter()
+            .chain(pointers.then(|| rest.find("cairn:~/")).flatten())
+            .chain(pointers.then(|| rest.find("cairn:@/")).flatten())
+            .min();
         let file = file_scheme_start(text, index);
         let start = match (cairn, file) {
             (Some(cairn), Some(file)) => cairn.min(file),
@@ -124,17 +137,21 @@ pub fn scan_reference_uris(text: &str) -> Vec<String> {
         let mut candidate = &tail[..end];
         let is_file = Some(start) == file && Some(start) != cairn;
         let shed = candidate.trim_end_matches(TRAILING_PUNCTUATION);
-        if !is_file && shed.len() < candidate.len() && parse_uri(shed).is_some() {
+        let is_relative =
+            pointers && (candidate.starts_with("cairn:~/") || candidate.starts_with("cairn:@/"));
+        if !is_file && (is_relative || parse_uri(shed).is_some()) {
             candidate = shed;
         }
         loop {
             let accepted = if is_file {
                 candidate.len() > "file:".len() && !candidate.ends_with(TRAILING_PUNCTUATION)
             } else {
-                parse_uri(candidate).is_some()
+                is_relative || parse_uri(candidate).is_some()
             };
             if accepted {
-                found.push(candidate.to_string());
+                if !pointers || !is_file {
+                    found.push(candidate.to_string());
+                }
                 break;
             }
             match candidate.strip_suffix(TRAILING_PUNCTUATION) {

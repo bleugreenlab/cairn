@@ -42,12 +42,15 @@ fn title<'a>(
     }
 }
 
-fn minted(created: String, event: Result<Option<String>, String>) -> String {
-    match event {
+fn minted(created: String, event: Result<Option<String>, String>, post_id: i64) -> String {
+    let result = match event {
         Ok(Some(event)) => format!("{created} (event {event})"),
         Ok(None) => created,
         Err(error) => format!("{created} (event log mint failed: {error})"),
-    }
+    };
+    format!(
+        "{result}\nTo watch future comments, append to cairn:~/wakes with {{subscribe:{{kind:\"post\",ref:\"cairn://posts/{post_id}\"}}}}."
+    )
 }
 
 async fn identity(
@@ -154,6 +157,7 @@ pub(super) async fn dispatch(
                 minted(
                     format!("Created post cairn://posts/{}", published.record.id),
                     published.event,
+                    published.record.id,
                 )
             }
         }
@@ -182,6 +186,7 @@ pub(super) async fn dispatch(
                         published.record.id
                     ),
                     published.event,
+                    *id,
                 )
             }
         }

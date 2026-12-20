@@ -99,8 +99,9 @@ pub fn render_comment(comment: &PostComment, context: &PostContext, form: PostFo
     let body = within(&comment.content, form.bound(), &uri);
     match form {
         PostForm::Wake => format!(
-            "Comment {}\n\n{}\n",
+            "[Comment {}]({})\n\n{}\n",
             comment.id,
+            cairn_uri::build_post_comment_uri(comment.post_id, comment.id),
             cairn_attention::message_render::render_quoted_authored(&author, &body)
         ),
         PostForm::Read => format!(

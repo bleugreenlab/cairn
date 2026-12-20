@@ -622,6 +622,7 @@ pub(crate) const MODELS_SESSIONS_CONTRACT: ResourceContract = ResourceContract {
         kind: ResourceKind::NodeTasks,
         mode: ChangeMode::Append,
         label: "start a session: delegate a task (choose its model with models)",
+        presentation: None,
     }],
     mutations: NO_MUTATIONS,
 };
@@ -637,6 +638,7 @@ pub(crate) const MODELS_SESSION_CONTRACT: ResourceContract = ResourceContract {
         kind: ResourceKind::NodeMessages,
         mode: ChangeMode::Append,
         label: "send this session a message: append to its home's messages (the home is shown on the session)",
+        presentation: None,
     }],
     mutations: &[MutationSpec {
         mode: ChangeMode::Patch,

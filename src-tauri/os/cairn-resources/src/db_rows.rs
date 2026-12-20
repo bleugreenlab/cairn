@@ -1225,14 +1225,63 @@ pub(crate) fn rows_have_no_uri(db_root: &str, table: &str) -> String {
     )
 }
 
+#[derive(Default)]
+pub(super) struct RowPointers {
+    pub spellings: Vec<String>,
+    pub incomplete: bool,
+    pub project_id: Option<String>,
+    remaining: Option<usize>,
+}
+
+impl RowPointers {
+    fn collect(&mut self, visible: &str, structured: Option<&str>) {
+        let remaining = self.remaining.get_or_insert(16_384);
+        let end = visible.floor_char_boundary(visible.len().min(*remaining));
+        *remaining -= end;
+        let clipped = end < visible.len();
+        self.incomplete |= clipped;
+        if end == 0 {
+            return;
+        }
+        if clipped && structured.is_some() {
+            return;
+        }
+        let refs =
+            structured.and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok());
+        let candidates = if let Some(refs) = refs {
+            refs.into_iter()
+                .filter_map(|value| match value {
+                    serde_json::Value::String(text) => Some(text),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            let prefix = &visible[..end];
+            let complete = if clipped {
+                prefix
+                    .rsplit_once(char::is_whitespace)
+                    .map_or("", |(head, _)| head)
+            } else {
+                prefix
+            };
+            cairn_uri::scan_cairn_pointers(complete)
+        };
+        for candidate in candidates {
+            if candidate.starts_with("cairn:") && !self.spellings.contains(&candidate) {
+                self.spellings.push(candidate);
+            }
+        }
+    }
+}
+
 pub(crate) async fn produce(
     store: &Store<'_>,
-    table: &str,
-    pk: Option<&str>,
+    (table, pk): (&str, Option<&str>),
     params: &[QueryParam],
     current: &CairnResource,
     affordance: Option<Affordance>,
     limits: ReadLimits,
+    pointers: &mut RowPointers,
 ) -> RenderedResource {
     let line = |body_format, content: String, affordance: Option<Affordance>| RenderedResource {
         body_format,
@@ -1293,7 +1342,7 @@ pub(crate) async fn produce(
             },
             Err(error) => line(BodyFormat::Text, error, affordance),
         },
-        Some(pk) => match read_row(store, &shape, pk, params, limits).await {
+        Some(pk) => match read_row(store, &shape, pk, params, limits, pointers).await {
             Ok(body) => line(
                 if find_query_value(params, "format") == Some("json") {
                     BodyFormat::Text
@@ -1455,6 +1504,7 @@ async fn read_row(
     pk_text: &str,
     params: &[QueryParam],
     limits: ReadLimits,
+    pointers: &mut RowPointers,
 ) -> Result<String, String> {
     let row_uri = store.row_uri(&shape.table, pk_text);
     if let Some(unsupported) = params.iter().find(|param| param.key != "format") {
@@ -1491,18 +1541,51 @@ async fn read_row(
         })
         .to_string(),
         RowFormat::Markdown => {
+            let started = std::time::Instant::now();
             let lines: Vec<String> = fetched
                 .columns
                 .iter()
                 .zip(values)
                 .map(|(name, value)| {
-                    format!(
-                        "| {} | {} |",
-                        escape_cell(name),
-                        markdown_cell(value.clone(), limits, None).0
-                    )
+                    let visible = render_sql_value(value.clone(), limits);
+                    if name != &pk.name {
+                        let structured = match value {
+                            Value::Text(raw)
+                                if store.writable
+                                    && shape.table.eq_ignore_ascii_case("journal")
+                                    && name.eq_ignore_ascii_case("refs") =>
+                            {
+                                Some(raw.as_str())
+                            }
+                            _ => None,
+                        };
+                        pointers.collect(&visible, structured);
+                    }
+                    format!("| {} | {} |", escape_cell(name), escape_cell(&visible))
                 })
                 .collect();
+            if !store.writable
+                && pointers
+                    .spellings
+                    .iter()
+                    .any(|uri| cairn_uri::project_relative_suffix(uri).is_some())
+            {
+                pointers.project_id =
+                    fetched
+                        .columns
+                        .iter()
+                        .zip(values)
+                        .find_map(|(name, value)| match value {
+                            Value::Text(id) if name.eq_ignore_ascii_case("project_id") => {
+                                Some(id.clone())
+                            }
+                            _ => None,
+                        });
+            }
+            cairn_core::internal::callback::answer_timeline::record_phase(
+                "row_pointer_scan",
+                started.elapsed(),
+            );
             format!(
                 "Row {row_uri}\n\n| column | value |\n| --- | --- |\n{}",
                 lines.join("\n")
@@ -2408,12 +2491,12 @@ mod tests {
         };
         let rendered = produce(
             &store,
-            "attempts",
-            None,
+            ("attempts", None),
             &params("where=problem=two-sum&order=-created_at&format=json"),
             &table_resource("attempts"),
             None,
             ReadLimits::Paged,
+            &mut RowPointers::default(),
         )
         .await;
         assert_eq!(rendered.total_units, Some(2));
@@ -2435,12 +2518,12 @@ mod tests {
         ] {
             let many = produce(
                 &store,
-                "many",
-                None,
+                ("many", None),
                 &params(query),
                 &table_resource("many"),
                 None,
                 limits,
+                &mut RowPointers::default(),
             )
             .await;
             assert_eq!(many.total_units, Some(150), "{query} {limits:?}");
@@ -2449,12 +2532,12 @@ mod tests {
 
         let keyed = produce(
             &store,
-            "keyed",
-            None,
+            ("keyed", None),
             &[],
             &table_resource("keyed"),
             None,
             ReadLimits::Paged,
+            &mut RowPointers::default(),
         )
         .await;
         assert!(
@@ -2464,6 +2547,30 @@ mod tests {
             "{}",
             keyed.content
         );
+    }
+
+    #[test]
+    fn row_pointer_scan_handles_structured_order_and_multibyte_budget_edges() {
+        let mut pointers = RowPointers::default();
+        let refs = r#"["cairn:@/2", 42, "file:ignored", "cairn:@/1", "cairn:@/2"]"#;
+        pointers.collect(refs, Some(refs));
+        let legacy = "see cairn:@/4";
+        pointers.collect(legacy, Some(legacy));
+        pointers.collect("file:/tmp/ignored [next](cairn://p/prj/3).", None);
+        assert_eq!(
+            pointers.spellings,
+            ["cairn:@/2", "cairn:@/1", "cairn:@/4", "cairn://p/prj/3"]
+        );
+
+        let mut clipped = RowPointers::default();
+        let huge = format!("cairn://p/prj/1 {} cairn://p/prj/9", "測".repeat(10_000));
+        clipped.collect(&huge, None);
+        assert!(clipped.incomplete);
+        assert_eq!(clipped.spellings, ["cairn://p/prj/1"]);
+        let mut boundary = RowPointers::default();
+        boundary.collect(&format!("{} cairn://p/prj/123", "x".repeat(16_373)), None);
+        assert!(boundary.incomplete);
+        assert!(boundary.spellings.is_empty());
     }
 
     #[tokio::test]
@@ -2476,8 +2583,7 @@ mod tests {
         };
         let spaced = produce(
             &store,
-            "keyed",
-            Some("a b/c"),
+            ("keyed", Some("a b/c")),
             &[],
             &CairnResource::DbRow {
                 table: "keyed".into(),
@@ -2485,6 +2591,7 @@ mod tests {
             },
             None,
             ReadLimits::Paged,
+            &mut RowPointers::default(),
         )
         .await;
         assert!(

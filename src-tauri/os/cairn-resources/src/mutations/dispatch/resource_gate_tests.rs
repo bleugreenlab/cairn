@@ -564,3 +564,33 @@ async fn writer_requires_verified_operator_or_authenticated_run() {
         Some(cairn_core::merge_requests::resolution::PrResolutionAttribution::operator_ui())
     );
 }
+
+#[test]
+fn a_post_comment_watch_uses_one_canonical_clause_for_its_lifecycle() {
+    let it = item("cairn:~/wakes", ChangeMode::Append, None);
+    let valid = serde_json::json!({"kind": "post", "ref": "cairn://posts/007"});
+    for field in ["subscribe", "mute", "until", "unmute", "unsubscribe"] {
+        let parsed = parse_wake_filter(0, &it, &valid, field).unwrap();
+        let filter = normalize_posts_filter(0, &it, parsed).unwrap();
+        assert_eq!(filter.kind, "fact");
+        assert_eq!(
+            filter.reference.as_deref(),
+            Some(r#"{"fact":"post_commented","postUri":"cairn://posts/7"}"#)
+        );
+        assert_eq!(filter.fact_kinds, Some(vec!["post_commented".to_string()]));
+    }
+    for invalid in [
+        serde_json::json!({"kind": "post", "ref": "not a URI"}),
+        serde_json::json!({"kind": "post", "ref": "cairn://posts"}),
+        serde_json::json!({"kind": "post", "ref": "cairn://posts/7/comments/1"}),
+        serde_json::json!({
+            "kind": "post", "ref": "cairn://posts/7", "factKinds": ["post_created"]
+        }),
+    ] {
+        let parsed = parse_wake_filter(0, &it, &invalid, "subscribe").unwrap();
+        let error = normalize_posts_filter(0, &it, parsed).unwrap_err();
+        assert!(error
+            .error
+            .contains(r#"{subscribe:{kind:"post",ref:"cairn://posts/1"}}"#));
+    }
+}

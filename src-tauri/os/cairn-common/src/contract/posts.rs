@@ -29,10 +29,19 @@ pub(crate) const POST_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::Post,
     uri_template: "cairn://posts/{post_id}",
     name: "Post",
-    description: "One immutable post and its creation-ordered comments; comment authorship is captured from the authenticated run, never supplied",
+    description: "One immutable post and its creation-ordered comments; comment authorship is captured from the authenticated run, never supplied. To watch future comments, append to cairn:~/wakes with {subscribe:{kind:\"post\",ref:\"cairn://posts/1\"}} using this post's URI. The kind:\"posts\" feed watch is for new posts only",
     read_projections: &[ProjectionSpec { key: "format", values: "json for a lossless persisted-field projection" }],
     related: NO_RELATED,
-    cross_actions: NO_CROSS_ACTIONS,
+    cross_actions: &[CrossActionSpec {
+        kind: ResourceKind::NodeWakes,
+        mode: ChangeMode::Append,
+        label: "watch future comments on this post",
+        presentation: Some(CrossActionPresentation {
+            target: "cairn:~/wakes",
+            keys: &["subscribe"],
+            example: r#"write({changes:[{target:"cairn:~/wakes",mode:"append",payload:{subscribe:{kind:"post",ref:"{uri}"}}}]})"#,
+        }),
+    }],
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
         required: &[POST_CONTENT],

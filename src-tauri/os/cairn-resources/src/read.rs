@@ -965,15 +965,16 @@ async fn produce_thread_db_schema_resource(
 
 async fn produce_db_rows_resource(
     orch: &Orchestrator,
+    request: &McpCallbackRequest,
     resource: &CairnResource,
-    table: &str,
-    pk: Option<&str>,
+    row: (&str, Option<&str>),
     params: &[QueryParam],
     affordance: Option<Affordance>,
     limits: ReadLimits,
 ) -> RenderedResource {
-    use super::db_rows::{produce, Store};
-    match resource {
+    use super::db_rows::{produce, RowPointers, Store};
+    let mut pointers = RowPointers::default();
+    let mut rendered = match resource {
         CairnResource::ThreadDbTable { project, home, .. }
         | CairnResource::ThreadDbRow { project, home, .. } => {
             let root = format!("{}/db", cairn_uri::build_thread_uri(project, home));
@@ -992,7 +993,16 @@ async fn produce_db_rows_resource(
                 root,
                 writable: true,
             };
-            produce(&store, table, pk, params, resource, affordance, limits).await
+            produce(
+                &store,
+                row,
+                params,
+                resource,
+                affordance,
+                limits,
+                &mut pointers,
+            )
+            .await
         }
         _ => {
             let store = Store {
@@ -1000,9 +1010,59 @@ async fn produce_db_rows_resource(
                 root: "cairn://db".to_string(),
                 writable: false,
             };
-            produce(&store, table, pk, params, resource, affordance, limits).await
+            produce(
+                &store,
+                row,
+                params,
+                resource,
+                affordance,
+                limits,
+                &mut pointers,
+            )
+            .await
         }
+    };
+    if !pointers.spellings.is_empty() || pointers.incomplete {
+        let home = match resource {
+            CairnResource::ThreadDbRow { project, home, .. } => {
+                Some(cairn_uri::build_thread_uri(project, home))
+            }
+            _ => None,
+        };
+        let project = if let Some(id) = pointers.project_id.take() {
+            orch.db
+                .local
+                .read(move |conn| {
+                    Box::pin(async move {
+                        let mut rows = conn
+                            .query("SELECT key FROM projects WHERE id = ?1", (id,))
+                            .await?;
+                        let key = match rows.next().await? {
+                            Some(row) => Some(row.get::<String>(0)?),
+                            None => None,
+                        };
+                        Ok(key)
+                    })
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(|key| format!("cairn://p/{key}"))
+        } else {
+            None
+        };
+        rendered.content.push_str(
+            &super::status::pointer_suffix(
+                orch,
+                request,
+                home.as_deref(),
+                project.as_deref(),
+                pointers,
+            )
+            .await,
+        );
     }
+    rendered
 }
 
 async fn produce_dev_db_sql_resource(
@@ -1751,9 +1811,9 @@ pub async fn produce_cairn_resource(
         CairnResource::ThreadDbTable { table, .. } | CairnResource::DbTable { table } => {
             return produce_db_rows_resource(
                 orch,
+                request,
                 &resource,
-                table,
-                None,
+                (table, None),
                 &split.params,
                 affordance,
                 ReadLimits::for_request(request),
@@ -1763,9 +1823,9 @@ pub async fn produce_cairn_resource(
         CairnResource::ThreadDbRow { table, pk, .. } | CairnResource::DbRow { table, pk } => {
             return produce_db_rows_resource(
                 orch,
+                request,
                 &resource,
-                table,
-                Some(pk),
+                (table, Some(pk)),
                 &split.params,
                 affordance,
                 ReadLimits::for_request(request),
@@ -2072,9 +2132,9 @@ async fn resolve_record_tail(
         CairnResource::DbTable { table } | CairnResource::ThreadDbTable { table, .. } => {
             let rows = produce_db_rows_resource(
                 orch,
+                request,
                 resource,
-                table,
-                None,
+                (table, None),
                 &probe,
                 None,
                 ReadLimits::Whole,
@@ -2632,9 +2692,9 @@ async fn render_resource_body(
         CairnResource::ThreadDbTable { ref table, .. } | CairnResource::DbTable { ref table } => off_frame(|| async move {
             produce_db_rows_resource(
                 orch,
+                request,
                 resource,
-                table,
-                None,
+                (table, None),
                 &params,
                 None,
                 ReadLimits::for_request(request),
@@ -2648,9 +2708,9 @@ async fn render_resource_body(
         | CairnResource::DbRow { ref table, ref pk } => off_frame(|| async move {
             produce_db_rows_resource(
                 orch,
+                request,
                 resource,
-                table,
-                Some(pk),
+                (table, Some(pk)),
                 &params,
                 None,
                 ReadLimits::for_request(request),
@@ -6261,6 +6321,100 @@ line2', X'0001020AFF', 2.5),
         )
         .build();
         (orch, db_dir)
+    }
+
+    #[tokio::test]
+    async fn single_row_markdown_adds_pointer_statuses_but_json_and_pages_do_not() {
+        let (orch, _dir) = db_projection_orch().await;
+        orch.db.local.execute(
+            "UPDATE db_projection_rows SET note = 'cairn://p/prj/2 cairn://p/prj/2' WHERE id = 1",
+            (),
+        ).await.unwrap();
+        let values = (1..=100)
+            .map(|id| format!("({id}, 'cairn://p/prj/1 cairn://p/prj/2 cairn://p/prj/3 cairn://p/prj/4 cairn://p/prj/5 cairn://p/prj/6')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        orch.db
+            .local
+            .execute_batch(&format!(
+                "CREATE TABLE pointer_page(id INTEGER PRIMARY KEY, note TEXT);
+                 INSERT INTO pointer_page VALUES {values};"
+            ))
+            .await
+            .unwrap();
+        let request = read_request();
+        let uri = "cairn://db/db_projection_rows/1";
+        use cairn_core::internal::callback::answer_timeline::scope;
+        let (rendered, timeline) = scope(produce_cairn_resource(&orch, &request, uri)).await;
+        assert_eq!(
+            timeline
+                .phases
+                .iter()
+                .filter(|(name, _)| *name == "pointer_status_batch")
+                .count(),
+            1
+        );
+        let suffix = rendered
+            .content
+            .split_once("\n\n**Pointer statuses")
+            .unwrap()
+            .1;
+        assert_eq!(suffix.matches("cairn://p/prj/2").count(), 1);
+        assert!(suffix.contains("Status unavailable."));
+        let row = CairnResource::DbRow {
+            table: "db_projection_rows".into(),
+            pk: "1".into(),
+        };
+        let direct = render_resource_body(&orch, &request, &row, vec![])
+            .await
+            .unwrap();
+        assert!(direct.contains("Pointer statuses"));
+        let json_uri = format!("{uri}?format=json");
+        let (json_row, timeline) = scope(produce_cairn_resource(&orch, &request, &json_uri)).await;
+        assert_eq!(
+            json_row.content,
+            serde_json::json!({
+                "uri": uri,
+                "table": "db_projection_rows",
+                "primaryKey": "id",
+                "row": {
+                    "id": 1,
+                    "label": "alpha",
+                    "note": "cairn://p/prj/2 cairn://p/prj/2",
+                    "data": {"$blob": {"encoding": "base64", "data": ""}},
+                    "amount": 1.25,
+                },
+            })
+            .to_string()
+        );
+        assert!(timeline.phases.is_empty(), "{timeline:?}");
+        for target in [
+            "cairn://db/db_projection_rows".to_owned(),
+            "cairn://db/db_projection_rows?format=json".to_owned(),
+            "cairn://db/db_projection_rows/99".to_owned(),
+            "cairn://db/pointer_page?limit=100".to_owned(),
+            "cairn://db/pointer_page?limit=100&format=json".to_owned(),
+            "cairn://db?sql=SELECT%20note%20FROM%20pointer_page%20WHERE%20id%3D1".to_owned(),
+        ] {
+            let (result, timeline) = scope(produce_cairn_resource(&orch, &request, &target)).await;
+            if target.starts_with("cairn://db/pointer_page?") {
+                assert_eq!(result.shown_units, Some(100), "{target}");
+            }
+            if target.starts_with("cairn://db?sql=") {
+                assert_eq!(
+                    result.content,
+                    "note\ncairn://p/prj/1 cairn://p/prj/2 cairn://p/prj/3 cairn://p/prj/4 cairn://p/prj/5 cairn://p/prj/6"
+                );
+            }
+            assert!(!result.content.contains("Pointer statuses"), "{target}");
+            assert!(
+                timeline
+                    .phases
+                    .iter()
+                    .all(|(name, _)| !matches!(*name, "row_pointer_scan" | "pointer_status_batch")),
+                "{target}: {timeline:?}"
+            );
+        }
     }
 
     #[tokio::test]
