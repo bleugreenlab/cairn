@@ -25,6 +25,7 @@ pub mod containment_gate;
 use cairn_fleet::counters;
 use cairn_fleet::dispatcher;
 mod drain_projection;
+pub mod executor_hosts;
 pub(crate) mod inference;
 pub mod initialization;
 pub mod leases;
@@ -63,7 +64,7 @@ pub mod residency;
 pub use cairn_common::executor_protocol::memory_reservation_cap;
 #[cfg(test)]
 use cairn_fleet::resident_relay;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(any(test, feature = "test-utils", target_os = "macos"))]
 use cairn_fleet::resource_profiles;
 use cairn_fleet::rollout;
 use cairn_fleet::rollout::ArtifactUnavailable;

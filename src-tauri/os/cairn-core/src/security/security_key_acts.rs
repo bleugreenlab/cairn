@@ -48,6 +48,8 @@ use cairn_common::identity::{
 };
 use cairn_common::mac_key;
 use cairn_common::security_key::{ActAssertion, ActChallenge, KeyAlgorithm};
+use cairn_core_base::account::device_enrollment::remote_client::KeyBacking;
+use cairn_core_base::account::executor_host::HostFacts;
 use cairn_db::storage::mac_keys;
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, Burn, Ceremony, CeremonyContext, CeremonyId, CeremonyPurpose,
@@ -445,6 +447,7 @@ pub async fn claim_operator_act(
 }
 
 pub const REMOTE_CLIENT_ENROLL_COMMAND: &str = "remote_client_enroll";
+pub const REMOTE_CLIENT_GRANT_LIFETIME_SECONDS: i64 = 600;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -452,6 +455,40 @@ pub struct RemoteClientEnrollmentIntent {
     pub display_name: String,
     pub key_fingerprint: Option<String>,
     pub grant_expires_at: i64,
+    #[serde(default)]
+    pub key_backing: KeyBacking,
+    #[serde(default)]
+    pub host_key_fingerprints: Vec<String>,
+    #[serde(default)]
+    pub host_identifiers: Vec<String>,
+}
+
+impl RemoteClientEnrollmentIntent {
+    fn host_facts(&self) -> Result<HostFacts, String> {
+        use cairn_core_base::account::executor_host::{host_identifier, host_key_fingerprint};
+        let mut facts = HostFacts::default();
+        for key in &self.host_key_fingerprints {
+            facts.host_key_fingerprints.insert(
+                host_key_fingerprint(key).ok_or("Invalid remote GUI host key fingerprint")?,
+            );
+        }
+        for identifier in &self.host_identifiers {
+            facts
+                .identifiers
+                .insert(host_identifier(identifier).ok_or("Invalid remote GUI host identifier")?);
+        }
+        if facts.host_key_fingerprints.len() > 16 || facts.identifiers.len() > 16 {
+            return Err("Too many remote GUI host facts".into());
+        }
+        if self.key_backing == KeyBacking::PrivateFile && facts.host_key_fingerprints.is_empty() {
+            return Err("A file-backed remote GUI key needs the probed host's keys".into());
+        }
+        Ok(facts)
+    }
+}
+
+fn listed(values: &std::collections::BTreeSet<String>) -> Option<String> {
+    (!values.is_empty()).then(|| values.iter().cloned().collect::<Vec<_>>().join(","))
 }
 
 impl RemoteClientEnrollmentIntent {
@@ -464,20 +501,22 @@ impl RemoteClientEnrollmentIntent {
         expires: i64,
     ) -> Result<cairn_common::operator_act::EncodedAct, String> {
         use cairn_common::operator_act::{encode, Audience, Challenge, OperatorAct};
-        if self.display_name.trim().is_empty()
-            || self.display_name.len() > 80
-            || self.display_name.chars().any(char::is_control)
-            || self.key_fingerprint.as_ref().is_some_and(|key| {
-                key.len() != 64
-                    || !key
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-            || self.grant_expires_at <= issued / 1000
-            || self.grant_expires_at > issued / 1000 + 600
+        cairn_common::identity::display::validate_device_name(&self.display_name)?;
+        if self.key_fingerprint.as_ref().is_some_and(|key| {
+            key.len() != 64
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) || self.grant_expires_at <= issued / 1000
+            || self.grant_expires_at > issued / 1000 + REMOTE_CLIENT_GRANT_LIFETIME_SECONDS
         {
             return Err("Invalid remote GUI enrollment intent".into());
         }
+        let host = self.host_facts()?;
+        let (host_keys, host_identifiers) = (
+            listed(&host.host_key_fingerprints),
+            listed(&host.identifiers),
+        );
         let nonce = id
             .as_str()
             .strip_prefix("skc_")
@@ -494,6 +533,9 @@ impl RemoteClientEnrollmentIntent {
                 key_fingerprint: self.key_fingerprint.as_deref(),
                 grant_expiry: &expiry,
                 principal: &serde_json::to_string(principal).map_err(|error| error.to_string())?,
+                key_backing: self.key_backing.as_str(),
+                host_key_fingerprints: host_keys.as_deref(),
+                host_identifiers: host_identifiers.as_deref(),
             },
             Audience {
                 installation_id: scope.installation_id(),
@@ -505,8 +547,14 @@ impl RemoteClientEnrollmentIntent {
                 expires_at_ms: u64::try_from(expires).map_err(|error| error.to_string())?,
             },
             &format!(
-                "Enroll remote GUI device {} (key SHA-256: {key}, expires at Unix time {expiry})",
-                self.display_name
+                "Enroll remote GUI device {} (key SHA-256: {key}, {}, host keys: {}, host: {}, expires at Unix time {expiry})",
+                self.display_name,
+                match self.key_backing {
+                    KeyBacking::OsBacked => "OS-backed key required",
+                    KeyBacking::PrivateFile => "private file key accepted",
+                },
+                host_keys.as_deref().unwrap_or("not probed"),
+                host_identifiers.as_deref().unwrap_or("not named"),
             ),
         )
         .map_err(|error| error.to_string())
@@ -544,12 +592,21 @@ pub async fn mint_remote_client_grant(
     let runner = runner_device_id.to_owned();
     let scope = scope.clone();
     let intent = intent.clone();
+    let host = intent.host_facts().map_err(Refusal::Refused)?;
+    let stored = |values: &std::collections::BTreeSet<String>| {
+        (!values.is_empty()).then(|| serde_json::json!(values).to_string())
+    };
+    let (host_keys, host_identifiers) = (
+        stored(&host.host_key_fingerprints),
+        stored(&host.identifiers),
+    );
     let created = db
         .exclusive(move |conn| {
             let (scope, proof, context) = (scope.clone(), verified.proof.clone(), context.clone());
             let (hash, principal, runner, intent, approval) = (
                 hash.clone(), principal.clone(), runner.clone(), intent.clone(), approval.clone(),
             );
+            let (host_keys, host_identifiers) = (host_keys.clone(), host_identifiers.clone());
             Box::pin(async move {
                 let now = chrono::Utc::now().timestamp();
                 if intent.grant_expires_at <= now {
@@ -559,8 +616,9 @@ pub async fn mint_remote_client_grant(
                 conn.execute(
                     "INSERT INTO executor_enrollment_grants
                      (token_hash, device_kind, runner_device_id, expires_at, created_at,
-                      enrolling_principal, remote_display_name, remote_key_fingerprint, remote_enrollment_approval)
-                     VALUES (?1, 'remote_client', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                      enrolling_principal, remote_display_name, remote_key_fingerprint, remote_enrollment_approval,
+                      remote_permitted_key_backing, remote_host_key_fingerprints, remote_host_identifiers)
+                     VALUES (?1, 'remote_client', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         hash,
                         runner,
@@ -569,7 +627,10 @@ pub async fn mint_remote_client_grant(
                         principal,
                         intent.display_name,
                         intent.key_fingerprint,
-                        approval
+                        approval,
+                        intent.key_backing.as_str(),
+                        host_keys,
+                        host_identifiers
                     ],
                 )
                 .await?;

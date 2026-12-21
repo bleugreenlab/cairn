@@ -3,6 +3,7 @@ pub mod connection;
 pub mod device;
 pub mod device_enrollment;
 pub mod executor_enrollment;
+pub mod executor_host;
 pub mod jwt;
 pub mod manager;
 pub mod org_tokens;

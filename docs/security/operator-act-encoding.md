@@ -63,7 +63,7 @@ string fields are displayed.
 | `storage.backup.destination.retarget` | `destination`, `from`, `to` |
 | `storage.backup.destination.reduce` | `destination`, `from`, `to` |
 | `storage.backup.destination.remove` | `destination`, `from`, `to` |
-| `remote_client.enroll` | `device_kind`, `display_name`, optional `key_fingerprint`, `grant_expiry`, `principal` |
+| `remote_client.enroll` | `device_kind`, `display_name`, optional `key_fingerprint`, `grant_expiry`, `principal`, `key_backing`, optional `host_key_fingerprints`, optional `host_identifiers` |
 
 The `mac_key.*` acts are signed by a security key or by the Mac key itself;
 `mac_key.enroll` is signed only by a security key, since the key it enrolls

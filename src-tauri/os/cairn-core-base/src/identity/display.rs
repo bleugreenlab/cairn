@@ -87,8 +87,9 @@ pub async fn display_for(
 async fn enrolled_device_names(local: &LocalDb) -> Vec<(String, String)> {
     local
         .query_all(
-            "SELECT device_id, executor_name FROM executor_enrollments \
-             WHERE revoked_at IS NULL AND executor_name IS NOT NULL \
+            "SELECT device_id, COALESCE(executor_name, remote_display_name) FROM executor_enrollments \
+             WHERE (revoked_at IS NULL AND executor_name IS NOT NULL) \
+                OR (device_kind = 'remote_client' AND remote_display_name IS NOT NULL) \
              ORDER BY updated_at ASC",
             (),
             |row| Ok((row.text(0)?, row.text(1)?)),

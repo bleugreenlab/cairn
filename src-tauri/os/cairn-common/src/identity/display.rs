@@ -90,6 +90,80 @@ impl PrincipalAliases {
     }
 }
 
+impl PrincipalAliases {
+    pub fn appearance_label(&self, appearance: &AppearanceSnapshot) -> String {
+        let principal = self
+            .display(Some(appearance.principal()), Some(appearance))
+            .label;
+        match &appearance.evidence().address {
+            Address::Device { enrollment_id } => format!(
+                "{principal} via {}",
+                self.device_names
+                    .get(enrollment_id)
+                    .cloned()
+                    .unwrap_or_else(|| elide(enrollment_id))
+            ),
+            _ => principal,
+        }
+    }
+}
+
+pub const DEVICE_NAME_MAX_CHARS: usize = 40;
+
+const RESERVED_LEADING_WORDS: [&str; 10] = [
+    "human",
+    "agent",
+    "machine",
+    "external",
+    "operator",
+    "system",
+    "route",
+    "cairn",
+    "unattributed",
+    "peer",
+];
+
+pub fn validate_device_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim() != name {
+        return Err("A device name cannot be empty or start or end with a space".into());
+    }
+    if name.chars().count() > DEVICE_NAME_MAX_CHARS {
+        return Err(format!(
+            "A device name is at most {DEVICE_NAME_MAX_CHARS} characters"
+        ));
+    }
+    if let Some(refused) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '\'')))
+    {
+        return Err(format!(
+            "A device name uses letters, digits, spaces, and - _ . ' only; {refused:?} is not allowed"
+        ));
+    }
+    if name.contains("  ") {
+        return Err("A device name cannot contain consecutive spaces".into());
+    }
+    let mut words = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase);
+    if words
+        .next()
+        .is_some_and(|first| RESERVED_LEADING_WORDS.contains(&first.as_str()))
+    {
+        return Err(
+            "A device name cannot begin with a principal kind such as Machine or Agent".into(),
+        );
+    }
+    if name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("via"))
+    {
+        return Err("A device name cannot contain the word \"via\"".into());
+    }
+    Ok(())
+}
+
 fn elide(id: &str) -> String {
     if id.chars().count() <= ELIDE_ABOVE {
         return id.to_string();
@@ -219,6 +293,27 @@ mod tests {
             Some(&channel_appearance(Some("mitch"), "sender-9")),
         );
         assert_eq!(named.label, "mitch");
+    }
+
+    #[test]
+    fn device_names_that_could_read_as_another_principal_are_refused() {
+        for accepted in ["Tablet", "mitch's DC-1", "kitchen_pi 2"] {
+            assert_eq!(validate_device_name(accepted), Ok(()), "{accepted}");
+        }
+        for refused in [
+            "",
+            " Tablet",
+            "Machine studio",
+            "agent-7",
+            "Tablet via studio",
+            "Tablet (VIA) x",
+            "Tablet\u{202e}",
+            "T\u{430}blet",
+            "a  b",
+            &"x".repeat(DEVICE_NAME_MAX_CHARS + 1),
+        ] {
+            assert!(validate_device_name(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

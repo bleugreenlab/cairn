@@ -168,6 +168,30 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         reason: "Releases the privileged act frozen on a request card",
     },
     fixed(
+        "remote_gui_listener_status",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads the remote GUI listener's bind and certificate pin",
+    ),
+    fixed(
+        "remote_gui_provision_start",
+        OperatorCredential,
+        Evidence::Any,
+        "Probes an SSH host for a remote GUI; no grant exists until a separately verified mint",
+    ),
+    fixed(
+        "remote_gui_provision_list",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads remote GUI provisioning progress without changing it",
+    ),
+    fixed(
+        "remote_gui_provision_cancel",
+        OperatorCredential,
+        Evidence::Any,
+        "Abandons a remote GUI provisioning and invalidates its unredeemed grant",
+    ),
+    fixed(
         "confirm_accounts_settings_change",
         OperatorCredential,
         Evidence::Any,

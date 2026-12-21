@@ -2248,11 +2248,30 @@ pub(crate) async fn question_view(
         }
     };
     let question = question.ok_or_else(|| "question not found".to_string())?;
-    Ok(question.view())
+    let aliases = cairn_core_base::identity::display::principal_aliases(&orch.db.local).await;
+    Ok(question.view(&aliases))
+}
+
+fn resolution_actor_label(
+    aliases: &cairn_common::identity::display::PrincipalAliases,
+    actor: &str,
+) -> String {
+    if let Ok(appearance) =
+        serde_json::from_str::<cairn_common::identity::AppearanceSnapshot>(actor)
+    {
+        return aliases.appearance_label(&appearance);
+    }
+    match serde_json::from_str::<cairn_common::identity::PrincipalRef>(actor) {
+        Ok(principal) => aliases.display(Some(&principal), None).label,
+        Err(_) => actor.to_string(),
+    }
 }
 
 impl NodeQuestionRow {
-    fn view(&self) -> serde_json::Value {
+    fn view(
+        &self,
+        aliases: &cairn_common::identity::display::PrincipalAliases,
+    ) -> serde_json::Value {
         let questions = self.questions();
         let resolution = self.stored().map(|stored| {
             let mut resolution = serde_json::json!({
@@ -2265,15 +2284,15 @@ impl NodeQuestionRow {
                     resolution["note"] = serde_json::json!(closure.note());
                     resolution["by"] = match closure.condition() {
                         Some(condition) => serde_json::json!({ "condition": condition }),
-                        None => self.receipt_view(),
+                        None => self.receipt_view(aliases),
                     };
                 }
                 cairn_core::models::question::StoredAnswer::Answers(answers) => {
                     resolution["answers"] = serde_json::json!(answers.answers());
-                    resolution["by"] = self.receipt_view();
+                    resolution["by"] = self.receipt_view(aliases);
                 }
                 cairn_core::models::question::StoredAnswer::Legacy(_) => {
-                    resolution["by"] = self.receipt_view();
+                    resolution["by"] = self.receipt_view(aliases);
                 }
             }
             resolution
@@ -2310,11 +2329,14 @@ impl NodeQuestionRow {
         })
     }
 
-    fn receipt_view(&self) -> serde_json::Value {
+    fn receipt_view(
+        &self,
+        aliases: &cairn_common::identity::display::PrincipalAliases,
+    ) -> serde_json::Value {
         match &self.resolution {
             Some(receipt) => serde_json::json!({
                 "surface": receipt.surface,
-                "actor": receipt.actor,
+                "actor": receipt.actor.as_deref().map(|actor| resolution_actor_label(aliases, actor)),
             }),
             None => serde_json::Value::Null,
         }

@@ -125,7 +125,7 @@ fn shell_quote(argument: &str) -> String {
     {
         argument.to_owned()
     } else {
-        format!("'{}'", argument.replace('\'', "'\\''"))
+        cairn_common::ssh_provision::posix_quote(argument)
     }
 }
 

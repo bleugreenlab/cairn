@@ -1,7 +1,51 @@
-use super::{hash, token, CREDENTIAL_LIFETIME_SECONDS, CREDENTIAL_ROTATE_BEFORE_SECONDS};
+use super::{hash, token, CREDENTIAL_LIFETIME_SECONDS};
+use crate::account::executor_host::{
+    executor_host_evidence, ExecutorHostEvidence, HostFacts, ProbeIndicators,
+};
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
+
+const FILE_KEY_LIFETIME_SECONDS: i64 = 3 * 24 * 60 * 60;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyBacking {
+    #[default]
+    OsBacked,
+    PrivateFile,
+}
+
+impl KeyBacking {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OsBacked => "os_backed",
+            Self::PrivateFile => "private_file",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "os_backed" => Some(Self::OsBacked),
+            "private_file" => Some(Self::PrivateFile),
+            _ => None,
+        }
+    }
+
+    pub const fn admits(self, asserted: Self) -> bool {
+        matches!(
+            (self, asserted),
+            (_, Self::OsBacked) | (Self::PrivateFile, Self::PrivateFile)
+        )
+    }
+
+    const fn lifetime_seconds(self) -> i64 {
+        match self {
+            Self::OsBacked => CREDENTIAL_LIFETIME_SECONDS,
+            Self::PrivateFile => FILE_KEY_LIFETIME_SECONDS,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct RemoteClient {
@@ -11,6 +55,19 @@ pub struct RemoteClient {
     pub public_key: Vec<u8>,
     pub generation: i64,
     pub expires_at: i64,
+    pub permitted_key_backing: KeyBacking,
+    pub asserted_key_backing: KeyBacking,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Redemption {
+    Enrolled {
+        enrollment_id: String,
+        credential: String,
+    },
+    NoGrant,
+    BackingBelowPermitted,
+    ExecutorHost(ExecutorHostEvidence),
 }
 
 pub async fn redeem_verified_grant(
@@ -18,8 +75,9 @@ pub async fn redeem_verified_grant(
     runner: &str,
     grant: &str,
     public_key: &[u8],
-    asserted_key_backing: &str,
-) -> DbResult<Option<(String, String)>> {
+    asserted: KeyBacking,
+    executors: &HostFacts,
+) -> DbResult<Redemption> {
     let fingerprint = format!("{:x}", Sha256::digest(public_key));
     let enrollment_id = uuid::Uuid::new_v4().to_string();
     let credential = token();
@@ -27,57 +85,113 @@ pub async fn redeem_verified_grant(
     let grant = hash(grant);
     let runner = runner.to_owned();
     let key = public_key.to_vec();
-    let backing = asserted_key_backing.to_owned();
     let id = enrollment_id.clone();
-    let redeemed = db
+    let executors = executors.clone();
+    let outcome = db
         .exclusive(move |conn| {
             let (grant, runner, fingerprint) = (grant.clone(), runner.clone(), fingerprint.clone());
-            let (id, credential_hash) = (id.clone(), credential_hash.clone());
-            let (key, backing) = (key.clone(), backing.clone());
+            let (id, credential_hash, key) = (id.clone(), credential_hash.clone(), key.clone());
+            let executors = executors.clone();
             Box::pin(async move {
                 let now = chrono::Utc::now().timestamp();
-                let added = conn
-                    .execute(
-                        "INSERT INTO executor_enrollments
-                         (device_kind, enrolled_endpoint_id, device_id, runner_device_id,
-                          credential_hash, enrolled_at, updated_at, expires_at, enrolling_principal,
-                          remote_display_name, remote_public_key, remote_asserted_key_backing,
-                          remote_enrollment_approval)
-                         SELECT 'remote_client', ?1, ?1, runner_device_id, ?2, ?3, ?3, ?4,
-                                enrolling_principal, remote_display_name, ?5, ?6, remote_enrollment_approval
+                let mut rows = conn
+                    .query(
+                        "SELECT remote_permitted_key_backing, remote_host_key_fingerprints,
+                                remote_host_identifiers
                          FROM executor_enrollment_grants
-                         WHERE token_hash=?7 AND device_kind='remote_client' AND runner_device_id=?8
+                         WHERE token_hash=?1 AND device_kind='remote_client' AND runner_device_id=?2
                            AND consumed_at IS NULL AND expires_at>?3
-                           AND (remote_key_fingerprint IS NULL OR remote_key_fingerprint=?9)",
-                        params![
-                            id,
-                            credential_hash,
-                            now,
-                            now + CREDENTIAL_LIFETIME_SECONDS,
-                            key,
-                            backing,
-                            grant.clone(),
-                            runner,
-                            fingerprint
-                        ],
+                           AND (remote_key_fingerprint IS NULL OR remote_key_fingerprint=?4)",
+                        params![grant.clone(), runner.clone(), now, fingerprint],
                     )
                     .await?;
-                if added == 0 {
-                    return Ok(false);
+                let Some(row) = rows.next().await? else {
+                    return Ok(Redemption::NoGrant);
+                };
+                let Some(permitted) = KeyBacking::parse(&row.text(0)?) else {
+                    return Ok(Redemption::NoGrant);
+                };
+                let host = HostFacts::from_stored(row.opt_text(1)?, row.opt_text(2)?);
+                drop(rows);
+                if !permitted.admits(asserted) {
+                    return Ok(Redemption::BackingBelowPermitted);
                 }
+                if permitted == KeyBacking::PrivateFile {
+                    if let Some(evidence) =
+                        executor_host_evidence(&host, &ProbeIndicators::default(), &executors)
+                    {
+                        return Ok(Redemption::ExecutorHost(evidence));
+                    }
+                }
+                conn.execute(
+                    "INSERT INTO executor_enrollments
+                     (device_kind, enrolled_endpoint_id, device_id, runner_device_id,
+                      credential_hash, enrolled_at, updated_at, expires_at, enrolling_principal,
+                      remote_display_name, remote_public_key, remote_asserted_key_backing,
+                      remote_enrollment_approval, remote_permitted_key_backing,
+                      remote_host_key_fingerprints, remote_host_identifiers)
+                     SELECT 'remote_client', ?1, ?1, runner_device_id, ?2, ?3, ?3, ?4,
+                            enrolling_principal, remote_display_name, ?5, ?6, remote_enrollment_approval,
+                            remote_permitted_key_backing, remote_host_key_fingerprints,
+                            remote_host_identifiers
+                     FROM executor_enrollment_grants WHERE token_hash=?7",
+                    params![
+                        id.clone(),
+                        credential_hash,
+                        now,
+                        now + permitted.lifetime_seconds(),
+                        key,
+                        asserted.as_str(),
+                        grant.clone()
+                    ],
+                )
+                .await?;
                 conn.execute(
                     "UPDATE executor_enrollment_grants SET consumed_at=?2 WHERE token_hash=?1",
                     params![grant, now],
                 )
                 .await?;
-                Ok(true)
+                Ok(Redemption::Enrolled {
+                    enrollment_id: id,
+                    credential: String::new(),
+                })
             })
         })
         .await?;
-    if redeemed {
+    Ok(match outcome {
+        Redemption::Enrolled { enrollment_id, .. } => {
+            db.remote_client_changed();
+            Redemption::Enrolled {
+                enrollment_id,
+                credential,
+            }
+        }
+        refused => refused,
+    })
+}
+
+pub async fn invalidate_grant(db: &LocalDb, runner: &str, grant: &str) -> DbResult<bool> {
+    let (runner, digest) = (runner.to_owned(), hash(grant));
+    let removed = db
+        .write(move |conn| {
+            let (runner, digest) = (runner.clone(), digest.clone());
+            Box::pin(async move {
+                Ok(conn
+                    .execute(
+                        "DELETE FROM executor_enrollment_grants
+                         WHERE token_hash=?1 AND device_kind='remote_client'
+                           AND runner_device_id=?2 AND consumed_at IS NULL",
+                        params![digest, runner],
+                    )
+                    .await?
+                    == 1)
+            })
+        })
+        .await?;
+    if removed {
         db.remote_client_changed();
     }
-    Ok(redeemed.then_some((enrollment_id, credential)))
+    Ok(removed)
 }
 
 pub async fn current(
@@ -93,7 +207,9 @@ pub async fn current(
             let mut rows = conn
                 .query(
                     "SELECT enrolled_endpoint_id, enrolling_principal, remote_display_name,
-                            remote_public_key, credential_generation, expires_at
+                            remote_public_key, credential_generation, expires_at,
+                            COALESCE(remote_permitted_key_backing, 'os_backed'),
+                            remote_asserted_key_backing
                      FROM executor_enrollments WHERE device_kind='remote_client'
                        AND runner_device_id=?1 AND credential_hash=?2
                        AND revoked_at IS NULL AND expires_at>?3",
@@ -103,6 +219,12 @@ pub async fn current(
             let Some(row) = rows.next().await? else {
                 return Ok(None);
             };
+            let (Some(permitted), Some(asserted)) = (
+                KeyBacking::parse(&row.text(6)?),
+                KeyBacking::parse(&row.text(7)?),
+            ) else {
+                return Ok(None);
+            };
             Ok(Some(RemoteClient {
                 enrollment_id: row.text(0)?,
                 principal_json: row.text(1)?,
@@ -110,6 +232,8 @@ pub async fn current(
                 public_key: row.blob(3)?,
                 generation: row.i64(4)?,
                 expires_at: row.i64(5)?,
+                permitted_key_backing: permitted,
+                asserted_key_backing: asserted,
             }))
         })
     })
@@ -142,32 +266,155 @@ pub async fn demand_until(db: &LocalDb, runner: &str) -> DbResult<Option<i64>> {
     .await
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StagedRotation {
+    Replacement(String),
+    NotDue,
+    Revoked(ExecutorHostEvidence),
+}
+
 pub async fn stage_rotation(
     db: &LocalDb,
     runner: &str,
     credential: &str,
-) -> DbResult<Option<String>> {
+    executors: &HostFacts,
+) -> DbResult<StagedRotation> {
     let runner = runner.to_owned();
     let digest = hash(credential);
     let replacement = token();
     let next = hash(&replacement);
-    let changed = db
+    let executors = executors.clone();
+    let staged = db
         .write(move |conn| {
             let (runner, digest, next) = (runner.clone(), digest.clone(), next.clone());
+            let executors = executors.clone();
             Box::pin(async move {
                 let now = chrono::Utc::now().timestamp();
-                Ok(conn.execute(
+                let mut rows = conn
+                    .query(
+                        "SELECT enrolled_endpoint_id,
+                                COALESCE(remote_permitted_key_backing, 'os_backed'),
+                                remote_host_key_fingerprints, remote_host_identifiers, expires_at
+                         FROM executor_enrollments
+                         WHERE device_kind='remote_client' AND runner_device_id=?1
+                           AND credential_hash=?2 AND revoked_at IS NULL AND expires_at>?3",
+                        params![runner.clone(), digest.clone(), now],
+                    )
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok(StagedRotation::NotDue);
+                };
+                let id = row.text(0)?;
+                let Some(permitted) = KeyBacking::parse(&row.text(1)?) else {
+                    return Ok(StagedRotation::NotDue);
+                };
+                let host = HostFacts::from_stored(row.opt_text(2)?, row.opt_text(3)?);
+                let expires_at = row.i64(4)?;
+                drop(rows);
+                if permitted == KeyBacking::PrivateFile {
+                    if let Some(evidence) =
+                        executor_host_evidence(&host, &ProbeIndicators::default(), &executors)
+                    {
+                        revoke_with_reason(conn, &runner, &id, &evidence, now).await?;
+                        return Ok(StagedRotation::Revoked(evidence));
+                    }
+                }
+                let lifetime = permitted.lifetime_seconds();
+                if expires_at > now + lifetime / 2 {
+                    return Ok(StagedRotation::NotDue);
+                }
+                conn.execute(
                     "UPDATE executor_enrollments
-                     SET remote_pending_credential_hash=?4, remote_pending_expires_at=?5
-                     WHERE device_kind='remote_client' AND runner_device_id=?1 AND credential_hash=?2
-                       AND revoked_at IS NULL AND expires_at>?3 AND expires_at<=?6",
-                    params![runner, digest, now, next, now + CREDENTIAL_LIFETIME_SECONDS,
-                        now + CREDENTIAL_ROTATE_BEFORE_SECONDS],
-                ).await? == 1)
+                     SET remote_pending_credential_hash=?3, remote_pending_expires_at=?4
+                     WHERE device_kind='remote_client' AND runner_device_id=?1
+                       AND enrolled_endpoint_id=?2 AND revoked_at IS NULL",
+                    params![runner, id, next, now + lifetime],
+                )
+                .await?;
+                Ok(StagedRotation::Replacement(String::new()))
             })
         })
         .await?;
-    Ok(changed.then_some(replacement))
+    Ok(match staged {
+        StagedRotation::Replacement(_) => StagedRotation::Replacement(replacement),
+        StagedRotation::Revoked(evidence) => {
+            db.remote_client_changed();
+            StagedRotation::Revoked(evidence)
+        }
+        StagedRotation::NotDue => StagedRotation::NotDue,
+    })
+}
+
+async fn revoke_with_reason(
+    conn: &cairn_db::storage::TrackedConnection,
+    runner: &str,
+    enrollment_id: &str,
+    evidence: &ExecutorHostEvidence,
+    now: i64,
+) -> DbResult<bool> {
+    Ok(conn
+        .execute(
+            "UPDATE executor_enrollments
+             SET revoked_at=?3, updated_at=?3, remote_revocation_reason=?4
+             WHERE device_kind='remote_client' AND runner_device_id=?1
+               AND enrolled_endpoint_id=?2 AND revoked_at IS NULL",
+            params![
+                runner.to_owned(),
+                enrollment_id.to_owned(),
+                now,
+                format!("file-backed key on an executor host: {evidence}")
+            ],
+        )
+        .await?
+        == 1)
+}
+
+pub async fn revoke_file_backed_on_executor_hosts(
+    db: &LocalDb,
+    runner: &str,
+    executors: &HostFacts,
+) -> DbResult<Vec<(String, ExecutorHostEvidence)>> {
+    let runner = runner.to_owned();
+    let executors = executors.clone();
+    let revoked = db
+        .write(move |conn| {
+            let (runner, executors) = (runner.clone(), executors.clone());
+            Box::pin(async move {
+                let now = chrono::Utc::now().timestamp();
+                let mut rows = conn
+                    .query(
+                        "SELECT enrolled_endpoint_id, remote_host_key_fingerprints,
+                                remote_host_identifiers
+                         FROM executor_enrollments
+                         WHERE device_kind='remote_client' AND runner_device_id=?1
+                           AND revoked_at IS NULL AND remote_permitted_key_backing='private_file'",
+                        params![runner.clone()],
+                    )
+                    .await?;
+                let mut matched = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    let host = HostFacts::from_stored(row.opt_text(1)?, row.opt_text(2)?);
+                    if let Some(evidence) =
+                        executor_host_evidence(&host, &ProbeIndicators::default(), &executors)
+                    {
+                        matched.push((row.text(0)?, evidence));
+                    }
+                }
+                drop(rows);
+                let mut revoked = Vec::new();
+                for (id, evidence) in matched {
+                    if revoke_with_reason(conn, &runner, &id, &evidence, now).await? {
+                        revoked.push((id, evidence));
+                    }
+                }
+                Ok(revoked)
+            })
+        })
+        .await?;
+    if !revoked.is_empty() {
+        db.remote_client_changed();
+    }
+    Ok(revoked)
 }
 
 pub async fn confirm_rotation(
@@ -207,9 +454,11 @@ pub struct RemoteClientSummary {
     enrollment_id: String,
     display_name: String,
     key_fingerprint: String,
+    permitted_key_backing: String,
     asserted_key_backing: String,
     expires_at: i64,
     revoked_at: Option<i64>,
+    revocation_reason: Option<String>,
 }
 
 pub async fn list(db: &LocalDb, runner: &str) -> DbResult<Vec<RemoteClientSummary>> {
@@ -220,7 +469,9 @@ pub async fn list(db: &LocalDb, runner: &str) -> DbResult<Vec<RemoteClientSummar
             let mut rows = conn
                 .query(
                     "SELECT enrolled_endpoint_id, remote_display_name, remote_public_key,
-                            remote_asserted_key_backing, expires_at, revoked_at
+                            remote_asserted_key_backing, expires_at, revoked_at,
+                            COALESCE(remote_permitted_key_backing, 'os_backed'),
+                            remote_revocation_reason
                      FROM executor_enrollments WHERE device_kind='remote_client' AND runner_device_id=?1
                      ORDER BY enrolled_at DESC, enrolled_endpoint_id LIMIT 200",
                     params![runner],
@@ -232,9 +483,11 @@ pub async fn list(db: &LocalDb, runner: &str) -> DbResult<Vec<RemoteClientSummar
                     enrollment_id: row.text(0)?,
                     display_name: row.text(1)?,
                     key_fingerprint: format!("{:x}", Sha256::digest(row.blob(2)?)),
+                    permitted_key_backing: row.text(6)?,
                     asserted_key_backing: row.text(3)?,
                     expires_at: row.i64(4)?,
                     revoked_at: row.opt_i64(5)?,
+                    revocation_reason: row.opt_text(7)?,
                 });
             }
             Ok(devices)

@@ -101,6 +101,10 @@ pub fn lan_ipv4_addresses() -> Vec<Ipv4Addr> {
         .collect()
 }
 
+pub fn interface_ipv4_addresses() -> Vec<Ipv4Addr> {
+    interface_ipv4()
+}
+
 #[cfg(unix)]
 fn interface_ipv4() -> Vec<Ipv4Addr> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();

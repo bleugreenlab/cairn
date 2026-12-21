@@ -233,6 +233,14 @@ impl RemotePlatform {
         }
     }
 
+    pub fn from_uname(kernel: &str, machine: &str) -> Option<Self> {
+        match (kernel, machine) {
+            ("Linux", arch) => Self::from_os_arch("linux", arch),
+            ("Darwin", "arm64") => Some(Self::DarwinArm64),
+            _ => None,
+        }
+    }
+
     pub fn is_absolute(self, path: &str) -> bool {
         match self {
             Self::LinuxX86_64 | Self::LinuxArm64 | Self::DarwinArm64 => path.starts_with('/'),
@@ -12695,6 +12703,10 @@ pub struct LearnedResourceEstimate {
 /// used to corroborate publisher isolation. Older executors still take ordinary work.
 /// Older executors: gated by [`PeerFeature::WindowsPublisherCorroboration`].
 ///
+/// SSH option and quoting helpers moved into a shared module that both peers
+/// compile, and `RemotePlatform::from_uname` maps a probe's `uname -sm`. The runner emits the same SSH flags and scripts, and nothing
+/// new crosses the executor link, so an older executor sees identical traffic.
+///
 /// Dedicated inference enrollment sets a local executor.json field. An older
 /// binary's strict parser refuses this field before connecting. Ordinary
 /// enrollments omit it; the network frame contract does not change.
@@ -12721,6 +12733,26 @@ pub struct LearnedResourceEstimate {
 /// fields and meaning; an older executor in such a subgroup reports none, as
 /// it always has, which a runner already reads as an unbounded executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 216;
+
+#[cfg(test)]
+#[test]
+fn uname_pairs_map_to_published_platforms_only() {
+    assert_eq!(
+        RemotePlatform::from_uname("Linux", "x86_64"),
+        Some(RemotePlatform::LinuxX86_64)
+    );
+    assert_eq!(
+        RemotePlatform::from_uname("Linux", "aarch64"),
+        Some(RemotePlatform::LinuxArm64)
+    );
+    assert_eq!(
+        RemotePlatform::from_uname("Darwin", "arm64"),
+        Some(RemotePlatform::DarwinArm64)
+    );
+    assert_eq!(RemotePlatform::from_uname("Darwin", "x86_64"), None);
+    assert_eq!(RemotePlatform::from_uname("Linux", "armv7l"), None);
+    assert_eq!(RemotePlatform::from_uname("FreeBSD", "amd64"), None);
+}
 
 #[cfg(test)]
 #[test]

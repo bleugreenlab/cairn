@@ -63,6 +63,16 @@ pub fn default_executor_listener_port(runner_port: u16) -> u16 {
     }
 }
 
+pub const DEFAULT_REMOTE_GUI_PORT: u16 = 3848;
+pub const DEV_INSTANCE_REMOTE_GUI_PORT_BASE: u16 = 4800;
+
+pub fn default_remote_gui_port(runner_port: u16) -> u16 {
+    match runner_port.checked_sub(DEFAULT_RUNNER_PORT) {
+        Some(0) | None => DEFAULT_REMOTE_GUI_PORT,
+        Some(slot) => DEV_INSTANCE_REMOTE_GUI_PORT_BASE.saturating_add(slot),
+    }
+}
+
 /// True when running in dev mode.
 ///
 /// `CAIRN_ENV=dev` → true, `CAIRN_ENV=prod` → false, unset/other →

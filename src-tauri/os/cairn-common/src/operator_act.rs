@@ -103,6 +103,9 @@ pub enum OperatorAct<'a> {
         key_fingerprint: Option<&'a str>,
         grant_expiry: &'a str,
         principal: &'a str,
+        key_backing: &'a str,
+        host_key_fingerprints: Option<&'a str>,
+        host_identifiers: Option<&'a str>,
     },
     WorkspaceExport {
         destination: &'a str,
@@ -205,6 +208,9 @@ impl<'a> OperatorAct<'a> {
                 key_fingerprint,
                 grant_expiry,
                 principal,
+                key_backing,
+                host_key_fingerprints,
+                host_identifiers,
             } => (
                 RemoteClientEnroll,
                 vec![
@@ -213,6 +219,12 @@ impl<'a> OperatorAct<'a> {
                     ("key_fingerprint", key_fingerprint.map_or(Absent, Text)),
                     ("grant_expiry", Text(grant_expiry)),
                     ("principal", Text(principal)),
+                    ("key_backing", Text(key_backing)),
+                    (
+                        "host_key_fingerprints",
+                        host_key_fingerprints.map_or(Absent, Text),
+                    ),
+                    ("host_identifiers", host_identifiers.map_or(Absent, Text)),
                 ],
             ),
             Self::WorkspaceExport {

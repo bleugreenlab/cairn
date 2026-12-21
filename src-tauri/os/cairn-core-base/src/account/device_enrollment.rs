@@ -846,6 +846,8 @@ pub async fn revoke_with_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::executor_host::HostFacts;
+    use remote_client::KeyBacking;
 
     async fn db() -> LocalDb {
         let dir = tempfile::tempdir().unwrap().keep();
@@ -870,12 +872,7 @@ mod tests {
             params![hash("expired"), runner, now - 1],
         ).await.unwrap();
         for invalid in ["missing", "expired"] {
-            assert!(
-                remote_client::redeem_verified_grant(&db, runner, invalid, key, "os")
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(redeem(&db, runner, invalid, key).await.is_none());
         }
         assert!(remote_client::demand_until(&db, runner)
             .await
@@ -897,12 +894,7 @@ mod tests {
         assert!(!token_may_open_handshake(&db, DeviceKind::Executor, grant)
             .await
             .unwrap());
-        assert!(
-            remote_client::redeem_verified_grant(&db, runner, grant, b"wrong", "os")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(redeem(&db, runner, grant, b"wrong").await.is_none());
         let executor_credential = token();
         db.execute(
             "INSERT INTO executor_enrollments
@@ -921,22 +913,11 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert!(
-            remote_client::redeem_verified_grant(&db, runner, &executor_credential, key, "os")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let (id, credential) = remote_client::redeem_verified_grant(&db, runner, grant, key, "os")
+        assert!(redeem(&db, runner, &executor_credential, key)
             .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            remote_client::redeem_verified_grant(&db, runner, grant, key, "os")
-                .await
-                .unwrap()
-                .is_none()
-        );
+            .is_none());
+        let (id, credential) = redeem(&db, runner, grant, key).await.unwrap();
+        assert!(redeem(&db, runner, grant, key).await.is_none());
         assert!(
             !token_may_open_handshake(&db, DeviceKind::Executor, &credential)
                 .await
@@ -949,10 +930,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let replacement = remote_client::stage_rotation(&db, runner, &credential)
-            .await
-            .unwrap()
-            .unwrap();
+        let remote_client::StagedRotation::Replacement(replacement) =
+            remote_client::stage_rotation(&db, runner, &credential, &HostFacts::default())
+                .await
+                .unwrap()
+        else {
+            panic!("a credential inside its rotation window stages a replacement");
+        };
         assert!(remote_client::current(&db, runner, &replacement)
             .await
             .unwrap()
@@ -991,6 +975,241 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    async fn redeem(
+        db: &LocalDb,
+        runner: &str,
+        grant: &str,
+        key: &[u8],
+    ) -> Option<(String, String)> {
+        redeem_as(
+            db,
+            runner,
+            grant,
+            key,
+            KeyBacking::OsBacked,
+            &HostFacts::default(),
+        )
+        .await
+        .ok()
+    }
+
+    async fn redeem_as(
+        db: &LocalDb,
+        runner: &str,
+        grant: &str,
+        key: &[u8],
+        asserted: KeyBacking,
+        executors: &HostFacts,
+    ) -> Result<(String, String), remote_client::Redemption> {
+        match remote_client::redeem_verified_grant(db, runner, grant, key, asserted, executors)
+            .await
+            .unwrap()
+        {
+            remote_client::Redemption::Enrolled {
+                enrollment_id,
+                credential,
+            } => Ok((enrollment_id, credential)),
+            refused => Err(refused),
+        }
+    }
+
+    async fn remote_grant(db: &LocalDb, raw: &str, backing: &str, host: &str) {
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO executor_enrollment_grants
+             (token_hash, device_kind, runner_device_id, expires_at, created_at, enrolling_principal,
+              remote_display_name, remote_permitted_key_backing, remote_host_key_fingerprints,
+              remote_host_identifiers)
+             VALUES (?1, 'remote_client', 'runner', ?2, ?3, 'owner', 'box', ?4, ?5, ?6)",
+            params![
+                hash(raw),
+                now + 60,
+                now,
+                backing,
+                serde_json::json!(["SHA256:hostkey"]).to_string(),
+                serde_json::json!([host]).to_string()
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn grant_is_unspent(db: &LocalDb, raw: &str) -> bool {
+        db.query_all(
+            "SELECT 1 FROM executor_enrollment_grants WHERE token_hash=?1 AND consumed_at IS NULL",
+            (hash(raw),),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap()
+        .len()
+            == 1
+    }
+
+    fn executor_hosts(host: &str) -> HostFacts {
+        let mut facts = HostFacts::default();
+        facts.add_identifier(host);
+        facts
+    }
+
+    #[tokio::test]
+    async fn a_file_key_redeems_at_or_above_its_grant_and_never_on_an_executor_host() {
+        let db = db().await;
+        let key = b"device key";
+        let now = chrono::Utc::now().timestamp();
+        remote_grant(&db, "os-grant", "os_backed", "tablet").await;
+        assert_eq!(
+            redeem_as(
+                &db,
+                "runner",
+                "os-grant",
+                key,
+                KeyBacking::PrivateFile,
+                &HostFacts::default()
+            )
+            .await,
+            Err(remote_client::Redemption::BackingBelowPermitted)
+        );
+        assert!(grant_is_unspent(&db, "os-grant").await);
+
+        remote_grant(&db, "file-grant", "private_file", "dev@gpu-box").await;
+        assert_eq!(
+            redeem_as(
+                &db,
+                "runner",
+                "file-grant",
+                key,
+                KeyBacking::PrivateFile,
+                &executor_hosts("gpu-box")
+            )
+            .await,
+            Err(remote_client::Redemption::ExecutorHost(
+                crate::account::executor_host::ExecutorHostEvidence::Identifier("gpu-box".into())
+            ))
+        );
+        assert!(
+            grant_is_unspent(&db, "file-grant").await,
+            "a refused redeem consumes nothing"
+        );
+
+        let (_, credential) = redeem_as(
+            &db,
+            "runner",
+            "file-grant",
+            key,
+            KeyBacking::PrivateFile,
+            &executor_hosts("laptop"),
+        )
+        .await
+        .unwrap();
+        let client = remote_client::current(&db, "runner", &credential)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.permitted_key_backing, KeyBacking::PrivateFile);
+        assert_eq!(client.asserted_key_backing, KeyBacking::PrivateFile);
+        assert!(client.expires_at <= now + 3 * 24 * 60 * 60 + 5);
+
+        remote_grant(&db, "os-key-on-file-grant", "private_file", "laptop").await;
+        let (_, credential) = redeem_as(
+            &db,
+            "runner",
+            "os-key-on-file-grant",
+            key,
+            KeyBacking::OsBacked,
+            &HostFacts::default(),
+        )
+        .await
+        .unwrap();
+        let client = remote_client::current(&db, "runner", &credential)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.permitted_key_backing, KeyBacking::PrivateFile);
+        assert_eq!(client.asserted_key_backing, KeyBacking::OsBacked);
+    }
+
+    #[tokio::test]
+    async fn file_backed_clients_keep_their_backing_on_rotation_and_lose_it_to_an_executor() {
+        let db = db().await;
+        let key = b"device key";
+        remote_grant(&db, "grant", "private_file", "gpu-box").await;
+        let (id, credential) = redeem_as(
+            &db,
+            "runner",
+            "grant",
+            key,
+            KeyBacking::OsBacked,
+            &HostFacts::default(),
+        )
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "UPDATE executor_enrollments SET expires_at=?2 WHERE enrolled_endpoint_id=?1",
+            params![id.clone(), now + 60],
+        )
+        .await
+        .unwrap();
+        let remote_client::StagedRotation::Replacement(replacement) =
+            remote_client::stage_rotation(&db, "runner", &credential, &HostFacts::default())
+                .await
+                .unwrap()
+        else {
+            panic!("a credential inside its rotation window stages a replacement");
+        };
+        assert!(
+            remote_client::confirm_rotation(&db, "runner", &credential, &replacement)
+                .await
+                .unwrap()
+        );
+        let rotated = remote_client::current(&db, "runner", &replacement)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rotated.permitted_key_backing, KeyBacking::PrivateFile);
+        assert_eq!(rotated.asserted_key_backing, KeyBacking::OsBacked);
+        assert!(rotated.expires_at <= now + 3 * 24 * 60 * 60 + 5);
+
+        assert!(remote_client::revoke_file_backed_on_executor_hosts(
+            &db,
+            "runner",
+            &executor_hosts("elsewhere")
+        )
+        .await
+        .unwrap()
+        .is_empty());
+        let cutoff = remote_client::wait_until_cutoff(&db, "runner", &rotated);
+        tokio::pin!(cutoff);
+        let revoked = remote_client::revoke_file_backed_on_executor_hosts(
+            &db,
+            "runner",
+            &executor_hosts("ops@GPU-Box"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].0, id);
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut cutoff)
+            .await
+            .expect("an executor on the client's host cuts its live link");
+        assert!(remote_client::current(&db, "runner", &replacement)
+            .await
+            .unwrap()
+            .is_none());
+        let reasons = db
+            .query_all(
+                "SELECT remote_revocation_reason FROM executor_enrollments WHERE enrolled_endpoint_id=?1",
+                (id.clone(),),
+                |row| row.opt_text(0),
+            )
+            .await
+            .unwrap();
+        assert!(reasons[0]
+            .as_deref()
+            .is_some_and(|reason| reason.contains("gpu-box")));
     }
 
     fn enrolled(outcome: AcceptOutcome) -> String {
