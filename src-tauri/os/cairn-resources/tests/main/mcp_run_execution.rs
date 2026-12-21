@@ -2255,7 +2255,7 @@ mod callback_surface {
             .await,
         );
         assert!(ran.contains("shorthand-ran"), "{ran}");
-        assert!(ran.contains(&format!("({os})")), "{ran}");
+        assert!(ran.contains(&format!("{os} · ")), "{ran}");
         assert_eq!(
             ran.matches(&format!("\u{2192} {{\"os\":\"{os}\"}}"))
                 .count(),
@@ -2279,7 +2279,8 @@ mod callback_surface {
         );
         assert!(
             refused.contains("`executor` \"nowhere\"")
-                && refused.contains("cairn://executors")
+                && refused.contains("Omit `executor` to let Cairn place the batch")
+                && !refused.contains("cairn://executors")
                 && refused.contains("Nothing ran"),
             "{refused}"
         );

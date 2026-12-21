@@ -34,7 +34,7 @@ async fn a_scratch_affinity_guess_places_the_batch_and_never_selects_its_home() 
     let candidates = node.orch().fleet.capture_placement_candidates_for_test();
     let guessed = node.shell("r-1", None, "echo \"tmp=$TMPDIR\"").await;
     assert!(
-        guessed.starts_with("Ran on **local**"),
+        guessed.contains("Placement preferred local beside") && guessed.contains("`held`"),
         "placement candidates: {:#?}\n\n{guessed}",
         candidates.lock().unwrap()
     );

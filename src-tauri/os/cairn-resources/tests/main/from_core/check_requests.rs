@@ -287,7 +287,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
                     THREAD_RUN,
                     serde_json::json!([
                         {"target": "cairn:~", "mode": "patch", "payload": {"executor": "nowhere"}},
-                        {"target": "cairn:~", "mode": "patch", "payload": {"executor": "local"}}
+                        {"target": "cairn:~", "mode": "patch", "payload": {"executor": os.to_uppercase()}}
                     ]),
                     atomic,
                 )
@@ -297,7 +297,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
                     "{reply}"
                 );
                 assert_eq!(
-                    reply.contains(r#"→ {\"name\":\"local\"}"#),
+                    reply.contains(&format!(r#"→ {{\"os\":\"{os}\"}}"#)),
                     !atomic,
                     "atomic {atomic}: {reply}"
                 );
