@@ -1226,7 +1226,7 @@ mod tests {
         assert_eq!(rotated.asserted_key_backing, KeyBacking::OsBacked);
         assert!(rotated.expires_at <= now + 3 * 24 * 60 * 60 + 5);
 
-        assert!(remote_client::revoke_file_backed_on_executor_hosts(
+        assert!(remote_client::revoke_on_executor_hosts(
             &db,
             "runner",
             &executor_hosts("elsewhere")
@@ -1236,13 +1236,10 @@ mod tests {
         .is_empty());
         let cutoff = remote_client::wait_until_cutoff(&db, "runner", &rotated);
         tokio::pin!(cutoff);
-        let revoked = remote_client::revoke_file_backed_on_executor_hosts(
-            &db,
-            "runner",
-            &executor_hosts("ops@GPU-Box"),
-        )
-        .await
-        .unwrap();
+        let revoked =
+            remote_client::revoke_on_executor_hosts(&db, "runner", &executor_hosts("ops@GPU-Box"))
+                .await
+                .unwrap();
         assert_eq!(revoked.len(), 1);
         assert_eq!(revoked[0].0, id);
         tokio::time::timeout(std::time::Duration::from_secs(1), &mut cutoff)
@@ -1263,6 +1260,204 @@ mod tests {
         assert!(reasons[0]
             .as_deref()
             .is_some_and(|reason| reason.contains("gpu-box")));
+    }
+
+    async fn revocation_reason(db: &LocalDb, id: &str) -> Option<String> {
+        db.query_all(
+            "SELECT remote_revocation_reason FROM executor_enrollments WHERE enrolled_endpoint_id=?1",
+            (id.to_owned(),),
+            |row| row.opt_text(0),
+        )
+        .await
+        .unwrap()
+        .remove(0)
+    }
+
+    #[tokio::test]
+    async fn an_os_backed_client_with_host_facts_is_held_off_every_executor_host() {
+        use crate::account::executor_host::ExecutorHostEvidence;
+        let db = db().await;
+        remote_grant(&db, "os-grant", "os_backed", "gpu-box").await;
+        assert_eq!(
+            redeem_as(
+                &db,
+                "runner",
+                "os-grant",
+                b"key one",
+                KeyBacking::OsBacked,
+                &executor_hosts("gpu-box")
+            )
+            .await,
+            Err(remote_client::Redemption::ExecutorHost(
+                ExecutorHostEvidence::Identifier("gpu-box".into())
+            ))
+        );
+        assert!(grant_is_unspent(&db, "os-grant").await);
+
+        let (rotating, credential) = redeem_as(
+            &db,
+            "runner",
+            "os-grant",
+            b"key one",
+            KeyBacking::OsBacked,
+            &executor_hosts("laptop"),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE executor_enrollments SET expires_at=?2 WHERE enrolled_endpoint_id=?1",
+            params![rotating.clone(), chrono::Utc::now().timestamp() + 60],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            remote_client::stage_rotation(&db, "runner", &credential, &executor_hosts("gpu-box"))
+                .await
+                .unwrap(),
+            remote_client::StagedRotation::Revoked(ExecutorHostEvidence::Identifier(
+                "gpu-box".into()
+            ))
+        );
+        assert!(remote_client::current(&db, "runner", &credential)
+            .await
+            .unwrap()
+            .is_none());
+
+        remote_grant(&db, "tablet-grant", "os_backed", "tablet").await;
+        let (tablet, credential) = redeem_as(
+            &db,
+            "runner",
+            "tablet-grant",
+            b"key two",
+            KeyBacking::OsBacked,
+            &HostFacts::default(),
+        )
+        .await
+        .unwrap();
+        remote_grant(&db, "manual-grant", "os_backed", "tablet").await;
+        db.execute(
+            "UPDATE executor_enrollment_grants
+             SET remote_host_key_fingerprints=NULL, remote_host_identifiers=NULL
+             WHERE token_hash=?1",
+            (hash("manual-grant"),),
+        )
+        .await
+        .unwrap();
+        let (_, manual) = redeem_as(
+            &db,
+            "runner",
+            "manual-grant",
+            b"key three",
+            KeyBacking::OsBacked,
+            &executor_hosts("tablet"),
+        )
+        .await
+        .expect("a client with no host facts is not matched against executors");
+
+        let client = remote_client::current(&db, "runner", &credential)
+            .await
+            .unwrap()
+            .unwrap();
+        let cutoff = remote_client::wait_until_cutoff(&db, "runner", &client);
+        tokio::pin!(cutoff);
+        let revoked =
+            remote_client::revoke_on_executor_hosts(&db, "runner", &executor_hosts("tablet"))
+                .await
+                .unwrap();
+        assert_eq!(
+            revoked,
+            vec![(
+                tablet.clone(),
+                ExecutorHostEvidence::Identifier("tablet".into())
+            )]
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut cutoff)
+            .await
+            .expect("an executor attaching on the client's host cuts its live link");
+        assert!(remote_client::current(&db, "runner", &manual)
+            .await
+            .unwrap()
+            .is_some());
+        let reason = revocation_reason(&db, &tablet).await.unwrap();
+        assert!(reason.contains("executor host") && !reason.contains("file-backed"));
+    }
+
+    #[tokio::test]
+    async fn retiring_a_grant_deletes_it_unspent_or_revokes_only_the_enrollment_it_produced() {
+        use remote_client::Retired;
+        let db = db().await;
+        remote_grant(&db, "unspent", "os_backed", "tablet").await;
+        assert_eq!(
+            remote_client::retire_grant(&db, "other-runner", "unspent")
+                .await
+                .unwrap(),
+            Retired::Nothing
+        );
+        assert_eq!(
+            remote_client::retire_grant(&db, "runner", "unspent")
+                .await
+                .unwrap(),
+            Retired::Deleted
+        );
+        assert!(!grant_is_unspent(&db, "unspent").await);
+
+        remote_grant(&db, "spent", "os_backed", "tablet").await;
+        remote_grant(&db, "bystander", "os_backed", "phone").await;
+        let mut enrolled = Vec::new();
+        for (grant, key) in [("spent", b"key one"), ("bystander", b"key two")] {
+            enrolled.push(
+                redeem_as(
+                    &db,
+                    "runner",
+                    grant,
+                    key,
+                    KeyBacking::OsBacked,
+                    &HostFacts::default(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let [(id, credential), (_, bystander)] = <[_; 2]>::try_from(enrolled).unwrap();
+        let client = remote_client::current(&db, "runner", &credential)
+            .await
+            .unwrap()
+            .unwrap();
+        let cutoff = remote_client::wait_until_cutoff(&db, "runner", &client);
+        tokio::pin!(cutoff);
+        assert_eq!(
+            remote_client::retire_grant(&db, "other-runner", "spent")
+                .await
+                .unwrap(),
+            Retired::Nothing
+        );
+        assert_eq!(
+            remote_client::retire_grant(&db, "runner", "spent")
+                .await
+                .unwrap(),
+            Retired::Revoked(id.clone())
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut cutoff)
+            .await
+            .expect("retiring a spent grant cuts the live link of what it produced");
+        assert!(remote_client::current(&db, "runner", &credential)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(remote_client::current(&db, "runner", &bystander)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            revocation_reason(&db, &id).await.as_deref(),
+            Some(remote_client::PROVISIONING_FAILED)
+        );
+        assert_eq!(
+            remote_client::retire_grant(&db, "runner", "spent")
+                .await
+                .unwrap(),
+            Retired::Nothing
+        );
     }
 
     fn enrolled(outcome: AcceptOutcome) -> String {

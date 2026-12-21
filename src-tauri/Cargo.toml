@@ -21,6 +21,7 @@ members = [
   "os/cairn-domain",
   "os/cairn-export-project",
   "os/cairn-fleet",
+  "os/cairn-gui-client",
   "os/cairn-image-wire",
   "os/cairn-inference",
   "os/cairn-llm-wire",

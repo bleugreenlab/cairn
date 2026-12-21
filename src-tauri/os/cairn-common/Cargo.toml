@@ -57,6 +57,9 @@ zip = "4.2"
 # `pq-sig` so only the crates that verify release signatures link it.
 # prebuilt-nasm: Windows builds need no NASM, as for rustls's aws-lc-rs.
 aws-lc-rs = { version = "1.18.1", optional = true, default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# `pinned_tls`: the pin-only rustls verifier an executor and a remote GUI
+# client dial their runner with, behind `pinned-tls`.
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
 # Post-quantum key agreement (`pq::xwing_hpke`): X-Wing draft-06 for the KEM,
 # and HPKE built from HKDF-SHA256 and ChaCha20-Poly1305 around it.
 x-wing = { version = "0.1.1", features = ["zeroize"] }
@@ -91,6 +94,9 @@ test-utils = []
 # The release-signature keyset and its ML-DSA-65/Ed25519 verifier (`pq::sig`,
 # `pq::keyset`, `pq::release_keys`).
 pq-sig = ["dep:aws-lc-rs"]
+# The pin-only runner TLS verifier (`pinned_tls`); aws-lc-rs is named so its
+# prebuilt-nasm feature applies and no build needs NASM.
+pinned-tls = ["dep:rustls", "dep:aws-lc-rs"]
 
 [dev-dependencies]
 tempfile = "3"

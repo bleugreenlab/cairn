@@ -614,6 +614,7 @@ checks:
     - src-tauri/os/cairn-fleet/src/service_placement.rs
     - src-tauri/os/cairn-common/src/executor_protocol.rs
     - src-tauri/os/cairn-common/src/wire_vocabulary.rs
+    - src-tauri/os/cairn-common/src/pinned_tls.rs
     - src-tauri/cairn-transport/src/routes/executor.rs
     - src-tauri/cairn-transport/src/routes/executor_artifact.rs
     - src-tauri/cairn-transport/src/server.rs

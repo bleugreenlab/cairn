@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 5e12fe120453ba3c89ed9c6cf11e2cb519a6bbb9a21576965af968e527ee2053
+# inputs-fingerprint: 0143d9280d342c60e8e56573ce428ac90d9d931e0bbf1fd4f8ea29415b869ec7
 
 [package]
 name = "cairn-workspace-hack"
@@ -28,7 +28,7 @@ bench = false
 ws-cairn-attention = ["dep:cairn-attention", "cairn-attention/test-utils"]
 ws-cairn-checkenv = ["dep:cairn-checkenv", "cairn-checkenv/test-utils"]
 ws-cairn-codec = ["dep:cairn-codec", "cairn-codec/test-utils"]
-ws-cairn-common = ["dep:cairn-common", "cairn-common/pq-sig", "cairn-common/test-utils"]
+ws-cairn-common = ["dep:cairn-common", "cairn-common/pinned-tls", "cairn-common/pq-sig", "cairn-common/test-utils"]
 ws-cairn-config = ["dep:cairn-config", "cairn-config/test-utils"]
 ws-cairn-core = ["dep:cairn-core", "cairn-core/internal-api", "cairn-core/test-utils"]
 ws-cairn-core-base = ["dep:cairn-core-base", "cairn-core-base/test-utils"]
@@ -166,6 +166,7 @@ sync_wrapper = { version = "=1.0.2", default-features = false, features = ["futu
 time = { version = "=0.3.47", default-features = true, features = ["alloc", "formatting", "macros", "parsing", "serde", "serde-well-known", "std"] }
 tinystr = { version = "=0.8.3", default-features = false, features = ["alloc", "zerovec"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "logging", "ring", "tls12"] }
+tokio-tungstenite = { version = "=0.28.0", default-features = true, features = ["connect", "handshake", "stream"] }
 tokio-util = { version = "=0.7.17", default-features = true, features = ["codec", "io"] }
 toml_datetime_v1_1_1 = { package = "toml_datetime", version = "=1.1.1", default-features = true, features = ["alloc", "serde", "std"] }
 toml_parser = { version = "=1.1.2", default-features = true, features = ["alloc", "std"] }

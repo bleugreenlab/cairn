@@ -12737,6 +12737,11 @@ pub struct LearnedResourceEstimate {
 ///
 /// Version 217 (cairn/10139) adds immutable project cache descriptors to cell requests and aggregate project cache storage accounting. Absent accounting fields default to zero.
 /// Older executors: gated by [`PeerFeature::ProjectCaches`].
+///
+/// No protocol bump: the executor's pinned runner TLS verifier moved into
+/// `cairn_common::pinned_tls` so a remote GUI client shares it. Pin parsing,
+/// the aws-lc-rs provider and the pin-only, no-expiry verification are
+/// unchanged, so an older executor and an older runner see the same handshake.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 217;
 
 #[cfg(test)]

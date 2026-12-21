@@ -1,0 +1,155 @@
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-Cairn-External-Gui-Session-v1";
+pub const AUTHORIZATION_SCHEME: &str = "Cairn-Gui ";
+pub const NONCE_HEADER: &str = "x-cairn-gui-nonce";
+pub const SIGNATURE_HEADER: &str = "x-cairn-gui-signature";
+pub const RESUME_HEADER: &str = "x-cairn-gui-resume";
+
+pub const MANIFEST_VERSION: u32 = 1;
+pub const GUI_PROTOCOL: u32 = 1;
+pub const MIN_BRIDGE: u32 = 1;
+pub const ENTRY: &str = "index.html";
+pub const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ASSETS: usize = 20_000;
+
+pub fn signed_message(
+    pin: &str,
+    session: [u8; 32],
+    nonce: &str,
+    method: &str,
+    path: &str,
+    credential: &str,
+    body: &[u8],
+) -> String {
+    format!(
+        "cairn-external-gui-holder-v1\n{pin}\n{}\n{nonce}\n{method}\n{path}\n{}\n{}",
+        URL_SAFE_NO_PAD.encode(session),
+        hex::encode(Sha256::digest(credential.as_bytes())),
+        hex::encode(Sha256::digest(body)),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub version: u32,
+    pub bundle: String,
+    pub protocol: Protocol,
+    pub entry: String,
+    pub assets: Vec<Asset>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Protocol {
+    pub gui: u32,
+    pub min_bridge: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    pub path: String,
+    pub sha256: String,
+    pub length: u64,
+    pub immutable: bool,
+}
+
+impl Manifest {
+    pub fn asset(&self, sha256: &str) -> Option<&Asset> {
+        self.assets.iter().find(|asset| asset.sha256 == sha256)
+    }
+}
+
+pub fn is_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn bundle_digest(protocol: Protocol, entry: &str, assets: &[Asset]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!(
+        "cairn-gui-bundle-v{MANIFEST_VERSION}\n{}\n{}\n{entry}\n",
+        protocol.gui, protocol.min_bridge
+    ));
+    for asset in assets {
+        hasher.update(format!(
+            "{}\0{}\0{}\0{}\n",
+            asset.path,
+            asset.sha256,
+            asset.length,
+            u8::from(asset.immutable)
+        ));
+    }
+    hex::encode(hasher.finalize())
+}
+
+pub fn verify_manifest_digest(manifest: &Manifest) -> bool {
+    manifest.version == MANIFEST_VERSION
+        && bundle_digest(manifest.protocol, &manifest.entry, &manifest.assets) == manifest.bundle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_holder_message_binds_every_field_in_order() {
+        let message = signed_message(
+            &"a".repeat(64),
+            [3; 32],
+            "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+            "POST",
+            "/gui/invoke",
+            "credential",
+            b"",
+        );
+        assert_eq!(
+            message,
+            format!(
+                "cairn-external-gui-holder-v1\n{}\n{}\n6f9619ff-8b86-d011-b42d-00c04fc964ff\nPOST\n/gui/invoke\n{}\n{}",
+                "a".repeat(64),
+                URL_SAFE_NO_PAD.encode([3; 32]),
+                "e265b6f564601a1fe8dc42785cd18a868bd8013eb5899560e79248767a683e6b",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            )
+        );
+    }
+
+    #[test]
+    fn a_manifest_verifies_only_against_its_own_digest() {
+        let protocol = Protocol {
+            gui: GUI_PROTOCOL,
+            min_bridge: MIN_BRIDGE,
+        };
+        let assets = vec![Asset {
+            path: ENTRY.into(),
+            sha256: "b".repeat(64),
+            length: 13,
+            immutable: false,
+        }];
+        let mut manifest = Manifest {
+            version: MANIFEST_VERSION,
+            bundle: bundle_digest(protocol, ENTRY, &assets),
+            protocol,
+            entry: ENTRY.into(),
+            assets,
+        };
+        assert!(is_digest(&manifest.bundle));
+        assert!(verify_manifest_digest(&manifest));
+        assert_eq!(manifest.asset(&"b".repeat(64)).unwrap().length, 13);
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(json["protocol"]["minBridge"], MIN_BRIDGE);
+        manifest.assets[0].length = 14;
+        assert!(!verify_manifest_digest(&manifest));
+        manifest.assets[0].length = 13;
+        manifest.protocol.gui = 2;
+        assert!(!verify_manifest_digest(&manifest));
+    }
+}

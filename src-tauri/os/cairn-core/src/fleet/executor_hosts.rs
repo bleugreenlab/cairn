@@ -100,12 +100,11 @@ pub async fn revoke_remote_clients_on_executor_hosts(orch: &Orchestrator, link: 
         facts.add_address(address);
     }
     let runner = orch.anon_device_manager.device_id().to_string();
-    match remote_client::revoke_file_backed_on_executor_hosts(&orch.db.local, &runner, &facts).await
-    {
+    match remote_client::revoke_on_executor_hosts(&orch.db.local, &runner, &facts).await {
         Ok(revoked) => {
             for (enrollment_id, evidence) in revoked {
                 log::warn!(
-                    "revoked remote GUI device {enrollment_id}: file-backed key on an executor host ({evidence})"
+                    "revoked remote GUI device {enrollment_id}: its host runs Cairn executor work ({evidence})"
                 );
             }
         }

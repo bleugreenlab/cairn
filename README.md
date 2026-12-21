@@ -66,6 +66,7 @@ not published; `cairn-models` defines the `Subscriptions` seam a host implements
 | `cairn-sandbox` | OS-level filesystem sandbox applied where commands are spawned |
 | `cairn-platform` | Filesystem and process support shared by Cairn hosts |
 | `cairn-tls` | The process's one TLS client trust configuration: the platform root store, loaded once, and the HTTP and WebSocket client configs built on it |
+| `cairn-gui-client` | Holder-authenticated client of a runner's remote GUI listener: pinned TLS with exporter binding, signed requests, device state and key rotation, and the content-hashed GUI bundle cache |
 | `cairn-checkenv` | Check execution provenance and source-sensitive implementation identity |
 | `cairn-cfg-gates` | Rust source gated to one operating system, found from a crate's module tree |
 

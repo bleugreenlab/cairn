@@ -92,12 +92,8 @@ pub async fn redeem_verified_grant(
                 if !permits(permitted, asserted) {
                     return Ok(Redemption::BackingBelowPermitted);
                 }
-                if permitted == KeyBacking::PrivateFile {
-                    if let Some(evidence) =
-                        executor_host_evidence(&host, &ProbeIndicators::default(), &executors)
-                    {
-                        return Ok(Redemption::ExecutorHost(evidence));
-                    }
+                if let Some(evidence) = on_executor_host(&host, &executors) {
+                    return Ok(Redemption::ExecutorHost(evidence));
                 }
                 conn.execute(
                     "INSERT INTO executor_enrollments
@@ -123,8 +119,9 @@ pub async fn redeem_verified_grant(
                 )
                 .await?;
                 conn.execute(
-                    "UPDATE executor_enrollment_grants SET consumed_at=?2 WHERE token_hash=?1",
-                    params![grant, now],
+                    "UPDATE executor_enrollment_grants SET consumed_at=?2, remote_enrollment_id=?3
+                     WHERE token_hash=?1",
+                    params![grant, now, id.clone()],
                 )
                 .await?;
                 Ok(Redemption::Enrolled {
@@ -146,28 +143,70 @@ pub async fn redeem_verified_grant(
     })
 }
 
-pub async fn invalidate_grant(db: &LocalDb, runner: &str, grant: &str) -> DbResult<bool> {
+fn on_executor_host(host: &HostFacts, executors: &HostFacts) -> Option<ExecutorHostEvidence> {
+    if host.is_empty() {
+        return None;
+    }
+    executor_host_evidence(host, &ProbeIndicators::default(), executors)
+}
+
+pub const PROVISIONING_FAILED: &str = "provisioning_failed";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Retired {
+    Deleted,
+    Revoked(String),
+    Nothing,
+}
+
+pub async fn retire_grant(db: &LocalDb, runner: &str, grant: &str) -> DbResult<Retired> {
     let (runner, digest) = (runner.to_owned(), hash(grant));
-    let removed = db
+    let retired = db
         .write(move |conn| {
             let (runner, digest) = (runner.clone(), digest.clone());
             Box::pin(async move {
-                Ok(conn
+                let deleted = conn
                     .execute(
                         "DELETE FROM executor_enrollment_grants
                          WHERE token_hash=?1 AND device_kind='remote_client'
                            AND runner_device_id=?2 AND consumed_at IS NULL",
-                        params![digest, runner],
+                        params![digest.clone(), runner.clone()],
                     )
-                    .await?
-                    == 1)
+                    .await?;
+                if deleted == 1 {
+                    return Ok(Retired::Deleted);
+                }
+                let mut rows = conn
+                    .query(
+                        "SELECT remote_enrollment_id FROM executor_enrollment_grants
+                         WHERE token_hash=?1 AND device_kind='remote_client'
+                           AND runner_device_id=?2 AND consumed_at IS NOT NULL",
+                        params![digest, runner.clone()],
+                    )
+                    .await?;
+                let produced = match rows.next().await? {
+                    Some(row) => row.opt_text(0)?,
+                    None => None,
+                };
+                drop(rows);
+                let Some(id) = produced else {
+                    return Ok(Retired::Nothing);
+                };
+                let now = chrono::Utc::now().timestamp();
+                Ok(
+                    if revoke_with_reason(conn, &runner, &id, PROVISIONING_FAILED, now).await? {
+                        Retired::Revoked(id)
+                    } else {
+                        Retired::Nothing
+                    },
+                )
             })
         })
         .await?;
-    if removed {
+    if retired != Retired::Nothing {
         db.remote_client_changed();
     }
-    Ok(removed)
+    Ok(retired)
 }
 
 pub async fn current(
@@ -287,13 +326,10 @@ pub async fn stage_rotation(
                 let host = HostFacts::from_stored(row.opt_text(2)?, row.opt_text(3)?);
                 let expires_at = row.i64(4)?;
                 drop(rows);
-                if permitted == KeyBacking::PrivateFile {
-                    if let Some(evidence) =
-                        executor_host_evidence(&host, &ProbeIndicators::default(), &executors)
-                    {
-                        revoke_with_reason(conn, &runner, &id, &evidence, now).await?;
-                        return Ok(StagedRotation::Revoked(evidence));
-                    }
+                if let Some(evidence) = on_executor_host(&host, &executors) {
+                    revoke_with_reason(conn, &runner, &id, &executor_host_reason(&evidence), now)
+                        .await?;
+                    return Ok(StagedRotation::Revoked(evidence));
                 }
                 let lifetime = lifetime_seconds(permitted);
                 if expires_at > now + lifetime / 2 {
@@ -321,11 +357,15 @@ pub async fn stage_rotation(
     })
 }
 
+fn executor_host_reason(evidence: &ExecutorHostEvidence) -> String {
+    format!("remote GUI key on an executor host: {evidence}")
+}
+
 async fn revoke_with_reason(
     conn: &cairn_db::storage::TrackedConnection,
     runner: &str,
     enrollment_id: &str,
-    evidence: &ExecutorHostEvidence,
+    reason: &str,
     now: i64,
 ) -> DbResult<bool> {
     Ok(conn
@@ -338,14 +378,14 @@ async fn revoke_with_reason(
                 runner.to_owned(),
                 enrollment_id.to_owned(),
                 now,
-                format!("file-backed key on an executor host: {evidence}")
+                reason.to_owned()
             ],
         )
         .await?
         == 1)
 }
 
-pub async fn revoke_file_backed_on_executor_hosts(
+pub async fn revoke_on_executor_hosts(
     db: &LocalDb,
     runner: &str,
     executors: &HostFacts,
@@ -363,23 +403,24 @@ pub async fn revoke_file_backed_on_executor_hosts(
                                 remote_host_identifiers
                          FROM executor_enrollments
                          WHERE device_kind='remote_client' AND runner_device_id=?1
-                           AND revoked_at IS NULL AND remote_permitted_key_backing='private_file'",
+                           AND revoked_at IS NULL
+                           AND (remote_host_key_fingerprints IS NOT NULL
+                                OR remote_host_identifiers IS NOT NULL)",
                         params![runner.clone()],
                     )
                     .await?;
                 let mut matched = Vec::new();
                 while let Some(row) = rows.next().await? {
                     let host = HostFacts::from_stored(row.opt_text(1)?, row.opt_text(2)?);
-                    if let Some(evidence) =
-                        executor_host_evidence(&host, &ProbeIndicators::default(), &executors)
-                    {
+                    if let Some(evidence) = on_executor_host(&host, &executors) {
                         matched.push((row.text(0)?, evidence));
                     }
                 }
                 drop(rows);
                 let mut revoked = Vec::new();
                 for (id, evidence) in matched {
-                    if revoke_with_reason(conn, &runner, &id, &evidence, now).await? {
+                    let reason = executor_host_reason(&evidence);
+                    if revoke_with_reason(conn, &runner, &id, &reason, now).await? {
                         revoked.push((id, evidence));
                     }
                 }

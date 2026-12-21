@@ -1,0 +1,1546 @@
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use cairn_common::operator_floor::REMOTE_CLIENT_COMMANDS;
+use cairn_gui_client::{ActiveBundle, Error, GuiClient, InvokeResponse};
+use futures::{SinkExt, StreamExt};
+use rand::RngCore;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
+
+pub(super) const SUBPROTOCOL: &str = "cairn-gui.v1";
+pub(super) const CODE_TTL: Duration = Duration::from_secs(60);
+const MAX_BODY: usize = 1024 * 1024;
+const CURSOR_TABLE_CAPACITY: usize = 1024;
+const MAX_SESSIONS: usize = 8;
+const MAX_CODES: usize = 8;
+const MAX_VISIBLE_IDS: usize = 256;
+const MAX_ID_LEN: usize = 128;
+const CSRF_HEADER: &str = "x-cairn-csrf";
+const CODE_PREFIX: &str = "open-";
+
+#[async_trait]
+pub(super) trait Upstream: Send + Sync {
+    async fn invoke(&self, command: &str, args: &Value) -> Result<InvokeResponse, Error>;
+    async fn events(&self, resume: Option<&str>) -> Result<Box<dyn UpstreamEvents>, Error>;
+}
+
+#[async_trait]
+pub(super) trait UpstreamEvents: Send {
+    async fn next(&mut self) -> Option<String>;
+    async fn send(&mut self, text: String) -> bool;
+}
+
+struct SocketEvents(cairn_gui_client::GuiSocket);
+
+#[async_trait]
+impl UpstreamEvents for SocketEvents {
+    async fn next(&mut self) -> Option<String> {
+        loop {
+            match self.0.next().await {
+                Some(Ok(UpstreamMessage::Text(text))) => return Some(text.as_str().to_owned()),
+                Some(Ok(UpstreamMessage::Ping(payload))) => {
+                    let _ = self.0.send(UpstreamMessage::Pong(payload)).await;
+                }
+                Some(Ok(UpstreamMessage::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    async fn send(&mut self, text: String) -> bool {
+        self.0.send(UpstreamMessage::text(text)).await.is_ok()
+    }
+}
+
+#[async_trait]
+impl Upstream for GuiClient {
+    async fn invoke(&self, command: &str, args: &Value) -> Result<InvokeResponse, Error> {
+        GuiClient::invoke(self, command, args).await
+    }
+
+    async fn events(&self, resume: Option<&str>) -> Result<Box<dyn UpstreamEvents>, Error> {
+        let socket = GuiClient::events(self, resume).await?;
+        Ok(Box::new(SocketEvents(socket)))
+    }
+}
+
+pub(super) struct Dead;
+
+#[async_trait]
+impl Upstream for Dead {
+    async fn invoke(&self, _: &str, _: &Value) -> Result<InvokeResponse, Error> {
+        Err(Error::DeviceKeyChanged)
+    }
+
+    async fn events(&self, _: Option<&str>) -> Result<Box<dyn UpstreamEvents>, Error> {
+        Err(Error::DeviceKeyChanged)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkState {
+    Connected,
+    Reconnecting,
+    Offline,
+    Revoked,
+}
+
+impl LinkState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::Reconnecting => "reconnecting",
+            Self::Offline => "offline",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+pub(super) fn state_for(error: &Error) -> (LinkState, String) {
+    match error {
+        Error::Revoked => (
+            LinkState::Revoked,
+            "this device is no longer enrolled; re-provision this device".into(),
+        ),
+        Error::DeviceKeyChanged => (LinkState::Revoked, "re-provision this device".into()),
+        other => (LinkState::Offline, other.to_string()),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Device {
+    pub(super) display_name: String,
+    pub(super) enrollment_id: String,
+    pub(super) key_backing: String,
+}
+
+pub(super) struct Config {
+    pub(super) upstream: Arc<dyn Upstream>,
+    pub(super) device: Device,
+    pub(super) bundle: Option<ActiveBundle>,
+    pub(super) state: (LinkState, Option<String>),
+    pub(super) root: PathBuf,
+    pub(super) code_ttl: Duration,
+}
+
+struct PendingCode {
+    expires: Instant,
+    file: PathBuf,
+}
+
+#[derive(Clone)]
+struct Session {
+    cookie: String,
+    csrf: String,
+}
+
+struct CursorTable {
+    next: u64,
+    entries: VecDeque<(u64, String)>,
+}
+
+impl CursorTable {
+    fn record(&mut self, cursor: String) -> u64 {
+        self.next += 1;
+        self.entries.push_back((self.next, cursor));
+        if self.entries.len() > CURSOR_TABLE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.next
+    }
+
+    fn resolve(&self, watermark: u64) -> Option<String> {
+        self.entries
+            .iter()
+            .find(|(n, _)| *n == watermark)
+            .map(|(_, cursor)| cursor.clone())
+    }
+}
+
+struct Inner {
+    host: String,
+    origin: String,
+    cookie_name: String,
+    root: PathBuf,
+    code_ttl: Duration,
+    upstream: Arc<dyn Upstream>,
+    device: Device,
+    bundle: RwLock<Option<ActiveBundle>>,
+    state: RwLock<(LinkState, Option<String>)>,
+    codes: Mutex<HashMap<String, PendingCode>>,
+    sessions: Mutex<Vec<Session>>,
+    epoch: String,
+    cursors: Mutex<CursorTable>,
+    activity: Mutex<Instant>,
+    sockets: AtomicUsize,
+}
+
+fn token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn same(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    let mut response = Response::new(Body::from(body.to_string()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn refusal(status: StatusCode, message: &str) -> Response {
+    json_response(status, json!({ "error": message }))
+}
+
+impl Inner {
+    fn touch(&self) {
+        *self.activity.lock().unwrap() = Instant::now();
+    }
+
+    fn set_state(&self, state: LinkState, reason: Option<String>) {
+        *self.state.write().unwrap() = (state, reason);
+    }
+
+    fn session(&self, headers: &HeaderMap) -> Option<Session> {
+        let sessions = self.sessions.lock().unwrap();
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .filter(|(name, _)| *name == self.cookie_name)
+            .find_map(|(_, value)| {
+                sessions
+                    .iter()
+                    .find(|session| same(&session.cookie, value))
+                    .cloned()
+            })
+    }
+
+    fn mint_session(&self) -> Session {
+        let session = Session {
+            cookie: token(),
+            csrf: token(),
+        };
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.push(session.clone());
+        if sessions.len() > MAX_SESSIONS {
+            sessions.remove(0);
+        }
+        session
+    }
+
+    fn redeem(&self, code: &str) -> Option<Session> {
+        let pending = self.codes.lock().unwrap().remove(code)?;
+        let _ = std::fs::remove_file(&pending.file);
+        (pending.expires > Instant::now()).then(|| self.mint_session())
+    }
+
+    fn sweep(&self) {
+        let now = Instant::now();
+        self.codes.lock().unwrap().retain(|_, pending| {
+            let live = pending.expires > now;
+            if !live {
+                let _ = std::fs::remove_file(&pending.file);
+            }
+            live
+        });
+    }
+
+    fn issue_open_file(&self) -> io::Result<PathBuf> {
+        self.touch();
+        self.sweep();
+        let code = token();
+        let path = self.root.join(format!(
+            "{CODE_PREFIX}{}.html",
+            token().chars().take(22).collect::<String>()
+        ));
+        let page = format!(
+            "<!doctype html><meta charset=utf-8><title>Cairn</title><script>location.replace(\"http://{}/_cairn/bootstrap?code={code}\")</script>\n",
+            self.host
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(page.as_bytes())?;
+        let mut codes = self.codes.lock().unwrap();
+        if codes.len() >= MAX_CODES {
+            if let Some(oldest) = codes
+                .iter()
+                .min_by_key(|(_, pending)| pending.expires)
+                .map(|(code, _)| code.clone())
+            {
+                if let Some(pending) = codes.remove(&oldest) {
+                    let _ = std::fs::remove_file(pending.file);
+                }
+            }
+        }
+        codes.insert(
+            code,
+            PendingCode {
+                expires: Instant::now() + self.code_ttl,
+                file: path.clone(),
+            },
+        );
+        Ok(path)
+    }
+
+    fn failure(&self, error: Error) -> Response {
+        let (state, reason) = state_for(&error);
+        self.set_state(state, Some(reason.clone()));
+        let status = match state {
+            LinkState::Revoked => StatusCode::FORBIDDEN,
+            LinkState::Offline if matches!(error, Error::Offline(_)) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        refusal(status, &reason)
+    }
+
+    fn resume(&self, query: Option<&str>) -> (Option<String>, bool) {
+        let param = |name: &str| {
+            query.and_then(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.into_owned())
+            })
+        };
+        let Some(epoch) = param("epoch") else {
+            return (None, false);
+        };
+        let cursor = (epoch == self.epoch)
+            .then(|| param("watermark")?.parse::<u64>().ok())
+            .flatten()
+            .and_then(|n| self.cursors.lock().unwrap().resolve(n));
+        let gap = cursor.is_none();
+        (cursor, gap)
+    }
+
+    fn translate(&self, text: &str, forced_gap: &mut bool) -> String {
+        let Ok(mut frame) = serde_json::from_str::<Value>(text) else {
+            return text.to_owned();
+        };
+        let event = frame
+            .get("event")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let Some(payload) = frame.get_mut("payload").and_then(Value::as_object_mut) else {
+            return text.to_owned();
+        };
+        let cursor = payload
+            .remove("cursor")
+            .and_then(|cursor| cursor.as_str().map(str::to_owned));
+        match event.as_deref() {
+            Some("low-data-v1") => {
+                let watermark =
+                    cursor.map_or(0, |cursor| self.cursors.lock().unwrap().record(cursor));
+                let gap = payload.get("gap").and_then(Value::as_bool).unwrap_or(true);
+                payload.insert("epoch".into(), json!(self.epoch));
+                payload.insert("watermark".into(), json!(watermark));
+                payload.insert("gap".into(), json!(gap || std::mem::take(forced_gap)));
+            }
+            Some("db-change-batch") => {
+                if let Some(cursor) = cursor {
+                    let watermark = self.cursors.lock().unwrap().record(cursor);
+                    payload.insert("watermark".into(), json!(watermark));
+                }
+            }
+            _ => {
+                if let Some(cursor) = cursor {
+                    payload.insert("cursor".into(), json!(cursor));
+                }
+                return text.to_owned();
+            }
+        }
+        frame.to_string()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Bridge(Arc<Inner>);
+
+impl Bridge {
+    pub(super) async fn bind(config: Config) -> io::Result<(Self, TcpListener)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let inner = Inner {
+            host: format!("127.0.0.1:{port}"),
+            origin: format!("http://127.0.0.1:{port}"),
+            cookie_name: format!("cairn_gui_{port}"),
+            root: config.root,
+            code_ttl: config.code_ttl,
+            upstream: config.upstream,
+            device: config.device,
+            bundle: RwLock::new(config.bundle),
+            state: RwLock::new(config.state),
+            codes: Mutex::default(),
+            sessions: Mutex::default(),
+            epoch: token(),
+            cursors: Mutex::new(CursorTable {
+                next: 0,
+                entries: VecDeque::new(),
+            }),
+            activity: Mutex::new(Instant::now()),
+            sockets: AtomicUsize::new(0),
+        };
+        Ok((Self(Arc::new(inner)), listener))
+    }
+
+    pub(super) fn issue_open_file(&self) -> io::Result<PathBuf> {
+        self.0.issue_open_file()
+    }
+
+    pub(super) fn set_bundle(&self, bundle: ActiveBundle) {
+        *self.0.bundle.write().unwrap() = Some(bundle);
+    }
+
+    pub(super) fn note(&self, error: &Error) {
+        let (state, reason) = state_for(error);
+        self.0.set_state(state, Some(reason));
+    }
+
+    pub(super) fn connected(&self) {
+        self.0.set_state(LinkState::Connected, None);
+    }
+
+    pub(super) fn idle_for(&self) -> Duration {
+        if self.0.sockets.load(Ordering::SeqCst) > 0 {
+            return Duration::ZERO;
+        }
+        self.0.activity.lock().unwrap().elapsed()
+    }
+
+    pub(super) fn sweep(&self) {
+        self.0.sweep();
+    }
+
+    pub(super) fn router(&self) -> Router {
+        Router::new()
+            .route("/_cairn/bootstrap", get(bootstrap))
+            .route("/_cairn/session", get(session))
+            .route("/_cairn/invoke", axum::routing::post(invoke))
+            .route("/_cairn/events", get(events))
+            .fallback(get(assets))
+            .layer(middleware::from_fn_with_state(self.0.clone(), boundary))
+            .with_state(self.0.clone())
+    }
+
+    pub(super) async fn serve(self, listener: TcpListener) -> io::Result<()> {
+        axum::serve(listener, self.router()).await
+    }
+}
+
+pub(super) fn remove_stale_open_files(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(CODE_PREFIX) && name.ends_with(".html") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+async fn boundary(State(inner): State<Arc<Inner>>, request: Request, next: Next) -> Response {
+    inner.touch();
+    let headers = request.headers();
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let host_ok = matches!(
+        (hosts.next(), hosts.next()),
+        (Some(host), None) if host.as_bytes() == inner.host.as_bytes()
+    );
+    if !host_ok {
+        return refusal(StatusCode::MISDIRECTED_REQUEST, "unexpected Host");
+    }
+    if request.method() == Method::OPTIONS {
+        return refusal(StatusCode::METHOD_NOT_ALLOWED, "no cross-origin access");
+    }
+    if request.method() != Method::GET || headers.contains_key(header::UPGRADE) {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let origin_ok = matches!(
+            (origins.next(), origins.next()),
+            (Some(origin), None) if origin.as_bytes() == inner.origin.as_bytes()
+        );
+        if !origin_ok {
+            return refusal(StatusCode::FORBIDDEN, "unexpected Origin");
+        }
+    }
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn bootstrap(State(inner): State<Arc<Inner>>, uri: Uri) -> Response {
+    let code = uri.query().and_then(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "code")
+            .map(|(_, value)| value.into_owned())
+    });
+    let Some(session) = code.and_then(|code| inner.redeem(&code)) else {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "this sign-in link was used or has expired",
+        );
+    };
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    response
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static("/"));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(cookie) = HeaderValue::from_str(&format!(
+        "{}={}; HttpOnly; SameSite=Strict; Path=/",
+        inner.cookie_name, session.cookie
+    )) {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+async fn session(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    let Some(session) = inner.session(request.headers()) else {
+        return refusal(StatusCode::UNAUTHORIZED, "no session");
+    };
+    let (state, reason) = inner.state.read().unwrap().clone();
+    let commands: Vec<&str> = REMOTE_CLIENT_COMMANDS
+        .iter()
+        .map(|(name, ..)| *name)
+        .collect();
+    let mut body = json!({
+        "mode": "remoteGui",
+        "capabilities": { "commands": commands, "planConfirm": true },
+        "csrf": session.csrf,
+        "device": {
+            "displayName": inner.device.display_name,
+            "enrollmentId": inner.device.enrollment_id,
+            "keyBacking": inner.device.key_backing,
+        },
+        "state": state.as_str(),
+    });
+    if let Some(reason) = reason {
+        body["reason"] = json!(reason);
+    }
+    json_response(StatusCode::OK, body)
+}
+
+fn command_allowed(command: &str) -> bool {
+    REMOTE_CLIENT_COMMANDS
+        .iter()
+        .any(|(name, ..)| *name == command)
+}
+
+async fn invoke(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let Some(session) = inner.session(&parts.headers) else {
+        return refusal(StatusCode::UNAUTHORIZED, "no session");
+    };
+    let csrf_ok = parts
+        .headers
+        .get(CSRF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| same(value, &session.csrf));
+    if !csrf_ok {
+        return refusal(StatusCode::FORBIDDEN, "missing or wrong CSRF token");
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body is too large");
+    };
+    #[derive(Deserialize)]
+    struct Call {
+        command: String,
+        #[serde(default)]
+        args: Value,
+    }
+    let Ok(call) = serde_json::from_slice::<Call>(&bytes) else {
+        return refusal(StatusCode::BAD_REQUEST, "expected {command, args}");
+    };
+    if !command_allowed(&call.command) {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            &format!("{} is not available from a remote GUI", call.command),
+        );
+    }
+    let args = if call.args.is_null() {
+        json!({})
+    } else {
+        call.args
+    };
+    match inner.upstream.invoke(&call.command, &args).await {
+        Ok(reply) => {
+            inner.set_state(LinkState::Connected, None);
+            let mut response = Response::new(Body::from(reply.body));
+            *response.status_mut() =
+                StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let headers = response.headers_mut();
+            for (name, value) in [
+                (header::CONTENT_TYPE, reply.content_type),
+                (header::CONTENT_ENCODING, reply.content_encoding),
+            ] {
+                if let Some(value) = value.and_then(|value| HeaderValue::from_str(&value).ok()) {
+                    headers.insert(name, value);
+                }
+            }
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(error) => inner.failure(error),
+    }
+}
+
+fn offers_subprotocols(headers: &HeaderMap, csrf: &str) -> bool {
+    let offered: Vec<&str> = headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect();
+    offered.contains(&SUBPROTOCOL)
+        && offered.iter().any(|protocol| {
+            protocol
+                .strip_prefix("csrf.")
+                .is_some_and(|token| same(token, csrf))
+        })
+}
+
+struct SocketGuard(Arc<Inner>);
+
+impl SocketGuard {
+    fn new(inner: Arc<Inner>) -> Self {
+        inner.sockets.fetch_add(1, Ordering::SeqCst);
+        Self(inner)
+    }
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        self.0.sockets.fetch_sub(1, Ordering::SeqCst);
+        self.0.touch();
+    }
+}
+
+async fn events(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    let (mut parts, _) = request.into_parts();
+    let Some(session) = inner.session(&parts.headers) else {
+        return refusal(StatusCode::UNAUTHORIZED, "no session");
+    };
+    if !offers_subprotocols(&parts.headers, &session.csrf) {
+        return refusal(StatusCode::FORBIDDEN, "missing subprotocol or CSRF token");
+    }
+    let (resume, forced_gap) = inner.resume(parts.uri.query());
+    let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
+        return refusal(StatusCode::BAD_REQUEST, "expected a WebSocket upgrade");
+    };
+    let upstream = match inner.upstream.events(resume.as_deref()).await {
+        Ok(upstream) => {
+            inner.set_state(LinkState::Connected, None);
+            upstream
+        }
+        Err(error) => return inner.failure(error),
+    };
+    let guard = SocketGuard::new(inner.clone());
+    upgrade
+        .protocols([SUBPROTOCOL])
+        .on_upgrade(move |socket| pump(inner, socket, upstream, forced_gap, guard))
+}
+
+fn visibility_frame(text: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Visible {
+        revision: u64,
+        session_ids: Vec<String>,
+        terminal_ids: Vec<String>,
+    }
+    let visible: Visible = serde_json::from_str(text).ok()?;
+    let within = |ids: &[String]| {
+        ids.len() <= MAX_VISIBLE_IDS && ids.iter().all(|id| id.len() <= MAX_ID_LEN)
+    };
+    (within(&visible.session_ids) && within(&visible.terminal_ids)).then(|| {
+        json!({
+            "revision": visible.revision,
+            "sessionIds": visible.session_ids,
+            "terminalIds": visible.terminal_ids,
+        })
+        .to_string()
+    })
+}
+
+async fn pump(
+    inner: Arc<Inner>,
+    mut socket: WebSocket,
+    mut upstream: Box<dyn UpstreamEvents>,
+    mut forced_gap: bool,
+    _guard: SocketGuard,
+) {
+    let mut upstream_closed = false;
+    loop {
+        tokio::select! {
+            frame = upstream.next() => {
+                let Some(text) = frame else {
+                    upstream_closed = true;
+                    break;
+                };
+                let out = inner.translate(&text, &mut forced_gap);
+                if socket.send(Message::Text(out.into())).await.is_err() {
+                    break;
+                }
+            }
+            message = socket.recv() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(frame) = visibility_frame(text.as_str()) {
+                        if !upstream.send(frame).await {
+                            upstream_closed = true;
+                            break;
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+    if upstream_closed {
+        let mut state = inner.state.write().unwrap();
+        if state.0 == LinkState::Connected {
+            *state = (LinkState::Reconnecting, None);
+        }
+    }
+    let _ = socket.close().await;
+}
+
+fn content_type(path: &str) -> &'static str {
+    match path.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn assets(State(inner): State<Arc<Inner>>, uri: Uri, headers: HeaderMap) -> Response {
+    let path = uri.path();
+    if path.starts_with("/_cairn/") {
+        return refusal(StatusCode::NOT_FOUND, "not found");
+    }
+    let Some(bundle) = inner.bundle.read().unwrap().clone() else {
+        return refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no GUI bundle is installed",
+        );
+    };
+    let relative = path.trim_start_matches('/');
+    let entry = bundle.manifest.entry.clone();
+    let lookup = if relative.is_empty() {
+        entry.as_str()
+    } else {
+        relative
+    };
+    let (asset, file) = match bundle.resolve(lookup) {
+        Some((asset, file)) => (asset.clone(), file),
+        None if !relative
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .contains('.') =>
+        {
+            match bundle.resolve(&entry) {
+                Some((asset, file)) => (asset.clone(), file),
+                None => return refusal(StatusCode::NOT_FOUND, "not found"),
+            }
+        }
+        None => return refusal(StatusCode::NOT_FOUND, "not found"),
+    };
+    let etag = format!("\"{}\"", asset.sha256);
+    let cache = if asset.path != entry && asset.immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let mut response = if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == etag)
+    {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        response
+    } else {
+        match tokio::fs::read(&file).await {
+            Ok(bytes) => {
+                let mut response = Response::new(Body::from(bytes));
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(content_type(&asset.path)),
+                );
+                response
+            }
+            Err(_) => return refusal(StatusCode::NOT_FOUND, "not found"),
+        }
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    if let Ok(etag) = HeaderValue::from_str(&etag) {
+        response.headers_mut().insert(header::ETAG, etag);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use cairn_common::remote_gui::{
+        bundle_digest, Asset, Manifest, Protocol, ENTRY, GUI_PROTOCOL, MANIFEST_VERSION, MIN_BRIDGE,
+    };
+    use cairn_gui_client::BundleCache;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+
+    #[derive(Default)]
+    struct Fake {
+        invoked: Mutex<Vec<String>>,
+        resumes: Mutex<Vec<Option<String>>>,
+        scripts: Mutex<VecDeque<Vec<String>>>,
+        sent: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct FakeEvents {
+        frames: VecDeque<String>,
+        sent: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl UpstreamEvents for FakeEvents {
+        async fn next(&mut self) -> Option<String> {
+            match self.frames.pop_front() {
+                Some(frame) => Some(frame),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn send(&mut self, text: String) -> bool {
+            self.sent.lock().unwrap().push(text);
+            true
+        }
+    }
+
+    #[async_trait]
+    impl Upstream for Fake {
+        async fn invoke(&self, command: &str, _: &Value) -> Result<InvokeResponse, Error> {
+            self.invoked.lock().unwrap().push(command.to_owned());
+            Ok(InvokeResponse {
+                status: 200,
+                content_type: Some("application/json".into()),
+                content_encoding: Some("gzip".into()),
+                body: Bytes::from_static(b"[]"),
+            })
+        }
+
+        async fn events(&self, resume: Option<&str>) -> Result<Box<dyn UpstreamEvents>, Error> {
+            self.resumes.lock().unwrap().push(resume.map(str::to_owned));
+            let frames = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(Box::new(FakeEvents {
+                frames: frames.into(),
+                sent: self.sent.clone(),
+            }))
+        }
+    }
+
+    struct Reply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl Reply {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    struct Rig {
+        port: u16,
+        bridge: Bridge,
+        fake: Arc<Fake>,
+        root: tempfile::TempDir,
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    async fn bundle(root: &Path) -> ActiveBundle {
+        let files: [(&str, &[u8], bool); 2] = [
+            (ENTRY, b"<html>app</html>", false),
+            ("assets/app.js", b"console.log(1)", true),
+        ];
+        let assets: Vec<Asset> = files
+            .iter()
+            .map(|(path, bytes, immutable)| Asset {
+                path: (*path).into(),
+                sha256: sha(bytes),
+                length: bytes.len() as u64,
+                immutable: *immutable,
+            })
+            .collect();
+        let protocol = Protocol {
+            gui: GUI_PROTOCOL,
+            min_bridge: MIN_BRIDGE,
+        };
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            bundle: bundle_digest(protocol, ENTRY, &assets),
+            protocol,
+            entry: ENTRY.into(),
+            assets,
+        };
+        let dir = root.join("bundles").join(&manifest.bundle);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        for (_, bytes, _) in files {
+            std::fs::write(dir.join("assets").join(sha(bytes)), bytes).unwrap();
+        }
+        BundleCache::new(root.join("bundles"))
+            .adopt(&manifest.bundle)
+            .await
+            .unwrap()
+    }
+
+    async fn rig_with(upstream: Option<Arc<dyn Upstream>>, ttl: Duration) -> Rig {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (bridge, listener) = Bridge::bind(Config {
+            upstream: upstream.unwrap_or_else(|| fake.clone()),
+            device: Device {
+                display_name: "tablet".into(),
+                enrollment_id: "enrollment-1".into(),
+                key_backing: "private_file".into(),
+            },
+            bundle: Some(bundle(root.path()).await),
+            state: (LinkState::Connected, None),
+            root: root.path().to_owned(),
+            code_ttl: ttl,
+        })
+        .await
+        .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(bridge.clone().serve(listener));
+        Rig {
+            port,
+            bridge,
+            fake,
+            root,
+        }
+    }
+
+    async fn rig() -> Rig {
+        rig_with(None, CODE_TTL).await
+    }
+
+    impl Rig {
+        fn origin(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            headers: &[(&str, &str)],
+            body: &str,
+        ) -> Reply {
+            let mut request = format!("{method} {path} HTTP/1.1\r\n");
+            if !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+            {
+                request += &format!("Host: 127.0.0.1:{}\r\n", self.port);
+            }
+            for (name, value) in headers {
+                request += &format!("{name}: {value}\r\n");
+            }
+            request += &format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
+                .await
+                .unwrap()
+                .unwrap();
+            let raw = String::from_utf8_lossy(&raw).into_owned();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            let mut lines = head.lines();
+            let status = lines
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            Reply {
+                status,
+                headers: lines
+                    .filter_map(|line| line.split_once(": "))
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
+                    .collect(),
+                body: body.to_owned(),
+            }
+        }
+
+        fn code_of(&self, page: &Path) -> String {
+            let page = std::fs::read_to_string(page).unwrap();
+            page.split("code=")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+                .to_owned()
+        }
+
+        async fn login(&self) -> (String, String) {
+            let page = self.bridge.issue_open_file().unwrap();
+            let code = self.code_of(&page);
+            let reply = self
+                .send("GET", &format!("/_cairn/bootstrap?code={code}"), &[], "")
+                .await;
+            assert_eq!(reply.status, 303);
+            let cookie = reply.header("set-cookie").unwrap();
+            let pair = cookie.split(';').next().unwrap().to_owned();
+            let session = self
+                .send("GET", "/_cairn/session", &[("Cookie", &pair)], "")
+                .await;
+            let csrf = serde_json::from_str::<Value>(&session.body).unwrap()["csrf"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (pair, csrf)
+        }
+
+        async fn post(&self, cookie: &str, csrf: Option<&str>, body: &str) -> Reply {
+            let origin = self.origin();
+            let mut headers = vec![("Cookie", cookie), ("Origin", origin.as_str())];
+            if let Some(csrf) = csrf {
+                headers.push((CSRF_HEADER, csrf));
+            }
+            self.send("POST", "/_cairn/invoke", &headers, body).await
+        }
+
+        async fn socket(
+            &self,
+            query: &str,
+            cookie: &str,
+            csrf: &str,
+        ) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+            let request = axum::http::Request::builder()
+                .uri(format!("ws://127.0.0.1:{}/_cairn/events{query}", self.port))
+                .header("Host", format!("127.0.0.1:{}", self.port))
+                .header("Origin", self.origin())
+                .header("Cookie", cookie)
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", generate_key())
+                .header(
+                    "Sec-WebSocket-Protocol",
+                    format!("{SUBPROTOCOL}, csrf.{csrf}"),
+                )
+                .body(())
+                .unwrap();
+            let stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+            let (socket, response) = tokio_tungstenite::client_async(request, stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers().get("sec-websocket-protocol").unwrap(),
+                SUBPROTOCOL
+            );
+            socket
+        }
+    }
+
+    async fn frame(socket: &mut tokio_tungstenite::WebSocketStream<TcpStream>) -> Value {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let UpstreamMessage::Text(text) = message {
+                return serde_json::from_str(text.as_str()).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_for_any_other_host_is_misdirected() {
+        let rig = rig().await;
+        for host in [
+            "localhost",
+            &format!("localhost:{}", rig.port),
+            "127.0.0.1",
+            "127.0.0.1:1",
+        ] {
+            let reply = rig.send("GET", "/", &[("Host", host)], "").await;
+            assert_eq!(reply.status, 421, "{host}");
+        }
+        assert_eq!(rig.send("GET", "/", &[], "").await.status, 200);
+    }
+
+    #[tokio::test]
+    async fn a_write_or_an_upgrade_needs_the_exact_origin() {
+        let rig = rig().await;
+        let (cookie, csrf) = rig.login().await;
+        let body = r#"{"command":"list_projects","args":{}}"#;
+        let bad_origins = [
+            None,
+            Some("http://127.0.0.1:1".to_owned()),
+            Some("http://localhost".to_owned()),
+            Some(format!("{}/", rig.origin())),
+            Some("null".to_owned()),
+        ];
+        for origin in bad_origins {
+            let mut headers = vec![("Cookie", cookie.as_str()), (CSRF_HEADER, csrf.as_str())];
+            if let Some(origin) = origin.as_deref() {
+                headers.push(("Origin", origin));
+            }
+            assert_eq!(
+                rig.send("POST", "/_cairn/invoke", &headers, body)
+                    .await
+                    .status,
+                403
+            );
+            headers.extend([("Upgrade", "websocket"), ("Connection", "Upgrade")]);
+            assert_eq!(
+                rig.send("GET", "/_cairn/events", &headers, "").await.status,
+                403
+            );
+        }
+        assert!(rig.fake.invoked.lock().unwrap().is_empty());
+        assert_eq!(rig.post(&cookie, Some(&csrf), body).await.status, 200);
+        assert_eq!(
+            rig.send("OPTIONS", "/_cairn/invoke", &[], "").await.status,
+            405
+        );
+    }
+
+    #[tokio::test]
+    async fn invoke_needs_the_session_and_its_csrf_token() {
+        let rig = rig().await;
+        let (cookie, csrf) = rig.login().await;
+        let body = r#"{"command":"list_projects"}"#;
+        assert_eq!(rig.post("", Some(&csrf), body).await.status, 401);
+        assert_eq!(rig.post(&cookie, None, body).await.status, 403);
+        assert_eq!(rig.post(&cookie, Some("wrong"), body).await.status, 403);
+        assert!(rig.fake.invoked.lock().unwrap().is_empty());
+        let ok = rig.post(&cookie, Some(&csrf), body).await;
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.header("content-encoding"), Some("gzip"));
+        assert_eq!(ok.header("content-type"), Some("application/json"));
+        assert_eq!(ok.body, "[]");
+    }
+
+    #[tokio::test]
+    async fn a_socket_needs_the_csrf_token_in_its_subprotocol() {
+        let rig = rig().await;
+        let (cookie, csrf) = rig.login().await;
+        let origin = rig.origin();
+        let key = generate_key();
+        let base = [
+            ("Origin", origin.as_str()),
+            ("Cookie", cookie.as_str()),
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", key.as_str()),
+        ];
+        let wrong = format!("{SUBPROTOCOL}, csrf.nope");
+        let only_version = SUBPROTOCOL.to_owned();
+        let only_csrf = format!("csrf.{csrf}");
+        for protocols in [Some(wrong), Some(only_version), Some(only_csrf), None] {
+            let mut headers = base.to_vec();
+            if let Some(protocols) = protocols.as_deref() {
+                headers.push(("Sec-WebSocket-Protocol", protocols));
+            }
+            let reply = rig.send("GET", "/_cairn/events", &headers, "").await;
+            assert_eq!(reply.status, 403, "{protocols:?}");
+        }
+        assert!(rig.fake.resumes.lock().unwrap().is_empty());
+        let mut headers = base.to_vec();
+        headers.retain(|(name, _)| *name != "Cookie");
+        let reply = rig.send("GET", "/_cairn/events", &headers, "").await;
+        assert_eq!(reply.status, 401);
+    }
+
+    #[tokio::test]
+    async fn a_code_works_once_and_its_page_is_deleted_on_redemption() {
+        let rig = rig().await;
+        let page = rig.bridge.issue_open_file().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&page).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let code = rig.code_of(&page);
+        let target = format!("/_cairn/bootstrap?code={code}");
+        let first = rig.send("GET", &target, &[], "").await;
+        assert_eq!(first.status, 303);
+        assert_eq!(first.header("location"), Some("/"));
+        let cookie = first.header("set-cookie").unwrap();
+        assert!(
+            cookie.starts_with(&format!("cairn_gui_{}=", rig.port)),
+            "{cookie}"
+        );
+        for attribute in ["HttpOnly", "SameSite=Strict", "Path=/"] {
+            assert!(cookie.contains(attribute), "{cookie}");
+        }
+        assert!(!page.exists());
+        assert_eq!(rig.send("GET", &target, &[], "").await.status, 403);
+        assert_eq!(
+            rig.send("GET", "/_cairn/bootstrap", &[], "").await.status,
+            403
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_code_is_refused_and_its_page_swept() {
+        let rig = rig_with(None, Duration::from_millis(1)).await;
+        let page = rig.bridge.issue_open_file().unwrap();
+        let code = rig.code_of(&page);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let reply = rig
+            .send("GET", &format!("/_cairn/bootstrap?code={code}"), &[], "")
+            .await;
+        assert_eq!(reply.status, 403);
+        assert!(reply.header("set-cookie").is_none());
+        assert!(!page.exists());
+        let swept = rig.bridge.issue_open_file().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        rig.bridge.sweep();
+        assert!(!swept.exists());
+    }
+
+    #[tokio::test]
+    async fn the_launcher_argv_never_carries_the_code() {
+        let rig = rig().await;
+        let page = rig.bridge.issue_open_file().unwrap();
+        let code = rig.code_of(&page);
+        let url = url::Url::from_file_path(&page).unwrap().to_string();
+        let installed = |name: &str| name == "chromium";
+        let (program, args) =
+            super::super::open::launch_command(&url, rig.root.path(), &installed).unwrap();
+        for part in std::iter::once(&program).chain(&args) {
+            assert!(!part.contains(&code), "{part}");
+        }
+        assert!(args[0].starts_with("--app=file://"));
+        assert!(std::fs::read_to_string(&page).unwrap().contains(&code));
+    }
+
+    #[tokio::test]
+    async fn no_response_ever_carries_cors_headers() {
+        let rig = rig().await;
+        let (cookie, csrf) = rig.login().await;
+        let origin = rig.origin();
+        let body = r#"{"command":"list_projects"}"#;
+        let replies = [
+            rig.send("GET", "/", &[("Origin", "http://evil.example")], "")
+                .await,
+            rig.send(
+                "GET",
+                "/_cairn/session",
+                &[("Cookie", &cookie), ("Origin", "http://evil.example")],
+                "",
+            )
+            .await,
+            rig.send(
+                "OPTIONS",
+                "/_cairn/invoke",
+                &[
+                    ("Origin", "http://evil.example"),
+                    ("Access-Control-Request-Method", "POST"),
+                ],
+                "",
+            )
+            .await,
+            rig.send(
+                "POST",
+                "/_cairn/invoke",
+                &[("Origin", "http://evil.example")],
+                body,
+            )
+            .await,
+            rig.send("GET", "/", &[("Host", "evil.example")], "").await,
+            rig.post(&cookie, Some(&csrf), body).await,
+            rig.send(
+                "POST",
+                "/_cairn/invoke",
+                &[("Cookie", &cookie), ("Origin", &origin)],
+                body,
+            )
+            .await,
+        ];
+        for reply in replies {
+            assert!(
+                reply
+                    .headers
+                    .iter()
+                    .all(|(name, _)| !name.starts_with("access-control-")),
+                "{:?}",
+                reply.headers
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_names_the_floor_the_device_and_the_link_state() {
+        let rig = rig().await;
+        let (cookie, _) = rig.login().await;
+        let reply = rig
+            .send("GET", "/_cairn/session", &[("Cookie", &cookie)], "")
+            .await;
+        let session: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(session["mode"], "remoteGui");
+        assert_eq!(session["capabilities"]["planConfirm"], true);
+        assert_eq!(session["state"], "connected");
+        assert_eq!(session["device"]["enrollmentId"], "enrollment-1");
+        assert_eq!(session["device"]["keyBacking"], "private_file");
+        let commands = session["capabilities"]["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), REMOTE_CLIENT_COMMANDS.len());
+        assert!(commands.iter().any(|command| command == "list_projects"));
+        assert_eq!(
+            rig.send("GET", "/_cairn/session", &[], "").await.status,
+            401
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_outside_the_remote_floor_is_never_dialed() {
+        let rig = rig().await;
+        let (cookie, csrf) = rig.login().await;
+        for command in [
+            "add_remote_executor",
+            "remote_gui_provision_start",
+            "",
+            "LIST_PROJECTS",
+        ] {
+            let body = json!({"command": command, "args": {}}).to_string();
+            let reply = rig.post(&cookie, Some(&csrf), &body).await;
+            assert_eq!(reply.status, 403, "{command}");
+        }
+        assert_eq!(rig.post(&cookie, Some(&csrf), "not json").await.status, 400);
+        let huge = format!(
+            r#"{{"command":"list_projects","args":"{}"}}"#,
+            "x".repeat(MAX_BODY)
+        );
+        assert_eq!(rig.post(&cookie, Some(&csrf), &huge).await.status, 413);
+        assert!(rig.fake.invoked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_changed_device_key_reads_as_revoked_and_nothing_is_relayed() {
+        let rig = rig_with(Some(Arc::new(Dead)), CODE_TTL).await;
+        let (cookie, csrf) = rig.login().await;
+        let body = r#"{"command":"list_projects"}"#;
+        assert_eq!(rig.post(&cookie, Some(&csrf), body).await.status, 403);
+        let reply = rig
+            .send("GET", "/_cairn/session", &[("Cookie", &cookie)], "")
+            .await;
+        let session: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(session["state"], "revoked");
+        assert!(session["reason"].as_str().unwrap().contains("re-provision"));
+    }
+
+    #[tokio::test]
+    async fn the_bundle_is_served_with_its_cache_policy() {
+        let rig = rig().await;
+        let entry = rig.send("GET", "/", &[], "").await;
+        assert_eq!(entry.status, 200);
+        assert_eq!(entry.header("cache-control"), Some("no-cache"));
+        assert_eq!(entry.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(
+            entry.header("content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(entry.body, "<html>app</html>");
+        let fallback = rig.send("GET", "/issues/42", &[], "").await;
+        assert_eq!(fallback.body, "<html>app</html>");
+        assert_eq!(fallback.header("cache-control"), Some("no-cache"));
+        let script = rig.send("GET", "/assets/app.js", &[], "").await;
+        assert_eq!(
+            script.header("cache-control"),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(script.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(
+            script.header("content-type"),
+            Some("text/javascript; charset=utf-8")
+        );
+        let tag = script.header("etag").unwrap().to_owned();
+        let again = rig
+            .send("GET", "/assets/app.js", &[("If-None-Match", &tag)], "")
+            .await;
+        assert_eq!(again.status, 304);
+        assert_eq!(rig.send("GET", "/missing.png", &[], "").await.status, 404);
+        assert_eq!(
+            rig.send("GET", "/_cairn/nothing", &[], "").await.status,
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn the_browsers_resume_cursor_is_translated_to_the_sealed_one() {
+        let rig = rig().await;
+        let (cookie, csrf) = rig.login().await;
+        let hello = |cursor: &str, gap: bool| {
+            json!({"event": "low-data-v1", "payload": {"epoch": "upstream", "watermark": 0, "gap": gap, "changes": [], "cursor": cursor}}).to_string()
+        };
+        let batch = json!({"event": "db-change-batch", "payload": {"changes": [{"table": "issues"}], "watermark": null, "cursor": "sealed-2"}}).to_string();
+        {
+            let mut scripts = rig.fake.scripts.lock().unwrap();
+            scripts.push_back(vec![hello("sealed-1", true), batch]);
+            scripts.push_back(vec![hello("sealed-3", false)]);
+            scripts.push_back(vec![hello("sealed-4", false)]);
+        }
+
+        let mut first = rig.socket("", &cookie, &csrf).await;
+        let opening = frame(&mut first).await;
+        let epoch = opening["payload"]["epoch"].as_str().unwrap().to_owned();
+        assert_ne!(epoch, "upstream");
+        assert!(opening["payload"].get("cursor").is_none());
+        assert_eq!(opening["payload"]["gap"], true);
+        let opened = opening["payload"]["watermark"].as_u64().unwrap();
+        let later = frame(&mut first).await;
+        assert!(later["payload"].get("cursor").is_none());
+        let advanced = later["payload"]["watermark"].as_u64().unwrap();
+        assert!(advanced > opened);
+        drop(first);
+
+        let mut resumed = rig
+            .socket(
+                &format!("?profile=low-data-v1&epoch={epoch}&watermark={advanced}"),
+                &cookie,
+                &csrf,
+            )
+            .await;
+        let hello = frame(&mut resumed).await;
+        assert_eq!(hello["payload"]["gap"], false);
+        assert_eq!(hello["payload"]["epoch"], epoch);
+        assert!(hello["payload"]["watermark"].as_u64().unwrap() > advanced);
+        drop(resumed);
+
+        let mut lost = rig
+            .socket(&format!("?epoch={epoch}&watermark=99999"), &cookie, &csrf)
+            .await;
+        assert_eq!(frame(&mut lost).await["payload"]["gap"], true);
+        let mut foreign = rig
+            .socket("?epoch=another-process&watermark=1", &cookie, &csrf)
+            .await;
+        let _ = &mut foreign;
+
+        let resumes = rig.fake.resumes.lock().unwrap().clone();
+        assert_eq!(resumes[..3], [None, Some("sealed-2".to_owned()), None]);
+    }
+
+    #[tokio::test]
+    async fn only_a_well_formed_visibility_frame_reaches_the_runner() {
+        let rig = rig().await;
+        let (cookie, csrf) = rig.login().await;
+        let mut socket = rig.socket("", &cookie, &csrf).await;
+        for text in [
+            r#"{"revision":1,"sessionIds":["s1"],"terminalIds":[],"command":"extra"}"#.to_owned(),
+            r#"{"command":"list_projects"}"#.to_owned(),
+            "garbage".to_owned(),
+            json!({"revision": 2, "sessionIds": vec!["s"; MAX_VISIBLE_IDS + 1], "terminalIds": []})
+                .to_string(),
+        ] {
+            socket.send(UpstreamMessage::text(text)).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rig.fake.sent.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sent = rig.fake.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let only: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(
+            only,
+            json!({"revision": 1, "sessionIds": ["s1"], "terminalIds": []})
+        );
+    }
+}

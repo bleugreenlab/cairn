@@ -57,6 +57,8 @@ pub mod operator_floor;
 pub mod operator_stop;
 pub mod path_suffix;
 pub mod paths;
+#[cfg(feature = "pinned-tls")]
+pub mod pinned_tls;
 pub mod pipe_health;
 pub mod pq;
 pub mod process_identity;
@@ -64,6 +66,7 @@ pub mod protocol;
 pub mod query;
 pub mod read;
 pub mod references;
+pub mod remote_gui;
 pub mod requests;
 pub mod retired_home;
 pub mod run_admission;

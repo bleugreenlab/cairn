@@ -14,6 +14,7 @@ mod auth;
 mod bucket;
 mod cli;
 mod executor;
+mod gui;
 mod http_sink;
 mod invoke_client;
 mod shell;
@@ -358,6 +359,11 @@ enum Command {
         #[command(subcommand)]
         command: executor::ExecutorCommand,
     },
+    /// Install, enroll and open the Cairn GUI on an SSH-reachable device.
+    Gui {
+        #[command(subcommand)]
+        command: gui::GuiCommand,
+    },
     /// Sign provider subscriptions into the runner (works headless and over SSH).
     Auth {
         #[command(subcommand)]
@@ -494,6 +500,7 @@ async fn async_main() -> Result<()> {
             | Some(Command::Watch { .. })
             | Some(Command::Check { .. })
             | Some(Command::Executor { .. })
+            | Some(Command::Gui { .. })
             | Some(Command::Auth { .. })
             | Some(Command::Storage { .. })
             | Some(Command::Bucket { .. })
@@ -547,6 +554,9 @@ async fn async_main() -> Result<()> {
         Some(Command::Executor { command }) => {
             let ok = executor::run(command.clone()).await;
             std::process::exit(if ok { 0 } else { 1 });
+        }
+        Some(Command::Gui { command }) => {
+            std::process::exit(gui::run(command.clone()).await);
         }
         Some(Command::Auth { command }) => {
             std::process::exit(auth::run(command.clone()).await);
