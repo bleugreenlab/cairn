@@ -9335,7 +9335,7 @@ impl StatedBatchAdmission {
             classified: batch
                 .items
                 .iter()
-                .map(|item| CellCommandClass::classify(&item.classified_command()))
+                .map(|item| item.inferred_command_class())
                 .fold(CellCommandClass::Other, CellCommandClass::heavier),
             items: stated.iter().map(|(index, _)| *index).collect(),
         })

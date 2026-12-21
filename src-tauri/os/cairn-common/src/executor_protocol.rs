@@ -6302,70 +6302,257 @@ impl CellCommandClass {
     }
 
     pub fn classify(command: &str) -> Self {
-        use crate::shell_words::{command_for_classification, simple_commands, Piece};
-
-        let command = command_for_classification(command);
-        // Retain the legacy wrapper and Cargo recognizers, even when the shell
-        // reader cannot follow the line. New Cargo forms require a command.
-        let lower = command.to_ascii_lowercase();
-        let mut class = Self::Other;
-        for (candidate, patterns) in [
-            (
-                Self::ReleaseBuild,
-                &["publish-leg.ts build", "publish:leg build"][..],
-            ),
-            (Self::CargoClippy, &["cargo clippy", "check:rust"]),
-            (Self::CargoTest, &["cargo test", "test:rust"]),
-            (Self::CargoCheck, &["cargo check"]),
-            (Self::Vitest, &["vitest", "test:frontend"]),
-            (Self::Typecheck, &["tsc ", "typecheck"]),
-            (Self::Build, &["vite build", "bun run build"]),
-        ] {
-            if patterns.iter().any(|&pattern| lower.contains(pattern)) {
-                class = class.heavier(candidate);
-            }
-        }
-        for piece in simple_commands(&command).into_iter().flatten() {
-            if let Piece::Command(words) = piece {
-                class = class.heavier(Self::classify_cargo(&words));
-            }
-        }
-        class
+        Self::classify_shell(command, true)
     }
 
-    fn classify_cargo(words: &[crate::shell_words::Word]) -> Self {
-        let mut words = words
-            .iter()
-            .skip_while(|word| word.assignment || crate::shell_words::is_reserved_prefix(word));
-        if !words
-            .next()
-            .is_some_and(|word| word.literal && build_jobs::is_cargo(&word.text))
+    fn classify_shell(command: &str, unwrap_launcher: bool) -> Self {
+        use crate::shell_words::{commands_with_stdin, is_reserved_prefix};
+        commands_with_stdin(command)
+            .into_iter()
+            .flatten()
+            .map(|(words, stdin)| {
+                let words = words.iter().skip_while(|word| {
+                    word.assignment || (is_reserved_prefix(word) && word.text != "time")
+                });
+                Self::classify_invocation(
+                    words.map(|word| (word.text.as_str(), word.literal)),
+                    unwrap_launcher,
+                    stdin.as_deref(),
+                )
+            })
+            .fold(Self::Other, Self::heavier)
+    }
+
+    pub fn classify_direct(program: &str, args: &[String]) -> Self {
+        Self::classify_invocation(
+            std::iter::once((program, true)).chain(args.iter().map(|arg| (arg.as_str(), true))),
+            true,
+            None,
+        )
+    }
+
+    fn classify_invocation<'a>(
+        words: impl Iterator<Item = (&'a str, bool)>,
+        unwrap_launcher: bool,
+        stdin: Option<&str>,
+    ) -> Self {
+        fn basename(program: &str) -> &str {
+            program.rsplit(['/', '\\']).next().unwrap_or(program)
+        }
+
+        let mut words = words.peekable();
+        let name = loop {
+            let Some((program, true)) = words.next() else {
+                return Self::Other;
+            };
+            let name = basename(program).trim_end_matches(".exe");
+            let (flags, operands): (&[&str], &[&str]) = match name {
+                "env" => (
+                    &["-i", "--ignore-environment"],
+                    &["-u", "--unset", "-C", "--chdir"],
+                ),
+                "timeout" => (
+                    &["--foreground", "--preserve-status", "-v", "--verbose"],
+                    &["-s", "--signal", "-k", "--kill-after"],
+                ),
+                "nice" => (&[], &["-n", "--adjustment"]),
+                "nohup" => (&[], &[]),
+                "exec" => (&["-c", "-l"], &["-a"]),
+                "command" => (&["-p"], &[]),
+                "caffeinate" => (&["-d", "-i", "-m", "-s", "-u"], &["-t", "-w"]),
+                "stdbuf" => (&[], &["-i", "-o", "-e", "--input", "--output", "--error"]),
+                "time" => (
+                    &[
+                        "-p",
+                        "--portability",
+                        "-v",
+                        "--verbose",
+                        "-a",
+                        "--append",
+                        "-q",
+                        "--quiet",
+                    ],
+                    &["-f", "--format", "-o", "--output"],
+                ),
+                _ => break name,
+            };
+            if !Self::skip_wrapper_options(&mut words, flags, operands) {
+                return Self::Other;
+            }
+            if name == "env" {
+                while words
+                    .next_if(|(word, _)| word.contains('=') && !word.starts_with('-'))
+                    .is_some()
+                {}
+            } else if name == "timeout" && words.next().is_none() {
+                return Self::Other;
+            }
+        };
+
+        if name == "cargo" {
+            return Self::classify_cargo(words.map(|(word, literal)| literal.then_some(word)));
+        }
+        if matches!(name, "bash" | "sh" | "zsh") {
+            if !unwrap_launcher {
+                return Self::Other;
+            }
+            let mut stdin_requested = false;
+            while let Some((flag, literal)) = words.next() {
+                if flag == "--" && literal {
+                    if words.peek().is_some() && !stdin_requested {
+                        return Self::Other;
+                    }
+                    break;
+                }
+                if !literal || !flag.starts_with('-') || flag == "-" {
+                    if !stdin_requested {
+                        return Self::Other;
+                    }
+                    break;
+                }
+                if matches!(flag, "--rcfile" | "--init-file") {
+                    if words.next().is_none() {
+                        return Self::Other;
+                    }
+                    continue;
+                }
+                if let Some(cluster) = flag.strip_prefix('-').filter(|flag| !flag.starts_with('-'))
+                {
+                    if cluster.ends_with('c') {
+                        return words.next().map_or(Self::Other, |(script, _)| {
+                            Self::classify_shell(script, false)
+                        });
+                    }
+                    stdin_requested |= cluster.contains('s');
+                    if cluster.ends_with(['o', 'O']) && words.next().is_none() {
+                        return Self::Other;
+                    }
+                }
+            }
+            return stdin.map_or(Self::Other, |script| Self::classify_shell(script, false));
+        }
+
+        let package_runner = matches!(name, "bun" | "npm" | "pnpm" | "yarn");
+        let package_tool = package_runner || matches!(name, "bunx" | "npx");
+        let package_options = ["--cwd", "--prefix", "--dir", "-C", "--filter", "-F"];
+        if package_tool && !Self::skip_wrapper_options(&mut words, &["--silent"], &package_options)
         {
             return Self::Other;
         }
-        let mut subcommand = words.next();
-        if subcommand
-            .is_some_and(|word| word.literal && word.text.starts_with('+') && word.text.len() > 1)
+        let first = words
+            .next()
+            .and_then(|(word, literal)| literal.then_some(word));
+        if package_tool
+            && first == Some("run")
+            && !Self::skip_wrapper_options(&mut words, &["--silent"], &package_options)
         {
-            subcommand = words.next();
+            return Self::Other;
         }
-        match subcommand
-            .filter(|word| word.literal)
-            .map(|word| word.text.as_str())
-        {
-            Some("nextest") => Self::CargoTest,
+        let mut words = words.map(|(word, literal)| literal.then_some(word));
+        let (tool, arg, package_script) = if package_runner || matches!(name, "bunx" | "npx") {
+            let target = if first == Some("run") {
+                words.next().flatten()
+            } else {
+                first
+            };
+            let Some(target) = target else {
+                return Self::Other;
+            };
+            (
+                basename(target),
+                words.next().flatten(),
+                package_runner && target == basename(target),
+            )
+        } else {
+            (name, first, false)
+        };
+        match (tool, arg) {
+            ("publish-leg.ts" | "publish:leg", Some("build")) if package_runner => {
+                Self::ReleaseBuild
+            }
+            ("vitest", _) => Self::Vitest,
+            ("tsc", _) => Self::Typecheck,
+            ("vite", Some("build")) => Self::Build,
+            (tool, _)
+                if package_script
+                    && first == Some("run")
+                    && (tool == "build" || tool.starts_with("build:")) =>
+            {
+                Self::Build
+            }
+            (tool, _)
+                if package_script && (tool == "typecheck" || tool.starts_with("typecheck:")) =>
+            {
+                Self::Typecheck
+            }
+            ("check:rust", _) if package_script => Self::CargoClippy,
+            (tool, _)
+                if package_script && (tool == "test:rust" || tool.starts_with("test:rust:")) =>
+            {
+                Self::CargoTest
+            }
+            (tool, _)
+                if package_script
+                    && (tool == "test:frontend" || tool.starts_with("test:frontend:")) =>
+            {
+                Self::Vitest
+            }
+            _ => Self::Other,
+        }
+    }
+
+    fn skip_wrapper_options<'a>(
+        words: &mut std::iter::Peekable<impl Iterator<Item = (&'a str, bool)>>,
+        flags: &[&str],
+        operands: &[&str],
+    ) -> bool {
+        while let Some((option, true)) = words.peek().copied() {
+            if option == "-" || !option.starts_with('-') {
+                return true;
+            }
+            words.next();
+            if option == "--" {
+                return true;
+            }
+            if flags.contains(&option) {
+                continue;
+            }
+            if operands.contains(&option) {
+                if words.next().is_none() {
+                    return false;
+                }
+                continue;
+            }
+            if operands.iter().any(|operand| {
+                option.strip_prefix(operand).is_some_and(|value| {
+                    !value.is_empty() && (!operand.starts_with("--") || value.starts_with('='))
+                })
+            }) {
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
+    fn classify_cargo<'a>(mut words: impl Iterator<Item = Option<&'a str>>) -> Self {
+        let mut subcommand = words.next().flatten();
+        if subcommand.is_some_and(|word| word.starts_with('+') && word.len() > 1) {
+            subcommand = words.next().flatten();
+        }
+        match subcommand {
+            Some("check") => Self::CargoCheck,
+            Some("clippy") => Self::CargoClippy,
+            Some("test" | "nextest") => Self::CargoTest,
             Some(subcommand @ ("build" | "run" | "bench")) => {
-                let mut args = words
-                    .take_while(|word| !word.literal || word.text != "--")
-                    .peekable();
+                let mut args = words.take_while(|word| *word != Some("--")).peekable();
                 while let Some(arg) = args.next() {
-                    if arg.literal
-                        && (matches!(arg.text.as_str(), "--release" | "--profile=release")
-                            || (arg.text == "-r" && matches!(subcommand, "build" | "run"))
-                            || (arg.text == "--profile"
-                                && args
-                                    .peek()
-                                    .is_some_and(|word| word.literal && word.text == "release")))
+                    let Some(arg) = arg else {
+                        continue;
+                    };
+                    if matches!(arg, "--release" | "--profile=release")
+                        || (arg == "-r" && matches!(subcommand, "build" | "run"))
+                        || (arg == "--profile" && args.peek() == Some(&Some("release")))
                     {
                         return Self::ReleaseBuild;
                     }
@@ -12472,6 +12659,11 @@ pub struct LearnedResourceEstimate {
 /// on the wire. An older executor can refuse an interactive offer under its
 /// stricter local policy; the runner handles that existing refusal without
 /// treating the offer as a claim.
+///
+/// Command-class inference uses executable positions rather than text in shell
+/// data. Both peers use the existing command and admission fields unchanged.
+/// An older executor can still infer a heavier local reservation from data in
+/// a command; it does not misread the class, grant, or payload on the wire.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 214;
 
 #[cfg(test)]
@@ -33120,11 +33312,9 @@ pub struct ProcessBatchItem {
     pub stop_grace_ms: Option<u64>,
 }
 
-/// The text a directly executed command is classified from: its program and
-/// arguments, less the code body of an inline interpreter (`bun -e <code>`,
-/// `python3 -c <code>`, `matlab -batch <code>`). A body is code, not a command
-/// line, so a word inside it (`# cargo test`) names no class (cairn/8888); a
-/// caller whose code compiles states that with [`StatedAdmission::class`].
+/// A direct command's profile text: its program and arguments, excluding
+/// inline interpreter source. Admission class is inferred from argv, not
+/// from this rendering.
 pub fn direct_command_text(program: &str, args: &[String]) -> String {
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let body_flag = match name {
@@ -33144,8 +33334,8 @@ pub fn direct_command_text(program: &str, args: &[String]) -> String {
 }
 
 impl ProcessBatchItem {
-    /// The text this item's class is judged from: a shell item's command
-    /// line, or a direct item's [`direct_command_text`].
+    /// The item's profile text: a shell command line or direct argv rendered
+    /// with [`direct_command_text`].
     pub fn classified_command(&self) -> String {
         match self.execution {
             ProcessBatchExecution::Direct => direct_command_text(&self.program, &self.args),
@@ -33156,10 +33346,19 @@ impl ProcessBatchItem {
         }
     }
 
+    pub fn inferred_command_class(&self) -> CellCommandClass {
+        match self.execution {
+            ProcessBatchExecution::Direct => {
+                CellCommandClass::classify_direct(&self.program, &self.args)
+            }
+            _ => CellCommandClass::classify(&self.classified_command()),
+        }
+    }
+
     /// This item's class: what its command classifies as, raised to what its
     /// caller stated ([`CellCommandClass::heavier`]).
     pub fn command_class(&self) -> CellCommandClass {
-        let classified = CellCommandClass::classify(&self.classified_command());
+        let classified = self.inferred_command_class();
         match self.stated_admission.and_then(|stated| stated.class) {
             Some(stated) => classified.heavier(stated),
             None => classified,
@@ -43410,6 +43609,95 @@ mod stated_admission_tests {
     }
 
     #[test]
+    fn command_class_ignores_data_but_reads_the_next_invocation() {
+        use CellCommandClass::*;
+        let body = "\"cargo check\"\n\"cargo test\"\n\"cargo clippy\"\n\"vitest\"\n\"tsc \"\n\"vite build\"\ncargo clippy";
+        for (command, delimiter) in [
+            ("uv run python - <<'PY'", "PY"),
+            ("python3 - <<EOF", "EOF"),
+            ("cat <<'EOF'", "EOF"),
+            ("node <<\"JS\"", "JS"),
+        ] {
+            let script = format!("{command}\n{body}\n{delimiter}");
+            assert_eq!(CellCommandClass::classify(&script), Other, "{script}");
+            assert_eq!(
+                CellCommandClass::classify(&format!("{script}\ncargo check")),
+                CargoCheck,
+                "{script}"
+            );
+        }
+        for (command, expected) in [
+            ("cat <<-EOF\n\tcargo clippy\n\tEOF\ncargo check", CargoCheck),
+            (
+                "bash -eu <<'SH'\ncd src-tauri\ncargo test -p cairn-common\nSH",
+                CargoTest,
+            ),
+            (
+                "timeout 900 env FOO=1 /bin/sh <<-SH\n\tcargo check\n\tSH",
+                CargoCheck,
+            ),
+            ("bash -c 'true' <<SH\ncargo clippy\nSH", Other),
+            ("bash filename <<SH\ncargo clippy\nSH", Other),
+            ("bash 3<<SH\ncargo clippy\nSH", Other),
+            ("bash <<A <<B\ncargo clippy\nA\ncargo check\nB", CargoCheck),
+            (
+                "cat <<A <<'B' # comment\ncargo test\nA\ncargo clippy\nB",
+                Other,
+            ),
+            ("cat <<EOF\ncargo test", Other),
+            ("echo \"cargo test\"", Other),
+            ("printf '%s' 'cargo check'", Other),
+            ("python3 -c 'print(\"cargo clippy\")'", Other),
+            ("# cargo test", Other),
+            ("echo word#value; cargo check # cargo clippy", CargoCheck),
+            ("cd src-tauri && cargo test --lib", CargoTest),
+            ("set -eu\ncargo test", CargoTest),
+            ("env FOO=1 cargo clippy", CargoClippy),
+            (
+                "cd src-tauri && timeout 3000 cargo test -p cairn-core",
+                CargoTest,
+            ),
+            (
+                "timeout --foreground -s TERM -k 10s 900 bun run test:rust",
+                CargoTest,
+            ),
+            ("timeout 900 echo cargo test", Other),
+            ("bun run --cwd src-tauri test:rust", CargoTest),
+            ("bun run build:rust:all", Build),
+            ("bun run typecheck:web", Typecheck),
+            ("nice -n 10 cargo clippy", CargoClippy),
+            ("caffeinate -i nohup stdbuf -oL cargo test", CargoTest),
+            ("/usr/bin/time -f 'cargo clippy' cargo check", CargoCheck),
+            ("command -v cargo test", Other),
+            ("exec -a cargo echo cargo test", Other),
+            ("bash -ec 'cargo check'", CargoCheck),
+            ("bash -euo pipefail -c 'cargo test'", CargoTest),
+            ("bash -lc \"cd $DIR && cargo test\"", CargoTest),
+            ("sh -e -c 'cargo check'", CargoCheck),
+            ("true; bash -c 'cargo check'", CargoCheck),
+            ("bash -c 'echo \"cargo clippy\"'", Other),
+            ("bun ./node_modules/.bin/vitest", Vitest),
+            ("bun ./node_modules/.bin/tsc --noEmit", Typecheck),
+            ("bun ./node_modules/.bin/vite build", Build),
+            ("bun run scripts/publish-leg.ts build", ReleaseBuild),
+        ] {
+            assert_eq!(CellCommandClass::classify(command), expected, "{command}");
+        }
+
+        assert_eq!(
+            CellCommandClass::classify_direct(
+                "python3",
+                &["-c".into(), "pass; cargo clippy".into()]
+            ),
+            Other
+        );
+        assert_eq!(
+            CellCommandClass::classify_direct("bash", &["-c".into(), "true; cargo test".into()]),
+            CargoTest
+        );
+    }
+
+    #[test]
     fn cargo_compile_admission_uses_each_invocations_own_arguments() {
         use CellCommandClass::*;
         for subcommand in ["build", "run", "bench"] {
@@ -43450,7 +43738,7 @@ mod stated_admission_tests {
             ("printf '%s' cargo build --release", Other),
             ("'FOO=1' cargo build --release", Other),
             ("A=(foo) && cargo build --release", Other),
-            ("A=(foo) && cargo test", CargoTest),
+            ("A=(foo) && cargo test", Other),
             ("cargo check", CargoCheck),
             ("cargo test", CargoTest),
             ("cargo clippy", CargoClippy),

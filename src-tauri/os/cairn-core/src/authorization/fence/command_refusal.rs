@@ -1,10 +1,10 @@
 use cairn_common::shell_words::{
-    command_for_classification, is_reserved_prefix, simple_commands, Piece, Word,
+    command_for_classification, is_reserved_prefix, strict_simple_commands, Piece, Word,
 };
 
 pub(crate) fn denied_command_refusal(command: &str) -> Option<String> {
     let mut subshell_left_worktree: Vec<bool> = Vec::new();
-    for piece in simple_commands(&command_for_classification(command))? {
+    for piece in strict_simple_commands(&command_for_classification(command))? {
         match piece {
             Piece::Open => subshell_left_worktree.push(false),
             Piece::Close => {

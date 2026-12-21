@@ -758,30 +758,17 @@ pub fn build_slot_command_parts(
         .map(|(header, _)| header.as_str())
         .collect::<Vec<_>>()
         .join(" && ");
-    use cairn_common::executor_protocol::{direct_command_text, CellCommandClass};
-    // Inline code is classified by its program alone: its body is code, not
-    // a command line, so text inside it never names a class. A caller whose
-    // code compiles says so with `admission.class`, which only raises.
-    let executable_command = resolved
+    use cairn_common::executor_protocol::CellCommandClass;
+    let classified = resolved
         .iter()
         .filter_map(|(_, spec)| match spec {
-            Ok(RunSpec::Shell { command, .. }) => Some(command.clone()),
-            Ok(RunSpec::Script { program, args, .. }) => Some(direct_command_text(program, args)),
-            Ok(
-                RunSpec::McpCall(_)
-                | RunSpec::ResponseCall { .. }
-                | RunSpec::ModelDoor { .. }
-                | RunSpec::ReplSend { .. },
-            )
-            | Err(_) => None,
+            Ok(RunSpec::Shell { command, .. }) => Some(CellCommandClass::classify(command)),
+            Ok(RunSpec::Script { program, args, .. }) => {
+                Some(CellCommandClass::classify_direct(program, args))
+            }
+            _ => None,
         })
-        .collect::<Vec<_>>()
-        .join(" && ");
-    let classified = CellCommandClass::classify(if executable_command.is_empty() {
-        &display_command
-    } else {
-        &executable_command
-    });
+        .fold(CellCommandClass::Other, CellCommandClass::heavier);
     let command_class = resolved
         .iter()
         .filter_map(|(_, spec)| match spec {

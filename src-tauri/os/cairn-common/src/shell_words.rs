@@ -84,7 +84,7 @@ const LAUNCHERS: &[&str] = &["bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/bin/
 /// exemption must never match text the launcher does not receive. One level
 /// only: a launcher inside the inner command is not read through.
 pub fn launcher_inner(command: &str) -> Option<String> {
-    let mut pieces = simple_commands(command)?;
+    let mut pieces = strict_simple_commands(command)?;
     let [Piece::Command(words)] = pieces.as_mut_slice() else {
         return None;
     };
@@ -249,25 +249,67 @@ type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 /// ordinary words.
 ///
 /// Returns `None` for any construct whose effect cannot be read from the text:
-/// process substitution, a heredoc, a parenthesis that does not open a
+/// process substitution, a parenthesis that does not open a
 /// command (an array, a function definition, a `case` pattern), or unbalanced
 /// quoting, substitution, or parentheses.
 pub fn simple_commands(command: &str) -> Option<Vec<Piece>> {
-    Some(
-        command_line(command)?
-            .into_iter()
-            .filter_map(|element| match element {
-                Element::Piece(piece) => Some(piece),
-                Element::Operator(_) => None,
-            })
-            .collect(),
-    )
+    Some(command_pieces(
+        read_command_line(command, Heredocs::Skip)?.elements,
+    ))
+}
+
+pub fn strict_simple_commands(command: &str) -> Option<Vec<Piece>> {
+    Some(command_pieces(command_line(command)?))
+}
+
+fn command_pieces(elements: Vec<Element>) -> Vec<Piece> {
+    elements
+        .into_iter()
+        .filter_map(|element| match element {
+            Element::Piece(piece) => Some(piece),
+            Element::Operator(_) => None,
+        })
+        .collect()
 }
 
 /// [`simple_commands`] with the control operators between them kept, for a
 /// reader that must know how the commands are joined: whether a stage is piped,
 /// chained on success, or merely sequenced.
 pub fn command_line(command: &str) -> Option<Vec<Element>> {
+    Some(read_command_line(command, Heredocs::Reject)?.elements)
+}
+
+pub(crate) fn commands_with_stdin(command: &str) -> Option<Vec<(Vec<Word>, Option<String>)>> {
+    let CommandLine {
+        elements,
+        mut stdin,
+    } = read_command_line(command, Heredocs::Capture)?;
+    Some(
+        elements
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, element)| match element {
+                Element::Piece(Piece::Command(words)) => Some((words, stdin.remove(&index))),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+struct CommandLine {
+    elements: Vec<Element>,
+    stdin: std::collections::HashMap<usize, String>,
+}
+
+enum Heredocs {
+    Reject,
+    Skip,
+    Capture,
+}
+
+fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLine> {
+    let mut stdin = std::collections::HashMap::new();
+    let mut heredocs = Vec::new();
     let mut pieces = Vec::new();
     let mut words: Vec<Word> = Vec::new();
     let mut word: Option<Word> = None;
@@ -312,7 +354,24 @@ pub fn command_line(command: &str) -> Option<Vec<Element>> {
                 substitution(&mut chars, word_at(&mut word))?;
             }
             '<' | '>' if chars.peek() == Some(&'(') => return None,
-            '<' if chars.peek() == Some(&'<') => return None,
+            '<' if chars.peek() == Some(&'<') => {
+                if matches!(heredoc_mode, Heredocs::Reject) {
+                    return None;
+                }
+                let mut reads_stdin = true;
+                if word.as_ref().is_some_and(|word| {
+                    word.plain && word.text.bytes().all(|byte| byte.is_ascii_digit())
+                }) {
+                    reads_stdin = word.take()?.text.bytes().all(|byte| byte == b'0');
+                }
+                end_word(&mut words, &mut word);
+                chars.next();
+                heredocs.push((
+                    read_heredoc(&mut chars)?,
+                    (reads_stdin && matches!(heredoc_mode, Heredocs::Capture))
+                        .then_some(pieces.len()),
+                ));
+            }
             '#' if word.is_none() => {
                 while chars.peek().is_some_and(|&next| next != '\n') {
                     chars.next();
@@ -363,6 +422,14 @@ pub fn command_line(command: &str) -> Option<Vec<Element>> {
                     _ => Operator::Sequence,
                 };
                 pieces.push(Element::Operator(operator));
+                if c == '\n' {
+                    for (heredoc, index) in heredocs.drain(..) {
+                        let body = heredoc.read_body(&mut chars, index.is_some())?;
+                        if let Some(index) = index {
+                            stdin.insert(index, body);
+                        }
+                    }
+                }
             }
             c if c.is_whitespace() => end_word(&mut words, &mut word),
             c => {
@@ -383,7 +450,103 @@ pub fn command_line(command: &str) -> Option<Vec<Element>> {
     }
     end_word(&mut words, &mut word);
     end_command(&mut pieces, &mut words);
-    (depth == 0).then_some(pieces)
+    (depth == 0 && heredocs.is_empty()).then_some(CommandLine {
+        elements: pieces,
+        stdin,
+    })
+}
+
+struct Heredoc {
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
+}
+
+impl Heredoc {
+    fn read_body(self, chars: &mut Chars<'_>, capture: bool) -> Option<String> {
+        let mut body = String::new();
+        let mut line = String::new();
+        loop {
+            match chars.next() {
+                Some('\\') if !self.quoted => match chars.peek() {
+                    Some('\n') => {
+                        chars.next();
+                    }
+                    Some('\\') => {
+                        line.push('\\');
+                        line.push(chars.next()?);
+                    }
+                    _ => line.push('\\'),
+                },
+                end @ (Some('\n') | None) => {
+                    let candidate = if self.strip_tabs {
+                        line.trim_start_matches('\t')
+                    } else {
+                        &line
+                    };
+                    if candidate == self.delimiter {
+                        return Some(body);
+                    }
+                    end?;
+                    if capture {
+                        body.push_str(candidate);
+                        body.push('\n');
+                    }
+                    line.clear();
+                }
+                Some(ch) => line.push(ch),
+            }
+        }
+    }
+}
+
+fn read_heredoc(chars: &mut Chars<'_>) -> Option<Heredoc> {
+    let strip_tabs = chars.next_if_eq(&'-').is_some();
+    while chars.next_if(|ch| matches!(ch, ' ' | '\t')).is_some() {}
+    if matches!(chars.peek(), None | Some('#' | '<')) {
+        return None;
+    }
+    let mut delimiter = String::new();
+    let mut quoted = false;
+    while let Some(ch) = chars.next_if(|ch| {
+        !matches!(
+            ch,
+            ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+        )
+    }) {
+        match ch {
+            '\\' => {
+                let escaped = chars.next()?;
+                if escaped != '\n' {
+                    quoted = true;
+                    delimiter.push(escaped);
+                }
+            }
+            quote @ ('\'' | '"') => {
+                quoted = true;
+                loop {
+                    match chars.next()? {
+                        ch if ch == quote => break,
+                        '\\' if quote == '"' => match chars.next()? {
+                            '\n' => {}
+                            ch @ ('"' | '\\' | '$' | '`') => delimiter.push(ch),
+                            ch => {
+                                delimiter.push('\\');
+                                delimiter.push(ch);
+                            }
+                        },
+                        ch => delimiter.push(ch),
+                    }
+                }
+            }
+            ch => delimiter.push(ch),
+        }
+    }
+    (quoted || !delimiter.is_empty()).then_some(Heredoc {
+        delimiter,
+        strip_tabs,
+        quoted,
+    })
 }
 
 /// Read the rest of a double-quoted span whose opening `"` was just read.

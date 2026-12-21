@@ -7595,7 +7595,7 @@ fn a_run_batch_hands_the_catalog_its_cargo_item_and_keeps_its_label_for_display(
             "Warm up".to_string(),
             Ok(RunSpec::Shell {
                 admission: None,
-                command: "echo warm".into(),
+                command: "cat <<'EOF'\ncargo clippy\nEOF".into(),
                 timeout: None,
                 args: Vec::new(),
             }),
