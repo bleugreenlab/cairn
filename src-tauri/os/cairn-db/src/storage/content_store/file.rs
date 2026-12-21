@@ -367,7 +367,9 @@ mod tests {
         assert!(matches!(first, Supplied::Cloned | Supplied::Copied));
         assert_eq!(size, bytes.len() as u64);
         assert_eq!(target.get(&hash).await.unwrap(), Some(bytes.clone()));
-        let staged = std::fs::read_dir(target.root().join(TMP_DIR)).unwrap().count();
+        let staged = std::fs::read_dir(target.root().join(TMP_DIR))
+            .unwrap()
+            .count();
         assert_eq!(staged, 0, "nothing is left in tmp");
 
         assert_eq!(
