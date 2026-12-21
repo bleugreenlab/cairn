@@ -296,6 +296,23 @@ mod cli_parse_tests {
     }
 
     #[test]
+    fn teardown_commands_take_no_flags_and_name_the_desktop_link() {
+        use cairn_common::workspace_teardown::TeardownMode;
+        assert!(Args::try_parse_from(["cairn", "reset", "--yes"]).is_err());
+        assert!(Args::try_parse_from(["cairn", "uninstall", "--yes"]).is_err());
+        assert!(matches!(
+            Args::try_parse_from(["cairn", "reset"]).unwrap().command,
+            Some(Command::Reset)
+        ));
+        let link = teardown_link(TeardownMode::FullUninstall);
+        assert!(
+            link == "cairn://workspace-teardown?mode=uninstall"
+                || link == "cairn-dev://workspace-teardown?mode=uninstall"
+        );
+        assert!(teardown_link(TeardownMode::ResetToBlankSlate).ends_with("?mode=reset"));
+    }
+
+    #[test]
     fn auth_login_rejects_unknown_or_missing_provider() {
         assert!(Args::try_parse_from(["cairn", "auth", "login"]).is_err());
         assert!(Args::try_parse_from(["cairn", "auth", "login", "gemini"]).is_err());
@@ -379,6 +396,41 @@ enum Command {
         #[arg(long)]
         since: Option<i64>,
     },
+    /// Open the Cairn app to reset this workspace to a blank slate. Nothing
+    /// changes until you confirm with Touch ID in the app.
+    Reset,
+    /// Open the Cairn app to uninstall Cairn from this Mac. Nothing changes
+    /// until you confirm with Touch ID in the app.
+    Uninstall,
+}
+
+fn teardown_link(mode: cairn_common::workspace_teardown::TeardownMode) -> String {
+    let scheme = if cairn_common::paths::is_dev() {
+        "cairn-dev"
+    } else {
+        "cairn"
+    };
+    format!("{scheme}://workspace-teardown?mode={}", mode.link_value())
+}
+
+fn open_teardown(mode: cairn_common::workspace_teardown::TeardownMode) -> i32 {
+    if !cfg!(target_os = "macos") {
+        eprintln!("Resetting or uninstalling Cairn is available only from the macOS desktop app.");
+        return 1;
+    }
+    match cairn_common::spawn::command("/usr/bin/open")
+        .arg(teardown_link(mode))
+        .status()
+    {
+        Ok(status) if status.success() => {
+            println!("Continue in the Cairn app; nothing has been changed.");
+            0
+        }
+        _ => {
+            eprintln!("Could not open the Cairn app; nothing has been changed.");
+            1
+        }
+    }
 }
 
 #[derive(clap::Subcommand)]
@@ -512,6 +564,12 @@ async fn async_main() -> Result<()> {
             let ok = run_cli_watch(issue_uri.clone(), *since).await;
             std::process::exit(if ok { 0 } else { 1 });
         }
+        Some(Command::Reset) => std::process::exit(open_teardown(
+            cairn_common::workspace_teardown::TeardownMode::ResetToBlankSlate,
+        )),
+        Some(Command::Uninstall) => std::process::exit(open_teardown(
+            cairn_common::workspace_teardown::TeardownMode::FullUninstall,
+        )),
         Some(Command::Mcp) => {}
         None => {
             if std::io::stdin().is_terminal() {

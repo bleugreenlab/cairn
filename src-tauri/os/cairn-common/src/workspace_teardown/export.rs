@@ -11,7 +11,25 @@ pub struct ExportSpec {
     pub json_markdown: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum SecretLocator {
+    ProviderAccount { label: String },
+    OperatorSecret,
+    SecretStoreSlot { slot: String },
+    StoredAccountToken,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(
+    tag = "code",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ExportError {
     #[error("select at least one export format")]
     NoFormats,
@@ -26,13 +44,19 @@ pub enum ExportError {
     #[error("a database schema has no reviewed export projection")]
     UnsupportedSchema,
     #[error("workspace data could not be safely scrubbed")]
-    Scrub,
+    Scrub { locator: Option<SecretLocator> },
     #[error("export artifacts could not be written")]
     Write,
     #[error("export artifacts could not be verified")]
     Verify,
     #[error("export artifacts could not be published")]
     Publish,
+}
+
+impl ExportError {
+    pub const fn scrub() -> Self {
+        Self::Scrub { locator: None }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

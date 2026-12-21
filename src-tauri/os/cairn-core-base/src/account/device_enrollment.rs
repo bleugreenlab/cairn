@@ -977,6 +977,59 @@ mod tests {
             .is_none());
     }
 
+    #[tokio::test]
+    async fn revoking_every_remote_client_cuts_each_credential_and_drops_unspent_grants() {
+        let db = db().await;
+        let runner = "runner";
+        let now = chrono::Utc::now().timestamp();
+        for (grant, name) in [
+            ("listed", "laptop"),
+            ("extra", "tablet"),
+            ("pending", "phone"),
+        ] {
+            db.execute(
+                "INSERT INTO executor_enrollment_grants
+                 (token_hash, device_kind, runner_device_id, expires_at, created_at,
+                  enrolling_principal, remote_display_name)
+                 VALUES (?1, 'remote_client', ?2, ?3, ?4, 'owner', ?5)",
+                params![hash(grant), runner, now + 60, now, name],
+            )
+            .await
+            .unwrap();
+        }
+        let (listed, listed_credential) = redeem(&db, runner, "listed", b"key one").await.unwrap();
+        let (extra, extra_credential) = redeem(&db, runner, "extra", b"key two").await.unwrap();
+        let mut unrevoked: Vec<_> = remote_client::unrevoked(&db, runner)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        unrevoked.sort();
+        let mut expected = vec![listed.clone(), extra.clone()];
+        expected.sort();
+        assert_eq!(unrevoked, expected);
+
+        let mut revoked = remote_client::revoke_all(&db, runner).await.unwrap();
+        revoked.sort();
+        assert_eq!(revoked, expected);
+        for credential in [&listed_credential, &extra_credential] {
+            assert!(remote_client::current(&db, runner, credential)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert!(!grant_is_unspent(&db, "pending").await);
+        assert!(remote_client::unrevoked(&db, runner)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(remote_client::revoke_all(&db, runner)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     async fn redeem(
         db: &LocalDb,
         runner: &str,

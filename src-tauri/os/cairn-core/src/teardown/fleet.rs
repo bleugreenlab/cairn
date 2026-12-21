@@ -1,4 +1,6 @@
 use cairn_common::executor_protocol::{MachineRole, RemotePlatform};
+use cairn_common::workspace_teardown::RemoteExecutorSummary;
+pub use cairn_common::workspace_teardown::{FleetTeardownIssue, FleetTeardownIssueKind};
 pub use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +12,21 @@ pub struct RemoteExecutorTarget {
     pub platform: RemotePlatform,
     pub role: MachineRole,
     pub online: bool,
+}
+
+impl RemoteExecutorTarget {
+    pub fn summary(&self) -> RemoteExecutorSummary {
+        RemoteExecutorSummary {
+            executor_id: self.executor_id.clone(),
+            name: self.name.clone(),
+            platform: serde_json::to_value(self.platform)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            role: self.role.as_str().to_owned(),
+            online: self.online,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,47 +61,6 @@ pub struct RemoteExecutorTeardown {
     pub target: RemoteExecutorTarget,
     pub status: RemoteExecutorTeardownStatus,
     pub left_on_host: crate::fleet::management::LeftOnHost,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FleetTeardownIssueKind {
-    ConfirmedRemoteSetMismatch,
-    RemoteEnrollmentInProgress,
-    ConfigurationFailed,
-    UnsafeLocalRoot,
-    LocalStopUnproven,
-    ExecutionStopFailed,
-    ResidentStopFailed,
-    LeaseReleaseFailed,
-    RevocationFailed,
-    ListenerStopFailed,
-    DeliveryUnobserved,
-}
-
-impl FleetTeardownIssueKind {
-    pub const fn blocks_deletion(&self) -> bool {
-        match self {
-            Self::ConfirmedRemoteSetMismatch
-            | Self::RemoteEnrollmentInProgress
-            | Self::ConfigurationFailed
-            | Self::UnsafeLocalRoot
-            | Self::LocalStopUnproven
-            | Self::ExecutionStopFailed
-            | Self::ResidentStopFailed
-            | Self::LeaseReleaseFailed
-            | Self::RevocationFailed
-            | Self::ListenerStopFailed => true,
-            Self::DeliveryUnobserved => false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FleetTeardownIssue {
-    pub kind: FleetTeardownIssueKind,
-    pub executor_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -189,6 +189,11 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
         Err(ExportError::NoFormats)
     );
 
+    let gui_identity = "sentinel remote gui identity key 4Fz9";
+    let gui_tls = state.path().join("external-gui-tls");
+    fs::create_dir_all(&gui_tls).unwrap();
+    fs::write(gui_tls.join("identity-1.pem"), gui_identity).unwrap();
+
     for (index, (sqlite, json_markdown)) in [(true, false), (false, true), (true, true)]
         .into_iter()
         .enumerate()
@@ -200,7 +205,9 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
         };
         spec.destination = preflight_workspace_export(&orch, &spec, &[]).await.unwrap();
         assert!(!spec.destination.exists());
-        let report = export_workspace_data(&orch, &spec, &[]).await.unwrap();
+        let report = export_workspace_data(&orch, &spec, &[], &NoExportProgress)
+            .await
+            .unwrap();
         assert_eq!(report.canonical_folder, spec.destination);
         for path in artifact_files(&spec.destination) {
             let bytes = fs::read(&path).unwrap();
@@ -213,6 +220,8 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
                 account_jwt,
                 "abc123def",
                 "x-access-token",
+                gui_identity,
+                "external-gui-tls",
             ] {
                 assert!(!bytes
                     .windows(forbidden.len())
@@ -374,7 +383,7 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
             json_markdown: true,
         };
         assert_eq!(
-            export_workspace_data(&orch, &spec, &[]).await,
+            export_workspace_data(&orch, &spec, &[], &NoExportProgress).await,
             Err(ExportError::UnsupportedSchema),
             "{case}"
         );
@@ -423,10 +432,18 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
         json_markdown: true,
     };
     assert_eq!(
-        export_workspace_data(&orch, &spec, &[]).await,
-        Err(ExportError::Scrub)
+        export_workspace_data(&orch, &spec, &[], &NoExportProgress).await,
+        Err(ExportError::Scrub {
+            locator: Some(
+                cairn_common::workspace_teardown::SecretLocator::ProviderAccount {
+                    label: "Short custom key".into()
+                }
+            )
+        })
     );
     assert!(!spec.destination.exists());
+    assert!(collect_teardown_scrub(&orch, true).await.is_err());
+    assert!(collect_teardown_scrub(&orch, false).await.is_ok());
 }
 
 async fn seed_public_proof_history(db: &LocalDb) {

@@ -864,6 +864,7 @@ impl OrchestratorBuilder {
                 cairn_core_base::git::overlay::ProjectOverlayRegistry::default(),
             ),
             park_slots: Arc::new(crate::orchestrator::lifecycle::ParkSlots::default()),
+            quiesce: Arc::default(),
             turn_end_tails: Arc::default(),
             permission_waiters: Arc::default(),
             steerable_calls: Arc::default(),
@@ -1640,6 +1641,7 @@ pub struct Orchestrator {
     /// several of its calls at once is interrupted once, after the last of them
     /// has had its handoff grace. Shared across clones behind the `Arc`.
     pub(crate) park_slots: Arc<crate::orchestrator::lifecycle::ParkSlots>,
+    pub quiesce: Arc<crate::teardown::QuiesceGate>,
     /// The per-job lanes that run turn-end tails off the provider readers.
     pub(crate) turn_end_tails: Arc<crate::orchestrator::lifecycle::TurnEndTails>,
     pub(crate) permission_waiters: Arc<crate::authorization::permission::PermissionWaiters>,
@@ -3855,6 +3857,9 @@ impl Orchestrator {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
+                let Some(_pass) = orch.quiesce.admit() else {
+                    continue;
+                };
                 crate::scratch::residences::maintain(&orch).await;
             }
         });
@@ -3911,6 +3916,9 @@ impl Orchestrator {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
+                let Some(_pass) = orch.quiesce.admit() else {
+                    continue;
+                };
                 orch.run_archival_maintenance().await;
             }
         });
@@ -3935,6 +3943,9 @@ impl Orchestrator {
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
+                    let Some(_pass) = orch.quiesce.admit() else {
+                        continue;
+                    };
                     orch.run_archive_offload().await;
                 }
             });
@@ -3968,6 +3979,9 @@ impl Orchestrator {
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
+                    let Some(_pass) = orch.quiesce.admit() else {
+                        continue;
+                    };
                     orch.run_history_pack().await;
                 }
             });
@@ -3993,15 +4007,21 @@ impl Orchestrator {
                 );
                 self.db.mark_archive_drain_spawned();
                 let db = self.db.local.clone();
+                let gate = self.quiesce.clone();
                 cairn_common::task::spawn(async move {
                     tokio::time::sleep(MIGRATE_FIRST_PASS_DELAY).await;
                     loop {
+                        let Some(pass) = gate.admit() else {
+                            tokio::time::sleep(MIGRATE_INTERVAL).await;
+                            continue;
+                        };
                         let report = cairn_core_base::archival::remote_migration::run_migration_pass(
                             &db,
                             &archive,
                             cairn_core_base::archival::remote_migration::MigrateBudget::PRODUCTION,
                         )
                         .await;
+                        drop(pass);
                         if report.halted.is_some()
                             || !report.failed.is_empty()
                             || !report.corrupt.is_empty()

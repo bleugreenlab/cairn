@@ -26,16 +26,27 @@ pub async fn preflight_workspace_export(
     destination::preflight(orch, &spec.destination, teardown_roots).await
 }
 
+pub trait ExportProgress: Sync {
+    fn captured(&self, databases: u64);
+}
+
+pub struct NoExportProgress;
+
+impl ExportProgress for NoExportProgress {
+    fn captured(&self, _databases: u64) {}
+}
+
 pub async fn export_workspace_data(
     orch: &Orchestrator,
     spec: &ExportSpec,
     teardown_roots: &[PathBuf],
+    progress: &dyn ExportProgress,
 ) -> Result<ExportReport, ExportError> {
     let canonical = preflight_workspace_export(orch, spec, teardown_roots).await?;
     if canonical != spec.destination {
         return Err(ExportError::DestinationChanged);
     }
-    let mut seed = live_secrets::collect(orch).await?;
+    let mut seed = live_secrets::collect(orch, scrub::ExportScrubSeed::default()).await?;
     let staging = Staging::new(orch, &canonical, teardown_roots).await?;
     let raw = staging.intermediate().join("raw");
     create_directory(raw.clone()).await?;
@@ -43,6 +54,7 @@ pub async fn export_workspace_data(
     sqlite::collect_stored_jwts(&main, &mut seed).await?;
     let mut threads = sqlite::capture_threads(&main, orch.config_dir_path()).await?;
     threads.sort_by(|a, b| (&a.project_key, &a.thread_id).cmp(&(&b.project_key, &b.thread_id)));
+    progress.captured(threads.len() as u64 + 1);
 
     sqlite::collect_sensitive(&main, &mut seed).await?;
     for thread in &threads {
@@ -104,6 +116,18 @@ pub async fn export_workspace_data(
     .map_err(|_| ExportError::Write)??;
     report.canonical_folder = staging.publish(orch, teardown_roots).await?;
     Ok(report)
+}
+
+pub async fn collect_teardown_scrub(
+    orch: &Orchestrator,
+    exporting: bool,
+) -> Result<scrub::ExportScrub, ExportError> {
+    let seed = if exporting {
+        scrub::ExportScrubSeed::default()
+    } else {
+        scrub::ExportScrubSeed::lenient()
+    };
+    live_secrets::collect(orch, seed).await?.finish()
 }
 
 async fn create_directory(path: PathBuf) -> Result<(), ExportError> {

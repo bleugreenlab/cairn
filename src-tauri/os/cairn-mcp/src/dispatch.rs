@@ -200,6 +200,12 @@ async fn admit_resolved_invocation<'a>(
     CheckedInvocation<'a, cairn_core::internal::callback::types::McpCallbackRequest>,
     DispatchOutput,
 > {
+    if let Err(refusal) = orch.quiesce.refuse() {
+        return Err(DispatchOutput::refused(
+            refusal.to_owned(),
+            cairn_common::protocol::RefusalClass::Transient,
+        ));
+    }
     if let Some(refusal) = refuse_disowned_run(orch, request).await {
         return Err(refusal);
     }
@@ -360,6 +366,7 @@ async fn serve_tool(
                 .serve(run_id, request.tool_use_id.as_deref())
         });
 
+    let _in_flight = orch.quiesce.admit();
     let checked = match admit_resolved_invocation(orch, request).await {
         Ok(checked) => checked,
         Err(refusal) => return ObservedSafe::observe(refusal, Crossing::FinalResponse),

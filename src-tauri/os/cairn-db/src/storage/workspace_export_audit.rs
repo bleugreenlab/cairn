@@ -49,7 +49,7 @@ pub async fn settle(db: &LocalDb, id: &str, error: Option<ExportError>, now: i64
         Some(ExportError::InventoryUnavailable) => "inventory_unavailable",
         Some(ExportError::Capture) => "capture",
         Some(ExportError::UnsupportedSchema) => "unsupported_schema",
-        Some(ExportError::Scrub) => "scrub",
+        Some(ExportError::Scrub { .. }) => "scrub",
         Some(ExportError::Write) => "write",
         Some(ExportError::Verify) => "verify",
         Some(ExportError::Publish) => "publish",

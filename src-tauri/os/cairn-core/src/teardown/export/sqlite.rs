@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use cairn_common::workspace_teardown::export::ExportError;
+use cairn_common::workspace_teardown::export::{ExportError, SecretLocator};
 use cairn_core_base::threads::store;
 use cairn_db::{
     storage::{snapshot::SnapshotError, LocalDb, MaintenanceRead, TrackedConnection},
@@ -107,17 +107,17 @@ pub(super) async fn collect_stored_jwts(
             (),
         )
         .await
-        .map_err(|_| ExportError::Scrub)?;
+        .map_err(|_| ExportError::scrub())?;
     let mut count = 0;
-    while let Some(row) = rows.next().await.map_err(|_| ExportError::Scrub)? {
+    while let Some(row) = rows.next().await.map_err(|_| ExportError::scrub())? {
         count += 1;
         if count > 4096 {
-            return Err(ExportError::Scrub);
+            return Err(ExportError::scrub());
         }
-        let encrypted: String = row.get(0).map_err(|_| ExportError::Scrub)?;
+        let encrypted: String = row.get(0).map_err(|_| ExportError::scrub())?;
         let jwt =
-            Zeroizing::new(decrypt_jwt_from_storage(&encrypted).map_err(|_| ExportError::Scrub)?);
-        seed.add_credential(jwt.as_bytes())?;
+            Zeroizing::new(decrypt_jwt_from_storage(&encrypted).map_err(|_| ExportError::scrub())?);
+        seed.add_credential(&SecretLocator::StoredAccountToken, jwt.as_bytes())?;
     }
     Ok(())
 }
@@ -237,7 +237,8 @@ pub(super) async fn collect_sensitive(
                     Value::Blob(bytes) => bytes,
                     _ => continue,
                 };
-                seed.add_sensitive(bytes).map_err(|_| ExportError::Scrub)?;
+                seed.add_sensitive(bytes)
+                    .map_err(|_| ExportError::scrub())?;
             }
         }
     }

@@ -947,6 +947,13 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
     fixed("workspace_export_preflight", OperatorCredential, Evidence::Any, "Checks a proposed export destination without writing"),
     fixed("workspace_export_prepare", OperatorCredential, Evidence::Any, "Issues a single-use confirmation for the native export"),
     fixed("workspace_export", LocalUserVerification, Evidence::DeviceOwner, "Copies scrubbed workspace data to the approved local folder"),
+    fixed("workspace_reset_preflight", OperatorCredential, Evidence::Any, "Describes the reset plan without changing anything"),
+    fixed("workspace_reset_prepare", OperatorCredential, Evidence::Any, "Issues a single-use confirmation over the reviewed reset plan"),
+    fixed("workspace_reset", LocalUserVerification, Evidence::DeviceOwner, "Erases this workspace and returns Cairn to a blank slate"),
+    fixed("workspace_uninstall_preflight", OperatorCredential, Evidence::Any, "Describes the uninstall plan without changing anything"),
+    fixed("workspace_uninstall_prepare", OperatorCredential, Evidence::Any, "Issues a single-use confirmation over the reviewed uninstall plan"),
+    fixed("workspace_uninstall", LocalUserVerification, Evidence::DeviceOwner, "Erases this workspace and removes Cairn from this Mac"),
+    fixed("workspace_teardown_progress", OperatorCredential, Evidence::Any, "Reads the running teardown's phase progress"),
     fixed(
         "secret_store_reset_key_prepare",
         OperatorCredential,
@@ -1147,6 +1154,13 @@ pub fn local_verification_refusal(command: &str) -> String {
         "workspace_export" | "workspace_export_preflight" | "workspace_export_prepare" => {
             "Exporting workspace data"
         }
+        "workspace_reset" | "workspace_reset_preflight" | "workspace_reset_prepare" => {
+            "Resetting this workspace"
+        }
+        "workspace_uninstall" | "workspace_uninstall_preflight" | "workspace_uninstall_prepare" => {
+            "Uninstalling Cairn"
+        }
+        "workspace_teardown_progress" => "Reading workspace teardown progress",
         "secret_store_restore" | "secret_store_restore_key_prepare" => "Restoring the secret store",
         other => other,
     };
@@ -1251,6 +1265,13 @@ mod tests {
             "remote_client_enroll",
             "secret_store_restore",
             "open_path",
+            "workspace_reset",
+            "workspace_reset_preflight",
+            "workspace_reset_prepare",
+            "workspace_uninstall",
+            "workspace_uninstall_preflight",
+            "workspace_uninstall_prepare",
+            "workspace_teardown_progress",
         ] {
             assert_eq!(remote_client_scope(command), None, "{command}");
         }
@@ -1358,6 +1379,8 @@ mod tests {
             ("mac_key_cancel_forced_removal", Evidence::Signature),
             ("mac_key_request_forced_removal", Evidence::DeviceOwner),
             ("workspace_export", Evidence::DeviceOwner),
+            ("workspace_reset", Evidence::DeviceOwner),
+            ("workspace_uninstall", Evidence::DeviceOwner),
         ] {
             assert!(
                 declaration(command).unwrap().evidence == evidence,

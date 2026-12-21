@@ -4266,6 +4266,18 @@ pub fn spawn(
     let inbound_task = cairn_common::task::spawn(async move {
         let mut events = provider.subscribe();
         while let Some(event) = events.recv().await {
+            let admitted = loop {
+                if inbound.orch.quiesce.is_sealed() {
+                    break None;
+                }
+                if let Some(admitted) = inbound.orch.quiesce.admit() {
+                    break Some(admitted);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            };
+            let Some(_in_flight) = admitted else {
+                continue;
+            };
             if let Err(error) = inbound.handle_inbound(event).await {
                 log::warn!("channel inbound routing failed: {error}");
             }

@@ -203,8 +203,25 @@ async fn run(orch: Orchestrator, mut shutdown: tokio::sync::watch::Receiver<bool
         if !allowed || *shutdown.borrow() {
             continue;
         }
-        tick(&orch, &shutdown).await;
+        gated_tick(&orch.quiesce, tick(&orch, &shutdown)).await;
     }
+}
+
+pub(crate) async fn gated_tick(
+    gate: &std::sync::Arc<crate::teardown::QuiesceGate>,
+    tick: impl std::future::Future<Output = Vec<tokio::task::JoinHandle<()>>>,
+) -> bool {
+    let Some(pass) = gate.admit() else {
+        return false;
+    };
+    let passes = tick.await;
+    cairn_common::task::spawn(async move {
+        for running in passes {
+            let _ = running.await;
+        }
+        drop(pass);
+    });
+    true
 }
 
 pub(crate) async fn tick(
@@ -532,6 +549,34 @@ mod tests {
             lock_held_ms: None,
             pruned: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_backup_pass_skips_while_quiesced_and_holds_the_drain_once_admitted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let gate = Arc::new(crate::teardown::QuiesceGate::default());
+        let ran = Arc::new(AtomicUsize::new(0));
+        let pass = |ran: Arc<AtomicUsize>, hold: tokio::sync::oneshot::Receiver<()>| async move {
+            ran.fetch_add(1, Ordering::SeqCst);
+            vec![cairn_common::task::spawn(async move {
+                let _ = hold.await;
+            })]
+        };
+        let guard = gate.close().unwrap();
+        let (_release, hold) = tokio::sync::oneshot::channel();
+        assert!(!gated_tick(&gate, pass(ran.clone(), hold)).await);
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        drop(guard);
+
+        let (release, hold) = tokio::sync::oneshot::channel();
+        assert!(gated_tick(&gate, pass(ran.clone(), hold)).await);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        let _closing = gate.close().unwrap();
+        assert!(!gate.drain(Duration::from_millis(50)).await);
+        release.send(()).unwrap();
+        assert!(gate.drain(Duration::from_secs(5)).await);
     }
 
     #[test]

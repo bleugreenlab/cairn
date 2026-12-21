@@ -92,6 +92,7 @@ pub(crate) fn admit_route(
     project_id: Option<&str>,
     verb: VerbKind,
 ) -> Result<Admitted, String> {
+    orch.quiesce.refuse()?;
     let backend = super::backend_for_name(Some(&offer.provider));
     Ok(Admitted {
         _sealed: (),

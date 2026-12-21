@@ -37,17 +37,18 @@ async fn probe<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, ExportError> + Send + 'static,
 ) -> Result<T, ExportError> {
     static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let fail = move || error.clone();
     tokio::time::timeout(Duration::from_secs(30), async {
-        let slot = PROBES.acquire().await.map_err(|_| error)?;
+        let slot = PROBES.acquire().await.map_err(|_| fail())?;
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             work()
         })
         .await
-        .map_err(|_| error)?
+        .map_err(|_| fail())?
     })
     .await
-    .map_err(|_| error)?
+    .map_err(|_| fail())?
 }
 
 pub(super) async fn preflight(
@@ -164,27 +165,27 @@ mod platform {
     }
 
     pub(super) fn inspect(path: &Path, roots: &[PathBuf]) -> Result<Checked, ExportError> {
-        let invalid = ExportError::InvalidDestination;
+        let invalid = || ExportError::InvalidDestination;
         if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-            return Err(invalid);
+            return Err(invalid());
         }
-        let name = path.file_name().ok_or(invalid)?;
+        let name = path.file_name().ok_or_else(invalid)?;
         let parent_path = path
             .parent()
-            .ok_or(invalid)?
+            .ok_or_else(invalid)?
             .canonicalize()
-            .map_err(|_| invalid)?;
-        let parent = open_absolute(&parent_path).map_err(|_| invalid)?;
+            .map_err(|_| invalid())?;
+        let parent = open_absolute(&parent_path).map_err(|_| invalid())?;
         if !unoccupied(&parent, name) {
-            return Err(invalid);
+            return Err(invalid());
         }
         let path = parent_path.join(name);
         let resolved = backup_destination::resolve_protected_roots(roots)
             .map_err(|_| ExportError::InventoryUnavailable)?;
-        backup_destination::check_resolved_roots(&path, &resolved).map_err(|_| invalid)?;
+        backup_destination::check_resolved_roots(&path, &resolved).map_err(|_| invalid())?;
         let checked = Checked {
             path,
-            id: identity(&parent).map_err(|_| invalid)?,
+            id: identity(&parent).map_err(|_| invalid())?,
             parent,
             roots: resolved,
         };

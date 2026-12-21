@@ -162,6 +162,9 @@ sha2 = { version = "0.10", features = ["asm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+# Enumerating this installation's generic-password items for a workspace
+# teardown, which `keyring` cannot list.
+security-framework = "3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # A clone owns its whole process tree through a lifetime job object, so a

@@ -188,12 +188,12 @@ fn path_text(path: &Path) -> Result<String, ExportError> {
     let mut components = Vec::new();
     for component in path.components() {
         let Component::Normal(name) = component else {
-            return Err(ExportError::Scrub);
+            return Err(ExportError::scrub());
         };
-        components.push(name.to_str().ok_or(ExportError::Scrub)?);
+        components.push(name.to_str().ok_or(ExportError::scrub())?);
     }
     if components.is_empty() {
-        return Err(ExportError::Scrub);
+        return Err(ExportError::scrub());
     }
     Ok(components.join("/"))
 }
@@ -207,7 +207,7 @@ fn projected_value(value: ValueRef<'_>) -> Result<Value, ExportError> {
             .ok_or(ExportError::UnsupportedSchema),
         ValueRef::Text(value) => std::str::from_utf8(value)
             .map(|s| Value::String(s.to_owned()))
-            .map_err(|_| ExportError::Scrub),
+            .map_err(|_| ExportError::scrub()),
         ValueRef::Blob(_) => Err(ExportError::UnsupportedSchema),
     }
 }
@@ -238,7 +238,7 @@ impl Renderer<'_, '_> {
         for (ext, data) in [("json", document), ("md", markdown)] {
             let path = PathBuf::from(format!("{base}.{ext}"));
             if !self.scrub.is_unchanged(&path_text(&path)?) {
-                return Err(ExportError::Scrub);
+                return Err(ExportError::scrub());
             }
             (self.output)(&path, data.as_bytes())?;
             self.report.artifacts.push(path);
@@ -556,7 +556,7 @@ pub(super) fn render(
         for (chunk, skills) in skills.chunks(RECORDS_PER_FILE).enumerate() {
             let records = skills
                 .iter()
-                .map(|skill| serde_json::to_value(skill).map_err(|_| ExportError::Scrub))
+                .map(|skill| serde_json::to_value(skill).map_err(|_| ExportError::scrub()))
                 .collect::<Result<Vec<_>, _>>()?;
             renderer.write_chunk("skills", "workspace", "workspace", chunk, &records)?;
         }
@@ -598,7 +598,7 @@ pub(super) fn manifest(
     {
         let path = path_text(path)?;
         if !scrub.is_unchanged(&path) {
-            return Err(ExportError::Scrub);
+            return Err(ExportError::scrub());
         }
         inventory.push(path);
     }

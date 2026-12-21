@@ -49,6 +49,10 @@ pub enum OperatorActType {
     RemoteClientEnroll,
     #[serde(rename = "workspace.export")]
     WorkspaceExport,
+    #[serde(rename = "workspace.reset")]
+    WorkspaceReset,
+    #[serde(rename = "workspace.uninstall")]
+    WorkspaceUninstall,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +97,8 @@ impl OperatorActType {
             Self::StorageBackupDestinationRemove => "storage.backup.destination.remove",
             Self::RemoteClientEnroll => "remote_client.enroll",
             Self::WorkspaceExport => "workspace.export",
+            Self::WorkspaceReset => "workspace.reset",
+            Self::WorkspaceUninstall => "workspace.uninstall",
         }
     }
 }
@@ -111,6 +117,12 @@ pub enum OperatorAct<'a> {
         destination: &'a str,
         sqlite: bool,
         json_markdown: bool,
+    },
+    WorkspaceReset {
+        plan_digest: &'a str,
+    },
+    WorkspaceUninstall {
+        plan_digest: &'a str,
     },
     PermissionAllowLifetime {
         request_id: &'a str,
@@ -239,6 +251,12 @@ impl<'a> OperatorAct<'a> {
                     ("json_markdown", Bool(json_markdown)),
                 ],
             ),
+            Self::WorkspaceReset { plan_digest } => {
+                (WorkspaceReset, vec![("plan_digest", Text(plan_digest))])
+            }
+            Self::WorkspaceUninstall { plan_digest } => {
+                (WorkspaceUninstall, vec![("plan_digest", Text(plan_digest))])
+            }
             Self::PermissionAllowLifetime {
                 request_id,
                 scope,
@@ -405,6 +423,8 @@ pub enum EncodingError {
     InvalidAudience(&'static str),
     #[error("An operator act field does not fit its length prefix")]
     LengthOverflow,
+    #[error("The operator act's plan digest must be 64 lowercase hex characters")]
+    InvalidPlanDigest,
 }
 
 fn ascii(text: &str) -> String {
@@ -457,6 +477,17 @@ pub fn encode(
         if value.len() > MAX_TEXT_BYTES || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
         {
             return Err(EncodingError::InvalidAudience(field));
+        }
+    }
+    if let OperatorAct::WorkspaceReset { plan_digest }
+    | OperatorAct::WorkspaceUninstall { plan_digest } = act
+    {
+        if plan_digest.len() != 64
+            || !plan_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(EncodingError::InvalidPlanDigest);
         }
     }
     let (act_type, fields) = act.schema();
@@ -663,6 +694,30 @@ mod tests {
             );
         }
         assert!(vectors.next().is_none(), "extra published vector");
+    }
+
+    #[test]
+    fn a_teardown_act_accepts_only_a_lowercase_hex_plan_digest() {
+        let digest = "0123456789abcdef".repeat(4);
+        for act in [
+            OperatorAct::WorkspaceReset {
+                plan_digest: &digest,
+            },
+            OperatorAct::WorkspaceUninstall {
+                plan_digest: &digest,
+            },
+        ] {
+            assert!(fixture(&act, "reset").is_ok());
+        }
+        let upper = digest.to_ascii_uppercase();
+        let short = &digest[..63];
+        let foreign = format!("{}g", &digest[..63]);
+        for bad in [upper.as_str(), short, foreign.as_str(), ""] {
+            assert!(matches!(
+                fixture(&OperatorAct::WorkspaceReset { plan_digest: bad }, "reset"),
+                Err(EncodingError::InvalidPlanDigest)
+            ));
+        }
     }
 
     #[test]

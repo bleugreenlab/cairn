@@ -2147,31 +2147,41 @@ pub mod store {
 
     pub(crate) fn visit_export_secrets(
         backend: &dyn SecretBackend,
-        mut visit: impl FnMut(&[u8]) -> Result<(), cairn_common::workspace_teardown::ExportError>,
+        mut visit: impl FnMut(
+            &cairn_common::workspace_teardown::SecretLocator,
+            &[u8],
+        ) -> Result<(), cairn_common::workspace_teardown::ExportError>,
     ) -> Result<(), cairn_common::workspace_teardown::ExportError> {
-        use cairn_common::workspace_teardown::ExportError;
+        use cairn_common::workspace_teardown::{ExportError, SecretLocator};
         use cairn_secret_store::{Family, SlotState};
 
         let mut slots = 0;
         for &family in Family::ALL {
-            for meta in backend.list(family, None).map_err(|_| ExportError::Scrub)? {
+            for meta in backend
+                .list(family, None)
+                .map_err(|_| ExportError::scrub())?
+            {
                 if meta.kind != SlotKind::Secret || meta.state == SlotState::Unrecoverable {
                     continue;
                 }
                 slots += 1;
                 if slots > 4096 {
-                    return Err(ExportError::Scrub);
+                    return Err(ExportError::scrub());
                 }
                 let unsealed = backend
                     .unseal_slot(broker_key(), &meta.slot_ref)
-                    .map_err(|_| ExportError::Scrub)?
-                    .ok_or(ExportError::Scrub)?;
+                    .map_err(|_| ExportError::scrub())?
+                    .ok_or(ExportError::scrub())?;
                 for field in unsealed.value.field_names() {
+                    let locator = SecretLocator::SecretStoreSlot {
+                        slot: format!("{}/{}", meta.locator.owner, meta.locator.field),
+                    };
                     visit(
+                        &locator,
                         unsealed
                             .value
                             .field(field)
-                            .ok_or(ExportError::Scrub)?
+                            .ok_or(ExportError::scrub())?
                             .as_bytes(),
                     )?;
                 }
@@ -2428,7 +2438,7 @@ pub mod store {
                 expected.insert(value.into_bytes());
             }
             let mut visited = Vec::new();
-            visit_export_secrets(&store, |value| {
+            visit_export_secrets(&store, |_, value| {
                 visited.push(value.to_vec());
                 Ok(())
             })

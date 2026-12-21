@@ -194,9 +194,29 @@ pub async fn set_conversation_agent_text(
     .await
 }
 
+pub fn stop_channels_for_teardown() {
+    discord_admission_wake().notify_waiters();
+    telegram_admission_wake().notify_waiters();
+    imessage_admission_wake().notify_waiters();
+}
+
+async fn park_if_sealed(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    channel: &'static str,
+) {
+    if orch.quiesce.is_sealed() {
+        set_admission_state(
+            channel,
+            Some(("stopped", cairn_core::teardown::QUIESCE_REFUSAL.to_string())),
+        );
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn supervise_discord(orch: cairn_core::internal::orchestrator::Orchestrator) {
     let mut continuity = SessionContinuity::default();
     loop {
+        park_if_sealed(&orch, "discord").await;
         let config = cairn_core::config::settings::load_settings(&orch.config_dir)
             .channels
             .discord;
@@ -541,6 +561,7 @@ pub fn spawn_configured(orch: cairn_core::internal::orchestrator::Orchestrator) 
     cairn_common::task::spawn(supervise_discord(orch.clone()));
     cairn_common::task::spawn(async move {
         loop {
+            park_if_sealed(&orch, "imessage").await;
             let config = cairn_core::config::settings::load_settings(&orch.config_dir)
                 .channels
                 .imessage;
@@ -734,6 +755,7 @@ async fn spawn_imessage(
 async fn supervise_telegram(orch: cairn_core::internal::orchestrator::Orchestrator) {
     let mut continuity = SessionContinuity::default();
     loop {
+        park_if_sealed(&orch, "telegram").await;
         let config = cairn_core::config::settings::load_settings(&orch.config_dir)
             .channels
             .telegram;

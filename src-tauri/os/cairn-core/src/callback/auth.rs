@@ -144,13 +144,13 @@ pub(crate) fn visit_stored_operator_secret(
     let file = match std::fs::File::open(home.join(OPERATOR_SECRET_FILE)) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(ExportError::Scrub),
+        Err(_) => return Err(ExportError::scrub()),
     };
     let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(SECRET_LEN + 1));
     file.take((SECRET_LEN + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| ExportError::Scrub)?;
-    let secret = SharedSecret::from_bytes(&bytes).ok_or(ExportError::Scrub)?;
+        .map_err(|_| ExportError::scrub())?;
+    let secret = SharedSecret::from_bytes(&bytes).ok_or(ExportError::scrub())?;
     visit(secret.expose())?;
     visit(zeroize::Zeroizing::new(secret.expose_base64()).as_bytes())
 }
@@ -401,6 +401,7 @@ mod tests {
             "src-tauri/src/commands/served_api.rs",
             "src-tauri/src/commands/remote_clients.rs",
             "src-tauri/src/commands/workspace_export.rs",
+            "src-tauri/src/commands/workspace_teardown.rs",
             "src-tauri/cairn-transport/src/routes/dev_instances.rs",
             "src-tauri/cairn-orch/tests/transport.rs",
             "src-tauri/cairn-orch/tests/object_mirror.rs",

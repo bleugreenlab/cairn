@@ -76,7 +76,10 @@ pub(crate) fn sealed() -> Result<Arc<SealedFileStore>, String> {
 
 pub(crate) fn visit_export_secrets(
     home: &std::path::Path,
-    visit: impl FnMut(&[u8]) -> Result<(), cairn_common::workspace_teardown::ExportError>,
+    visit: impl FnMut(
+        &cairn_common::workspace_teardown::SecretLocator,
+        &[u8],
+    ) -> Result<(), cairn_common::workspace_teardown::ExportError>,
 ) -> Result<(), cairn_common::workspace_teardown::ExportError> {
     use cairn_common::workspace_teardown::ExportError;
 
@@ -89,10 +92,10 @@ pub(crate) fn visit_export_secrets(
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Ok(meta) if meta.is_file() && meta.len() <= MAX_SEALED_BYTES => {
-            let store = store.ok_or(ExportError::Scrub)?;
+            let store = store.ok_or(ExportError::scrub())?;
             super::broker::store::visit_export_secrets(store.as_ref(), visit)
         }
-        _ => Err(ExportError::Scrub),
+        _ => Err(ExportError::scrub()),
     }
 }
 

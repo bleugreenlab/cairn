@@ -487,6 +487,70 @@ pub async fn revoke(db: &LocalDb, runner: &str, enrollment_id: &str) -> Result<b
     Ok(revoked)
 }
 
+pub async fn unrevoked(db: &LocalDb, runner: &str) -> DbResult<Vec<(String, String)>> {
+    let runner = runner.to_owned();
+    db.read(move |conn| {
+        let runner = runner.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT enrolled_endpoint_id, remote_display_name FROM executor_enrollments
+                     WHERE device_kind='remote_client' AND runner_device_id=?1 AND revoked_at IS NULL
+                     ORDER BY enrolled_endpoint_id",
+                    params![runner],
+                )
+                .await?;
+            let mut clients = Vec::new();
+            while let Some(row) = rows.next().await? {
+                clients.push((row.text(0)?, row.text(1)?));
+            }
+            Ok(clients)
+        })
+    })
+    .await
+}
+
+pub async fn revoke_all(db: &LocalDb, runner: &str) -> Result<Vec<String>, String> {
+    let runner = runner.to_owned();
+    let now = chrono::Utc::now().timestamp();
+    let revoked = db
+        .write(move |conn| {
+            let runner = runner.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT enrolled_endpoint_id FROM executor_enrollments
+                         WHERE device_kind='remote_client' AND runner_device_id=?1 AND revoked_at IS NULL
+                         ORDER BY enrolled_endpoint_id",
+                        params![runner.clone()],
+                    )
+                    .await?;
+                let mut ids = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    ids.push(row.text(0)?);
+                }
+                drop(rows);
+                conn.execute(
+                    "UPDATE executor_enrollments SET revoked_at=?1, updated_at=?1
+                     WHERE device_kind='remote_client' AND runner_device_id=?2 AND revoked_at IS NULL",
+                    params![now, runner.clone()],
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM executor_enrollment_grants
+                     WHERE device_kind='remote_client' AND runner_device_id=?1 AND consumed_at IS NULL",
+                    params![runner],
+                )
+                .await?;
+                Ok(ids)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    db.remote_client_changed();
+    Ok(revoked)
+}
+
 pub async fn generation_is_active(
     db: &LocalDb,
     runner: &str,

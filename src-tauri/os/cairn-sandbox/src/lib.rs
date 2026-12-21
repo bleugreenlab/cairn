@@ -1518,6 +1518,22 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_run_never_gains_write_access_to_the_cairn_home_state_directory() {
+        let state = cairn_common::paths::cairn_home().join("state");
+        let worktree = tempfile::tempdir().unwrap();
+        let mut policy = SandboxPolicy::for_run(worktree.path(), &[], Vec::new());
+        policy.grant_tmpdir(&cairn_common::scratch::scratch_root().join("job-fixture"));
+        for path in policy.writable_paths() {
+            assert!(
+                !paths_overlap(&path, &state),
+                "{} overlaps {}",
+                path.display(),
+                state.display()
+            );
+        }
+    }
+
+    #[test]
     fn for_readonly_checkout_drops_overlapping_default_writable_roots() {
         let temp = tempfile::tempdir().unwrap();
         let checkout = temp.path().join("cairn-readonly-checkout");
