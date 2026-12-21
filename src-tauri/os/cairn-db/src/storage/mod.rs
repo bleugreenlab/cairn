@@ -82,6 +82,7 @@ pub mod snapshot;
 pub mod upstream_contribution_open;
 pub mod upstream_contributions;
 pub mod usage_readings;
+pub mod workspace_export_audit;
 
 pub use blocking::{install_bridge_runtime, panic_message, run_db_blocking};
 pub use context_tokens::{get_latest_context_estimate, get_latest_context_token_event};

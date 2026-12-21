@@ -49,6 +49,7 @@ pub enum Crossing {
     /// before it reaches any Cairn code.
     ExternalTool,
     GrantDelivery,
+    WorkspaceExport,
 }
 
 impl Crossing {
@@ -61,6 +62,7 @@ impl Crossing {
             Self::ProcessOutput => "process-output",
             Self::ExternalTool => "external-tool",
             Self::GrantDelivery => "grant-delivery",
+            Self::WorkspaceExport => "workspace-export",
         }
     }
 }
@@ -246,8 +248,15 @@ impl<T: Sanitize> ObservedSafe<T> {
     /// Infallible by construction: the sanitizer replaces bytes in place and has
     /// no failure mode that could leave a partially-scrubbed value. Callers that
     /// serialize afterwards must fail closed on their own serialization errors.
-    pub fn observe(mut value: T, crossing: Crossing) -> Self {
-        let mut sanitizer = Sanitizer::exact();
+    pub fn observe(value: T, crossing: Crossing) -> Self {
+        Self::observe_with(value, crossing, Sanitizer::exact())
+    }
+
+    pub(crate) fn observe_with(
+        mut value: T,
+        crossing: Crossing,
+        mut sanitizer: Sanitizer<'_>,
+    ) -> Self {
         if !sanitizer.is_noop() {
             value.sanitize_observed(&mut sanitizer);
         }

@@ -703,6 +703,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("security_key_ceremonies", IDENTITY),
     keep("security_key_proofs", IDENTITY),
     keep("security_key_effect_claims", IDENTITY),
+    keep("workspace_export_audit", SECURITY),
     keep("mac_key_forced_removals", IDENTITY),
     keep("served_api_clients", IDENTITY),
     keep("subscription_periods", IDENTITY),

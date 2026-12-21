@@ -153,22 +153,39 @@ pub fn canonical(path: &str) -> Result<PathBuf, String> {
 }
 
 pub(crate) async fn live_roots(orch: &Orchestrator) -> Result<Vec<PathBuf>, String> {
+    use cairn_config::settings::{
+        get_settings_path, read_archive_strict, read_build_service_templates_strict,
+        read_fleet_strict,
+    };
+
+    let fleet_home = cairn_common::paths::cairn_home();
+    resolve_protected_roots(&[
+        get_settings_path(&orch.config_dir),
+        get_settings_path(&fleet_home),
+    ])?;
+    let archive = read_archive_strict(&orch.config_dir)?.root(&orch.config_dir);
+    let database = orch
+        .db
+        .local
+        .path()
+        .parent()
+        .ok_or("Local database root is unavailable")?;
+    let templates = read_build_service_templates_strict(&orch.config_dir)?;
     let mut roots = vec![
         orch.config_dir.clone(),
         cairn_common::scratch::scratch_root(),
-        cairn_config::settings::load_archive_settings(&orch.config_dir).root(&orch.config_dir),
+        archive,
+        database.to_path_buf(),
+        templates.worktrees,
+        templates
+            .build_root
+            .join(cairn_common::runtime::BUILD_SLOTS_DIR),
     ];
-    if let Some(dir) = orch.db.local.path().parent() {
-        roots.push(dir.to_path_buf());
-    }
     roots.extend(
-        crate::config::settings::load_fleet(&cairn_common::paths::cairn_home())
+        read_fleet_strict(&fleet_home)?
             .colocated_build_root
             .map(|root| root.path),
     );
-    let templates = cairn_config::settings::build_service_templates(&orch.config_dir, None);
-    roots.push(templates.worktrees);
-    roots.push(templates.build_root.join("build-slots"));
     let repos = orch
         .db
         .local
@@ -197,8 +214,26 @@ pub(crate) async fn live_roots(orch: &Orchestrator) -> Result<Vec<PathBuf>, Stri
         .map_err(|error| {
             format!("Could not read protected reference roots for project {project}: {error}")
         })?;
-        let settings =
-            cairn_config::project_settings::load_project_settings_in_force(&source.source());
+        use cairn_config::project_settings::{
+            load_project_settings_strict, source_config_path, ProjectConfigError,
+        };
+        use cairn_config::project_source::ProjectConfigSource;
+
+        let source = source.source();
+        if matches!(source, ProjectConfigSource::InTree { .. }) {
+            resolve_protected_root(&source_config_path(&source)).map_err(|error| {
+                format!("Could not resolve project {project} settings: {error}")
+            })?;
+        }
+        let settings = match load_project_settings_strict(&source) {
+            Ok((settings, _)) => settings,
+            Err(ProjectConfigError::Missing { .. }) => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Could not read protected reference roots for project {project}: {error}"
+                ))
+            }
+        };
         roots.extend(
             settings
                 .references
@@ -212,7 +247,7 @@ pub(crate) async fn live_roots(orch: &Orchestrator) -> Result<Vec<PathBuf>, Stri
     Ok(roots)
 }
 
-fn folder(destination: &BackupDestination) -> Option<&str> {
+pub(crate) fn folder(destination: &BackupDestination) -> Option<&str> {
     match &destination.target {
         DestinationTarget::Directory { path } => Some(path),
         DestinationTarget::S3(_) => None,
@@ -220,42 +255,81 @@ fn folder(destination: &BackupDestination) -> Option<&str> {
 }
 
 fn resolve_protected_root(path: &Path) -> std::io::Result<PathBuf> {
-    match path.canonicalize() {
-        Ok(root) => Ok(root),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match path.symlink_metadata() {
-                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
-                    match (path.parent(), path.file_name()) {
-                        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-                            Ok(resolve_protected_root(parent)?.join(name))
-                        }
-                        _ => Err(error),
-                    }
-                }
-                _ => Err(error),
+    use std::io::ErrorKind::NotFound;
+
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        match existing.canonicalize() {
+            Ok(mut real) => {
+                real.extend(missing.into_iter().rev());
+                return Ok(real);
             }
+            Err(error) if error.kind() == NotFound => {
+                if !matches!(existing.symlink_metadata(), Err(ref err) if err.kind() == NotFound) {
+                    return Err(error);
+                }
+                match (existing.parent(), existing.file_name()) {
+                    (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                        missing.push(name);
+                        existing = parent;
+                    }
+                    _ => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
 }
 
-fn check_live_roots(root: &Path, live: &[PathBuf]) -> Result<(), String> {
+pub(crate) fn resolve_protected_roots(live: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut resolved = Vec::with_capacity(live.len());
     for path in live {
-        let resolved = resolve_protected_root(path).map_err(|error| {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(format!("Ambiguous protected root {}", path.display()));
+        }
+        resolved.push(resolve_protected_root(path).map_err(|error| {
             format!(
                 "Could not resolve protected root {}: {error}",
                 path.display()
             )
-        })?;
-        if overlaps(root, &resolved) {
-            return Err(format!(
-                "{} overlaps {}, which Cairn is using; choose another folder",
-                root.display(),
-                path.display()
-            ));
-        }
+        })?);
+    }
+    resolved.sort_unstable();
+    resolved.dedup();
+    Ok(resolved)
+}
+
+pub(crate) fn check_resolved_roots(root: &Path, live: &[PathBuf]) -> Result<(), String> {
+    // WHY: an absent protected component has no canonical spelling on case-insensitive volumes.
+    let starts_folded = |path: &Path, prefix: &Path| {
+        let mut path = path.components();
+        prefix.components().all(|part| {
+            path.next().is_some_and(|item| {
+                item.as_os_str().to_string_lossy().to_uppercase()
+                    == part.as_os_str().to_string_lossy().to_uppercase()
+            })
+        })
+    };
+    if let Some(path) = live
+        .iter()
+        .find(|path| overlaps(root, path) || starts_folded(root, path) || starts_folded(path, root))
+    {
+        return Err(format!(
+            "{} overlaps {}, which Cairn is using; choose another folder",
+            root.display(),
+            path.display()
+        ));
     }
     Ok(())
+}
+
+fn check_live_roots(root: &Path, live: &[PathBuf]) -> Result<(), String> {
+    check_resolved_roots(root, &resolve_protected_roots(live)?)
 }
 
 // WHY: another destination's saved folder is already canonical (a save keeps

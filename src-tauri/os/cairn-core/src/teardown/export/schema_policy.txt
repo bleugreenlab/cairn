@@ -1,0 +1,419 @@
+__turso_internal_mvcc_meta k:0o v:0o
+__turso_internal_seq___turso_internal_autoincrement_backup_runs value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+__turso_internal_seq___turso_internal_autoincrement_discord_surface value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+__turso_internal_seq___turso_internal_autoincrement_fact_log value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+__turso_internal_seq___turso_internal_autoincrement_fact_log_wakes value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+__turso_internal_seq___turso_internal_autoincrement_inference_requests value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+__turso_internal_seq___turso_internal_autoincrement_ingress_events value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+__turso_internal_seq___turso_internal_autoincrement_post_comments value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+__turso_internal_seq___turso_internal_autoincrement_posts value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+__turso_internal_seq___turso_internal_autoincrement_queue_decisions value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+__turso_internal_seq___turso_internal_autoincrement_thread_objects value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
+account user_id:0o email:0o name:0o device_id:0o plan:0o jwt_encrypted:0s jwt_expires_at:0o org_memberships:0o connected_at:0o updated_at:0o
+account_credential_events id:0v sign_in_ref:0v provider:0v account_id:0v kind:0v initiator_json:0p appearance_json:0a authorization_event_id:0v failure_kind:0v email:0o plan:0o occurred_at:0v
+action_configs id:0o name:0o description:0o command_template:0o input_schema:0o output_schema:0o is_builtin:0o workspace_id:0o project_id:0o created_at:0o updated_at:0o tool_name:0o tool_description:0o
+action_runs id:0o execution_id:0o recipe_node_id:0o action_config_id:0o issue_id:0o project_id:0o status:0o inputs:0o output:0o error_message:0o started_at:0o completed_at:0o created_at:0o parent_job_id:0o uri_segment:0o
+address_counters kind:0o scope:0o last:0o
+agent_waits id:0o job_id:0o run_id:0o session_id:0o predecessor_turn_id:0o tool_use_id:0o condition_json:0o deadline_ms:0o state:0o resolution_json:0o successor_turn_id:0o result_stored_at:0o created_at:0o resolved_at:0o hold:0o resolving_at:0o kind:0o due_at_ms:0o next_poll_at_ms:0o pending_prompt_id:0o resume_cause:0o resolution_is_error:0o
+agy_profile_operations account_id:0o sign_in_ref:0o phase:0o
+analytics_rollup_backfill_state id:0o backfilled_at:0o tool_results_backfilled_at:0o reported_models_through:0o tool_error_text_backfilled_at:0o
+anon_device device_id:0o jwt_encrypted:0s jwt_expires_at:0o created_at:0o updated_at:0o
+app_boot_state singleton:0o version:0o build_id:0o booted_at:0o pending_from_version:0o pending_from_build_id:0o
+archival_backfill_state id:0o backfill_completed_at:0o vacuum_completed_at:0o
+archival_blobs hash:0v content:0z created_at:0v
+archival_progress pass:0o watermark:0o cursor:0o updated_at:0o
+archive_remote_migration id:0o objects_migrated:0o objects_already_remote:0o bytes_uploaded:0o bytes_freed:0o corrupt_objects:0o failed_objects:0o cycle_corrupt_objects:0o cycle_failed_objects:0o remaining_objects:0o remaining_bytes:0o last_pass_at:0o last_halt:0o completed_at:0o updated_at:0o
+artifact_content id:0v artifact_node_id:0v execution_id:0v job_id:0v data:0j version:0v created_at:0v updated_at:0v
+artifact_reads reader_job_id:0o job_id:0o output_name:0o version:0o read_at:0o
+artifacts id:0v job_id:0v artifact_type:0v schema_version:0v data:0v version:0v parent_version_id:0v output_name:0v created_at:0v updated_at:0v seen_at:0v confirmed:0v written_at_commit:0v written_by_job_id:0v resumes_producer:0v reviewed_artifact_id:0v
+ask_conditions id:0o ask_kind:0o ask_id:0o job_id:0o issue_id:0o effect:0o until_json:0o created_by:0o created_at:0o fired_at:0o fired_kind:0o fired_reason:0o delivered_at:0o
+attachments project_id:0o scope:0o scope_key:0o issue_number:0o thread_id:0o ordinal:0o content_hash:0o kind:0o media_type:0o declared_media_type:0o file_name:0o byte_size:0o origin_node_uri:0o origin_message_id:0o author_principal_json:0o appearance_snapshot_json:0o created_at:0o retired_at:0o removed_at:0o removed_by:0o removal_reason:0o removal_decision_id:0o
+attention_push_retirement_backfill id:0o upper_bound_rowid:0o last_rowid:0o started_at:0o completed_at:0o
+attention_pushes id:0o recipient:0o content_ref:0o wake:0o boundary:0o key:0o created_at:0o delivered_event_id:0o fingerprint:0o retired_at:0o retirement_reason:0o generation:0o
+attention_read_cursors recipient:0o source:0o position:0o updated_at:0o
+authority_grants id:0o scope_key:0o place_kind:0o action:0o scope_json:0o constraints_json:0o principal_json:0o audience_json:0o workspace_id:0o lifetime_kind:0o lifetime_anchor:0o provenance_json:0o created_at:0o expires_at:0o consumed_at:0o revoked_at:0o revoked_by:0o actor_principal_json:0o appearance_snapshot_json:0o label:0o holder_key:0o widening_json:0o issuer_thread_id:0o lapsed_at:0o ended_reason:0o ended_by_principal_json:0o ended_by_appearance_json:0o
+authorization_events id:0v scope_key:0v place_kind:0v action:0v scope_json:0o mutation:0v summary:0v outcome:0v reason:0v principal_json:0p audience_json:0o workspace_id:0v run_id:0v request_uri:0v grant_id:0v decided_at:0v actor_principal_json:0p appearance_snapshot_json:0a request_acceptance_json:0o slot_use_json:0o
+backup_instance singleton:0o instance_id:0o created_at:0o
+backup_runs id:0o stream:0o subject:0o trigger:0o started_at:0o finished_at:0o outcome:0o detail:0o snapshot_id:0o generation:0o uncompressed_bytes:0o compressed_bytes:0o uploaded_bytes:0o lock_held_ms:0o pruned:0o destination:0o
+branch_advance_acceptances id:0o project_id:0o store_path:0o branch:0o head_before:0o head_after:0o base_branch:0o base_commit:0o captured_operation:0o accepted_operation:0o dropped_commits_json:0o inherited_drops_json:0o status:0o created_at:0o settled_at:0o bracket_id:0o bracket_bookmark:0o bracket_git_ref:0o dismissed_at:0o repair_head:0o repair_reason:0o export_state:0o exported_at:0o published_checkpoint:0o published_at:0o
+branch_catch_up_events id:0o project_id:0o store_path:0o bookmark:0o kind:0o actor:0o detail:0o at:0o
+branch_catch_up_modes project_id:0o store_path:0o bookmark:0o mode:0o job_id:0o set_by:0o set_at:0o review_paths:0o reviewed_through:0o reviewed_by:0o reviewed_at:0o
+branch_conflict_clock project_id:0o branch:0o sequence:0o applied:0o
+branch_conflict_episodes id:0o project_id:0o branch:0o source_head:0o base_head:0o paths_json:0o detail:0o delivery:0o owner_job_id:0o message_key:0o reason:0o created_at:0o closed_at:0o
+branch_regenerations id:0o project_id:0o store_path:0o bookmark:0o install_group:0o rule_json:0o stale_json:0o installed_head:0o base_commit:0o state:0o request_id:0o failure_json:0o commit_id:0o dispatches:0o created_ms:0o updated_ms:0o
+bucket_blobs sha256:0o size_bytes:0o verified_at:0o state:0o collecting_since:0o
+bucket_objects id:0o bucket_id:0o path:0o kind:0o sha256:0o size_bytes:0o content_type:0o creator_principal_json:0o creator_appearance_json:0o run_id:0o job_id:0o issue_uri:0o commit_sha:0o upload_id:0o created_at:0o superseded_by:0o superseded_at:0o
+bucket_uploads id:0o bucket_id:0o path:0o mutation:0o sha256:0o size_bytes:0o content_type:0o principal_json:0o job_id:0o created_at:0o expires_at:0o upload_mode:0o state:0o authorized_grant_id:0o multipart_run_id:0o multipart_part_size:0o multipart_upload_id:0o multipart_phase:0o multipart_redemptions:0o multipart_committed_result:0o
+buckets id:0o project_id:0o thread_id:0o name:0o max_bytes:0o retention_policy_json:0o sensitivity:0o lineage:0o created_by_principal_json:0o created_by_appearance_json:0o approved_request_id:0o created_at:0o deleted_at:0o deleted_by_principal_json:0o deleted_by_appearance_json:0o
+cached_result_slimming_state id:0o cursor_rowid:0o rewritten:0o completed_at:0o
+cairn_schema_migrations version:0o name:0o applied_at:0o
+cas_cache hash:0o content:0o fetched_at:0o
+channel_ask_action action_ref:0o kind:0o lease_token:0o lease_until:0o attempt_count:0o last_error:0o domain_resolved_at:0o parked_at:0o parked_reason:0o
+channel_ask_resolution binding_ref:0o action_ref:0o kind:0o answer:0o winner_provider:0o winner_conversation:0o resolved_at:0o domain_resolved_at:0o resolution_id:0o winner_surface:0o winner_actor:0o
+channel_conversation_binding provider:0o conversation:0o target_uri:0o binding_kind:0o message_classes:0o bound_at:0o
+channel_cursor channel:0o since_rowid:0o
+channel_inbound id:0o channel:0o provider_guid:0o sender:0o text:0o received_at:0o acknowledged_at:0o rejection_reason:0o conversation:0o target_uri:0o binding_kind:0o addressed_by:0o message_guid:0o
+channel_outbound id:0o channel:0o kind:0o binding_ref:0o conversation:0o job_id:0o rendered_text:0o rendering:0o options_json:0o status:0o provider_guid:0o caption_guid:0o created_at:0o sent_at:0o resolved_at:0o last_error:0o attempts:0o next_attempt_at:0o last_attempt_at:0o read_at:0o reply_to:0o reply_to_guid:0o
+channel_state_card provider:0o conversation:0o subject_uri:0o target_uri:0o project_key:0o job_id:0o provider_guid:0o pinned:0o desired_fingerprint:0o rendered_fingerprint:0o status:0o attempts:0o next_attempt_at:0o last_error:0o last_edit_at:0o created_at:0o updated_at:0o pin_attempted_at:0o pin_error:0o
+check_audit_findings observation_id:0o finding_id:0o status:0o rule:0o table_name:0o file:0o statement:0o issue:0o known_shape:0o excerpt:0o
+check_compile_holds job_id:0o sealed_commit:0o attempt_id:0o check_name:0o project_id:0o input_hash:0o origin:0o merge_base:0o observed_commit:0o fingerprint_json:0o observation_id:0o observation_uri:0o incident_uri:0o reusable:0o state:0o successor_commit:0o successor_merge_base:0o successor_attempt_id:0o rearm_reason:0o retire_reason:0o created_at_ms:0o updated_at_ms:0o held_at_ms:0o source_publication_id:0o
+check_deferred_tests observation_id:0o test_id:0o duration_ms:0o attempt_count:0o
+check_in_risk_calibrators calibrator_version:0o answerer_model:0o preparer_version:0o spec_json:0o created_at_ms:0o active:0o
+check_in_risk_evaluations id:0o project_id:0o head_sha:0o base_commit_sha:0o evaluator_profile_id:0o queue_entry_id:0o status:0o error_text:0o preparer_version:0o calibrator_version:0o answerer_model:0o scoring_mode:0o shadow_only:0o arm0_finding_count:0o arm0_findings_json:0o p_compile:0o p_lint:0o p_test:0o p_joint:0o localized_crates_json:0o localized_files_json:0o modified_api_symbols_json:0o reverse_importer_crates_json:0o symbol_delta_json:0o scored_unit_count:0o latency_ms:0o cost_usd:0o created_at_ms:0o completed_at_ms:0o
+check_in_risk_outcomes id:0o project_id:0o risk_record_id:0o witness_kind:0o witness_ref_id:0o suite:0o passed:0o exact_base_verified:0o crate_name:0o include_tests:0o partner_record_id:0o survivor_verified_observation_id:0o non_training_reason:0o failure_codes_json:0o evidence_observation_ids_json:0o attached_at_ms:0o
+check_lane_adoption_waiters request_id:0o attempt_id:0o check_name:0o item_index:0o consumer:0o consumer_ref:0o state:0o observation_id:0o evidence:0o updated_ms:0o
+check_lane_adoptions request_id:0o attempt_id:0o project_id:0o check_names:0o platform:0o commit_sha:0o input_hashes:0o consumer:0o consumer_ref:0o executor_id:0o machine:0o granted_at_ms:0o state:0o stopped_at_ms:0o evidence:0o observation_id:0o updated_ms:0o recording_plans:0o executor_protocol_version:0o
+check_main_filtered_receipts project_id:0o landed_commit_sha:0o check_name:0o verdict_platform:0o source_observation_id:0o tree_hash:0o input_hash:0o environment_fingerprint:0o verdict_environment_hash:0o result_schema_version:0o landed_config_source:0o landed_defined_by_commit_sha:0o landed_config_project_id:0o landed_config_store_sha:0o base_commit_sha:0o publication_id:0o promoted_at:0o
+check_main_promotions project_id:0o landed_commit_sha:0o check_name:0o verdict_platform:0o source_observation_id:0o tree_hash:0o input_hash:0o environment_fingerprint:0o verdict_environment_hash:0o result_schema_version:0o landed_config_source:0o landed_defined_by_commit_sha:0o landed_config_project_id:0o landed_config_store_sha:0o base_commit_sha:0o publication_id:0o promoted_at:0o
+check_observation_passes observation_id:0o passed:0o bitmap:0o durations:0o
+check_observation_relabels observation_id:0o project_id:0o executor_id:0o recorded_platform:0o recorded_arch:0o corrected_platform:0o corrected_arch:0o reason:0o corrected_at:0o
+check_pass_backlog_state id:0o cursor_rowid:0o folded:0o pages:0o completed_at:0o page_rows:0o max_hold_ms:0o pages_over_250ms:0o pages_over_1s:0o resume_at:0o
+check_requests id:0o project_id:0o suite:0o revision_spec:0o subject_job_id:0o selector_json:0o retry:0o consumer:0o requester_ref:0o requester_job_id:0o priority:0o state:0o commit_sha:0o open_key:0o driven_by:0o tree_hash:0o input_hash:0o disposition:0o context_json:0o publication_id:0o request_id:0o attempt_id:0o executor:0o diagnostic:0o held_by:0o held_at_ms:0o held_count:0o pinned_executor:0o waiting_to_learn:0o observation_id:0o outcome_json:0o evidence:0o cancel_requested_by:0o accepted_at_ms:0o queued_at_ms:0o state_since_ms:0o updated_ms:0o cadence:0o number:0o selection:0o filing_sha:0o replacement_candidate_for:0o queued_replacement_reason:0o reuse_note:0o reuse_note_ms:0o reuse_environment_hash:0o filed_at_own_head:0o seat:0o seat_reason:0o paced_origin:0o merge_queue_batch_id:0o merge_queue_lane:0o merge_queue_recovery:0o merge_queue_isolation:0o
+check_result_cache project_id:0o tree_hash:0o input_hash:0o check_name:0o environment_fingerprint:0o result_schema_version:0o source_observation_id:0o exit_code:0o passed:0o output_tail:0o duration_ms:0o ran_at:0o target_results_json:0o job_id:0o cached:0o failure_kind:0o executor_id:0o executor_device_id:0o executor_connection_generation:0o executor_slot_id:0o executor_lease_epoch:0o executor_started_at_unix_ms:0o executor_finished_at_unix_ms:0o toolchain_fingerprint:0o infra_failure_streak:0o infra_escalated_at:0o defined_by_commit_sha:0o verdict_platform:0o verdict_arch:0o verdict_environment_hash:0o row_family:0o source_observation_evicted:0o config_source:0o config_project_id:0o config_store_sha:0o
+check_result_commit_aliases project_id:0o commit_sha:0o check_name:0o environment_fingerprint:0o result_schema_version:0o source_observation_id:0o tree_hash:0o input_hash:0o disposition:0o evaluated_at:0o defined_by_commit_sha:0o
+check_result_observations id:0o project_id:0o commit_sha:0o tree_hash:0o check_name:0o input_hash:0o environment_fingerprint:0o exit_code:0o verdict:0o failure_kind:0o complete:0o reusable:0o non_reusable_reason:0o parser_version:0o result_schema_version:0o ran_at:0o duration_ms:0o job_id:0o run_id:0o cadence:0o executor_id:0o executor_device_id:0o executor_connection_generation:0o executor_slot_id:0o executor_lease_epoch:0o executor_started_at_unix_ms:0o executor_finished_at_unix_ms:0o runner_build_id:0o toolchain_fingerprint:0o output_tail:0o defined_by_commit_sha:0o public_handle:0o verdict_platform:0o verdict_arch:0o verdict_environment_hash:0o selection:0o deferred_count:0o phase_setup_ms:0o phase_compile_ms:0o phase_test_ms:0o phase_doctest_ms:0o phase_publish_ms:0o phase_origin:0o compiled_units:0o phase_passes_json:0o execution_warmth:0o cell_origin_kind:0o cell_origin_distance_files:0o cell_origin_distance_crates:0o build_jobs:0o build_jobs_json:0o failure_signature:0o placement_facts:0o substrate_shape:0o plan_audit_state:0o plan_audit_note:0o verdict_result_json:0o publication_id:0o nested_sandbox_lane:0o number:0o cell_class_age_ms:0o executor_protocol_version:0o config_source:0o config_project_id:0o config_store_sha:0o compile_diagnostic_json:0o check_semantics_id:0o
+check_result_workspace_aliases project_id:0o commit_sha:0o config_store_sha:0o check_name:0o environment_fingerprint:0o result_schema_version:0o source_observation_id:0o tree_hash:0o input_hash:0o disposition:0o evaluated_at:0o
+check_test_results observation_id:0o test_id:0o status:0o duration_ms:0o attempt_count:0o failure_excerpt:0o skip_reason:0o declaration_source:0o flaky:0o started_offset_ms:0o
+check_test_roster project_id:0o check_name:0o ordinal:0o test_id:0o
+check_transport_owners project_id:0o owner_kind:0o owner_id:0o slot:0o digest:0o
+check_transport_payloads project_id:0o digest:0o byte_len:0o created_at_ms:0o payload_json:0o
+check_transport_pins project_id:0o digest:0o attached_at_ms:0o
+checkpoint_command_cache id:0o job_id:0o command:0o normalized_command:0o exit_code:0o commit_sha:0o is_dirty:0o ran_at:0o created_at:0o
+checkpoint_runs id:0o job_id:0o attempt:0o command:0o commit_sha:0o exit_code:0o passed:0o stdout_tail:0o stderr_tail:0o ran_at:0o
+ci_logs_cache id:0o run_id:0o job_name:0o log_content:0o fetched_at:0o
+codemap_cache project_id:0o base_commit_sha:0o computed_at:0o invalidated_at:0o file_count:0o edge_count:0o codemap_json:0o
+codex_pool_servers server_id:0o pool_key:0o resource_lane:0o pid:0o start_token:0o boot_id:0o started_at:0o exited_at:0o
+codex_watchdog_leases run_id:0o session_id:0o provider_turn_id:0o generation:0o runner_boot_id:0o phase:0o phase_deadline_at:0o last_provider_progress_at:0o last_worker_heartbeat_at:0o armed_at:0o updated_at:0o state:0o terminal_reason:0o successor_run_id:0o successor_turn_id:0o retry_category:0o retry_cap_at:0o retry_ingress_sequence:0o retry_cairn_turn_id:0o
+codex_watchdog_lifecycle id:0o run_id:0o session_id:0o provider_turn_id:0o generation:0o kind:0o phase:0o reason:0o details_json:0o successor_run_id:0o successor_turn_id:0o created_at:0o
+command_contention_profiles executor_class:0o compile_jobs:0o light_jobs:0o sample_count:0o updated_at_unix_ms:0o recent_multiplier_millis:0o
+command_duration_profiles identity_version:0o command_identity:0o executor_class:0o os:0o arch:0o toolchain_fingerprint:0o warmth:0o sample_count:0o updated_at_unix_ms:0o recent_duration_ms:0o
+command_outcome_history identity_version:0o command_identity:0o os:0o executor_id:0o outcome:0o signature:0o duration_ms:0o finished_at_unix_ms:0o
+command_resource_profiles identity_version:0o command_identity:0o executor_class:0o os:0o arch:0o toolchain_fingerprint:0o sample_count:0o updated_at_unix_ms:0o upper_peak_rss_bytes:0o upper_disk_delta_bytes:0o upper_duration_ms:0o confidence_millis:0o quarantined_peak_rss_bytes:0o memory_quarantine_reason:0o oom_victim_rss_bytes:0o oom_killed_at_unix_ms:0o oom_alone_machine_bytes:0o upper_process_peak_bytes:0o process_peak_name:0o oom_event_json:0o peak_tree_committed_at_unix_ms:0o lower_from_nothing:0o lower_process_peak_bytes:0o lower_process_peak_name:0o lower_tree_committed_at_unix_ms:0o lower_compiled:0o lower_since_unix_ms:0o
+comments id:0v issue_id:0v thread_id:0v content:0v source:0v created_at:0v seq:0v
+compile_facts id:0o project_id:0o tree_commit:0o tree_hash:0o base_commit:0o head_commit:0o merge_request_id:0o platform:0o executor_id:0o scope:0o check_name:0o outcome:0o signature_json:0o first_failing_crate:0o first_failing_target:0o diagnostic_tail:0o source:0o observation_id:0o repair_commit:0o written_at:0o
+condition_evaluations id:0o execution_id:0o recipe_node_id:0o result_port:0o raw_result:0o error_message:0o evaluated_at:0o outcome:0o
+config_disables project_id:0o entity_type:0o config_key:0o created_at:0o
+cut_resume_ledger source_event_id:0o turn_id:0o created_at:0o timestamp:0o sequence:0o source_rowid:0o kind:0o attempt:0o outcome:0o reason:0o permanent:0o reported_attempts:0o first_attempt_at:0o
+cut_resume_pack_backfill turn_id:0o run_id:0o
+delegated_packet_backfill_state id:0o cursor_rowid:0o moved:0o completed_at:0o
+delegated_packets execution_id:0o id:0o seq:0o parent_job_id:0o parent_turn_id:0o result_artifact_job_id:0o status:0o materialized_node_ids:0o problem_statement:0o spec:0o created_at:0o
+delivery_receipts id:0o fact_key:0o recipient_kind:0o recipient_id:0o project_id:0o fact_row_id:0o level:0o reasons_json:0o state:0o wake_id:0o message_id:0o delivered_job_id:0o push_id:0o last_refusal:0o created_at:0o updated_at:0o settled_at:0o fact_json:0o
+disclosure_actions id:0o incident_id:0o seq:0o action:0o actor:0o detail:0o created_at:0o
+disclosure_affected_records id:0o incident_id:0o sink:0o locator:0o record_class:0o occurrences:0o disposition:0o found_at:0o settled_at:0o
+disclosure_incidents id:0o secret_id:0o category:0o discovered_via:0o crossing:0o note:0o status:0o leases_revoked:0o grants_revoked:0o rotation_required:0o rotation_confirmed_at:0o discovered_at:0o updated_at:0o
+discord_surface id:0o guild_id:0o surface_kind:0o project_key:0o target_uri:0o parent_surface_id:0o remote_channel_id:0o seed_message_id:0o desired_state:0o observed_state:0o attempt_count:0o next_attempt_at:0o last_error:0o updated_at:0o
+doc_references id:0o issue_id:0o doc_path:0o created_at:0o
+effect_outbox id:0o kind:0o dedupe_key:0o payload_json:0o state:0o attempts:0o last_error:0o created_at:0o updated_at:0o retry_at:0o
+embedding_state id:0o install_boundary:0o created_at:0o provider:0o model:0o turn_dims:0o resource_dims:0o turn_walk_head:0o turn_walk_tail:0o turn_walk_open:0o turn_walk_consented:0o turn_walk_epoch:0o backfill_paused:0o
+event_read_tokens event_id:0o segments_json:0o total_tokens:0o created_at:0o
+event_vibes event_id:0o css_color:0o phase:0o friction:0o model:0o created_at:0o session_id:0o revision:0o
+events id:0v run_id:0v session_id:0v sequence:0v timestamp:0v event_type:0v data:0j parent_tool_use_id:0v created_at:0v input_tokens:0v cache_read_tokens:0v cache_create_tokens:0v output_tokens:0v turn_id:0v change_preview_status:0v change_applied_at:0v thinking_tokens:0v storage_mode:0v content_commit:0v content_render_sha:0v data_blob:0r codec:0v cost_usd:0v content_change_id:0v reported_model:0v account_id:0v selected_model:0v
+execution_agent_edits id:0o execution_id:0o agent_id:0o created_at:0o actor:0o changed:0o before:0o after:0o
+execution_gates id:0o execution_id:0o seq:0o predicate_json:0o satisfied_at:0o last_outcome:0o foreclosed_at:0o foreclosed_reason:0o created_at:0o waits_on_issue:0o
+execution_history execution_id:0v base_sha:0v tip_sha:0v pack:0o pack_idx:0o pack_hash:0v repository_id:0v archived_at:0v landing_job_id:0v landing_target:0v landing_source_tip:0v
+execution_outputs id:0o terminal_id:0o job_id:0o project_id:0o slug:0o owner_uri:0o expiry_basis:0o capture:0o capture_note:0o dropped_bytes:0o bytes:0o exit_code:0o exit_reason:0o exited_at:0o resolved_at:0o expires_at:0o created_at:0o updated_at:0o generation:0o storage_root:0o root_identity:0o relative_path:0o writer_attempt:0o request_id:0o pinned:0o evicted_at:0o delete_requested_at:0o
+execution_queue event_id:0o entry_id:0o sequence:0o runner_incarnation:0o request_id:0o attempt_id:0o project_id:0o state:0o executor_id:0o generation:0o decline_reason:0o detail:0o constraints_json:0o scoring_json:0o horizon_unix_ms:0o created_at:0o
+execution_queue_closed_incarnations runner_incarnation:0o closed_by:0o expired_entries:0o closed_at:0o
+execution_supersessions id:0o issue_id:0o superseded_execution_id:0o successor_execution_id:0o reason:0o actor_kind:0o actor_ref:0o created_at:0o
+execution_trigger_sources id:0o source_job_id:0o triggered_execution_id:0o created_at:0o
+executions id:0v recipe_id:0v issue_id:0v project_id:0v status:0v started_at:0v completed_at:0v snapshot:0o seq:0v initiator_sub:0v initiator_auth_mode:0v initiator_org_id:0v triggered_by:0v runner_device_id:0v lifecycle:0v released_at:0v release_override_json:0o filing_principal_kind:0v filing_principal_id:0v queue_state:0v gate_standing:0v gate_reason_json:0o current_pr_id:0v awaiting_artifacts:0v report_resolution_artifact_id:0v report_resolution_via:0v report_resolution_at:0v requested:0v resolved:0v
+executor_absence_incidents executor_id:0o state_json:0o
+executor_absence_notices idempotency_key:0o executor_id:0o content:0o delivered_at_ms:0o
+executor_enrollment_grants token_hash:0s device_kind:0o runner_device_id:0o expected_enrolled_endpoint_id:0o expected_device_id:0o expires_at:0o consumed_at:0o created_at:0o enrolling_principal:0o remote_enrollment_approval:0o remote_display_name:0o remote_key_fingerprint:0o
+executor_enrollments device_kind:0o enrolled_endpoint_id:0o device_id:0o runner_device_id:0o credential_hash:0s enrolled_at:0o revoked_at:0o updated_at:0o expires_at:0o previous_credential_hash:0s previous_expires_at:0o executor_name:0o superseded_credential_hash:0s superseded_at:0o enrolling_principal:0o remote_enrollment_approval:0o remote_display_name:0o remote_public_key:0o remote_asserted_key_backing:0o credential_generation:0o remote_pending_credential_hash:0s remote_pending_expires_at:0o
+executor_leases id:0o executor_id:0o executor_name:0o holder_job_id:0o holder_node_uri:0o holder_project_id:0o holder_issue_number:0o holder_thread_id:0o reason:0o state:0o authorized_by_grant_id:0o acquired_by_principal:0o acquired_at_ms:0o quiesced_at_ms:0o renewed_at_ms:0o expires_at_ms:0o released_at_ms:0o release_cause:0o released_by_principal:0o reserved_cores:0o reserved_memory_bytes:0o capacity_owner_principal:0o capacity_appearance_json:0o
+executor_preparation_refusals executor_id:0o project_id:0o environment_identity:0o setup_identity:0o command:0o program:0o diagnostic:0o recorded_at:0o
+executor_reach_history executor_id:0o history_json:0o
+executor_repairs executor_id:0o repair_epoch:0o repaired_at:0o
+fact_log id:0o project_id:0o source:0o identity:0o record_ref:0o record_id:0o fields_json:0o summary:0o presence:0o actor_job_id:0o origin_principal_json:0o origin_appearance_json:0o route_provenance:0o minted_at:0o indexed_at:0o route_state:0o route_note:0o wakes_json:0o
+fact_log_wakes id:0o recipient_key:0o job_id:0o level:0o source:0o clause_ref:0o project_id:0o first_row_id:0o last_row_id:0o count:0o opened_at:0o deliver_after:0o delivered_at:0o delivered_action:0o
+feed_cursors home_kind:0o home_id:0o acknowledged_post_id:0o last_issued_nonce:0o last_issued_through:0o acknowledged_nonce:0o updated_at:0o last_read_at:0o last_read_new:0o
+file_changes id:0o job_id:0o file_path:0o status:0o additions:0o deletions:0o previous_path:0o created_at:0o
+fork_landing_upstreams id:0o project_id:0o fork_commit:0o issue_id:0o contribution_id:0o upstream_full_name:0o upstream_sha:0o method:0o evidence:0o marked_by:0o marked_at_ms:0o cleared_at_ms:0o cleared_by:0o cleared_reason:0o
+github_app id:0o app_id:0o app_name:0o app_slug:0o private_key:0s webhook_secret:0s installation_id:0o created_at:0o updated_at:0o relay_unmapped_mention_count:0o relay_last_unmapped_event_id:0o relay_last_unmapped_repository:0o relay_last_unmapped_at:0o
+github_installations id:0o account_login:0o account_type:0o installation_id:0o created_at:0o updated_at:0o
+grant_uses id:0o workspace_id:0o project_id:0o label:0o grant_ids_json:0o run_id:0o job_id:0o node_uri:0o agent_principal_json:0o executor_id:0o surface:0o command:0o observed_account:0o started_at:0o ended_at:0o exit_code:0o
+headline_read_cursors reader:0o thread_id:0o seen_through_id:0o seen_at:0o seen_on:0o seen_appearance_json:0o
+held_publications attempt_id:0o project_id:0o store_path:0o repository_path:0o branch:0o job_id:0o base_commit:0o delta_commit:0o commit_message:0o author_name:0o author_email:0o reference:0o status:0o last_error:0o attempts:0o landed_head:0o created_at:0o updated_at:0o run_id:0o
+history_tier scope_id:0v kind:0o owner_id:0o content_hash:0v format:0o bytes:0o hot_bytes_estimate:0o row_counts:0o resolved_at:0o packed_at:0o evicted_at:0v through_generation:0o reconstruction_degraded:0o reconstruction_unverified:0o reconstruction_legacy:0o hot_drained_at:0o
+history_tier_runs run_id:0o scope_id:0o event_rows:0o last_event_at:0o
+history_tier_sessions session_id:0o scope_id:0o
+host_network_episodes id:0o host_id:0o started_at:0o ended_at:0o start_evidence:0o end_evidence:0o unobserved_gap_from:0o unobserved_gap_to:0o offline_notice_acked_at:0o recovery_notice_acked_at:0o offline_notice_claimed_by:0o offline_notice_claimed_at:0o recovery_notice_claimed_by:0o recovery_notice_claimed_at:0o
+host_offline_relaunches predecessor_run_id:0o job_id:0o session_id:0o turn_id:0o episode_id:0o launch_json:0o successor_run_id:0o state:0o failure:0o created_at:0o settled_at:0o
+human_base_merge_policy_events event_id:0o project_id:0o prior_policy_json:0o policy_json:0o installation_id:0o actor_principal_json:0o appearance_snapshot_json:0o created_at:0o
+image_refs project_id:0o issue_number:0o ordinal:0o content_hash:0o created_at:0o
+inference_deployment_loads id:0o deployment_id:0o profile_id:0o requested_at:0o sent_at:0o finished_at:0o outcome:0o load_ms:0o reason:0o footprint_json:0o footprint_source:0o peak_json:0o timing_json:0o
+inference_deployment_state deployment_id:0o phase_json:0o command_id:0o updated_at:0o progress_json:0o
+inference_deployments id:0o source:0o body_json:0o created_at:0o updated_at:0o
+inference_draft_summaries generation_id:0o revision:0o rationale:0o summary_json:0o created_at:0o
+inference_generated_profiles profile_id:0o generation_id:0o revision:0o profile_digest:0o surface_digest:0o promoted_verification_id:0o active:0o inventory_revision:0o
+inference_generation_replacements generation_id:0o profile_id:0o model:0o prior_generation_id:0o prior_revision:0o inventory_revision:0o profile_digest:0o surface_digest:0o body_json:0o updated_at:0o captured_at:0o
+inference_generation_runs run_id:0o generation_id:0o job_id:0o issue_id:0o marked_at:0o
+inference_generations id:0o project_id:0o issue_id:0o job_id:0o node_uri:0o model:0o pool:0o state:0o draft_profile:0o draft_written_at:0o hardware_json:0o outcome_json:0o started_at:0o finished_at:0o mode:0o execution_id:0o draft_revision:0o draft_digest:0o verification_id:0o cleanup_pending:0o profile_artifact_id:0o profile_revision:0o profile_surface_digest:0o profile_verification_id:0o profile_confirmed_at:0o attempts:0o
+inference_machines id:0o source:0o body_json:0o created_at:0o updated_at:0o
+inference_models id:0o source:0o body_json:0o created_at:0o updated_at:0o
+inference_pin_moves id:0o profile_id:0o candidate_id:0o pool_id:0o template_id:0o from_engine:0o to_engine:0o profile_digest:0o candidate_digest:0o surface_digest:0o governed:0o approved_by:0o approved_at:0o verification_id:0o state:0o reason:0o started_at:0o finished_at:0o
+inference_profiles id:0o source:0o body_json:0o created_at:0o updated_at:0o
+inference_requests id:0o pool:0o deployment:0o model:0o requester:0o created_at:0o state:0o state_at:0o reason:0o
+inference_runs id:0o model:0o pool_id:0o project_id:0o requested_by:0o generation_id:0o profile_id:0o deployment_id:0o request_id:0o verification_id:0o outcome:0o reason:0o created_at:0o updated_at:0o finished_at:0o source:0o
+inference_verifications id:0o profile_id:0o profile_digest:0o pool_id:0o deployment_id:0o machines_json:0o requested_by:0o started_at:0o finished_at:0o outcome:0o stage:0o reason:0o load_ms:0o footprint_json:0o context_tokens:0o kv_tokens:0o ttft_ms:0o decode_tps:0o prefill_tps:0o embed_tps:0o engine_version:0o generation_id:0o run_id:0o created_deployment:0o footprint_source:0o endpoint_max_tokens:0o timing_json:0o decide_ms:0o cause:0o
+ingress_endpoints id:0o channel_id:0o project_id:0o name:0o provider:0o topic:0o status:0o granted_at:0o created_at:0o revoked_at:0o url:0o rejected_count:0o orphaned_at:0o
+ingress_events id:0o endpoint_id:0o endpoint_name:0o project_id:0o relay_event_id:0o delivery_id:0o delivery_key:0o type:0o verification:0o sender_json:0o body:0o received_at:0o recorded_at:0o status:0o note:0o fact_id:0o
+integrity_sweep_state id:0o last_swept_at:0o
+issue_criteria id:0o project_id:0o issue_id:0o metric_name:0o metric_id:0o recipient_thread_id:0o created_by:0o filed_recipe:0o filed_model:0o filed_effort:0o created_at_ms:0o updated_at_ms:0o edit_count:0o comparison:0o threshold:0o within_seconds:0o starts:0o min_n:0o confidence:0o first_comparison:0o first_threshold:0o first_within_seconds:0o state:0o reason:0o baseline_from_ms:0o baseline_to_ms:0o baseline_value:0o baseline_readings:0o baseline_failed:0o baseline_at_ms:0o frozen_at_ms:0o merge_commit:0o base_commit:0o live_at_raw:0o start_kind:0o recipe:0o model:0o start_at_ms:0o deadline_at_ms:0o metric_generation:0o judged_value:0o judged_readings:0o judged_failed:0o verdict_at_ms:0o
+issue_duplicate_resolutions issue_id:0o resolution_generation:0o owner_issue_id:0o recorded_at:0o
+issue_edit_provenance id:0v issue_id:0v actor_label:0v appearance_snapshot_json:0a created_at:0v
+issue_endorsement_events id:0o issue_id:0o principal_key:0o action:0o reason:0o cause:0o actor_json:0o appearance_json:0o at:0o
+issue_endorsements issue_id:0o principal_key:0o reason:0o since:0o ended_at:0o ended_by:0o
+issue_filing_candidates issue_id:0o rank:0o candidate_issue_id:0o
+issue_filing_lookups issue_id:0o outcome:0o detail:0o gate:0o elapsed_ms:0o replied_at:0o
+issue_labels issue_id:0v label_id:0v created_at:0v
+issue_workspaces issue_id:0o execution_id:0o surface:0o layout_json:0o schema_version:0o updated_at:0o revision:0o
+issues id:0v project_id:0v number:0v title:0v description:0v status:0v priority:0v completed_at:0v dismissed_at:0v created_at:0v updated_at:0v model:0v merged_at:0v closed_at:0v progress:0v attention:0v parent_issue_id:0v parent_job_id:0v parent_thread_id:0v author_principal_json:0p appearance_snapshot_json:0a resolution_generation:0v quiet_failure_generation:0v done_at:0v done_artifact_uri:0v done_title:0v done_via:0v run_request_resolution_edges:0o
+jj_branch_recoveries id:0o project_id:0o store_path:0o scope:0o status:0o phase:0o budget_class:0o principal:0o operation:0o affected:0o coordinates:0o diagnostic:0o generation:0o repair_attempts:0o next_repair_at:0o last_repair_outcome:0o notice_pending:0o created_at:0o updated_at:0o repaired_at:0o
+jj_reconcile_incoming_files intent_id:0o bookmark:0o path:0o status:0o classification:0o marker_disposition:0o
+jj_reconcile_intents id:0o project_id:0o store_path:0o target_branch:0o destination_commit:0o trigger_sources_json:0o status:0o lease_owner:0o lease_expires_at:0o last_diagnostic:0o created_at:0o updated_at:0o
+jj_reconcile_items intent_id:0o bookmark:0o observed_tip:0o status:0o failure_kind:0o outcome_kind:0o suppression_fingerprint:0o last_diagnostic:0o attempt_count:0o notification_sent:0o updated_at:0o diagnostic_version:0o conflict_condition:0o base_commit:0o ours_commit:0o theirs_commit:0o conflicted_tip:0o incoming_pr_number:0o incoming_issue:0o incoming_base_branch:0o marker_state:0o marker_diagnostic:0o resolution_state:0o replay_requested_at:0o resolution_basis_json:0o replay_requested_tip:0o replay_requested_destination:0o replay_request_id:0o replay_resolution:0o replay_drop_incoming_reason:0o replay_served_at:0o replay_result_json:0o held_replay_source_cut:0o held_replay_source_tip:0o replay_parent_request_id:0o heal_refusal_json:0o
+jj_reconcile_quarantines project_id:0o store_path:0o bookmark:0o failure_kind:0o fingerprint:0o last_diagnostic:0o strike_count:0o created_at:0o updated_at:0o
+job_artifact_inputs job_id:0o producer_job_id:0o output_name:0o version:0o updated_at:0o
+job_browsers id:0o job_id:0o project_id:0o slug:0o webview_label:0o url:0o title:0o status:0o created_at:0o closed_at:0o last_active_at:0o
+job_file_activity id:0o job_id:0o file_path:0o action:0o created_at:0o
+job_history_revisions job_id:0o revision:0o send_generation:0o provider_continuation_unsafe:0o
+job_presence job_id:0o project_id:0o issue_number:0o role:0o agent_config_id:0o verb:0o file_paths:0o ts_ms:0o
+job_repls id:0o job_id:0o project_id:0o slug:0o interpreter:0o deps:0o generation:0o status:0o exit_reason:0o bindings:0o created_at:0o exited_at:0o
+job_terminals id:0o job_id:0o project_id:0o run_id:0o session_id:0o command:0o title:0o description:0o status:0o exit_code:0o created_at:0o exited_at:0o slug:0o output_tail:0o lease_id:0o lease_incarnation_id:0o lease_epoch:0o process_generation:0o residency_holder:0o residency_incarnation_id:0o cell_epoch:0o exit_reason:0o executor_selector:0o created_by_run_id:0o lost_at:0o restart_policy:0o
+jobs id:0v execution_id:0v recipe_node_id:0v parent_job_id:0v branch:0v base_commit:0v current_session_id:0v status:0v agent_config_id:0v issue_id:0v project_id:0v task_description:0v created_at:0v updated_at:0v completed_at:0v parent_tool_use_id:0v task_index:0v started_at:0v model:0v node_name:0v base_branch:0v current_turn_id:0v resume_session_id:0v uri_segment:0v pack_anchor:0v child_base:0v output_contract:0o thread_id:0v turn_end_check_attempt_id:0v goal_intent:0v service_thread_id:0v return_followup_turn_id:0v return_abandoned_at:0v selection:0o plan_checked_base_commit:0v head_turn:0v activity_at:0v turn_end_attempt_state:0v open_cairn_waits:0v hold_standing:0v open_check_requests:0v open_questions:0v open_permissions:0v handoff_followup_turn_id:0v handoff_unwritten_at:0v rounds_run:0v rounds_allowed:0v rounds_granted:0v rounds_stopped_at:0v review_anchor_head:0v review_anchor_round:0v delivery_lifecycle:0v first_completed_at:0v handoff_followup_head:0v handoff_followup_nudges:0v handoff_unwritten_reason:0v submission_gate:0v dead_air_anchor_at:0v dead_air_escalations:0v dead_air_operator_anchor:0v dead_air_deferred_until:0v dead_air_deferred_by:0v review_anchor_artifact_id:0v
+js_cell_state job_id:0o thread_id:0o key:0o bytes:0o updated_at_ms:0o value_json:0o
+js_cell_state_owners job_id:0o thread_id:0o updated_at_ms:0o
+labels id:0v workspace_id:0v name:0v color:0v created_at:0v updated_at:0v
+landing_allocations id:0o project_id:0o kind:0o value:0o name:0o provisional:0o issue_id:0o branch:0o landed_commit:0o allocated_at:0o
+mac_key_forced_removals id:0o key_id:0o installation_id:0o credential_scope:0o requested_at_ms:0o effective_at_ms:0o state:0o settled_at_ms:0o principal_json:0o appearance_json:0o
+machine_service_launches id:0o at_ms:0o machine:0o service_key:0o path:0o source:0o program:0o set_by_json:0o confinement:0o session_id:0o
+main_cadence_backstop id:0o next_due_unix_ms:0o
+main_cadence_interruptions project_id:0o check_name:0o platform:0o commit_sha:0o stopped_at:0o executor_id:0o build_id:0o source_commit:0o
+main_cadence_restart_streaks project_id:0o check_name:0o platform:0o cancels_json:0o last_complete_commit:0o last_complete_ran_at_ms:0o announced_count:0o updated_at_ms:0o
+main_incident_budget project_id:0o window_started:0o created_count:0o
+main_incident_evidence project_id:0o fingerprint:0o event_key:0o draft_json:0o body:0o observation_id:0o author_principal_json:0o appearance_snapshot_json:0o created_at:0o issue_id:0o issue_uri:0o generation:0o comment_id:0o filed_at:0o last_error:0o attempts:0o
+main_incident_fixes id:0o project_id:0o incident_issue_id:0o fix_issue_id:0o stamped_by_json:0o stamped_at:0o cleared_at:0o cleared_by_json:0o
+main_incident_sources project_id:0o event_key:0o observation_id:0o check_name:0o platform:0o commit_sha:0o notify:0o lane_kind:0o cause_class:0o cause:0o created_at:0o processed_at:0o error:0o attempts:0o held_until:0o
+main_incidents project_id:0o fingerprint:0o generation:0o identity:0o signature:0o class:0o issue_id:0o created_at:0o
+memory_kill_events scope_kind:0o scope_key:0o executor_class:0o os:0o arch:0o toolchain_fingerprint:0o killed_at_unix_ms:0o event_json:0o
+merge_attempt_events event_id:0o attempt_id:0o sequence:0o project_id:0o merge_request_id:0o job_id:0o state:0o target_ref:0o source_ref:0o intent_digest_sha256:0o challenge_id:0o approval_id:0o policy_json:0o initiating_principal_json:0o initiating_appearance_json:0o authority_decision_json:0o human_principal_json:0o human_appearance_json:0o verification_json:0o detail:0o created_at:0o
+merge_queue_batch_lanes batch_id:0o lane_key:0o project_id:0o check_request_id:0o observation_id:0o created_at_ms:0o settled_at_ms:0o
+merge_queue_batch_members batch_id:0o entry_id:0o project_id:0o position:0o
+merge_queue_batches id:0o project_id:0o pool:0o purpose:0o parent_batch_id:0o incident_ref:0o base_sha:0o candidate_sha:0o tree_oid:0o sealed_json:0o publication_ref:0o state:0o wait:0o state_reason:0o claim_generation:0o created_at_ms:0o state_since_ms:0o updated_ms:0o finished_at_ms:0o
+merge_queue_entries id:0o project_id:0o issue_id:0o branch:0o head_sha:0o authorization_ref:0o priority:0o risk_tier:0o risk_reason:0o scope_json:0o evaluated_base_sha:0o quarantine_ref:0o reentry_of:0o fix_round:0o checked_in_at_ms:0o first_checked_in_at_ms:0o state:0o state_reason:0o state_since_ms:0o updated_ms:0o owner_batch_id:0o publication_id:0o execution_id:0o node_id:0o submission_id:0o wait:0o wait_since_ms:0o wait_notified_ms:0o incident_ref:0o wait_base_sha:0o precondition:0o precondition_base_sha:0o
+merge_queue_events id:0o project_id:0o subject_kind:0o subject_id:0o from_state:0o to_state:0o wait:0o reason:0o at_ms:0o
+merge_queue_fixes entry_id:0o project_id:0o issue_id:0o incident_ref:0o ejection:0o landed_sha:0o original_head:0o diagnostics:0o fix_round:0o execution_id:0o opened_at_ms:0o deadline_ms:0o state:0o reentry_entry_id:0o reason:0o settled_at_ms:0o notified_at_ms:0o
+merge_queue_incidents id:0o project_id:0o signature_json:0o opened_at_ms:0o rounds:0o state:0o escalated_at_ms:0o updated_ms:0o suspects_json:0o window_started_ms:0o
+merge_queue_outbox id:0o project_id:0o dedupe_key:0o kind:0o subject_id:0o payload_json:0o created_at_ms:0o attempts:0o next_attempt_ms:0o last_error:0o delivered_at_ms:0o
+merge_queue_project_state project_id:0o batch_cap:0o updated_ms:0o
+merge_request_changed_files_backfill_state id:0o cursor_rowid:0o filled:0o completed_at:0o
+merge_requests id:0o job_id:0o project_id:0o issue_id:0o title:0o body:0o source_branch:0o target_branch:0o status:0o merge_method:0o additions:0o deletions:0o changed_files:0o commit_count:0o merged_commit:0o checks_json:0o checks_status:0o opened_at:0o merged_at:0o closed_at:0o updated_at:0o github_pr_number:0o github_pr_url:0o github_state:0o github_review:0o github_mergeable:0o github_fetched_at:0o is_local:0o head_sha:0o merged_source_commit:0o issue_resolution_generation:0o prose_hold_state:0o prose_hold_artifact_id:0o prose_hold_since:0o prose_hold_reason:0o prose_hold_claimed_at:0o prose_hold_claim:0o forge_waiters:0o
+message_recipients message_id:0o position:0o recipient_job_id:0o recipient_run_id:0o created_at:0o wake:0o recipient_client_id:0o
+message_replacements id:0o job_id:0o idempotency_key:0o request_payload:0o expected_history_revision:0o send_generation:0o target_delivery_id:0o target_revision:0o captured_turn_id:0o captured_run_id:0o old_session_id:0o replacement_payload:0o cut_event_id:0o cut_item_ordinal:0o abandoned_event_ids:0o effects_notice:0o continuation:0o provider_continuation_unsafe:0o stage:0o failure_code:0o new_session_id:0o new_turn_id:0o new_run_id:0o replacement_event_id:0o installed_revision:0o created_at:0o context_cut_event_id:0o context_cut_item_ordinal:0o draft_dismissed_at:0o native_start_token:0o
+message_stream_chunks id:0o stream_id:0o kind:0o chunk_index:0o data:0o char_count:0o created_at:0o
+message_streams id:0o run_id:0o session_id:0o turn_id:0o backend:0o sequence:0o status:0o version:0o content_chars:0o thinking_chars:0o chunk_count:0o final_event_id:0o abort_reason:0o created_at:0o updated_at:0o finalized_at:0o
+messages id:0v channel_type:0v channel_id:0v sender_run_id:0v sender_name:0v content:0v created_at:0v urgency:0v wake_cause:0v number:0v sender_appearance_json:0a sender_label:0v operator_job_id:0v operator_source_payload:0o operator_author_provenance:0v
+metric_alert_events id:0o metric_id:0o transition:0o reading_id:0o reading_at_ms:0o recorded_at_ms:0o generation:0o alert_op:0o alert_threshold:0o alert_consecutive:0o alert_recipients:0o
+metric_readings id:0o metric_id:0o generation:0o status:0o at_ms:0o recorded_at_ms:0o started_at_ms:0o completed_at_ms:0o value:0o n:0o revision:0o error:0o
+metrics id:0o project_id:0o name:0o owner_thread_id:0o owner_name:0o source_kind:0o sql:0o cadence_seconds:0o unit:0o description:0o validation_issue_uri:0o validation:0o validation_error:0o status:0o unavailable_since_ms:0o generation:0o created_by:0o created_at_ms:0o updated_at_ms:0o retired_at_ms:0o scheduled_due_at_ms:0o next_due_at_ms:0o last_started_at_ms:0o current_attempt_id:0o lease_until_ms:0o alert_op:0o alert_threshold:0o alert_consecutive:0o alert_recipients:0o alert_streak:0o alerting:0o alert_evidence_at_ms:0o alert_coverage_started_at_ms:0o
+model_pins deployment_id:0o model:0o holder:0o at:0o
+model_pool_preferences pool_key:0o warm_model:0o idle_override_secs:0o updated_at:0o
+model_requests id:0o ts:0o door:0o client_id:0o principal_json:0o appearance_json:0o model_asked:0o model:0o provider:0o account_id:0o sent_model:0o status:0o stream:0o input_tokens:0o output_tokens:0o cached_tokens:0o cost:0o latency_ms:0o wait_ms:0o upstream_request_id:0o grant_id:0o outcome:0o detail:0o
+node_scratch_replicas scratch_id:0o executor_id:0o synced_commit:0o synced_written_bytes:0o dirty:0o refused_bytes:0o updated_at:0o
+node_scratches id:0o project_id:0o owner_uri:0o thread_id:0o issue_id:0o head_commit:0o head_bytes:0o head_seq:0o written_bytes:0o head_executor_id:0o created_at:0o closed_at:0o retired_at:0o owner_generation:0o
+node_tools job_id:0v name:0v definition:0j
+object_grant_events id:0o grant_id:0o kind:0o asserted_by_json:0o observed:0o principal_json:0o audience_json:0o scope_json:0o request_id:0o attempt_id:0o expires_at:0o reason:0o bytes:0o build:0o build_ms:0o occurred_at:0o
+operator_deliveries id:0o job_id:0o source_queue_id:0o source_payload:0o author_provenance:0o event_id:0o item_ordinal:0o run_id:0o session_id:0o turn_id:0o delivery_order:0o current_revision:0o provider_checkpoint:0o created_at:0o
+operator_messages id:0o project_id:0o sender_home:0o sender_job_id:0o via:0o content:0o default_text:0o headline:0o headline_thread_id:0o headline_row_id:0o created_at:0o seen_at:0o seen_via:0o answered_at:0o answered_via:0o answer_ref:0o number:0o
+operator_notification_dismissals entry_key:0o project_id:0o dismissed_at:0o
+operator_notifications kind:0o source_id:0o project_id:0o job_id:0o turn_id:0o issue_id:0o at:0o cause_open:0o resolved_at:0o job_live:0o on_current_turn:0o turn_cancelled:0o background:0o issue_resolved_at:0o stale_at:0o deferral_id:0o resurfaced_by:0o detail_json:0o owed_until:0o
+outbound_calls id:0o created_at:0o principal:0o run_id:0o initiation:0o slot:0o provider:0o credential_ref:0o outcome:0o result_count:0o duration_ms:0o search_read_id:0o
+paced_account_drains account_id:0o resets_at:0o drained_at:0o
+page_calls id:0o project_id:0o page_artifact_id:0o page_uri:0o page_version:0o actor_json:0o verb:0o targets_json:0o outcome:0o detail:0o created_at:0o
+parent_headline_cursors child_thread_id:0o parent_thread_id:0o seen_through_id:0o seen_at:0o
+parent_wakes kind:0o source_id:0o project_id:0o job_id:0o turn_id:0o child_thread_id:0o parent_thread_id:0o parent_issue_id:0o parent_job_id:0o at:0o background:0o detail_json:0o state:0o due_at:0o next_attempt_at:0o attempts:0o last_error:0o finished_at:0o
+pending_injections id:0o session_id:0o injection_type:0o content:0o source_id:0o priority:0o status:0o created_at:0o injected_at:0o
+permission_requests id:0o run_id:0o tool_use_id:0o tool_name:0o tool_input:0o status:0o response:0o created_at:0o responded_at:0o turn_id:0o job_id:0o uri_segment:0o resolution_id:0o resolution_surface:0o resolution_provider:0o resolution_conversation:0o resolution_actor:0o resume_error:0o successor_turn_id:0o
+pipe_floor_engagements id:0o host:0o build_id:0o opened_at_ms:0o opening_reading_bytes:0o opening_at_least:0o opening_assessment:0o cleared_at_ms:0o clearance:0o census_json:0o census_at_ms:0o reclamation:0o reclamation_detail:0o
+pipe_floor_releases engagement_id:0o seq:0o run_id:0o session_id:0o job_id:0o backend:0o released_at_ms:0o leader_exit_confirmed:0o before_bytes:0o after_bytes:0o after_at_least:0o census_delta_json:0o surviving_descendants_json:0o outcome:0o
+placement_defaults id:0o job_id:0o thread_id:0o selector:0o set_by:0o set_at:0o cleared_reason:0o cleared_at:0o clear_noticed:0o
+post_comments id:0v post_id:0v content:0v author_principal_json:0p appearance_snapshot_json:0a created_at:0v
+posts id:0v project_id:0v title:0v content:0v author_principal_json:0p appearance_snapshot_json:0a created_at:0v
+pr_conflict_probes project_id:0o branch:0o source_head:0o base_head:0o result_json:0o
+pr_node_port_fires id:0o execution_id:0o recipe_node_id:0o port:0o fired_at:0o
+pr_publish_attempts id:0o action_run_id:0o cycle:0o attempt:0o input_revision:0o outcome:0o detail:0o started_at:0o settled_at:0o dispatched_at:0o
+pr_resolution_attributions id:0o merge_request_id:0o action:0o actor_kind:0o actor_identity:0o surface:0o lane_snapshot:0o created_at:0o
+pr_submissions id:0o project_id:0o issue_id:0o execution_id:0o job_id:0o node_id:0o merge_request_id:0o pr_number:0o branch:0o head_oid:0o base_oid:0o generation:0o artifact_id:0o artifact_version:0o publish_attempt_id:0o carried_from:0o submitted_at_ms:0o superseded_at_ms:0o superseded_by:0o
+prepared_ordinary_launches request_id:0o job_id:0o run_id:0o session_id:0o turn_id:0o execution_id:0o prompt:0o reason:0o session_start_json:0o model:0o agent_config_json:0o output_schema_json:0o runtime_capability_json:0o provider_account_id:0o identity_override_json:0o created_at:0o origin:0o resume_json:0o launch_branch_json:0o route:0o pool_ineligible_reason:0o
+prepared_runtime_calls request_id:0o run_id:0o prepared_json:0o created_at:0o
+preview_captures id:0o run_id:0o project_id:0o branch:0o issue_id:0o commit_id:0o ui_tree_hash:0o route_index:0o route_path:0o route_label:0o image_uri:0o captured_at:0o
+preview_events id:0o project_id:0o issue_id:0o branch:0o commit_id:0o kind:0o actor:0o source:0o detail:0o at:0o
+previews id:0o project_id:0o branch:0o issue_id:0o job_id:0o commit_id:0o runner_kind:0o runner_commit:0o backend_key:0o state:0o failure_attribution:0o failure:0o routes:0o vite_port:0o runner_port:0o url:0o seed_built_at:0o started_at:0o ready_at:0o stopped_at:0o stop_reason:0o touched_at:0o failure_log:0o
+project_learned_requirements project_id:0o requirement:0o evidence_repository:0o executor_id:0o observation_id:0o first_learned_at_ms:0o last_seen_at_ms:0o
+project_library_trust project_id:0o project_key:0o project_path:0o trusted_by_json:0o trusted_at_ms:0o
+projects id:0v workspace_id:0v name:0v key:0v repo_path:0v context:0v docs_enabled:0v default_branch:0v next_issue_number:0v created_at:0v updated_at:0v ci_commands:0o setup_commands:0o terminal_commands:0o config:0o remote_url:0g hidden:0v is_workspace:0v repository_id:0v next_thread_number:0v human_base_merge_policy:0v next_tenet_number:0v tenet_release:0v config_source:0v upstream_full_name:0v upstream_default_branch:0v upstream_tracking:0v upstream_auto_sync:0v
+prompts id:0o run_id:0o questions:0o response:0o created_at:0o answered_at:0o turn_id:0o uri_segment:0o job_id:0o tool_use_id:0o resolution_id:0o resolution_surface:0o resolution_provider:0o resolution_conversation:0o resolution_actor:0o mcp_wait_id:0o mcp_consumed_at:0o withdrawn_at:0o withdrawn_cause:0o resume_error:0o background:0o context:0o asked_recipient_kind:0o source_prompt_id:0o
+provider_limit_holds id:0o job_id:0o run_id:0o turn_id:0o backend:0o account_id:0o retry_not_before:0o boundary_source:0o observed_text:0o observed_count:0o launch_attempts:0o state:0o created_at:0o updated_at:0o resolved_at:0o resume_gate:0o boundary_account_id:0o kind:0o subject:0o resume_json:0o launch_failures_json:0o
+publication_legs publication_id:0o target:0o leg:0o seq:0o builder:0o builder_kind:0o state:0o reason:0o started_at:0o ended_at:0o assets_json:0o artifact_location:0o signer_json:0o verifier_json:0o build_jobs_json:0o log_ref:0o request_id:0o mode:0o
+publications id:0o project_id:0o kind:0o commit:0o protocol:0o trigger:0o requested_by:0o force_targets_json:0o tool:0o plan_json:0o mode:0o state:0o summary:0o created_at:0o ended_at:0o live_targets_json:0o act_id:0o version:0o start_key:0o channel:0o
+purpose_debts purpose_key:0o request_id:0o attempt_id:0o state:0o phase:0o executor_id:0o generation:0o dispatched_at:0o cause_json:0o confirmation_json:0o retired_at:0o updated_at:0o
+quarantined_records sink:0o locator:0o incident_id:0o quarantined_at:0o released_at:0o released_by:0o
+queue_comparisons id:0o project_id:0o owner_key:0o job_id:0o generation:0o execution_id:0o membership_id:0o issue_a:0o issue_b:0o text_hash_a:0o text_hash_b:0o context_version:0o scorer:0o scorer_version:0o created_at:0o payload:0o terminal_at:0o archive_hash:0o
+queue_coverage runner_id:0o started_at:0o observed_through:0o
+queue_decisions seq:0o runner_id:0o observed_at:0o cause:0o cap:0o prior_seated_external:0o seated_external:0o
+queue_overrides id:0o project_id:0o owner_key:0o execution_id:0o membership_id:0o actor_json:0o operation:0o before_json:0o after_json:0o protection_before:0o protection_after:0o comparison_ids_json:0o created_at:0o payload:0o
+queue_placement_jobs id:0o project_id:0o owner_key:0o kind:0o execution_id:0o membership_id:0o state:0o generation:0o context_version:0o queue_version:0o lease_owner:0o lease_generation:0o lease_expires_at:0o next_attempt_at:0o started_at:0o completed_at:0o last_rescore_started_at:0o summary_generation:0o summary_delivered_generation:0o decide_calls:0o input_tokens:0o output_tokens:0o created_at:0o updated_at:0o progress:0o payload:0o operational_payload_pruned_at:0o baseline_context_version:0o
+queue_placements sequence:0o id:0o project_id:0o owner_key:0o execution_id:0o membership_id:0o job_id:0o generation:0o status:0o context_version:0o scorer:0o scorer_version:0o reason:0o application_key:0o applied_at:0o created_at:0o payload:0o terminal_at:0o archive_hash:0o
+queue_position_locks execution_id:0o project_id:0o owner_key:0o membership_id:0o actor_json:0o created_at:0o payload:0o
+queue_seat_losses loss_decision_id:0o runner_id:0o project_id:0o execution_id:0o membership_id:0o seat_epoch:0o prior_place:0o effective_place:0o old_group:0o new_group:0o cause:0o
+queue_summary_cursors lane:0o after_id:0o
+queue_thread_pressure seq:0o runner_id:0o project_id:0o thread_id:0o seated_external:0o observed_at:0o
+queue_turn_stop_outbox turn_id:0o runner_id:0o project_id:0o membership_id:0o loss_decision_id:0o stopped_at:0o cause:0o seated_external_at_decision:0o published_at:0o
+queue_turn_stops runner_id:0o project_id:0o membership_id:0o loss_decision_id:0o turn_id:0o stopped_at:0o cause:0o seated_external_at_decision:0o
+queue_unseated_wakes runner_id:0o project_id:0o membership_id:0o wait_cycle:0o ready_at:0o seated_at:0o closed_at:0o
+queued_messages id:0o job_id:0o content:0o delivery:0o created_at:0o delivered_at:0o kind:0o resolution:0o operator_source_payload:0o operator_author_provenance:0o
+rebuilds id:0o created_at:0o record_json:0o request_id:0o attempt_id:0o authorization_event_id:0o old_boot_id:0o new_boot_id:0o old_commit:0o new_commit:0o
+recipe_option_sets project_id:0o candidates_hash:0o candidates:0o created_at:0o
+recipe_resolutions id:0o project_id:0o issue_id:0o execution_id:0o created_at:0o created_by:0o created_by_kind:0o source:0o resolved_recipe:0o measured_by:0o reason:0o confidence:0o abstain_reason:0o chooser_recipe:0o chooser_confidence:0o chooser_reason:0o chooser_measured_by:0o candidates_hash:0o overrides:0o preview:0o supersedes_execution_id:0o
+ref_store_maintenance store_path:0o project_id:0o prune_policy:0o updated_at:0o
+ref_store_samples id:0o project_id:0o store_path:0o kind:0o started_at:0o finished_at:0o outcome:0o packed_bytes:0o packed_entries:0o loose_refs:0o ref_locks:0o namespaces_json:0o jj_store_bytes:0o removed_keep_refs:0o removed_cairn_refs:0o ops_abandoned:0o ops_reparented:0o detail_json:0o duration_ms:0o packs:0o kept_packs:0o pack_bytes:0o loose_objects:0o multi_pack_index:0o reclaimed_bytes:0o
+relay_channel id:0o channel_id:0o secret:0o public_key:0o private_key_encrypted:0o key_rotated_at:0o pending_public_key:0o pending_private_key_encrypted:0o last_event_sync:0o drained_at:0o health_state:0o health_reason:0o first_failure_at:0o last_failure_at:0o consecutive_failures:0o failing_event_id:0o failing_event_at:0o last_successful_delivery_at:0o undeliverable_since_healthy:0o created_at:0o updated_at:0o sealing_public_key:0o sealing_seed_encrypted:0o pending_sealing_public_key:0o pending_sealing_seed_encrypted:0o sealing_registered_at:0o sealing_boundary:0o classical_retired_at:0o downgrades_passed_through:0o
+remote_lifecycle_actions id:0o job_id:0o action:0o actor:0o created_at:0o
+repl_exchanges id:0o repl_id:0o project_id:0o generation:0o seq:0o origin:0o code:0o status:0o value:0o stdout:0o stderr:0o error:0o note:0o duration_ms:0o truncated:0o started_at:0o
+replay_comparisons id:0o project_id:0o store_path:0o bookmark:0o before_commit:0o after_commit:0o outcome:0o reason:0o observed_ms:0o
+replay_cost_samples id:0o project_id:0o store_path:0o branch:0o engine_version:0o budget_class:0o outcome:0o recorded_at:0o evidence_json:0o
+replay_timeout_blockers project_id:0o store_path:0o branch:0o head:0o base:0o mode:0o resolution:0o engine_version:0o base_branch:0o recorded_at:0o evidence_json:0o
+request_attempt_carries parent_attempt_id:0o child_attempt_id:0o root_event_id:0o created_at:0o
+request_attempt_members attempt_id:0o request_id:0o contributions_json:0o
+request_attempts id:0o cohort_id:0o authorization_event_id:0o acceptance_json:0o state:0o claim_id:0o outcome:0o report_json:0o updated_at:0o settled:0o granted_at:0o held_run_inputs:0o
+request_chains parent_attempt_id:0o ordinal:0o kind:0o commit_id:0o deadline_unix_ms:0o state:0o child_request_id:0o child_attempt_id:0o child_uri:0o refusal:0o wake_destinations_json:0o created_at:0o updated_at:0o
+request_cohort_members cohort_id:0o request_id:0o
+request_cohorts id:0o workspace_id:0o coalescing_key:0o kind:0o state:0o revision:0o created_at:0o updated_at:0o
+request_facts cohort_id:0o version:0o revision:0o schema_version:0o observed_at:0o document_json:0o unavailable_reason:0o
+request_outbox id:0o request_id:0o kind:0o destination:0o payload_json:0o created_at:0o delivered_at:0o last_attempt_at:0o last_error:0o
+request_report_receipts id:0o attempt_id:0o claim_id:0o report_json:0o created_at:0o
+request_requesters id:0o request_id:0o origin_uri:0o run_id:0o principal_json:0o wake_destination:0o rationale:0o requirements_json:0o minimum_target:0o normalized_target_json:0o filing_key:0o active:0o satisfied_by_attempt:0o created_at:0o owner_uri:0o answered_by_call:0o withdrawal_json:0o filer_appearance_json:0o
+request_waiting contribution_id:0o uri:0o
+requests id:0o workspace_id:0o kind:0o target:0o target_identity:0o coalescing_key:0o cohort_id:0o state:0o revision:0o created_at:0o updated_at:0o current_attempt:0o fulfilled_by_attempt:0o report_json:0o number:0o filing_issue_generation:0o run_request_retained_edge:0o run_request_filing_resolved:0o
+resident_kills_learned executor_class:0o killed_at_unix_ms:0o pid:0o
+resolution_cleanups kind:0o subject_id:0o run_id:0o resolution:0o resolution_generation:0o token:0o recorded_at:0o attempts:0o retry_at_ms:0o pending_reason:0o resources_settled_at_ms:0o tail_settled_at_ms:0o teardown_settled_at_ms:0o scratch_settled_at_ms:0o
+resource_embeddings uri:0o embedding:0o model:0o dims:0o created_at:0o updated_at:0o text_hash:0o
+resource_notices id:0o project_id:0o resource_uri:0o author:0o text:0o refs:0o created_at:0o expires:0o shown_count:0o
+resource_surfacings id:0o session_id:0o uri:0o rank:0o sim:0o surfaced_at:0o read_at:0o
+response_invocations id:0o response_id:0o scope_key:0o seq:0o project_id:0o caller_kind:0o caller_label:0o caller_run_id:0o rendered_prompt:0o args_json:0o status:0o output_text:0o error:0o model:0o backend:0o latency_ms:0o input_tokens:0o output_tokens:0o cost:0o created_at:0o account_id:0o
+route_decision_feedback id:0o project_key:0o event_id:0o route_id:0o decision_node:0o question:0o question_text:0o source:0o recipient_thread:0o outcome:0o pick:0o probability:0o measured_by:0o revision:0o picks_json:0o addresses_from:0o verdict:0o reroute_to:0o note:0o labelled_by:0o first_labelled_at:0o labelled_at:0o engaged:0o engaged_by:0o engagement_checked_at:0o event_at:0o swept_at:0o
+route_decision_feedback_cursor id:0o fact_log_id:0o
+route_firings id:0o route_id:0o scope_key:0o seq:0o project_id:0o trigger_source:0o fact_identity:0o status:0o drop_reason:0o transforms_json:0o sink_kind:0o sink_ref:0o error:0o created_at:0o fact_summary:0o payload_text:0o fact_log_id:0o
+run_activity_minutes run_id:0o minute_start:0o
+run_batch_adopted_outcomes request_id:0o attempt_id:0o job_id:0o executor_id:0o machine:0o outcome_json:0o state:0o claimed_by_incarnation:0o published_commit:0o report:0o received_ms:0o settled_ms:0o
+run_batch_detached request_id:0o job_id:0o run_id:0o label:0o identity:0o commits:0o holds_branch:0o state:0o verdict:0o output:0o commit_id:0o reason:0o lost_evidence:0o created_ms:0o settled_ms:0o notified_ms:0o settlement_json:0o waiting_on:0o late_report:0o published_ms:0o
+run_batch_payloads request_id:0o job_id:0o payload_json:0o payload_bytes:0o patches_json:0o received_ms:0o
+run_batch_requests request_id:0o tool_use_id:0o job_id:0o run_id:0o session_id:0o turn_id:0o project_id:0o commits:0o received_ms:0o incarnation:0o label:0o item_count:0o sequential:0o declared_timeout_ms:0o verdict_branch:0o cwd:0o scratch:0o selector_json:0o attempt_id:0o executor_id:0o machine:0o generation:0o cell_id:0o pid:0o started_ms:0o peak_cpu_milli:0o peak_resident_bytes:0o last_progress_ms:0o output_bytes:0o ended_ms:0o end:0o end_detail:0o number:0o stated_class:0o stated_floor_bytes:0o stated_exclusive:0o reserved_memory_bytes:0o alone_waited_ms:0o hold_claimed_ms:0o hold_released_ms:0o output_uris_json:0o first_process_dispatch_ms:0o output_binding_complete:0o replayed_from:0o input_bytes:0o pinned_executor_id:0o pin_basis:0o released_from:0o released_shortfall:0o progress_json:0o pinned_metrics_json:0o scoped_tool:0o
+run_queue execution_id:0o issue_id:0o rank:0o parked_at:0o added_at:0o project_id:0o owner_key:0o membership_id:0o version:0o demand:0o support:0o endorsed_by:0o seat_place:0o move_intent:0o admitted_at:0o seat_epoch:0o external_wait:0o observed_group:0o paced_grant:0o paced_note:0o paced_note_at:0o head_of_line:0o
+runner_events id:0o runner_incarnation:0o kind:0o occurred_at_ms:0o executor_id:0o generation:0o cause:0o detail_json:0o
+runs id:0v issue_id:0v project_id:0v job_id:0v status:0v session_id:0v error_message:0v started_at:0v exited_at:0v created_at:0v updated_at:0v chat_id:0v exit_reason:0v start_mode:0v label:0v phase:0v account_id:0v start_phase:0v handshake_started_at:0v run_seq:0v
+runtime_admission_cursors workspace_key:0o resource_lane:0o urgent_streak:0o
+runtime_admission_host_guard host:0o process_leases:0o
+runtime_admission_requests request_id:0o workspace_key:0o resource_lane:0o launch_key:0o claim_json:0o priority:0o enqueue_seq:0o state:0o lease_owner:0o lease_generation:0o lease_expires_at:0o failure_detail:0o created_at:0o updated_at:0o network_wait_episode_id:0o network_wait_since:0o
+search_backfills name:0o source_table:0o cursor_rowid:0o upper_rowid:0o enqueued:0o started_at:0o completed_at:0o
+search_id_watermark id:0o high:0o
+search_outbox id:0o source_table:0o source_id:0o content_type:0o op:0o status:0o created_at:0o
+search_reads id:0o created_at:0o scope_kind:0o mode:0o lexical_ms:0o embed_wait_ms:0o embed_ms:0o vector_load_ms:0o scan_ms:0o resolve_ms:0o fuse_ms:0o total_ms:0o cold:0o background_in_flight:0o decline:0o hits:0o caller:0o run_id:0o job_id:0o project_id:0o scope_uri:0o query:0o query_key:0o filters:0o stored:0o rereads:0o last_reread_at:0o query_vector:0o vector_model:0o vector_dims:0o web:0o web_refusal:0o web_hits:0o web_ms:0o redirected_from:0o
+search_results search_id:0o rank:0o uri:0o kind:0o opened_at:0o
+search_source_cursors source:0o project_id:0o stamp:0o updated_at:0o
+secret_slots slot_ref:0o workspace_id:0o scope:0o name:0o description:0o fields_json:0o grant_id:0o requester_run_id:0o source:0o source_path:0o request_id:0o created_at:0o
+secret_store_escrow_events id:0v act:0v outcome:0v principal_json:0p appearance_json:0a detail_json:0o at:0v
+security_key_ceremonies id:0o installation_id:0o credential_scope:0o purpose:0o signer:0o key_id:0o client_data_hash:0o context_json:0o state:0o created_at_ms:0o expires_at_ms:0o settled_at_ms:0o
+security_key_effect_claims ceremony_id:0o act:0o key_id:0o algorithm:0o protocol:0o user_verified:0o sign_count:0o coverage_json:0o client_data_hash:0o authenticator_data:0o signature:0o pq_signature:0o claimed_at_ms:0o outcome:0o settled_at_ms:0o
+security_key_events id:0v key_id:0v act:0v principal_json:0p appearance_json:0a at_ms:0v
+security_key_proofs ceremony_id:0o attempt_id:0o authorization_event_id:0o key_id:0o algorithm:0o protocol:0o user_verified:0o sign_count:0o coverage_json:0o client_data_hash:0o authenticator_data:0o signature:0o pq_signature:0o verified_at_ms:0o
+security_keys id:0o kind:0o installation_id:0o credential_scope:0o label:0o credential_id:0o public_key_cose:0o public_key_mldsa65:0o algorithm:0o rp_id:0o sign_count:0o attestation_format:0o aaguid:0o attestation_chain_sha256:0o state:0o created_at_ms:0o activated_at_ms:0o revoked_at_ms:0o last_used_at_ms:0o
+served_api_clients id:0o workspace_id:0o name:0o key_hash:0s key_hint:0o source:0o created_at:0o revoked_at:0o revoked_by:0o
+service_log id:0o project_id:0o service:0o generation:0o kind:0o text:0o detail_json:0o created_at:0o owner_thread:0o
+service_schedules project_id:0o owner_thread:0o service:0o entry_key:0o method:0o args_json:0o every_ms:0o anchor_at:0o last_fired_occurrence_at:0o last_run_at:0o last_status:0o last_error:0o consecutive_failures:0o created_at:0o updated_at:0o notice_window:0o
+session_positions session_id:0o embedding:0o model:0o dims:0o updated_at:0o
+session_skyline_cache session_id:0o event_count:0o event_revision:0o event_reset_revision:0o vibe_count:0o vibe_revision:0o event_positions:0o bar_count:0o generation:0o updated_at:0o
+session_skyline_cache_chunks session_id:0o chunk:0o generation:0o bars_json:0o
+session_skyline_watermarks session_id:0o event_count:0o event_revision:0o event_reset_revision:0o vibe_count:0o vibe_revision:0o edge_present:0o edge_run_unknown:0o edge_run_created_at:0o edge_run_rowid:0o edge_sequence:0o edge_event_rowid:0o
+sessions id:0v job_id:0v chat_id:0v backend:0v status:0v replaced_by_id:0v terminal_reason:0v sequence:0v created_at:0v closed_at:0v updated_at:0v backend_id:0o parent_session_id:0v current_pos:0v channel_cursor_rowid:0v account_id:0v host_id:0v usage_baseline:0o
+skill_configs id:0v name:0v description:0v prompt:0v allowed_tools:0v model:0v workspace_id:0v project_id:0v created_at:0v updated_at:0v
+skill_prompt_sharing_state id:0o cursor_rowid:0o rewritten:0o completed_at:0o
+skyline_vibe_mutations session_id:0o event_id:0o revision:0o
+snapshot_skill_prompts sha256:0o prompt:0o
+sqlite_sequence name:0o seq:0o
+sqlite_stat1 tbl:0o idx:0o stat:0o
+storage_census id:0o taken_at:0o duration_ms:0o slowest_read_ms:0o payload_bytes:0o file_bytes:0o bytes_per_event_row:0o report_json:0o
+storage_settings_events id:0o section:0o destination_id:0o act_type:0o raised:0o from_descriptor:0o to_descriptor:0o verification_level:0o verification_method:0o actor_principal_json:0o appearance_snapshot_json:0o installation_id:0o outcome:0o created_at:0o proposer_principal_json:0o edited_by_operator:0o
+subscription_periods id:0o account_id:0o provider:0o plan_key:0o plan_label:0o account_label:0o started_at:0o ended_at:0o
+suite_memory_evidence suite_key:0o executor_class:0o os:0o arch:0o upper_process_peak_bytes:0o process_peak_name:0o oom_kill_count:0o oom_machine_total_bytes:0o updated_at_unix_ms:0o oom_kill_memory_brake:0o oom_crowded_kill_count:0o oom_crowded_most_co_resident:0o oom_crowded_memory_brake:0o oom_crowded_killed_at_unix_ms:0o upper_test_phase_peak_bytes:0o upper_test_phase_bytes_per_test:0o oom_event_json:0o oom_policy_observed_at_unix_ms:0o peak_tree_committed_at_unix_ms:0o lower_from_nothing:0o lower_process_peak_bytes:0o lower_process_peak_name:0o lower_tree_committed_at_unix_ms:0o slot_jobs:0o slot_tree_peak_bytes:0o lower_compiled:0o lower_since_unix_ms:0o process_peak_at_unix_ms:0o
+suppressed_wakes id:0o subscription_id:0o job_id:0o source_kind:0o source_ref:0o fact_kind:0o occurrences:0o latest_detail_uri:0o content:0o created_at:0o updated_at:0o delivered_at:0o late_tool_result_json:0o
+task_parks id:0o job_id:0o turn_id:0o parked_at:0o reported_at:0o cause:0o reason:0o delivered_at:0o report_claimant:0o
+task_stops job_id:0o stopped_by:0o by_operator:0o reason:0o stopped_at:0o
+tenet_evidence id:0v project_id:0v tenet_id:0v event_id:0v source_uri:0v sign:0v confidence:0v model:0v owner_device_id:0v evaluated_at:0v consumed_by_wake:0v consumed_at:0v measured_by:0v dismissed_at:0v dismissed_by_thread_id:0v dismissed_reason:0v detail:0v
+tenet_evidence_events id:0v project_id:0v source_uri:0v source_kind:0v dedupe_key:0v owner_device_id:0v text:0v state:0v attempts:0v next_attempt_at:0v last_error:0v created_at:0v evaluated_at:0v issue_id:0v
+tenet_revisions id:0v tenet_id:0v project_id:0v revision:0v statement:0v rationale:0v reason:0v state:0v thread_id:0v author_principal_json:0p created_at:0v verdict:0v comment:0v answered_by_json:0p answer_source:0v answered_at:0v closed_at:0v adopted_revision:0v answer_appearance_json:0a
+tenet_ruling_imports thread_id:0o project_id:0o imported_at:0o
+tenet_supersessions tenet_id:0v project_id:0v superseded_number:0v added_by_json:0j added_at:0v
+tenets id:0v project_id:0v number:0v proposing_thread_id:0v slug:0v statement:0v status:0v verdict:0v comment:0v answered_by_json:0p answer_source:0v answered_at:0v origin:0v legacy_json:0o contradiction_alerted_at:0v proposer_principal_json:0p created_at:0v updated_at:0v rationale:0v revision:0v answered_revision:0v answer_appearance_json:0a
+thread_address_aliases id:0v project_id:0v parent_thread_id:0v name:0v thread_id:0v kind:0v created_at:0v
+thread_compaction_entries job_id:0v generation:0v position:0v source_kind:0v overview:0v content_uri:0v child_issue_id:0v start_block:0v end_block:0v start_turn_id:0v end_turn_id:0v
+thread_compaction_marks job_id:0v child_issue_id:0v child_issue_uri:0v child_title:0v final_status:0v marked_at:0v consumed_generation:0v
+thread_compactions job_id:0o generation:0o source_session_id:0o compacted_through_block:0o recency_start_block:0o seed_bytes:0o source_bytes:0o candidate_bytes:0o trigger:0o created_at:0o arc_bytes:0o eras_through_seq:0o prefix_bytes:0o record_sections_json:0o history_revision:0o
+thread_db_grants id:0v project_id:0v thread_id:0v issue_id:0v tables_json:0j granted_by:0v granted_at:0v revoked_at:0v revoked_by:0v lapsed_at:0v
+thread_era_children job_id:0v era_seq:0v child_issue_id:0v child_issue_uri:0v child_title:0v final_status:0v
+thread_eras job_id:0v seq:0v start_block:0v end_block:0v started_at:0v ended_at:0v summary:0v summary_status:0v summary_model:0v minted_generation:0v created_at:0v summarized_at:0v history_revision:0v
+thread_grant_writes thread_id:0v id:0v ts:0v grant_id:0v issue:0v node:0v run_id:0v table_name:0v action:0v row_key:0v changed:0v
+thread_headlines thread_id:0v id:0v ts:0v line:0v ref:0v until:0v
+thread_intent thread_id:0v id:0v current_intent:0v working:0v updated_at:0v
+thread_journal thread_id:0v id:0v ts:0v kind:0v note:0v refs:0j resolution:0v resolved_at:0v
+thread_moves id:0v thread_id:0v project_id:0v from_parent_id:0v to_parent_id:0v old_home:0v new_home:0v actor:0v at:0v handover_json:0j notices_delivered_at:0v
+thread_objects n:0o thread_id:0o kind:0o name:0o of_table:0o
+thread_read_positions thread_id:0o acknowledged_event_rowid:0o updated_at:0o unread_count:0o latest_event_rowid:0o
+thread_services id:0o project_id:0o thread_id:0o name:0o version:0o data:0o source_hash:0o written_by_job_id:0o created_at:0o
+thread_tools thread_id:0v name:0v definition:0j
+threads id:0v project_id:0v name:0v jurisdiction:0v status:0v attention:0v definition:0j created_at:0v updated_at:0v next_branch_number:0v parent_thread_id:0v hierarchy_revision:0v session_job_id:0v
+todos id:0v job_id:0v todo_id:0v content:0v status:0v priority:0v active_form:0v position:0v created_at:0v updated_at:0v
+token_forecast_calibrations version:0o answerer_version:0o question_version:0o status:0o reason:0o as_of:0o table_from:0o table_to:0o shift_from:0o shift_to:0o fit_n:0o shift_n:0o grp:0o edges_json:0o bins_json:0o shifts_json:0o large_actuals_coverage:0o exclusions_json:0o code_version:0o created_at:0o
+token_forecast_labels issue_id:0o answerer_version:0o question_version:0o status:0o skip_reason:0o effort:0o scope:0o score:0o distributions_json:0o text_hash:0o text_source:0o filing_maker:0o filing_maker_method:0o source:0o model:0o provider:0o zdr_basis:0o cost_usd:0o labeled_at:0o
+token_forecast_spend id:0o issue_id:0o reserved_at:0o reserved_usd:0o settled_usd:0o settled_at:0o
+token_rollup id:0o bucket_start:0o project_id:0o run_id:0o session_id:0o job_id:0o node_name:0o model:0o agent_config_id:0o backend:0o input_tokens:0o cache_read_tokens:0o cache_create_tokens:0o output_tokens:0o thinking_tokens:0o billable_tokens:0o token_event_count:0o exact_cost:0o exact_cost_count:0o long_input_tokens:0o long_cache_read_tokens:0o long_cache_create_tokens:0o long_output_tokens:0o account_id:0o
+token_rollup_runs run_id:0o processed_through:0o updated_at:0o
+tool_analytics_hourly id:0o schema_version:0o bucket_start:0o project_id:0o run_id:0o session_id:0o verb:0o target_scheme:0o target_kind:0o target_path:0o invocation_count:0o error_count:0o duration_count:0o duration_error_count:0o duration_sum_s:0o max_duration_s:0o
+tool_invocation_runs run_id:0o processed_through:0o updated_at:0o
+tool_invocations id:0o event_id:0o tool_use_id:0o run_id:0o ts:0o verb:0o tool_name:0o target_scheme:0o target_kind:0o target_path:0o is_error:0o result_ts:0o error_excerpt:0o error_shape:0o
+trigger_accumulator_state id:0o recipe_id:0o group_key:0o scope_key:0o events:0o event_count:0o seen_event_ids:0o first_event_at:0o last_event_at:0o created_at:0o
+turn_embeddings turn_id:0o session_id:0o job_id:0o project_id:0o sequence:0o embedding:0o model:0o dims:0o created_at:0o updated_at:0o
+turn_end_check_attempts id:0o job_id:0o state:0o reason:0o created_at:0o updated_at:0o sealed_commit:0o plan_json:0o cancelled_lanes_json:0o settle_ms:0o lanes_submitted_at_ms:0o lanes_finished_at_ms:0o budget_ms:0o lane_observations_json:0o branch_advance_reason:0o conflict_json:0o
+turn_end_tails_owed turn_id:0o job_id:0o run_id:0o owed_at_ms:0o
+turns id:0v session_id:0v run_id:0v job_id:0v sequence:0v predecessor_id:0v state:0v yield_reason:0v start_reason:0v created_at:0v started_at:0v ended_at:0v updated_at:0v end_reason:0v failure_reason:0v plan_notice_base_commit:0v paced_grant_id:0v started_after_job_complete:0v
+upstream_contribution_activity contribution_id:0o kind:0o github_id:0o author:0o author_association:0o review_state:0o url:0o created_at:0o excerpt:0o baseline:0o batch_key:0o delivered_at_ms:0o recipient:0o observed_at_ms:0o
+upstream_contribution_acts id:0o contribution_id:0o request_id:0o acceptance_id:0o execution_id:0o act:0o old_head:0o new_head:0o title_sha256:0o body_sha256:0o in_reply_to:0o outcome:0o credential:0o observed_github_actor:0o at_ms:0o
+upstream_contribution_drafts id:0o request_id:0o contribution_id:0o title:0o body:0o created_at:0o
+upstream_contribution_field_supplies id:0o request_id:0o produced_revision:0o operator_json:0o appearance_json:0o verification_json:0o fields_json:0o created_at:0o
+upstream_contribution_fork_pushes request_id:0o execution_id:0o origin_repository:0o head_branch:0o commit_sha:0o intended_at_ms:0o pushed_at_ms:0o released_at_ms:0o create_attempt_id:0o
+upstream_contribution_settlements id:0o contribution_id:0o round_execution_id:0o issue_id:0o status:0o state:0o merged_sha:0o settled_at:0o observed_at_ms:0o holder:0o applied_at_ms:0o filer_told_at_ms:0o created_at_ms:0o
+upstream_contribution_sources contribution_id:0o fork_commit:0o issue_id:0o referenced_state:0o
+upstream_contributions id:0o project_id:0o upstream_full_name:0o pr_number:0o head_repository:0o head_ref:0o base_ref:0o base_sha_at_open:0o provenance:0o opened_by_request_id:0o opened_acceptance_id:0o imported_head_sha:0o imported_verified_at_ms:0o filing_issue_id:0o steward_execution_id:0o claim_issue_id:0o claim_execution_id:0o claimed_at_ms:0o state:0o state_observed_at_ms:0o merged_sha:0o last_known_head_sha:0o last_update_request_id:0o settled_at:0o created_at_ms:0o activity_since_ms:0o final_activity_due_at_ms:0o
+upstream_ledger_coverage project_id:0o compared:0o
+upstream_ledger_cursors project_id:0o upstream_branch:0o scanned_through:0o scanned_at_ms:0o
+upstream_sync_episodes id:0o project_id:0o opened_at:0o closed_at:0o state:0o reason:0o upstream_tip:0o fork_tip:0o paths_json:0o issue_id:0o issue_requested_at:0o posted_at:0o last_attempt_fork:0o last_attempt_upstream:0o
+usage_window_readings id:0o provider:0o account_id:0o window_id:0o window_name:0o scope:0o scope_target:0o remaining_percent:0o window_duration_mins:0o resets_at:0o captured_at:0o source:0o
+vibe_axes model:0o dims:0o axes:0o counts:0o created_at:0o
+vibe_axis_samples model:0o event_id:0o run_progress:0o dist_prev_error:0o in_distribution:0o embedding:0o dims:0o
+wake_conditions id:0o home_kind:0o home_id:0o sql:0o reason:0o once:0o state:0o last_outcome:0o last_error:0o last_fired_at:0o last_evaluated_at:0o created_by:0o created_at:0o updated_at:0o
+wake_measures id:0o home_kind:0o home_id:0o due_at:0o source:0o sql:0o reason:0o issue_uri:0o state:0o outcome:0o fired_at:0o created_by:0o created_at:0o updated_at:0o validation:0o validation_error:0o
+wake_schedules id:0o home_kind:0o home_id:0o every_ms:0o anchor_at:0o reason:0o state:0o condition_json:0o last_fired_occurrence_at:0o last_evaluated_at:0o created_by:0o created_at:0o updated_at:0o
+wake_subscriptions id:0o job_id:0o source_kind:0o source_ref:0o fact_kinds_json:0o state:0o mute_until_kind:0o mute_until_ref:0o created_by:0o created_at:0o updated_at:0o one_shot:0o match_phrase:0o request_settlement_key:0o
+watchdog_give_up_notices notice_id:0o run_id:0o session_id:0o provider_turn_id:0o generation:0o job_id:0o settlement:0o ready_at:0o created_at:0o
+workflow_call run_id:0o workflow_run_id:0o ordinal:0o prompt_hash:0o created_at:0o
+workflow_journal id:0o run_id:0o ordinal:0o prompt_hash:0o result_json:0o status:0o created_at:0o
+workflow_progress id:0o job_id:0o seq:0o kind:0o text:0o created_at:0o
+workflow_run run_id:0o job_id:0o session_id:0o workflow_id:0o script_path:0o args_json:0o output_name:0o node_path:0o created_at:0o project_id:0o execution_id:0o anchor_branch:0o branch_mode:0o package_path:0o
+workspace_config_cadence project_id:0o reconciled_sha:0o pending_sha:0o pending_code_sha:0o pending_lanes_json:0o last_code_sha:0o last_config_sha:0o
+workspace_config_cadence_passes project_id:0o code_sha:0o config_sha:0o previous_code_sha:0o previous_config_sha:0o
+workspace_export_audit id:0v principal_json:0p appearance_json:0u destination:0v sqlite:0v readable:0v started_at_ms:0v outcome:0v settled_at_ms:0v
+workspaces id:0o name:0o created_at:0o updated_at:0o default_model:0o system_prompt:0o branch_prefix:0o max_thinking_tokens:0o merge_type:0o pull_on_merge:0o agent_sync_preference:0o auto_start_jobs:0o
+write_check_waves id:0o project_id:0o job_id:0o run_id:0o tool_use_id:0o driven_by:0o snapshot_json:0o summary:0o convergence_json:0o rekeys_json:0o verdicts_json:0o completed:0o delivered:0o superseded:0o created_at_ms:0o
+write_replay_ledger run_id:0o tool_use_id:0o report:0o created_at:0o owner_token:0o finalized:0o claimed_at:0o input_digest:0o callback_id:0o descriptor:0o

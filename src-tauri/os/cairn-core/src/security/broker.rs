@@ -2145,6 +2145,41 @@ pub mod store {
             .ok_or_else(|| Unavailable::new("the secret store has not been opened yet"))
     }
 
+    pub(crate) fn visit_export_secrets(
+        backend: &dyn SecretBackend,
+        mut visit: impl FnMut(&[u8]) -> Result<(), cairn_common::workspace_teardown::ExportError>,
+    ) -> Result<(), cairn_common::workspace_teardown::ExportError> {
+        use cairn_common::workspace_teardown::ExportError;
+        use cairn_secret_store::{Family, SlotState};
+
+        let mut slots = 0;
+        for &family in Family::ALL {
+            for meta in backend.list(family, None).map_err(|_| ExportError::Scrub)? {
+                if meta.kind != SlotKind::Secret || meta.state == SlotState::Unrecoverable {
+                    continue;
+                }
+                slots += 1;
+                if slots > 4096 {
+                    return Err(ExportError::Scrub);
+                }
+                let unsealed = backend
+                    .unseal_slot(broker_key(), &meta.slot_ref)
+                    .map_err(|_| ExportError::Scrub)?
+                    .ok_or(ExportError::Scrub)?;
+                for field in unsealed.value.field_names() {
+                    visit(
+                        unsealed
+                            .value
+                            .field(field)
+                            .ok_or(ExportError::Scrub)?
+                            .as_bytes(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn declared(kind: SlotKind) -> Declared {
         match kind {
             SlotKind::Secret => Declared::Secret,
@@ -2372,6 +2407,39 @@ pub mod store {
                 audience: None,
                 value: SlotValue::single("apiKey", Zeroizing::new(value.to_string())),
             }
+        }
+
+        #[test]
+        fn export_visits_a_secret_in_every_family() {
+            let home = tempfile::tempdir().unwrap();
+            let store = SealedFileStore::open(
+                home.path(),
+                Arc::new(MemoryCustody::new()),
+                Duration::from_secs(10),
+            );
+            let mut expected = std::collections::BTreeSet::new();
+            for &family in Family::ALL {
+                let value = format!("fixture-value-in-{family:?}");
+                let mut slot = write("export-family-fixture", &value, SlotKind::Secret);
+                slot.locator =
+                    Locator::new(family, Scope::Workspace, "export-family-fixture", "apiKey")
+                        .unwrap();
+                store.put(slot, &[]).unwrap();
+                expected.insert(value.into_bytes());
+            }
+            let mut visited = Vec::new();
+            visit_export_secrets(&store, |value| {
+                visited.push(value.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(visited.len(), Family::ALL.len());
+            assert!(
+                visited
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    == expected
+            );
         }
 
         #[test]

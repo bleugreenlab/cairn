@@ -60,6 +60,7 @@ pub mod standing_grants;
 pub use cairn_symbols::symbols;
 #[cfg(test)]
 mod execution_output_tests;
+pub mod teardown;
 pub mod tenets;
 pub mod threads;
 pub mod todos;
@@ -163,5 +164,3 @@ pub mod internal;
 mod workflow_host;
 
 mod attention_host;
-
-pub mod teardown;

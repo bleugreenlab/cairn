@@ -491,10 +491,11 @@ impl ArchiveSettings {
 }
 
 pub fn load_archive_settings(config_dir: &std::path::Path) -> ArchiveSettings {
-    load_settings_file(config_dir)
-        .ok()
-        .and_then(|file| file.archive)
-        .unwrap_or_default()
+    read_archive_strict(config_dir).unwrap_or_default()
+}
+
+pub fn read_archive_strict(config_dir: &std::path::Path) -> Result<ArchiveSettings, String> {
+    Ok(load_settings_file(config_dir)?.archive.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1354,10 +1355,32 @@ pub fn build_service_templates(
     config_dir: &std::path::Path,
     worktree: Option<std::path::PathBuf>,
 ) -> crate::build_services::Templates {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    build_service_templates_from(
+        config_dir,
+        worktree,
+        Some(PathBuf::from("/")),
+        load_fleet(config_dir),
+    )
+    .expect("the default account home is available")
+}
+
+pub fn read_build_service_templates_strict(
+    config_dir: &std::path::Path,
+) -> Result<crate::build_services::Templates, String> {
+    build_service_templates_from(config_dir, None, None, read_fleet_strict(config_dir)?)
+}
+
+fn build_service_templates_from(
+    config_dir: &std::path::Path,
+    worktree: Option<PathBuf>,
+    fallback_home: Option<PathBuf>,
+    fleet: crate::fleet::FleetConfig,
+) -> Result<crate::build_services::Templates, String> {
+    const NO_ACCOUNT_HOME: &str = "Could not locate the account home directory";
+    let home = dirs::home_dir().or(fallback_home).ok_or(NO_ACCOUNT_HOME)?;
     let worktrees = home.join(".cairn").join("worktrees");
-    let build_root = load_fleet(config_dir).colocated_build_root;
-    crate::build_services::Templates {
+    let build_root = fleet.colocated_build_root;
+    Ok(crate::build_services::Templates {
         cache_home: build_root
             .as_ref()
             .map_or_else(|| home.clone(), |root| root.cache_home()),
@@ -1366,7 +1389,7 @@ pub fn build_service_templates(
         cairn_home: config_dir.to_path_buf(),
         worktrees,
         worktree,
-    }
+    })
 }
 
 fn expand_home(path: &str) -> PathBuf {

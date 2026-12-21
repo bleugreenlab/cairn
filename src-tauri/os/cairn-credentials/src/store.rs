@@ -212,6 +212,30 @@ pub fn load_credential_store(config_dir: &Path) -> Result<Option<CredentialStore
     read_credential_store(config_dir, lease.is_some())
 }
 
+pub fn read_credential_store_for_export(
+    config_dir: &Path,
+) -> Result<Option<CredentialStore>, String> {
+    use std::io::Read;
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    for name in [CREDENTIALS_FILENAME, LEGACY_FILENAME] {
+        let path = config_dir.join(name);
+        if file_entry_exists(&path)? {
+            let mut content = String::new();
+            std::fs::File::open(path)
+                .and_then(|file| {
+                    file.take((MAX_BYTES + 1) as u64)
+                        .read_to_string(&mut content)
+                })
+                .map_err(|_| "Could not read the credential store".to_string())?;
+            if content.len() > MAX_BYTES {
+                return Err("Credential store exceeds export inventory bounds".into());
+            }
+            return decode_store_content(config_dir, &content).map(|(store, _)| Some(store));
+        }
+    }
+    Ok(None)
+}
+
 fn read_credential_store(
     config_dir: &Path,
     leased: bool,
@@ -245,21 +269,28 @@ fn decode_store(config_dir: &Path, path: &Path) -> Result<(CredentialStore, bool
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read credential file: {}", e))?;
 
-    let probe: VersionProbe = serde_yaml::from_str(&content)
+    decode_store_content(config_dir, &content)
+}
+
+fn decode_store_content(
+    config_dir: &Path,
+    content: &str,
+) -> Result<(CredentialStore, bool), String> {
+    let probe: VersionProbe = serde_yaml::from_str(content)
         .map_err(|e| format!("Failed to parse credential file: {}", e))?;
 
     let machine_id = get_machine_id();
 
     match probe.version {
         Some(2) => {
-            let file: CredentialStoreFile = serde_yaml::from_str(&content)
+            let file: CredentialStoreFile = serde_yaml::from_str(content)
                 .map_err(|e| format!("Failed to parse v2 credential file: {}", e))?;
             let (mut store, retired) = store_from_v2_file(file, &machine_id)?;
             store.config_dir = config_dir.to_path_buf();
             Ok((store, retired))
         }
         None | Some(1) => {
-            let file: IdentityFileV1 = serde_yaml::from_str(&content)
+            let file: IdentityFileV1 = serde_yaml::from_str(content)
                 .map_err(|e| format!("Failed to parse v1 credential file: {}", e))?;
             let mut store = migrate_v1_to_store(file, &machine_id)?;
             store.config_dir = config_dir.to_path_buf();
@@ -460,9 +491,8 @@ fn store_from_v2_file(
             ProviderFile::Current(provider) => provider,
             ProviderFile::RetiredBginf => {
                 log::info!(
-                    "credentials: dropped the {} account {:?}; bginf retired",
-                    RETIRED_BGINF_PROVIDER,
-                    acc_file.label
+                    "credentials: dropped an account for retired provider {}",
+                    RETIRED_BGINF_PROVIDER
                 );
                 dropped_retired_provider = true;
                 continue;

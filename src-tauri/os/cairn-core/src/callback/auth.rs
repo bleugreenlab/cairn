@@ -134,6 +134,27 @@ impl OperatorAuthState {
     }
 }
 
+pub(crate) fn visit_stored_operator_secret(
+    home: &Path,
+    mut visit: impl FnMut(&[u8]) -> Result<(), cairn_common::workspace_teardown::ExportError>,
+) -> Result<(), cairn_common::workspace_teardown::ExportError> {
+    use cairn_common::workspace_teardown::ExportError;
+    use std::io::Read;
+
+    let file = match std::fs::File::open(home.join(OPERATOR_SECRET_FILE)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(ExportError::Scrub),
+    };
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(SECRET_LEN + 1));
+    file.take((SECRET_LEN + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ExportError::Scrub)?;
+    let secret = SharedSecret::from_bytes(&bytes).ok_or(ExportError::Scrub)?;
+    visit(secret.expose())?;
+    visit(zeroize::Zeroizing::new(secret.expose_base64()).as_bytes())
+}
+
 fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -334,6 +355,7 @@ mod tests {
             "src-tauri/os/cairn-common/src/auth.rs",
             "src-tauri/os/cairn-core/src/callback/auth.rs",
             "src-tauri/os/cairn-core/src/authorization/protected.rs",
+            "src-tauri/os/cairn-core/src/teardown/export/live_secrets.rs",
             "src-tauri/os/cairn-sandbox/src/operator_credential.rs",
             "src-tauri/os/cairn-sandbox/src/containment.rs",
             "src-tauri/os/cairn-sandbox/src/page_call.rs",
@@ -377,6 +399,7 @@ mod tests {
             "src-tauri/src/commands/storage_settings.rs",
             "src-tauri/os/cairn-cmd/src/invoke_client.rs",
             "src-tauri/src/commands/served_api.rs",
+            "src-tauri/src/commands/workspace_export.rs",
             "src-tauri/cairn-transport/src/routes/dev_instances.rs",
             "src-tauri/cairn-orch/tests/transport.rs",
             "src-tauri/cairn-orch/tests/object_mirror.rs",
@@ -413,6 +436,7 @@ mod tests {
                 };
                 let names_it = text.contains("OPERATOR_SECRET_FILE")
                     || text.contains("load_operator_token_from")
+                    || text.contains("visit_stored_operator_secret")
                     || text.contains("OperatorAuthState")
                     || text.contains("OPERATOR_TOKEN_HEADER")
                     || text.contains("invoke_as_operator");

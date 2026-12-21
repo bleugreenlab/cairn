@@ -19,6 +19,21 @@ pub struct CodexOAuthTokens {
     pub chatgpt_account_id: Option<String>,
 }
 
+impl CodexOAuthTokens {
+    pub fn visit_secret_values<E>(
+        &self,
+        mut visit: impl FnMut(&str, &str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let tokens = self;
+        visit("id", &tokens.id_token)?;
+        visit("access", &tokens.access_token)?;
+        if let Some(refresh) = tokens.refresh_token.as_deref() {
+            visit("refresh", refresh)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct CodexAuthState {
     account_id: Option<String>,
     tokens: CodexOAuthTokens,
@@ -31,14 +46,10 @@ fn register_codex_tokens(
     tokens: &CodexOAuthTokens,
 ) {
     let account = account_id.unwrap_or("default");
-    let register = |suffix: &str, value: &str| {
+    let Ok(()) = tokens.visit_secret_values(|suffix, value| {
         host.register_secret(CODEX_PROVIDER, &format!("{account}/{suffix}"), value);
-    };
-    register("id", &tokens.id_token);
-    register("access", &tokens.access_token);
-    if let Some(refresh) = tokens.refresh_token.as_deref() {
-        register("refresh", refresh);
-    }
+        Ok::<_, std::convert::Infallible>(())
+    });
 }
 
 impl CodexAuthState {

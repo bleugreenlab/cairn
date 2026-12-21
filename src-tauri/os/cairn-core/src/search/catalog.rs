@@ -347,6 +347,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "relay_channel",
             "secret_slots",
             "secret_store_escrow_events",
+            "workspace_export_audit",
             "security_key_ceremonies",
             "security_key_effect_claims",
             "security_key_events",

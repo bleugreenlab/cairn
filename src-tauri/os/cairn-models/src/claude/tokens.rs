@@ -66,6 +66,17 @@ impl ClaudeOAuth {
         self.str_field("refreshToken")
     }
 
+    pub fn visit_secret_values<E>(
+        &self,
+        mut visit: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        visit(self.access_token())?;
+        if let Some(token) = self.str_field("refreshToken") {
+            visit(token)?;
+        }
+        Ok(())
+    }
+
     pub fn expires_at_ms(&self) -> Option<i64> {
         self.0.get("expiresAt").and_then(Value::as_i64)
     }

@@ -920,6 +920,9 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         Evidence::Any,
         "Prepares a challenge; submitting the act still requires proof",
     ),
+    fixed("workspace_export_preflight", OperatorCredential, Evidence::Any, "Checks a proposed export destination without writing"),
+    fixed("workspace_export_prepare", OperatorCredential, Evidence::Any, "Issues a single-use confirmation for the native export"),
+    fixed("workspace_export", LocalUserVerification, Evidence::DeviceOwner, "Copies scrubbed workspace data to the approved local folder"),
     fixed(
         "secret_store_reset_key_prepare",
         OperatorCredential,
@@ -1117,6 +1120,9 @@ pub fn local_verification_refusal(command: &str) -> String {
             "Issuing a secret-store recovery code"
         }
         "secret_store_reset" | "secret_store_reset_key_prepare" => "Resetting the secret store",
+        "workspace_export" | "workspace_export_preflight" | "workspace_export_prepare" => {
+            "Exporting workspace data"
+        }
         "secret_store_restore" | "secret_store_restore_key_prepare" => "Restoring the secret store",
         other => other,
     };
@@ -1327,6 +1333,7 @@ mod tests {
             ("mac_key_remove", Evidence::Signature),
             ("mac_key_cancel_forced_removal", Evidence::Signature),
             ("mac_key_request_forced_removal", Evidence::DeviceOwner),
+            ("workspace_export", Evidence::DeviceOwner),
         ] {
             assert!(
                 declaration(command).unwrap().evidence == evidence,

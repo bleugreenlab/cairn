@@ -6,22 +6,24 @@ use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Family {
-    Mcp,
-    McpConfig,
-    McpOAuth,
-    Pack,
-    Channel,
-    Provider,
-    GithubApp,
-    Relay,
-    Ingress,
-    Inference,
-    Account,
-    Operator,
+macro_rules! families {
+    ($($variant:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub enum Family {
+            $($variant),+
+        }
+
+        impl Family {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
+    };
 }
+
+families!(
+    Mcp, McpConfig, McpOAuth, Pack, Channel, Provider, GithubApp, Relay, Ingress, Inference,
+    Account, Operator,
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scope {

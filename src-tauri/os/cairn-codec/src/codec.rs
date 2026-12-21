@@ -17,6 +17,30 @@ pub fn decompress(codec: &str, blob: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+pub fn decompress_bounded(codec: &str, blob: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    if codec == CODEC_NONE && blob.len() <= limit {
+        return Ok(blob.to_vec());
+    }
+    if codec != CODEC_ZSTD_V1 {
+        return Err("unsupported or oversized compressed payload".into());
+    }
+    let mut decoder = zstd::stream::read::Decoder::new(blob).map_err(|error| error.to_string())?;
+    decoder
+        .window_log_max(23)
+        .map_err(|error| error.to_string())?;
+    let mut result = Vec::new();
+    decoder
+        .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut result)
+        .map_err(|error| error.to_string())?;
+    if result.len() > limit {
+        return Err("compressed payload exceeds output limit".into());
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

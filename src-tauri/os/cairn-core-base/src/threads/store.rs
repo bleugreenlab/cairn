@@ -9,6 +9,7 @@ use std::{
 use tokio::sync::RwLock;
 
 static CACHE: OnceLock<RwLock<HashMap<PathBuf, Arc<LocalDb>>>> = OnceLock::new();
+static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static IMPORTED: OnceLock<std::sync::RwLock<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(any(test, feature = "test-utils"))]
 static TEST_PATHS: OnceLock<std::sync::Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
@@ -71,9 +72,76 @@ pub async fn open_existing(thread_id: &str) -> Result<Option<Arc<LocalDb>>, Stri
     open_path(path).await.map(Some)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExistingStore {
+    pub thread_id: String,
+    pub path: PathBuf,
+}
+
+pub async fn existing_stores(home: &Path) -> std::io::Result<Vec<ExistingStore>> {
+    let root = cairn_common::paths::thread_db_dir_in(home);
+    tokio::task::spawn_blocking(move || collect_existing_stores(&root))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn collect_existing_stores(root: &Path) -> std::io::Result<Vec<ExistingStore>> {
+    let invalid = || std::io::Error::other("unexpected thread database file set");
+    let mut candidates = std::collections::BTreeMap::new();
+    let mut sidecars = Vec::new();
+    match root.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {
+            for entry in root.read_dir()? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    return Err(invalid());
+                };
+                if let Some(id) = name.strip_suffix(".db") {
+                    validate_thread_id(id).map_err(std::io::Error::other)?;
+                    candidates.insert(id.to_owned(), entry.path());
+                } else if let Some((id, kind)) = name.rsplit_once(".db-") {
+                    if !matches!(kind, "wal" | "shm" | "log") {
+                        return Err(invalid());
+                    }
+                    sidecars.push(id.to_owned());
+                }
+            }
+        }
+        Ok(_) => return Err(invalid()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if sidecars.iter().any(|id| !candidates.contains_key(id)) {
+        return Err(invalid());
+    }
+    candidates
+        .into_iter()
+        .map(|(thread_id, path)| {
+            for (index, member) in sidecar_paths(&path).into_iter().enumerate() {
+                match member.symlink_metadata() {
+                    Ok(meta) if meta.is_file() => {}
+                    Err(error) if index > 0 && error.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => return Err(invalid()),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(ExistingStore { thread_id, path })
+        })
+        .collect()
+}
+
+pub async fn open_cached_path(path: &Path) -> Option<Arc<LocalDb>> {
+    cache().read().await.get(path).cloned()
+}
+
 pub async fn open_cached(thread_id: &str) -> Option<Arc<LocalDb>> {
     validate_thread_id(thread_id).ok()?;
-    cache().read().await.get(&store_path(thread_id)).cloned()
+    open_cached_path(&store_path(thread_id)).await
+}
+
+pub async fn lock_store_opens() -> tokio::sync::MutexGuard<'static, ()> {
+    OPENING.lock().await
 }
 
 pub async fn open_path(path: PathBuf) -> Result<Arc<LocalDb>, String> {
@@ -81,8 +149,7 @@ pub async fn open_path(path: PathBuf) -> Result<Arc<LocalDb>, String> {
         return Ok(db);
     }
     // WHY: concurrent first opens could each apply the same migration.
-    static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _opening = OPENING.lock().await;
+    let _opening = lock_store_opens().await;
     if let Some(db) = cache().read().await.get(&path).cloned() {
         return Ok(db);
     }

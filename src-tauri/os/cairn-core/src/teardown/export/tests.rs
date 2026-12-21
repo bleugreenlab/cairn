@@ -1,0 +1,477 @@
+use std::fs;
+use std::sync::Arc;
+
+use cairn_common::identity::{
+    Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalRef,
+    VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
+};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
+use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+#[tokio::test]
+async fn exports_each_format_and_refuses_an_unclassified_schema_before_publication() {
+    let state = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        LocalDb::open_migrated_for_test(state.path().join("cairn.db"))
+            .await
+            .unwrap(),
+    );
+    let search = Arc::new(SearchIndex::open_or_create(state.path().join("search")).unwrap());
+    let db_state = DbState::new(db.clone(), search)
+        .with_booted_storage(Ok(cairn_config::storage::StorageSettings::default()));
+    let orch = Orchestrator::builder(
+        Arc::new(db_state),
+        Arc::new(TestServicesBuilder::new().build()),
+        state.path().canonicalize().unwrap(),
+        crate::surface_testing::surface_ports(),
+    )
+    .build();
+
+    let live_only = "cobalt orchard 5Q fern 72";
+    assert!(scrub::ExportScrubSeed::default()
+        .finish()
+        .unwrap()
+        .is_unchanged(live_only));
+    let live_digest = format!("{:x}", Sha256::digest(live_only));
+    let anon_jwt = "moonlit fixture stencil q8";
+    let account_jwt = "paper fixture note k39";
+    let encrypt = cairn_core_base::account::jwt::encrypt_jwt_for_storage;
+    db.execute(
+        "INSERT INTO anon_device (device_id, jwt_encrypted, jwt_expires_at, created_at, updated_at)
+         VALUES ('anon-export', ?1, 1, 1, 1)",
+        (encrypt(anon_jwt).unwrap(),),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO account (user_id, email, name, device_id, jwt_encrypted, jwt_expires_at, connected_at, updated_at)
+         VALUES ('account-export', 'fixture@example.test', 'Fixture', 'account-device', ?1, 1, 1, 1)",
+        (encrypt(account_jwt).unwrap(),),
+    )
+    .await
+    .unwrap();
+    let mut credentials = crate::credentials::CredentialStore {
+        user_id: "export-fixture".into(),
+        accounts: Vec::new(),
+        git_identities: Vec::new(),
+        project_overrides: Default::default(),
+        retired_logins: Vec::new(),
+        config_dir: state.path().to_path_buf(),
+    };
+    credentials.add_account(
+        crate::credentials::ApiProvider::OpenAI,
+        "Live provider fixture".into(),
+        crate::credentials::ProviderAuth::ApiKey {
+            value: live_only.into(),
+        },
+        None,
+        1,
+    );
+    crate::credentials::store::save_credential_store(state.path(), &credentials).unwrap();
+    assert!(orch.get_credential_store().is_none());
+
+    let secret = "test-export-secret-seed-q9nM8kVQ02";
+    let digest = format!("{:x}", Sha256::digest(secret));
+    db.execute(
+        "INSERT INTO github_app (private_key) VALUES (?1)",
+        (secret,),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO projects (id, workspace_id, name, key, repo_path, context, remote_url, created_at, updated_at)
+         VALUES ('project-export', 'default', 'Export fixture', 'export-fixture', '', ?1,
+                 'https://x-access-token:abc123def@github.com/o/r.git', 1, 1)",
+        (format!("ordinary text {secret} and {digest}"),),
+    )
+    .await
+    .unwrap();
+
+    let author = PrincipalRef::Human {
+        issuer: "https://issuer.example".into(),
+        subject: "9a98e9d3fe9dd59c5bf40b844434a3db".into(),
+        organization: None,
+    };
+    let verification = VerificationRecord::new(
+        VerificationMethod::NodeSession,
+        VerificationStatus::Verified,
+        None,
+        None,
+        Some("session-1".into()),
+        None,
+        VerificationStrength::new("session-bound").unwrap(),
+        1,
+        Vec::new(),
+    )
+    .unwrap();
+    let evidence = AppearanceEvidence::new(
+        AppearanceTransport::ResourcePatch,
+        Address::Resource {
+            node: "cairn://p/export-fixture/1/1/builder".into(),
+        },
+        verification,
+        1,
+        None,
+    )
+    .unwrap();
+    let appearance = AppearanceSnapshot::new(author.clone(), evidence, Vec::new(), None).unwrap();
+    db.execute(
+        "INSERT INTO issues (id, project_id, number, title, description, author_principal_json, appearance_snapshot_json, created_at, updated_at)
+         VALUES ('issue-export', 'project-export', 1, 'Ordinary issue title', ?1, ?2, ?3, 1, 1)",
+        (
+            format!("Ordinary issue body {secret} and {digest}"),
+            serde_json::to_string(&author).unwrap(),
+            serde_json::to_string(&appearance).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    db.execute(
+        "INSERT INTO messages (id, channel_type, channel_id, sender_name, content, created_at)
+         VALUES ('message-live-export', 'issue', 'issue-export', 'system', ?1, 1)",
+        (format!(
+            "Live fixture message {live_only} and {live_digest}; {anon_jwt}; {account_jwt}"
+        ),),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO runs (id, session_id, status, created_at, updated_at)
+         VALUES ('run-live-export', 'session-live-export', 'running', 1, 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO events (id, run_id, session_id, sequence, timestamp, event_type, data, created_at)
+         VALUES ('event-live-export', 'run-live-export', 'session-live-export', 1, 1, 'assistant', ?1, 1)",
+        (serde_json::json!({
+            "eventType": "assistant",
+            "content": format!("Live fixture transcript {live_only} and {live_digest}; {anon_jwt}; {account_jwt}"),
+            "isError": false
+        }).to_string(),),
+    )
+    .await
+    .unwrap();
+
+    seed_public_proof_history(&db).await;
+
+    let stores = state.path().join("state/threads");
+    fs::create_dir_all(&stores).unwrap();
+    for id in ["store-a", "store-b"] {
+        let thread = Connection::open(stores.join(format!("{id}.db"))).unwrap();
+        thread
+            .execute("CREATE TABLE notes (body TEXT)", [])
+            .unwrap();
+        thread
+            .execute(
+                "INSERT INTO notes VALUES (?1)",
+                [format!("ordinary note {digest}")],
+            )
+            .unwrap();
+        thread.close().unwrap();
+    }
+
+    let empty = ExportSpec {
+        destination: state.path().join("unsafe"),
+        sqlite: false,
+        json_markdown: false,
+    };
+    assert_eq!(
+        preflight_workspace_export(&orch, &empty, &[]).await,
+        Err(ExportError::NoFormats)
+    );
+
+    for (index, (sqlite, json_markdown)) in [(true, false), (false, true), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut spec = ExportSpec {
+            destination: parent.path().join(format!("export-{index}")),
+            sqlite,
+            json_markdown,
+        };
+        spec.destination = preflight_workspace_export(&orch, &spec, &[]).await.unwrap();
+        assert!(!spec.destination.exists());
+        let report = export_workspace_data(&orch, &spec, &[]).await.unwrap();
+        assert_eq!(report.canonical_folder, spec.destination);
+        for path in artifact_files(&spec.destination) {
+            let bytes = fs::read(&path).unwrap();
+            for forbidden in [
+                secret,
+                digest.as_str(),
+                live_only,
+                live_digest.as_str(),
+                anon_jwt,
+                account_jwt,
+                "abc123def",
+                "x-access-token",
+            ] {
+                assert!(!bytes
+                    .windows(forbidden.len())
+                    .any(|window| window == forbidden.as_bytes()));
+            }
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(!["-wal", "-shm", "-log", "-journal"]
+                .iter()
+                .any(|s| name.ends_with(s)));
+            if path.extension().is_some_and(|ext| ext == "db") {
+                let db =
+                    Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                let integrity: String = db
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                    .unwrap();
+                let journal: String = db
+                    .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!((integrity.as_str(), journal.as_str()), ("ok", "delete"));
+            }
+        }
+        if sqlite {
+            let paths: Vec<_> = report
+                .sqlite_paths
+                .iter()
+                .map(|relative| spec.destination.join(relative))
+                .collect();
+            let mut reader = std::process::Command::new("bun");
+            reader.env(
+                "CAIRN_TEST_EXPORTED_SQLITE",
+                serde_json::to_string(&paths).unwrap(),
+            );
+            reader.args([
+                "-e",
+                r#"import { Database } from "bun:sqlite";
+for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
+    const db = new Database(path, { readonly: true });
+    if (db.query("PRAGMA integrity_check").get().integrity_check !== "ok" ||
+        db.query("PRAGMA journal_mode").get().journal_mode !== "delete") process.exit(1);
+    db.close();
+}"#,
+            ]);
+            assert!(reader.status().unwrap().success());
+        }
+        assert_eq!(spec.destination.join(MAIN_DB).is_file(), sqlite);
+        assert_eq!(report.sqlite_paths.len(), if sqlite { 3 } else { 0 });
+        assert_eq!(report.counts.get("threadStores"), Some(&2));
+        assert!(spec.destination.join(report.manifest_json).is_file());
+        let readable_issues = spec.destination.join("readable/issues");
+        assert_eq!(readable_issues.is_dir(), json_markdown);
+        if json_markdown {
+            for (family, marker) in [
+                ("messages", "Live fixture message"),
+                ("transcripts", "Live fixture transcript"),
+            ] {
+                for extension in ["json", "md"] {
+                    let rendered = fs::read_to_string(
+                        spec.destination
+                            .join(format!("readable/{family}/workspace-000000.{extension}")),
+                    )
+                    .unwrap();
+                    assert!(rendered.contains(marker));
+                }
+            }
+            let records: serde_json::Value = serde_json::from_slice(
+                &fs::read(readable_issues.join("workspace-000000.json")).unwrap(),
+            )
+            .unwrap();
+            let issue = &records["records"][0];
+            assert_eq!(issue["title"], "Ordinary issue title");
+            assert_eq!(
+                serde_json::from_str::<cairn_common::identity::PrincipalRef>(
+                    issue["author_principal_json"].as_str().unwrap()
+                )
+                .unwrap(),
+                author
+            );
+            let body = issue["description"].as_str().unwrap();
+            assert!(body.contains("Ordinary issue body"));
+            assert!(!body.contains(secret));
+            assert!(!body.contains(&digest));
+            assert!(readable_issues.join("workspace-000000.md").is_file());
+        }
+        if sqlite {
+            let projected = Connection::open_with_flags(
+                spec.destination.join(MAIN_DB),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            for (sql, marker) in [
+                (
+                    "SELECT content FROM messages WHERE id = 'message-live-export'",
+                    "Live fixture message",
+                ),
+                (
+                    "SELECT data FROM events WHERE id = 'event-live-export'",
+                    "Live fixture transcript",
+                ),
+            ] {
+                let projected_text: String =
+                    projected.query_row(sql, [], |row| row.get(0)).unwrap();
+                assert!(projected_text.contains(marker));
+            }
+            let context: String = projected
+                .query_row(
+                    "SELECT context FROM projects WHERE id = 'project-export'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let exported_author: String = projected
+                .query_row(
+                    "SELECT author_principal_json FROM issues WHERE id = 'issue-export'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<cairn_common::identity::PrincipalRef>(&exported_author)
+                    .unwrap(),
+                author
+            );
+            let remote: String = projected
+                .query_row(
+                    "SELECT remote_url FROM projects WHERE id = 'project-export'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(remote, "https://github.com/o/r.git");
+            assert!(context.contains("ordinary text"));
+            assert!(!context.contains(secret));
+            assert!(!context.contains(&digest));
+        }
+    }
+
+    let canonical_parent = parent.path().canonicalize().unwrap();
+    for (case, add, undo) in [
+        (
+            "unknown-table",
+            "CREATE TABLE undecided (data TEXT)",
+            "DROP TABLE undecided",
+        ),
+        (
+            "unknown-retained-column",
+            "ALTER TABLE issues ADD COLUMN undecided TEXT",
+            "ALTER TABLE issues DROP COLUMN undecided",
+        ),
+        (
+            "unknown-omitted-column",
+            "ALTER TABLE github_app ADD COLUMN undecided TEXT",
+            "ALTER TABLE github_app DROP COLUMN undecided",
+        ),
+    ] {
+        db.execute(add, ()).await.unwrap();
+        let spec = ExportSpec {
+            destination: canonical_parent.join(case),
+            sqlite: true,
+            json_markdown: true,
+        };
+        assert_eq!(
+            export_workspace_data(&orch, &spec, &[]).await,
+            Err(ExportError::UnsupportedSchema),
+            "{case}"
+        );
+        assert!(!spec.destination.exists(), "{case}");
+        db.execute(undo, ()).await.unwrap();
+    }
+    let stored: String = db
+        .query_one("SELECT private_key FROM github_app", (), |row| {
+            cairn_core_base::storage::RowExt::text(row, 0)
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored, secret);
+
+    let short_key = "Q8mr7D";
+    let short_digest = format!("{:x}", Sha256::digest(short_key));
+    db.execute(
+        "UPDATE messages SET content = ?1 WHERE id = 'message-live-export'",
+        (format!(
+            "A copied credential {short_key} and its digest {short_digest}"
+        ),),
+    )
+    .await
+    .unwrap();
+    let auth = crate::credentials::ProviderAuth::custom_endpoint(
+        "https://fixture.example.test/v1",
+        crate::credentials::CustomProtocol::OpenAiChatCompletions,
+        Some(short_key),
+        &[],
+        crate::credentials::CustomModelPolicy::Discover,
+        Default::default(),
+        1024,
+    )
+    .unwrap();
+    credentials.add_account(
+        crate::credentials::ApiProvider::Custom,
+        "Short custom key".into(),
+        auth,
+        None,
+        1,
+    );
+    crate::credentials::store::save_credential_store(state.path(), &credentials).unwrap();
+    let spec = ExportSpec {
+        destination: canonical_parent.join("unmatchable-credential"),
+        sqlite: true,
+        json_markdown: true,
+    };
+    assert_eq!(
+        export_workspace_data(&orch, &spec, &[]).await,
+        Err(ExportError::Scrub)
+    );
+    assert!(!spec.destination.exists());
+}
+
+async fn seed_public_proof_history(db: &LocalDb) {
+    db.execute(
+        "WITH RECURSIVE history(n) AS (
+             SELECT 1 UNION ALL SELECT n + 1 FROM history WHERE n < 4200
+         )
+         INSERT INTO security_key_ceremonies
+           (id, installation_id, credential_scope, purpose, signer, key_id, client_data_hash,
+            context_json, state, created_at_ms, expires_at_ms, settled_at_ms)
+         SELECT printf('skc_%032x', n), 'test-installation', 'workspace', 'operator_request',
+                'mac_key', 'test-key', randomblob(32), printf('{\"sequence\":%d}', n),
+                'consumed', 1, 2, 2 FROM history",
+        (),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO security_key_proofs
+           (ceremony_id, attempt_id, authorization_event_id, key_id, algorithm, protocol,
+            user_verified, sign_count, coverage_json, client_data_hash, authenticator_data,
+            signature, pq_signature, verified_at_ms)
+         SELECT id, id, id, 'test-key', 'p256_mldsa65', 'mac_enclave', 1, 0, '{}',
+                client_data_hash, X'', randomblob(64), randomblob(3309), 2
+         FROM security_key_ceremonies",
+        (),
+    )
+    .await
+    .unwrap();
+}
+
+fn artifact_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(dir) = directories.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else {
+                assert!(kind.is_file());
+                files.push(entry.path());
+            }
+        }
+    }
+    files
+}

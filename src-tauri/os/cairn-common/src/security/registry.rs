@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use zeroize::Zeroizing;
 
-use super::secret::{MatchRule, SecretCategory, SecretId, SecretMaterial};
+use super::secret::{is_scrubbable_bytes, MatchRule, SecretCategory, SecretId, SecretMaterial};
 
 /// Why a value was refused registration.
 ///
@@ -94,6 +94,27 @@ impl ByteSet {
 }
 
 impl RegistrySnapshot {
+    fn from_needles(mut needles: Vec<Needle>) -> Self {
+        needles.sort_by(|a, b| {
+            b.bytes
+                .len()
+                .cmp(&a.bytes.len())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let max_len = needles.first().map_or(0, |needle| needle.bytes.len());
+        let mut alphabet = ByteSet::empty();
+        for needle in &needles {
+            for byte in needle.bytes.iter() {
+                alphabet.insert(*byte);
+            }
+        }
+        Self {
+            needles,
+            max_len,
+            alphabet,
+        }
+    }
+
     fn empty() -> Self {
         Self {
             needles: Vec::new(),
@@ -500,33 +521,106 @@ impl SecretRegistry {
                 });
             }
         }
-        // Longest first: a value that contains another registered value must be
-        // replaced whole, never left as a redacted fragment plus plaintext tail.
-        needles.sort_by(|a, b| {
-            b.bytes
-                .len()
-                .cmp(&a.bytes.len())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let max_len = needles
-            .first()
-            .map(|needle| needle.bytes.len())
-            .unwrap_or(0);
-        let mut alphabet = ByteSet::empty();
-        for needle in &needles {
-            for byte in needle.bytes.iter() {
-                alphabet.insert(*byte);
-            }
-        }
-        self.live.store(needles.len(), Ordering::Release);
+        let snapshot = RegistrySnapshot::from_needles(needles);
+        self.live.store(snapshot.needles.len(), Ordering::Release);
         *self
             .snapshot
             .write()
-            .expect("secret registry snapshot poisoned") = Arc::new(RegistrySnapshot {
+            .expect("secret registry snapshot poisoned") = Arc::new(snapshot);
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExportInventoryError {
+    #[error("workspace export sensitive value inventory exceeds its bounds")]
+    Limit,
+    #[error("a known credential cannot be safely matched")]
+    Unmatchable,
+}
+
+#[derive(Default)]
+pub struct ExportMatchSeed {
+    values: Vec<Zeroizing<Vec<u8>>>,
+    total: usize,
+}
+
+impl ExportMatchSeed {
+    pub fn add_credential(&mut self, value: &[u8]) -> Result<(), ExportInventoryError> {
+        if !value.is_empty() && !is_scrubbable_bytes(value) {
+            return Err(ExportInventoryError::Unmatchable);
+        }
+        self.add_sensitive(value)
+    }
+
+    pub fn add_sensitive(&mut self, value: &[u8]) -> Result<(), ExportInventoryError> {
+        if !is_scrubbable_bytes(value) || self.values.iter().any(|known| known.as_slice() == value)
+        {
+            return Ok(());
+        }
+        if self.values.len() >= 4096
+            || value.len() > 64 * 1024
+            || self.total + value.len() > 1024 * 1024
+        {
+            return Err(ExportInventoryError::Limit);
+        }
+        self.total += value.len();
+        self.values.push(Zeroizing::new(value.to_vec()));
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<ExportMatcher, ExportInventoryError> {
+        let current = registry().snapshot();
+        let mut seed = self;
+        for needle in &current.needles {
+            if needle.rule == MatchRule::ExactRaw {
+                seed.add_sensitive(&needle.bytes)?;
+            }
+        }
+        let mut needles = Vec::new();
+        for value in &seed.values {
+            use sha2::{Digest, Sha256};
+            let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(value.as_slice())));
+            let lower = Zeroizing::new(hex::encode(digest.as_slice()));
+            let upper = Zeroizing::new(lower.to_ascii_uppercase());
+            for representation in [
+                value.as_slice(),
+                digest.as_slice(),
+                lower.as_bytes(),
+                upper.as_bytes(),
+            ] {
+                for (rule, bytes) in SecretMaterial::from_bytes(representation)
+                    .derived_forms()
+                    .into_vec()
+                {
+                    needles.push(Needle {
+                        id: SecretId::new("workspace-export"),
+                        category: SecretCategory::ProviderToken,
+                        rule,
+                        bytes,
+                    });
+                }
+            }
+        }
+        needles.sort_unstable_by(|a, b| a.bytes.cmp(&b.bytes));
+        needles.dedup_by(|a, b| a.bytes == b.bytes);
+        Ok(ExportMatcher(Arc::new(RegistrySnapshot::from_needles(
             needles,
-            max_len,
-            alphabet,
-        });
+        ))))
+    }
+}
+
+pub struct ExportMatcher(Arc<RegistrySnapshot>);
+
+impl ExportMatcher {
+    pub fn observe<T: super::crossing::Sanitize>(
+        &self,
+        value: T,
+    ) -> super::crossing::ObservedSafe<T> {
+        super::crossing::ObservedSafe::observe_with(
+            value,
+            super::crossing::Crossing::WorkspaceExport,
+            super::sanitize::Sanitizer::with_snapshot(self.0.clone(), None),
+        )
     }
 }
 
@@ -594,6 +688,20 @@ mod tests {
 
     fn local() -> SecretRegistry {
         SecretRegistry::new()
+    }
+
+    #[test]
+    fn export_seed_does_not_match_short_hints_in_provenance() {
+        let mut seed = ExportMatchSeed::default();
+        seed.add_sensitive(b"dead").unwrap();
+        seed.add_sensitive(b"aaaaaaaaaaaaaaaa").unwrap();
+        assert!(seed.values.is_empty());
+        seed.add_sensitive(b"generic-credential-fixture-916")
+            .unwrap();
+        let matcher = seed.finish().unwrap();
+        let provenance = "83914deadbf84913a753f4d0";
+        let result = matcher.observe(format!("{provenance} generic-credential-fixture-916"));
+        assert_eq!(result.into_inner(), format!("{provenance} [REDACTED]"));
     }
 
     #[test]

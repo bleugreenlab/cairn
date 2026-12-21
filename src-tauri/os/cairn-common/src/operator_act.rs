@@ -47,6 +47,8 @@ pub enum OperatorActType {
     StorageBackupDestinationRemove,
     #[serde(rename = "remote_client.enroll")]
     RemoteClientEnroll,
+    #[serde(rename = "workspace.export")]
+    WorkspaceExport,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +92,7 @@ impl OperatorActType {
             Self::StorageBackupDestinationReduce => "storage.backup.destination.reduce",
             Self::StorageBackupDestinationRemove => "storage.backup.destination.remove",
             Self::RemoteClientEnroll => "remote_client.enroll",
+            Self::WorkspaceExport => "workspace.export",
         }
     }
 }
@@ -100,6 +103,11 @@ pub enum OperatorAct<'a> {
         key_fingerprint: Option<&'a str>,
         grant_expiry: &'a str,
         principal: &'a str,
+    },
+    WorkspaceExport {
+        destination: &'a str,
+        sqlite: bool,
+        json_markdown: bool,
     },
     PermissionAllowLifetime {
         request_id: &'a str,
@@ -205,6 +213,18 @@ impl<'a> OperatorAct<'a> {
                     ("key_fingerprint", key_fingerprint.map_or(Absent, Text)),
                     ("grant_expiry", Text(grant_expiry)),
                     ("principal", Text(principal)),
+                ],
+            ),
+            Self::WorkspaceExport {
+                destination,
+                sqlite,
+                json_markdown,
+            } => (
+                WorkspaceExport,
+                vec![
+                    ("destination", Text(destination)),
+                    ("sqlite", Bool(sqlite)),
+                    ("json_markdown", Bool(json_markdown)),
                 ],
             ),
             Self::PermissionAllowLifetime {

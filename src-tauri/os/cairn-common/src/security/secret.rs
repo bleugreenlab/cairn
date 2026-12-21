@@ -6,7 +6,6 @@
 //! API through which its bytes can reach a log line, a transcript, or a panic
 //! message. `security::crossing` tests that absence at compile time.
 
-use std::collections::HashSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +26,23 @@ pub const MIN_REGISTERABLE_LEN: usize = 12;
 /// short repeated pattern does not. This is a guard against a degenerate
 /// registration, not a cryptographic entropy estimate.
 pub const MIN_DISTINCT_BYTES: usize = 6;
+
+pub(crate) fn is_scrubbable_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < MIN_REGISTERABLE_LEN {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0;
+    for &byte in bytes {
+        if !std::mem::replace(&mut seen[usize::from(byte)], true) {
+            distinct += 1;
+            if distinct >= MIN_DISTINCT_BYTES {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Stable, non-secret identity for one registered secret.
 ///
@@ -289,11 +305,7 @@ impl SecretMaterial {
     /// generating false positives. See [`MIN_REGISTERABLE_LEN`] and
     /// [`MIN_DISTINCT_BYTES`].
     pub(crate) fn is_scrubbable(&self) -> bool {
-        if self.bytes.len() < MIN_REGISTERABLE_LEN {
-            return false;
-        }
-        let distinct: HashSet<u8> = self.bytes.iter().copied().collect();
-        distinct.len() >= MIN_DISTINCT_BYTES
+        is_scrubbable_bytes(&self.bytes)
     }
 
     /// The bounded set of forms this credential is recognized in.

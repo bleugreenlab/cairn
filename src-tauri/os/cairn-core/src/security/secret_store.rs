@@ -74,6 +74,28 @@ pub(crate) fn sealed() -> Result<Arc<SealedFileStore>, String> {
         .ok_or_else(|| "The secret store has not been opened in this process yet.".to_string())
 }
 
+pub(crate) fn visit_export_secrets(
+    home: &std::path::Path,
+    visit: impl FnMut(&[u8]) -> Result<(), cairn_common::workspace_teardown::ExportError>,
+) -> Result<(), cairn_common::workspace_teardown::ExportError> {
+    use cairn_common::workspace_teardown::ExportError;
+
+    const MAX_SEALED_BYTES: u64 = 16 * 1024 * 1024;
+    let store = STORE.get();
+    let path = store.map_or_else(
+        || home.join(cairn_secret_store::SECRET_STORE_FILE),
+        |store| store.path(),
+    );
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_SEALED_BYTES => {
+            let store = store.ok_or(ExportError::Scrub)?;
+            super::broker::store::visit_export_secrets(store.as_ref(), visit)
+        }
+        _ => Err(ExportError::Scrub),
+    }
+}
+
 /// Tell the notification center the store's holds may have changed.
 pub(crate) fn announce_change() {
     if let Some(emitter) = ANNOUNCER.get() {

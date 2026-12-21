@@ -17,7 +17,7 @@
 //! propagates the resolved mode to every MCP child, so a release-built child
 //! resolves the same home and port as the dev app that spawned it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Maximum accepted request-body size for the MCP callback endpoint(s).
 ///
@@ -77,7 +77,11 @@ pub fn is_dev() -> bool {
 
 /// App-owned directory containing durable per-thread databases.
 pub fn thread_db_dir() -> PathBuf {
-    cairn_home().join("state").join("threads")
+    thread_db_dir_in(&cairn_home())
+}
+
+pub fn thread_db_dir_in(home: &Path) -> PathBuf {
+    home.join("state").join("threads")
 }
 
 /// Durable database path for an app-minted thread identifier.
