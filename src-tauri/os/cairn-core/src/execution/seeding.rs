@@ -395,7 +395,9 @@ mod tests {
             cut: None,
             adopted_branch: None,
             provenance: None,
+            neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {

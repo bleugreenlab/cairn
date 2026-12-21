@@ -489,87 +489,47 @@ pub(crate) fn execution_skill_revision(
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+pub(crate) type VerifiedSkillPin = (
+    cairn_domain::ExecutionSkillPin,
+    cairn_domain::PinnedSkillPackage,
+);
+
+pub(crate) fn verify_job_skill_pins<'a>(
+    pins: impl Iterator<Item = &'a cairn_domain::ExecutionSkillPin>,
+    packages: &BTreeMap<String, cairn_domain::PinnedSkillPackage>,
+) -> Result<Vec<VerifiedSkillPin>, cairn_core_base::storage::DbError> {
+    use cairn_core_base::storage::DbError;
+    pins.map(|pin| {
+        let package = packages
+            .get(&pin.name)
+            .ok_or_else(|| DbError::Row(format!("Missing pinned skill '{}'", pin.name)))?;
+        if execution_skill_revision(package).map_err(DbError::Row)? != pin.revision {
+            return Err(DbError::Row(format!(
+                "Corrupt content for pinned skill '{}'",
+                pin.name
+            )));
+        }
+        Ok((pin.clone(), package.clone()))
+    })
+    .collect()
+}
+
 pub async fn pinned_skill_for_job(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     skill_name: &str,
-) -> Result<
-    Option<(
-        cairn_domain::ExecutionSkillPin,
-        cairn_domain::PinnedSkillPackage,
-    )>,
-    String,
-> {
-    use cairn_core_base::storage::{DbError, RowExt};
-    let (job_id, skill_name) = (job_id.to_owned(), skill_name.to_owned());
-    db.read(move |conn| {
-        let (job_id, skill_name) = (job_id.clone(), skill_name.clone());
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT j.execution_id, j.recipe_node_id, e.requested, e.resolved
-                   FROM jobs j JOIN executions e ON e.id = j.execution_id
-                  WHERE j.id = ?1 AND j.parent_job_id IS NULL",
-                    [job_id.as_str()],
-                )
-                .await?;
-            let Some(row) = rows.next().await? else {
-                return Ok(None);
-            };
-            let (execution, Some(node)) = (row.text(0)?, row.opt_text(1)?) else {
-                return Ok(None);
-            };
-            let provenance = cairn_db::execution_provenance::decode(
-                row.opt_text(2)?.as_deref(),
-                row.opt_text(3)?.as_deref(),
-            )?;
-            let Some(cairn_domain::ResolvedExecution::Declarative { skills_pinned, .. }) =
-                provenance.map(|provenance| provenance.resolved)
-            else {
-                return Ok(None);
-            };
-            let Some(pin) = skills_pinned.into_iter().find(|pin| pin.name == skill_name) else {
-                return Ok(None);
-            };
-            let snapshot = cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution)
-                .await?
-                .ok_or_else(|| {
-                    DbError::Row("Missing execution snapshot for a pinned skill".into())
-                })?;
-            let owner = snapshot.declarative_owner().ok_or_else(|| {
-                DbError::Row("Snapshot containing pinned skills has no execution owner".into())
-            })?;
-            if owner != node {
-                return Ok(None);
-            }
-            let package = snapshot
-                .pinned_skill_packages
-                .get(&pin.name)
-                .cloned()
-                .ok_or_else(|| DbError::Row(format!("Missing pinned skill '{}'", pin.name)))?;
-            if execution_skill_revision(&package).map_err(DbError::Row)? != pin.revision {
-                return Err(DbError::Row(format!(
-                    "Corrupt content for pinned skill '{}'",
-                    pin.name
-                )));
-            }
-            Ok(Some((pin, package)))
-        })
-    })
-    .await
-    .map_err(|error| error.to_string())
+) -> Result<Option<VerifiedSkillPin>, String> {
+    Ok(crate::execution::jobs::job_prompt_pins(db, job_id)
+        .await?
+        .skills
+        .into_iter()
+        .find(|(pin, _)| pin.name == skill_name))
 }
 
 pub(crate) fn pinned_skill_prompt(
     pin: &cairn_domain::ExecutionSkillPin,
     package: &cairn_domain::PinnedSkillPackage,
 ) -> Result<String, String> {
-    if execution_skill_revision(package)? != pin.revision {
-        return Err(format!(
-            "Pinned skill '{}' has corrupt content for revision {}",
-            pin.name, pin.revision
-        ));
-    }
     let markdown = package
         .files
         .get("SKILL.md")
@@ -1035,7 +995,8 @@ mod tests {
             .get_mut("scripts/example.sh")
             .unwrap()
             .push(b'!');
-        assert!(pinned_skill_prompt(&pin, &package).is_err());
+        let packages = BTreeMap::from([(pin.name.clone(), package)]);
+        assert!(verify_job_skill_pins(std::iter::once(&pin), &packages).is_err());
 
         let project = root.join("project");
         let shadow = project.join(".cairn/skills/parent");

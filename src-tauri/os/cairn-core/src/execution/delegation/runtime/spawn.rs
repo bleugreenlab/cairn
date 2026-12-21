@@ -20,7 +20,7 @@ use tokio::sync::broadcast;
 use super::common::{
     dispatch_ready_agent_jobs, ensure_task_execution_context, latest_run_for_job,
     link_or_retire_unmaterialized_packet, lookup_run_context, persist_call_packet,
-    persist_task_packet, refresh_packet_state, select_optional_text, ParentRunContext,
+    prepare_task_packet, refresh_packet_state, select_optional_text, ParentRunContext,
 };
 use super::results::{build_task_callback_response, task_artifact_uri, task_has_settled};
 use super::resume::{
@@ -40,10 +40,9 @@ pub(crate) const DELEGATED_TASKS_SUSPENDED_PARENT_SUFFIX: &str =
 async fn resolve_task_agent_config(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
-    _execution_id: &str,
     source: Option<&ProjectSourceContext>,
     payload: &DelegatedTaskPayload,
-) -> Result<AgentConfig, String> {
+) -> Result<(AgentConfig, bool), String> {
     let roots = library_roots::roots(&orch.config_dir, source);
     let file_agent = match config_agents::get_agent(&roots, &payload.subagent_type) {
         Ok(Some(agent)) => agent,
@@ -104,7 +103,43 @@ async fn resolve_task_agent_config(
     .await
     .map_err(|error| format!("Task selection did not finish: {error}"))?
     .map_err(|refusal| format!("Task '{}' cannot launch: {refusal}", payload.description))?;
-    Ok(agent)
+    let inherits_skills = inherits_execution_skills(&agent.id, file_agent.read_only);
+    Ok((agent, inherits_skills))
+}
+
+fn inherits_execution_skills(role_id: &str, read_only: bool) -> bool {
+    role_id.eq_ignore_ascii_case("build") && !read_only
+}
+
+fn select_task_skills(
+    roots: &cairn_config::library::LibraryRoots,
+    requested: Option<&[String]>,
+    declarative: bool,
+    inherits_skills: bool,
+) -> Result<cairn_domain::TaskSkillSelection, String> {
+    use cairn_domain::{ExecutionSource, TaskSkillSelection};
+    let Some(names) = requested else {
+        return Ok(match (declarative, inherits_skills) {
+            (true, true) => TaskSkillSelection::InheritExecution,
+            (true, false) => TaskSkillSelection::OmittedNone,
+            (false, _) => TaskSkillSelection::Omitted,
+        });
+    };
+    if names.is_empty() {
+        return Ok(TaskSkillSelection::ExplicitEmpty);
+    }
+    let mut pins = std::collections::BTreeMap::new();
+    let mut packages = std::collections::BTreeMap::new();
+    for name in names {
+        if pins.contains_key(name) {
+            return Err(format!("Duplicate task skill '{name}'"));
+        }
+        let (pin, package) =
+            crate::config::skills::capture_execution_skill(roots, name, ExecutionSource::Explicit)?;
+        pins.insert(name.clone(), pin);
+        packages.insert(name.clone(), package);
+    }
+    Ok(TaskSkillSelection::Explicit { pins, packages })
 }
 
 struct MaterializedTask {
@@ -308,41 +343,82 @@ pub async fn spawn_task_packets_within(
         if multiple && payload.task_index.is_none() {
             payload.task_index = Some(index as i32);
         }
-        match resolve_task_agent_config(orch, &parent_ctx, &execution_id, Some(&source), &payload)
-            .await
-        {
-            Ok(config) => resolved.push((payload, config)),
+        match resolve_task_agent_config(orch, &parent_ctx, Some(&source), &payload).await {
+            Ok((config, inherits_skills)) => resolved.push((payload, config, inherits_skills)),
             Err(e) => return TaskSpawnOutcome::refuse_batch(count, index, e),
         }
     }
 
-    let mut prepared: Vec<(crate::models::DelegatedWorkPacket, String)> = Vec::with_capacity(count);
-    let mut persist_failure: Option<(usize, String)> = None;
-    for (index, (payload, agent_config)) in resolved.into_iter().enumerate() {
-        #[cfg(test)]
-        if let Some(error) = injected_persist_fault(orch, run_id, &execution_id, index).await {
-            persist_failure = Some((index, error));
-            break;
-        }
-        match persist_task_packet(
-            orch,
-            &execution_id,
+    let roots = library_roots::roots(&orch.config_dir, Some(&source));
+    let lock = orch.execution_lock(&execution_id);
+    let guard = lock.lock().await;
+    #[cfg(test)]
+    let mut guard = Some(guard);
+    let declarative = match execution_db
+        .query_text(
+            "SELECT COALESCE(json_extract(resolved, '$.path'), '') FROM executions WHERE id = ?1",
+            (execution_id.clone(),),
+        )
+        .await
+    {
+        Ok(kind) => kind.as_deref() == Some("declarative"),
+        Err(e) => return TaskSpawnOutcome::refuse_all(count, e.to_string()),
+    };
+    use cairn_workflow::delegated_packets as packets;
+    let mut existing = match packets::list_db(&execution_db, &execution_id).await {
+        Ok(existing) => existing,
+        Err(e) => return TaskSpawnOutcome::refuse_all(count, e.to_string()),
+    };
+    let mut admitted = Vec::with_capacity(count);
+    for (index, (payload, agent_config, inherits_skills)) in resolved.into_iter().enumerate() {
+        match prepare_task_packet(
+            &execution_db,
+            &existing,
             &parent_ctx,
             &payload,
             &agent_config,
             input.cwd,
             input.parent_tool_use_id,
             input.background,
+            || {
+                select_task_skills(
+                    &roots,
+                    payload.skills.as_deref(),
+                    declarative,
+                    inherits_skills,
+                )
+            },
         )
         .await
         {
-            Ok(packet) => prepared.push((packet, payload.description.clone())),
-            Err(e) => {
-                persist_failure = Some((index, e));
+            Ok((packet, created)) => {
+                if created {
+                    existing.push(packet.clone());
+                }
+                admitted.push((packet, created, payload.description));
+            }
+            Err(e) => return TaskSpawnOutcome::refuse_batch(count, index, e),
+        }
+    }
+    let mut prepared = Vec::with_capacity(count);
+    let mut persist_failure: Option<(usize, String)> = None;
+    for (index, (packet, created, description)) in admitted.into_iter().enumerate() {
+        #[cfg(test)]
+        if let Some(error) =
+            injected_persist_fault(orch, run_id, &execution_id, index, &mut guard).await
+        {
+            persist_failure = Some((index, error));
+            break;
+        }
+        if created {
+            if let Err(e) = packets::insert_db(&execution_db, &execution_id, &packet).await {
+                persist_failure = Some((index, format!("Failed to persist delegated packet: {e}")));
                 break;
             }
         }
+        prepared.push((packet, description));
     }
+    drop(guard);
 
     let start_problem = if let Some((failed, error)) = &persist_failure {
         Some(StartProblem::NotAdvanced(format!(
@@ -656,6 +732,7 @@ async fn injected_persist_fault(
     run_id: &str,
     execution_id: &str,
     index: usize,
+    guard: &mut Option<tokio::sync::MutexGuard<'_, ()>>,
 ) -> Option<String> {
     let advance_first = {
         let mut faults = PERSIST_FAULTS.lock().unwrap();
@@ -665,6 +742,7 @@ async fn injected_persist_fault(
         faults.remove(position).2
     };
     if advance_first {
+        drop(guard.take());
         let ready =
             crate::execution::advancement::advance_execution_with_actions(orch, execution_id)
                 .await
@@ -1445,6 +1523,7 @@ pub mod unstarted_child_testing {
             prompt: "Trace how executors are placed.".to_string(),
             subagent_type: "Explore".to_string(),
             models: None,
+            skills: None,
             session: DelegatedTaskSessionMode::New,
             task_index: None,
             output_schema: None,
@@ -2390,10 +2469,23 @@ pub mod unstarted_child_tests {
             project_key: "prj".into(),
         };
         let payload = explore_payload("map the fleet");
-        let agent = resolve_task_agent_config(&orch, &parent, "e", None, &payload)
+        let (agent, _) = resolve_task_agent_config(&orch, &parent, None, &payload)
             .await
             .unwrap();
-        persist_task_packet(&orch, "e", &parent, &payload, &agent, "/tmp", None, true)
+        let (packet, _) = prepare_task_packet(
+            &orch.db.local,
+            &[],
+            &parent,
+            &payload,
+            &agent,
+            "/tmp",
+            None,
+            true,
+            || Ok(Default::default()),
+        )
+        .await
+        .unwrap();
+        cairn_workflow::delegated_packets::insert_db(&orch.db.local, "e", &packet)
             .await
             .unwrap();
 
@@ -2426,6 +2518,121 @@ pub mod unstarted_child_tests {
         advancing.await.unwrap().unwrap();
         assert_eq!(count(&orch, jobs).await, 1);
     }
+    #[tokio::test]
+    async fn pending_task_materializes_its_admitted_package_after_source_removal() {
+        use cairn_domain::TaskSkillSelection;
+        let (orch, _) = parent_fixture("frozen-pending-task.db").await;
+        let parent = lookup_run_context(&orch.db.local, "run-parent")
+            .await
+            .unwrap();
+        let skill = orch.config_dir.join("skills/frozen-pending");
+        std::fs::create_dir_all(&skill).unwrap();
+        let source = skill.join("SKILL.md");
+        let original = "---\nname: Frozen\ndescription: Fixture\n---\n\nOriginal package.\n";
+        std::fs::write(&source, original).unwrap();
+        let mut payload = explore_payload("frozen package");
+        payload.skills = Some(vec!["frozen-pending".into()]);
+        let (agent, _) = resolve_task_agent_config(&orch, &parent, None, &payload)
+            .await
+            .unwrap();
+        let roots = library_roots::roots(&orch.config_dir, None);
+        let (packet, _) = prepare_task_packet(
+            &orch.db.local,
+            &[],
+            &parent,
+            &payload,
+            &agent,
+            "/tmp",
+            None,
+            true,
+            || select_task_skills(&roots, payload.skills.as_deref(), false, false),
+        )
+        .await
+        .unwrap();
+        cairn_workflow::delegated_packets::insert_db(&orch.db.local, "e", &packet)
+            .await
+            .unwrap();
+
+        std::fs::remove_file(source).unwrap();
+        let recorded = cairn_workflow::delegated_packets::list_db(&orch.db.local, "e")
+            .await
+            .unwrap();
+        let (reused, created) = prepare_task_packet(
+            &orch.db.local,
+            &recorded,
+            &parent,
+            &payload,
+            &agent,
+            "/tmp",
+            None,
+            true,
+            || panic!("reattach must not reread the source"),
+        )
+        .await
+        .unwrap();
+        assert!(!created);
+        assert_eq!(reused.task_skills, packet.task_skills);
+
+        let ready = crate::execution::advancement::advance_execution_with_actions(&orch, "e")
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 1);
+        let snapshot = text(&orch, "SELECT snapshot FROM executions WHERE id = 'e'")
+            .await
+            .unwrap();
+        let snapshot: cairn_domain::ExecutionSnapshot = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(snapshot.task_skills.len(), 1);
+        let selection = snapshot.task_skills.values().next().unwrap();
+        let TaskSkillSelection::Explicit { pins, packages } = selection else {
+            panic!("expected frozen package");
+        };
+        assert_eq!(
+            packages["frozen-pending"].files["SKILL.md"].as_slice(),
+            original.as_bytes()
+        );
+        assert_eq!(&reused.task_skills, selection);
+        let job_id = &ready[0].id;
+        let launch = crate::execution::jobs::job_prompt_pins(&orch.db.local, job_id)
+            .await
+            .unwrap();
+        let [launch_pin] = launch.skills.as_slice() else {
+            panic!("launch must load exactly one pin");
+        };
+        let access =
+            crate::config::skills::pinned_skill_for_job(&orch.db.local, job_id, "frozen-pending")
+                .await
+                .unwrap()
+                .expect("job-scoped package access must use the recorded pin");
+        assert_eq!(&access, launch_pin);
+        assert_eq!(access.0, pins["frozen-pending"]);
+        assert_eq!(access.1, packages["frozen-pending"]);
+        assert!(
+            crate::config::skills::pinned_skill_prompt(&access.0, &access.1)
+                .unwrap()
+                .contains("Original package.")
+        );
+    }
+
+    #[test]
+    fn task_skill_admission_refuses_an_untrusted_project_package() {
+        use cairn_config::library::{test_support, LibraryRoots, ProjectTrust};
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let skill = project.join(".cairn/skills/untrusted-task");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: Untrusted\ndescription: Fixture\n---\n\nSkill.\n",
+        )
+        .unwrap();
+        let roots = LibraryRoots::workspace(dir.path().join("workspace")).with_project(
+            test_support::project(&project, "project", ProjectTrust::Untrusted),
+        );
+        let error =
+            select_task_skills(&roots, Some(&["untrusted-task".into()]), true, false).unwrap_err();
+        assert!(error.to_lowercase().contains("trust"), "{error}");
+    }
+
     pub async fn persist_pending_packet(orch: &Orchestrator) {
         let parent = ParentRunContext {
             run_id: "run-parent".into(),
@@ -2435,10 +2642,23 @@ pub mod unstarted_child_tests {
             project_key: "prj".into(),
         };
         let payload = explore_payload("map the fleet");
-        let agent = resolve_task_agent_config(orch, &parent, "e", None, &payload)
+        let (agent, _) = resolve_task_agent_config(orch, &parent, None, &payload)
             .await
             .unwrap();
-        persist_task_packet(orch, "e", &parent, &payload, &agent, "/tmp", None, true)
+        let (packet, _) = prepare_task_packet(
+            &orch.db.local,
+            &[],
+            &parent,
+            &payload,
+            &agent,
+            "/tmp",
+            None,
+            true,
+            || Ok(Default::default()),
+        )
+        .await
+        .unwrap();
+        cairn_workflow::delegated_packets::insert_db(&orch.db.local, "e", &packet)
             .await
             .unwrap();
     }

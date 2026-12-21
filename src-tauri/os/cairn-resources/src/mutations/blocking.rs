@@ -520,6 +520,15 @@ async fn run_tasks_group(
                 format!("Invalid task append payload: {problem}"),
             );
         }
+        if payload
+            .get("skills")
+            .is_some_and(|skills| !skills.is_array())
+        {
+            return BlockingGroupOutcome::refuse_all(
+                indices,
+                "payload.skills must be an array of skill names".to_string(),
+            );
+        }
         let task: TaskPayload = match serde_json::from_value(payload) {
             Ok(task) => task,
             Err(e) => {
@@ -568,6 +577,12 @@ async fn run_tasks_group(
             "A tasks append cannot mix self-targeted and cross-node targets in one call",
         ),
         TaskRoute::SelfNode => run_self_task_spawn(orch, request, &tasks, indices).await,
+        TaskRoute::CrossNode if tasks.iter().any(|task| task.skills.is_some()) => {
+            BlockingGroupOutcome::refuse_all(
+                indices,
+                "skills is supported on your own task collection (cairn:~/tasks), not on cross-node rescue appends",
+            )
+        }
         TaskRoute::CrossNode => run_cross_node_task_spawn(orch, &tasks, &routing.target_job_ids)
             .await
             .into(),
@@ -802,6 +817,7 @@ fn delegated_task_payload(task: TaskPayload) -> DelegatedTaskPayload {
         prompt: task.prompt,
         subagent_type: task.subagent_type,
         models: task.models,
+        skills: task.skills,
         session,
         task_index: task.task_index,
         output_schema: task.output_schema,
@@ -2825,6 +2841,7 @@ mod blocking_group_tests {
             prompt: prompt.to_string(),
             subagent_type: "Explore".to_string(),
             models: None,
+            skills: None,
             run_in_background: None,
             session: None,
             task_index: None,

@@ -165,13 +165,13 @@ pub async fn write_artifact_change(
         None => (payload, is_patch),
     };
 
-    let should_arm_terminal_interrupt = !contract.is_ctx_self()
+    let should_arm_terminal_interrupt = contract.addressed == AddressedArtifact::Terminal
         && !contract.delivery
         && should_arm_output_artifact_interrupt(
             is_patch,
             artifact_name,
             contract.terminal_name.as_deref(),
-            contract.terminal_has_schema,
+            contract.validation_schema.is_some(),
         );
 
     let latest = load_latest_artifact(orch, &job_id, &output_name).await;

@@ -898,11 +898,10 @@ async fn compose_launch_snapshot(
         project_id,
         trigger_type,
         None,
+        Some(provenance),
     )?;
     snapshot.trigger_context.initiated_via = initiated_via.map(str::to_string);
-    snapshot.provenance = Some(provenance);
     snapshot.pinned_skill_packages = pinned_skill_packages;
-
     // A delta is compiled against the recipe as it just resolved, into exactly
     // the overrides the composer would have sent. Everything below this line
     // sees one grammar and cannot tell which door the launch came through.
@@ -1243,6 +1242,7 @@ pub(crate) async fn start_event_triggered_execution(
         project_id,
         trigger_type,
         Some(event_payload),
+        None,
     )?;
     cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
@@ -2247,6 +2247,7 @@ fn build_execution_snapshot_from_files(
     project_id: &str,
     trigger_type: TriggerType,
     event_payload: Option<serde_json::Value>,
+    provenance: Option<cairn_domain::ExecutionProvenance>,
 ) -> Result<ExecutionSnapshot, String> {
     let recipe = recipe.clone();
     // Every launch path builds its snapshot here, so this is where a decision
@@ -2263,8 +2264,6 @@ fn build_execution_snapshot_from_files(
     };
     check_node_constraints(&recipe_snapshot)?;
     let all_skills = load_all_skills(roots);
-    let mut agents = std::collections::HashMap::new();
-    let mut skills = std::collections::HashMap::new();
     let agent_ids: Vec<String> = recipe
         .nodes
         .iter()
@@ -2275,16 +2274,6 @@ fn build_execution_snapshot_from_files(
                 .and_then(|config| config.agent_config_id.clone())
         })
         .collect();
-    for agent_id in agent_ids {
-        if let Ok(Some(file_agent)) = config_agents::get_agent(roots, &agent_id) {
-            for (skill_id, skill_snapshot) in &all_skills {
-                skills
-                    .entry(skill_id.clone())
-                    .or_insert_with(|| skill_snapshot.clone());
-            }
-            agents.insert(agent_id, file_agent.snapshot());
-        }
-    }
     let trigger_context = TriggerContext {
         issue_id: issue_id.map(str::to_string),
         project_id: project_id.to_string(),
@@ -2292,12 +2281,34 @@ fn build_execution_snapshot_from_files(
         event_payload,
         initiated_via: None,
     };
-    Ok(ExecutionSnapshot::new(
+    let mut snapshot = ExecutionSnapshot::new(
         recipe_snapshot,
-        agents,
-        skills,
+        Default::default(),
+        Default::default(),
         trigger_context,
-    ))
+    );
+    snapshot.provenance = provenance;
+    let owner_agent_id = snapshot
+        .declarative_owner()
+        .and_then(|owner| snapshot.recipe.nodes.iter().find(|node| node.id == owner))
+        .and_then(|node| node.agent_config.as_ref()?.agent_config_id.clone());
+    for agent_id in agent_ids {
+        if let Ok(Some(file_agent)) = config_agents::get_agent(roots, &agent_id) {
+            for (skill_id, skill_snapshot) in &all_skills {
+                snapshot
+                    .skills
+                    .entry(skill_id.clone())
+                    .or_insert_with(|| skill_snapshot.clone());
+            }
+            if owner_agent_id.as_deref() == Some(agent_id.as_str())
+                && file_agent.has_shipped_core_worker_body()
+            {
+                snapshot.neutral_owner_body = Some(file_agent.prompt.clone());
+            }
+            snapshot.agents.insert(agent_id, file_agent.snapshot());
+        }
+    }
+    Ok(snapshot)
 }
 
 fn load_all_skills(roots: &LibraryRoots) -> std::collections::HashMap<String, SkillSnapshot> {
@@ -2992,6 +3003,7 @@ mod tests {
                 "p",
                 TriggerType::Manual,
                 None,
+                None,
             )
         };
 
@@ -3004,6 +3016,109 @@ mod tests {
                 .name,
             "Core Build"
         );
+
+        let roots = LibraryRoots::workspace(&config_dir).with_project(test_support::project(
+            &project_dir,
+            "p",
+            cairn_config::library::ProjectTrust::Trusted,
+        ));
+        test_support::write_item(
+            &project_dir.join(".cairn"),
+            LibraryKind::Agent,
+            "build",
+            "---\nname: Project Builder\ndescription: Project implementation\n---\n\nUse the vocabulary from the project playbook.",
+        );
+        let cairn_domain::RecipeDefinition::Preset(preset) = cairn_domain::RecipeDefinition::parse(
+            "cairnVersion: 1\nname: Project work\nexecution: {deliver: pr}",
+        )
+        .unwrap() else {
+            panic!("Expected a declarative preset");
+        };
+        let settings = cairn_domain::ExecutionSettings::default()
+            .resolve(&preset.execution)
+            .unwrap();
+        let recipe = preset.compile(&settings, None).unwrap();
+        let provenance = cairn_domain::ExecutionProvenance {
+            requested: Default::default(),
+            resolved: cairn_domain::ResolvedExecution::Declarative {
+                allocator_version: "fixture".into(),
+                features: None,
+                score: None,
+                effort: None,
+                tier: None,
+                skills_pinned: vec![],
+                settings: Box::new(settings.clone()),
+            },
+        };
+        let pack_root = test_support::pack_root(&config_dir, "core");
+        let shipped_root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/core/agents");
+        let stock_roots = library_roots::roots(&config_dir, None);
+        for worker in ["build", "lead", "report"] {
+            let path = shipped_root.join(format!("{worker}.md"));
+            let source = match std::fs::read_to_string(&path) {
+                Ok(source) => source,
+                Err(error) if worker != "build" && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue
+                }
+                Err(error) => panic!("Could not read {}: {error}", path.display()),
+            };
+            let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
+            test_support::write_item(&pack_root, LibraryKind::Agent, worker, &crlf);
+            let agent = config_agents::get_agent(&stock_roots, worker)
+                .unwrap()
+                .unwrap();
+            assert!(
+                agent.has_shipped_core_worker_body(),
+                "Stock identity changed for {worker}"
+            );
+        }
+        let stock = build_execution_snapshot_from_files(
+            &orch,
+            &stock_roots,
+            &recipe,
+            None,
+            "p",
+            TriggerType::Manual,
+            None,
+            Some(provenance.clone()),
+        )
+        .unwrap();
+        let stock_body = &stock.agents["build"].prompt;
+        let base = crate::orchestrator::session::declarative_owner_base(
+            stock_body,
+            stock.neutral_owner_body.as_deref(),
+        );
+        assert!(base.starts_with("You own this execution."));
+        assert_ne!(base, stock_body);
+        assert!(crate::orchestrator::session::declarative_owner_sections(
+            &stock,
+            stock.declarative_owner().unwrap(),
+            &settings,
+        )
+        .contains("cairn:~/create-pr"));
+
+        let snapshot = build_execution_snapshot_from_files(
+            &orch,
+            &roots,
+            &recipe,
+            None,
+            "p",
+            TriggerType::Manual,
+            None,
+            Some(provenance),
+        )
+        .unwrap();
+        let owner = snapshot.declarative_owner().unwrap();
+        let body = crate::orchestrator::session::declarative_owner_base(
+            &snapshot.agents["build"].prompt,
+            snapshot.neutral_owner_body.as_deref(),
+        );
+        assert!(body.contains("Use the vocabulary from the project playbook."));
+        assert!(crate::orchestrator::session::declarative_owner_sections(
+            &snapshot, owner, &settings
+        )
+        .contains("cairn:~/create-pr"));
 
         // Two packs and nothing local: the bare name is refused, each pin is not.
         std::fs::remove_file(config_dir.join("recipes/build.yaml")).unwrap();

@@ -1752,6 +1752,303 @@ fn build_output_artifact_section(
     section
 }
 
+fn render_skill_catalog(
+    groups: &crate::config::skills::SkillGroups,
+    pinned_ids: &std::collections::HashSet<&str>,
+) -> String {
+    let mut rows: Vec<_> = groups.top_level().collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut body = String::new();
+    for skill in rows {
+        let mut children = groups
+            .children(&skill.id)
+            .filter(|child| !pinned_ids.contains(child.id.as_str()))
+            .peekable();
+        if pinned_ids.contains(skill.id.as_str()) {
+            if children.peek().is_none() {
+                continue;
+            }
+            body.push_str(&format!("- **{}**\n", skill.name));
+        } else {
+            body.push_str(&format!(
+                "- **{}** (`{}`): {}\n",
+                skill.name, skill.id, skill.description
+            ));
+        }
+        for child in children {
+            body.push_str(&format!("  - `{}`\n", child.id));
+        }
+    }
+    if body.is_empty() {
+        return body;
+    }
+    format!("## Skills\n\nRead `cairn://skills/<id>` for any listed skill. Read a parent for descriptions of its indented skills, or `cairn://skills` for the full inventory:\n\n{body}")
+}
+
+#[cfg(test)]
+mod skill_catalog_prompt_tests {
+    use super::render_skill_catalog;
+    use crate::config::skills::contextual_skill_groups;
+    use cairn_config::library::LibraryRoots;
+    use std::collections::HashSet;
+
+    #[test]
+    fn catalog_keeps_only_visible_skill_entries_and_their_group_headings() {
+        let temp = tempfile::tempdir().unwrap();
+        for (id, name, parent) in [
+            ("guide", "Guide", None),
+            ("alpha", "Alpha", Some("guide")),
+            ("beta", "Beta", Some("guide")),
+            ("orphan", "Orphan", Some("absent")),
+            ("solo", "Solo", None),
+        ] {
+            let dir = temp.path().join("skills").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let metadata = parent.map_or(String::new(), |parent| {
+                format!("metadata:\n  parent: {parent}\n")
+            });
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: {name} instructions\n{metadata}---\n\nBody."
+                ),
+            )
+            .unwrap();
+        }
+        let groups =
+            contextual_skill_groups(&LibraryRoots::workspace(temp.path()), &Default::default())
+                .unwrap();
+        let full = render_skill_catalog(&groups, &HashSet::new());
+        assert!(
+            full.contains("- **Guide** (`guide`): Guide instructions\n  - `alpha`\n  - `beta`\n")
+        );
+        assert!(full.contains("- **Orphan** (`orphan`): Orphan instructions\n"));
+        let compact = render_skill_catalog(&groups, &HashSet::from(["guide", "alpha", "solo"]));
+        assert!(compact
+            .ends_with("- **Guide**\n  - `beta`\n- **Orphan** (`orphan`): Orphan instructions\n"));
+        assert!(!compact.contains("Guide instructions"));
+        assert!(!compact.contains("`alpha`"));
+        assert!(!compact.contains("`solo`"));
+        use cairn_common::token_meter::TokenMeter;
+        let meter = &cairn_session::token_meters::O200K_TOKEN_METER;
+        let (before, after) = (meter.count(&full), meter.count(&compact));
+        eprintln!("Grouped catalog fixture (o200k): {before} -> {after} tokens");
+        assert!(after < before);
+
+        assert!(render_skill_catalog(
+            &groups,
+            &HashSet::from(["guide", "alpha", "beta", "orphan", "solo"])
+        )
+        .is_empty());
+    }
+}
+
+pub(crate) fn declarative_owner_base<'a>(
+    body: &'a str,
+    neutral_owner_body: Option<&str>,
+) -> &'a str {
+    if neutral_owner_body == Some(body) {
+        "You own this execution. Carry the work through its contract while preserving the integrity of the project."
+    } else {
+        body
+    }
+}
+
+pub(crate) fn declarative_owner_sections(
+    snapshot: &crate::models::ExecutionSnapshot,
+    owner: &str,
+    settings: &cairn_domain::EffectiveExecutionSettings,
+) -> String {
+    use crate::models::{ConfirmPolicy, RecipeNodeType};
+
+    let mut sections = Vec::new();
+    let mut delivery = Vec::new();
+    for edge in snapshot
+        .recipe
+        .edges
+        .iter()
+        .filter(|edge| edge.source_node_id == owner)
+    {
+        let Some(target) = snapshot
+            .recipe
+            .nodes
+            .iter()
+            .find(|node| node.id == edge.target_node_id)
+        else {
+            continue;
+        };
+        match (edge.source_handle.as_str(), &target.node_type) {
+            ("context-self", RecipeNodeType::Artifact) if settings.plan => {
+                if let Some(artifact) = &target.artifact_config {
+                    let mut plan = format!(
+                        "## Plan\n\nWrite your implementation plan to `cairn:~/{}` (mode `create`).",
+                        artifact.name
+                    );
+                    if artifact.confirm_policy == ConfirmPolicy::User {
+                        plan.push_str(" Write it on its own: the call waits for confirmation. If changes are requested, revise the plan with mode `patch` and wait again. Resume implementation in this same session after approval.");
+                    }
+                    if let Some(schema) = &artifact.schema {
+                        plan.push_str("\n\n");
+                        plan.push_str(&render_schema_fields(schema));
+                    }
+                    sections.push(plan);
+                }
+            }
+            ("context-out", RecipeNodeType::Pr) => {
+                if let Some(schema) = target
+                    .action_config
+                    .as_ref()
+                    .and_then(|cfg| cfg.input_schema.as_ref())
+                {
+                    let mut pr = format!(
+                        "When your committed head is ready, hand it off by writing `cairn:~/{}` (mode `create`; use `patch` for a new head or revised description). Cairn opens or updates the pull request and reports the submitted head. The write does not end your session.",
+                        schema.name
+                    );
+                    if let Some(schema) = &schema.schema {
+                        pr.push_str("\n\n");
+                        pr.push_str(&render_schema_fields(schema));
+                    }
+                    delivery.push(pr);
+                }
+            }
+            ("context-out", RecipeNodeType::Artifact) => {
+                if let Some(artifact) = &target.artifact_config {
+                    let mut result = format!(
+                        "Submit your result by writing `cairn:~/{}` (mode `create`; use `patch` to revise).",
+                        artifact.name
+                    );
+                    if artifact.confirm_policy == ConfirmPolicy::User {
+                        result.push_str(" The artifact waits for user confirmation before downstream work proceeds.");
+                    }
+                    if let Some(schema) = &artifact.schema {
+                        result.push_str("\n\n");
+                        result.push_str(&render_schema_fields(schema));
+                    }
+                    delivery.push(result);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !delivery.is_empty() {
+        let lead = if delivery.len() > 1 {
+            "Complete both handoffs.\n\n"
+        } else {
+            ""
+        };
+        sections.push(format!("## Delivery\n\n{lead}{}", delivery.join("\n\n")));
+    }
+    if settings.review {
+        if let Some(rounds) = snapshot
+            .recipe
+            .nodes
+            .iter()
+            .filter(|node| node.id != owner)
+            .filter_map(|node| node.agent_config.as_ref())
+            .find(|config| config.constraints.same_band_as.as_deref() == Some(owner))
+            .and_then(|config| config.rounds)
+        {
+            sections.push(format!("## Review\n\nCairn routes your work to an independent reviewer for up to {rounds} review rounds. Address review findings in this session."));
+        }
+    }
+    if settings.team {
+        sections.push("## Team\n\nExplore the work, delegate separable implementation to writable Build tasks, then review and integrate their results before handoff.".into());
+    }
+    sections.join("\n\n")
+}
+
+#[cfg(test)]
+mod declarative_owner_prompt_tests {
+    use super::declarative_owner_sections;
+    use cairn_domain::{
+        default_branch_targets, ExecutionPresetFile, ExecutionSettings, ExecutionSnapshot,
+        RecipeSnapshot, TriggerContext, TriggerType,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn owner_instructions_match_compiled_delivery_and_workflow_flags() {
+        let artifact = json!({
+            "artifact": "memo",
+            "confirm": false,
+            "schema": {"type": "object", "properties": {"finding": {"type": "string"}}}
+        });
+        for (delivery, pr, memo) in [
+            (json!("none"), false, false),
+            (json!("pr"), true, false),
+            (artifact.clone(), false, true),
+            (json!({"pr": true, "artifact": artifact}), true, true),
+        ] {
+            for enabled in [false, true] {
+                let preset = ExecutionPresetFile {
+                    cairn_version: 1,
+                    name: "Owner fixture".into(),
+                    description: None,
+                    bundles: Vec::new(),
+                    system: false,
+                    branch_targets: default_branch_targets(),
+                    execution: serde_json::from_value(json!({
+                        "deliver": delivery,
+                        "plan": enabled,
+                        "team": enabled,
+                        "review": if enabled { json!({"rounds": 2}) } else { json!(false) },
+                    }))
+                    .unwrap(),
+                };
+                let settings = ExecutionSettings::default()
+                    .resolve(&preset.execution)
+                    .unwrap();
+                let recipe = preset.compile(&settings, None).unwrap();
+                let snapshot = ExecutionSnapshot::new(
+                    RecipeSnapshot {
+                        id: recipe.id,
+                        name: recipe.name,
+                        description: recipe.description,
+                        trigger: recipe.trigger,
+                        nodes: recipe.nodes,
+                        edges: recipe.edges,
+                    },
+                    Default::default(),
+                    Default::default(),
+                    TriggerContext {
+                        issue_id: None,
+                        project_id: "project".into(),
+                        trigger_type: TriggerType::Manual,
+                        event_payload: None,
+                        initiated_via: None,
+                    },
+                );
+                let trigger = snapshot
+                    .recipe
+                    .nodes
+                    .iter()
+                    .find(|node| node.node_type == cairn_domain::RecipeNodeType::Trigger)
+                    .unwrap();
+                let owner = &snapshot
+                    .recipe
+                    .edges
+                    .iter()
+                    .find(|edge| {
+                        edge.source_node_id == trigger.id && edge.source_handle == "control-out"
+                    })
+                    .unwrap()
+                    .target_node_id;
+                let prompt = declarative_owner_sections(&snapshot, owner, &settings);
+                assert_eq!(prompt.contains("cairn:~/create-pr"), pr);
+                assert_eq!(prompt.contains("pull request"), pr);
+                assert_eq!(prompt.contains("cairn:~/memo"), memo);
+                assert_eq!(prompt.contains("`finding` (string, optional)"), memo);
+                assert_eq!(prompt.contains("Complete both handoffs"), pr && memo);
+                assert_eq!(prompt.contains("cairn:~/plan"), enabled);
+                assert_eq!(prompt.contains("same session after approval"), enabled);
+                assert_eq!(prompt.contains("up to 2 review rounds"), enabled);
+                assert_eq!(prompt.contains("writable Build tasks"), enabled);
+                assert!(!prompt.contains("artifact waits for user confirmation"));
+            }
+        }
+    }
+}
+
 /// The stewardship block for a node of an execution that stewards an existing
 /// upstream PR: the PR, the tip its branch starts at (once the operator has
 /// adopted it), the base it merges, and that it never opens a PR. The node that
@@ -3626,29 +3923,21 @@ pub(crate) fn start_agent_session(
             result
         };
 
-        let available_skills_for_prompt = {
-            let mut result: Vec<_> =
-                config_skills::contextual_skill_groups(&session_library, &contextual_policy)
-                    .map(|groups| {
-                        groups
-                            .top_level()
-                            .map(|skill| {
-                                (
-                                    skill.id.clone(),
-                                    skill.name.clone(),
-                                    skill.description.clone(),
-                                    groups
-                                        .children(&skill.id)
-                                        .map(|child| child.id.clone())
-                                        .collect::<Vec<_>>(),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            result.sort_by(|a: &(String, String, String, Vec<String>), b| a.1.cmp(&b.1));
-            result
-        };
+        let prompt_pins = db_context
+            .job_id
+            .clone()
+            .map(|job_id| crate::execution::jobs::load_job_prompt_pins(orch, job_id))
+            .transpose()?
+            .unwrap_or_default();
+        let pinned_ids: std::collections::HashSet<&str> = prompt_pins
+            .skills
+            .iter()
+            .map(|(pin, _)| pin.name.as_str())
+            .collect();
+        let skill_catalog =
+            config_skills::contextual_skill_groups(&session_library, &contextual_policy)
+                .map(|groups| render_skill_catalog(&groups, &pinned_ids))
+                .unwrap_or_default();
 
         let available_threads_for_prompt = db_context.available_threads.clone();
 
@@ -3723,6 +4012,13 @@ pub(crate) fn start_agent_session(
                 .map(|a| a.prompt.clone())
                 .unwrap_or_default();
 
+            content = declarative_owner_base(&content, prompt_pins.neutral_owner_body.as_deref())
+                .to_owned();
+            for (pin, package) in &prompt_pins.skills {
+                let body = config_skills::pinned_skill_prompt(pin, package)?;
+                content.push_str(&format!("\n\n## Attached skill: {}\n\n{body}", pin.name));
+            }
+
             // Inject any upstream Instruction-node content into the system prompt,
             // right after the role prompt and before the Available Agents section.
             // Recipe authors carry role framing (for example, a coordinator's
@@ -3756,20 +4052,11 @@ pub(crate) fn start_agent_session(
                 }
             }
 
-            if !available_skills_for_prompt.is_empty() {
+            if !skill_catalog.is_empty() {
                 if !content.is_empty() {
                     content.push_str("\n\n");
                 }
-                content.push_str("## Skills\n\n");
-                content.push_str(
-                    "Read `cairn://skills/<id>` for any listed skill. Read a parent for descriptions of its indented skills, or `cairn://skills` for the full inventory:\n\n",
-                );
-                for (id, name, description, children) in &available_skills_for_prompt {
-                    content.push_str(&format!("- **{name}** (`{id}`): {description}\n"));
-                    for child in children {
-                        content.push_str(&format!("  - `{child}`\n"));
-                    }
-                }
+                content.push_str(&skill_catalog);
             }
 
             // Empty for a delegated task (see `SessionDbContext::available_threads`).
@@ -3906,42 +4193,51 @@ pub(crate) fn start_agent_session(
                 }
             }
 
-            // Inject the output-artifact instruction when this node produces one.
-            // The schema is no longer a visible tool input, so the agent learns
-            // the target URI, the fields, and the submit-then-stop protocol here.
-            if let Some(info) = _output_schema {
-                if let Ok(schema_value) = crate::output_schemas::resolve_output_schema(
-                    orch.schema_dir.as_deref(),
-                    &info.schema,
-                ) {
-                    let delivery = match (db_context.recipe_node_id.as_deref(), _execution_id) {
-                        (Some(node_id), Some(execution_id)) => {
-                            resolve_is_delivery(orch, execution_id, node_id)
-                        }
-                        _ => false,
-                    };
-                    let section = build_output_artifact_section(info, &schema_value, delivery);
+            if let Some(sections) = &prompt_pins.owner_sections {
+                if !sections.is_empty() {
                     if !content.is_empty() {
                         content.push_str("\n\n");
                     }
-                    content.push_str(&section);
+                    content.push_str(sections);
                 }
-            }
-
-            // The mirror of the output-artifact section: a node with no terminal
-            // contract whose recipe ships no terminal action is a standing node,
-            // so it is told how it ends instead of what it delivers. Both
-            // sections are recipe-driven and mutually exclusive by construction
-            // — a node that is neither gets neither.
-            if _output_schema.is_none() {
-                if let (Some(node_id), Some(execution_id)) =
-                    (db_context.recipe_node_id.as_deref(), _execution_id)
-                {
-                    if resolve_is_long_running(orch, execution_id, node_id, false) {
+            } else {
+                // Inject the output-artifact instruction when this node produces one.
+                // The schema is no longer a visible tool input, so the agent learns
+                // the target URI, the fields, and the submit-then-stop protocol here.
+                if let Some(info) = _output_schema {
+                    if let Ok(schema_value) = crate::output_schemas::resolve_output_schema(
+                        orch.schema_dir.as_deref(),
+                        &info.schema,
+                    ) {
+                        let delivery = match (db_context.recipe_node_id.as_deref(), _execution_id) {
+                            (Some(node_id), Some(execution_id)) => {
+                                resolve_is_delivery(orch, execution_id, node_id)
+                            }
+                            _ => false,
+                        };
+                        let section = build_output_artifact_section(info, &schema_value, delivery);
                         if !content.is_empty() {
                             content.push_str("\n\n");
                         }
-                        content.push_str(&build_standing_node_section());
+                        content.push_str(&section);
+                    }
+                }
+
+                // The mirror of the output-artifact section: a node with no terminal
+                // contract whose recipe ships no terminal action is a standing node,
+                // so it is told how it ends instead of what it delivers. Both
+                // sections are recipe-driven and mutually exclusive by construction
+                // — a node that is neither gets neither.
+                if _output_schema.is_none() {
+                    if let (Some(node_id), Some(execution_id)) =
+                        (db_context.recipe_node_id.as_deref(), _execution_id)
+                    {
+                        if resolve_is_long_running(orch, execution_id, node_id, false) {
+                            if !content.is_empty() {
+                                content.push_str("\n\n");
+                            }
+                            content.push_str(&build_standing_node_section());
+                        }
                     }
                 }
             }
@@ -3964,9 +4260,11 @@ pub(crate) fn start_agent_session(
             // — a node with no ctx-self targets (most nodes, and every sub-agent
             // task) gets nothing here. Resolved fresh from the execution snapshot
             // so it always reflects the running recipe's ports.
-            if let (Some(node_id), Some(execution_id)) =
-                (db_context.recipe_node_id.as_deref(), _execution_id)
-            {
+            if let (None, Some(node_id), Some(execution_id)) = (
+                &prompt_pins.owner_sections,
+                db_context.recipe_node_id.as_deref(),
+                _execution_id,
+            ) {
                 let ctx_self_targets = resolve_ctx_self_targets(orch, execution_id, node_id);
                 if let Some(section) =
                     build_ctx_self_section(&ctx_self_targets, orch.schema_dir.as_deref())

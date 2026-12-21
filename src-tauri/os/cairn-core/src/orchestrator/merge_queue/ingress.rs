@@ -235,6 +235,7 @@ pub async fn check_in_authorized(
         fix_round: reentry.map_or(0, |reentry| reentry.ejected.fix_round + 1),
         precondition,
     };
+    let ejected_submission = reentry.and_then(|r| r.ejected.submission_id.clone());
     let now_ms = chrono::Utc::now().timestamp_millis();
     // Every refusal is decided by reads before anything is written, so a
     // refused transaction commits nothing.
@@ -246,10 +247,28 @@ pub async fn check_in_authorized(
         let exact = exact.clone();
         db.write(move |conn| {
             let exact = exact.clone();
+            let ejected_submission = ejected_submission.clone();
             Box::pin(async move {
                 let submission = exact.submission_id.as_deref().unwrap_or_default();
                 if !pr_submissions::is_current_conn(conn, submission, &exact.head_sha).await? {
                     return Ok(Err(Refused::Stale));
+                }
+                if exact.reentry_of.is_some() {
+                    let mut binding = conn
+                        .query(
+                            "SELECT 1 FROM pr_submissions s
+                               JOIN merge_requests mr ON mr.id = s.merge_request_id
+                               LEFT JOIN pr_submissions ejected ON ejected.id = ?2
+                              WHERE s.id = ?1 AND mr.job_id = s.job_id
+                                AND mr.status = 'open' AND mr.source_branch = s.branch
+                                AND mr.head_sha = s.head_oid
+                                AND (?2 IS NULL OR ejected.merge_request_id = mr.id)",
+                            cairn_db::turso::params![submission, ejected_submission.as_deref()],
+                        )
+                        .await?;
+                    if binding.next().await?.is_none() {
+                        return Ok(Err(Refused::Stale));
+                    }
                 }
                 let outcome = match check_in::check_in(conn, &exact, now_ms).await {
                     Ok(outcome) => outcome,

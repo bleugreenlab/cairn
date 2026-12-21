@@ -606,28 +606,62 @@ pub async fn find_downstream_artifact_schema_conn(
     find_downstream_artifact_schema_with_snapshot_conn(conn, &snapshot, node_id).await
 }
 
-pub async fn addressed_artifact_schema_conn(
+#[derive(Default)]
+pub struct ArtifactOutputContracts {
+    pub default: Option<OutputSchemaInfo>,
+    pub named: Vec<OutputSchemaInfo>,
+}
+
+pub async fn artifact_output_contracts_conn(
     conn: &cairn_db::storage::TrackedConnection,
+    snapshot: &ExecutionSnapshot,
     node_id: &str,
-    execution_id: &str,
-    name: Option<&str>,
-) -> DbResult<Option<OutputSchemaInfo>> {
-    let snapshot = require_execution_snapshot_conn(conn, execution_id).await?;
-    let dual_owner = snapshot.declarative_owner() == Some(node_id)
-        && snapshot.provenance.as_ref().is_some_and(|record| {
-            matches!(
-                &record.resolved,
-                crate::models::ResolvedExecution::Declarative { settings, .. }
-                    if matches!(settings.deliver, crate::models::ExecutionDelivery::Dual(_))
-            )
-        });
-    if let Some(name) = name.filter(|_| dual_owner) {
-        if let Some(info) = downstream_artifact_schema(conn, &snapshot, node_id, Some(name)).await?
+) -> DbResult<ArtifactOutputContracts> {
+    use crate::models::{RecipeEdgeType, RecipeNodeType, CONTEXT_OUT_HANDLE, PUBLISH_HANDLE};
+
+    let nodes: HashMap<&str, &RecipeNode> = snapshot
+        .recipe
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let mut outputs = ArtifactOutputContracts::default();
+    for edge in snapshot
+        .recipe
+        .edges
+        .iter()
+        .filter(|edge| edge.source_node_id == node_id)
+    {
+        let context_out =
+            edge.edge_type == RecipeEdgeType::Context && edge.source_handle == CONTEXT_OUT_HANDLE;
+        let publish = edge.edge_type == RecipeEdgeType::Control
+            && edge.source_handle == PUBLISH_HANDLE
+            && nodes
+                .get(edge.target_node_id.as_str())
+                .is_some_and(|node| node.node_type == RecipeNodeType::Pr);
+        if !context_out && !publish {
+            continue;
+        }
+        if let Some(info) =
+            resolve_ctx_out_target_schema(conn, &nodes, &edge.target_node_id).await?
         {
-            return Ok(Some(info));
+            if context_out && outputs.default.is_none() {
+                outputs.default = Some(info.clone());
+            }
+            if info.artifact_name.is_some()
+                && !outputs
+                    .named
+                    .iter()
+                    .any(|prior| prior.artifact_name == info.artifact_name)
+            {
+                outputs.named.push(info);
+            }
         }
     }
-    find_downstream_artifact_schema_with_snapshot_conn(conn, &snapshot, node_id).await
+    if outputs.default.is_none() {
+        outputs.default = legacy_own_output_schema(&nodes, node_id)?;
+    }
+    Ok(outputs)
 }
 
 pub async fn find_downstream_artifact_schema_with_snapshot_conn(
@@ -635,14 +669,13 @@ pub async fn find_downstream_artifact_schema_with_snapshot_conn(
     snapshot: &ExecutionSnapshot,
     node_id: &str,
 ) -> DbResult<Option<OutputSchemaInfo>> {
-    downstream_artifact_schema(conn, snapshot, node_id, None).await
+    downstream_artifact_schema(conn, snapshot, node_id).await
 }
 
 async fn downstream_artifact_schema(
     conn: &cairn_db::storage::TrackedConnection,
     snapshot: &ExecutionSnapshot,
     node_id: &str,
-    name: Option<&str>,
 ) -> DbResult<Option<OutputSchemaInfo>> {
     let node_map: HashMap<&str, &RecipeNode> = snapshot
         .recipe
@@ -659,16 +692,45 @@ async fn downstream_artifact_schema(
         if let Some(info) =
             resolve_ctx_out_target_schema(conn, &node_map, &edge.target_node_id).await?
         {
-            if name.is_none_or(|name| info.artifact_name.as_deref() == Some(name)) {
-                return Ok(Some(info));
-            }
+            return Ok(Some(info));
         }
     }
 
-    if name.is_some() {
+    legacy_own_output_schema(&node_map, node_id)
+}
+
+pub async fn pr_publish_artifact_name_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    snapshot: &ExecutionSnapshot,
+    producer: &str,
+    target: &str,
+) -> DbResult<Option<String>> {
+    use crate::models::{RecipeEdgeType, RecipeNodeType, PUBLISH_HANDLE};
+
+    let is_publish_target = snapshot.recipe.edges.iter().any(|edge| {
+        edge.source_node_id == producer
+            && edge.target_node_id == target
+            && edge.edge_type == RecipeEdgeType::Control
+            && edge.source_handle == PUBLISH_HANDLE
+    });
+    if !is_publish_target {
         return Ok(None);
     }
-    legacy_own_output_schema(&node_map, node_id)
+    let nodes: HashMap<&str, &RecipeNode> = snapshot
+        .recipe
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    if !nodes
+        .get(target)
+        .is_some_and(|node| node.node_type == RecipeNodeType::Pr)
+    {
+        return Ok(None);
+    }
+    Ok(resolve_ctx_out_target_schema(conn, &nodes, target)
+        .await?
+        .and_then(|info| info.artifact_name))
 }
 
 async fn resolve_ctx_out_target_schema(
@@ -1099,7 +1161,9 @@ mod port_model_tests {
             cut: None,
             adopted_branch: None,
             provenance: None,
+            neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            task_skills: Default::default(),
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Recipe".to_string(),
@@ -1316,7 +1380,7 @@ mod port_model_tests {
     #[tokio::test]
     async fn both_dual_delivery_schemas_are_resolved_by_name() {
         let db = test_db().await;
-        let snap = snapshot(
+        let mut snap = snapshot(
             vec![
                 agent("builder"),
                 artifact_node("result", "result", ConfirmPolicy::User),
@@ -1327,24 +1391,23 @@ mod port_model_tests {
                 ctx_edge("e2", "builder", "context-out", "pr", "context-in"),
             ],
         );
+        snap.recipe.edges[1].edge_type = crate::models::RecipeEdgeType::Control;
+        snap.recipe.edges[1].source_handle = crate::models::PUBLISH_HANDLE.into();
+        snap.recipe.edges[1].target_handle = "control-in".into();
         db.read(move |conn| {
             let snap = snap.clone();
             Box::pin(async move {
-                let result = downstream_artifact_schema(conn, &snap, "builder", None)
-                    .await?
-                    .unwrap();
+                let outputs = artifact_output_contracts_conn(conn, &snap, "builder").await?;
+                let result = outputs.default.unwrap();
                 assert_eq!(result.artifact_name.as_deref(), Some("result"));
                 assert_eq!(result.confirm_policy, ConfirmPolicy::User);
-                let pr = downstream_artifact_schema(conn, &snap, "builder", Some("create-pr"))
-                    .await?
+                assert_eq!(outputs.named.len(), 2);
+                let pr = outputs
+                    .named
+                    .iter()
+                    .find(|info| info.artifact_name.as_deref() == Some("create-pr"))
                     .unwrap();
-                assert_eq!(pr.artifact_name.as_deref(), Some("create-pr"));
                 assert_eq!(pr.confirm_policy, ConfirmPolicy::Auto);
-                assert!(
-                    downstream_artifact_schema(conn, &snap, "builder", Some("other"))
-                        .await?
-                        .is_none()
-                );
                 Ok::<_, crate::storage::DbError>(())
             })
         })

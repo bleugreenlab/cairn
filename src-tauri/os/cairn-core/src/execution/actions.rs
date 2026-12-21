@@ -546,8 +546,13 @@ async fn resolve_action_inputs(
             // latest-across-job fallback. Without this, a patched, higher-
             // versioned ctx-self doc (e.g. `plan`) wins the fallback and opens
             // the PR with the wrong title/body (CAIRN-1953).
-            let terminal_name =
-                producer_terminal_artifact_name(&db, &snapshot, &edge.source_node_id).await?;
+            let terminal_name = producer_action_artifact_name(
+                &db,
+                &snapshot,
+                &edge.source_node_id,
+                &action_run.recipe_node_id,
+            )
+            .await?;
             let ctx_self_names: Vec<String> =
                 crate::execution::jobs::resolve_ctx_self_schemas_with_snapshot(
                     &snapshot,
@@ -1032,21 +1037,30 @@ async fn source_job_for_node(
     .map_err(|e| format!("Failed to query source job: {}", e))
 }
 
-/// Resolve a producer node's terminal output contract name (e.g. `create-pr`)
-/// from the execution snapshot. This is the `output_name` its terminal artifact
-/// is stored under, so consumers key their artifact load by it rather than the
-/// raw `context-out` edge handle.
-async fn producer_terminal_artifact_name(
+async fn producer_action_artifact_name(
     db: &LocalDb,
     snapshot: &ExecutionSnapshot,
     producer_node_id: &str,
+    target_node_id: &str,
 ) -> Result<Option<String>, String> {
     let snapshot = snapshot.clone();
     let producer_node_id = producer_node_id.to_string();
+    let target_node_id = target_node_id.to_string();
     db.read(move |conn| {
         let snapshot = snapshot.clone();
         let producer_node_id = producer_node_id.clone();
+        let target_node_id = target_node_id.clone();
         Box::pin(async move {
+            if let Some(name) = cairn_workflow::inputs::pr_publish_artifact_name_conn(
+                conn,
+                &snapshot,
+                &producer_node_id,
+                &target_node_id,
+            )
+            .await?
+            {
+                return Ok(Some(name));
+            }
             Ok::<_, DbError>(
                 crate::execution::jobs::find_downstream_artifact_schema_with_snapshot_conn(
                     conn,

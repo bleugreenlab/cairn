@@ -1156,11 +1156,22 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn a_confirmation_resumes_the_parked_write_once() {
-            let (orch, _) = parked(true).await;
+            let (orch, parked) = parked(true).await;
             let (record, result) = confirm(&orch).await.unwrap().expect("a resume gate");
             resume_confirmed(&orch, record, result);
             let answer = the_one_answer(&orch).await.to_string();
             assert!(answer.contains("confirmed"), "{answer}");
+            let resumed = orch
+                .db
+                .local
+                .query_one(
+                    "SELECT session_id, job_id FROM turns WHERE start_reason = 'wait_resolved'",
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resumed, (parked.session_id, parked.job_id));
             assert!(feedback(&orch).await.is_none(), "nothing is left to answer");
         }
 

@@ -140,7 +140,9 @@ mod artifact_present_tests {
             cut: None,
             adopted_branch: None,
             provenance: None,
+            neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -194,7 +196,9 @@ mod artifact_present_tests {
             cut: None,
             adopted_branch: None,
             provenance: None,
+            neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -229,7 +233,9 @@ mod artifact_present_tests {
             cut: None,
             adopted_branch: None,
             provenance: None,
+            neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -737,7 +743,9 @@ mod port_gate_tests {
             cut: None,
             adopted_branch: None,
             provenance: None,
+            neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -877,7 +885,9 @@ mod port_gate_tests {
             cut: None,
             adopted_branch: None,
             provenance: None,
+            neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            task_skills: Default::default(),
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -1043,7 +1053,9 @@ pub mod warm_provider_run_testing {
                 cut: None,
                 adopted_branch: None,
                 provenance: None,
+                neutral_owner_body: None,
                 pinned_skill_packages: Default::default(),
+                task_skills: Default::default(),
                 continuity: Default::default(),
                 branch_target: Default::default(),
                 recipe: RecipeSnapshot {

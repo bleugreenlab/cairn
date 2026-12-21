@@ -706,6 +706,15 @@ pub async fn pr_resolved(
     }
 }
 
+pub async fn pr_seed_retired(conn: &TrackedConnection, mr_id: &str) -> DbResult<StatusWritten> {
+    deleted(
+        conn,
+        "DELETE FROM operator_notifications WHERE kind = 'pr_ready' AND source_id = ?1 RETURNING project_id",
+        mr_id,
+    )
+    .await
+}
+
 pub async fn pr_row_opened(
     conn: &TrackedConnection,
     merge_request_id: &str,

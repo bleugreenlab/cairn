@@ -163,6 +163,7 @@ fn delegated_packet(parent_job_id: &str, agent_node_id: &str) -> DelegatedWorkPa
         models: None,
         background: false,
         owed_by_notice: false,
+        task_skills: Default::default(),
         created_at: 1,
     }
 }

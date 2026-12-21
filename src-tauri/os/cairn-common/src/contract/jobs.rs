@@ -230,6 +230,11 @@ pub(crate) const NODE_TASKS_CONTRACT: ResourceContract =
                     "the allotment the task selects its model within, replacing its agent's: pool ids and provider/model pairs, e.g. [lg] or [claude/opus]; defaults to the agent's",
                 ),
                 KeySpec::new(
+                    "skills",
+                    KeyType::Array(&KeyType::Str),
+                    "self-spawn only; use bare skill names; omit for task defaults, [] for no skills, or list a complete replacement to freeze at append",
+                ),
+                KeySpec::new(
                     "session",
                     KeyType::Str,
                     "new (fresh context) | fork (copy parent's); default new",

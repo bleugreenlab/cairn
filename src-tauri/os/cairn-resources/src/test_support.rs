@@ -44,7 +44,9 @@ pub fn shipping_execution_snapshot_json(issue_id: &str, project_id: &str) -> Str
         cut: None,
         adopted_branch: None,
         provenance: None,
+        neutral_owner_body: None,
         pinned_skill_packages: Default::default(),
+        task_skills: Default::default(),
         branch_target: Default::default(),
         recipe: RecipeSnapshot {
             id: "recipe".to_string(),

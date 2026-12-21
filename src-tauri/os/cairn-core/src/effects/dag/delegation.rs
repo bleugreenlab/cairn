@@ -50,6 +50,7 @@ mod tests {
             models: None,
             background: false,
             owed_by_notice: false,
+            task_skills: Default::default(),
             created_at: 1,
         }
     }

@@ -154,6 +154,17 @@ pub(super) async fn dispatch(
                 .ok_or_else(|| build_failure(index, item, "task append requires payload"))?;
             let subagent = payload_non_empty_str(payload, "subagentType", &["subagent_type"])
                 .ok_or_else(|| build_failure(index, item, "payload.subagentType is required"))?;
+            if payload.get("skills").is_some_and(|skills| {
+                !skills
+                    .as_array()
+                    .is_some_and(|names| names.iter().all(serde_json::Value::is_string))
+            }) {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "payload.skills must be an array of skill names",
+                ));
+            }
             if dry_run {
                 format!("Would spawn task: {subagent}")
             } else {

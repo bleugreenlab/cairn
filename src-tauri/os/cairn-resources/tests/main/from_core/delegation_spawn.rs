@@ -236,6 +236,150 @@ async fn write_tasks(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn task_appends_record_frozen_skill_choices_and_refuse_invalid_inputs() {
+    let (orch, _) = parent_fixture("task-skill-admission.db").await;
+    std::fs::write(
+        orch.config_dir.join("agents/build.md"),
+        "---\nname: Build\ndescription: Writes code\n---\n\nBuild it.\n",
+    )
+    .unwrap();
+    let skill = orch.config_dir.join("skills/task-fixture");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: Fixture\ndescription: A task skill\n---\n\nFrozen task body.\n",
+    )
+    .unwrap();
+    let jobs = "SELECT COUNT(*) FROM jobs WHERE parent_job_id = 'j-parent'";
+    let packets = "SELECT COUNT(*) FROM delegated_packets";
+    let task = |role: &str, title: &str, skills: Option<serde_json::Value>| {
+        let mut payload = serde_json::json!({
+            "subagentType": role,
+            "description": title,
+            "prompt": "Return the result.",
+            "background": true
+        });
+        if let Some(skills) = skills {
+            payload["skills"] = skills;
+        }
+        payload
+    };
+
+    for (index, names) in [
+        serde_json::json!(["no-such-task-fixture"]),
+        serde_json::json!(["../task-fixture"]),
+        serde_json::json!(["task-fixture", "task-fixture"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let report = write_tasks(
+            &orch,
+            &format!("invalid-skills-{index}"),
+            task("Explore", "invalid task skills", Some(names)),
+        )
+        .await;
+        assert!(report["failures"].is_array(), "{report}");
+    }
+    assert_eq!(count(&orch, jobs).await, 0);
+    assert_eq!(count(&orch, packets).await, 0);
+
+    let report = write_tasks(&orch, "legacy", task("Explore", "legacy", None)).await;
+    assert!(report.get("failures").is_none(), "{report}");
+    orch.db.local.execute_script(
+        r#"UPDATE executions SET resolved = '{"path":"declarative","allocator_version":"fixture","skills_pinned":[],"deliver":"none","plan":false,"review":false,"team":false,"models":[],"skills":[],"review_rounds":0,"source":{"deliver":"explicit","plan":"explicit","review":"explicit","team":"explicit","models":"explicit","skills":"explicit"}}',
+          requested = '{}' WHERE id = 'e';"#,
+    )
+    .await
+    .unwrap();
+
+    let mut frozen = Vec::new();
+    for (role, title, skills, expected) in [
+        ("Build", "inherit", None, "inherit_execution"),
+        (
+            "Build",
+            "clear",
+            Some(serde_json::json!([])),
+            "explicit_empty",
+        ),
+        (
+            "Build",
+            "replace",
+            Some(serde_json::json!(["task-fixture"])),
+            "explicit",
+        ),
+        ("Explore", "omit", None, "omitted_none"),
+        (
+            "Explore",
+            "specify",
+            Some(serde_json::json!(["task-fixture"])),
+            "explicit",
+        ),
+    ] {
+        if title == "specify" {
+            std::fs::write(
+                skill.join("SKILL.md"),
+                "---\nname: Fixture\ndescription: A task skill\n---\n\nSecond task body.\n",
+            )
+            .unwrap();
+        }
+        let report = write_tasks(&orch, title, task(role, title, skills)).await;
+        assert!(report.get("failures").is_none(), "{report}");
+        let packet = text(&orch, &format!(
+            "SELECT json_extract(spec, '$.taskSkills') FROM delegated_packets WHERE json_extract(spec, '$.title') = '{title}'",
+        )).await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&packet).unwrap();
+        assert_eq!(packet["kind"], expected);
+        let snapshot = text(&orch, "SELECT snapshot FROM executions WHERE id = 'e'")
+            .await
+            .unwrap();
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+        let job_id = report["applied"][0]["data"]["jobId"].as_str().unwrap();
+        let node_id = text(
+            &orch,
+            &format!("SELECT recipe_node_id FROM jobs WHERE id = '{job_id}'"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot["taskSkills"][node_id], packet);
+        if expected == "explicit" {
+            let bytes: Vec<u8> = serde_json::from_value(
+                packet["packages"]["task-fixture"]["files"]["SKILL.md"].clone(),
+            )
+            .unwrap();
+            let expected_body = if title == "replace" {
+                "Frozen task body."
+            } else {
+                "Second task body."
+            };
+            assert!(String::from_utf8_lossy(&bytes).contains(expected_body));
+            let revision = packet["pins"]["task-fixture"]["revision"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            frozen.push((job_id.to_owned(), revision, bytes));
+        }
+    }
+    std::fs::remove_file(skill.join("SKILL.md")).unwrap();
+    assert_eq!(frozen.len(), 2);
+    assert_ne!(frozen[0].1, frozen[1].1);
+    for (job_id, revision, bytes) in frozen {
+        let (pin, package) = cairn_core::config::skills::pinned_skill_for_job(
+            &orch.db.local,
+            &job_id,
+            "task-fixture",
+        )
+        .await
+        .unwrap()
+        .expect("task's frozen package remains readable after source removal");
+        assert_eq!(pin.revision, revision);
+        assert_eq!(package.files["SKILL.md"], bytes);
+    }
+    assert_eq!(count(&orch, jobs).await, 6);
+    assert_eq!(count(&orch, packets).await, 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn background_spawn_report_lists_waiting_task_and_redelivery_replays_it() {
     let (orch, _executor) = parent_fixture("background-waiting-report.db").await;
     let task = serde_json::json!({

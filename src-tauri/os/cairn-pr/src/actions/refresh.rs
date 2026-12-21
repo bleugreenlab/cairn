@@ -1504,7 +1504,13 @@ pub async fn render_live_pr_section(
     };
     let mr_context = match try_resolve_mr_context_for_job(&db, job_id).await {
         Ok(Some(ctx)) => ctx,
-        Ok(None) => return None,
+        Ok(None) => {
+            let url = cairn_core::merge_requests::context::historical_artifact_pr_url(&db, job_id)
+                .await
+                .ok()
+                .flatten()?;
+            return Some(format!("## Pull Request\n\n[Open pull request]({url})\n\nThis execution no longer owns the pull request.\n"));
+        }
         Err(e) => return Some(format!("## Pull Request\n\n(failed to resolve PR: {e})\n")),
     };
 

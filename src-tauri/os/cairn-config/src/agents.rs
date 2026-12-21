@@ -116,6 +116,27 @@ impl FileAgent {
         }
     }
 
+    pub fn has_shipped_core_worker_body(&self) -> bool {
+        if self.origin.pack_id() != Some("core") {
+            return false;
+        }
+        use sha2::{Digest, Sha256};
+        // WHY: The mirrored crate cannot embed worker definitions that ship only in the app pack.
+        let shipped = match self.id.as_str() {
+            "build" => "80ea594604ff9dd84c6702c46e3895bdf5bd940311ef0586b09be6168dfaf7c7",
+            "lead" => "2ad241764a9a94a774553b62940d6df7b6a3e3a368476cf135b3ddcf635b8df2",
+            "report" => "681db356147c6622f7cdd4271b94ba4386e935a6eac8e33350073384573d8281",
+            _ => return false,
+        };
+        std::fs::read_to_string(&self.file_path).is_ok_and(|source| {
+            format!(
+                "{:x}",
+                Sha256::digest(source.replace("\r\n", "\n").as_bytes())
+            ) == shipped
+                && parse_agent_markdown(&source).is_ok_and(|parsed| parsed.prompt == self.prompt)
+        })
+    }
+
     pub fn snapshot(&self) -> crate::models::AgentSnapshot {
         crate::models::AgentSnapshot {
             edited_keys: Default::default(),

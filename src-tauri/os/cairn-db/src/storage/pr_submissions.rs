@@ -131,7 +131,10 @@ async fn one(
 pub async fn submit_conn(conn: &TrackedConnection, new: &NewSubmission) -> DbResult<Submit> {
     let current = current_for_merge_request_conn(conn, &new.merge_request_id).await?;
     if let Some(current) = current.as_ref() {
-        if current.head.head_oid == new.head_oid {
+        if current.head.head_oid == new.head_oid
+            && current.head.execution_id == new.execution_id
+            && current.head.job_id == new.job_id
+        {
             return Ok(Submit::Unchanged(Box::new(current.clone())));
         }
     }
@@ -405,6 +408,35 @@ mod tests {
         };
         assert_eq!(third.head.generation, 3);
         assert!(!is_current(&db, &first.head.submission_id, "h1").await);
+    }
+
+    #[tokio::test]
+    async fn adopting_a_pr_cannot_reuse_another_executions_same_head_submission() {
+        let db = db().await;
+        let Submit::Recorded(first) = submit(&db, new("h1", 10)).await else {
+            panic!("first producer records");
+        };
+        db.execute_script(
+            "INSERT INTO executions(id, recipe_id, status, started_at)
+               VALUES ('repair','build','running',2);
+             INSERT INTO jobs(id, execution_id, project_id, issue_id, status, created_at, updated_at)
+               VALUES ('fix','repair','project','i','idle',2,2);
+             UPDATE merge_requests SET job_id = 'fix' WHERE id = 'mr';",
+        )
+        .await
+        .unwrap();
+        let repaired = NewSubmission {
+            execution_id: "repair".into(),
+            job_id: "fix".into(),
+            ..new("h1", 20)
+        };
+        let Submit::Recorded(second) = submit(&db, repaired.clone()).await else {
+            panic!("a new producer must submit in its own execution");
+        };
+        assert_eq!(second.head.generation, 2);
+        assert_eq!(second.head.merge_request_id, first.head.merge_request_id);
+        assert!(!is_current(&db, &first.head.submission_id, "h1").await);
+        assert_eq!(submit(&db, repaired).await, Submit::Unchanged(second));
     }
 
     #[tokio::test]

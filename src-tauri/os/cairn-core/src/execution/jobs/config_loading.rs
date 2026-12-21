@@ -1,20 +1,20 @@
 use super::*;
 
-// WHY: Pin writers take this execution lock; read the job model and agent snapshot together to avoid combining two pin revisions.
-pub(super) fn load_launch_agent_config(
+pub(crate) fn load_job_prompt_pins(
     orch: &Orchestrator,
-    job: &mut DbJob,
-) -> Result<Option<AgentConfig>, String> {
-    let mut agent = load_launch_agent_definition(orch, job)?;
-    if job.parent_job_id.is_none() {
-        if let Some(ref mut agent) = agent {
-            super::snapshots::inject_execution_skill_pins(orch, job, &mut agent.prompt)?;
-        }
-    }
-    Ok(agent)
+    job_id: String,
+) -> Result<super::snapshots::JobPromptPins, String> {
+    let dbs = orch.db.clone();
+    run_db(async move {
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        super::snapshots::job_prompt_pins(&db, &job_id).await
+    })
 }
 
-fn load_launch_agent_definition(
+// WHY: Pin writers take this execution lock; read the job model and agent snapshot together to avoid combining two pin revisions.
+pub(super) fn load_launch_agent_config(
     orch: &Orchestrator,
     job: &mut DbJob,
 ) -> Result<Option<AgentConfig>, String> {

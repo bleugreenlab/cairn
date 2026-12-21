@@ -176,6 +176,11 @@ impl OriginRepo {
     }
 
     pub(crate) fn gh(&self, checkout: &Path) -> Command {
+        #[cfg(any(test, feature = "test-utils"))]
+        let mut command = testing::origin_double(checkout)
+            .map(Command::new)
+            .unwrap_or_else(crate::env::gh);
+        #[cfg(not(any(test, feature = "test-utils")))]
         let mut command = crate::env::gh();
         command
             .current_dir(checkout)
@@ -247,10 +252,33 @@ impl OriginRepo {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-pub(crate) mod testing {
+pub mod testing {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{LazyLock, Mutex};
+
+    static ORIGIN_DOUBLES: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
+        LazyLock::new(Default::default);
+
+    pub struct OriginDouble(PathBuf);
+
+    impl Drop for OriginDouble {
+        fn drop(&mut self) {
+            ORIGIN_DOUBLES.lock().unwrap().remove(&self.0);
+        }
+    }
+
+    pub fn serve_origin(checkout: &std::path::Path, program: PathBuf) -> OriginDouble {
+        ORIGIN_DOUBLES
+            .lock()
+            .unwrap()
+            .insert(checkout.to_owned(), program);
+        OriginDouble(checkout.to_owned())
+    }
+
+    pub(super) fn origin_double(checkout: &std::path::Path) -> Option<PathBuf> {
+        ORIGIN_DOUBLES.lock().unwrap().get(checkout).cloned()
+    }
 
     static PR_READ_DOUBLES: LazyLock<Mutex<HashMap<String, PathBuf>>> =
         LazyLock::new(Default::default);

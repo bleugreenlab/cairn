@@ -1057,6 +1057,261 @@ async fn render_live_pr_section_flags_a_pull_request_behind_its_branch() {
         .unwrap();
     assert_eq!(cached.as_deref(), Some("UNKNOWN"));
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn repair_pr_action_keeps_the_original_forge_binding() {
+    use cairn_core::merge_requests::port::PrPort;
+    use cairn_core::models::{ActionRun, ActionRunStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(bin) = common::jj_bin() else {
+        return;
+    };
+    let (_temp, db) = common::migrated_db().await;
+    let repo = temp_jj_project();
+    let (_host, origin) = add_fetchable_github_origin(repo.path());
+    let project = create_project(&db, "adopt-pr", repo.path().to_str().unwrap()).await;
+    let issue = create_issue(&db, &project, 1).await;
+    insert_execution(&db, "initial", &project, &issue).await;
+    let first = create_job_with_execution(&db, &project, &issue, Some("initial")).await;
+    db.execute(
+        "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, lifecycle, snapshot)
+           SELECT 'repair', recipe_id, issue_id, project_id, status, started_at, 2, 'parallel',
+                  json_set(snapshot, '$.adoptedBranch', 'feature')
+             FROM executions WHERE id = 'initial'",
+        (),
+    ).await.unwrap();
+    let repair = create_job_with_execution(&db, &project, &issue, Some("repair")).await;
+    let (cfg, orch) = orchestrator_with_http(db, MockHttpClient::new()).await;
+    let db = &orch.db.local;
+    let config = cfg.path().join("config");
+    provision_jj_merge(&config, repo.path());
+    let fake = cfg.path().join("gh");
+    std::fs::write(&fake, r#"#!/bin/sh
+case "$1:$2" in
+    pr:view)
+        if test -f .fake-pr-open; then
+            printf '%s\n' '{"number":82,"url":"https://github.com/octo/widget/pull/82","state":"OPEN"}'
+        else
+            echo 'no pull requests found' >&2
+            exit 1
+        fi ;;
+    pr:create)
+        test ! -f .fake-pr-open || exit 2
+        touch .fake-pr-open
+        echo 'https://github.com/octo/widget/pull/82' ;;
+    pr:edit)
+        test "$3" = 82 || exit 3
+        printf '%s\n' "$@" > .fake-pr-edit ;;
+    *) exit 4 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _forge = cairn_core::github::cli::testing::serve_origin(repo.path(), fake);
+
+    let action = |execution: &str, job: &str| ActionRun {
+        id: format!("pr-{execution}"),
+        execution_id: execution.into(),
+        recipe_node_id: "pr-1".into(),
+        action_config_id: "builtin:pr".into(),
+        issue_id: Some(issue.clone()),
+        project_id: project.clone(),
+        status: ActionRunStatus::Running,
+        inputs: None,
+        output: None,
+        error_message: None,
+        started_at: None,
+        completed_at: None,
+        created_at: 1,
+        parent_job_id: Some(job.into()),
+        uri_segment: Some("pr-1".into()),
+    };
+    let inputs = |title: &str, body: &str| {
+        [
+            ("title".into(), serde_json::json!(title)),
+            ("body".into(), serde_json::json!(body)),
+        ]
+        .into_iter()
+        .collect()
+    };
+    let host = cairn_pr::PrHost;
+    let opened = host
+        .handle_pr_node(
+            &orch,
+            &action("initial", &first),
+            inputs("Original", "Before"),
+        )
+        .await
+        .unwrap();
+    let mr = actions::resolve_mr_context_for_job(db, &first)
+        .await
+        .unwrap();
+    let ws = config.join("feature-ws");
+    std::fs::write(ws.join("change.txt"), "repair\n").unwrap();
+    jj::seal(&jj::environment(&bin, &config), &ws, "repair", None).unwrap();
+    use cairn_core::internal::execution::actions::{complete_action_run, execute_action_node};
+    use cairn_core::models::{
+        ExecutionSettings, ExecutionSnapshot, RecipeDefinition, SystemWorker,
+    };
+    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(include_str!(
+        "../../../../packs/core/recipes/queue-fix.yaml"
+    ))
+    .unwrap() else {
+        panic!("queue fix must be an execution preset");
+    };
+    let settings = ExecutionSettings::default()
+        .resolve(&preset.execution)
+        .unwrap();
+    let recipe = preset
+        .compile(&settings, Some(SystemWorker::QueueFix))
+        .unwrap();
+    let json = text_column(
+        db,
+        "SELECT snapshot FROM executions WHERE id = ?1",
+        "repair",
+    )
+    .await
+    .unwrap();
+    let mut snapshot: ExecutionSnapshot = serde_json::from_str(&json).unwrap();
+    snapshot.recipe.nodes = recipe.nodes;
+    snapshot.recipe.edges = recipe.edges;
+    let pr = snapshot
+        .recipe
+        .nodes
+        .iter()
+        .find(|node| node.node_type == cairn_core::models::RecipeNodeType::Pr)
+        .unwrap();
+    let producer = snapshot
+        .recipe
+        .edges
+        .iter()
+        .find(|edge| edge.source_handle == "publish" && edge.target_node_id == pr.id)
+        .unwrap();
+    let review = snapshot
+        .recipe
+        .edges
+        .iter()
+        .find(|edge| edge.source_node_id == pr.id && edge.source_handle == "open")
+        .unwrap();
+    db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = 'repair'",
+        params![snapshot.to_json().unwrap()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET recipe_node_id = ?1, submission_gate = 1 WHERE id = ?2",
+        params![producer.source_node_id.as_str(), repair.as_str()],
+    )
+    .await
+    .unwrap();
+    let head = jj_bookmark_commit(&bin, &config, repo.path(), "feature");
+    db.execute(
+        "INSERT INTO artifacts (id, job_id, artifact_type, output_name, data, version,
+                                confirmed, written_at_commit, created_at, updated_at)
+         VALUES ('repair-result', ?1, 'queue-fix-result', 'queue-fix-result', ?2, 1, 1, ?4, 1, 1),
+                ('repair-prose', ?1, 'create-pr', 'create-pr', ?3, 1, 1, ?4, 1, 1)",
+        params![
+            repair.as_str(),
+            r#"{"outcome":"repaired","reason":"Checks fixed"}"#,
+            r#"{"title":"Repaired","body":"After"}"#,
+            head.as_str()
+        ],
+    )
+    .await
+    .unwrap();
+    let reviewer = create_job_with_execution(db, &project, &issue, Some("repair")).await;
+    db.execute(
+        "UPDATE jobs SET status = 'pending', recipe_node_id = ?1 WHERE id = ?2",
+        params![review.target_node_id.as_str(), reviewer.as_str()],
+    )
+    .await
+    .unwrap();
+    let run = create_action_run(db, &project, "repair", &repair).await;
+    db.execute(
+        "UPDATE action_runs SET issue_id = ?1, recipe_node_id = ?2, status = 'running' WHERE id = ?3",
+        params![issue.as_str(), pr.id.as_str(), run.as_str()],
+    )
+    .await
+    .unwrap();
+    let repaired = execute_action_node(&orch, &run, pr).await.unwrap().unwrap();
+    assert_eq!(repaired["pr_url"], opened.url);
+    assert_ne!(opened.published_head.as_deref(), Some(head.as_str()));
+    assert_eq!(repaired["published_head"], head.as_str());
+    assert_eq!(git_rev_parse(&origin, "feature"), head);
+    complete_action_run(&orch, &run, pr, Some(repaired))
+        .await
+        .unwrap();
+    use cairn_core::internal::execution::advancement::advance_execution_with_actions;
+    let launched = advance_execution_with_actions(&orch, "repair")
+        .await
+        .unwrap();
+    assert_eq!(
+        launched
+            .iter()
+            .filter(|job| job.recipe_node_id.as_deref() == Some(review.target_node_id.as_str()))
+            .map(|job| job.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![reviewer.as_str()]
+    );
+    assert!(!advance_execution_with_actions(&orch, "repair")
+        .await
+        .unwrap()
+        .iter()
+        .any(|job| job.recipe_node_id.as_deref() == Some(review.target_node_id.as_str())));
+    let submission = cairn_db::storage::pr_submissions::current_for_issue(db, &issue)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(submission.head.execution_id, "repair");
+    assert_eq!(submission.head.job_id, repair);
+    assert_eq!(submission.head.merge_request_id, mr.mr_id);
+    assert_eq!(submission.head.head_oid, head);
+    assert_eq!(
+        actions::resolve_mr_context_for_job(db, &repair)
+            .await
+            .unwrap()
+            .mr_id,
+        mr.mr_id
+    );
+    assert!(actions::resolve_mr_context_for_job(db, &first)
+        .await
+        .is_err());
+    assert_eq!(
+        db.query_opt("SELECT count(*) FROM merge_requests", (), |r| r.i64(0))
+            .await
+            .unwrap(),
+        Some(1),
+    );
+    for (sql, value) in [
+        ("SELECT title FROM merge_requests WHERE id = ?1", "Repaired"),
+        ("SELECT body FROM merge_requests WHERE id = ?1", "After"),
+        (
+            "SELECT head_sha FROM merge_requests WHERE id = ?1",
+            head.as_str(),
+        ),
+    ] {
+        assert_eq!(
+            text_column(db, sql, &mr.mr_id).await.as_deref(),
+            Some(value)
+        );
+    }
+    assert_eq!(
+        db.query_opt(
+            "SELECT count(*) FROM executions WHERE current_pr_id = ?1",
+            params![mr.mr_id.as_str()],
+            |r| r.i64(0)
+        )
+        .await
+        .unwrap(),
+        Some(2),
+    );
+    assert_eq!(
+        db.query_opt("SELECT count(*) FROM pr_node_port_fires WHERE execution_id = 'repair' AND recipe_node_id = ?1 AND port = 'open'", params![pr.id.as_str()], |r| r.i64(0)).await.unwrap(),
+        Some(1),
+    );
+}
+
 #[tokio::test]
 async fn helper_advances_when_mr_has_producing_execution() {
     let (_temp, db) = common::migrated_db().await;

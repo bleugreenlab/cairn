@@ -58,6 +58,8 @@ pub struct DelegatedWorkPacket {
     pub background: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owed_by_notice: bool,
+    #[serde(default)]
+    pub task_skills: TaskSkillSelection,
     pub created_at: i64,
 }
 
@@ -215,10 +217,24 @@ pub struct TriggerContext {
     pub initiated_via: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedSkillPackage {
     pub authority: serde_json::Map<String, serde_json::Value>,
     pub files: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskSkillSelection {
+    #[default]
+    Omitted,
+    OmittedNone,
+    ExplicitEmpty,
+    InheritExecution,
+    Explicit {
+        pins: std::collections::BTreeMap<String, crate::ExecutionSkillPin>,
+        packages: std::collections::BTreeMap<String, PinnedSkillPackage>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +250,8 @@ pub struct ExecutionSnapshot {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub inline_delegated_packets: Vec<DelegatedWorkPacket>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub task_skills: std::collections::BTreeMap<String, TaskSkillSelection>,
     // WHY: snapshots from before branch targets ran the only behaviour there was, so
     // the default must stay New: mint a branch and ship a PR.
     #[serde(default)]
@@ -248,6 +266,8 @@ pub struct ExecutionSnapshot {
     pub adopted_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<crate::ExecutionProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_owner_body: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pinned_skill_packages: std::collections::BTreeMap<String, PinnedSkillPackage>,
     pub created_at: i64,
@@ -348,7 +368,9 @@ impl ExecutionSnapshot {
             cut: None,
             adopted_branch: None,
             provenance: None,
+            neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            task_skills: Default::default(),
             created_at: chrono::Utc::now().timestamp(),
         }
     }
@@ -394,7 +416,9 @@ mod tests {
             cut: None,
             adopted_branch: None,
             provenance: None,
+            neutral_owner_body: None,
             pinned_skill_packages: Default::default(),
+            task_skills: Default::default(),
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Test Recipe".to_string(),
@@ -473,6 +497,7 @@ mod tests {
                 models: None,
                 background: false,
                 owed_by_notice: false,
+                task_skills: Default::default(),
                 created_at: 1234567890,
             }],
             created_at: 1234567890,

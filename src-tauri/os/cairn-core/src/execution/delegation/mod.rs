@@ -44,6 +44,7 @@ pub struct DelegatedTaskPayload {
     pub prompt: String,
     pub subagent_type: String,
     pub models: Option<Vec<AllotmentEntry>>,
+    pub skills: Option<Vec<String>>,
     pub session: DelegatedTaskSessionMode,
     pub task_index: Option<i32>,
     pub output_schema: Option<OutputSchema>,
@@ -132,6 +133,7 @@ pub(crate) struct CreateDelegatedPacketInput<'a> {
     acceptance: Vec<String>,
     output_contract: DelegatedOutputContract,
     session: DelegatedSessionStrategy,
+    requested_skills: Option<&'a [String]>,
     task_index: Option<i32>,
     models: Option<&'a [AllotmentEntry]>,
     background: bool,
@@ -140,7 +142,8 @@ pub(crate) struct CreateDelegatedPacketInput<'a> {
 pub(crate) fn create_or_reuse_task_packet(
     existing: &[DelegatedWorkPacket],
     input: CreateDelegatedPacketInput<'_>,
-) -> (DelegatedWorkPacket, bool) {
+    select_skills: impl FnOnce() -> Result<cairn_domain::TaskSkillSelection, String>,
+) -> Result<(DelegatedWorkPacket, bool), String> {
     let digest = prompt_digest(input.problem_statement);
     if let Some(existing) = existing
         .iter()
@@ -157,7 +160,20 @@ pub(crate) fn create_or_reuse_task_packet(
         })
         .cloned()
     {
-        return (existing, false);
+        use cairn_domain::TaskSkillSelection;
+        let compatible = match (input.requested_skills, &existing.task_skills) {
+            (None, _) | (Some([]), TaskSkillSelection::ExplicitEmpty) => true,
+            (Some(names), TaskSkillSelection::Explicit { pins, .. }) => {
+                let names: std::collections::BTreeSet<_> = names.iter().collect();
+                names.len() == input.requested_skills.unwrap_or_default().len()
+                    && names.into_iter().eq(pins.keys())
+            }
+            _ => false,
+        };
+        if !compatible {
+            return Err("Cannot change the frozen skills of an existing task".into());
+        }
+        return Ok((existing, false));
     }
 
     let packet = DelegatedWorkPacket {
@@ -186,9 +202,10 @@ pub(crate) fn create_or_reuse_task_packet(
         models: input.models.map(<[AllotmentEntry]>::to_vec),
         background: input.background,
         owed_by_notice: false,
+        task_skills: select_skills()?,
         created_at: chrono::Utc::now().timestamp(),
     };
-    (packet, true)
+    Ok((packet, true))
 }
 
 pub(crate) struct CreateCallPacketInput<'a> {
@@ -233,6 +250,7 @@ pub(crate) fn create_call_packet(input: CreateCallPacketInput<'_>) -> DelegatedW
         models: input.models.map(<[AllotmentEntry]>::to_vec),
         background: input.background,
         owed_by_notice: false,
+        task_skills: Default::default(),
         created_at: chrono::Utc::now().timestamp(),
     }
 }
@@ -254,6 +272,7 @@ mod call_packet_tests {
             acceptance: vec![],
             output_contract: resolve_delegated_output_contract(None).unwrap(),
             session: DelegatedSessionStrategy::default(),
+            requested_skills: None,
             task_index: Some(0),
             models: None,
             background: false,
@@ -261,8 +280,30 @@ mod call_packet_tests {
     }
 
     #[test]
+    fn a_retried_task_cannot_change_its_frozen_selection() {
+        use cairn_domain::TaskSkillSelection;
+        let mut first = task_input("do it");
+        first.requested_skills = Some(&[]);
+        let (packet, _) =
+            create_or_reuse_task_packet(&[], first, || Ok(TaskSkillSelection::ExplicitEmpty))
+                .unwrap();
+        let names = ["different".to_string()];
+        let mut retry = task_input("do it");
+        retry.requested_skills = Some(&names);
+        let existing = [packet];
+        assert!(
+            create_or_reuse_task_packet(&existing, retry, || panic!("retry recaptured"))
+                .unwrap_err()
+                .contains("Cannot change")
+        );
+        assert_eq!(existing[0].task_skills, TaskSkillSelection::ExplicitEmpty);
+    }
+
+    #[test]
     fn a_retried_task_matches_its_packet_by_prompt_or_digest() {
-        let (pending, created) = create_or_reuse_task_packet(&[], task_input("do it"));
+        let (pending, created) =
+            create_or_reuse_task_packet(&[], task_input("do it"), || Ok(Default::default()))
+                .unwrap();
         assert!(created);
 
         let past_pending = DelegatedWorkPacket {
@@ -275,12 +316,19 @@ mod call_packet_tests {
             ..pending.clone()
         };
         for existing in [pending.clone(), past_pending, legacy] {
-            let (reused, created) =
-                create_or_reuse_task_packet(std::slice::from_ref(&existing), task_input("do it"));
+            let (reused, created) = create_or_reuse_task_packet(
+                std::slice::from_ref(&existing),
+                task_input("do it"),
+                || panic!("reattach must not capture"),
+            )
+            .unwrap();
             assert!(!created);
             assert_eq!(reused.id, existing.id);
         }
-        let (_, created) = create_or_reuse_task_packet(&[pending], task_input("do else"));
+        let (_, created) = create_or_reuse_task_packet(&[pending], task_input("do else"), || {
+            Ok(Default::default())
+        })
+        .unwrap();
         assert!(created, "a different prompt is a different task");
     }
 }

@@ -10,7 +10,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::port::PrOpened;
 use cairn_core::models::ActionRun;
 use cairn_core_base::services::GitClient;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 pub async fn handle_pr_node(
     orch: &Orchestrator,
@@ -217,9 +217,9 @@ async fn fire_pr_open_review(
     orch: &Orchestrator,
     db: &LocalDb,
     vcs: &PrVcs,
+    mr_id: &str,
     job_id: &str,
     issue_id: Option<&str>,
-    branch_name: &str,
     published_head: Option<&str>,
 ) {
     let store = cairn_core_base::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
@@ -236,10 +236,10 @@ async fn fire_pr_open_review(
         None => vcs.head_sha().await,
     };
     if let Ok(head_sha) = head_sha {
-        if let Err(e) = set_mr_head_sha(db, job_id, &head_sha).await {
+        if let Err(e) = set_mr_head_sha(db, mr_id, job_id, &head_sha).await {
             log::warn!(
-                "Failed to record merge_request head_sha for job {}: {}",
-                job_id,
+                "Failed to record merge_request head_sha for {}: {}",
+                mr_id,
                 e
             );
         }
@@ -249,7 +249,7 @@ async fn fire_pr_open_review(
         cairn_core::internal::orchestrator::lifecycle::create_review_push_for_pr_open(
             orch,
             issue_id,
-            branch_name,
+            &vcs.branch,
         )
         .await;
     }
@@ -302,56 +302,107 @@ pub async fn open_pr_for_job(
         is_local: !has_remote,
     };
 
-    let seeded = record_merge_request(orch, db, &store, &record, None, None, now).await?;
-    orch.invalidate_pr_refresh(producing_job_id, "pull-request-seeded");
-    let _ = orch.services.emitter.emit(
-        "db-change",
-        cairn_core::internal::notify::merge_request_db_change_ids(
-            "insert",
-            None,
-            Some(producing_job_id),
-            issue_id,
-            project_id,
-            None,
-        ),
-    );
+    let identity = PublicationIdentity::from_record(&record);
+    let publication = async {
+        let existing_github = if has_remote {
+            discover_github_pr(&vcs, branch_name).await?
+        } else {
+            None
+        };
+        let canonical_known = if let Some((_, url)) = &existing_github {
+            db.read(|conn| {
+                let identity = identity.clone();
+                let url = url.clone();
+                Box::pin(
+                    async move { canonical_for_url(conn, &identity.record(), &url, None).await },
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some_and(|(_, same_owner)| !same_owner)
+        } else {
+            false
+        };
+        let seeded = if canonical_known {
+            None
+        } else {
+            Some(record_merge_request(orch, db, &store, &record, None, None, now).await?)
+        };
+        if seeded.is_some() {
+            orch.invalidate_pr_refresh(producing_job_id, "pull-request-seeded");
+            let _ = orch.services.emitter.emit(
+                "db-change",
+                cairn_core::internal::notify::merge_request_db_change_ids(
+                    "insert",
+                    None,
+                    Some(producing_job_id),
+                    issue_id,
+                    project_id,
+                    None,
+                ),
+            );
+        }
+        let published_head;
+        let github = if has_remote {
+            let (pr_url, pushed) = open_or_update_github_pr(
+                orch,
+                &vcs,
+                branch_name,
+                Some(effective_base.branch.as_str()),
+                title,
+                body.as_deref(),
+                existing_github,
+                db,
+                &identity,
+            )
+            .await?;
+            published_head = pushed;
+            let pr_number = pr_url
+                .rsplit('/')
+                .next()
+                .and_then(|value| value.parse::<i32>().ok())
+                .ok_or_else(|| format!("Could not parse PR number from URL: {pr_url}"))?;
+            Some((pr_url, pr_number))
+        } else {
+            published_head = vcs.head_sha().await.ok();
+            None
+        };
 
-    let published_head;
-    let github = if has_remote {
-        let (pr_url, pushed) = open_or_update_github_pr(
+        let canonical_id = record_merge_request(
             orch,
-            &vcs,
-            branch_name,
-            Some(effective_base.branch.as_str()),
-            title,
-            body.as_deref(),
+            db,
+            &store,
+            &record,
+            seeded.as_deref(),
+            github.as_ref().map(|(url, number)| (url.as_str(), *number)),
+            chrono::Utc::now().timestamp() as i32,
         )
         .await?;
-        published_head = pushed;
-        let pr_number = pr_url
-            .rsplit('/')
-            .next()
-            .and_then(|value| value.parse::<i32>().ok())
-            .ok_or_else(|| format!("Could not parse PR number from URL: {pr_url}"))?;
-        Some((pr_url, pr_number))
-    } else {
-        published_head = vcs.head_sha().await.ok();
-        None
+        Ok::<_, String>((canonical_id, github, published_head))
+    }
+    .await;
+    let (canonical_id, github, published_head) = match publication {
+        Ok(id) => id,
+        Err(error) => {
+            if has_remote {
+                if let Err(cleanup) = db
+                    .write(|conn| {
+                        let identity = identity.clone();
+                        Box::pin(async move {
+                            retire_unbound_seed(conn, &identity.record(), None).await
+                        })
+                    })
+                    .await
+                {
+                    log::warn!("Could not retire unbound PR seed: {cleanup}");
+                }
+            }
+            return Err(error);
+        }
     };
-
-    record_merge_request(
-        orch,
-        db,
-        &store,
-        &record,
-        Some(&seeded),
-        github.as_ref().map(|(url, number)| (url.as_str(), *number)),
-        chrono::Utc::now().timestamp() as i32,
-    )
-    .await?;
     if let Some(pr_number) = github.as_ref().map(|(_, number)| *number) {
         let reconciled = reconcile_github_pr_base(
-            || merge_request_target(db, &seeded),
+            || merge_request_target(db, &canonical_id),
             |base| edit_github_pr_base(orch, vcs.clone(), pr_number, base),
             &effective_base.branch,
         )
@@ -366,9 +417,9 @@ pub async fn open_pr_for_job(
         orch,
         db,
         &vcs,
+        &canonical_id,
         producing_job_id,
         issue_id,
-        branch_name,
         published_head.as_deref(),
     )
     .await;
@@ -415,6 +466,7 @@ pub async fn open_pr_for_job(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_or_update_github_pr(
     orch: &Orchestrator,
     vcs: &PrVcs,
@@ -422,29 +474,30 @@ async fn open_or_update_github_pr(
     base_branch: Option<&str>,
     title: &str,
     body: Option<&str>,
+    existing: Option<(i64, String)>,
+    db: &LocalDb,
+    identity: &PublicationIdentity,
 ) -> Result<(String, Option<String>), String> {
     log::info!("Creating PR for branch {}", branch_name);
     let pushed = vcs.publish(orch).await?;
     if let Some(base) = base_branch {
         ensure_base_branch_on_origin(orch, vcs, base).await?;
     }
-    let vcs = vcs.clone();
+    let checkout = vcs.gh_cwd.clone();
     let branch_name = branch_name.to_string();
     let base_branch = base_branch.map(ToString::to_string);
-    let title = title.to_string();
-    let body = body.map(ToString::to_string);
-    let pr_url = tokio::task::spawn_blocking(move || {
-        let body_str = body.as_deref().unwrap_or("");
-        let origin = OriginRepo::of_checkout(&vcs.gh_cwd)?;
-        if let Some(pr_url) =
-            update_existing_github_pr(&origin, &vcs.gh_cwd, &branch_name, &title, body_str)?
-        {
-            return Ok(pr_url);
+    let create_title = title.to_string();
+    let create_body = body.map(ToString::to_string);
+    let (pr_url, edit_number) = tokio::task::spawn_blocking(move || {
+        let body_str = create_body.as_deref().unwrap_or("");
+        let origin = OriginRepo::of_checkout(&checkout)?;
+        if let Some((number, url)) = existing {
+            return Ok((url, Some(number)));
         }
         let output = origin
             .pr_create(
-                &vcs.gh_cwd,
-                &title,
+                &checkout,
+                &create_title,
                 body_str,
                 base_branch.as_deref(),
                 &branch_name,
@@ -455,7 +508,7 @@ async fn open_or_update_github_pr(
         if output.status.success() {
             let pr_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
             log::info!("Created PR at {}", pr_url);
-            return Ok(pr_url);
+            return Ok((pr_url, None));
         }
 
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -467,22 +520,50 @@ async fn open_or_update_github_pr(
             "PR already exists for branch {}, updating instead",
             branch_name
         );
-        update_existing_github_pr(&origin, &vcs.gh_cwd, &branch_name, &title, body_str)?.ok_or_else(
-            || format!("gh reported a pull request for `{branch_name}` that it cannot find"),
-        )
+        let (number, url) = find_github_pr(&origin, &checkout, &branch_name)?.ok_or_else(|| {
+            format!("gh reported a pull request for `{branch_name}` that it cannot find")
+        })?;
+        Ok((url, Some(number)))
     })
     .await
     .map_err(|error| format!("PR subprocess task failed: {error}"))??;
+    if let Some(number) = edit_number {
+        db.read(|conn| {
+            let identity = identity.clone();
+            let url = pr_url.clone();
+            Box::pin(async move { canonical_for_url(conn, &identity.record(), &url, None).await })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        let checkout = vcs.gh_cwd.clone();
+        let title = title.to_owned();
+        let body = body.unwrap_or_default().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let origin = OriginRepo::of_checkout(&checkout)?;
+            edit_github_pr_prose(&origin, &checkout, number, &title, &body)
+        })
+        .await
+        .map_err(|error| format!("PR edit task failed: {error}"))??;
+    }
     Ok((pr_url, pushed))
 }
 
-fn update_existing_github_pr(
+async fn discover_github_pr(vcs: &PrVcs, branch: &str) -> Result<Option<(i64, String)>, String> {
+    let checkout = vcs.gh_cwd.clone();
+    let branch = branch.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let origin = OriginRepo::of_checkout(&checkout)?;
+        find_github_pr(&origin, &checkout, &branch)
+    })
+    .await
+    .map_err(|error| format!("PR discovery task failed: {error}"))?
+}
+
+fn find_github_pr(
     origin: &OriginRepo,
-    checkout: &std::path::Path,
+    checkout: &Path,
     branch_name: &str,
-    title: &str,
-    body: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(i64, String)>, String> {
     let view_output = origin
         .pr_view_for_head(checkout, branch_name)
         .output()
@@ -518,6 +599,16 @@ fn update_existing_github_pr(
             ));
         }
     }
+    Ok(Some((pr_number, pr_url)))
+}
+
+fn edit_github_pr_prose(
+    origin: &OriginRepo,
+    checkout: &Path,
+    pr_number: i64,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
     let edit_output = origin
         .pr_edit_prose(checkout, pr_number, title, body)
         .output()
@@ -526,8 +617,7 @@ fn update_existing_github_pr(
         let edit_stderr = String::from_utf8_lossy(&edit_output.stderr);
         return Err(format!("Failed to update PR: {}", edit_stderr));
     }
-    log::info!("Updated PR #{} at {}", pr_number, pr_url);
-    Ok(Some(pr_url))
+    Ok(())
 }
 
 const PR_BASE_RECONCILE_ATTEMPTS: usize = 3;
@@ -828,17 +918,34 @@ async fn write_merge_request_row(
                 );
             }
 
-            let mut existing = match seeded.as_deref() {
+            let identity = MergeRequestRecord {
+                producing_job_id: &producing_job_id,
+                project_id: &project_id,
+                issue_id: issue_id.as_deref(),
+                title: &title,
+                body: body.as_deref(),
+                source_branch: &source_branch,
+                declared_base: declared_seen.as_deref(),
+                target_branch: &resolved_target,
+                is_local: is_local != 0,
+            };
+            let canonical = match github_pr_url.as_deref() {
+                Some(url) => canonical_for_url(conn, &identity, url, seeded.as_deref())
+                    .await?
+                    .map(|(id, _)| id),
+                None => None,
+            };
+            let mut existing = match canonical.as_deref().or(seeded.as_deref()) {
                 Some(id) => {
                     conn.query(
-                        "SELECT id, target_branch, status FROM merge_requests WHERE id = ?1",
+                        "SELECT id, target_branch, status, github_pr_url FROM merge_requests WHERE id = ?1",
                         params![id],
                     )
                     .await?
                 }
                 None => {
                     conn.query(
-                        "SELECT id, target_branch, status
+                        "SELECT id, target_branch, status, github_pr_url
                          FROM merge_requests
                          WHERE (job_id = ?1
                             OR job_id IN (
@@ -865,6 +972,15 @@ async fn write_merge_request_row(
                     )));
                 }
                 if status == "merged" {
+                    if let (Some(bound), Some(returned)) =
+                        (row.opt_text(3)?, github_pr_url.as_deref())
+                    {
+                        if bound != returned {
+                            return Err(DbError::internal(format!(
+                                "landed merge request {existing_id} is bound to {bound}, not {returned}"
+                            )));
+                        }
+                    }
                     conn.execute(
                         "UPDATE merge_requests
                          SET github_pr_number = COALESCE(github_pr_number, ?1),
@@ -882,10 +998,13 @@ async fn write_merge_request_row(
                     return Ok(existing_id);
                 }
                 let target_branch = if moved {
-                    existing_target
+                    existing_target.as_str()
                 } else {
-                    resolved_target
+                    resolved_target.as_str()
                 };
+                if canonical.is_some() {
+                    retire_unbound_seed(conn, &identity, Some(&existing_id)).await?;
+                }
                 // WHY: each open runs this twice (seed, then result), so assignment would let the seed erase an earlier open's binding.
                 conn.execute(
                     "UPDATE merge_requests
@@ -906,7 +1025,7 @@ async fn write_merge_request_row(
                         title.as_str(),
                         body.as_deref(),
                         source_branch.as_str(),
-                        target_branch.as_str(),
+                        target_branch,
                         github_pr_number,
                         github_pr_url.as_deref(),
                         github_state.as_deref(),
@@ -979,6 +1098,146 @@ async fn write_merge_request_row(
     .map_err(|e| format!("Failed to record merge_request: {}", e))
 }
 
+#[derive(Clone)]
+struct PublicationIdentity {
+    job: String,
+    project: String,
+    issue: Option<String>,
+    branch: String,
+}
+
+impl PublicationIdentity {
+    fn from_record(record: &MergeRequestRecord<'_>) -> Self {
+        Self {
+            job: record.producing_job_id.into(),
+            project: record.project_id.into(),
+            issue: record.issue_id.map(str::to_owned),
+            branch: record.source_branch.into(),
+        }
+    }
+
+    fn record(&self) -> MergeRequestRecord<'_> {
+        MergeRequestRecord {
+            producing_job_id: &self.job,
+            project_id: &self.project,
+            issue_id: self.issue.as_deref(),
+            source_branch: &self.branch,
+            title: "",
+            body: None,
+            declared_base: None,
+            target_branch: "",
+            is_local: false,
+        }
+    }
+}
+
+async fn canonical_for_url(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    record: &MergeRequestRecord<'_>,
+    url: &str,
+    seeded: Option<&str>,
+) -> DbResult<Option<(String, bool)>> {
+    let mut rows = conn
+        .query(
+            "SELECT mr.id, COALESCE(ar.parent_job_id, mr.job_id), mr.project_id, mr.issue_id,
+                    mr.source_branch, mr.status, mr.is_local
+               FROM merge_requests mr LEFT JOIN action_runs ar ON ar.id = mr.job_id
+              WHERE mr.github_pr_url = ?1",
+            params![url],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let id = row.text(0)?;
+    let owner = row.opt_text(1)?;
+    let status = row.text(5)?;
+    let same_owner = owner.as_deref() == Some(record.producing_job_id);
+    let identity_matches = row.text(2)? == record.project_id
+        && row.opt_text(3)?.as_deref() == record.issue_id
+        && row.text(4)? == record.source_branch
+        && (row.opt_i64(6)?.unwrap_or_default() != 0) == record.is_local;
+    drop(rows);
+
+    if identity_matches && same_owner && (status != "merged" || seeded == Some(id.as_str())) {
+        return Ok(Some((id, true)));
+    }
+    if identity_matches && !record.is_local && status == "open" {
+        let mut jobs = conn
+            .query(
+                "SELECT execution_id FROM jobs WHERE id = ?1 AND project_id = ?2
+                AND issue_id IS ?3 AND branch = ?4",
+                params![
+                    record.producing_job_id,
+                    record.project_id,
+                    record.issue_id,
+                    record.source_branch
+                ],
+            )
+            .await?;
+        let execution_id = match jobs.next().await? {
+            Some(row) => row.opt_text(0)?,
+            None => None,
+        };
+        drop(jobs);
+        if let Some(execution_id) = execution_id {
+            let snapshot =
+                cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?;
+            if snapshot.as_ref().and_then(|s| s.adopted_branch.as_deref())
+                == Some(record.source_branch)
+            {
+                return Ok(Some((id, false)));
+            }
+        }
+    }
+    Err(DbError::internal(format!(
+        "pull request {url} is already recorded as {id} ({status}) and cannot be reused by job {}",
+        record.producing_job_id
+    )))
+}
+
+async fn retire_unbound_seed(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    record: &MergeRequestRecord<'_>,
+    canonical: Option<&str>,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "DELETE FROM merge_requests
+          WHERE job_id = ?1 AND project_id = ?2 AND issue_id IS ?3 AND source_branch = ?4
+            AND id IS NOT ?5 AND status = 'open' AND is_local = 0
+            AND github_pr_url IS NULL AND COALESCE(github_pr_number, 0) = 0 AND head_sha IS NULL
+            AND NOT EXISTS (SELECT 1 FROM pr_submissions s WHERE s.merge_request_id = merge_requests.id)
+            AND NOT EXISTS (SELECT 1 FROM merge_attempt_events a WHERE a.merge_request_id = merge_requests.id)
+            AND NOT EXISTS (SELECT 1 FROM pr_resolution_attributions a WHERE a.merge_request_id = merge_requests.id)
+          RETURNING id",
+            params![
+                record.producing_job_id,
+                record.project_id,
+                record.issue_id,
+                record.source_branch,
+                canonical
+            ],
+        )
+        .await?;
+    let mut retired = Vec::new();
+    while let Some(row) = rows.next().await? {
+        retired.push(row.text(0)?);
+    }
+    drop(rows);
+    for id in retired {
+        cairn_db::stored_status::executions::pr_seed_retired(
+            conn,
+            &id,
+            record.producing_job_id,
+            canonical,
+        )
+        .await?;
+        let _ = cairn_db::stored_status::notifications::pr_seed_retired(conn, &id).await?;
+    }
+    Ok(())
+}
+
 async fn merge_request_opened_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     mr_id: &str,
@@ -1018,16 +1277,23 @@ async fn validate_merge_request_job(
     Ok(())
 }
 
-async fn set_mr_head_sha(db: &LocalDb, job_id: &str, head_sha: &str) -> Result<(), String> {
+async fn set_mr_head_sha(
+    db: &LocalDb,
+    mr_id: &str,
+    job_id: &str,
+    head_sha: &str,
+) -> Result<(), String> {
+    let mr_id = mr_id.to_string();
     let job_id = job_id.to_string();
     let head_sha = head_sha.to_string();
     db.write(|conn| {
+        let mr_id = mr_id.clone();
         let job_id = job_id.clone();
         let head_sha = head_sha.clone();
         Box::pin(async move {
             conn.execute(
-                "UPDATE merge_requests SET head_sha = ?1 WHERE job_id = ?2 AND status = 'open'",
-                (head_sha.as_str(), job_id.as_str()),
+                "UPDATE merge_requests SET head_sha = ?1 WHERE id = ?2 AND job_id = ?3 AND status = 'open'",
+                params![head_sha.as_str(), mr_id.as_str(), job_id.as_str()],
             )
             .await?;
             Ok(())
@@ -1112,6 +1378,121 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn adopted_publication_reuses_the_url_and_retires_a_prior_seed() {
+        use cairn_core::merge_requests::{
+            context, testing::seed_pr_node_merge_request_for_artifact_job,
+        };
+        let db = test_db().await;
+        seed_pr_node_merge_request_for_artifact_job(&db).await;
+        db.execute_script(
+            "UPDATE jobs SET branch = 'agent/p-1-builder' WHERE id = 'builder-job';
+             UPDATE merge_requests SET job_id = 'builder-job', is_local = 0,
+                    source_branch = 'agent/p-1-builder' WHERE id = 'mr-pr-node';
+             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, snapshot, started_at, seq, lifecycle)
+               SELECT 'repair', recipe_id, issue_id, project_id, status,
+                      json_set(snapshot, '$.adoptedBranch', 'agent/p-1-builder'), started_at, 2, 'parallel'
+                 FROM executions WHERE id = 'exec-pr-node';
+             INSERT INTO jobs (id, execution_id, recipe_node_id, status, issue_id, project_id, branch, created_at, updated_at)
+               VALUES ('repair-job', 'repair', 'builder', 'complete', 'issue-pr-node', 'proj-pr-node', 'agent/p-1-builder', 2, 2);",
+        ).await.unwrap();
+        let _ = db
+            .write(|conn| {
+                Box::pin(async move {
+                    cairn_db::stored_status::executions::pr_opened(conn, "mr-pr-node").await
+                })
+            })
+            .await
+            .unwrap();
+        let url = "https://g/pr/82";
+        db.execute(
+            "UPDATE merge_requests SET github_pr_url = ?1, github_pr_number = 82",
+            params![url],
+        )
+        .await
+        .unwrap();
+        let record = MergeRequestRecord {
+            is_local: false,
+            title: "Repaired",
+            ..mr_record(
+                "repair-job",
+                "proj-pr-node",
+                Some("issue-pr-node"),
+                None,
+                "main",
+            )
+        };
+        let seed = write_row(&db, &record, None, None).await.unwrap();
+        assert_ne!(seed, "mr-pr-node");
+
+        let mismatched = MergeRequestRecord {
+            issue_id: None,
+            ..record
+        };
+        assert!(write_row(&db, &mismatched, Some(&seed), Some((url, 82)))
+            .await
+            .is_err());
+        assert_eq!(
+            row_text(&db, "mr-pr-node", "job_id").await.as_deref(),
+            Some("builder-job")
+        );
+        for hint in [None, None] {
+            assert_eq!(
+                write_row(&db, &record, hint, Some((url, 82)))
+                    .await
+                    .unwrap(),
+                "mr-pr-node"
+            );
+        }
+        assert_eq!(
+            row_text(&db, "mr-pr-node", "job_id").await.as_deref(),
+            Some("repair-job")
+        );
+        assert_eq!(
+            row_text(&db, "mr-pr-node", "title").await.as_deref(),
+            Some("Repaired")
+        );
+        assert_eq!(row_text(&db, &seed, "status").await, None);
+        assert_eq!(
+            db.query_opt(
+                "SELECT COUNT(*) FROM executions WHERE current_pr_id = 'mr-pr-node'",
+                (),
+                |row| row.i64(0)
+            )
+            .await
+            .unwrap(),
+            Some(2),
+        );
+        assert!(context::resolve_mr_context_for_job(&db, "builder-job")
+            .await
+            .is_err());
+        assert_eq!(
+            context::resolve_mr_context_for_job(&db, "repair-job")
+                .await
+                .unwrap()
+                .mr_id,
+            "mr-pr-node"
+        );
+        assert_eq!(
+            context::historical_artifact_pr_url(&db, "builder-job")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(url)
+        );
+
+        db.execute("UPDATE merge_requests SET status = 'merged'", ())
+            .await
+            .unwrap();
+        assert!(write_row(&db, &record, None, Some((url, 82)))
+            .await
+            .is_err());
+        assert_eq!(
+            row_text(&db, "mr-pr-node", "status").await.as_deref(),
+            Some("merged")
+        );
     }
 
     async fn repoint_child_to_main(db: &LocalDb) {
@@ -1597,7 +1978,9 @@ mod tests {
         }
 
         let Some(bin) = jj_bin() else {
-            eprintln!("skipping resolve_effective_pr_base_keeps_unpushed_store_bookmark: jj not resolvable");
+            eprintln!(
+                "skipping resolve_effective_pr_base_keeps_unpushed_store_bookmark: jj not resolvable"
+            );
             return;
         };
 

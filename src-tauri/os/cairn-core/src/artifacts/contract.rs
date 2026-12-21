@@ -2,77 +2,38 @@ use crate::models::ConfirmPolicy;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, DbResult, RowExt};
 
-async fn resolve_artifact_schema(
+use cairn_workflow::inputs::{
+    artifact_output_contracts_conn, load_execution_snapshot_conn,
+    resolve_ctx_self_schemas_with_snapshot,
+};
+
+async fn resolve_recipe_artifacts(
     orch: &Orchestrator,
     node_id: &str,
     execution_id: &str,
-    artifact_name: Option<&str>,
-) -> Option<crate::models::OutputSchemaInfo> {
-    let artifact_name = artifact_name.map(str::to_owned);
-    let node_id = node_id.to_string();
-    let execution_id = execution_id.to_string();
-    let Ok(db) = cairn_core_base::routing::owning_db_for_execution(&orch.db, &execution_id).await
-    else {
-        return None;
-    };
+) -> DbResult<(
+    cairn_workflow::inputs::ArtifactOutputContracts,
+    Vec<crate::models::OutputSchemaInfo>,
+    bool,
+)> {
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
+        .await
+        .map_err(|e| DbError::internal(e.to_string()))?;
     db.read(|conn| {
-        let node_id = node_id.clone();
-        let execution_id = execution_id.clone();
-        let artifact_name = artifact_name.clone();
+        let node_id = node_id.to_owned();
+        let execution_id = execution_id.to_owned();
         Box::pin(async move {
-            cairn_workflow::inputs::addressed_artifact_schema_conn(
-                conn,
-                &node_id,
-                &execution_id,
-                artifact_name.as_deref(),
-            )
-            .await
+            let Some(snapshot) = load_execution_snapshot_conn(conn, &execution_id).await? else {
+                return Ok(Default::default());
+            };
+            Ok((
+                artifact_output_contracts_conn(conn, &snapshot, &node_id).await?,
+                resolve_ctx_self_schemas_with_snapshot(&snapshot, &node_id),
+                cairn_workflow::inputs::is_delivery_node(&snapshot, &node_id),
+            ))
         })
     })
     .await
-    .ok()
-    .flatten()
-}
-
-async fn resolve_is_delivery(orch: &Orchestrator, node_id: &str, execution_id: &str) -> bool {
-    let node_id = node_id.to_string();
-    let execution_id = execution_id.to_string();
-    let Ok(db) = cairn_core_base::routing::owning_db_for_execution(&orch.db, &execution_id).await
-    else {
-        return false;
-    };
-    db.read(|conn| {
-        let node_id = node_id.clone();
-        let execution_id = execution_id.clone();
-        Box::pin(async move {
-            crate::execution::jobs::is_delivery_node_conn(conn, &node_id, &execution_id).await
-        })
-    })
-    .await
-    .unwrap_or(false)
-}
-
-async fn resolve_ctx_self_schemas(
-    orch: &Orchestrator,
-    node_id: &str,
-    execution_id: &str,
-) -> Vec<crate::models::OutputSchemaInfo> {
-    let node_id = node_id.to_string();
-    let execution_id = execution_id.to_string();
-    let Ok(db) = cairn_core_base::routing::owning_db_for_execution(&orch.db, &execution_id).await
-    else {
-        return Vec::new();
-    };
-    db.read(|conn| {
-        let node_id = node_id.clone();
-        let execution_id = execution_id.clone();
-        Box::pin(async move {
-            crate::execution::jobs::resolve_ctx_self_schemas_conn(conn, &node_id, &execution_id)
-                .await
-        })
-    })
-    .await
-    .unwrap_or_default()
 }
 
 pub struct ResolvedArtifactContract {
@@ -80,7 +41,7 @@ pub struct ResolvedArtifactContract {
     pub validation_schema: Option<crate::models::OutputSchema>,
     pub addressed: AddressedArtifact,
     pub terminal_name: Option<String>,
-    pub terminal_has_schema: bool,
+    pub declared_output_names: Vec<String>,
     pub context_self_names: Vec<String>,
     pub delivery: bool,
     pub recipe_terminal: bool,
@@ -99,6 +60,7 @@ impl ResolvedArtifactContract {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressedArtifact {
     Terminal,
+    NamedOutput,
     ContextSelf,
     Undeclared,
 }
@@ -139,17 +101,20 @@ pub async fn resolve_artifact_contract(
     let mut terminal_name: Option<String> = None;
     let mut self_targets: Vec<crate::models::OutputSchemaInfo> = Vec::new();
     let mut delivery = false;
+    let mut named_outputs = Vec::new();
     if let (Some(node_id), Some(execution_id)) = (node_id.as_deref(), execution_id.as_deref()) {
-        delivery = resolve_is_delivery(orch, node_id, execution_id).await;
-        if let Some(info) =
-            resolve_artifact_schema(orch, node_id, execution_id, artifact_name).await
-        {
+        let (outputs, docs, is_delivery) = resolve_recipe_artifacts(orch, node_id, execution_id)
+            .await
+            .unwrap_or_default();
+        delivery = is_delivery;
+        self_targets = docs;
+        named_outputs = outputs.named;
+        if let Some(info) = outputs.default {
             recipe_terminal = true;
             terminal_policy = info.confirm_policy;
             terminal_name = info.artifact_name;
             terminal_schema = Some(info.schema);
         }
-        self_targets = resolve_ctx_self_schemas(orch, node_id, execution_id).await;
     } else if let Some(contract) =
         crate::artifacts::writes::load_job_output_contract(orch, job_id).await
     {
@@ -166,22 +131,42 @@ pub async fn resolve_artifact_contract(
             .iter()
             .find(|t| t.artifact_name.as_deref() == Some(name))
     });
-    let terminal_has_schema = terminal_schema.is_some();
-    let addressed = classify_addressed(
-        artifact_name,
-        terminal_name.as_deref(),
-        terminal_has_schema,
-        ctx_self_target.is_some(),
-    );
+    let exact_output = artifact_name.and_then(|name| {
+        named_outputs
+            .iter()
+            .find(|target| target.artifact_name.as_deref() == Some(name))
+    });
+    let addressed = if ctx_self_target.is_none()
+        && exact_output.is_some()
+        && artifact_name != terminal_name.as_deref()
+    {
+        AddressedArtifact::NamedOutput
+    } else {
+        classify_addressed(
+            artifact_name,
+            terminal_name.as_deref(),
+            terminal_schema.is_some(),
+            ctx_self_target.is_some(),
+        )
+    };
+    let exact_target = ctx_self_target.or(exact_output);
     let confirm_policy = addressed_confirm_policy(
         addressed,
         terminal_policy,
-        ctx_self_target.map(|target| target.confirm_policy),
+        exact_target.map(|target| target.confirm_policy),
     );
-    let validation_schema = match ctx_self_target {
-        Some(target) => Some(target.schema.clone()),
-        None => terminal_schema,
-    };
+    let validation_schema = exact_target
+        .map(|target| target.schema.clone())
+        .or(terminal_schema);
+    let mut declared_output_names: Vec<String> = terminal_name.iter().cloned().collect();
+    for name in named_outputs
+        .into_iter()
+        .filter_map(|target| target.artifact_name)
+    {
+        if !declared_output_names.contains(&name) {
+            declared_output_names.push(name);
+        }
+    }
     let context_self_names = self_targets
         .iter()
         .filter_map(|target| target.artifact_name.clone())
@@ -192,7 +177,7 @@ pub async fn resolve_artifact_contract(
         validation_schema,
         addressed,
         terminal_name,
-        terminal_has_schema,
+        declared_output_names,
         context_self_names,
         delivery,
         recipe_terminal,
@@ -206,7 +191,9 @@ fn addressed_confirm_policy(
 ) -> ConfirmPolicy {
     match addressed {
         AddressedArtifact::Terminal => terminal_policy,
-        AddressedArtifact::ContextSelf => self_policy.unwrap_or(ConfirmPolicy::Auto),
+        AddressedArtifact::ContextSelf | AddressedArtifact::NamedOutput => {
+            self_policy.unwrap_or(ConfirmPolicy::Auto)
+        }
         // WHY: An undeclared chain must auto-confirm: checkpoint resolution cannot confirm it.
         AddressedArtifact::Undeclared => ConfirmPolicy::Auto,
     }

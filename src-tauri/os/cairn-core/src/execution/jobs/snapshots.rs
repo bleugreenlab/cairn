@@ -2,86 +2,106 @@ use super::*;
 use cairn_config::library::LibraryRoots;
 use cairn_session::agent_process::stream::TranscriptJson;
 
-pub(super) fn inject_execution_skill_pins(
-    orch: &Orchestrator,
-    job: &DbJob,
-    prompt: &mut String,
-) -> Result<(), String> {
-    let (Some(execution_id), Some(node_id)) = (&job.execution_id, &job.recipe_node_id) else {
-        return Ok(());
-    };
-    let dbs = orch.db.clone();
-    let execution_id = execution_id.clone();
-    let node_id = node_id.clone();
-    let pinned = run_db(async move {
-        use cairn_core_base::storage::{DbError, RowExt};
-        let db = cairn_core_base::routing::owning_db_for_execution(&dbs, &execution_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        db.read(move |conn| {
-            let execution_id = execution_id.clone();
-            let node_id = node_id.clone();
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT requested, resolved FROM executions WHERE id = ?1",
-                        [execution_id.as_str()],
-                    )
-                    .await?;
-                let Some(row) = rows.next().await? else {
-                    return Ok(Vec::new());
-                };
-                let provenance = cairn_db::execution_provenance::decode(
-                    row.opt_text(0)?.as_deref(),
-                    row.opt_text(1)?.as_deref(),
-                )?;
-                let Some(cairn_domain::ResolvedExecution::Declarative { skills_pinned, .. }) =
-                    provenance.map(|provenance| provenance.resolved)
-                else {
-                    return Ok(Vec::new());
-                };
-                if skills_pinned.is_empty() {
-                    return Ok(Vec::new());
+use crate::config::skills::{verify_job_skill_pins, VerifiedSkillPin};
+
+#[derive(Default)]
+pub(crate) struct JobPromptPins {
+    pub skills: Vec<VerifiedSkillPin>,
+    pub owner_sections: Option<String>,
+    pub neutral_owner_body: Option<String>,
+}
+
+pub(crate) async fn job_prompt_pins(
+    db: &cairn_core_base::storage::LocalDb,
+    job_id: &str,
+) -> Result<JobPromptPins, String> {
+    use cairn_core_base::storage::{DbError, RowExt};
+    let job_id = job_id.to_owned();
+    db.read(move |conn| {
+        let job_id = job_id.clone();
+        Box::pin(async move {
+            use cairn_domain::{ResolvedExecution, TaskSkillSelection};
+            let mut rows = conn
+                .query(
+                    "SELECT j.execution_id, j.recipe_node_id, e.requested, e.resolved, j.parent_job_id
+                   FROM jobs j JOIN executions e ON e.id = j.execution_id
+                  WHERE j.id = ?1",
+                    [job_id.as_str()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(JobPromptPins::default());
+            };
+            let (execution, Some(node)) = (row.text(0)?, row.opt_text(1)?) else {
+                return Ok(JobPromptPins::default());
+            };
+            let delegated = row.opt_text(4)?.is_some();
+            let resolved = cairn_db::execution_provenance::decode(
+                row.opt_text(2)?.as_deref(),
+                row.opt_text(3)?.as_deref(),
+            )?.map(|provenance| provenance.resolved);
+            if !delegated && !matches!(resolved, Some(ResolvedExecution::Declarative { .. })) {
+                return Ok(JobPromptPins::default());
+            }
+            let snapshot = cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution)
+                .await?;
+            if delegated && snapshot.as_ref().is_none_or(|snapshot| !snapshot.task_skills.contains_key(&node)) {
+                let packet = cairn_workflow::delegated_packets::find_by_node(conn, &execution, &node).await?;
+                if packet.is_some_and(|packet| matches!(
+                    packet.task_skills,
+                    TaskSkillSelection::InheritExecution | TaskSkillSelection::Explicit { .. }
+                )) {
+                    return Err(DbError::Row("Missing materialized task skill selection".into()));
                 }
-                let snapshot = load_execution_snapshot_conn(conn, &execution_id)
-                    .await?
-                    .ok_or_else(|| {
-                        DbError::Row("Snapshot containing pinned skill content is missing".into())
-                    })?;
-                let owner = snapshot.declarative_owner().ok_or_else(|| {
-                    DbError::Row("Snapshot containing pinned skills has no execution owner".into())
-                })?;
-                if owner != node_id {
-                    return Ok(Vec::new());
+            }
+            let Some(snapshot) = snapshot else {
+                if delegated && !matches!(resolved, Some(ResolvedExecution::Declarative { .. })) {
+                    return Ok(JobPromptPins::default());
                 }
-                skills_pinned
-                    .into_iter()
-                    .map(|pin| {
-                        let package =
-                            snapshot
-                                .pinned_skill_packages
-                                .get(&pin.name)
-                                .ok_or_else(|| {
-                                    DbError::Row(format!(
-                                        "Missing pinned skill '{}' at revision {}",
-                                        pin.name, pin.revision
-                                    ))
-                                })?;
-                        let body = crate::config::skills::pinned_skill_prompt(&pin, package)
-                            .map_err(DbError::Row)?;
-                        Ok((pin.name, body))
-                    })
-                    .collect::<Result<Vec<_>, DbError>>()
+                return Err(DbError::Row("Missing execution snapshot for pinned skills".into()));
+            };
+            let execution_pins = match &resolved {
+                Some(ResolvedExecution::Declarative { skills_pinned, .. }) => Some(skills_pinned),
+                _ => None,
+            };
+            if delegated {
+                let skills = match snapshot.task_skills.get(&node) {
+                    Some(TaskSkillSelection::InheritExecution) => {
+                        let pins = execution_pins.ok_or_else(|| DbError::Row(
+                            "Task references missing execution skill pins".into()
+                        ))?;
+                        verify_job_skill_pins(pins.iter(), &snapshot.pinned_skill_packages)?
+                    }
+                    Some(TaskSkillSelection::Explicit { pins, packages }) => {
+                        if pins.len() != packages.len() || pins.iter().any(|(name, pin)| name != &pin.name) {
+                            return Err(DbError::Row("Invalid task skill pin map".into()));
+                        }
+                        verify_job_skill_pins(pins.values(), packages)?
+                    }
+                    _ => Vec::new(),
+                };
+                return Ok(JobPromptPins { skills, ..Default::default() });
+            }
+            let Some(ResolvedExecution::Declarative { skills_pinned, settings, .. }) = resolved else {
+                return Ok(JobPromptPins::default());
+            };
+            let owner = snapshot.declarative_owner().ok_or_else(|| {
+                DbError::Row("Declarative execution snapshot has no owner".into())
+            })?;
+            if owner != node {
+                return Ok(JobPromptPins::default());
+            }
+            Ok(JobPromptPins {
+                skills: verify_job_skill_pins(skills_pinned.iter(), &snapshot.pinned_skill_packages)?,
+                owner_sections: Some(crate::orchestrator::session::declarative_owner_sections(
+                    &snapshot, &node, &settings,
+                )),
+                neutral_owner_body: snapshot.neutral_owner_body,
             })
         })
-        .await
-        .map_err(|error| error.to_string())
-    })?;
-
-    for (name, body) in pinned {
-        prompt.push_str(&format!("\n\n## Attached skill: {name}\n\n{body}"));
-    }
-    Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub(super) struct AgentSnapshotData {
@@ -487,7 +507,9 @@ pub(crate) async fn prepare_thread_host(
         cut: None,
         adopted_branch: None,
         provenance: None,
+        neutral_owner_body: None,
         pinned_skill_packages: Default::default(),
+        task_skills: Default::default(),
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
             id: String::new(),
@@ -589,7 +611,9 @@ async fn create_host_execution(
         cut: None,
         adopted_branch: None,
         provenance: None,
+        neutral_owner_body: None,
         pinned_skill_packages: Default::default(),
+        task_skills: Default::default(),
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
             id: format!("host-{}", job.id),
@@ -1432,7 +1456,7 @@ mod host_snapshot_tests {
         )
         .unwrap();
         let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(
-            "cairnVersion: 1\nname: Report\nexecution: {deliver: report, skills: [guide]}",
+            "cairnVersion: 1\nname: Report\nexecution: {deliver: report, review: true, skills: [guide]}",
         )
         .unwrap() else {
             panic!("expected a preset");
@@ -1491,7 +1515,7 @@ mod host_snapshot_tests {
         fx.db.execute(
             "INSERT INTO jobs (id, execution_id, recipe_node_id, project_id, node_name, status, uri_segment, created_at, updated_at)
                 VALUES ('owner','e',?1,'p','Builder','pending','builder',1,1)",
-            params![owner],
+            params![owner.as_str()],
         )
         .await
         .unwrap();
@@ -1507,9 +1531,39 @@ mod host_snapshot_tests {
             crate::surface_testing::surface_ports(),
         )
         .build();
-        let job = fx.job("owner").await;
-        let mut prompt = "Owner prompt".to_string();
-        inject_execution_skill_pins(&restarted, &job, &mut prompt).unwrap();
+        let launch_pins = job_prompt_pins(&restarted.db.local, "owner").await.unwrap();
+        let sections = launch_pins.owner_sections.as_deref().unwrap();
+        assert!(sections.contains("cairn:~/report"));
+        assert!(sections.contains("independent reviewer"));
+        assert!(!sections.contains("pull request"));
+        let reviewer_node = snapshot
+            .recipe
+            .nodes
+            .iter()
+            .find(|node| {
+                node.agent_config.as_ref().is_some_and(|config| {
+                    config.constraints.same_band_as.as_deref() == Some(owner.as_str())
+                })
+            })
+            .unwrap();
+        fx.db
+            .execute(
+                "INSERT INTO jobs (id, execution_id, recipe_node_id, project_id, node_name, status, uri_segment, created_at, updated_at)
+                 VALUES ('reviewer','e',?1,'p','Review','pending','review',1,1)",
+                params![reviewer_node.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let reviewer = job_prompt_pins(&restarted.db.local, "reviewer")
+            .await
+            .unwrap();
+        assert!(reviewer.owner_sections.is_none());
+        assert!(reviewer.skills.is_empty());
+
+        let [(pin, package)] = launch_pins.skills.as_slice() else {
+            panic!("Expected one frozen owner skill");
+        };
+        let prompt = crate::config::skills::pinned_skill_prompt(pin, package).unwrap();
         assert!(prompt.contains("Original"));
         assert!(!prompt.contains("Changed"));
         let (_, pinned) = pinned_skill_for_job(&fx.db, "owner", "guide")
@@ -1537,10 +1591,11 @@ mod host_snapshot_tests {
                 )
                 .await
                 .unwrap();
-            let mut prompt = String::new();
-            let error = inject_execution_skill_pins(&restarted, &job, &mut prompt).unwrap_err();
+            let error = job_prompt_pins(&restarted.db.local, "owner")
+                .await
+                .err()
+                .expect("Damaged pins must refuse launch");
             assert!(error.contains("guide"), "{error}");
-            assert!(prompt.is_empty());
             assert!(pinned_skill_for_job(&fx.db, "owner", "guide")
                 .await
                 .is_err());

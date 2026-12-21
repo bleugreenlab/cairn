@@ -26,6 +26,7 @@ pub(crate) use branch_posture::{branch_posture, unstarted_node_refusal};
 mod calls;
 mod child_tasks;
 mod config_loading;
+pub(crate) use config_loading::load_job_prompt_pins;
 mod goal_intent;
 mod inputs;
 pub mod lifecycle;
@@ -120,7 +121,7 @@ pub use persistence::load_job_conn;
 pub(crate) use slash_commands::resolve_skill_slash_command;
 #[cfg(feature = "test-utils")]
 pub use snapshots::deliver_queued_messages_for_test;
-pub(crate) use snapshots::queued_transcript_event;
+pub(crate) use snapshots::{job_prompt_pins, queued_transcript_event};
 #[cfg(test)]
 pub(crate) use snapshots::{
     store_attention_push_event, store_seed_event_with_turn, store_user_event_with_turn,

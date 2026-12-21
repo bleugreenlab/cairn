@@ -409,6 +409,28 @@ pub async fn artifact_chain_removing(
     }
 }
 
+pub async fn pr_seed_retired(
+    conn: &TrackedConnection,
+    seed: &str,
+    job_id: &str,
+    canonical: Option<&str>,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "UPDATE executions SET current_pr_id = ?1 WHERE id = (SELECT execution_id FROM jobs WHERE id = ?3)
+               AND current_pr_id = ?2
+             RETURNING project_id",
+            params![canonical, seed, job_id],
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        if let Some(project_id) = row.opt_text(0)? {
+            conn.announce_on_commit(projection::ISSUE_STATUS, &project_id);
+        }
+    }
+    Ok(())
+}
+
 pub async fn pr_opened(
     conn: &TrackedConnection,
     merge_request_id: &str,

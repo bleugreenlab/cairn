@@ -193,6 +193,13 @@ pub fn expand_delegated_packets(
             RecipeEdgeType::Context,
         );
 
+        if packet_view.origin == cairn_domain::DelegationOrigin::TaskTool {
+            snapshot
+                .task_skills
+                .entry(agent_id.clone())
+                .or_insert(packet_view.task_skills);
+        }
+
         let packet = &mut packets[packet_index];
         packet.status = DelegatedStatus::Materialized;
         packet.materialized_node_ids = vec![trigger_id, context_id, agent_id];

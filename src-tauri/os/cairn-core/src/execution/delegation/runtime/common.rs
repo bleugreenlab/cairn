@@ -185,26 +185,19 @@ pub(super) async fn ensure_task_execution_context(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn persist_task_packet(
-    orch: &Orchestrator,
-    execution_id: &str,
+pub(super) async fn prepare_task_packet(
+    db: &LocalDb,
+    existing: &[crate::models::DelegatedWorkPacket],
     parent_ctx: &ParentRunContext,
     payload: &DelegatedTaskPayload,
     agent_config: &AgentConfig,
     cwd: &str,
     parent_tool_use_id: Option<&str>,
     background: bool,
-) -> Result<crate::models::DelegatedWorkPacket, String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
-    let lock = orch.execution_lock(execution_id);
-    let _guard = lock.lock().await;
-
-    let existing = packets::list_db(&db, execution_id)
-        .await
-        .map_err(|e| format!("Failed to load delegated packets: {}", e))?;
-
+    select_skills: impl FnOnce() -> Result<cairn_domain::TaskSkillSelection, String>,
+) -> Result<(crate::models::DelegatedWorkPacket, bool), String> {
     let parent_turn_id = match select_optional_text(
-        &db,
+        db,
         "SELECT current_turn_id FROM jobs WHERE id = ?1",
         &parent_ctx.job_id,
     )
@@ -212,7 +205,7 @@ pub(super) async fn persist_task_packet(
     .ok()
     .flatten()
     {
-        Some(current) => resolve_delegated_wait_anchor(&db, &current).await,
+        Some(current) => resolve_delegated_wait_anchor(db, &current).await,
         None => None,
     };
     let session = payload.session.into();
@@ -221,8 +214,8 @@ pub(super) async fn persist_task_packet(
         payload.output_schema.as_ref(),
     )?;
 
-    let (packet, created) = create_or_reuse_task_packet(
-        &existing,
+    create_or_reuse_task_packet(
+        existing,
         CreateDelegatedPacketInput {
             parent_job_id: &parent_ctx.job_id,
             parent_turn_id: parent_turn_id.as_deref(),
@@ -235,19 +228,13 @@ pub(super) async fn persist_task_packet(
             acceptance: vec!["Return the delegated result with the return tool".to_string()],
             output_contract,
             session,
+            requested_skills: payload.skills.as_deref(),
             task_index: payload.task_index,
             models: payload.models.as_deref(),
             background,
         },
-    );
-
-    if created {
-        packets::insert_db(&db, execution_id, &packet)
-            .await
-            .map_err(|e| format!("Failed to persist delegated packet: {}", e))?;
-    }
-
-    Ok(packet)
+        select_skills,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

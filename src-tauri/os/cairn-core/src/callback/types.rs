@@ -97,6 +97,8 @@ pub struct TaskPayload {
     pub subagent_type: String,
     #[serde(default)]
     pub models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
     #[serde(default, alias = "background")]
     pub run_in_background: Option<bool>,
     #[serde(default)]

@@ -337,6 +337,37 @@ pub async fn query_mr_context_for_create_pr_artifact_job(
     query_pr_node_mr_context_for_artifact_job(conn, job_id).await
 }
 
+pub async fn historical_artifact_pr_url(db: &LocalDb, job_id: &str) -> DbResult<Option<String>> {
+    let job_id = job_id.to_owned();
+    db.read(|conn| {
+        let job_id = job_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT mr.github_pr_url
+                   FROM jobs j
+                   JOIN executions e ON e.id = j.execution_id
+                   JOIN merge_requests mr ON mr.id = e.current_pr_id
+                   JOIN jobs owner ON owner.id = mr.job_id
+                  WHERE j.id = ?1 AND owner.execution_id IS NOT j.execution_id
+                    AND mr.project_id = j.project_id AND mr.issue_id IS j.issue_id
+                    AND mr.source_branch = j.branch
+                    AND EXISTS (SELECT 1 FROM action_runs ar
+                                 WHERE ar.parent_job_id = j.id AND ar.execution_id = e.id
+                                   AND ar.action_config_id IN ('builtin:pr', 'builtin:create_pr'))
+                  LIMIT 1",
+                    params![job_id.as_str()],
+                )
+                .await?;
+            match rows.next().await? {
+                Some(row) => row.opt_text(0),
+                None => Ok(None),
+            }
+        })
+    })
+    .await
+}
+
 pub async fn create_pr_artifact_job_for_merge_request(
     db: &LocalDb,
     mr_id: &str,

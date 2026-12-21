@@ -4150,7 +4150,7 @@ pub(super) async fn artifact_affordance_spec(
     let contract = resolve_artifact_contract(orch, &job_id, task_name, artifact_name).await;
     let borrowed_from = match contract.addressed {
         AddressedArtifact::Undeclared => contract.terminal_name.as_deref(),
-        AddressedArtifact::Terminal | AddressedArtifact::ContextSelf => None,
+        _ => None,
     };
     let schema = contract.validation_schema.as_ref()?;
     let schema_value =
@@ -4182,11 +4182,11 @@ fn absent_artifact_line(
 ) -> String {
     let output = contract.terminal_name.as_deref();
     let name = addressed.unwrap_or("artifact");
-    match (contract.addressed, addressed) {
-        (AddressedArtifact::Terminal, Some(_)) => format!(
+    let mut line = match (contract.addressed, addressed) {
+        (AddressedArtifact::Terminal | AddressedArtifact::NamedOutput, Some(_)) => format!(
             "`{name}` has not been written yet at `{address}`; it is this {owner}'s declared output artifact."
         ),
-        (AddressedArtifact::Terminal, None) => match output {
+        (AddressedArtifact::Terminal | AddressedArtifact::NamedOutput, None) => match output {
             Some(output) => format!(
                 "Nothing has been written at `{address}` yet; this {owner}'s declared output artifact is `{output}`."
             ),
@@ -4195,31 +4195,33 @@ fn absent_artifact_line(
         (AddressedArtifact::ContextSelf, _) => format!(
             "`{name}` has not been written yet at `{address}`; it is a context document this {owner} declares."
         ),
-        (AddressedArtifact::Undeclared, _) => {
-            let mut line = format!(
-                "Nothing is stored at `{address}`: `{name}` is not an artifact this {owner} declares or has written."
-            );
-            let declared: Vec<String> = output
-                .map(|output| format!("`{output}` (output)"))
-                .into_iter()
-                .chain(
-                    contract
-                        .context_self_names
-                        .iter()
-                        .map(|doc| format!("`{doc}` (context document)")),
-                )
-                .collect();
-            if !declared.is_empty() {
-                line.push_str(&format!(" It declares {}.", join_and(&declared)));
-            }
-            if !written.is_empty() {
-                let written: Vec<String> =
-                    written.iter().map(|name| format!("`{name}`")).collect();
-                line.push_str(&format!(" It has written {}.", join_and(&written)));
-            }
-            line
+        (AddressedArtifact::Undeclared, _) => format!(
+            "Nothing is stored at `{address}`: `{name}` is not an artifact this {owner} declares or has written."
+        ),
+    };
+    if contract.addressed == AddressedArtifact::Undeclared
+        || contract.declared_output_names.len() > 1
+    {
+        let declared: Vec<String> = contract
+            .declared_output_names
+            .iter()
+            .map(|name| format!("`{name}` (output)"))
+            .chain(
+                contract
+                    .context_self_names
+                    .iter()
+                    .map(|doc| format!("`{doc}` (context document)")),
+            )
+            .collect();
+        if !declared.is_empty() {
+            line.push_str(&format!(" It declares {}.", join_and(&declared)));
+        }
+        if !written.is_empty() {
+            let written: Vec<String> = written.iter().map(|name| format!("`{name}`")).collect();
+            line.push_str(&format!(" It has written {}.", join_and(&written)));
         }
     }
+    line
 }
 
 async fn review_state(

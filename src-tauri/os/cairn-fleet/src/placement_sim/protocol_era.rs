@@ -915,6 +915,7 @@ mod tests {
                     "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
                     "IdleMemoryFallback": {"arrivals": 0, "seeded_occupants": 0},
                     "BranchPreviewResidency": {"arrivals": 0, "seeded_occupants": 0},
+                    "IdleMemoryFallback": {"arrivals": 0, "seeded_occupants": 0},
                     "ItemSandboxMode": {"arrivals": 0, "seeded_occupants": 0},
                     "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},
                     "LocalWeightReuse": {"arrivals": 0, "seeded_occupants": 0},
