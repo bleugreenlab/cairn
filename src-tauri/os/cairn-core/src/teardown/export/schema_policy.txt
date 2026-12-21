@@ -351,12 +351,14 @@ suite_memory_evidence suite_key:0o executor_class:0o os:0o arch:0o upper_process
 suppressed_wakes id:0o subscription_id:0o job_id:0o source_kind:0o source_ref:0o fact_kind:0o occurrences:0o latest_detail_uri:0o content:0o created_at:0o updated_at:0o delivered_at:0o late_tool_result_json:0o
 task_parks id:0o job_id:0o turn_id:0o parked_at:0o reported_at:0o cause:0o reason:0o delivered_at:0o report_claimant:0o
 task_stops job_id:0o stopped_by:0o by_operator:0o reason:0o stopped_at:0o
+tenet_boundaries tenet_a_id:0v tenet_b_id:0v project_id:0v note:0v created_at:0v
 tenet_evidence id:0v project_id:0v tenet_id:0v event_id:0v source_uri:0v sign:0v confidence:0v model:0v owner_device_id:0v evaluated_at:0v consumed_by_wake:0v consumed_at:0v measured_by:0v dismissed_at:0v dismissed_by_thread_id:0v dismissed_reason:0v detail:0v
 tenet_evidence_events id:0v project_id:0v source_uri:0v source_kind:0v dedupe_key:0v owner_device_id:0v text:0v state:0v attempts:0v next_attempt_at:0v last_error:0v created_at:0v evaluated_at:0v issue_id:0v
-tenet_revisions id:0v tenet_id:0v project_id:0v revision:0v statement:0v rationale:0v reason:0v state:0v thread_id:0v author_principal_json:0p created_at:0v verdict:0v comment:0v answered_by_json:0p answer_source:0v answered_at:0v closed_at:0v adopted_revision:0v answer_appearance_json:0a
+tenet_governs tenet_id:0v project_id:0v kind:0v target:0v position:0v
+tenet_revisions id:0v tenet_id:0v project_id:0v revision:0v statement:0v rationale:0v reason:0v state:0v thread_id:0v author_principal_json:0p created_at:0v verdict:0v comment:0v answered_by_json:0p answer_source:0v answered_at:0v closed_at:0v adopted_revision:0v answer_appearance_json:0a proposed_root:0v
 tenet_ruling_imports thread_id:0o project_id:0o imported_at:0o
 tenet_supersessions tenet_id:0v project_id:0v superseded_number:0v added_by_json:0j added_at:0v
-tenets id:0v project_id:0v number:0v proposing_thread_id:0v slug:0v statement:0v status:0v verdict:0v comment:0v answered_by_json:0p answer_source:0v answered_at:0v origin:0v legacy_json:0o contradiction_alerted_at:0v proposer_principal_json:0p created_at:0v updated_at:0v rationale:0v revision:0v answered_revision:0v answer_appearance_json:0a
+tenets id:0v project_id:0v number:0v proposing_thread_id:0v slug:0v statement:0v status:0v verdict:0v comment:0v answered_by_json:0p answer_source:0v answered_at:0v origin:0v legacy_json:0o contradiction_alerted_at:0v proposer_principal_json:0p created_at:0v updated_at:0v rationale:0v revision:0v answered_revision:0v answer_appearance_json:0a parent_tenet_id:0v is_root:0v placed_at:0v placed_by_thread_id:0v needs_subtree_review_at:0v subtree_review_cause_tenet_id:0v
 thread_address_aliases id:0v project_id:0v parent_thread_id:0v name:0v thread_id:0v kind:0v created_at:0v
 thread_compaction_entries job_id:0v generation:0v position:0v source_kind:0v overview:0v content_uri:0v child_issue_id:0v start_block:0v end_block:0v start_turn_id:0v end_turn_id:0v
 thread_compaction_marks job_id:0v child_issue_id:0v child_issue_uri:0v child_title:0v final_status:0v marked_at:0v consumed_generation:0v

@@ -653,9 +653,10 @@ pub async fn restructure(
     change: Restructure,
 ) -> Result<Restructured, String> {
     if change.structure.is_empty() && !change.reviewed {
-        return Err(format!(
+        return Err(
             "a placement patch names at least one of `parent`, `root`, `governs`, `boundary_with` or `reviewed`"
-        ));
+                .to_string(),
+        );
     }
     let reason = change
         .reason

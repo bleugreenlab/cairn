@@ -196,6 +196,11 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         &["tenet_evidence", "tenet_evidence_events"],
     ),
     never(
+        "Tenet structure",
+        Reason::Derived,
+        &["tenet_governs", "tenet_boundaries"],
+    ),
+    never(
         "Check bookkeeping",
         Reason::Bookkeeping,
         &[

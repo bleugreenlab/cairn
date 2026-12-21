@@ -238,6 +238,7 @@ address given.
 | Resource notices | the resource they annotate | Later: a small kind for authored standing notices. |
 | Tenet revisions | `cairn://p/P/tenets/N?revision=R` | Never: the revision in force is the tenet's own indexed text, and earlier revisions are its history, read at the tenet. |
 | Tenet evidence | the quoted source documents | Never: evidence quotes documents that are indexed themselves. |
+| Tenet structure | `cairn://p/P/tenets/N` | Never: what a tenet governs and the tenets it balances are display and blast-radius metadata read at the tenet, not documents. |
 | Cut-resume ledger and pending pack mappings | The cut turn and its transcript audit events | Never: recovery state is not indexed as a second copy of transcript evidence. |
 | Check bookkeeping | `cairn://p/P/check-observations/N` | Never: audit findings, caches, rosters and lanes are regenerated per observation. |
 | Notifications | the ask, question or failure each points at, for the operator or (a child thread's own) for its parent | Never: machine pointers. |
