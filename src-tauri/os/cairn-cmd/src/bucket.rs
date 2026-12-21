@@ -214,7 +214,13 @@ fn request(
         .url
         .as_deref()
         .ok_or("the descriptor names no URL to transfer through")?;
-    let mut request = reqwest::blocking::Client::new().request(method, url);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(None)
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(transport_error)?;
+    let mut request = client.request(method, url);
     for (key, value) in &descriptor.headers {
         request = request.header(key, value);
     }
@@ -666,6 +672,84 @@ mod tests {
             .filter(|request| request.tool == REDEEM_TRANSFER_TICKET_TOOL)
             .map(|request| request.payload.clone())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn streaming_transfers_can_outlast_thirty_seconds() {
+        use crate::http_sink::tests::read_loopback_request;
+        use std::time::{Duration, Instant};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        const BYTES: &[u8] = b"12345678";
+        const PACE: Duration = Duration::from_secs(4);
+
+        struct PacedUpload(usize);
+        impl Read for PacedUpload {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if buffer.is_empty() || self.0 == BYTES.len() {
+                    return Ok(0);
+                }
+                std::thread::sleep(PACE);
+                buffer[0] = BYTES[self.0];
+                self.0 += 1;
+                Ok(1)
+            }
+        }
+
+        async fn transfer(method: reqwest::Method) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut descriptor = descriptor(BYTES);
+            descriptor.url = Some(format!("http://{}", listener.local_addr().unwrap()));
+            let put = method == reqwest::Method::PUT;
+            let client = tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let mut req = request(method, &descriptor)?;
+                if put {
+                    req = req.body(reqwest::blocking::Body::sized(
+                        PacedUpload(0),
+                        descriptor.size,
+                    ));
+                }
+                let response = req.send().map_err(transport_error)?;
+                assert!(response.status().is_success());
+                let mut bytes = Vec::new();
+                Body(response).read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, if put { &[] } else { BYTES });
+                assert!(started.elapsed() > Duration::from_secs(30));
+                Ok::<(), String>(())
+            });
+            let fixture = tokio::time::timeout(Duration::from_secs(55), async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (mut stream, head, uploaded) = read_loopback_request(stream).await;
+                assert!(head.starts_with(if put { "PUT " } else { "GET " }));
+                assert_eq!(uploaded, if put { BYTES } else { &[] });
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            if put { 0 } else { BYTES.len() }
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                if !put {
+                    for byte in BYTES {
+                        tokio::time::sleep(PACE).await;
+                        stream.write_all(&[*byte]).await.unwrap();
+                    }
+                }
+            });
+            let (result, served) = tokio::join!(client, fixture);
+            result.unwrap().unwrap();
+            served.expect("loopback fixture watchdog expired");
+        }
+
+        tokio::join!(
+            transfer(reqwest::Method::PUT),
+            transfer(reqwest::Method::GET)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

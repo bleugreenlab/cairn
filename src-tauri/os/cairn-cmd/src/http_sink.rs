@@ -275,7 +275,7 @@ impl CallbackSink for HttpCallbackSink {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
@@ -288,6 +288,92 @@ mod tests {
             mcp_secret: None,
             timeout_override: timeout,
         }
+    }
+
+    pub(crate) async fn read_loopback_request(
+        stream: tokio::net::TcpStream,
+    ) -> (tokio::net::TcpStream, String, Vec<u8>) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            assert_ne!(reader.read_line(&mut header).await.unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        (reader.into_inner(), head, body)
+    }
+
+    #[tokio::test]
+    async fn a_bucket_commit_can_wait_for_verification() {
+        use cairn_common::callback_contract::{host_answer_bound, relay_timeout, HostAnswerBound};
+        use tokio::io::AsyncWriteExt;
+
+        let mut payload = serde_json::json!({"changes": [{
+            "target": "cairn://p/p/t/buckets/b/a.bin",
+            "mode": "patch",
+            "payload": {"commit": "u-1"}
+        }]});
+        cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+        let request = CallbackRequest {
+            tool: "write".into(),
+            payload,
+            ..Default::default()
+        };
+        assert_eq!(
+            host_answer_bound(&request),
+            HostAnswerBound::Bounded(Duration::from_secs(720))
+        );
+        assert_eq!(relay_timeout(&request), Duration::from_secs(780));
+        assert_eq!(socket_timeout(&request), Duration::from_secs(795));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink = sink(
+            format!("http://{}/api/mcp", listener.local_addr().unwrap()),
+            None,
+        );
+        let fixture = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut stream, head, bytes) = read_loopback_request(stream).await;
+            assert!(head.starts_with("POST /api/mcp "));
+            let seen: CallbackRequest = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(seen.tool, request.tool);
+            assert_eq!(seen.payload, request.payload);
+            assert_eq!(seen.answer_bound_ms, Some(720_000));
+            tokio::time::sleep(Duration::from_secs(32)).await;
+            let body = r#"{"result":"{\"applied\":[{\"data\":{\"size\":8}}]}"}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        };
+        let (answered, ()) = tokio::time::timeout(Duration::from_secs(55), async {
+            tokio::join!(sink.call(&request), fixture)
+        })
+        .await
+        .expect("loopback callback watchdog expired");
+        assert!(answered.transport_ok, "{}", answered.result);
+        assert_eq!(
+            crate::bucket::write_data(&answered.result).unwrap()["size"],
+            8
+        );
     }
 
     #[cfg(unix)]
