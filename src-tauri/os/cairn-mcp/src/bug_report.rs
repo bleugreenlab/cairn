@@ -38,7 +38,8 @@ pub async fn submit_bug_report(
         payload_value,
         || load_settings(&orch.config_dir).bug_reports,
         lookup_agent_type(&orch.db.local, request),
-        &cairn_core_base::api::ApiConfig::default().bug_report_url(),
+        &orch.anon_device_manager.bug_report_url(),
+        orch.anon_device_manager.reporting_installation_jwt(),
     )
     .await
 }
@@ -48,6 +49,7 @@ async fn submit_to(
     enabled: impl FnOnce() -> bool,
     agent_context: impl Future<Output = DbResult<Option<String>>>,
     endpoint: &str,
+    credential: impl Future<Output = Result<Option<String>, String>>,
 ) -> Result<String, String> {
     let payload: BugReportPayload = serde_json::from_value(payload_value.clone())
         .map_err(|e| format!("Invalid payload: {e}"))?;
@@ -66,6 +68,9 @@ async fn submit_to(
         ));
     }
 
+    if payload.title.trim().is_empty() || payload.description.trim().is_empty() {
+        return Err("Bug report title and description must be non-empty".into());
+    }
     let agent_type = match agent_context.await {
         Ok(agent_type) => agent_type,
         Err(error) => {
@@ -85,15 +90,28 @@ async fn submit_to(
         os: Some(std::env::consts::OS.to_string()),
     };
 
+    let body = serde_json::to_vec(&report).map_err(|_| "Could not encode the bug report")?;
+    if body.len() > 5 * 1024 {
+        return Err("Bug report exceeds 5 KiB; shorten the description".into());
+    }
+    let token = credential
+        .await
+        .map_err(|error| format!("Bug report was not sent: {error}"))?;
     let client = cairn_tls::client_builder()
         .redirect(reqwest_oauth::redirect::Policy::none())
         .retry(reqwest_oauth::retry::never())
         .build()
         .map_err(unconfirmed_delivery)?;
-    let response = client
+    let request = client
         .post(endpoint)
-        .timeout(std::time::Duration::from_secs(5))
-        .json(&report)
+        .timeout(std::time::Duration::from_secs(5));
+    let request = match &token {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    };
+    let response = request
+        .header("content-type", "application/json")
+        .body(body)
         .send()
         .await
         .map_err(unconfirmed_delivery)?;
@@ -102,7 +120,10 @@ async fn submit_to(
         return Ok(format!("Report submitted: {title}"));
     }
     let mut failure = format!("Bug report submission failed: HTTP {status}");
-    if let Some(reason) = rejection_reason(response).await {
+    if let Some(reason) = rejection_reason(response)
+        .await
+        .filter(|reason| token.as_ref().is_none_or(|token| !reason.contains(token)))
+    {
         failure.push_str(": ");
         failure.push_str(&reason);
     }
@@ -194,7 +215,7 @@ mod tests {
         body: &'static str,
     ) -> (
         String,
-        tokio::sync::mpsc::UnboundedReceiver<(axum::http::Method, serde_json::Value)>,
+        tokio::sync::mpsc::UnboundedReceiver<(axum::http::Method, String, serde_json::Value)>,
         tokio::task::JoinHandle<()>,
     ) {
         use axum::{http::Method, routing::any, Json, Router};
@@ -205,8 +226,15 @@ mod tests {
         let app = Router::new().route(
             "/report",
             any(
-                move |method: Method, Json(payload): Json<serde_json::Value>| async move {
-                    sent.send((method, payload)).unwrap();
+                move |method: Method,
+                      headers: axum::http::HeaderMap,
+                      Json(payload): Json<serde_json::Value>| async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|header| header.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    sent.send((method, authorization, payload)).unwrap();
                     (status, body)
                 },
             ),
@@ -234,7 +262,8 @@ mod tests {
                 &invalid,
                 || false,
                 async { panic!("unexpected lookup") },
-                &endpoint
+                &endpoint,
+                async { panic!("unexpected enrollment") },
             )
             .await
             .unwrap(),
@@ -245,7 +274,8 @@ mod tests {
                 &invalid,
                 || true,
                 async { panic!("unexpected lookup") },
-                &endpoint
+                &endpoint,
+                async { panic!("unexpected enrollment") },
             )
             .await
             .unwrap_err(),
@@ -276,6 +306,21 @@ mod tests {
                 ),
             ),
             (
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"Upgrade Cairn to file"}"#,
+                Err("Bug report submission failed: HTTP 401 Unauthorized: Upgrade Cairn to file"),
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error":"Bug filing is blocked for this installation"}"#,
+                Err("Bug report submission failed: HTTP 403 Forbidden: Bug filing is blocked for this installation"),
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":"Try again in 30 seconds"}"#,
+                Err("Bug report submission failed: HTTP 429 Too Many Requests: Try again in 30 seconds"),
+            ),
+            (
                 StatusCode::BAD_GATEWAY,
                 "<html>proxy error</html>",
                 Err("Bug report submission failed: HTTP 502 Bad Gateway"),
@@ -287,10 +332,12 @@ mod tests {
                 || true,
                 async { Ok(Some("Thread".into())) },
                 &endpoint,
+                async { Ok(Some("installation-test-token".into())) },
             )
             .await;
             assert_eq!(result.as_deref().map_err(String::as_str), expected);
-            let (method, actual) = requests.try_recv().unwrap();
+            let (method, authorization, actual) = requests.try_recv().unwrap();
+            assert_eq!(authorization, "Bearer installation-test-token");
             assert_eq!(method, Method::POST);
             let mut expected_payload = payload("tool_bug");
             expected_payload["agentType"] = "Thread".into();
@@ -306,6 +353,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_server_receives_a_report_without_credentials() {
+        let (endpoint, mut requests, server) = fixture(axum::http::StatusCode::CREATED, "").await;
+        let result = submit_to(
+            &payload("tool_bug"),
+            || true,
+            async { Ok(None) },
+            &endpoint,
+            async { Ok(None) },
+        )
+        .await
+        .unwrap();
+        assert!(result.starts_with("Report submitted: "));
+        let (method, authorization, body) = requests.try_recv().unwrap();
+        assert_eq!(method, axum::http::Method::POST);
+        assert!(authorization.is_empty());
+        assert_eq!(body["category"], "tool_bug");
+        assert!(requests.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn enrollment_failure_stops_before_sending() {
+        let (endpoint, mut requests, server) = fixture(axum::http::StatusCode::CREATED, "").await;
+        let error = submit_to(
+            &payload("tool_bug"),
+            || true,
+            async { Ok(None) },
+            &endpoint,
+            async { Err("Installation challenge refused by API (429)".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Bug report was not sent"));
+        assert!(error.contains("429"));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn interrupted_connection_does_not_acknowledge_submission() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/report", listener.local_addr().unwrap());
@@ -318,6 +407,7 @@ mod tests {
             || true,
             async { Ok(None) },
             &endpoint,
+            async { Ok(Some("installation-test-token".into())) },
         )
         .await
         .unwrap_err();

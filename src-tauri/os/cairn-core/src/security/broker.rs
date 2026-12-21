@@ -2331,6 +2331,110 @@ pub mod store {
 
     pub struct BrokerAccountSecrets;
 
+    pub(crate) struct BrokerInstallationSecrets {
+        pub(crate) issuer: String,
+    }
+
+    impl BrokerInstallationSecrets {
+        fn locator(&self) -> Result<Locator, String> {
+            Locator::new(
+                cairn_secret_store::Family::Account,
+                cairn_secret_store::Scope::Workspace,
+                &self.issuer,
+                "anonymous-installation",
+            )
+            .map_err(|error| error.to_string())
+        }
+
+        fn source(&self, field: &str) -> CredentialSource {
+            CredentialSource::SecretSlot {
+                scope: "ws".into(),
+                name: format!("anonymous-installation:{}", self.issuer),
+                field: field.into(),
+            }
+        }
+    }
+
+    impl cairn_core_base::account::anon_device::InstallationSecrets for BrokerInstallationSecrets {
+        fn load(
+            &self,
+        ) -> Result<Option<cairn_core_base::account::anon_device::InstallationCredential>, String>
+        {
+            let Some(meta) = lookup(&self.locator()?).map_err(|error| error.to_string())? else {
+                return Ok(None);
+            };
+            let fields = ["seed", "device_id", "token", "expires_at"];
+            match resolve_fields(
+                &meta.slot_ref,
+                &fields,
+                None,
+                &|field| self.source(field),
+                "installation enrollment",
+            )
+            .map_err(|error| error.to_string())?
+            {
+                SlotFields::Resolved { values, .. } => {
+                    let field = |name| values.get(name).map(|secret| secret.expose().to_owned());
+                    Ok(Some(
+                        cairn_core_base::account::anon_device::InstallationCredential {
+                            seed: field("seed").ok_or("Missing sealed installation key")?,
+                            device_id: field("device_id"),
+                            token: field("token"),
+                            expires_at: field("expires_at")
+                                .and_then(|value| value.parse().ok())
+                                .unwrap_or(0),
+                        },
+                    ))
+                }
+                _ => Err("Installation secret changed during read; try again".into()),
+            }
+        }
+
+        fn save(
+            &self,
+            credential: &cairn_core_base::account::anon_device::InstallationCredential,
+        ) -> Result<(), String> {
+            use cairn_common::identity::PrincipalRef;
+            use cairn_secret_store::Via;
+            use zeroize::Zeroizing;
+
+            let mut value = SlotValue::single("seed", Zeroizing::new(credential.seed.clone()));
+            if let Some(id) = &credential.device_id {
+                value = value.with("device_id", Zeroizing::new(id.clone()));
+            }
+            if let Some(token) = &credential.token {
+                value = value.with("token", Zeroizing::new(token.clone())).with(
+                    "expires_at",
+                    Zeroizing::new(credential.expires_at.to_string()),
+                );
+            }
+            let writer = PrincipalRef::Machine {
+                device_id: cairn_models::accounts::crypto::get_machine_id(),
+            };
+            put_fields(
+                &|field| self.source(field),
+                SlotWrite {
+                    locator: self.locator()?,
+                    kind: SlotKind::Secret,
+                    label: "Anonymous installation credential".into(),
+                    provenance: Provenance {
+                        requester: None,
+                        supplier: None,
+                        supplier_appearance: None,
+                        writer,
+                        supplied_at: chrono::Utc::now().timestamp(),
+                        via: Via::Minted,
+                    },
+                    audience: Some(self.issuer.clone()),
+                    value,
+                },
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(())
+        }
+    }
+
     impl cairn_models::accounts::AccountSecrets for BrokerAccountSecrets {
         fn resolve(
             &self,

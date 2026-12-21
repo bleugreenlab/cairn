@@ -318,6 +318,7 @@ async fn restore_claimed(
             message: format!("{message}; whether the sealed store changed is unknown"),
             needs: None,
         })?;
+    orch.anon_device_manager.invalidate_installation_cache();
     settle_claim(orch, claim, attempt.is_ok()).await;
     match attempt {
         Ok(report) => {
@@ -463,6 +464,7 @@ async fn reset_claimed(
         claim.is_some(),
     )?;
     let orphan = blocking(move || secret_store::reset_after_key_loss(&store)).await?;
+    orch.anon_device_manager.invalidate_installation_cache();
     settle_claim(orch, claim, orphan.is_ok()).await;
     let orphan = orphan?;
     let kept = orphan

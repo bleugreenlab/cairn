@@ -41,7 +41,7 @@ regex = "1"
 chrono = "0.4"
 cairn-vcs = { path = "../cairn-vcs" }
 cairn-platform = { path = "../cairn-platform" }
-cairn-common = { path = "../cairn-common" }
+cairn-common = { path = "../cairn-common", features = ["pq-sig"] }
 serde_json = "1.0"
 cairn-db = { path = "../cairn-db" }
 

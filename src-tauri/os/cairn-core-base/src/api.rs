@@ -59,7 +59,7 @@ impl ApiConfig {
     }
 
     pub fn anon_device_url(&self) -> String {
-        format!("{}/tokens/device/anonymous", self.base_url)
+        format!("{}/tokens/device/anonymous", self.base_url())
     }
 
     pub fn org_token_url(&self) -> String {
@@ -67,7 +67,10 @@ impl ApiConfig {
     }
 
     pub fn bug_report_url(&self) -> String {
-        format!("{}/bugs/reports", self.base_url)
+        std::env::var("CAIRN_BUG_REPORT_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| format!("{}/bugs/reports", self.base_url()))
     }
 }
 

@@ -786,10 +786,14 @@ impl OrchestratorBuilder {
             self.boot_at,
             self.services.emitter.clone(),
         );
-        let anon_device_manager = Arc::new(AnonDeviceManager::new(
-            self.db.clone(),
-            self.api_config.clone(),
-        ));
+        let anon_device_manager = Arc::new(
+            AnonDeviceManager::new(self.db.clone(), self.api_config.clone())
+                .with_installation_secrets(Arc::new(
+                    crate::security::broker::store::BrokerInstallationSecrets {
+                        issuer: self.api_config.base_url().to_owned(),
+                    },
+                )),
+        );
         let fleet = Arc::new(crate::fleet::Fleet::with_residency_route_path(
             self.config_dir.join("build-slot-residency-routes.json"),
         ));
@@ -1982,8 +1986,7 @@ pub struct Orchestrator {
     /// Account manager: device code auth, single-account JWT lifecycle
     pub account_manager: Arc<AccountManager>,
 
-    /// Anonymous device manager: user-less JWT for the `/embed` gateway so
-    /// embedding works logged-out. Account JWT takes precedence when connected.
+    /// Account-free installation credentials for bug filing and logged-out embedding.
     pub anon_device_manager: Arc<AnonDeviceManager>,
 
     // === Unified notification ===
@@ -3648,7 +3651,7 @@ impl Orchestrator {
     /// Runs unconditionally, even when an account is connected: the account JWT
     /// takes precedence in `resolve_embed_token`, but keeping the anon token
     /// warm means embedding keeps working immediately on logout. The anon token
-    /// is `type: "device_anon"` and is only ever accepted by `/embed`.
+    /// is `type: "device_anon"`; verified installation tokens also authorize bug filing.
     pub fn start_anon_device(&self) {
         let orch = self.clone();
         let anon = self.anon_device_manager.clone();
@@ -6765,8 +6768,28 @@ mod tests {
     async fn embed_token_prefers_account_jwt() {
         let db = test_db().await;
         insert_account_jwt(&db, "account-jwt").await;
-        insert_anon_jwt(&db, "anon-jwt").await;
-        let (account, anon) = managers(db);
+        use cairn_core_base::account::anon_device::{InstallationCredential, InstallationSecrets};
+
+        struct BoundInstallation;
+        impl InstallationSecrets for BoundInstallation {
+            fn load(&self) -> Result<Option<InstallationCredential>, String> {
+                Ok(Some(InstallationCredential {
+                    seed: String::new(),
+                    device_id: Some("install_test".into()),
+                    token: Some("bound-jwt".into()),
+                    expires_at: chrono::Utc::now().timestamp() + 3600,
+                }))
+            }
+
+            fn save(&self, _: &InstallationCredential) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+
+        let (account, _) = managers(db.clone());
+        let anon = AnonDeviceManager::new(db, ApiConfig::default())
+            .with_installation_secrets(Arc::new(BoundInstallation));
+        assert_eq!(anon.get_anon_jwt().unwrap().as_deref(), Some("bound-jwt"));
         assert_eq!(
             resolve_embed_token(&account, &anon),
             Some("account-jwt".to_string())
