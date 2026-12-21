@@ -16,6 +16,253 @@ pub struct OverviewParams {
     pub table: Option<String>,
     pub offset: usize,
     pub limit: Option<usize>,
+    pub described: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub decl_type: String,
+    pub not_null: bool,
+    pub default: Option<String>,
+    pub key_position: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedColumn {
+    pub name: String,
+    pub decl_type: String,
+    pub key_position: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub from_table: String,
+    pub from_columns: Vec<String>,
+    pub to_table: String,
+    pub to_columns: Vec<String>,
+}
+
+impl ForeignKey {
+    pub fn outgoing(&self) -> String {
+        format!(
+            "({}) -> {}({})",
+            self.from_columns.join(", "),
+            self.to_table,
+            self.to_columns.join(", ")
+        )
+    }
+
+    pub fn incoming(&self) -> String {
+        format!(
+            "{}({}) -> ({})",
+            self.from_table,
+            self.from_columns.join(", "),
+            self.to_columns.join(", ")
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableProjection {
+    pub name: String,
+    pub columns: Vec<ProjectedColumn>,
+    pub references: Vec<ForeignKey>,
+    pub referenced_by: Vec<ForeignKey>,
+}
+
+pub(crate) async fn read_columns(
+    conn: &cairn_db::storage::TrackedConnection,
+    table: &str,
+) -> DbResult<Vec<ColumnInfo>> {
+    let mut rows = conn
+        .query(
+            format!("PRAGMA table_info({})", quote_identifier(table)),
+            (),
+        )
+        .await?;
+    let mut columns = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let position = row.get::<i64>(5)?;
+        columns.push(ColumnInfo {
+            name: row.get::<String>(1)?,
+            decl_type: row.get::<Option<String>>(2)?.unwrap_or_default(),
+            not_null: row.get::<i64>(3)? != 0,
+            default: row.get::<Option<String>>(4)?,
+            key_position: u32::try_from(position)
+                .ok()
+                .filter(|position| *position > 0),
+        });
+    }
+    Ok(columns)
+}
+
+async fn read_references(
+    conn: &cairn_db::storage::TrackedConnection,
+    table: &str,
+) -> DbResult<Vec<(i64, i64, String, String, Option<String>)>> {
+    let mut rows = conn
+        .query(
+            format!("PRAGMA foreign_key_list({})", quote_identifier(table)),
+            (),
+        )
+        .await?;
+    let mut references = Vec::new();
+    while let Some(row) = rows.next().await? {
+        references.push((
+            row.get::<i64>(0)?,
+            row.get::<i64>(1)?,
+            row.get::<String>(2)?,
+            row.get::<String>(3)?,
+            row.get::<Option<String>>(4)?,
+        ));
+    }
+    Ok(references)
+}
+
+fn key_columns(columns: &[ProjectedColumn]) -> Vec<String> {
+    let mut keyed: Vec<&ProjectedColumn> = columns
+        .iter()
+        .filter(|column| column.key_position.is_some())
+        .collect();
+    keyed.sort_by_key(|column| column.key_position);
+    keyed
+        .into_iter()
+        .map(|column| column.name.clone())
+        .collect()
+}
+
+pub async fn schema_projection(db: &LocalDb) -> DbResult<Vec<TableProjection>> {
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut names = Vec::new();
+            {
+                let mut rows = conn
+                    .query(
+                        format!(
+                            "SELECT name FROM sqlite_schema WHERE {CATALOG_TABLE_PREDICATE} \
+                             ORDER BY name"
+                        ),
+                        (),
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    names.push(row.get::<String>(0)?);
+                }
+            }
+            let mut tables = Vec::with_capacity(names.len());
+            let mut declared = Vec::with_capacity(names.len());
+            for name in names {
+                let columns: Vec<ProjectedColumn> = read_columns(conn, &name)
+                    .await?
+                    .into_iter()
+                    .map(|column| ProjectedColumn {
+                        name: column.name,
+                        decl_type: column.decl_type,
+                        key_position: column.key_position,
+                    })
+                    .collect();
+                declared.push(read_references(conn, &name).await?);
+                tables.push(TableProjection {
+                    name,
+                    columns,
+                    references: Vec::new(),
+                    referenced_by: Vec::new(),
+                });
+            }
+            let keys: std::collections::HashMap<String, Vec<String>> = tables
+                .iter()
+                .map(|table| (table.name.clone(), key_columns(&table.columns)))
+                .collect();
+            let mut edges = Vec::new();
+            for (table, mut rows) in tables.iter().zip(declared) {
+                rows.sort_by_key(|(id, seq, ..)| (*id, *seq));
+                let mut grouped: Vec<(i64, ForeignKey, bool)> = Vec::new();
+                for (id, _, parent, from, to) in rows {
+                    if grouped.last().is_none_or(|(last, ..)| *last != id) {
+                        grouped.push((
+                            id,
+                            ForeignKey {
+                                from_table: table.name.clone(),
+                                from_columns: Vec::new(),
+                                to_table: parent,
+                                to_columns: Vec::new(),
+                            },
+                            false,
+                        ));
+                    }
+                    let (_, key, implicit) = grouped.last_mut().expect("pushed above");
+                    key.from_columns.push(from);
+                    match to {
+                        Some(to) => key.to_columns.push(to),
+                        None => *implicit = true,
+                    }
+                }
+                edges.extend(grouped.into_iter().map(|(_, mut key, implicit)| {
+                    if implicit {
+                        key.to_columns = keys.get(&key.to_table).cloned().unwrap_or_default();
+                    }
+                    key
+                }));
+            }
+            for edge in edges {
+                if let Some(parent) = tables.iter_mut().find(|table| table.name == edge.to_table) {
+                    parent.referenced_by.push(edge.clone());
+                }
+                if let Some(child) = tables
+                    .iter_mut()
+                    .find(|table| table.name == edge.from_table)
+                {
+                    child.references.push(edge);
+                }
+            }
+            Ok(tables)
+        })
+    })
+    .await
+}
+
+fn catalog_lines(table: &str, columns: &[String], detail: bool) -> Vec<String> {
+    let Some((_, entry)) = crate::search::catalog::entry(table) else {
+        return vec!["  (no catalog sentence for this table in this build)".to_string()];
+    };
+    let mut lines = vec![format!("  {}", entry.about)];
+    let units: Vec<String> = columns
+        .iter()
+        .filter_map(|column| {
+            entry
+                .unit_of(column)
+                .map(|unit| format!("{column} {}", unit.label()))
+        })
+        .collect();
+    if !units.is_empty() {
+        lines.push(format!("  times: {}", units.join(", ")));
+    }
+    if detail {
+        if let Some(rows) = entry.rows {
+            lines.push(format!("  rows read best at {rows}"));
+        }
+    }
+    lines
+}
+
+fn catalog_fields(table: &str, columns: &[String]) -> serde_json::Value {
+    let Some((_, entry)) = crate::search::catalog::entry(table) else {
+        return serde_json::json!({});
+    };
+    let units: serde_json::Map<String, serde_json::Value> = columns
+        .iter()
+        .filter_map(|column| {
+            entry
+                .unit_of(column)
+                .map(|unit| (column.clone(), serde_json::json!(unit.label())))
+        })
+        .collect();
+    let mut fields = serde_json::json!({"about": entry.about, "timeUnits": units});
+    if let Some(rows) = entry.rows {
+        fields["rowsAt"] = serde_json::json!(rows);
+    }
+    fields
 }
 
 impl OverviewParams {
@@ -98,11 +345,23 @@ pub async fn render_overview(db: &LocalDb, params: &OverviewParams) -> DbResult<
         let counted = census
             .as_ref()
             .and_then(|c| c.rows.get(table).map(|rows| (*rows, c.taken_at)));
-        rendered.extend(describe_table(db, table.clone(), indexes, detail, counted).await?);
+        rendered.extend(
+            describe_table(
+                db,
+                table.clone(),
+                indexes,
+                detail,
+                counted,
+                params.described,
+            )
+            .await?,
+        );
     }
     if let Some(table) = &params.table {
         if selected.is_empty() {
             rendered.push(format!("Table '{table}' not found"));
+        } else if params.described {
+            rendered.extend(relation_lines(db, table).await?);
         }
     }
     Ok(SchemaOverview {
@@ -114,6 +373,34 @@ pub async fn render_overview(db: &LocalDb, params: &OverviewParams) -> DbResult<
         total_tables: if detail { selected.len() } else { total_tables },
         shown_tables: selected.len(),
     })
+}
+
+async fn relation_lines(db: &LocalDb, table: &str) -> DbResult<Vec<String>> {
+    let Some(projection) = schema_projection(db)
+        .await?
+        .into_iter()
+        .find(|projection| projection.name == table)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut lines = Vec::new();
+    if !projection.references.is_empty() {
+        let edges: Vec<String> = projection
+            .references
+            .iter()
+            .map(ForeignKey::outgoing)
+            .collect();
+        lines.push(format!("  references: {}", edges.join("; ")));
+    }
+    if !projection.referenced_by.is_empty() {
+        let edges: Vec<String> = projection
+            .referenced_by
+            .iter()
+            .map(ForeignKey::incoming)
+            .collect();
+        lines.push(format!("  referenced by: {}", edges.join("; ")));
+    }
+    Ok(lines)
 }
 
 type IndexEntry = (String, Option<String>);
@@ -185,39 +472,30 @@ async fn describe_table(
     indexes: Vec<IndexEntry>,
     detail: bool,
     counted: Option<(i64, i64)>,
+    described: bool,
 ) -> DbResult<Vec<String>> {
     db.read(move |conn| {
         Box::pin(async move {
             let quoted = quote_identifier(&table);
             let mut names = Vec::new();
             let mut columns = Vec::new();
-            {
-                let mut column_rows = conn
-                    .query(&format!("PRAGMA table_info({quoted})"), ())
-                    .await?;
-                while let Some(row) = column_rows.next().await? {
-                    let name = row.get::<String>(1)?;
-                    let kind = row.get::<String>(2)?;
-                    let not_null = row.get::<i64>(3)? != 0;
-                    let default = row.get::<Option<String>>(4)?;
-                    let primary_key = row.get::<i64>(5)? != 0;
-                    let mut column = if kind.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{name} {kind}")
-                    };
-                    if primary_key {
-                        column.push_str(" pk");
-                    }
-                    if not_null {
-                        column.push_str(" not null");
-                    }
-                    if let Some(default) = default {
-                        column.push_str(&format!(" default {default}"));
-                    }
-                    names.push(name);
-                    columns.push(column);
+            for info in read_columns(conn, &table).await? {
+                let mut column = if info.decl_type.is_empty() {
+                    info.name.clone()
+                } else {
+                    format!("{} {}", info.name, info.decl_type)
+                };
+                if info.key_position.is_some() {
+                    column.push_str(" pk");
                 }
+                if info.not_null {
+                    column.push_str(" not null");
+                }
+                if let Some(default) = info.default {
+                    column.push_str(&format!(" default {default}"));
+                }
+                names.push(info.name);
+                columns.push(column);
             }
             let omitted = columns.len().saturating_sub(OVERVIEW_MAX_COLUMNS);
             if !detail && omitted > 0 {
@@ -242,6 +520,9 @@ async fn describe_table(
                 ""
             };
             let mut lines = vec![format!("{table}({}){size}{owner}", columns.join(", "))];
+            if described {
+                lines.extend(catalog_lines(&table, &names, detail));
+            }
 
             if detail {
                 for (name, sql) in indexes {
@@ -274,8 +555,39 @@ pub async fn overview_document(
     let mut tables = Vec::with_capacity(selected.len());
     for table in &selected {
         let indexes = catalog.indexes.remove(table).unwrap_or_default();
-        if let Some(entry) = table_document(db, table.clone(), indexes, detail, writable).await? {
+        if let Some(entry) = table_document(
+            db,
+            table.clone(),
+            indexes,
+            detail,
+            writable,
+            params.described,
+        )
+        .await?
+        {
             tables.push(entry);
+        }
+    }
+    if let Some(table) = params.table.as_ref().filter(|_| params.described) {
+        let projection = schema_projection(db)
+            .await?
+            .into_iter()
+            .find(|projection| projection.name == *table);
+        if let (Some(projection), Some(entry)) = (projection, tables.first_mut()) {
+            let edges = |keys: &[ForeignKey]| -> Vec<serde_json::Value> {
+                keys.iter()
+                    .map(|key| {
+                        serde_json::json!({
+                            "fromTable": key.from_table,
+                            "fromColumns": key.from_columns,
+                            "toTable": key.to_table,
+                            "toColumns": key.to_columns,
+                        })
+                    })
+                    .collect()
+            };
+            entry["references"] = edges(&projection.references).into();
+            entry["referencedBy"] = edges(&projection.referenced_by).into();
         }
     }
     let shown_tables = tables.len();
@@ -301,6 +613,7 @@ async fn table_document(
     indexes: Vec<IndexEntry>,
     detail: bool,
     count: bool,
+    described: bool,
 ) -> DbResult<Option<serde_json::Value>> {
     use crate::resource_support::sql_rows::TableShape;
     use serde_json::{json, Value};
@@ -332,6 +645,18 @@ async fn table_document(
             });
             if is_cairn_owned(&table) {
                 entry["cairnOwned"] = json!(true);
+            }
+            if described {
+                let names: Vec<String> = shape
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect();
+                if let Value::Object(fields) = catalog_fields(&table, &names) {
+                    for (key, value) in fields {
+                        entry[key] = value;
+                    }
+                }
             }
             if count {
                 let sql = format!("SELECT count(*) FROM {}", quote_identifier(&table));
@@ -518,6 +843,7 @@ mod tests {
                 table: Some("wide".into()),
                 offset: 0,
                 limit: Some(1),
+                described: false,
             },
         )
         .await
@@ -530,6 +856,7 @@ mod tests {
             table: Some(table.to_string()),
             offset: 0,
             limit: Some(1),
+            described: false,
         }
     }
 
@@ -582,6 +909,7 @@ mod tests {
                 table: None,
                 offset: 0,
                 limit: Some(OVERVIEW_DEFAULT_TABLES),
+                described: false,
             },
         )
         .await
@@ -694,6 +1022,7 @@ mod tests {
             table: table.map(str::to_string),
             offset: 0,
             limit: Some(OVERVIEW_DEFAULT_TABLES),
+            described: false,
         };
         let root = "cairn://p/cairn/t/db";
 
@@ -786,6 +1115,7 @@ mod tests {
                 table: None,
                 offset: 0,
                 limit: Some(OVERVIEW_DEFAULT_TABLES),
+                described: false,
             },
         )
         .await
@@ -808,6 +1138,7 @@ mod tests {
                     table: None,
                     offset,
                     limit: Some(1),
+                    described: false,
                 },
             )
             .await
@@ -826,6 +1157,7 @@ mod tests {
                     table: Some(table.to_string()),
                     offset: 0,
                     limit: Some(1),
+                    described: false,
                 },
             )
             .await

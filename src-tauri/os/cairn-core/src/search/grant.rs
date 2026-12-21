@@ -7,6 +7,8 @@ pub(crate) const THREAD_ROWS_REFUSAL: &str = "Refused: this client's read grant 
 
 pub(crate) const FILE_KIND: &str = "file";
 
+pub(crate) const DB_TABLE_KIND: &str = "db_table";
+
 pub(crate) const NO_FILES: &str =
     "No file hits: a file: address names a file of the reading run's \
      own project, and this caller has no run project.";
@@ -281,7 +283,7 @@ impl SearchGrant {
 pub(crate) fn for_caller(request: &McpCallbackRequest) -> SearchGrant {
     if request.api_client().is_some() {
         SearchGrant {
-            excluded_kinds: vec![THREAD_ROW_KIND],
+            excluded_kinds: vec![THREAD_ROW_KIND, DB_TABLE_KIND],
             files: None,
             run_project: None,
         }

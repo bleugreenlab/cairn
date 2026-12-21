@@ -3,6 +3,7 @@ mod base_advance_dismissal;
 mod check_requests;
 mod codex_runtime;
 mod db_browser;
+mod db_tables;
 mod delegation_return_followup;
 mod delegation_spawn;
 mod delegation_task_stop;

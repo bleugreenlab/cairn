@@ -177,6 +177,7 @@ fn build_uri(
         },
         SearchContentType::Tenet | SearchContentType::ThreadRow => build_project_uri(project_key),
         SearchContentType::Help => "cairn://help".to_string(),
+        SearchContentType::DbTable => "cairn://db".to_string(),
         SearchContentType::File
         | SearchContentType::Skill
         | SearchContentType::Agent

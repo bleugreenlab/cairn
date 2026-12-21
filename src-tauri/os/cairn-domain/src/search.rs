@@ -24,10 +24,12 @@ pub enum SearchContentType {
     Workflow,
     Response,
     Route,
+    #[serde(rename = "db_table")]
+    DbTable,
 }
 
 impl SearchContentType {
-    pub const ALL: [SearchContentType; 17] = [
+    pub const ALL: [SearchContentType; 18] = [
         SearchContentType::Issue,
         SearchContentType::Comment,
         SearchContentType::Artifact,
@@ -45,6 +47,7 @@ impl SearchContentType {
         SearchContentType::Workflow,
         SearchContentType::Response,
         SearchContentType::Route,
+        SearchContentType::DbTable,
     ];
 
     pub const LIBRARY: [SearchContentType; 6] = [
@@ -61,7 +64,10 @@ impl SearchContentType {
     }
 
     pub fn is_external(&self) -> bool {
-        matches!(self, SearchContentType::Help | SearchContentType::File) || self.is_library()
+        matches!(
+            self,
+            SearchContentType::Help | SearchContentType::File | SearchContentType::DbTable
+        ) || self.is_library()
     }
 
     pub fn public_kind(&self) -> &'static str {
@@ -82,6 +88,7 @@ impl SearchContentType {
             SearchContentType::Workflow => "workflow",
             SearchContentType::Response => "response",
             SearchContentType::Route => "route",
+            SearchContentType::DbTable => "db_table",
         }
     }
 
@@ -113,6 +120,7 @@ impl std::fmt::Display for SearchContentType {
             SearchContentType::Workflow => write!(f, "workflow"),
             SearchContentType::Response => write!(f, "response"),
             SearchContentType::Route => write!(f, "route"),
+            SearchContentType::DbTable => write!(f, "db_table"),
         }
     }
 }
@@ -139,6 +147,7 @@ impl std::str::FromStr for SearchContentType {
             "workflow" => Ok(SearchContentType::Workflow),
             "response" => Ok(SearchContentType::Response),
             "route" => Ok(SearchContentType::Route),
+            "db_table" => Ok(SearchContentType::DbTable),
             _ => Err(format!("Unknown content type: {}", s)),
         }
     }
@@ -329,6 +338,8 @@ pub struct SearchFilters {
     pub file_project: Option<String>,
     #[serde(default)]
     pub library_project: Option<String>,
+    #[serde(default)]
+    pub tables_beside_scope: bool,
     pub limit: Option<usize>,
 }
 

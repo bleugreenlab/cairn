@@ -4,7 +4,10 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::reads::SearchTiming;
-use super::resource::{fuse, lexical, owners_first, semantic_places, Fusion, Names, Place};
+use super::resource::{
+    fuse, lexical, lexical_as_scored, owners_first, semantic_places, yield_tables, Fusion, Names,
+    Place,
+};
 use super::{candidate_limit, semantic_applies};
 use crate::embeddings::embedder::VectorKey;
 use crate::embeddings::turn_index::{self, TurnIndex};
@@ -28,6 +31,8 @@ const KEPT_SHARE: f64 = 0.01;
 const BACKGROUND: usize = 20_000;
 
 const TOP3_FLOOR: usize = 27;
+
+const TABLE_TOP5_FLOOR: usize = 20;
 
 const CHAT_SLACK_SECS: i64 = 300;
 
@@ -1111,10 +1116,13 @@ async fn live_ranking_report() {
 }
 
 async fn fixture_index() -> (tempfile::TempDir, SearchIndex, Names) {
-    fixture_index_with(false).await
+    fixture_index_with(false, false).await
 }
 
-async fn fixture_index_with(outside: bool) -> (tempfile::TempDir, SearchIndex, Names) {
+async fn fixture_index_with(
+    outside: bool,
+    tables: bool,
+) -> (tempfile::TempDir, SearchIndex, Names) {
     let corpus: Corpus = serde_json::from_str(&data("corpus.json")).expect("corpus.json parses");
     let dir = tempfile::tempdir().expect("tempdir");
     let index = SearchIndex::open_or_create(dir.path().join("index")).expect("index opens");
@@ -1134,6 +1142,9 @@ async fn fixture_index_with(outside: bool) -> (tempfile::TempDir, SearchIndex, N
         .collect();
     if outside {
         documents.extend(outside_documents(&names));
+    }
+    if tables {
+        documents.extend(table_documents().await);
     }
     index
         .load_fixture(documents, BACKGROUND, &background_body)
@@ -1158,9 +1169,12 @@ async fn the_evaluation_set_keeps_its_top_three_accuracy() {
 
 #[tokio::test]
 async fn the_record_list_keeps_its_floor_beside_documents_outside_the_database() {
-    let (_dir, index, names) = fixture_index_with(true).await;
+    let (_dir, index, names) = fixture_index_with(true, true).await;
     let ranks = rank_all(&index, &names, &eval_set()).await;
-    println!("{}", report_row("fixture with files and help", &ranks));
+    println!(
+        "{}",
+        report_row("fixture with files, help and tables", &ranks)
+    );
     let accuracy = accuracy(&ranks);
     assert!(
         accuracy.top3 >= TOP3_FLOOR,
@@ -1168,6 +1182,197 @@ async fn the_record_list_keeps_its_floor_beside_documents_outside_the_database()
         accuracy.top3,
         accuracy.queries
     );
+
+    let mut found = 0;
+    for question in table_questions() {
+        let places = outside_places(&index, &names, &question.query, &["db_table"]).await;
+        found += usize::from(table_rank(&places, &question.table).is_some_and(|rank| rank <= 5));
+    }
+    assert!(
+        found >= TABLE_TOP5_FLOOR,
+        "{found} table questions answered in the top 5 (floor {TABLE_TOP5_FLOOR})"
+    );
+}
+
+#[derive(Deserialize)]
+struct TableQuestion {
+    query: String,
+    table: String,
+}
+
+fn table_questions() -> Vec<TableQuestion> {
+    serde_json::from_str(&data("tables.json")).expect("tables.json parses")
+}
+
+async fn table_documents() -> Vec<(SearchDocumentMeta, String)> {
+    let db = cairn_core_base::storage::migrated_test_db("search-eval-tables.db").await;
+    super::sources::db_tables::documents(&db)
+        .await
+        .expect("table documents")
+        .into_iter()
+        .map(|document| {
+            let meta = SearchDocumentMeta {
+                key: format!("db_table::{}", document.key),
+                kind: "db_table".to_string(),
+                project_id: String::new(),
+                issue: None,
+                thread_id: None,
+                job_id: None,
+                node: None,
+                turn: None,
+                role: String::new(),
+                title: document.title,
+                uri_base: "absolute".to_string(),
+                uri_tail: format!("cairn://db?table={}", document.key),
+                authored_uri_tail: None,
+                created_at: 0,
+                parties: Vec::new(),
+            };
+            (meta, document.body)
+        })
+        .collect()
+}
+
+async fn outside_places(
+    index: &SearchIndex,
+    names: &Names,
+    query: &str,
+    kinds: &[&str],
+) -> Vec<Place> {
+    let cairn = names
+        .projects
+        .iter()
+        .find(|(_, key)| key.as_str() == "cairn")
+        .map(|(id, _)| id.clone());
+    let filters = SearchFilters {
+        content_types: Some(kinds.iter().map(|kind| kind.to_string()).collect()),
+        file_project: cairn,
+        limit: Some(PAGE + 5),
+        ..Default::default()
+    };
+    lexical_as_scored(index, names, query, filters, &project_ids(names, "cairn"))
+        .await
+        .expect("outside search")
+        .into_parts()
+        .0
+}
+
+fn table_rank(places: &[Place], table: &str) -> Option<usize> {
+    let uri = format!("cairn://db?table={table}");
+    places
+        .iter()
+        .position(|place| place.uri() == uri)
+        .map(|position| position + 1)
+}
+
+const OUTSIDE: [&str; 3] = ["help", "file", "db_table"];
+
+#[tokio::test]
+#[ignore = "a report over two whole fixture indexes, read by hand when table ranking changes"]
+async fn table_ranking_report() {
+    let (_base_dir, base, names) = fixture_index_with(true, false).await;
+    let (_dir, index, _) = fixture_index_with(true, true).await;
+    let questions = table_questions();
+    let tokens =
+        |text: &str| -> HashSet<String> { index.analyze(text).unwrap().into_iter().collect() };
+    let disjoint = questions
+        .iter()
+        .filter(|question| tokens(&question.query).is_disjoint(&tokens(&question.table)))
+        .count();
+    println!(
+        "{} questions, {disjoint} sharing no token with the table name",
+        questions.len()
+    );
+    let mut only = Vec::new();
+    let mut mixed: Vec<Vec<Option<usize>>> = vec![Vec::new(); 5];
+    for question in &questions {
+        let places = outside_places(&index, &names, &question.query, &["db_table"]).await;
+        let alone = table_rank(&places, &question.table);
+        only.push(alone);
+        let mut row = Vec::new();
+        for (by, ranks) in mixed.iter_mut().enumerate() {
+            let places = outside_places(&index, &names, &question.query, &OUTSIDE).await;
+            let rank = table_rank(&yield_tables(places, by), &question.table);
+            ranks.push(rank);
+            row.push(rank_label(rank));
+        }
+        println!(
+            "{}\t{}\t{}\t{}",
+            rank_label(alone),
+            row.join("\t"),
+            question.table,
+            question.query
+        );
+    }
+    let within = |ranks: &[Option<usize>], k: usize| {
+        ranks
+            .iter()
+            .filter(|rank| rank.is_some_and(|rank| rank <= k))
+            .count()
+    };
+    println!(
+        "kind=db_table: top 5 {} top 20 {}",
+        within(&only, 5),
+        within(&only, PAGE)
+    );
+    for (by, ranks) in mixed.iter().enumerate() {
+        println!(
+            "yield {by}: top 5 {} top 20 {}",
+            within(ranks, 5),
+            within(ranks, PAGE)
+        );
+    }
+    for (name, set) in [("queries.json", eval_set()), ("needed.json", needed_set())] {
+        let mut changed = 0;
+        let mut record_slots = 0;
+        let mut record_tables = 0;
+        let mut slots = [0usize; 2];
+        let mut table_hits = vec![[0usize; 2]; 5];
+        let mut worst = [0usize; 5];
+        for query in &set {
+            let ids = project_ids(&names, &query.scope);
+            let before = lexical(&base, &names, &query.query, filters(query), &ids)
+                .await
+                .unwrap();
+            let after = lexical(&index, &names, &query.query, filters(query), &ids)
+                .await
+                .unwrap();
+            let uris: Vec<&str> = after.uris().take(PAGE).collect();
+            changed += usize::from(before.uris().take(PAGE).collect::<Vec<_>>() != uris);
+            record_slots += uris.len();
+            record_tables += uris
+                .iter()
+                .filter(|uri| uri.starts_with("cairn://db?table="))
+                .count();
+            for by in 0..5 {
+                let places = yield_tables(
+                    outside_places(&index, &names, &query.query, &OUTSIDE).await,
+                    by,
+                );
+                for (at, depth) in [5, PAGE].into_iter().enumerate() {
+                    let page = &places[..depth.min(places.len())];
+                    let tables = page
+                        .iter()
+                        .filter(|place| place.kind() == "db_table")
+                        .count();
+                    if by == 0 {
+                        slots[at] += page.len();
+                    }
+                    table_hits[by][at] += tables;
+                    if at == 0 {
+                        worst[by] = worst[by].max(tables);
+                    }
+                }
+            }
+        }
+        println!("{name}: {} queries, record lists changed {changed}, tables {record_tables}/{record_slots}", set.len());
+        for (by, hits) in table_hits.iter().enumerate() {
+            println!(
+                "{name} yield {by}: section top 5 {}/{} (most in one query {}), outside top 20 {}/{}",
+                hits[0], slots[0], worst[by], hits[1], slots[1]
+            );
+        }
+    }
 }
 
 async fn specimen_index(

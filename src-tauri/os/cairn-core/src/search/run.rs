@@ -61,6 +61,7 @@ pub(super) fn record_web(
             query: String::new(),
             filters: String::new(),
             results,
+            section: Vec::new(),
             timing,
         },
     );

@@ -21,7 +21,7 @@ The subsystem has these homes:
 | The search resource | `src-tauri/os/cairn-core/src/search/resource.rs` | Scopes, filters, the ranked `q=` rendering |
 | Search SQL | `src-tauri/os/cairn-core/src/search/sql.rs` | The `sql=` planner, views, `hits()`, lazy hydration |
 | Grant | `src-tauri/os/cairn-core/src/search/grant.rs` | Which kinds a caller's reads may see |
-| Coverage catalog | `src-tauri/os/cairn-core/src/search/catalog.rs` | Every table classified as indexed, later or never, held to the schema, the triggers and this document |
+| Coverage catalog | `src-tauri/os/cairn-core/src/search/catalog.rs` | Every table described in a sentence and classified as indexed, later or never, held to the schema, the triggers and this document |
 | Backfills | `src-tauri/os/cairn-db/src/storage/search_index/backfill.rs` | Resumable re-queueing of rows indexed before a document's shape changed |
 
 The app navigation overlay consumes `search_content` for conversation matches;
@@ -72,7 +72,9 @@ what it does not cover is a decision, recorded here and in the catalog
 registry (`search/catalog.rs`). The registry classifies every table of the
 application database, and its tests fail when a table is added without a
 classification, when a table gains `search_*` triggers without being marked
-indexed, or when a class below loses its row in this document.
+indexed, or when a class below loses its row in this document. The
+classification is about a table's rows. The same entry describes the table
+itself, which is searchable whatever its rows' class (see "Database tables").
 
 ### Everything an agent can read
 
@@ -102,6 +104,43 @@ Indexed content, by public kind:
 | Project files | `file`, `file:PATH?branch=main` | Each project's default-branch tree, read from its object store at a commit: the files `read` shows (no symlinks, nothing git ignores), less any path under a read refusal or a sandbox deny entry, less binaries (a NUL byte in the first 8 KiB, or not UTF-8), less data and generated files (lockfiles, minified bundles, source maps, test snapshots, JSON/JSONL/CSV/TSV over 64 KiB, anything over 1 MiB) and whatever the project's own `.cairn/searchignore` (gitignore syntax, read from the indexed commit) lists. At most the first 512 KiB of a file; a cut file's title says so. The title is the path, so `in=title` finds a file by name. Found only by a caller whose run is in that project. |
 | Library definitions | `skill`, `agent`, `recipe`, `workflow`, `response`, `route`; `cairn://skills/ID` and the like | The definitions in force in each scope (every project, and the workspace as the empty scope): rows `LibraryRoots::list` marks Active, so an untrusted project layer, a shadowed definition, a pack collision and an item a pack offers but nobody installed never enter. The body is the definition file (`SKILL.md`, the agent, recipe, response or route file, a workflow's `workflow.yaml`), capped like a file. A search finds one scope's definitions: the project it names, else the caller's run project, else (for a caller with no run) the workspace's. A project's hit addresses `cairn://p/KEY/skills/ID` (and the like), which opens that project's definition whoever reads it; a workspace hit keeps the bare `cairn://skills/ID`, which means the workspace's for the run-less caller it is shown to. A project skill can be both a `file` hit (the default branch's text) and a `skill` hit (the text in force). |
 | Help pages | `help`, `cairn://help?kind=SLUG` and `cairn://help` | One page per resource kind, generated from its contract: name, address, description, its own read keys, its mutations and their keys, its related links. The read filters every affordance repeats (grep, context, paging, output mode) are on the general page only, with the read catalog and mutation reference, so a search for them does not return a page per kind. Workspace-scoped, so every caller finds them. |
+| Database tables | `db_table`, `cairn://db?table=NAME` | One document per table of the application database: its schema and its catalog sentence, never a row. Workspace-scoped; a caller that may not read `cairn://db` finds none. |
+
+### Database tables
+
+An agent looking for the table that holds something rarely knows its name, so
+each table is a document found by what its rows are. The title is the name and
+the catalog's sentence. The body adds the address of the resource that renders
+the rows, where one exists (`cairn://p/PROJECT/N` for `issues`), whether the
+rows belong to a project (the rule project export and deletion are audited
+against, `cairn_core_base::projects::ownership`), each column with its type,
+key position and time unit, and the foreign keys in both directions.
+
+Only the sentence, the time units and the row address are authored. They live
+on the table's one `SEARCH_CATALOG` entry, and a test fails when a table has no
+sentence, when a time column whose name does not state its unit has none, or
+when a unit names a column that is gone. That test knows a time column by its
+name (`catalog::is_ambiguous_time`), so one with an unusual name, such as
+`retry_not_before`, is given its unit by hand. A column whose rows disagree says so
+(`TimeUnit::Mixed`), and one nothing writes says that (`Unwritten`). Everything
+else is read from the schema by `sql_schema::schema_projection`, whose types
+name each field it takes, so rows, counts, defaults and DDL have no way in. A
+table of credentials is therefore as findable as any other, while its rows stay
+as protected as before. `cairn://db` prints the same sentence and units.
+
+Three things are deliberately not table documents:
+
+- **A thread's own tables** (`cairn:~/db`) are made by agents at run time, so no
+  migration could hold them to a sentence. Their schema reads at
+  `cairn:~/db`, and their rows are indexed as `thread_row`. The `thread_obj_`
+  runtime family in the application database is left out for the same reason.
+- **The search views** (`documents`, `thread_rows`) are the vocabulary of
+  `sql=`, not stored tables, and are described where they are used.
+- **Indexes and views** answer no question about where something is recorded.
+  A table's indexes are listed at `cairn://db?table=NAME`.
+
+Engine tables and the migration ledger are outside the boundary the
+`cairn://db` overview draws, and so outside this one.
 
 ### Sources outside the database
 
@@ -144,8 +183,8 @@ once per index generation and shared by every search until the next
 commit.
 
 A ranked read shows the records as its list, as before, and the outside
-kinds after it under their own heading (`Also in files, help and the
-library (5 of 41)`), with their own ranks and a `kind=` that searches only
+kinds after it under their own heading (`Also in files, help, the library
+and database tables (5 of 41)`), with their own ranks and a `kind=` that searches only
 them. The section shows on the first page and holds five hits; that length
 is not yet fitted to cases whose answer is a file, help page or definition.
 Naming only outside kinds makes them the list, with no section; naming
@@ -153,9 +192,17 @@ both puts the records in the list and the named outside kinds in the
 section. The SQL `hits()` follows the same rule: it ranks records unless
 its filters name only outside kinds.
 
-Transport registers help when it initializes the index; the background drain
-sweeps it about once a minute. Its workspace marker hashes
-the generated pages; the sweep queues a resync before recording a changed
+Table documents are short, which BM25 rewards, so in a list that mixes them
+with other outside kinds each one yields a single place (`TABLE_YIELD`). The
+rings already keep tables out of the record list; the yield only settles the
+section. A search for tables alone keeps the scored order. One place is the
+smallest demotion: each further place lost answers to table questions faster
+than it freed slots.
+
+Transport registers help and database tables when it initializes the index; the
+background drain sweeps both about once a minute. Each has a workspace marker
+hashing its generated documents, so a migration or an edited sentence changes
+it; the sweep queues a resync before recording a changed
 marker in `search_source_cursors`. The orchestrator registers library
 definitions and project files after startup reconciliation of default-branch
 advances. Their refreshes compare and move each scope's marker in the same
@@ -281,16 +328,16 @@ Search is one resource at three scopes, all served by one reader:
 | Address | Scope |
 |---|---|
 | `cairn://p/PROJECT/search` (`cairn:@/search`) | One project's corpus, plus workspace posts |
-| `cairn://p/PROJECT/N/E/NODE/search` (`cairn:~/search`) | A home: from a thread, the thread's own chat, its database rows and every document of the issues beneath it; from an issue node or task, that issue's history |
-| `cairn://search` | Every project; `project=KEY` narrows to one |
+| `cairn://p/PROJECT/N/E/NODE/search` (`cairn:~/search`) | A home: from a thread, the thread's own chat, its database rows and every document of the issues beneath it; from an issue node or task, that issue's history. Database tables are found from any home |
+| `cairn://search` | Every project; `project=KEY` narrows to one, with the same corpus as that project's own search |
 
 The corpus is issues, comments, artifacts, messages, chat turns (one document
-per indexed transcript event), posts, tenets, thread-database rows and help
-pages (see "What search covers"). The `kind` vocabulary is those names in the
+per indexed transcript event), posts, tenets, thread-database rows, help
+pages and database tables (see "What search covers"). The `kind` vocabulary is those names in the
 order of `SearchContentType`, from which the resource derives both the
 accepted values and the `kind` help: `issue`, `comment`, `artifact`,
 `chat_turn`, `message`, `post`, `tenet`, `thread_row`, `help`, `file`,
-`skill`, `agent`, `recipe`, `workflow`, `response`, `route`.
+`skill`, `agent`, `recipe`, `workflow`, `response`, `route`, `db_table`.
 
 A scope is a set of documents, not of rows: a message counts as inside a
 thread or issue scope when its own thread or issue is in scope, or when one of
@@ -394,8 +441,8 @@ The 5 s statement execution bound still applies to both audiences.
 
 Search returns only what a plain read would. Reads are workspace-open, so a
 workspace search shows every project. An enrolled API client's read grant
-covers rendered resources, not storage. Search excludes `thread_row` hits
-for those clients and refuses SQL that names `thread_rows` or `row`. Local
+covers rendered resources, not storage. Search excludes `thread_row` and
+`db_table` hits for those clients and refuses SQL that names `thread_rows` or `row`. Local
 callers using installation credentials, including relayed processes without a
 run, can search thread rows because those credentials allow direct reads of
 thread databases. Every body, snippet and row the reader hydrates passes
@@ -421,6 +468,11 @@ corpus changed in between. Any page that starts inside the kept ranks
 continues at the record, however the read budget cut it; past the kept ranks
 the record says so and offers a fresh search with that offset. Reading the
 scope again with the same `q=` is a new search with a new id.
+
+The places of the section after the records are kept too, at negative ranks (-1
+is the section's first), so an open of a file, help page or table found there
+is recorded. They are not part of the kept list: a kept search reads and
+counts the positive ranks only.
 
 No result text is kept. A result's address is its only identity: reading a
 kept search renders each address with its title and date as they are now,
@@ -773,7 +825,13 @@ through another form; it measures each query against the corpus as it stood
 when asked. Run it at two commits on one copy to compare rankings, and
 it can rewrite `corpus.json`, a skeleton of the top documents in which every
 word the queries do not use is length-preserving filler. The skeleton test runs
-with the suite and fails if top-3 accuracy falls below its recorded floor. The
+with the suite and fails if top-3 accuracy falls below its recorded floor.
+`tables.json` holds questions whose answer is a database table, most sharing no
+word with its name. The same test holds a floor on how many a `kind=db_table`
+search answers in its top five, and `table_ranking_report` (ignored) prints each
+question's rank, alone and beside files and help, with the share of slots tables
+take on the other two sets. The meaning lane holds transcript turns only, so
+`&semantic` does not change where a table ranks. The
 data stays under `bench/` because its queries and addresses belong to a private
 workspace.
 

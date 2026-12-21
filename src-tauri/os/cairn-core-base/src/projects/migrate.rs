@@ -1013,16 +1013,7 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::projects) const OWNER_COLUMNS: &[&str] = &[
-        "project_id",
-        "project_key",
-        "issue_id",
-        "thread_id",
-        "execution_id",
-        "job_id",
-        "run_id",
-        "session_id",
-    ];
+    use crate::projects::ownership::OWNER_COLUMNS;
 
     pub(in crate::projects) struct ForeignKey {
         pub(in crate::projects) child: String,
@@ -1062,9 +1053,9 @@ pub(super) mod tests {
     }
 
     pub(in crate::projects) async fn project_owned_tables(db: &LocalDb) -> BTreeSet<String> {
-        let mut owned = BTreeSet::from(["projects".to_string()]);
+        let mut columns = std::collections::BTreeMap::new();
         for table in schema_tables(db).await {
-            let columns = db
+            let names = db
                 .query_all(
                     format!("SELECT name FROM pragma_table_info('{table}')"),
                     (),
@@ -1072,26 +1063,14 @@ pub(super) mod tests {
                 )
                 .await
                 .unwrap();
-            if columns
-                .iter()
-                .any(|column| OWNER_COLUMNS.contains(&column.as_str()))
-            {
-                owned.insert(table);
-            }
+            columns.insert(table, names);
         }
-        let keys = foreign_keys(db).await;
-        loop {
-            let discovered: Vec<String> = keys
-                .iter()
-                .filter(|key| owned.contains(&key.parent) && !owned.contains(&key.child))
-                .map(|key| key.child.clone())
-                .collect();
-            if discovered.is_empty() {
-                break;
-            }
-            owned.extend(discovered);
-        }
-        owned
+        let references: Vec<(String, String)> = foreign_keys(db)
+            .await
+            .into_iter()
+            .map(|key| (key.child, key.parent))
+            .collect();
+        crate::projects::ownership::project_owned(&columns, &references)
     }
 
     fn swept_by_statement() -> HashSet<&'static str> {

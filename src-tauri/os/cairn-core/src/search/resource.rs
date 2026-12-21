@@ -56,6 +56,10 @@ pub(super) struct Scope {
     pub issue: Option<(String, i64)>,
 }
 
+// WHY: `;` is the byte after `:`, so the range seeks exactly the `db_table:` keys.
+const TABLE_KEYS: &str =
+    "SELECT key FROM search_documents WHERE key >= 'db_table:' AND key < 'db_table;'";
+
 impl Scope {
     pub(super) fn searched_project(&self) -> Option<&str> {
         self.project.as_ref().map(|(id, _)| id.as_str())
@@ -78,7 +82,7 @@ impl Scope {
             let thread = sql_literal(thread_id);
             return format!(
                 "{alias}.key IN (SELECT key FROM search_documents WHERE thread_id = {thread} \
-                 UNION SELECT key FROM search_document_parties WHERE thread_id = {thread})"
+                 UNION SELECT key FROM search_document_parties WHERE thread_id = {thread}                  UNION {TABLE_KEYS})"
             );
         }
         if let (Some((_, number)), Some((project_id, _))) = (&self.issue, &self.project) {
@@ -87,7 +91,7 @@ impl Scope {
                 "{alias}.key IN (SELECT key FROM search_documents \
                  WHERE project_id = {project} AND issue = {number} \
                  UNION SELECT key FROM search_document_parties \
-                 WHERE project_id = {project} AND issue = {number})"
+                 WHERE project_id = {project} AND issue = {number}                  UNION {TABLE_KEYS})"
             );
         }
         format!(
@@ -372,7 +376,7 @@ async fn resolve_scope(
                 let (id, key) = project_by_key(db, key.trim()).await?;
                 Ok(Scope {
                     label: format!("project {key}"),
-                    project_ids: vec![id.clone()],
+                    project_ids: vec![id.clone(), String::new()],
                     project: Some((id, key)),
                     thread_id: None,
                     issue: None,
@@ -406,7 +410,7 @@ async fn resolve_scope(
                     let thread_id = thread_by_home(db, &id, &key, &home).await?;
                     Ok(Scope {
                         label: format!("thread {key}/{name}"),
-                        project_ids: vec![id.clone()],
+                        project_ids: vec![id.clone(), String::new()],
                         project: Some((id, key)),
                         thread_id: Some(thread_id),
                         issue: None,
@@ -417,7 +421,7 @@ async fn resolve_scope(
                     let issue_id = issue_by_number(db, &id, &key, number).await?;
                     Ok(Scope {
                         label: format!("issue {key}/{number}"),
-                        project_ids: vec![id.clone()],
+                        project_ids: vec![id.clone(), String::new()],
                         project: Some((id, key)),
                         thread_id: None,
                         issue: Some((issue_id, number)),
@@ -572,6 +576,9 @@ pub(super) async fn index_filters(
         exclude_key_prefixes: grant.refused_file_key_prefixes(),
         file_project: grant.file_project().map(str::to_string),
         library_project: Some(grant.library_scope(scope.searched_project())),
+        tables_beside_scope: (scope.issue.is_some() || scope.thread_id.is_some())
+            && args.issue.is_none()
+            && args.thread.is_none(),
         limit: None,
     })
 }
@@ -787,7 +794,39 @@ impl Lexical {
     }
 }
 
+pub(super) const TABLE_YIELD: usize = 1;
+
+pub(super) fn yield_tables(places: Vec<Place>, by: usize) -> Vec<Place> {
+    let mut placed: Vec<(usize, Place)> = places.into_iter().enumerate().collect();
+    placed.sort_by_key(|(position, place)| {
+        let table = place.kind == grant::DB_TABLE_KIND;
+        (position + if table { by } else { 0 }, table)
+    });
+    placed.into_iter().map(|(_, place)| place).collect()
+}
+
+fn mixes_tables(filters: &SearchFilters) -> bool {
+    filters.content_types.as_ref().is_some_and(|types| {
+        types.len() > 1 && types.iter().any(|kind| kind == grant::DB_TABLE_KIND)
+    })
+}
+
 pub(super) async fn lexical(
+    index: &SearchIndex,
+    names: &Names,
+    query: &str,
+    filters: SearchFilters,
+    project_ids: &[String],
+) -> Result<Lexical, String> {
+    let mixed = mixes_tables(&filters);
+    let mut found = lexical_as_scored(index, names, query, filters, project_ids).await?;
+    if mixed {
+        found.places = yield_tables(found.places, TABLE_YIELD);
+    }
+    Ok(found)
+}
+
+pub(super) async fn lexical_as_scored(
     index: &SearchIndex,
     names: &Names,
     query: &str,
@@ -1225,7 +1264,7 @@ async fn filters_for_section(
 ) -> Result<SearchFilters, String> {
     let mut filters = index_filters(db, scope, args, grant).await?;
     filters.content_types = Some(types);
-    filters.limit = Some(SECTION_LENGTH);
+    filters.limit = Some(SECTION_LENGTH + TABLE_YIELD);
     Ok(filters)
 }
 
@@ -1238,7 +1277,7 @@ impl OutsideSection {
     fn render(&self) -> String {
         let scrubber = Scrubber::new();
         let mut out = format!(
-            "\n\nAlso in files, help and the library ({} of {}); add kind={} to search only these:",
+            "\n\nAlso in files, help, the library and database tables ({} of {}); add kind={} to search only these:",
             self.places.len(),
             self.total,
             outside_kind_names().join(",")
@@ -1274,6 +1313,13 @@ async fn outside_section(
     check_file_places(orch, grant, &mut places).await;
     places.truncate(SECTION_LENGTH);
     Ok((!places.is_empty()).then_some(OutsideSection { places, total }))
+}
+
+fn stored_result(place: &Place) -> StoredResult {
+    StoredResult {
+        uri: place.uri.clone(),
+        kind: place.kind.clone(),
+    }
 }
 
 fn file_hit_path(uri: &str) -> Option<&str> {
@@ -1592,6 +1638,10 @@ async fn ranked(
         (true, None) => None,
     };
     let (mut body, unit_ends) = render_places(page, offset, &notes, empty_hint);
+    let section_results: Vec<StoredResult> = section
+        .iter()
+        .flat_map(|section| section.places.iter().map(stored_result))
+        .collect();
     if let Some(section) = section {
         body.push_str(&section.render());
     }
@@ -1630,10 +1680,7 @@ async fn ranked(
     let results: Vec<StoredResult> = places
         .iter()
         .take(STORED_DEPTH)
-        .map(|place| StoredResult {
-            uri: place.uri.clone(),
-            kind: place.kind.clone(),
-        })
+        .map(stored_result)
         .collect();
     let continue_at = match (id, limit) {
         (Some(id), Some(limit)) if offset < results.len() => Some(format!(
@@ -1645,6 +1692,7 @@ async fn ranked(
     if let Some(id) = id {
         if let Some(run_id) = request.run_id.as_deref() {
             records.remember(run_id, id, &results);
+            records.remember_section(run_id, id, &section_results);
         }
         reads::record(
             orch.db.local.clone(),
@@ -1666,6 +1714,7 @@ async fn ranked(
                 query: query.to_string(),
                 filters: canonical_filters(params, semantic),
                 results,
+                section: section_results,
                 timing,
             },
         );
@@ -1827,8 +1876,20 @@ fn place_excerpt(place: &Place) -> Option<String> {
 }
 
 const NAMED_KINDS: &[&str] = &[
-    "issue", "tenet", "post", "message", "file", "help", "skill", "agent", "recipe", "workflow",
-    "response", "route", "artifact",
+    "issue",
+    "tenet",
+    "post",
+    "message",
+    "file",
+    "help",
+    "skill",
+    "agent",
+    "recipe",
+    "workflow",
+    "response",
+    "route",
+    "artifact",
+    grant::DB_TABLE_KIND,
 ];
 
 const NAME_CHARS: usize = 130;
@@ -1882,6 +1943,7 @@ pub(super) fn address_names_kind(kind: &str, uri: &str) -> bool {
         "workflow" => matches!(at, R::Workflow | R::ProjectWorkflow),
         "response" => matches!(at, R::Response | R::ProjectResponse),
         "route" => matches!(at, R::Route | R::ProjectRoute),
+        grant::DB_TABLE_KIND => at == R::Db && uri.contains("?table="),
         _ => false,
     }
 }
@@ -1902,8 +1964,10 @@ pub(super) fn row_head(
         head.push_str(" · ");
         head.push_str(kind);
     }
-    head.push_str(" · ");
-    head.push_str(&format_time(created_at));
+    if created_at > 0 {
+        head.push_str(" · ");
+        head.push_str(&format_time(created_at));
+    }
     for facet in facets {
         head.push_str(" · ");
         head.push_str(facet);
@@ -2239,6 +2303,49 @@ mod local_time_tests {
             Some(vec!["help".to_string()])
         );
         assert_eq!(filters.content_types, Some(vec!["issue".to_string()]));
+    }
+
+    #[test]
+    fn a_table_yields_one_place_in_a_mixed_list_only() {
+        let listed = |kinds: &[&str]| -> Vec<String> {
+            let keys: Vec<(String, String)> = kinds
+                .iter()
+                .enumerate()
+                .map(|(at, kind)| (format!("{kind}:{at}"), format!("/{at}")))
+                .collect();
+            let hits: Vec<(&str, &str, &str, f64, i64, u64)> = keys
+                .iter()
+                .zip(kinds)
+                .enumerate()
+                .map(|(at, ((key, tail), kind))| {
+                    (key.as_str(), *kind, tail.as_str(), 100.0 - at as f64, 1, 0)
+                })
+                .collect();
+            yield_tables(gathered_places(&hits, Tiers::default()), TABLE_YIELD)
+                .iter()
+                .map(|place| place.kind().to_string())
+                .collect()
+        };
+        assert_eq!(
+            listed(&["db_table", "help", "file"]),
+            ["help", "db_table", "file"]
+        );
+        assert_eq!(
+            listed(&["db_table", "db_table", "help"]),
+            ["db_table", "help", "db_table"]
+        );
+        let grant = SearchGrant::default();
+        let mut client = SearchFilters::default();
+        assert!(split_outside_kinds(&mut client, &grant)
+            .unwrap()
+            .contains(&"db_table".to_string()));
+        let of = |kinds: &[&str]| SearchFilters {
+            content_types: Some(kinds.iter().map(|kind| kind.to_string()).collect()),
+            ..Default::default()
+        };
+        assert!(mixes_tables(&of(&["help", "db_table"])));
+        assert!(!mixes_tables(&of(&["db_table"])));
+        assert!(!mixes_tables(&SearchFilters::default()));
     }
 
     fn gathered_places(hits: &[(&str, &str, &str, f64, i64, u64)], tiers: Tiers) -> Vec<Place> {
@@ -2603,6 +2710,7 @@ mod local_time_tests {
                 SearchContentType::Workflow => "cairn://workflows/review",
                 SearchContentType::Response => "cairn://responses/triage",
                 SearchContentType::Route => "cairn://routes/inbox",
+                SearchContentType::DbTable => "cairn://db?table=issues",
             };
             let kind = content_type.public_kind();
             assert!(address_names_kind(kind, own), "{kind} at {own}");
