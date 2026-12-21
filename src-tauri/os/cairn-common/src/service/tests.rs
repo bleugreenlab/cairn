@@ -249,6 +249,51 @@ fn enforced_bounds_are_read_from_the_units_cgroup() {
     assert_eq!(read_enforced_bounds(root.path(), UNIT_CGROUP, None), None);
 }
 
+#[test]
+fn enforced_bounds_reach_past_a_delegated_subgroup_to_the_tightest_ancestor() {
+    let root = tempfile::tempdir().unwrap();
+    let slice = root
+        .path()
+        .join("user.slice/user-1000.slice/user@1000.service/app.slice");
+    let unit = slice.join("cairn-test.service");
+    std::fs::create_dir_all(unit.join("supervisor")).unwrap();
+    std::fs::write(unit.join("supervisor/cpu.max"), "max 100000\n").unwrap();
+    const SUPERVISOR: &str = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/cairn-test.service/supervisor\n";
+    for (file, body) in [
+        ("memory.max", "4831838208\n"),
+        ("memory.swap.max", "0\n"),
+        ("pids.max", "18714\n"),
+    ] {
+        std::fs::write(unit.join(file), body).unwrap();
+    }
+    let unit_bounds = crate::wire_vocabulary::ServiceBounds {
+        memory_max_bytes: Some(4_831_838_208),
+        swap_max_bytes: Some(0),
+        tasks_max: Some(18_714),
+        watchdog_secs: None,
+        host_memory_bytes: None,
+    };
+    assert_eq!(
+        read_enforced_bounds(root.path(), SUPERVISOR, None),
+        Some(unit_bounds.clone())
+    );
+    for (file, body) in [
+        ("memory.max", "2147483648\n"),
+        ("memory.swap.max", "max\n"),
+        ("pids.max", "40000\n"),
+    ] {
+        std::fs::write(slice.join(file), body).unwrap();
+    }
+    assert_eq!(
+        read_enforced_bounds(root.path(), SUPERVISOR, None),
+        Some(crate::wire_vocabulary::ServiceBounds {
+            memory_max_bytes: Some(2_147_483_648),
+            ..unit_bounds
+        }),
+        "each limit is the tightest finite one on the way up"
+    );
+}
+
 const UNIT_CGROUP: &str =
     "0::/user.slice/user-1000.slice/user@1000.service/app.slice/cairn-test.service\n";
 

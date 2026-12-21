@@ -12714,6 +12714,12 @@ pub struct LearnedResourceEstimate {
 /// home's single-process misfit. Both happen in the runner's placement before
 /// anything is offered; a released request reaches its machine as the ordinary
 /// unpinned attempt every executor already runs.
+///
+/// A Linux executor whose own cgroup is a delegated subgroup reads its unit's
+/// memory, swap and task limits, and its out-of-memory counts, from the
+/// ancestor cgroup that holds them. The service bounds it reports keep their
+/// fields and meaning; an older executor in such a subgroup reports none, as
+/// it always has, which a runner already reads as an unbounded executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 216;
 
 #[cfg(test)]

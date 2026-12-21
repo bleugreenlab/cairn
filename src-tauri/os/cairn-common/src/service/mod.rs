@@ -133,13 +133,20 @@ fn read_enforced_bounds(
     watchdog: Option<std::time::Duration>,
 ) -> Option<crate::wire_vocabulary::ServiceBounds> {
     let relative = crate::memory::unified_cgroup_path(proc_self_cgroup)?.trim_start_matches('/');
-    let unit = root.join(relative);
+    let leaf = root.join(relative);
+    // WHY: under `DelegateSubgroup=` this process sits in a subgroup that holds only the
+    // delegated controllers; the unit's limits live on an ancestor, as may a slice's tighter one.
     let limit = |file: &str| -> Option<u64> {
-        std::fs::read_to_string(unit.join(file))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        leaf.ancestors()
+            .take_while(|dir| dir.starts_with(root))
+            .filter_map(|dir| {
+                std::fs::read_to_string(dir.join(file))
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .min()
     };
     let bounds = crate::wire_vocabulary::ServiceBounds {
         memory_max_bytes: limit("memory.max"),
