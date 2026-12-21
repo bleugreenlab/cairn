@@ -1,54 +1,13 @@
-//! What the operator has to do at the provider, and why nothing here can do it
-//! for them.
-//!
-//! Revocation reaches this process's willingness to hand a credential out again.
-//! It does not reach the provider that accepts it. A GitHub installation token
-//! copied out of a lease before the disclosure was noticed keeps working at
-//! GitHub until GitHub expires it, no matter what this runner decides
-//! afterwards. So for every credential a third party validates, **rotation at
-//! that third party is the only step that ends the disclosure**, and it is a
-//! step Cairn cannot take: rotating a Linear key means signing into Linear.
-//!
-//! Rather than leave that as a footnote, an incident carries a [`RotationHook`]
-//! naming the provider, where the credential is configured, and what rotating it
-//! means for that provider specifically. The incident stays
-//! `rotation_required` until an operator says they have done it, so a response
-//! that revoked leases and quarantined records does not read as finished while
-//! the credential is still live at its provider.
-//!
-//! # Why rotation is last
-//!
-//! Rotating first would make the disclosure unfindable. The inventory matches by
-//! registered value, and a rotated credential is never registered again — so the
-//! records carrying the old one become invisible to the scan while remaining
-//! exactly as readable to anyone who opens the database. See
-//! [`super::inventory`].
-
 use cairn_common::security::{SecretCategory, SecretId};
 
-/// What an operator must rotate, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotationHook {
-    /// The provider that issued the credential and is the only place it can be
-    /// invalidated.
     pub provider: &'static str,
-    /// Where the replacement is configured in Cairn, so the instruction is
-    /// actionable rather than a category name.
     pub configured_at: &'static str,
-    /// What rotating means for this provider.
     pub guidance: &'static str,
-    /// Whether revoking the lease already ends the credential's life. True only
-    /// where Cairn's deadline and the provider's are the same moment.
     pub revocation_suffices: bool,
 }
 
-/// The rotation hook for a disclosed credential.
-///
-/// Dispatches on the `SecretId` prefix, which `CredentialSource::secret_id`
-/// mints in one place. A test below drives every `CredentialSource` variant
-/// through this function, so a new credential producer that ships without
-/// rotation guidance fails the build rather than producing an incident that
-/// tells the operator nothing.
 pub fn rotation_hook(secret_id: &SecretId, category: Option<SecretCategory>) -> RotationHook {
     let id = secret_id.as_str();
 
@@ -204,9 +163,6 @@ pub fn rotation_hook(secret_id: &SecretId, category: Option<SecretCategory>) -> 
         };
     }
 
-    // A producer this function has not been taught about. Deliberately loud
-    // rather than silent: telling an operator "we do not know how to rotate
-    // this" is actionable, and claiming no rotation is needed is not.
     RotationHook {
         provider: "unknown",
         configured_at: "unknown",
@@ -222,9 +178,6 @@ mod tests {
     use super::*;
     use crate::security::broker::CredentialSource;
 
-    /// Every credential producer in the broker. Listed exhaustively so a new
-    /// variant is a compile error here (the destructuring match below) rather
-    /// than a silent gap in rotation guidance.
     fn every_source() -> Vec<CredentialSource> {
         let all = vec![
             CredentialSource::McpVar {
@@ -269,8 +222,6 @@ mod tests {
                 field: "secretAccessKey".to_string(),
             },
         ];
-        // The exhaustiveness check: adding a variant to `CredentialSource`
-        // without adding it above stops compiling here.
         for source in &all {
             match source {
                 CredentialSource::McpVar { .. }
@@ -312,8 +263,6 @@ mod tests {
 
     #[test]
     fn only_provider_bounded_credentials_claim_revocation_suffices() {
-        // A credential Cairn injects into a process, or one a third party keeps
-        // accepting, must not report that revoking the lease ended it.
         for id in [
             "model-backend:anthropic:acct",
             "mcp-server:linear:LINEAR_API_KEY",
@@ -327,8 +276,6 @@ mod tests {
                 "{id} claims revocation is enough, but its provider still accepts the value"
             );
         }
-        // The installation token is the genuine exception: Cairn leases it for
-        // exactly the deadline GitHub minted it with.
         assert!(rotation_hook(&SecretId::new("github-installation:2"), None).revocation_suffices);
     }
 }

@@ -1,5 +1,3 @@
-//! A throwaway git repository for the merge queue's git-level tests.
-
 pub(super) struct Repo {
     _dir: tempfile::TempDir,
     pub(super) work: std::path::PathBuf,
@@ -40,7 +38,6 @@ impl Repo {
         self.commit_files(&[(file, Some(content))])
     }
 
-    /// Write (or, for `None`, delete) each file and commit them together.
     pub(super) fn commit_files(&self, files: &[(&str, Option<&str>)]) -> String {
         for (file, content) in files {
             let path = self.work.join(file);

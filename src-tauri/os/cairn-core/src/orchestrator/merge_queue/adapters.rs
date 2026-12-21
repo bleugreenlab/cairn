@@ -1,8 +1,3 @@
-//! The real delegates behind the queue's [`super::ports`]. They are defined
-//! here because the sibling APIs they wrap are crate-private; none is
-//! installed until the queue's startup wiring calls
-//! [`install_merge_queue_ports`].
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -24,7 +19,6 @@ use crate::execution::checks_main::promotion::{
 use crate::judgment::check_in_risk::{CheckInEvalMeta, CheckInRiskKey, VerifiedOutcome};
 use crate::orchestrator::Orchestrator;
 
-/// Execution's merge-queue lane seam (`execution::checks::requests`).
 pub struct ExecutionAdapter;
 
 impl MergeQueueExecution for ExecutionAdapter {
@@ -108,9 +102,6 @@ impl MergeQueueExecution for ExecutionAdapter {
     }
 }
 
-/// Testing's promotion of landed batch observations onto main's ledger
-/// (`execution::checks_main::promotion`), and main's exact-base rows
-/// (`execution::checks_base::exact_base_evidence`).
 pub(crate) struct PromotionAdapter;
 
 impl MergeQueuePromotion for PromotionAdapter {
@@ -141,8 +132,6 @@ impl MergeQueuePromotion for PromotionAdapter {
             let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            // Only a row run under the lane contract and verdict environment
-            // main seals at the base answers for it.
             let seal = match crate::execution::checks_main::promotion::main_lane_seal_at(
                 orch, &db, project_id, base_sha, suite, platform,
             )
@@ -176,7 +165,6 @@ impl MergeQueuePromotion for PromotionAdapter {
     }
 }
 
-/// Judgment's check-in risk service (`Orchestrator::check_in_risk`).
 pub struct RiskAdapter;
 
 impl MergeQueueRisk for RiskAdapter {
@@ -210,13 +198,9 @@ impl MergeQueueRisk for RiskAdapter {
     }
 }
 
-/// Base-advance regeneration's fleet lease, run at a candidate's commit
-/// ([`FleetCandidateRegenerator`]).
 pub struct RegenerationAdapter;
 
 impl MergeQueueRegeneration for RegenerationAdapter {
-    /// Must be called inside the runtime (a `spawn_blocking` thread is):
-    /// the regenerator blocks on the current runtime's handle.
     fn regenerator(
         &self,
         orch: &Orchestrator,
@@ -232,9 +216,6 @@ impl MergeQueueRegeneration for RegenerationAdapter {
     }
 }
 
-/// Install every adapter this crate owns. The harness installs the outcome
-/// sink itself. Called once at startup by the queue's wiring; a second call
-/// leaves the first installation in place.
 pub fn install_merge_queue_ports(orch: &Orchestrator) {
     let _ = orch.set_merge_queue_execution(Arc::new(ExecutionAdapter));
     let _ = orch.set_merge_queue_promotion(Arc::new(PromotionAdapter));

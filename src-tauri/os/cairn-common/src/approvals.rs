@@ -1,5 +1,3 @@
-//! Act-agnostic approval contracts and the first bound act: a base merge.
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -10,10 +8,6 @@ use crate::identity::{
 
 const BASE_MERGE_DOMAIN_V2: &[u8] = b"cairn.approval.base_merge.v2\0";
 const PHONE_ASSERTION_DOMAIN_V1: &[u8] = b"cairn.approval.phone_assertion.v1\0";
-/// Enrollment-lifecycle domains. The binding is what App Attest attests; the
-/// possession and succession domains wrap those same bytes so the two approval-
-/// key signatures over one enrollment can never be interchanged, and so neither
-/// can be replayed as a merge-ceremony signature.
 const ENROLLMENT_BINDING_DOMAIN_V1: &[u8] = b"cairn.approval.enrollment_binding.v1\0";
 const KEY_POSSESSION_DOMAIN_V1: &[u8] = b"cairn.approval.key_possession.v1\0";
 const ENROLLMENT_SUCCESSION_DOMAIN_V1: &[u8] = b"cairn.approval.enrollment_succession.v1\0";
@@ -28,8 +22,6 @@ const REFS_HEADS: &str = "refs/heads/";
 mod display_ranges;
 pub use display_ranges::DISPLAY_TABLE_UNICODE_VERSION;
 use display_ranges::FORBIDDEN_DISPLAY_RANGES;
-/// The order of the P-256 base point. A scalar outside `1..n` is not a signature
-/// component, whatever else it decodes to.
 const P256_ORDER: [u8; 32] = [
     0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
@@ -41,24 +33,6 @@ pub enum ApprovalIntent {
     BaseMergeV2(BaseMergeIntentV2),
 }
 
-/// Claims carried by the separately signed approvals-service assertion.
-///
-/// Signature, issuer, and audience validation happen in the consuming runner
-/// before this semantic validation. This type then proves the service
-/// constructed canonical Human appearance evidence rather than accepting a
-/// client-defined identity dialect.
-///
-/// There is no `exp`: the assertion is attribution evidence, never a bearer.
-/// What it attributes is spent once, through the service's claim, after the
-/// runner revalidates every bound fact, so a lifetime would add a clock and no
-/// integrity. An `exp` claim fails decoding like any other unknown field.
-///
-/// `phone_proof_algorithm` is the service's signed statement of which phone
-/// signature it checked. The runner never sees the phone's signature, so this
-/// claim is the only source of the phone half of the record's `algorithms`.
-/// The service writes it, together with the appearance's `algorithms`, only for
-/// a challenge whose runner declared it reads them (`recordsProofAlgorithms`
-/// on issuance), so a runner from before the field never receives either.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceApprovalAssertion {
@@ -79,17 +53,8 @@ pub struct ServiceApprovalAssertion {
     pub phone_proof_algorithm: Option<ProofAlgorithm>,
 }
 
-/// The phone algorithm of an assertion minted before the service stated one.
-///
-/// Not a guess: until the hybrid phone key exists, the one phone-assertion
-/// domain (`cairn.approval.phone_assertion.v1`) signs the literal
-/// `p256_ecdsa_sha256_digest` into its bytes and admits no other algorithm.
-/// The phone-approval cutoff in `docs/security/post-quantum.md` ends this
-/// reading: from then an assertion without the claim is refused.
 pub const LEGACY_PHONE_PROOF_ALGORITHM: ProofAlgorithm = ProofAlgorithm::P256EcdsaSha256;
 
-/// Whether `algorithm` is one an approval phone can sign with: the Secure
-/// Enclave P-256 key, alone or beside its ML-DSA-65 key.
 fn is_phone_proof_algorithm(algorithm: ProofAlgorithm) -> bool {
     matches!(
         algorithm,
@@ -164,8 +129,6 @@ impl ServiceApprovalAssertion {
         {
             return Err(ApprovalContractError::InvalidServiceAssertion);
         }
-        // The claim and the appearance's algorithms are written together, and
-        // the phone half of one is the other.
         let stated = verification.algorithms();
         let consistent = match self.phone_proof_algorithm {
             None => stated.is_empty(),
@@ -179,18 +142,11 @@ impl ServiceApprovalAssertion {
         Ok(())
     }
 
-    /// The phone half of the record: the signed claim, or the legacy reading
-    /// for an assertion minted before the claim existed.
     pub fn phone_algorithm(&self) -> ProofAlgorithm {
         self.phone_proof_algorithm
             .unwrap_or(LEGACY_PHONE_PROOF_ALGORITHM)
     }
 
-    /// This assertion with its appearance's `algorithms` stated as the runner
-    /// verified them: `[phone, assertion_algorithm]`, where
-    /// `assertion_algorithm` is the algorithm of the key that verified the
-    /// assertion's signature, never a value the claims name. When the service
-    /// already stated them, they must agree. Call after [`Self::validate`].
     pub fn with_verified_algorithms(
         self,
         assertion_algorithm: ProofAlgorithm,
@@ -239,14 +195,9 @@ impl PhoneApprovalAssertion {
     }
 }
 
-/// Decode an ECDSA P-256 signature, accepting only its canonical DER encoding.
-///
-/// ASN.1 DER admits several byte strings for one scalar pair, and a verifier
-/// that tolerates them lets one approval be presented under many distinct
-/// encodings — which is exactly what the service's exactly-once index on the
-/// phone-assertion hash exists to prevent. This is the Rust half of the same
-/// rule `api/src/lib/approvals.ts` applies, and the shared fixture vectors prove
-/// the two halves agree byte for byte.
+// WHY: must agree byte for byte with api/src/lib/approvals.ts (shared fixture
+// vectors); a non-canonical encoding would defeat the service's exactly-once
+// index on the phone-assertion hash.
 pub fn parse_canonical_p256_der_signature(
     der: &[u8],
 ) -> Result<([u8; 32], [u8; 32]), ApprovalContractError> {
@@ -274,8 +225,6 @@ fn read_der_scalar(
         return Err(invalid());
     }
     let value = &bytes[offset + 2..offset + 2 + len];
-    // A leading high bit would make this a negative INTEGER, and a redundant
-    // leading zero would be a second encoding of the same magnitude.
     if value[0] & 0x80 != 0 {
         return Err(invalid());
     }
@@ -319,23 +268,6 @@ impl ApprovalIntent {
     }
 }
 
-/// One base merge, described so a person can recognise it and a runner can
-/// re-derive every byte of it.
-///
-/// `repository_name`, `source_ref`, `source_commit_subject`, and
-/// `source_commit_count` exist so the phone can say "Merge feature/zeta into
-/// main" from signed bytes alone. The runner reads each from the provider and
-/// Git, never from the request, and reads them again immediately before
-/// executing; a mismatch is the same `stale_ref` outcome as a moved branch,
-/// because it is the same fact: the act shown is no longer the act available.
-///
-/// What the runner attests differs by field. `repository_name` and
-/// `source_commit_count` are provider and Git facts. `source_ref` is the name
-/// the requester gave the branch, and `source_commit_subject` is text the
-/// commit's author wrote: the runner attests only that the commit at
-/// `source_oid` carries it. Binding prevents either from being swapped; it does
-/// not make the subject a true description of the change, which is why the phone
-/// shows it as quoted author text and never in the act's headline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaseMergeIntentV2 {
@@ -456,18 +388,6 @@ impl BaseMergeIntentV2 {
     }
 }
 
-/// The commit label a producer signs, derived from a commit message.
-///
-/// The runner calls this when it issues an intent and again when it revalidates
-/// one, so both sides derive the same label from the same commit. It keeps the
-/// first line (without a CRLF's carriage return) and turns tabs into spaces.
-/// Every other run of code points the display-text rule refuses becomes one
-/// visible U+FFFD rather than vanishing: deleting a right-to-left override would
-/// show logical order where the provider shows the text reversed, and deleting a
-/// zero-width space would join words with no sign that anything was there. It
-/// then trims and truncates on a character boundary to the 300-byte bound with a
-/// trailing ellipsis. A commit with no visible first line gets a fixed label,
-/// because an empty field is not encodable.
 pub fn derive_commit_subject(message: &str) -> String {
     const ELLIPSIS: char = '…';
     let first_line = message.split('\n').next().unwrap_or_default();
@@ -518,14 +438,6 @@ pub enum ApprovalDecision {
 }
 
 // PHONE_CONTRACT_VOCABULARY_BEGIN
-/// What the service can authoritatively say about one approval act.
-///
-/// Closed and exhaustive: a client that cannot name an outcome cannot render an
-/// honest screen for it. `AlreadyConsumed` is distinct from `Accepted` because
-/// exactly-once consumption has visibly happened; `Reset` is distinct from
-/// `Revoked` because no authenticator survives and the recovery differs.
-/// `Superseded` is a newer request for the same merge replacing this one; a
-/// pending act has no deadline, so nothing else ends it unanswered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhoneApprovalOutcome {
@@ -541,10 +453,6 @@ pub enum PhoneApprovalOutcome {
     WrongAudience,
 }
 
-/// How far the approved act got, on an axis of its own.
-///
-/// `NetworkUncertain` is the honest name for a provider mutation the service
-/// cannot yet prove happened or did not; it is never collapsed into failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhoneApprovalExecutionState {
@@ -556,7 +464,6 @@ pub enum PhoneApprovalExecutionState {
     Violation,
 }
 
-/// Whether an enrollment request starts a lineage or destroys one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalEnrollmentPurpose {
@@ -571,8 +478,6 @@ pub enum AppAttestEnvironment {
     Development,
 }
 
-/// The one Secure Enclave access policy this contract admits, named rather than
-/// described so no caller can widen it in passing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalKeyAccessControlProfile {
@@ -586,10 +491,6 @@ pub enum ApprovalEnrollmentRetirement {
     Reset,
 }
 
-/// How the provider combines the source branch into the target.
-///
-/// Closed so the phone can describe every value in words; an unknown strategy
-/// is a ceremony the app could not honestly render, so it fails decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMergeStrategy {
@@ -598,8 +499,6 @@ pub enum ApprovalMergeStrategy {
     Rebase,
 }
 
-/// Provider-side options the merge is performed with. Declared in canonical
-/// (byte-sorted) order, which is the order the digest requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalProviderFlag {
@@ -607,8 +506,6 @@ pub enum ApprovalProviderFlag {
     RequireChecks,
 }
 
-/// The act a base-merge intent authorizes. One value today; a second is a
-/// contract change the phone must learn to describe before it can appear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMergeAction {
@@ -643,12 +540,6 @@ impl ApprovalMergeAction {
     }
 }
 
-/// Everything an enrollment or reset request binds, in one canonical encoding.
-///
-/// These bytes are the App Attest client data, so a valid attestation proves the
-/// attested app instance saw this exact approval public key, this challenge,
-/// and — for a reset — this exact lineage being destroyed. Succession evidence is
-/// deliberately NOT a field: it is a proof about this binding, not part of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalEnrollmentBindingV1 {
@@ -667,8 +558,6 @@ pub struct ApprovalEnrollmentBindingV1 {
 
 impl ApprovalEnrollmentBindingV1 {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, ApprovalContractError> {
-        // A reset names the lineage it retires and an enroll names none. Letting
-        // the two shapes overlap would let one attestation serve both.
         if (self.purpose == ApprovalEnrollmentPurpose::Reset) != self.retired_lineage_id.is_some() {
             return Err(ApprovalContractError::InvalidEnrollmentBinding);
         }
@@ -714,14 +603,12 @@ impl ApprovalEnrollmentBindingV1 {
         Ok(out)
     }
 
-    /// What the newly enrolled approval key signs to prove possession.
     pub fn key_possession_bytes(&self) -> Result<Vec<u8>, ApprovalContractError> {
         let mut out = KEY_POSSESSION_DOMAIN_V1.to_vec();
         out.extend_from_slice(&self.canonical_bytes()?);
         Ok(out)
     }
 
-    /// What a surviving approval key signs to admit a successor into its lineage.
     pub fn succession_bytes(&self) -> Result<Vec<u8>, ApprovalContractError> {
         let mut out = ENROLLMENT_SUCCESSION_DOMAIN_V1.to_vec();
         out.extend_from_slice(&self.canonical_bytes()?);
@@ -838,17 +725,11 @@ pub enum ApprovalOutcome {
     PolicyUnavailable,
     Pending,
     Denied,
-    /// A newer request for the same merge replaced this one before it was
-    /// claimed. Reachable from `Pending` and `AuthorizedNotExecuted`.
     Superseded,
     Stale,
     Consumed,
     InvalidSignature,
     WrongAudience,
-    /// An authorization nobody claimed, or a request still waiting, killed
-    /// because the approval phone it belongs to was retired. Terminal, and
-    /// reachable only from `AuthorizedNotExecuted` and `Pending`: an execution
-    /// in flight or already finished keeps its own history.
     AuthorizationRevoked,
     AuthorizedNotExecuted,
     Executing,
@@ -959,10 +840,6 @@ fn validate_oid(name: &'static str, value: &str) -> Result<(), ApprovalContractE
     Ok(())
 }
 
-/// `refs/heads/` followed by a branch name a person can read unambiguously.
-///
-/// A strict subset of `git check-ref-format`: printable ASCII only, so no two
-/// distinct names can look alike, and none of the sequences Git itself refuses.
 pub fn is_safe_head_ref(value: &str) -> bool {
     let Some(name) = value.strip_prefix(REFS_HEADS) else {
         return false;
@@ -995,8 +872,8 @@ fn is_repository_name(value: &str) -> bool {
         && value.split('/').all(segment)
 }
 
-/// Whitespace that may not open or close display text. Spelled out rather than
-/// borrowed from a standard library so all three implementations agree exactly.
+// WHY: spelled out rather than borrowed from a standard library so the Rust,
+// TypeScript and Swift implementations agree exactly.
 fn is_edge_whitespace(c: char) -> bool {
     matches!(
         c,
@@ -1005,10 +882,6 @@ fn is_edge_whitespace(c: char) -> bool {
     )
 }
 
-/// Code points that render as nothing or reorder what surrounds them, so a
-/// label containing one could show a person something other than its bytes:
-/// controls, plus the generated Default_Ignorable table, which leaves out the
-/// three code points emoji need.
 fn is_forbidden_display_char(c: char, allow_newline: bool) -> bool {
     let point = u32::from(c);
     match c {
@@ -1020,16 +893,10 @@ fn is_forbidden_display_char(c: char, allow_newline: bool) -> bool {
     }
 }
 
-/// The invisible code points the rule admits because emoji need them: the
-/// zero-width joiner and the text and emoji presentation selectors. They may
-/// appear, but never alone.
 fn is_display_exempt(c: char) -> bool {
     matches!(c, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}')
 }
 
-/// The rule for any text the phone renders as a fact: bounded in UTF-8 bytes,
-/// no edge whitespace, no control, invisible, or bidirectional-format code
-/// point, and at least one character that is not an admitted invisible one.
 pub fn validate_display_text(
     name: &'static str,
     value: &str,
@@ -1050,8 +917,6 @@ pub fn validate_display_text(
     Ok(())
 }
 
-/// A `u32` big-endian length and the UTF-8 bytes: the field encoding every
-/// signed act shares, the request material projection included.
 pub(crate) fn put_text(out: &mut Vec<u8>, value: &str) -> Result<(), ApprovalContractError> {
     let len = u32::try_from(value.len()).map_err(|_| ApprovalContractError::LengthOverflow)?;
     out.extend_from_slice(&len.to_be_bytes());
@@ -1113,7 +978,6 @@ mod tests {
         assert!(first.starts_with(BASE_MERGE_DOMAIN_V2));
         let digest = approval.digest_sha256().unwrap();
         assert_eq!(digest, Sha256::digest(first).as_slice());
-        // The serde discriminator is the kind the service stores and filters on.
         assert_eq!(
             serde_json::to_value(&approval).unwrap()["kind"],
             "base_merge_v2"
@@ -1151,8 +1015,6 @@ mod tests {
         changed!(candidate_oid, None);
         changed!(merge_strategy, ApprovalMergeStrategy::Merge);
         changed!(provider_flags, vec![ApprovalProviderFlag::RequireChecks]);
-        // `action` has exactly one admissible value, so no variant exists to
-        // compare. Its bytes are still bound, which the assertion below checks.
         changed!(policy_id, "other-policy".into());
         changed!(policy_version, 2);
         changed!(merge_plan_id, "plan-2".into());
@@ -1180,10 +1042,7 @@ mod tests {
         use ApprovalOutcome::*;
         assert!(Pending.can_transition_to(AuthorizedNotExecuted));
         assert!(AuthorizedNotExecuted.can_transition_to(Executing));
-        // A newer request for the same merge retires an open challenge, and
-        // never one whose execution began.
         assert!(!Executing.can_transition_to(Superseded));
-        // Retiring a key never rewrites an execution that already began.
         assert!(!Executing.can_transition_to(AuthorizationRevoked));
         assert!(Executing.can_transition_to(Succeeded));
         assert!(!Indeterminate.can_transition_to(Executing));
@@ -1240,7 +1099,6 @@ mod tests {
             ceremony_id: "ceremony-1".into(),
             algorithm: ApprovalSignatureAlgorithm::P256EcdsaSha256Digest,
             signature_format: ApprovalSignatureFormat::Asn1Der,
-            // Canonical DER for r = s = 1. Smallest shape the contract accepts.
             signature: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
         };
         assertion.validate().unwrap();
@@ -1475,7 +1333,6 @@ mod tests {
             derive_commit_subject("  Fix\tparser\u{202E} crash \r\nbody"),
             "Fix parser\u{FFFD} crash"
         );
-        // A run of hidden code points leaves one visible mark, not a silent join.
         assert_eq!(
             derive_commit_subject("Fix\u{200B}\u{200C}\u{2060}parser"),
             "Fix\u{FFFD}parser"

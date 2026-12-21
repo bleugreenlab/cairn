@@ -1,17 +1,5 @@
-//! The selection a check's inputs are keyed on, shared by everything that must
-//! agree about it.
-//!
-//! A check that declares `impact` globs keys its verdict on exactly the tree
-//! entries those globs select, and a `tree: impact` lane runs on exactly those
-//! entries. The orchestrator computes the key, and the executor that builds a
-//! slice recomputes the selection to prove it materialized what the key
-//! covers. One implementation here keeps the two from drifting: a verdict keyed
-//! on one selection and run on another would be reused for files it never saw.
-
 use sha2::{Digest, Sha256};
 
-/// Compile `patterns` into a glob set with the worktree populate matcher's
-/// semantics: `*` crosses `/` (`literal_separator(false)`).
 pub fn build_glob_set(patterns: &[String]) -> Result<globset::GlobSet, String> {
     let mut builder = globset::GlobSetBuilder::new();
     for pattern in patterns {
@@ -26,7 +14,6 @@ pub fn build_glob_set(patterns: &[String]) -> Result<globset::GlobSet, String> {
         .map_err(|e| format!("Failed to build glob set: {e}"))
 }
 
-/// The `(path, blob)` entries of a tree listing that `matches` selects, sorted.
 pub fn selected_entries(
     entries: &[(String, String)],
     matches: impl Fn(&str) -> bool,
@@ -37,9 +24,6 @@ pub fn selected_entries(
     selected
 }
 
-/// The content identity of a selection: SHA-256 over each `path NUL blob NUL`,
-/// in the order given (sorted, from [`selected_entries`]). It changes iff a
-/// selected file's content or the selected path set changes.
 pub fn selection_hash<'a>(selected: impl IntoIterator<Item = &'a (String, String)>) -> String {
     let mut hasher = Sha256::new();
     for (path, blob) in selected {
@@ -66,8 +50,6 @@ mod tests {
         .collect()
     }
 
-    /// The value verdicts are keyed by. A change here re-keys every
-    /// impact-declaring check's stored verdict, and must be deliberate.
     #[test]
     fn the_selection_hash_is_pinned() {
         let globs = build_glob_set(&["src-tauri/**".to_string()]).unwrap();

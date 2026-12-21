@@ -1,43 +1,3 @@
-//! Finding every record that carries a disclosed credential, without making a
-//! copy of it in the process.
-//!
-//! # The counting rule
-//!
-//! An incident report wants to quote what it found. It is the natural thing to
-//! write and it is the one thing this module must never do: a report that quotes
-//! the credential has copied it into a *new* durable store, on the exact day
-//! someone decided the old ones were too dangerous to keep. The remediation
-//! would then need remediating.
-//!
-//! So the rule is that a scan yields a **count and an address**, never a span.
-//! It is held structurally rather than by care: [`count_occurrences`] is the only
-//! function here that sees record content, it returns `usize`, and
-//! [`AffectedRecord`] has no field a span could be put in. There is no plumbing
-//! between the bytes and the report, so writing the tempting line does not
-//! compile.
-//!
-//! # Matching is the live matcher
-//!
-//! Occurrences are counted with the same [`StreamingScrubber`] the process,
-//! terminal, and executor seams scrub with. Reusing it means "what counts as an
-//! occurrence here" and "what gets redacted there" cannot drift into two
-//! answers, and it brings the encoded forms and chunk-boundary handling along
-//! for free. The scrubbed bytes it hands back are dropped immediately — this
-//! module wants the detections, not the output.
-//!
-//! # Why the scan must run before rotation
-//!
-//! Matching is by registered value, so a scan can only find a credential the
-//! registry still holds. Rotating the credential first would make the disclosure
-//! unfindable: the old value is never registered again by anyone, and every
-//! record carrying it becomes invisible while remaining exactly as readable to
-//! whoever opens the database.
-//!
-//! That is why [`super::respond`] rotates last and revokes first. Revocation
-//! neuters the credential without unregistering it, so it buys containment at no
-//! cost to the inventory; rotation ends the ability to find what is left behind.
-//! The ordering is not a preference, it is forced.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,43 +7,25 @@ use cairn_db::storage::{DbResult, LocalDb, RowExt};
 
 use super::sink::{SinkKind, ALL_SINKS};
 
-/// One durable record found to carry the disclosed credential.
-///
-/// Deliberately has no field that could hold record content. See the module
-/// docs: the absence is the invariant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AffectedRecord {
-    /// Which store.
     pub sink: SinkKind,
-    /// A non-secret address within that store: a row id, or a file path.
     pub locator: String,
-    /// How many registered forms matched. Evidence of extent, not of content.
     pub occurrences: usize,
 }
 
-/// What a scan of every reachable store found.
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
-    /// Records that matched, across every scanned store.
     pub records: Vec<AffectedRecord>,
-    /// Stores this build cannot reach, each with the reason an operator has to
-    /// handle it. Present even when nothing matched anywhere else: the point is
-    /// that the operator learns what was *not* looked at.
     pub manual: Vec<(SinkKind, &'static str)>,
-    /// The turn of each affected packed event, by event id, read from the pack
-    /// while scanning it. Once a scope is archived its hot `events` row is
-    /// gone, and this is the only address left for the derived rows that hang
-    /// off the turn. An address like a locator, never content.
     pub packed_turns: HashMap<String, String>,
 }
 
 impl Inventory {
-    /// Total occurrences across every affected record.
     pub fn total_occurrences(&self) -> usize {
         self.records.iter().map(|record| record.occurrences).sum()
     }
 
-    /// The distinct stores that had at least one match.
     pub fn affected_sinks(&self) -> Vec<SinkKind> {
         let mut sinks: Vec<SinkKind> = Vec::new();
         for record in &self.records {
@@ -95,17 +37,10 @@ impl Inventory {
     }
 }
 
-/// Count occurrences of one registered secret in `text`.
-///
-/// The only function in this module that sees record content, and it returns a
-/// number. Everything the scanners know about a record's contents comes through
-/// here, which is what makes "no plaintext reaches a report" a property of the
-/// call graph rather than of reviewer attention.
 pub fn count_occurrences(snapshot: &Arc<RegistrySnapshot>, secret: &SecretId, text: &str) -> usize {
     count_occurrences_bytes(snapshot, secret, text.as_bytes())
 }
 
-/// [`count_occurrences`] over bytes, for file content that need not be UTF-8.
 pub fn count_occurrences_bytes(
     snapshot: &Arc<RegistrySnapshot>,
     secret: &SecretId,
@@ -115,18 +50,11 @@ pub fn count_occurrences_bytes(
         return 0;
     }
     let mut scrubber = StreamingScrubber::with_snapshot(Arc::clone(snapshot));
-    // The scrubbed output is deliberately discarded. We are asking whether the
-    // credential is here, not producing a clean copy.
     let _ = scrubber.push(bytes);
     let _ = scrubber.flush();
     occurrences_of(&scrubber, secret)
 }
 
-/// Sum a scrubber's detections for one secret.
-///
-/// A process holds many credentials at once, and the snapshot matches all of
-/// them. Filtering by id is what keeps one disclosure from quarantining records
-/// that carry a different, undisclosed credential.
 fn occurrences_of(scrubber: &StreamingScrubber, secret: &SecretId) -> usize {
     scrubber
         .detections()
@@ -137,28 +65,14 @@ fn occurrences_of(scrubber: &StreamingScrubber, secret: &SecretId) -> usize {
         .sum()
 }
 
-/// The directories the file-backed stores live in.
-///
-/// Explicit rather than read from the environment at each call, for two
-/// reasons. A response that has to scan a gigabyte of logs should be able to say
-/// *which* logs — an operator restoring an archived directory has the same
-/// question as a test with a temp directory. And a scanner that silently reaches
-/// into `~/.cairn` is one that cannot be exercised without touching the machine
-/// it runs on, which is how a test suite ends up depending on the developer's
-/// own log history.
 #[derive(Debug, Clone)]
 pub struct InventoryRoots {
-    /// Where the rotated JSONL logs and the runner's stderr file live.
     pub log_dir: PathBuf,
-    /// The scratch root whose per-job `terminals/` directories hold persisted
-    /// scrollback.
     pub scratch_root: PathBuf,
-    /// The configured build root is scanned only while its marker matches.
     pub build_root: Option<cairn_common::executor_paths::BuildRootDeclaration>,
 }
 
 impl InventoryRoots {
-    /// The locations this installation actually uses.
     pub fn host() -> Self {
         Self {
             log_dir: cairn_common::paths::cairn_log_dir(),
@@ -175,8 +89,6 @@ impl Default for InventoryRoots {
     }
 }
 
-/// Scan every reachable store for `secret`, in this installation's own
-/// directories.
 pub async fn take_inventory(
     db: &LocalDb,
     snapshot: &Arc<RegistrySnapshot>,
@@ -185,11 +97,6 @@ pub async fn take_inventory(
     take_inventory_in(db, snapshot, secret, &InventoryRoots::host()).await
 }
 
-/// Scan every reachable store for `secret`, with the file-backed stores rooted
-/// at `roots`.
-///
-/// Derived stores are not scanned: their handling does not depend on what a scan
-/// would find. See [`super::sink`].
 pub async fn take_inventory_in(
     db: &LocalDb,
     snapshot: &Arc<RegistrySnapshot>,
@@ -224,15 +131,11 @@ pub async fn take_inventory_in(
     })
 }
 
-/// A store that is one or more text columns of one table.
 #[derive(Clone, Copy)]
 struct TextColumns {
     sink: SinkKind,
     table: &'static str,
     id_column: &'static str,
-    /// Every column of the table that can carry free text. Listing them
-    /// explicitly rather than scanning `SELECT *` is deliberate: a column added
-    /// later is a decision to make here, not one made silently by a wildcard.
     text_columns: &'static [&'static str],
 }
 
@@ -278,10 +181,6 @@ const STREAM_CHUNKS: TextColumns = TextColumns {
     text_columns: &["data"],
 };
 
-/// Keyed by `input_hash` rather than a row id: the cache holds one row per
-/// (check, inputs) per project and environment, and every one of them carries
-/// the same output. Purging by the hash therefore takes the sibling copies an
-/// id-keyed purge would leave behind.
 const CHECK_RESULTS: TextColumns = TextColumns {
     sink: SinkKind::CheckResultCache,
     table: "check_result_cache",
@@ -296,8 +195,6 @@ const RUN_BATCH_PAYLOADS: TextColumns = TextColumns {
     text_columns: &["payload_json", "patches_json"],
 };
 
-/// Every table-backed store the inventory scans. Iterated rather than called one
-/// by one so adding a store is one line and cannot be half-added.
 const SCANNED_TABLES: &[TextColumns] = &[
     ARTIFACTS,
     MESSAGES,
@@ -351,20 +248,6 @@ async fn scan_text_column(
     .await
 }
 
-/// Scan transcript event rows, live and archived alike.
-///
-/// An archived row's text sits compressed in `data_blob`, so scanning only
-/// `data` would report a clean transcript for exactly the rows that have been
-/// around longest. Git-addressed content is deliberately not resolved here: what
-/// a `gitcoord` row points at is the repository's own history, which is an
-/// [`SinkKind::ExternalCopy`] concern and is reported as manual rather than
-/// silently half-scanned.
-///
-/// Also returns every segment-blob hash the archived `blobbed` rows reference
-/// (a system prompt's static segments, a system init's skeleton and tool set),
-/// so [`scan_archival_segments`] can scan the ones held in the content store.
-/// The rows are not reconstructed here: a blobbed row's `data` is the stub that
-/// names its hashes.
 async fn scan_transcript_events(
     db: &LocalDb,
     snapshot: &Arc<RegistrySnapshot>,
@@ -415,24 +298,8 @@ async fn scan_transcript_events(
     .await
 }
 
-/// `archival_blobs` rows read per page while scanning them.
 const SEGMENT_PAGE_ROWS: i64 = 100;
 
-/// Scan the content-addressed archival segment blobs, wherever they live.
-///
-/// These are the static segments of a system prompt (and a system init's
-/// skeleton and tool set), moved out of their events at archival and
-/// deduplicated by hash. A credential interpolated into a system prompt lands
-/// here, shared by every run whose prompt hashed the same — which is why the
-/// blob is addressed and quarantined by its own hash rather than through any
-/// one event, and why the read gate withholds by that hash whichever store
-/// served it.
-///
-/// Two homes, each segment counted once: the rows still in `archival_blobs`
-/// (compressed, draining into the file archive), paged by hash; then every
-/// `referenced` hash not found there, fetched from the content store. A
-/// referenced segment the store cannot produce because it is offline or
-/// failing fails the inventory rather than reading as clean.
 async fn scan_archival_segments(
     db: &LocalDb,
     snapshot: &Arc<RegistrySnapshot>,
@@ -486,7 +353,6 @@ async fn scan_archival_segments(
         }
         match store.get(&hash).await {
             Ok(Some(bytes)) => out.extend(segment(hash, &bytes)),
-            // Gone from every home: nothing left to serve or scan.
             Ok(None) => {}
             Err(error) => {
                 return Err(cairn_db::storage::DbError::internal(format!(
@@ -498,21 +364,8 @@ async fn scan_archival_segments(
     Ok(out)
 }
 
-/// `history_tier` rows read per page while scanning history packs.
 const PACK_PAGE_ROWS: i64 = 100;
 
-/// Scan the `events` rows of every catalogued history pack, of every scope
-/// kind: executions and thread ranges alike.
-///
-/// A pack is a second copy of its scope's transcript, so a credential in a
-/// packed event is reported twice: once under [`SinkKind::TranscriptEvent`] for
-/// the hot row, once under [`SinkKind::HistoryPack`] for the packed one, both by
-/// event id. Packs are visited a catalog page at a time and decoded one frame
-/// at a time, on the blocking pool. A pack the store cannot produce because it
-/// is offline or failing fails the inventory rather than reading as clean; a
-/// catalogued object the store no longer has is logged and passed over, since
-/// no reader can serve it either. Also returns the turn of each affected event
-/// that has one; see [`Inventory::packed_turns`].
 async fn scan_history_packs(
     db: &LocalDb,
     snapshot: &Arc<RegistrySnapshot>,
@@ -572,16 +425,11 @@ async fn scan_history_packs(
     Ok((out, turns))
 }
 
-/// What [`scan_pack`] found in one history pack.
 struct PackScan {
     records: Vec<AffectedRecord>,
-    /// `(event id, turn id)` of each affected event that has a turn.
     turns: Vec<(String, String)>,
 }
 
-/// Every packed event carrying `secret`, counted over every string the row
-/// holds: the reconstructed `data`, and an unresolved row's stored form. With
-/// each one's turn, by event id, when it has one.
 fn scan_pack(
     bytes: Vec<u8>,
     snapshot: &Arc<RegistrySnapshot>,
@@ -644,11 +492,6 @@ fn count_in_json(
     }
 }
 
-/// Scan the rotated JSONL logs and the runner's stderr file.
-///
-/// These are the residual this issue was opened for: a record written before its
-/// process registered the credential was never scrubbed at the writer, and a
-/// file rotated away by an older build was never scrubbed at all.
 pub fn scan_process_logs(
     snapshot: &Arc<RegistrySnapshot>,
     secret: &SecretId,
@@ -663,8 +506,7 @@ pub fn scan_process_logs(
         if !path.is_file() {
             continue;
         }
-        // The rotated JSONL files plus the launchd-redirected stderr log. Both
-        // are durable records of this process's output.
+        // WHY: `.err.log` is the file the runner's service definition redirects stderr into.
         let is_log = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -683,7 +525,6 @@ pub fn scan_process_logs(
     out
 }
 
-/// Scan persisted execution captures and terminal logs from earlier layouts.
 fn scan_execution_logs(
     snapshot: &Arc<RegistrySnapshot>,
     secret: &SecretId,
@@ -724,16 +565,8 @@ fn scan_execution_logs(
     out
 }
 
-/// Chunk size for streaming a file through the scrubber. The scrubber carries a
-/// bounded suffix across chunk boundaries itself, so this is a memory bound
-/// rather than a correctness parameter.
 const FILE_SCAN_CHUNK: usize = 256 * 1024;
 
-/// Stream one file past the matcher, keeping only the count.
-///
-/// Streamed rather than read whole because a daily log is allowed to reach a
-/// gigabyte, and a remediation pass that exhausts memory is a remediation pass
-/// that does not run.
 fn scan_file(
     path: &Path,
     sink: SinkKind,
@@ -751,7 +584,6 @@ fn scan_file(
     loop {
         match file.read(&mut buffer) {
             Ok(0) => break,
-            // The scrubbed bytes are dropped: this is a search, not a rewrite.
             Ok(read) => {
                 let _ = scrubber.push(&buffer[..read]);
             }
@@ -771,7 +603,6 @@ fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -794,8 +625,6 @@ pub mod testing {
         (registry, secret_id)
     }
 
-    /// The fixture execution with `VALUE` written into one of its events, then
-    /// packed and catalogued. Returns that event's id.
     pub async fn packed_leak(db: &LocalDb, prefix: &str) -> String {
         use cairn_db::storage::history_pack::testing::{publish_for_test, seed_fixture_execution};
         let names = seed_fixture_execution(db, prefix).await;
@@ -829,9 +658,6 @@ mod tests {
     use cairn_common::security::{SecretCategory, SecretMaterial, SecretRegistry};
     #[test]
     fn counting_finds_encoded_forms_too() {
-        // The same matcher the live seams use, so a base64-encoded credential in
-        // a historical log is found by the inventory exactly as it would be
-        // redacted in live output.
         use base64::Engine;
         let (registry, secret) = registry_with("provider-key", VALUE);
         let snapshot = registry.snapshot();
@@ -840,9 +666,6 @@ mod tests {
     }
     #[test]
     fn another_secrets_occurrences_are_not_attributed_to_this_one() {
-        // Two credentials are registered at once in any real process. An
-        // incident is about one of them, and counting the other's matches would
-        // quarantine records that have nothing to do with this disclosure.
         let registry = SecretRegistry::new();
         let mine = SecretId::new("mine");
         let theirs = SecretId::new("theirs");
@@ -877,9 +700,6 @@ mod tests {
     }
     #[test]
     fn an_empty_registry_finds_nothing() {
-        // The post-rotation state. Worth pinning because it is the failure mode
-        // the module docs warn about: after rotation the scan goes quiet while
-        // the records stay exactly as readable.
         let registry = SecretRegistry::new();
         let snapshot = registry.snapshot();
         assert_eq!(
@@ -903,14 +723,8 @@ mod tests {
         assert_eq!(record.sink, SinkKind::ProcessLog);
         assert_eq!(record.occurrences, 1);
         assert_eq!(record.locator, path.to_string_lossy());
-        // The record names where, not what. There is no field to check for the
-        // value because there is no such field.
         assert!(!record.locator.contains(VALUE));
     }
-    /// A credential interpolated into a system prompt lands in a segment the
-    /// file archive holds. The inventory finds it there, reports it once by its
-    /// hash even while a not-yet-offloaded `archival_blobs` copy also exists,
-    /// and the read gate withholds it by that hash.
     #[tokio::test]
     async fn a_secret_in_a_store_held_segment_is_found_once_and_withheld() {
         use cairn_core_base::archival::testing::{
@@ -956,7 +770,6 @@ mod tests {
         assert_eq!(segments[0].locator, hash);
         assert_eq!(segments[0].occurrences, 20);
 
-        // The same segment also still in archival_blobs: still one record.
         db.execute(
             "INSERT INTO archival_blobs(hash, content, created_at) VALUES (?1, ?2, 1)",
             (
@@ -991,7 +804,6 @@ mod tests {
         assert!(served[0].data.contains("incident-store-segment"));
         quarantine().install_for(db.path(), QuarantineSet::from_entries(Vec::new()));
     }
-    /// The search-outbox ops queued for `source_id`.
     async fn outbox_ops(db: &LocalDb, source_id: &str) -> Vec<String> {
         db.query_all(
             "SELECT op FROM search_outbox WHERE source_id = ?1 ORDER BY created_at",
@@ -1001,10 +813,6 @@ mod tests {
         .await
         .unwrap()
     }
-    /// Once its scope is archived a leaked event lives only in its pack. The
-    /// inventory addresses its turn from the pack, and the rebuild drops that
-    /// turn's hot vector and has the index delete the event's document, since
-    /// an upsert with no hot row to re-read would keep it.
     #[tokio::test]
     async fn a_leak_found_only_in_a_pack_loses_its_turn_vector_and_search_document() {
         use cairn_db::storage::history_pack::testing::{archive_for_test, resolve_fixture_issue};
@@ -1046,8 +854,6 @@ mod tests {
             [SinkKind::Embedding.as_str(), SinkKind::SearchIndex.as_str()]
         );
     }
-    /// While the hot row remains, the hot record repairs the index by
-    /// re-reading it through the gate; its packed twin queues nothing more.
     #[tokio::test]
     async fn a_leak_still_hot_is_reindexed_not_deleted() {
         let (registry, secret) = registry_with("packed-hot-key", VALUE);
@@ -1108,7 +914,6 @@ mod tests {
             );
         }
 
-        // An evicted execution's catalog is never dropped: its hot row is gone.
         cairn_db::storage::history_pack::testing::publish_for_test(&db, "exec-1").await;
         db.execute("UPDATE history_tier SET evicted_at = 5", ())
             .await
@@ -1125,15 +930,11 @@ mod tests {
     }
     #[test]
     fn a_file_scan_finds_a_credential_split_across_a_read_chunk() {
-        // A gigabyte log is read in chunks, and a credential that straddles a
-        // chunk boundary is the case a naive chunked search misses. The streaming
-        // scrubber carries the boundary; this pins that we get that for free.
         let (registry, secret) = registry_with("provider-key", VALUE);
         let snapshot = registry.snapshot();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cairn-app.2026-01-01.jsonl");
 
-        // Land the credential so it spans the boundary of the first read.
         let padding = "x".repeat(FILE_SCAN_CHUNK - (VALUE.len() / 2));
         std::fs::write(&path, format!("{padding}{VALUE} trailing")).unwrap();
 

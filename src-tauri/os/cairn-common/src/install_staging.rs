@@ -1,17 +1,7 @@
-//! Shared names for atomic executable installation.
-//!
-//! Staging, replacement, and stale-file cleanup all consume these definitions,
-//! so an installer cannot create a class of sibling that its sweeper does not
-//! recognise. The platform is explicit because a runner commonly names files
-//! for a remote operating system rather than its own.
-
-/// Marks an install attempt's private staging sibling.
 pub const STAGING_INFIX: &str = "cairn-install";
 
-/// Marks an install attempt's rollback copy of the binary it replaced.
 pub const REPLACED_INFIX: &str = "cairn-replaced";
 
-/// Age after which a later install may reclaim an abandoned sibling.
 pub const STAGING_SWEEP_MINUTES: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +10,6 @@ pub enum InstallPlatform {
     Windows,
 }
 
-/// One install attempt's private sibling paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallStaging {
     path: String,
@@ -29,7 +18,6 @@ pub struct InstallStaging {
 }
 
 impl InstallStaging {
-    /// Creates same-directory paths, keeping the final renames on one volume.
     pub fn new(destination: &str, platform: InstallPlatform) -> Self {
         Self::with_token(
             destination,
@@ -38,15 +26,11 @@ impl InstallStaging {
         )
     }
 
-    /// Builds paths from a caller-selected token.
-    ///
-    /// This is useful when an attempt must recover names from durable state and
-    /// lets tests assert exact names rather than patterns.
     pub fn with_token(destination: &str, platform: InstallPlatform, token: &str) -> Self {
         let executable_suffix = match platform {
             InstallPlatform::Posix => "",
-            // Windows executes the staged file for its identity check, and a
-            // path outside PATHEXT is not reliably invokable by PowerShell.
+            // WHY: Windows runs the staged file for its identity check, and PowerShell cannot
+            // reliably invoke a path outside PATHEXT.
             InstallPlatform::Windows => ".exe",
         };
         Self {

@@ -86,7 +86,6 @@ fn classify_with(
     )
 }
 
-/// One file edited from `before` to `after`, under [`CONFIG`] on both sides.
 fn classify_edit(path: &str, before: &str, after: &str) -> CandidateScope {
     let config = config(CONFIG);
     classify_with(
@@ -150,7 +149,6 @@ fn an_unresolved_selector_or_an_unreadable_config_proves_no_pool() {
     );
     assert_eq!(scope.pool, None);
     assert!(matches!(scope.proof, LaneProof::Unproven { .. }));
-    // A pool-less head is never Pool M.
     assert_eq!(scope.entry_scope().pool(), Pool::H);
 
     let readable = config(CONFIG);

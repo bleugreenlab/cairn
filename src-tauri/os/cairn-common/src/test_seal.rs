@@ -1,54 +1,12 @@
-//! The test-process seal: a Rust test binary is structurally unable to reach a
-//! live Cairn home.
-//!
-//! An unsealed test process reaches live state two ways:
-//!
-//! - **Home inheritance.** `HOME` and `CAIRN_HOME` name the live home, so a test
-//!   that saves settings, an agent, or a workflow commits into the workspace
-//!   repository there, and the workspace save path pushes that commit to the
-//!   repository's real origin.
-//! - **Repository discovery.** A build slot's scratch, which an agent shell
-//!   exports as `TMPDIR`, lives under `<home>/build-slots`, and so may a jj-only
-//!   checkout the tests run from. Git run in a directory that is not itself a
-//!   repository walks upward until it finds one, and the first one above a slot
-//!   is the home's own `.git`: a remote set or a commit made "in a temp repo"
-//!   lands in the live workspace repository instead.
-//!
-//! [`seal_process`] closes both before any test runs. It moves `HOME`,
-//! `CAIRN_HOME`, and the temp directory into a fresh root outside every live
-//! home, and puts that root and every live home on `GIT_CEILING_DIRECTORIES`, so
-//! no git command in the process tree can discover a repository at or above
-//! either. The Rust test runner (`scripts/lib/rust-test-scratch.ts`) applies the
-//! same seal to every child it starts and marks it with [`SEALED_ENV`]; a test
-//! binary started any other way, such as a bare `cargo test` from an agent
-//! shell, seals itself. Each test binary calls [`seal_process`] from a
-//! constructor that runs before `main`, because a test that resolved a home
-//! before the seal moved it would keep the live one.
-//!
-//! The seal is also what test processes share: [`shared_cache_root`] names the
-//! run-wide directory where [`publish_shared`] keeps immutable entries (a
-//! pinned jj snapshot, a git and jj fixture template) that every process of
-//! the run reuses and the runner deletes with the seal.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Names the seal root of an already-sealed process. A process that inherits it
-/// leaves its environment alone, so a runner-sealed test, and every child a
-/// sealed test spawns, keeps the one seal it was given.
 pub const SEALED_ENV: &str = "CAIRN_TEST_SEALED";
 
-/// Set by the executor to a command's directory under the cell's own scratch.
-/// When it is set, the inherited `TMPDIR` is a node's travelling scratch and is
-/// never used for test leftovers.
 const CELL_TMPDIR_ENV: &str = "CAIRN_CELL_TMPDIR";
 
-/// The executor's tool cache, sealed out for the reason the runner gives: a test
-/// that builds a fence policy in-process would otherwise grant the machine's
-/// real cache to the sandboxes it spawns.
 const TOOL_CACHE_ENV: &str = "CAIRN_TOOL_CACHE";
 
-/// One sealed process's layout. `home` serves as both `HOME` and `CAIRN_HOME`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seal {
     pub root: PathBuf,
@@ -66,10 +24,6 @@ impl Seal {
     }
 }
 
-/// Every Cairn home this process could treat as live: an explicit `CAIRN_HOME`,
-/// and both default homes under `HOME`. Which default
-/// [`cairn_home`](crate::paths::cairn_home) picks depends on the build mode, so
-/// both are protected whether or not `CAIRN_HOME` is set.
 pub fn live_homes(cairn_home: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut homes = Vec::new();
     if let Some(explicit) = cairn_home.filter(|path| !path.as_os_str().is_empty()) {
@@ -82,9 +36,8 @@ pub fn live_homes(cairn_home: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf
     homes
 }
 
-/// Whether `child` is `parent` or lies beneath it, judged both as written and
-/// with symlinks resolved, so neither macOS's `/var` -> `/private/var` nor a
-/// symlinked home lets a path inside a live home pass as outside it.
+// WHY: judged with symlinks resolved too, so macOS's /var -> /private/var cannot
+// pass a path inside a live home as outside it.
 pub fn is_within(parent: &Path, child: &Path) -> bool {
     if child.starts_with(parent) {
         return true;
@@ -95,9 +48,6 @@ pub fn is_within(parent: &Path, child: &Path) -> bool {
     }
 }
 
-/// The directory the seal root is created in: the first candidate outside every
-/// live home. Candidates run nearest first, so a temp directory that is already
-/// safe is used as is.
 pub fn seal_base(candidates: &[PathBuf], live: &[PathBuf]) -> Option<PathBuf> {
     candidates
         .iter()
@@ -105,10 +55,6 @@ pub fn seal_base(candidates: &[PathBuf], live: &[PathBuf]) -> Option<PathBuf> {
         .cloned()
 }
 
-/// `GIT_CEILING_DIRECTORIES` for a sealed process: whatever the caller already
-/// set, then the seal root, then every live home. Git never climbs into a
-/// ceiling while discovering a repository, so a live home's `.git` cannot be
-/// found from anywhere beneath it, including a test's source checkout.
 pub fn git_ceilings(
     existing: Option<&std::ffi::OsStr>,
     seal_root: &Path,
@@ -123,15 +69,6 @@ pub fn git_ceilings(
     std::env::join_paths(ceilings).unwrap_or_else(|_| seal_root.as_os_str().to_owned())
 }
 
-/// Where a test makes the directory it binds a unix socket fixture in: the
-/// nearest directory, from this process's temp directory up to the base its
-/// seal root was created in, beneath which a fixture path still fits
-/// `sockaddr_un` (104 bytes on macOS, NUL included). See
-/// [`socket_fixture_base_within`].
-///
-/// Panics when not even the seal's base fits: a fixture cannot be placed
-/// anywhere this process is known to be allowed to write, and the remedy is a
-/// shorter temp root from whoever started the process, not a wider fence.
 pub fn socket_fixture_base() -> PathBuf {
     let temp = std::env::temp_dir();
     let seal_root = std::env::var_os(SEALED_ENV)
@@ -145,21 +82,9 @@ pub fn socket_fixture_base() -> PathBuf {
     })
 }
 
-/// The pure rule behind [`socket_fixture_base`]: `temp` itself when a fixture
-/// fits beneath it, otherwise its nearest ancestor that leaves room, but never
-/// above the parent of `seal_root` (the directory the seal was created in).
-///
-/// The walk stays inside that tree because it is the one temp tree a fenced
-/// process is known to write: under an executor cell it is the cell's own temp
-/// directory, and a host-wide root such as `/tmp` is not granted on Linux or
-/// macOS. A seal nested under a long temp directory therefore puts its socket
-/// fixtures in the seal's base rather than leaving the fence's grant. A `temp`
-/// outside the seal (or with no seal) is used only as is.
-///
-/// The reserve covers a fixture's own `/<prefix>XXXXXX/<name>` and the
-/// `/private` that macOS canonicalization adds; a fixture longer than that
-/// shortens its names rather than raising it.
 pub fn socket_fixture_base_within(temp: &Path, seal_root: Option<&Path>) -> Option<PathBuf> {
+    // WHY: macOS's sockaddr_un holds 104 bytes with the NUL, and the reserve
+    // covers a fixture's own name plus the /private canonicalization adds.
     const FIXTURE_RESERVE: usize = 24;
     const SOCKET_PATH_MAX: usize = 103;
     let floor = seal_root
@@ -172,14 +97,6 @@ pub fn socket_fixture_base_within(temp: &Path, seal_root: Option<&Path>) -> Opti
         .map(Path::to_path_buf)
 }
 
-/// The directory every test process of one run shares for immutable,
-/// content-keyed caches, such as a pinned tool snapshot or a fixture template.
-///
-/// Under the Rust test runner that is the run's sealed temp directory, which
-/// the runner hands every process it starts and deletes when the run ends, so
-/// an entry is shared by the whole run and outlives none of it. A process that
-/// sealed itself has a root of its own, removed when it exits. See
-/// [`shared_cache_root_within`] for the rule.
 pub fn shared_cache_root() -> PathBuf {
     let seal_root = std::env::var_os(SEALED_ENV)
         .filter(|value| !value.is_empty())
@@ -187,13 +104,8 @@ pub fn shared_cache_root() -> PathBuf {
     shared_cache_root_within(&std::env::temp_dir(), seal_root.as_deref())
 }
 
-/// The pure rule behind [`shared_cache_root`]: `temp` when it lies inside the
-/// seal, otherwise the seal's own temp directory, and `temp` only when there
-/// is no seal at all.
-///
-/// Never `/tmp` or any other host-wide root. A confined Linux cell grants writes
-/// only inside the tree its seal was created in, and a cache there would also
-/// outlive the run that filled it.
+// WHY: never /tmp or another host root: a confined Linux cell grants writes only
+// inside the tree its seal was created in.
 pub fn shared_cache_root_within(temp: &Path, seal_root: Option<&Path>) -> PathBuf {
     match seal_root {
         Some(root) if temp.starts_with(root) => temp.to_path_buf(),
@@ -202,8 +114,6 @@ pub fn shared_cache_root_within(temp: &Path, seal_root: Option<&Path>) -> PathBu
     }
 }
 
-/// A hex SHA-256 over `parts`, each length-prefixed so that no two different
-/// part lists share a key. The name a [`publish_shared`] entry is keyed by.
 pub fn cache_key<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -214,20 +124,8 @@ pub fn cache_key<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Find the shared cache entry `root/name`, or publish it: `build` creates a
-/// file or directory at the path it is given, which is then renamed into place
-/// whole, so a reader that finds the entry always finds it complete.
-///
-/// Builders take an exclusive lock on `root/<name>.lock` first, so of the test
-/// processes that need an entry at once, one builds it while the rest wait and
-/// then use it. The lock is released when its holder exits, so a builder that
-/// dies leaves the next one free to start; its partial staging path is left
-/// for the run's scratch removal.
-///
-/// An entry is immutable once published and no test may delete one, because a
-/// process beside it may be executing or copying it. Key `name` by everything
-/// the entry's contents depend on ([`cache_key`]); the entry goes when the
-/// run's seal root does.
+// WHY: a published entry is immutable and no test may delete one, because a
+// process beside it may be executing or copying it.
 pub fn publish_shared(
     root: &Path,
     name: &str,
@@ -238,7 +136,6 @@ pub fn publish_shared(
         return Ok(published);
     }
     std::fs::create_dir_all(root)?;
-    // Held until this function returns; dropping the file releases the lock.
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -259,8 +156,6 @@ pub fn publish_shared(
     }
     match std::fs::rename(&staging, &published) {
         Ok(()) => Ok(published),
-        // Someone published without the lock; theirs is complete, so it wins
-        // and only this builder's private staging copy goes.
         Err(_) if published.exists() => {
             remove_staging(&staging);
             Ok(published)
@@ -272,7 +167,6 @@ pub fn publish_shared(
     }
 }
 
-/// Unique among this host's processes and this process's calls.
 fn unique_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -329,11 +223,8 @@ fn set_if_unset(name: &str, value: PathBuf) {
     }
 }
 
-/// Seal this process away from every live Cairn home, unless it is already
-/// sealed. Returns the seal it applied, or `None` when it inherited one.
-///
-/// Mutates the process environment, so it must run before any other thread
-/// exists: call it from a constructor that runs before `main`.
+// WHY: it mutates the process environment, so it runs from a constructor before
+// main, before any other thread exists or any test resolves a home.
 pub fn seal_process() -> Option<Seal> {
     if std::env::var_os(SEALED_ENV).is_some_and(|value| !value.is_empty()) {
         return None;
@@ -356,8 +247,6 @@ pub fn seal_process() -> Option<Seal> {
             .unwrap_or_else(|error| panic!("test seal: cannot create {}: {error}", dir.display()));
     }
 
-    // Toolchains stay where the inherited home keeps them, so a test that runs
-    // cargo still finds it once HOME has moved.
     if let Some(home) = &inherited_home {
         set_if_unset("CARGO_HOME", home.join(".cargo"));
         set_if_unset("RUSTUP_HOME", home.join(".rustup"));
@@ -382,9 +271,6 @@ pub fn seal_process() -> Option<Seal> {
     Some(seal)
 }
 
-/// Remove the seal root when the process exits. Best effort: a test killed
-/// mid-run never reaches exit, and its root is ordinary temp-directory litter
-/// outside every live home.
 #[cfg(unix)]
 fn remove_at_exit(root: &Path) {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -422,8 +308,6 @@ mod tests {
         );
     }
 
-    /// A build slot's scratch is inside the live home, so a temp directory
-    /// there must give way to the system temp roots.
     #[test]
     fn a_temp_directory_inside_a_live_home_gives_way() {
         let live = live_homes(None, Some(Path::new("/home/op")));
@@ -454,9 +338,6 @@ mod tests {
         assert!(!is_within(&home.join("scratch"), &home));
     }
 
-    /// A seal nested under a cell's temp directory leaves no room for a socket
-    /// beneath its own temp, so fixtures climb to the seal's base, which the
-    /// fence grants, and never past it to a host root such as `/tmp`.
     #[test]
     fn socket_fixtures_climb_to_the_seal_base_and_no_further() {
         let cell = PathBuf::from("/home/dev/.cairn-exec/tmp/c0123456789a/t0123456789ab");
@@ -491,7 +372,6 @@ mod tests {
         );
     }
 
-    /// The cache is shared through the sealed temp directory, never a host root.
     #[test]
     fn the_shared_cache_stays_inside_the_seal() {
         let root = PathBuf::from("/cell/cairn-rust-tests-nextest-AbC123");
@@ -530,7 +410,6 @@ mod tests {
                     scope.spawn(|| {
                         publish_shared(root.path(), "entry", |staging| {
                             builds.fetch_add(1, Ordering::SeqCst);
-                            // Long enough that every caller arrives mid-build.
                             std::thread::sleep(std::time::Duration::from_millis(200));
                             std::fs::create_dir(staging)?;
                             std::fs::write(staging.join("file"), b"built")

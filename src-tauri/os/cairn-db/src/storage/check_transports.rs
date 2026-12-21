@@ -1,65 +1,9 @@
-//! A write-check lane's launch transport, stored once per distinct content and
-//! held by reference (cairn/8783).
-//!
-//! The transport is the `*_CONTENT` part of a lane's process environment: the
-//! wave's changed-file list, the executor's base-content bundle when the wave
-//! plans the executor-protocol suite (1.7 to 2.8 MB), and the lint baseline.
-//! Every suite of a wave launches with the same transport, and a restarted
-//! runner must relaunch an open request, a pending wave or a cached rekey with
-//! exactly the bytes it was planned with, never a recomputation against the
-//! checkout as it stands then. So the bytes are durable, and they used to be
-//! durable inline: in each request's `context_json`, the wave's `snapshot_json`
-//! and every entry of `rekeys_json`. Under MVCC an UPDATE logs the whole new
-//! row, so every checkpoint of an in-flight request logged the bundle again.
-//!
-//! Three tables, in the migration `check_transport_payloads`:
-//!
-//! - `check_transport_payloads`: the exact serialization of the ordered
-//!   `(name, value)` pairs, keyed by `(project_id, sha256 of those bytes)`.
-//!   Inserted once, never updated.
-//! - `check_transport_owners`: one edge per durable owner slot that may still
-//!   launch from a payload: a request (slot 0), a wave (slot 0 for its initial
-//!   plan, `1 + i` for the rekey after fixer fold `i`).
-//! - `check_transport_pins`: one small row per payload that every attachment
-//!   rewrites and every collection deletes (see below).
-//!
-//! # Lifecycle
-//!
-//! An owner attaches in the transaction that writes its own row ([`attach`]):
-//! the payload if absent, its pin, its edge. It releases in the transaction
-//! that ends its ability to launch ([`release`]): a request when it settles, a
-//! wave when it is delivered. A release collects each payload it held that no
-//! other edge holds ([`collect_if_unowned`]). Retention deleting an owner row
-//! releases it in the same transaction ([`release_owner_rows`]). The evictor's
-//! two sweeps ([`STALE_EDGE_WALK`], [`PAYLOAD_WALK`]) are the backstop for an
-//! owner deleted by a cascade and for a payload two concurrent releases each
-//! left to the other; neither is the ordinary path.
-//!
-//! # Why the pin
-//!
-//! A `LocalDb::write` is `BEGIN CONCURRENT`: two transactions conflict only on
-//! a shared row or unique key (`docs/database.md`, "Write skew"). An attachment
-//! to a payload that already exists writes only its new edge, and a collection
-//! of that payload deletes only the payload. Each would see the condition it
-//! relies on in its own snapshot, both would commit, and the edge would name a
-//! deleted payload. Rewriting the payload row to make them collide would log
-//! the whole bundle again, the cost this module exists to remove; an exclusive
-//! collector alone is not enough either, because a concurrent transaction that
-//! began before it still commits after it. Both writing the payload's pin,
-//! a row of a few dozen bytes, makes the engine abort one of them, and the
-//! retry sees the other's outcome. The foreign keys from pins and edges to the
-//! payload are a second guard: a collector whose snapshot already shows an
-//! edge cannot delete the payload under it.
-
 use sha2::{Digest, Sha256};
 
 use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 
-/// The ordered `(name, value)` pairs a lane's processes receive.
 pub type Transport = Vec<(String, String)>;
 
-/// A transport in its stored form: the one serialization of its pairs, and
-/// the digest of exactly those bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransportPayload {
     digest: String,
@@ -67,8 +11,6 @@ pub struct TransportPayload {
 }
 
 impl TransportPayload {
-    /// The stored form of `entries`, in their order. Nothing is sorted,
-    /// normalized or filtered: the bytes read back are the bytes given.
     pub fn encode(entries: &[(String, String)]) -> Self {
         let json = serde_json::to_string(entries).expect("string pairs always serialize");
         Self {
@@ -93,12 +35,9 @@ fn digest_of(json: &str) -> String {
         .collect()
 }
 
-/// Which kind of durable row holds an edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnerKind {
-    /// A `check_requests` row, by `id`.
     Request,
-    /// A `write_check_waves` row, by `id`.
     Wave,
 }
 
@@ -119,21 +58,14 @@ impl OwnerKind {
     }
 }
 
-/// The slot of a wave's rekey after fixer fold `index`; slot 0 is its
-/// initial plan, and a request's only slot.
 pub fn rekey_slot(index: usize) -> i64 {
     index as i64 + 1
 }
 
-/// What [`attach`] found in the owner's slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Attached {
-    /// The slot was empty and now holds the payload.
     New,
-    /// The slot already held this payload: an idempotent repeat.
     Held,
-    /// The slot holds a different payload, which stays. Sealed bytes are
-    /// never replaced.
     Conflict { held: String },
 }
 
@@ -162,15 +94,9 @@ pub(crate) const OWNER_EDGES: &str = "SELECT digest FROM check_transport_owners 
      WHERE project_id = ?1 AND owner_kind = ?2 AND owner_id = ?3";
 pub(crate) const OWNER_RELEASE: &str = "DELETE FROM check_transport_owners \
      WHERE project_id = ?1 AND owner_kind = ?2 AND owner_id = ?3";
-/// Whether any edge holds a payload: one seek of the digest index.
 pub(crate) const DIGEST_OWNED: &str =
     "SELECT 1 FROM check_transport_owners WHERE digest = ?2 AND project_id = ?1 LIMIT 1";
 
-/// Hold `payload` in `owner`'s `slot`, inside the caller's write transaction:
-/// the payload if this project has no copy yet, its pin, then the edge.
-///
-/// An owner attaches in the transaction that writes its own row, so a crash
-/// leaves the row with its edge and payload or neither.
 pub async fn attach(
     conn: &TrackedConnection,
     project_id: &str,
@@ -210,8 +136,6 @@ pub async fn attach(
     Ok(Attached::New)
 }
 
-/// Make `payload` present and pinned. An existing payload is only sought,
-/// never rewritten; its pin is what this transaction writes.
 async fn pin(
     conn: &TrackedConnection,
     project_id: &str,
@@ -247,9 +171,6 @@ async fn pin(
     Ok(())
 }
 
-/// Drop every edge `owner` holds, inside the caller's write transaction, and
-/// collect each payload that no other edge holds. Returns the payloads
-/// collected.
 pub async fn release(
     conn: &TrackedConnection,
     project_id: &str,
@@ -280,9 +201,6 @@ pub async fn release(
     Ok(collected)
 }
 
-/// Delete a payload and its pin when no edge holds it, inside the caller's
-/// write transaction. Deleting the pin is what an attachment racing this
-/// collection conflicts with.
 pub async fn collect_if_unowned(
     conn: &TrackedConnection,
     project_id: &str,
@@ -298,7 +216,6 @@ pub async fn collect_if_unowned(
     Ok(conn.execute(PAYLOAD_DELETE, (project_id, digest)).await? > 0)
 }
 
-/// Why a referenced transport cannot be read back.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportReadError {
     #[error("launch transport {digest} is missing from project {project_id}")]
@@ -317,9 +234,6 @@ pub enum TransportReadError {
     },
 }
 
-/// The exact pairs a payload holds. A payload that is absent, or whose bytes
-/// no longer hash to the digest that names them, is an error: a caller
-/// launches from the stored bytes or not at all.
 pub async fn load(
     db: &LocalDb,
     project_id: &str,
@@ -347,8 +261,6 @@ pub async fn load(
     serde_json::from_str(&json).map_err(|error| corrupt(error.to_string()))
 }
 
-/// Release the owners among `rowids` of `table` (`check_requests` or
-/// `write_check_waves`), inside the transaction about to delete those rows.
 pub async fn release_owner_rows(
     conn: &TrackedConnection,
     table: &str,
@@ -379,40 +291,26 @@ pub async fn release_owner_rows(
     Ok(())
 }
 
-// --- the evictor's backstop sweeps ------------------------------------------
-
-/// Edges in rowid order, each with what its owner probe needs.
 pub(crate) const STALE_EDGE_WALK: &str = "SELECT rowid, project_id, owner_kind, owner_id, digest \
      FROM check_transport_owners WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
-/// Whether a request may still launch: it exists and is open. `state`
-/// precedes `context_json`, so the probe reads no overflow.
+// WHY: `state` precedes `context_json` in the row, so this probe reads no overflow page.
 pub(crate) const REQUEST_OWNER_OPEN: &str = "SELECT 1 FROM check_requests \
      WHERE id = ?1 AND state IN ('accepted','queued','granted','running')";
-/// Whether a wave may still launch or replay: it exists and is undelivered.
 pub(crate) const WAVE_OWNER_PENDING: &str =
     "SELECT 1 FROM write_check_waves WHERE id = ?1 AND delivered = 0";
 pub(crate) const EDGE_DELETE: &str = "DELETE FROM check_transport_owners WHERE rowid = ?1";
-/// Payloads in rowid order, with their size. Every column read precedes the
-/// payload.
+// WHY: every column read precedes the payload, so the walk reads no overflow page.
 pub(crate) const PAYLOAD_WALK: &str = "SELECT rowid, project_id, digest, byte_len \
      FROM check_transport_payloads WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
 
-/// Rows one sweep page reads.
 pub const SWEEP_PAGE_ROWS: usize = 32;
-/// Payload bytes one sweep page deletes. A single payload larger than this
-/// still goes, alone in its page.
 pub const SWEEP_PAGE_BYTES: i64 = 4 * 1024 * 1024;
 
-/// One page of a backstop sweep.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SweepPage {
-    /// Rows deleted: edges in the edge phase, payloads in the payload phase.
     pub rows: usize,
-    /// Payload bytes deleted.
     pub bytes: u64,
-    /// The last rowid read, from which the next page continues.
     pub last: i64,
-    /// The walk reached the end of its table.
     pub finished: bool,
 }
 
@@ -432,9 +330,6 @@ async fn owner_may_launch(
     Ok(live)
 }
 
-/// Delete the edges after `after` whose owner is gone, settled or delivered,
-/// with any payload that leaves unowned. Eligibility is read again inside
-/// the deleting transaction, so an owner that is live there keeps its edge.
 pub async fn sweep_stale_edges(db: &LocalDb, after: i64) -> DbResult<SweepPage> {
     let (stale, last, finished) = db
         .read(move |conn| {
@@ -456,9 +351,6 @@ pub async fn sweep_stale_edges(db: &LocalDb, after: i64) -> DbResult<SweepPage> 
                 let mut finished = walked.len() < SWEEP_PAGE_ROWS;
                 let mut last = after;
                 let mut stale = Vec::new();
-                // Releasing an edge may free its payload in the same write, so
-                // the page is bounded by the payload bytes it could free: at
-                // most SWEEP_PAGE_BYTES, or one payload larger than that.
                 let mut bytes = 0i64;
                 for (rowid, project_id, kind, owner_id, digest) in walked {
                     if !owner_may_launch(conn, OwnerKind::parse(&kind), &owner_id).await? {
@@ -475,7 +367,6 @@ pub async fn sweep_stale_edges(db: &LocalDb, after: i64) -> DbResult<SweepPage> 
                         };
                         drop(sized);
                         if !stale.is_empty() && bytes + size > SWEEP_PAGE_BYTES {
-                            // The next page starts at this edge.
                             finished = false;
                             break;
                         }
@@ -525,7 +416,6 @@ pub async fn sweep_stale_edges(db: &LocalDb, after: i64) -> DbResult<SweepPage> 
     })
 }
 
-/// [`collect_if_unowned`], answering the bytes it freed.
 async fn collect_measured(
     conn: &TrackedConnection,
     project_id: &str,
@@ -549,9 +439,6 @@ async fn collect_measured(
     })
 }
 
-/// Delete the payloads after `after` that no edge holds, at most
-/// [`SWEEP_PAGE_BYTES`] a page. Ownership is read again inside the deleting
-/// transaction, which also deletes the pin an attachment would write.
 pub async fn sweep_unowned_payloads(db: &LocalDb, after: i64) -> DbResult<SweepPage> {
     let walked = db
         .query_all(PAYLOAD_WALK, (after, SWEEP_PAGE_ROWS as i64), |row| {
@@ -571,7 +458,6 @@ pub async fn sweep_unowned_payloads(db: &LocalDb, after: i64) -> DbResult<SweepP
             .is_some();
         if !owned {
             if !selected.is_empty() && bytes + size > SWEEP_PAGE_BYTES {
-                // The next page starts at this payload.
                 finished = false;
                 break;
             }

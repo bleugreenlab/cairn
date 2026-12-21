@@ -1,17 +1,3 @@
-//! The merge queue's durable state: checked-in exact heads, the candidate
-//! batches built from them, the check lanes each batch sealed, and the events
-//! and follow-up effects every transition owes (docs/checks.md, "Merge
-//! queue").
-//!
-//! Every write is one short transaction over this database alone; nothing here
-//! waits on the fleet, a store or the forge. A write that can be refused reads
-//! what it depends on before it writes anything, so a refusal commits nothing,
-//! and those reads conflict with any concurrent writer of the same rows. Batch
-//! transitions are fenced: the writer names the `claim_generation` it read, and
-//! loses (changing nothing) when another writer moved the batch first. Each
-//! transition writes its `merge_queue_events` row and any outbox items in the
-//! same transaction.
-
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::Value;
 
@@ -73,8 +59,6 @@ fn parse_risk_tier(text: &str) -> DbResult<RiskTier> {
 }
 
 text_enum!(
-    /// Where a checked-in head stands. `Queued` and `Batched` are active; at
-    /// most one active entry exists per PR.
     EntryState {
         Queued => "queued",
         Batched => "batched",
@@ -110,15 +94,12 @@ async fn entry_activity_changed(conn: &TrackedConnection, issue_id: &str) -> DbR
 }
 
 text_enum!(
-    /// Why an entry left the queue without landing or being ejected.
     WithdrawReason {
         FilerRequested => "filer_requested",
         OperatorRequested => "operator_requested",
         OperatorDirectMerge => "operator_direct_merge",
         IssueClosed => "issue_closed",
-        /// The PR closed without landing, in Cairn or on the forge.
         PullRequestClosed => "pull_request_closed",
-        /// The PR's head moved off the checked-in head.
         HeadMoved => "head_moved",
     }
 );
@@ -139,10 +120,8 @@ fn parse_entry_wait(text: &str) -> DbResult<EntryWait> {
 }
 
 text_enum!(
-    /// Where a recovery incident stands.
     IncidentState {
         Open => "open",
-        /// The breaker's round bound was reached; a person was asked.
         Escalated => "escalated",
         Resolved => "resolved",
     }
@@ -186,10 +165,6 @@ impl BatchState {
         matches!(self, Self::Landed | Self::Ejected | Self::Aborted)
     }
 
-    /// Whether a batch in `self` may move to `to`. A live batch may stay in
-    /// its state (changing only its wait or reason); a terminal batch never
-    /// moves. A red batch verifies its survivors in child batches and ends
-    /// ejected or aborted itself: survivors land through their own batch.
     pub fn can_become(self, to: Self) -> bool {
         use BatchState::*;
         match (self, to) {
@@ -204,8 +179,6 @@ impl BatchState {
 }
 
 text_enum!(
-    /// An operational wait inside a live batch state. A wait is never a
-    /// verdict: a batch waiting on capacity or results is not red.
     BatchWait {
         AwaitingPlacement => "awaiting_placement",
         AwaitingPlatform => "awaiting_platform",
@@ -215,12 +188,10 @@ text_enum!(
 );
 
 text_enum!(
-    /// What becomes of a member entry when its batch settles.
     EntryDisposition {
         Landed => "landed",
         Ejected => "ejected",
         Escalated => "escalated",
-        /// Back to the queue with its priority and check-in time unchanged.
         Requeued => "queued",
     }
 );
@@ -235,7 +206,6 @@ impl EntryDisposition {
     }
 }
 
-/// An authorized exact head to check in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewEntry {
     pub project_id: String,
@@ -247,15 +217,11 @@ pub struct NewEntry {
     pub risk_tier: RiskTier,
     pub risk_reason: Option<String>,
     pub scope_json: Option<String>,
-    /// The entry this one re-enters after (a fix round); its first check-in
-    /// time carries forward.
     pub reentry_of: Option<String>,
     pub fix_round: i64,
-    /// The harness publication, execution and node that asked for the head.
     pub publication_id: Option<String>,
     pub execution_id: Option<String>,
     pub node_id: Option<String>,
-    /// The harness submission the head came from.
     pub submission_id: Option<String>,
     pub precondition: Option<VerifiedPrecondition>,
     pub now_ms: i64,
@@ -282,22 +248,15 @@ pub struct QueueEntry {
     pub state: EntryState,
     pub state_reason: Option<String>,
     pub state_since_ms: i64,
-    /// The batch holding a batched entry's claim, the only one that may
-    /// settle it. `None` exactly when the entry is not batched.
     pub owner_batch_id: Option<String>,
     pub publication_id: Option<String>,
     pub execution_id: Option<String>,
     pub node_id: Option<String>,
     pub submission_id: Option<String>,
-    /// The wait the entry stands in, cleared whenever its state changes.
     pub wait: Option<EntryWait>,
     pub wait_since_ms: Option<i64>,
-    /// When the wait's owner was last told of it.
     pub wait_notified_ms: Option<i64>,
-    /// The incident the entry was ejected under, or its fix re-entry
-    /// inherited.
     pub incident_ref: Option<String>,
-    /// The base a `base_red` wait holds the entry off.
     pub wait_base_sha: Option<String>,
     pub precondition: Option<VerifiedPrecondition>,
 }
@@ -363,18 +322,12 @@ fn map_entry(row: &turso::Row) -> DbResult<QueueEntry> {
     })
 }
 
-/// How a check-in ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckIn {
     Inserted(String),
-    /// The same head is already active: check-in is idempotent.
     AlreadyActive(String),
     ActiveUnderOtherPrecondition(String),
-    /// The PR is active at another head; that entry must be withdrawn first.
-    ActiveAtOtherHead {
-        entry_id: String,
-        head_sha: String,
-    },
+    ActiveAtOtherHead { entry_id: String, head_sha: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,24 +338,15 @@ pub struct NewBatch {
     pub parent_batch_id: Option<String>,
     pub incident_ref: Option<String>,
     pub base_sha: String,
-    /// Members in candidate order.
     pub entry_ids: Vec<String>,
     pub now_ms: i64,
 }
 
-/// How an attempt to assemble a batch ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchAssembly {
     Created(String),
-    /// The batch does not fit its parent: a recovery batch runs on its
-    /// parent's base while the parent verifies survivors. Nothing was written.
     Refused(String),
-    /// A member could not be claimed (another batch took it, it was
-    /// withdrawn, or it is not the parent's member); nothing was written.
-    Stale {
-        entry_id: String,
-        reason: String,
-    },
+    Stale { entry_id: String, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -457,16 +401,11 @@ fn map_batch(row: &turso::Row) -> DbResult<QueueBatch> {
     })
 }
 
-/// The outbox kind that tells the harness an entry's ejection is confirmed and
-/// opens its fix. A transition may owe one only for an entry it ejects.
 pub const CONFIRMED_EJECTION: &str = "confirmed_ejection";
 pub const ESCALATION: &str = "escalation";
 
-/// The outbox kind that owes the cancellation of a batch's open lanes.
 pub const ABORT_BATCH: &str = "abort_batch";
 
-/// Owe a follow-up effect outside a batch transition (a withdrawal's abort).
-/// Deduplicated by `dedupe_key`, like a transition's.
 pub async fn enqueue_outbox(
     db: &LocalDb,
     project_id: &str,
@@ -486,8 +425,6 @@ pub async fn enqueue_outbox(
     .await
 }
 
-/// A follow-up effect a transition owes, deduplicated per project by
-/// `dedupe_key` so a replayed transition never owes it twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewOutboxItem {
     pub dedupe_key: String,
@@ -507,37 +444,25 @@ pub struct OutboxItem {
     pub attempts: i64,
 }
 
-/// A fenced batch transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchTransition {
     pub batch_id: String,
-    /// The generation the writer read; the transition applies only at it.
     pub expected_generation: i64,
     pub to: BatchState,
     pub wait: Option<BatchWait>,
     pub reason: Option<String>,
-    /// What becomes of member entries, each of which must be a member of this
-    /// batch and currently batched.
     pub entries: Vec<(String, EntryDisposition)>,
     pub outbox: Vec<NewOutboxItem>,
-    /// The breaker bookkeeping the decision owes, committed with it.
     pub incident: Option<IncidentUpdate>,
     pub now_ms: i64,
 }
 
-/// What a recovery decision does to its incident, applied in the transaction
-/// of the batch transition that carries the decision, so a lost or replayed
-/// decision never counts a round, escalates or attaches twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidentUpdate {
     pub incident_id: String,
-    /// Fix rounds to count, each through the breaker window.
     pub rounds: u32,
     pub window_ms: i64,
-    /// Settle the incident escalated.
     pub escalate: bool,
-    /// Entries ejected under the incident, which their fix re-entries
-    /// inherit.
     pub attach: Vec<String>,
 }
 
@@ -553,27 +478,13 @@ const INCIDENT_SETTLE_SQL: &str = "UPDATE merge_queue_incidents SET state = ?1, 
      escalated_at_ms = CASE WHEN ?1 = 'escalated' THEN ?2 ELSE escalated_at_ms END \
      WHERE id = ?3 AND state = 'open'";
 
-/// How a fenced write ended. Every variant but `Applied` changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fenced {
-    Applied {
-        generation: i64,
-    },
+    Applied { generation: i64 },
     Unknown,
-    /// Another writer moved the batch first.
-    Lost {
-        generation: i64,
-        state: BatchState,
-    },
-    Illegal {
-        from: BatchState,
-        to: BatchState,
-    },
-    /// A named member entry is not this batch's to settle.
-    EntryNotHeld {
-        entry_id: String,
-    },
-    /// The write does not fit the batch as it stands.
+    Lost { generation: i64, state: BatchState },
+    Illegal { from: BatchState, to: BatchState },
+    EntryNotHeld { entry_id: String },
     Refused(String),
 }
 
@@ -782,20 +693,6 @@ async fn member_ids_conn(conn: &TrackedConnection, batch_id: &str) -> DbResult<V
     Ok(ids)
 }
 
-/// Why `batch` may not confirm the ejection of exactly `ejected`, or `None`
-/// when it may. The decision is judged whole: which entries go and which stay.
-///
-/// A suspect stays tentatively quarantined (batched, held by the red batch)
-/// until the evidence is in. When some of the batch's members are retained,
-/// that evidence is a survivor batch of exactly the retained members that
-/// actually landed: a smaller or different survivor set proves nothing about
-/// the combination that would remain, and a queued, red or aborted survivor
-/// confirms nothing. A landed survivor contrasts one suspect at a time, so
-/// ejecting several beside retained members also needs each of them witnessed
-/// red alone. When no member is retained, every ejected entry needs that solo
-/// witness: the batch itself held only that entry, or a recovery probe of that
-/// entry alone ended red. Requeueing a member is retaining it unverified, so it
-/// never counts as the no-survivor case.
 async fn ejection_unwitnessed(
     conn: &TrackedConnection,
     batch: &QueueBatch,
@@ -873,8 +770,6 @@ async fn batch_conn(conn: &TrackedConnection, batch_id: &str) -> DbResult<Option
     rows.next().await?.map(|row| map_batch(&row)).transpose()
 }
 
-/// Move `entry` to `to`, held by `owner` (which must be set exactly when `to`
-/// is batched), conditional on the state and owner the caller read.
 async fn set_entry_state_conn(
     conn: &TrackedConnection,
     entry: &QueueEntry,
@@ -927,7 +822,6 @@ async fn set_entry_state_conn(
     Ok(())
 }
 
-/// Check an authorized exact head into the queue in its own transaction.
 pub async fn check_in(db: &LocalDb, entry: &NewEntry) -> DbResult<CheckIn> {
     let entry = entry.clone();
     db.write(move |conn| {
@@ -937,10 +831,6 @@ pub async fn check_in(db: &LocalDb, entry: &NewEntry) -> DbResult<CheckIn> {
     .await
 }
 
-/// Check an authorized exact head into the queue inside the caller's
-/// transaction, so the check-in commits or rolls back with the caller's own
-/// writes. Idempotent for the same head; a PR active at another head is
-/// refused until that entry leaves.
 pub async fn check_in_tx(conn: &TrackedConnection, entry: &NewEntry) -> DbResult<CheckIn> {
     let mut rows = conn
         .query(
@@ -1025,29 +915,14 @@ pub async fn check_in_tx(conn: &TrackedConnection, entry: &NewEntry) -> DbResult
     Ok(CheckIn::Inserted(id))
 }
 
-/// How a withdrawal ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Withdrawal {
-    /// Withdrawn. `live_batch` names the live batch it was a member of, whose
-    /// abort the withdrawal owes through the outbox ([`abort_batch_key`]),
-    /// written in the same transaction: the candidate no longer has its
-    /// authority.
-    Withdrawn {
-        live_batch: Option<String>,
-    },
-    /// The entry's batch was admitted to publication before this withdrawal
-    /// ([`admit_publication`]), so the publication is ordered first and the
-    /// entry is unchanged. Its landing outcome follows; a withdrawal after a
-    /// publication that did not land applies.
-    Publishing {
-        batch_id: String,
-    },
-    /// Already out of the queue; nothing changed.
+    Withdrawn { live_batch: Option<String> },
+    Publishing { batch_id: String },
     AlreadyInactive(EntryState),
     Unknown,
 }
 
-/// The outbox key of the abort owed for `batch_id`, one per batch.
 pub fn abort_batch_key(batch_id: &str) -> String {
     format!("{ABORT_BATCH}:{batch_id}")
 }
@@ -1086,9 +961,6 @@ pub async fn assess_withdrawal(db: &LocalDb, entry_id: &str) -> DbResult<Withdra
     .await
 }
 
-/// Withdraw an entry. Idempotent. A withdrawal from a live batch owes that
-/// batch's abort in the same transaction, so no crash can leave the entry
-/// withdrawn and the abort unowed.
 pub async fn withdraw(
     db: &LocalDb,
     entry_id: &str,
@@ -1135,34 +1007,17 @@ pub async fn withdraw(
     .await
 }
 
-/// Whether a batch was admitted to publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationAdmission {
-    /// Admitted under `policy_json`, the stored base-merge policy the gate
-    /// read in the admitting transaction. The batch now waits `publishing`.
     Admitted {
         generation: i64,
         policy_json: Option<String>,
     },
-    /// Not admitted; nothing changed.
     Refused(String),
 }
 
-/// The stored base-merge policy (`None`: the project has none) decides
-/// whether the queue may land: `Err` names why not.
 pub type PolicyOpen = std::sync::Arc<dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync>;
 
-/// Admit batch `batch_id` to publication as attempt `publication_id`: the one
-/// point publication is ordered against withdrawal and the base-merge policy.
-/// In one transaction it checks the batch is live and not already publishing,
-/// that each `(entry_id, head_sha)` in `members` is still batched by it at
-/// that head with an authorization, and that `policy_open` accepts the
-/// project's stored policy, then marks the batch `publishing` and records the
-/// attempt as its `publication_ref`. A withdrawal or policy change that
-/// committed earlier refuses here; one that commits later is ordered after the
-/// publication (a withdrawal answers [`Withdrawal::Publishing`]). The recorded
-/// attempt is what lets an admission a crash left behind be reconciled against
-/// the attempt's journal ([`publishing_batches`]).
 pub async fn admit_publication(
     db: &LocalDb,
     batch_id: &str,
@@ -1251,11 +1106,6 @@ pub async fn admit_publication(
     .await
 }
 
-/// Release batch `batch_id`'s admission to publication as attempt
-/// `publication_id`, after that attempt published nothing (refused, stale,
-/// never sent, or settled not landed), so its members may be withdrawn and it
-/// may be published again. `false` when the batch is finished, is not
-/// publishing, or is publishing as another attempt.
 pub async fn release_publication(
     db: &LocalDb,
     batch_id: &str,
@@ -1282,8 +1132,6 @@ pub async fn release_publication(
     .await
 }
 
-/// Every live batch admitted to publication, across projects: each names the
-/// attempt it was admitted as in `publication_ref`.
 pub async fn publishing_batches(db: &LocalDb) -> DbResult<Vec<QueueBatch>> {
     db.query_all(
         format!(
@@ -1297,9 +1145,6 @@ pub async fn publishing_batches(db: &LocalDb) -> DbResult<Vec<QueueBatch>> {
     .await
 }
 
-/// Set a live batch's wait to `wait` in its current state, advancing its
-/// claim generation and recording the event. `publication_ref`, when given,
-/// replaces the batch's recorded publication attempt.
 async fn set_batch_wait_conn(
     conn: &TrackedConnection,
     batch: &QueueBatch,
@@ -1341,12 +1186,6 @@ async fn set_batch_wait_conn(
     Ok(generation)
 }
 
-/// Assemble a batch and claim its members in one transaction. An ordinary or
-/// main-red-fix batch claims queued entries. A recovery batch runs on its
-/// parent's base while the parent verifies survivors, and names entries the
-/// parent holds: a survivor batch takes over their claim (it is the batch that
-/// may land them), while a recovery probe only reads them, since its target-only
-/// evidence settles nothing.
 pub async fn create_batch(db: &LocalDb, batch: &NewBatch) -> DbResult<BatchAssembly> {
     if batch.entry_ids.is_empty() {
         return Err(DbError::internal("a merge queue batch needs a member"));
@@ -1483,8 +1322,6 @@ pub async fn create_batch(db: &LocalDb, batch: &NewBatch) -> DbResult<BatchAssem
     .await
 }
 
-/// Apply a fenced transition, with its member dispositions, event and outbox
-/// items, in one transaction.
 pub async fn transition_batch(db: &LocalDb, transition: &BatchTransition) -> DbResult<Fenced> {
     transition_batch_with_cap(db, transition, None).await
 }
@@ -1740,8 +1577,6 @@ pub async fn transition_batch_with_cap(
     .await
 }
 
-/// Record the sealed candidate a queued batch will run and publish. A batch
-/// seals once: the candidate it is checked on is the one it publishes.
 pub async fn seal_candidate(
     db: &LocalDb,
     batch_id: &str,
@@ -1817,8 +1652,6 @@ pub async fn get_entry(db: &LocalDb, entry_id: &str) -> DbResult<Option<QueueEnt
     .await
 }
 
-/// The issue's active entry. At most one exists: `check_in_tx` keys the
-/// active entry by issue, since an issue has one PR at a time.
 pub async fn active_entry_for_issue_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -1854,7 +1687,6 @@ pub async fn get_entry_conn(
     entry_conn(conn, entry_id).await
 }
 
-/// A project's active entries, oldest check-in first.
 pub async fn active_entries(db: &LocalDb, project_id: &str) -> DbResult<Vec<QueueEntry>> {
     db.query_all(
         format!(
@@ -1929,7 +1761,6 @@ pub async fn active_incidents(db: &LocalDb, project_id: &str) -> DbResult<Vec<Qu
     ).await
 }
 
-/// A project's live batches, oldest first.
 pub async fn live_batches(db: &LocalDb, project_id: &str) -> DbResult<Vec<QueueBatch>> {
     db.query_all(
         format!(
@@ -1943,7 +1774,6 @@ pub async fn live_batches(db: &LocalDb, project_id: &str) -> DbResult<Vec<QueueB
     .await
 }
 
-/// A batch's member entry ids in candidate order.
 pub async fn batch_members(db: &LocalDb, batch_id: &str) -> DbResult<Vec<String>> {
     db.query_all(
         "SELECT entry_id FROM merge_queue_batch_members WHERE batch_id = ?1 ORDER BY position",
@@ -1953,9 +1783,6 @@ pub async fn batch_members(db: &LocalDb, batch_id: &str) -> DbResult<Vec<String>
     .await
 }
 
-/// Record the check request filed for one of a batch's sealed lanes. A lane
-/// keeps the first request recorded for it, so a replayed filing returns the
-/// request already persisted rather than a second one.
 pub async fn record_lane_request(
     db: &LocalDb,
     batch_id: &str,
@@ -2007,8 +1834,6 @@ pub async fn record_lane_request(
     .await
 }
 
-/// Record the observation that settled a lane. False when the lane has no
-/// request or already settled with another observation.
 pub async fn settle_lane(
     db: &LocalDb,
     batch_id: &str,
@@ -2032,7 +1857,6 @@ pub async fn settle_lane(
     Ok(changed == 1)
 }
 
-/// A batch's lanes: key, request and settling observation.
 pub async fn batch_lanes(
     db: &LocalDb,
     batch_id: &str,
@@ -2046,7 +1870,6 @@ pub async fn batch_lanes(
     .await
 }
 
-/// Outbox items due at `now_ms`, oldest first.
 pub async fn due_outbox(db: &LocalDb, now_ms: i64, limit: usize) -> DbResult<Vec<OutboxItem>> {
     db.query_all(
         "SELECT id, project_id, dedupe_key, kind, subject_id, payload_json, attempts \
@@ -2071,8 +1894,6 @@ pub async fn due_outbox(db: &LocalDb, now_ms: i64, limit: usize) -> DbResult<Vec
     .await
 }
 
-/// Mark the outbox item `dedupe_key` of `project_id` delivered, for an effect
-/// delivered eagerly by the writer that owed it. Idempotent.
 pub async fn mark_outbox_delivered_by_key(
     db: &LocalDb,
     project_id: &str,
@@ -2088,7 +1909,6 @@ pub async fn mark_outbox_delivered_by_key(
     Ok(())
 }
 
-/// Mark an outbox item delivered. Idempotent.
 pub async fn mark_outbox_delivered(db: &LocalDb, id: i64, now_ms: i64) -> DbResult<()> {
     db.execute(
         "UPDATE merge_queue_outbox SET delivered_at_ms = ?1, attempts = attempts + 1 \
@@ -2099,7 +1919,6 @@ pub async fn mark_outbox_delivered(db: &LocalDb, id: i64, now_ms: i64) -> DbResu
     Ok(())
 }
 
-/// Record a failed delivery attempt and when to try again.
 pub async fn defer_outbox(
     db: &LocalDb,
     id: i64,
@@ -2119,7 +1938,6 @@ pub async fn defer_outbox(
     Ok(())
 }
 
-/// The project's persisted ordinary batch-size cap, if one was ever set.
 pub async fn batch_cap(db: &LocalDb, project_id: &str) -> DbResult<Option<i64>> {
     db.query_opt(
         "SELECT batch_cap FROM merge_queue_project_state WHERE project_id = ?1",
@@ -2159,12 +1977,6 @@ async fn set_batch_cap_conn(
     Ok(())
 }
 
-/// Put an active entry in `wait`, or take it out of any with `None`.
-/// `base_sha` is the base a `base_red` wait holds it off, and is cleared with
-/// any other wait. A change starts the wait's clock, clears its last notice,
-/// and appends an entry event naming the wait; setting the wait (and base) it
-/// already stands in changes nothing. False when the entry is unknown or no
-/// longer active.
 pub async fn set_entry_wait(
     db: &LocalDb,
     entry_id: &str,
@@ -2225,10 +2037,6 @@ async fn set_entry_wait_conn(
     .await
 }
 
-/// Stand every active entry of a project in the policy-blocked wait, in one
-/// transaction. Rows are neither withdrawn nor re-authorized: each keeps its
-/// frozen authorization for when the policy lets the queue land again.
-/// Returns how many entries moved into the wait.
 pub async fn mark_policy_blocked(db: &LocalDb, project_id: &str, now_ms: i64) -> DbResult<usize> {
     let project_id = project_id.to_string();
     db.write(move |conn| {
@@ -2263,13 +2071,6 @@ pub async fn mark_policy_blocked(db: &LocalDb, project_id: &str, now_ms: i64) ->
     .await
 }
 
-/// Eject a queued entry at `expected_head` before any batch holds it, owing
-/// `outbox` (its `confirmed_ejection`) in the same transaction. A queued head
-/// is ejected only on a contrast it carries alone: its own head conflicts
-/// with the exact base, or its own commit breaks a bound-identifier rule
-/// against it. `reason` is recorded as the entry's state reason. False, with
-/// nothing written, when the entry is unknown, no longer queued or at another
-/// head.
 pub async fn eject_queued(
     db: &LocalDb,
     entry_id: &str,
@@ -2341,7 +2142,6 @@ pub async fn set_entry_scope(
     Ok(changed == 1)
 }
 
-/// Every batch started under `parent_id`, live or finished, oldest first.
 pub async fn child_batches(db: &LocalDb, parent_id: &str) -> DbResult<Vec<QueueBatch>> {
     db.query_all(
         format!(
@@ -2354,11 +2154,6 @@ pub async fn child_batches(db: &LocalDb, parent_id: &str) -> DbResult<Vec<QueueB
     .await
 }
 
-/// `project_id`'s outbox items due at `now_ms` that may deliver now, oldest
-/// first. `phases` orders a batch's follow-ups by kind: an item whose kind
-/// has a phase is held back while an undelivered item of a lower phase names
-/// the same `batchId`. Both filters apply before `limit`, so another
-/// project's backlog or held-back follow-ups never fill the page.
 pub async fn due_outbox_for(
     db: &LocalDb,
     project_id: &str,
@@ -2416,18 +2211,13 @@ pub async fn due_outbox_for(
     .await
 }
 
-/// One time a batch handed an entry back to the queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requeue {
     pub batch_id: String,
-    /// The reason the batch ended with, when it has ended.
     pub batch_reason: Option<String>,
     pub at_ms: i64,
 }
 
-/// Every time a batch requeued `entry_id`, oldest first, with the reason that
-/// batch ended with: the entry's `batched → queued` events, whose reason is
-/// the batch, joined to that batch's terminal event.
 pub async fn requeue_history(db: &LocalDb, entry_id: &str) -> DbResult<Vec<Requeue>> {
     db.query_all(
         "SELECT e.reason, \
@@ -2452,7 +2242,6 @@ pub async fn requeue_history(db: &LocalDb, entry_id: &str) -> DbResult<Vec<Reque
     .await
 }
 
-/// Record that `entry_ids` were ejected under (or inherit) `incident_id`.
 pub async fn attach_incident(
     db: &LocalDb,
     entry_ids: &[String],
@@ -2494,8 +2283,6 @@ pub async fn mark_wait_notified(
     Ok(changed == 1)
 }
 
-/// One recovery incident: the breaker's persisted count of fix rounds spent
-/// on a failure signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueIncident {
     pub id: String,
@@ -2506,10 +2293,7 @@ pub struct QueueIncident {
     pub state: IncidentState,
     pub escalated_at_ms: Option<i64>,
     pub updated_ms: i64,
-    /// The tentative attribution: entries the red was matched to, with the
-    /// identities that matched them.
     pub suspects_json: Option<String>,
-    /// When the breaker's current window of rounds began.
     pub window_started_ms: Option<i64>,
 }
 
@@ -2531,7 +2315,6 @@ fn map_incident(row: &turso::Row) -> DbResult<QueueIncident> {
     })
 }
 
-/// Open an incident on `signature_json` with no rounds spent.
 pub async fn open_incident(
     db: &LocalDb,
     project_id: &str,
@@ -2563,7 +2346,6 @@ pub async fn get_incident(db: &LocalDb, incident_id: &str) -> DbResult<Option<Qu
     .await
 }
 
-/// A project's open incidents, oldest first.
 pub async fn open_incidents(db: &LocalDb, project_id: &str) -> DbResult<Vec<QueueIncident>> {
     db.query_all(
         format!(
@@ -2576,8 +2358,6 @@ pub async fn open_incidents(db: &LocalDb, project_id: &str) -> DbResult<Vec<Queu
     .await
 }
 
-/// Rewrite an open incident's tentative attribution. False when the incident
-/// is unknown or closed.
 pub async fn set_incident_suspects(
     db: &LocalDb,
     incident_id: &str,
@@ -2598,9 +2378,6 @@ pub async fn set_incident_suspects(
     Ok(changed == 1)
 }
 
-/// Count one more fix round on an open incident and return the new count, or
-/// `None` when the incident is unknown or no longer open. A round more than
-/// `window_ms` after the current window began starts a new window, at one.
 pub async fn record_incident_round(
     db: &LocalDb,
     incident_id: &str,
@@ -2640,8 +2417,6 @@ pub async fn record_incident_round(
     .await
 }
 
-/// Move an open incident to `to`. Escalation stamps when it happened. False
-/// when the incident is unknown or already closed.
 pub async fn settle_incident(
     db: &LocalDb,
     incident_id: &str,
@@ -2811,7 +2586,6 @@ mod tests {
             matches!(&stale, BatchAssembly::Stale { entry_id, .. } if *entry_id == a),
             "{stale:?}"
         );
-        // `b` was read before `a` refused the batch, and stays queued.
         assert_eq!(
             get_entry(&db, &b).await.unwrap().unwrap().state,
             EntryState::Queued
@@ -2858,7 +2632,6 @@ mod tests {
                 .unwrap(),
             Fenced::Refused(_)
         ));
-        // A writer holding the pre-seal generation loses.
         assert_eq!(
             transition_batch(&db, &transition(&batch, 0, BatchState::Running))
                 .await
@@ -2940,7 +2713,6 @@ mod tests {
         assert!(live_batches(&db, "project").await.unwrap().is_empty());
     }
 
-    /// Seal `batch` and start it running; returns the generation it runs at.
     async fn run(db: &LocalDb, batch: &str) -> i64 {
         assert_eq!(
             seal_candidate(db, batch, 0, "cand", "tree", "{}", 11)
@@ -2981,10 +2753,6 @@ mod tests {
             .collect()
     }
 
-    /// Admission orders a publication against withdrawal and the policy: a
-    /// withdrawal or closed policy before it refuses it, a withdrawal after it
-    /// leaves the entry to the publication, and releasing the admission lets
-    /// the withdrawal apply, owing the batch's abort in the same transaction.
     #[tokio::test]
     async fn publication_admission_orders_withdrawal_and_policy() {
         let db = db().await;
@@ -3221,8 +2989,6 @@ mod tests {
             .unwrap(),
             BatchAssembly::Stale { .. }
         ));
-        // The survivors were handed off, so the parent settles only `a`, and
-        // only once the survivors have landed.
         let mut eject = transition(&parent, 3, BatchState::Ejected);
         eject.entries = vec![(a.clone(), EntryDisposition::Ejected)];
         eject.outbox = vec![confirmed_ejection(&a)];
@@ -3268,8 +3034,6 @@ mod tests {
         let b = inserted(&db, entry("b", "hb", 2)).await;
         let parent = created(&db, ordinary(vec![a.clone(), b.clone()])).await;
         let generation = run(&db, &parent).await;
-        // A live transition never ejects, and a fix is never owed without an
-        // ejection.
         let mut live = transition(&parent, generation, BatchState::VerifyingSurvivors);
         live.entries = vec![(a.clone(), EntryDisposition::Ejected)];
         assert!(matches!(
@@ -3304,7 +3068,6 @@ mod tests {
             transition_batch(&db, &eject).await.unwrap(),
             Fenced::Refused(_)
         ));
-        // The suspect leaves quarantine unconvicted.
         let mut release = transition(&parent, 3, BatchState::Aborted);
         release.entries = vec![(a.clone(), EntryDisposition::Requeued)];
         assert_eq!(
@@ -3312,7 +3075,6 @@ mod tests {
             Fenced::Applied { generation: 4 }
         );
 
-        // A solo batch's own red is a witness.
         let solo = created(&db, ordinary(vec![a.clone()])).await;
         let solo_generation = run(&db, &solo).await;
         let mut red = transition(&solo, solo_generation, BatchState::Ejected);
@@ -3324,7 +3086,6 @@ mod tests {
         );
     }
 
-    /// Run a recovery probe of `entry` under `parent` and leave it red.
     async fn red_probe(db: &LocalDb, parent: &str, entry: &str) {
         let probe = created(
             db,
@@ -3369,7 +3130,6 @@ mod tests {
         };
         let refused = |fenced: Fenced| matches!(fenced, Fenced::Refused(_));
 
-        // A red probe of `b` alone is no survivor verification for `a` and `c`.
         red_probe(&db, &parent, &b).await;
         let shortcut = decide(vec![
             (b.clone(), EntryDisposition::Ejected),
@@ -3378,8 +3138,6 @@ mod tests {
         ]);
         assert!(refused(transition_batch(&db, &shortcut).await.unwrap()));
 
-        // A landed survivor of `a` alone does not verify retaining `a` and `c`,
-        // nor convict `c` beside `b`.
         let survivor = created(
             &db,
             recovery(BatchPurpose::Survivor, &parent, "base", vec![a.clone()]),
@@ -3403,7 +3161,6 @@ mod tests {
         ]);
         assert!(refused(transition_batch(&db, &both).await.unwrap()));
 
-        // With `c` witnessed red alone as well, both go.
         red_probe(&db, &parent, &c).await;
         assert_eq!(
             transition_batch(&db, &both).await.unwrap(),
@@ -3454,14 +3211,12 @@ mod tests {
             land.entries = entries;
             assert!(refused(transition_batch(&db, &land).await.unwrap()));
         }
-        // Landing is never a disposition of a batch that does not land.
         let mut abort = transition(&survivor, survivor_generation, BatchState::Aborted);
         abort.entries = vec![
             (a.clone(), EntryDisposition::Landed),
             (c.clone(), EntryDisposition::Requeued),
         ];
         assert!(refused(transition_batch(&db, &abort).await.unwrap()));
-        // A member released mid-run cannot be landed afterwards.
         let mut release = transition(&survivor, survivor_generation, BatchState::Running);
         release.entries = vec![(c.clone(), EntryDisposition::Requeued)];
         assert_eq!(
@@ -3471,7 +3226,6 @@ mod tests {
         let mut late = transition(&survivor, 3, BatchState::Landed);
         late.entries = vec![(a.clone(), EntryDisposition::Landed)];
         assert!(refused(transition_batch(&db, &late).await.unwrap()));
-        // The survivor never landed, so `b` is not convicted.
         let mut eject = transition(&parent, 3, BatchState::Ejected);
         eject.entries = vec![(b.clone(), EntryDisposition::Ejected)];
         assert!(refused(transition_batch(&db, &eject).await.unwrap()));
@@ -3517,7 +3271,6 @@ mod tests {
                 .await
                 .unwrap()
         );
-        // The same wait again neither restarts its clock nor adds an event.
         assert!(
             set_entry_wait(&db, &a, Some(EntryWait::AwaitingPlatform), None, 9)
                 .await
@@ -3598,7 +3351,6 @@ mod tests {
             record_incident_round(&db, &id, window, 3).await.unwrap(),
             Some(2)
         );
-        // A round past the window starts a new one.
         assert_eq!(
             record_incident_round(&db, &id, window, 200).await.unwrap(),
             Some(1)
@@ -3736,8 +3488,6 @@ mod tests {
         }
     }
 
-    /// Another project's backlog and a batch's held-back follow-ups never
-    /// fill the page: eligibility applies before the limit.
     #[tokio::test]
     async fn the_due_page_holds_only_this_projects_deliverable_rows() {
         let db = db().await;
@@ -3752,7 +3502,6 @@ mod tests {
             let item = outbox(&format!("other-{i}"), "notice", None);
             enqueue_outbox(&db, "other", &item, 1).await.unwrap();
         }
-        // A promotion not yet due holds back the batch's receipts.
         let promote = outbox("promote:b", "promote", Some("b"));
         enqueue_outbox(&db, "project", &promote, 1).await.unwrap();
         defer_outbox(
@@ -3788,8 +3537,6 @@ mod tests {
             ),
             vec!["note".to_string()]
         );
-        // Once the promotion is due it is in the page, and still holds the
-        // receipts back.
         assert_eq!(
             keys(
                 due_outbox_for(&db, "project", 1_000, 32, &phases)
@@ -3810,8 +3557,6 @@ mod tests {
         );
     }
 
-    /// A decision's breaker bookkeeping commits only with its transition: a
-    /// transition that loses its fence counts, escalates and attaches nothing.
     #[tokio::test]
     async fn breaker_bookkeeping_commits_only_with_its_transition() {
         let db = db().await;

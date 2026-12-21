@@ -1,67 +1,37 @@
-//! Shared shell-word parsing for classification and literal argv extraction.
-//!
-//! This is a conservative reader, not a shell interpreter. Classification callers
-//! inspect words and operators; execution callers must use `literal_argv` and
-//! separately enforce executable resolution and launch policy.
-
 use std::borrow::Cow;
 
-/// One shell word, with its quoting removed.
 #[derive(Debug)]
 pub struct Word {
     pub text: String,
-    /// Written without quoting, escaping, or substitution, so the shell can
-    /// read it as a reserved word.
     pub plain: bool,
-    /// Contains a command substitution, whose expansion is unknown.
     pub substituted: bool,
-    /// The shell hands `text` to the program unchanged, as this one argument.
-    /// False when anything outside single quotes and escapes could rewrite or
-    /// split it first: a parameter, command or arithmetic expansion, a glob,
-    /// brace or tilde expansion, or a redirection operator.
     pub literal: bool,
-    /// An unquoted shell variable name and `=` precede the value.
     pub(crate) assignment: bool,
 }
 
-/// One element of a command, in the order the shell meets it.
 #[derive(Debug)]
 pub enum Piece {
-    /// The words of one simple command.
     Command(Vec<Word>),
-    /// `(`: a subshell begins. A `cd` inside it lasts until the matching `)`.
     Open,
     Close,
 }
 
-/// A control operator between two simple commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operator {
-    /// `|`
     Pipe,
-    /// `|&`: stdout and stderr both feed the next command.
     PipeAll,
-    /// `&&`
     And,
-    /// `||`
     Or,
-    /// `;` or a newline.
     Sequence,
-    /// `&`
     Background,
 }
 
-/// One element of a command line, operators included, in the order the shell
-/// meets it.
 #[derive(Debug)]
 pub enum Element {
     Piece(Piece),
     Operator(Operator),
 }
 
-/// Reserved words that can open a simple command without being its program.
-/// `fi`, `done` and `}` close a construct and are read as ordinary programs
-/// that do nothing.
 const RESERVED_PREFIXES: &[&str] = &[
     "if", "then", "elif", "else", "while", "until", "do", "!", "{", "time",
 ];
@@ -70,19 +40,8 @@ pub fn is_reserved_prefix(word: &Word) -> bool {
     word.plain && RESERVED_PREFIXES.contains(&word.text.as_str())
 }
 
-/// Programs [`launcher_inner`] reads through.
 const LAUNCHERS: &[&str] = &["bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/bin/zsh"];
 
-/// The command a whole-line shell launcher runs, when `command` is exactly
-/// `<launcher> -c|-lc <one literal word>` and nothing else.
-///
-/// A chain (`bash -c 'a' && b`), a pipe, a redirection, positional arguments
-/// after the script, an assignment prefix, or unbalanced quoting all mean the
-/// line is not one launcher invocation, so it has no inner command and is read
-/// as the line it is. The script word must be literal, because the outer shell
-/// would otherwise rewrite it before the launcher saw it, and a grant or
-/// exemption must never match text the launcher does not receive. One level
-/// only: a launcher inside the inner command is not read through.
 pub fn launcher_inner(command: &str) -> Option<String> {
     let mut pieces = strict_simple_commands(command)?;
     let [Piece::Command(words)] = pieces.as_mut_slice() else {
@@ -96,21 +55,10 @@ pub fn launcher_inner(command: &str) -> Option<String> {
     (is_launcher && is_command_flag && script.literal).then(|| std::mem::take(&mut script.text))
 }
 
-/// What classifiers read: a whole-line launcher's inner command, or the
-/// command itself.
 pub fn command_for_classification(command: &str) -> Cow<'_, str> {
     launcher_inner(command).map_or(Cow::Borrowed(command), Cow::Owned)
 }
 
-/// Extract one literal external-program invocation, removing shell quoting.
-///
-/// Rejects operators, assignment programs, builtins and reserved words (even quoted),
-/// expansions, redirections and malformed syntax. Comments and whitespace other
-/// than ASCII space/tab are conservatively refused, including inside quotes.
-/// Empty arguments are preserved; an empty program is not.
-///
-/// This proves only lexical argv shape. The caller owns executable resolution,
-/// environment policy, and platform-specific argument conversion.
 pub fn literal_argv(command: &str) -> Option<Vec<String>> {
     if command.contains(['\0', '#'])
         || command
@@ -134,8 +82,6 @@ pub fn literal_argv(command: &str) -> Option<Vec<String>> {
     Some(words.drain(..).map(|word| word.text).collect())
 }
 
-/// Bash builtins (including platform-specific ones) and reserved words.
-/// Quote removal does not disable builtin lookup.
 const SHELL_PROGRAMS: &[&str] = &[
     ".",
     ":",
@@ -222,7 +168,6 @@ const SHELL_PROGRAMS: &[&str] = &[
     "]]",
 ];
 
-/// The word being built, started on its first character.
 fn word_at(word: &mut Option<Word>) -> &mut Word {
     word.get_or_insert_with(|| Word {
         text: String::new(),
@@ -233,25 +178,12 @@ fn word_at(word: &mut Option<Word>) -> &mut Word {
     })
 }
 
-/// Characters that, outside quotes, let the shell rewrite or split a word.
 fn rewrites_unquoted(c: char) -> bool {
     matches!(c, '$' | '*' | '?' | '[' | '{' | '~' | '<' | '>')
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
-/// Split a command into its simple commands, separated by `;`, `&&`, `||`,
-/// `|`, `&` and newlines, with `( ... )` subshells marked. Quotes are
-/// honoured, so a `git mv` inside a `sed` expression is a word, not a
-/// command, and a command substitution is kept whole as part of its word: its
-/// separators and parentheses belong to the subshell it runs in, not to this
-/// command. `{ ... }` groups run in the current shell, so their braces are
-/// ordinary words.
-///
-/// Returns `None` for any construct whose effect cannot be read from the text:
-/// process substitution, a parenthesis that does not open a
-/// command (an array, a function definition, a `case` pattern), or unbalanced
-/// quoting, substitution, or parentheses.
 pub fn simple_commands(command: &str) -> Option<Vec<Piece>> {
     Some(command_pieces(
         read_command_line(command, Heredocs::Skip)?.elements,
@@ -272,9 +204,6 @@ fn command_pieces(elements: Vec<Element>) -> Vec<Piece> {
         .collect()
 }
 
-/// [`simple_commands`] with the control operators between them kept, for a
-/// reader that must know how the commands are joined: whether a stage is piped,
-/// chained on success, or merely sequenced.
 pub fn command_line(command: &str) -> Option<Vec<Element>> {
     Some(read_command_line(command, Heredocs::Reject)?.elements)
 }
@@ -377,7 +306,6 @@ fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLin
                     chars.next();
                 }
             }
-            // `2>&1`, `>&2`, `&>file`: redirections, not separators.
             '&' if word
                 .as_ref()
                 .is_some_and(|word| word.text.ends_with(['>', '<']))
@@ -549,7 +477,6 @@ fn read_heredoc(chars: &mut Chars<'_>) -> Option<Heredoc> {
     })
 }
 
-/// Read the rest of a double-quoted span whose opening `"` was just read.
 fn double_quoted(chars: &mut Chars<'_>, word: &mut Word) -> Option<()> {
     loop {
         match chars.next()? {
@@ -577,9 +504,6 @@ fn double_quoted(chars: &mut Chars<'_>, word: &mut Word) -> Option<()> {
     }
 }
 
-/// Read the rest of a `$( ... )` or `$(( ... ))` whose opening `$(` was just
-/// read, keeping its text in the word. Nested quotes and substitutions are
-/// honoured so that a `)` inside them does not end it.
 fn substitution(chars: &mut Chars<'_>, word: &mut Word) -> Option<()> {
     word.plain = false;
     word.substituted = true;
@@ -626,8 +550,6 @@ fn substitution(chars: &mut Chars<'_>, word: &mut Word) -> Option<()> {
     Some(())
 }
 
-/// Read the rest of a backquoted substitution whose opening backquote was
-/// just read, keeping its text in the word.
 fn backquoted(chars: &mut Chars<'_>, word: &mut Word) -> Option<()> {
     word.plain = false;
     word.substituted = true;
@@ -673,19 +595,14 @@ mod tests {
     #[test]
     fn anything_but_one_launcher_invocation_has_no_inner_command() {
         for command in [
-            // A chain or pipe is not one launcher invocation.
             "bash -c 'echo a' && echo 'b   c'",
-            // Positional arguments after the script.
             "bash -c 'echo \"$1\"' _ a",
-            // The outer shell rewrites the script before the launcher sees it.
             "bash -c \"echo $HOME\"",
             "bash -c \"echo $(date)\"",
             "bash -c \"echo `date`\"",
             "bash -c ls*",
-            // A redirection, spaced or glued to the script.
             "bash -c 'x' > out",
             "bash -c 'x'>out",
-            // An assignment prefix, unbalanced quoting, or no launcher at all.
             "FOO=1 bash -c 'x'",
             "bash -c 'unterminated",
             "bashx -c 'x'",
@@ -733,7 +650,6 @@ mod tests {
                 "e"
             ]
         );
-        // A redirection's ampersand is part of its word, never an operator.
         assert_eq!(shape("rg x 2>&1 | wc -l"), ["rg x 2>&1", "Pipe", "wc -l"]);
     }
 

@@ -1,22 +1,3 @@
-//! Object-plane fetch grants: the orchestrator-signed token an enrolled mirror
-//! verifies offline, and the requester's proof of possession that binds it.
-//!
-//! A grant is `b64url(claims).b64url(sig)`, where `sig` is the orchestrator's
-//! Ed25519 signature over [`GRANT_DOMAIN`] followed by the exact claims bytes.
-//! It rides in `Authorization: CairnObjectGrant <token>`. The requester proves
-//! it holds the key named by the grant's `cnf.jkt` (an RFC 7638 thumbprint)
-//! with a fresh `Cairn-Object-Proof` header per request, signed under
-//! [`PROOF_DOMAIN`] and covering the method, path and body hash. The mirror
-//! verifies and serves only; it never mints, widens, refreshes or forwards a
-//! grant.
-//!
-//! The data types compile everywhere because the executor wire carries them.
-//! Minting, proving and verifying link aws-lc-rs through [`crate::pq::sig`],
-//! so they sit behind `pq-sig` (and `cfg(test)`, like `pq::sig` itself).
-//!
-//! No claim names a filesystem path: a grant is about a repository identity
-//! and a commit, never about where either lives on a host.
-
 #[cfg(any(test, feature = "pq-sig"))]
 use crate::executor_protocol::ObjectTransferCoordinate;
 use crate::executor_protocol::RepositoryIdentity;
@@ -27,48 +8,29 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-/// The `Authorization` scheme a grant is presented under.
 pub const AUTHORIZATION_SCHEME: &str = "CairnObjectGrant";
-/// The header carrying the requester's proof of possession.
 pub const PROOF_HEADER: &str = "Cairn-Object-Proof";
-/// Domain tag prefixed to the claims bytes the orchestrator signs.
 pub const GRANT_DOMAIN: &[u8] = b"cairn.object-grant.v1\0";
-/// Domain tag prefixed to the proof bytes the requester signs.
 pub const PROOF_DOMAIN: &[u8] = b"cairn.object-proof.v1\0";
 pub const GRANT_VERSION: u32 = 1;
 pub const GRANT_PURPOSE: &str = "object-grant";
-/// The `alg` of an Ed25519-signed grant, and of a verifying key for one.
 pub const ALG_ED25519: &str = "ed25519";
-/// How long a grant lives. An expired grant means fallback, never failure.
 pub const GRANT_TTL_SECS: i64 = 600;
-/// Clock skew tolerated past a grant's `expires_at`.
 pub const EXPIRY_SKEW_SECS: i64 = 30;
-/// How far a proof's `iat` may sit from the verifier's clock, either way.
 pub const PROOF_IAT_WINDOW_SECS: i64 = 60;
-/// Seen-proof entries a mirror keeps before it refuses rather than evicts.
 pub const REPLAY_CACHE_CAPACITY: usize = 65_536;
-/// Proofs a mirror admits for one grant: a fetch and its retries. Without it
-/// one grantee minting fresh `jti`s could fill the whole cache.
 pub const MAX_PROOFS_PER_GRANT: usize = 8;
-/// The mirror's fetch route, as the proof's `htm` and `htu_path` name it.
 pub const FETCH_METHOD: &str = "POST";
 pub const FETCH_PATH: &str = "/objects/v1/fetch";
 
-/// The header on an executor's orchestrator fetch that a mirror failed first:
-/// `<grant_id>;<code>`, the code a [`MirrorFallbackReason`]. The orchestrator
-/// journals it as a `fallback` naming the grant; a malformed value is ignored,
-/// never a reason to refuse the fetch.
 pub const MIRROR_FALLBACK_HEADER: &str = "x-cairn-mirror-fallback";
 
-/// Bounds on untrusted header input, checked before any decoding.
 const MAX_TOKEN_BYTES: usize = 8 * 1024;
 const MAX_FALLBACK_HEADER_BYTES: usize = 192;
 const MAX_GRANT_ID_BYTES: usize = 128;
 #[cfg(any(test, feature = "pq-sig"))]
 const MAX_JTI_BYTES: usize = 64;
 
-/// What a grant authorizes. Only `FetchCommit` is implemented; the others are
-/// reserved so their names are fixed, and the verifier refuses them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObjectGrantScope {
@@ -84,17 +46,12 @@ pub enum ObjectGrantScope {
     },
 }
 
-/// The proof-of-possession confirmation: the RFC 7638 thumbprint of the
-/// requester's registered proof key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectGrantConfirmation {
     pub jkt: String,
 }
 
-/// The signed body of a grant, serialized in this field order with no
-/// whitespace. The signature covers the exact bytes received, so a verifier
-/// never re-serializes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectGrantClaims {
@@ -114,8 +71,6 @@ pub struct ObjectGrantClaims {
     pub expires_at: i64,
 }
 
-/// The claims an issuer decides; the signer fills in `v`, `kid`, `alg` and
-/// `purpose`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsignedObjectGrant {
     pub grant_id: String,
@@ -130,29 +85,20 @@ pub struct UnsignedObjectGrant {
     pub expires_at: i64,
 }
 
-/// A signed grant. It is bearer material until the mirror checks its proof,
-/// so it has no `Display`, its `Debug` prints nothing of it, and
-/// [`Self::expose`] is the only way to the text. It serializes as a plain
-/// string because the executor wire carries it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ObjectGrantToken(String);
 
 impl ObjectGrantToken {
-    /// The token text, for the `Authorization` header and nowhere else.
     pub fn expose(&self) -> &str {
         &self.0
     }
 
-    /// The token presented in an `Authorization: CairnObjectGrant <token>`
-    /// header value, or `None` when the value names another scheme.
     pub fn from_authorization(value: &str) -> Option<Self> {
         let (scheme, token) = value.trim().split_once(' ')?;
         let token = token.trim();
         (scheme == AUTHORIZATION_SCHEME && !token.is_empty()).then(|| Self(token.to_owned()))
     }
 
-    /// The claims as written, **unverified**: for the requester to name the
-    /// grant in a fallback header and nothing that authorizes.
     pub fn unverified_claims(&self) -> Option<ObjectGrantClaims> {
         let (claims, _) = split_signed(&self.0)?;
         serde_json::from_slice(&claims).ok()
@@ -177,8 +123,6 @@ impl<'de> Deserialize<'de> for ObjectGrantToken {
     }
 }
 
-/// Why a mirror refused (or cut off) a granted fetch. Every refusal means the
-/// requester falls back to the orchestrator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectGrantRefusal {
@@ -207,7 +151,6 @@ pub enum ObjectGrantRefusal {
 }
 
 impl ObjectGrantRefusal {
-    /// The snake_case code, as serialized and as the fallback header names it.
     pub const fn code(self) -> &'static str {
         match self {
             Self::UnknownKey => "unknown_key",
@@ -241,19 +184,12 @@ impl ObjectGrantRefusal {
     ];
 }
 
-/// Why an executor fell back from a mirror to the orchestrator, as its
-/// [`MIRROR_FALLBACK_HEADER`] names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MirrorFallbackReason {
-    /// The mirror refused the grant and said why.
     Refused(ObjectGrantRefusal),
-    /// The mirror could not be reached, or did not answer in time.
     Unreachable,
-    /// The stream broke off before its End record.
     Interrupted,
-    /// What the mirror sent failed verification.
     Integrity,
-    /// The mirror answered outside the protocol.
     Protocol,
 }
 
@@ -280,14 +216,10 @@ impl MirrorFallbackReason {
         .find(|reason| reason.code() == code)
     }
 
-    /// The [`MIRROR_FALLBACK_HEADER`] value naming `grant_id`.
     pub fn header_value(self, grant_id: &str) -> String {
         format!("{grant_id};{}", self.code())
     }
 
-    /// The grant and reason a [`MIRROR_FALLBACK_HEADER`] value names, or
-    /// `None` for anything over-long, with a grant id outside
-    /// `[A-Za-z0-9._:-]`, or with an unknown code.
     pub fn parse_header(value: &str) -> Option<(String, Self)> {
         if value.len() > MAX_FALLBACK_HEADER_BYTES {
             return None;
@@ -306,8 +238,6 @@ impl MirrorFallbackReason {
     }
 }
 
-/// A key a mirror accepts grants under. Every entry is an object-grant key by
-/// construction: the set reaches a mirror only through its assignment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyingKey {
@@ -327,14 +257,12 @@ impl VerifyingKey {
     }
 }
 
-/// A grant's `kid`: the first 16 hex characters of SHA-256(public key).
 pub fn key_id(public_key: &[u8]) -> String {
     let mut kid = hex::encode(Sha256::digest(public_key));
     kid.truncate(16);
     kid
 }
 
-/// A requester's proof key as an OKP JSON Web Key (RFC 8037).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProofJwk {
@@ -352,8 +280,6 @@ impl ProofJwk {
         }
     }
 
-    /// The RFC 7638 thumbprint: SHA-256 over the required members in
-    /// lexicographic order with no whitespace, base64url without padding.
     pub fn thumbprint(&self) -> String {
         #[derive(Serialize)]
         struct Required<'a> {
@@ -371,36 +297,30 @@ impl ProofJwk {
     }
 }
 
-/// The `cnf.jkt` for a registered Ed25519 proof public key.
 pub fn proof_key_thumbprint(public_key: &[u8]) -> String {
     ProofJwk::ed25519(public_key).thumbprint()
 }
 
-/// The signed body of a `Cairn-Object-Proof` header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectProofClaims {
     pub grant_id: String,
     pub htm: String,
     pub htu_path: String,
-    /// Lowercase hex SHA-256 of the exact request body.
     pub body_sha256: String,
     pub iat: i64,
     pub jti: String,
     pub jwk: ProofJwk,
 }
 
-/// The request a grant is presented with, as the mirror received it.
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectFetchPresentation<'a> {
-    /// The `Cairn-Object-Proof` header value, if any.
     pub proof: Option<&'a str>,
     pub htm: &'a str,
     pub htu_path: &'a str,
     pub body: &'a [u8],
 }
 
-/// A grant that passed every check, for the one request it was presented with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedObjectGrant {
     pub grant_id: String,
@@ -411,13 +331,6 @@ pub struct VerifiedObjectGrant {
     pub expires_at: i64,
 }
 
-/// Seen `(grant_id, jti)` pairs, each kept until its grant can no longer be
-/// accepted. Bounded twice: one grant admits at most
-/// [`MAX_PROOFS_PER_GRANT`] proofs, refusing more as
-/// [`ObjectGrantRefusal::Replay`] since its budget of uses is spent; and when
-/// the whole cache is full of live entries it refuses with
-/// [`ObjectGrantRefusal::Overloaded`] rather than evicting one, since an
-/// evicted entry is a proof that could be replayed.
 pub struct ReplayCache {
     capacity: usize,
     seen: Mutex<SeenProofs>,
@@ -425,7 +338,6 @@ pub struct ReplayCache {
 
 #[derive(Default)]
 struct SeenProofs {
-    /// Total `jti`s across `grants`.
     len: usize,
     grants: HashMap<String, GrantProofs>,
 }
@@ -464,7 +376,6 @@ impl ReplayCache {
         self.len() == 0
     }
 
-    /// Record a first use of `(grant_id, jti)`, kept until `retain_until`.
     pub fn admit(
         &self,
         grant_id: &str,
@@ -500,16 +411,14 @@ impl ReplayCache {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, SeenProofs> {
-        // A panic mid-insert leaves a map that is still a valid set of seen
-        // proofs; refusing every later request would be worse.
+        // WHY: a panic mid-insert leaves a valid set of seen proofs; refusing every later request
+        // would be worse.
         self.seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-/// The JSON body of `POST /objects/v1/fetch`, which is the orchestrator's
-/// `/api/executor/objects/fetch` body unchanged.
 #[cfg(any(test, feature = "pq-sig"))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -518,7 +427,6 @@ struct FetchBody {
     want_commit: String,
 }
 
-/// Split `b64url(payload).b64url(sig)` into its decoded halves.
 fn split_signed(text: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     if text.len() > MAX_TOKEN_BYTES {
         return None;
@@ -584,7 +492,6 @@ mod crypto {
         Encode(String),
     }
 
-    /// The signature algorithm a grant's `alg` (and its key entry's) names.
     fn grant_alg(name: &str) -> Option<SigAlg> {
         (name == ALG_ED25519).then_some(SigAlg::Ed25519)
     }
@@ -600,15 +507,12 @@ mod crypto {
             .unwrap_or(0)
     }
 
-    /// The orchestrator's grant-signing key.
     pub struct ObjectGrantSigner {
         pub(super) key: SigningKey,
         kid: String,
     }
 
     impl ObjectGrantSigner {
-        /// The signer for a 32-byte Ed25519 seed. The caller owns (and
-        /// zeroizes) the seed; the key pair zeroizes itself on drop.
         pub fn from_seed(seed: &[u8]) -> Result<Self, ObjectGrantError> {
             let key = SigningKey::from_seed(SigAlg::Ed25519, seed)?;
             let kid = key_id(&key.public_key());
@@ -623,7 +527,6 @@ mod crypto {
             self.key.public_key()
         }
 
-        /// The entry a mirror verifies this signer's grants under.
         pub fn verifying_key(&self) -> VerifyingKey {
             VerifyingKey::ed25519(self.public_key())
         }
@@ -654,8 +557,6 @@ mod crypto {
         }
     }
 
-    /// A requester's proof-of-possession key. The seed is the whole secret;
-    /// the caller persists [`Self::seed`] and nothing else.
     pub struct ObjectProofKey {
         seed: Zeroizing<[u8; SEED_LEN]>,
         key: SigningKey,
@@ -674,7 +575,6 @@ mod crypto {
             Ok(Self { seed: owned, key })
         }
 
-        /// The seed bytes, for the caller to persist.
         pub fn seed(&self) -> &[u8; SEED_LEN] {
             &self.seed
         }
@@ -691,7 +591,6 @@ mod crypto {
             self.public_jwk().thumbprint()
         }
 
-        /// A fresh `Cairn-Object-Proof` header value for one request.
         pub fn prove(
             &self,
             grant_id: &str,
@@ -702,7 +601,6 @@ mod crypto {
             self.prove_at(grant_id, htm, htu_path, body, unix_now())
         }
 
-        /// [`Self::prove`] at a stated `iat`.
         pub fn prove_at(
             &self,
             grant_id: &str,
@@ -733,10 +631,6 @@ mod crypto {
         }
     }
 
-    /// Verify a granted object fetch: key, signature, audience, expiry, proof
-    /// binding, proof freshness, request match, scope, and only then replay,
-    /// so a request refused for what it asks never spends a replay-cache
-    /// entry. `now` is Unix seconds.
     pub fn verify_object_fetch(
         keys: &[VerifyingKey],
         own_audience: &PrincipalRef,
@@ -751,7 +645,6 @@ mod crypto {
         let claims: ObjectGrantClaims =
             serde_json::from_slice(&claims_bytes).map_err(|_| BadSignature)?;
 
-        // 1. The key entry selects the algorithm, and the grant must agree.
         let key = keys
             .iter()
             .find(|key| key.kid == claims.kid)
@@ -761,7 +654,6 @@ mod crypto {
         }
         let alg = grant_alg(&key.alg).ok_or(UnknownKey)?;
 
-        // 2.
         sig::verify(
             alg,
             &key.public_key,
@@ -773,17 +665,14 @@ mod crypto {
             return Err(BadSignature);
         }
 
-        // 3.
         if &claims.audience != own_audience {
             return Err(WrongAudience);
         }
 
-        // 4.
         if now > claims.expires_at.saturating_add(EXPIRY_SKEW_SECS) {
             return Err(Expired);
         }
 
-        // 5. The proof is signed by the key the grant confirms.
         let proof_header = request.proof.ok_or(ProofMissing)?;
         let (proof_bytes, proof_signature) = split_signed(proof_header).ok_or(ProofMismatch)?;
         let proof: ObjectProofClaims =
@@ -808,12 +697,10 @@ mod crypto {
             return Err(ProofMismatch);
         }
 
-        // 6.
         if now.abs_diff(proof.iat) > PROOF_IAT_WINDOW_SECS.unsigned_abs() {
             return Err(ProofMismatch);
         }
 
-        // 7.
         if proof.htm != request.htm
             || proof.htu_path != request.htu_path
             || proof.body_sha256 != hex::encode(Sha256::digest(request.body))
@@ -821,7 +708,6 @@ mod crypto {
             return Err(ProofMismatch);
         }
 
-        // 8.
         let ObjectGrantScope::FetchCommit {
             repository,
             want_commit,
@@ -834,7 +720,6 @@ mod crypto {
             return Err(ScopeMismatch);
         }
 
-        // 9. Kept until the grant itself can no longer be accepted.
         if proof.jti.is_empty() || proof.jti.len() > MAX_JTI_BYTES {
             return Err(ProofMismatch);
         }
@@ -1011,7 +896,7 @@ mod tests {
         assert_eq!(reloaded.thumbprint(), key.thumbprint());
         assert_eq!(proof_key_thumbprint(&key.public_key()), key.thumbprint());
 
-        // RFC 8037 appendix A.3's Ed25519 key and its thumbprint.
+        // WHY: RFC 8037 appendix A.3's Ed25519 key and its thumbprint.
         let jwk = ProofJwk {
             kty: "OKP".to_owned(),
             crv: "Ed25519".to_owned(),
@@ -1027,7 +912,6 @@ mod tests {
     fn a_forged_or_tampered_grant_is_a_bad_signature() {
         let fixture = Fixture::new();
         let forger = ObjectGrantSigner::from_seed(&[9_u8; 32]).unwrap();
-        // Same kid, different key: re-sign the honest claims with the forger.
         let honest = fixture.token();
         let (claims, signature) = split_signed(honest.expose()).unwrap();
         let forged_sig = forger
@@ -1037,7 +921,6 @@ mod tests {
         let forged = ObjectGrantToken(join_signed(&claims, &forged_sig));
         assert_eq!(fixture.verify(&forged), Err(BadSignature));
 
-        // A longer lifetime under the original signature.
         let mut widened: ObjectGrantClaims = serde_json::from_slice(&claims).unwrap();
         widened.expires_at += 3_600;
         let tampered = ObjectGrantToken(join_signed(
@@ -1116,7 +999,6 @@ mod tests {
             Err(ProofMismatch)
         );
 
-        // The intruder's signature over a proof naming the grantee's key.
         let mut claims: ObjectProofClaims = {
             let (bytes, _) = split_signed(&fixture.proof()).unwrap();
             serde_json::from_slice(&bytes).unwrap()
@@ -1168,7 +1050,6 @@ mod tests {
             fixture.verify_with(&token, Some(&proof), &fixture.body, NOW),
             Err(Replay)
         );
-        // A fresh proof for the same grant is a new request.
         assert!(fixture.verify(&token).is_ok());
     }
 
@@ -1242,7 +1123,6 @@ mod tests {
         cache.admit("g", "2", NOW + 10, NOW).unwrap();
         assert_eq!(cache.admit("g", "3", NOW + 10, NOW), Err(Overloaded));
         assert_eq!(cache.admit("g", "1", NOW + 10, NOW), Err(Replay));
-        // Once entries outlive their grant they are pruned to make room.
         cache.admit("g", "3", NOW + 100, NOW + 11).unwrap();
         assert_eq!(cache.len(), 1);
 
@@ -1305,7 +1185,6 @@ mod tests {
             Err(ScopeMismatch)
         );
         assert!(fixture.replay.is_empty());
-        // The refused proof's jti was never spent.
         assert!(fixture
             .verify_with(&token, Some(&proof), &fixture.body, NOW)
             .is_ok());
@@ -1342,12 +1221,10 @@ mod tests {
         keys.sort_unstable();
         expected.sort_unstable();
         assert_eq!(keys, expected);
-        // Deterministic and compact: re-encoding yields the signed bytes.
         let reparsed: ObjectGrantClaims = serde_json::from_slice(&claims).unwrap();
         assert_eq!(serde_json::to_vec(&reparsed).unwrap(), claims);
         assert!(!String::from_utf8(claims).unwrap().contains('/'));
 
-        // The proof names only the route path, never a host path.
         let (proof, _) = split_signed(&fixture.proof()).unwrap();
         let proof: ObjectProofClaims = serde_json::from_slice(&proof).unwrap();
         assert_eq!(proof.htu_path, FETCH_PATH);

@@ -1,18 +1,7 @@
-//! What a refused `cairn://` address answers with: the sentence a reader sees
-//! and the typed data a script branches on.
-//!
-//! The classification is `cairn_uri::classify_uri`'s. This module adds the one
-//! fact the grammar crate cannot know, which build is answering, because an
-//! address this build does not have is most often version skew: a newer
-//! client talking to an older runner. Naming the runner's version and build
-//! there turns a diagnosis round into one sentence.
-
 use std::sync::OnceLock;
 
 use cairn_uri::{UnknownSegment, UriRefusal};
 
-/// `Cairn <version>, build <content id>` for the running executable, computed
-/// once per process.
 pub fn runner_identity() -> &'static str {
     static IDENTITY: OnceLock<String> = OnceLock::new();
     IDENTITY.get_or_init(|| {
@@ -22,7 +11,6 @@ pub fn runner_identity() -> &'static str {
     })
 }
 
-/// The refusal text for `uri`, which the grammar refused for `refusal`.
 pub fn refusal_message(uri: &str, refusal: &UriRefusal) -> String {
     cairn_uri::task_home_refusal(uri).unwrap_or_else(|| message_as(uri, refusal, runner_identity()))
 }
@@ -63,10 +51,6 @@ fn unknown_message(unknown: &UnknownSegment, runner: &str) -> String {
     text
 }
 
-/// The refusal as typed data, for a transport that carries structure beside
-/// the text (an MCP error's `data`). `refusal` is `malformed` or
-/// `unknown_resource`, so a caller can tell skew from a garbled address
-/// without reading the sentence.
 pub fn refusal_data(refusal: &UriRefusal) -> serde_json::Value {
     match refusal {
         UriRefusal::Malformed(fault) => serde_json::json!({

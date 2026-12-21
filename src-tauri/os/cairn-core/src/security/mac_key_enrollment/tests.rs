@@ -1,7 +1,3 @@
-//! Enrollment, removal and the forced-removal cooldown, driven through the
-//! production ceremonies, verifier and registry with software keys that
-//! produce real signatures.
-
 use cairn_common::identity::{
     Address, AppearanceEvidence, CredentialRef, VerificationRecord, VerificationStrength,
     DEVICE_OWNER_AUTHENTICATION_ISSUER,
@@ -86,8 +82,6 @@ fn encode(
     .map_err(|error| error.to_string())
 }
 
-/// The desktop operator's appearance raised by a signature over `act`, as
-/// the invoke floor gate claims it.
 async fn signed(
     db: &LocalDb,
     signer: Signer,
@@ -142,9 +136,6 @@ async fn journal(db: &LocalDb, id: &SecurityKeyId) -> Vec<SecurityKeyAct> {
     .collect()
 }
 
-/// With no key in the scope, a fresh timestamp enrolls the first Mac key
-/// under its carve-out; it is journaled unvouched and announced. A stale
-/// timestamp is refused, and so is a second key while one is active.
 #[tokio::test]
 async fn a_first_key_enrolls_on_a_timestamp_unvouched_and_is_announced() {
     let db = migrated_test_db("mac-key-enroll-unvouched").await;
@@ -164,7 +155,6 @@ async fn a_first_key_enrolls_on_a_timestamp_unvouched_and_is_announced() {
     assert!(challenge.key_id.starts_with("mk_"), "the bare record id");
     let mac = TestMacKey::new(3);
 
-    // Possession must be the submitted key's over this challenge.
     let mut forged = mac.enrollment(&challenge);
     forged.public_keys = TestMacKey::new(4).public_keys();
     assert!(finish_at(&db, &scope, &forged, now).await.is_err());
@@ -198,7 +188,6 @@ async fn a_first_key_enrolls_on_a_timestamp_unvouched_and_is_announced() {
             .is_err(),
         "one active Mac key per scope"
     );
-    // The new key signs; the enrollment ceremony cannot be replayed.
     assert!(finish_at(&db, &scope, &mac.enrollment(&challenge), now)
         .await
         .is_err());
@@ -215,9 +204,6 @@ async fn a_first_key_enrolls_on_a_timestamp_unvouched_and_is_announced() {
     .unwrap();
 }
 
-/// With a security key active, a timestamp is refused and only that key's
-/// signature over `mac_key.enroll` enrolls, journaled as vouched and not
-/// announced.
 #[tokio::test]
 async fn with_a_security_key_active_only_its_signature_enrolls() {
     let db = migrated_test_db("mac-key-enroll-vouched").await;
@@ -254,8 +240,6 @@ async fn with_a_security_key_active_only_its_signature_enrolls() {
         .is_empty());
 }
 
-/// While a Mac key is active the device-owner timestamp is refused; removal
-/// needs a signature, after which the timestamp path reopens.
 #[tokio::test]
 async fn removal_needs_a_signature_and_reopens_the_timestamp_path() {
     let db = migrated_test_db("mac-key-remove").await;
@@ -307,11 +291,6 @@ async fn removal_needs_a_signature_and_reopens_the_timestamp_path() {
     );
 }
 
-/// During a forced removal's cooldown the timestamp stays refused while acts
-/// signed by the Mac key and by a security key are admitted; a signature
-/// cancels it; once due on the runner's clock the key is revoked and the
-/// timestamp path reopens. Request, cancellation and completion are distinct
-/// journal events.
 #[tokio::test]
 async fn a_forced_removal_waits_out_its_cooldown_with_signed_acts_still_admitted() {
     let db = migrated_test_db("mac-key-forced-removal").await;
@@ -348,7 +327,6 @@ async fn a_forced_removal_waits_out_its_cooldown_with_signed_acts_still_admitted
         .iter()
         .any(|hold| hold.id.starts_with("forced-removal:")));
 
-    // Cooldown: timestamps refused, signatures admitted.
     assert!(
         local_verification::device_owner_admissible(&db, &scope, now_ms(), None)
             .await
@@ -392,8 +370,6 @@ async fn a_forced_removal_waits_out_its_cooldown_with_signed_acts_still_admitted
         "due on the runner's clock: revoked, and the timestamp path reopens"
     );
     assert!(mac_keys::active(&db, &scope).await.unwrap().is_none());
-    // Both endings are announced as resolved, the completion after a restart
-    // or an approval's admission settled it alike.
     let resolved: Vec<_> = mac_key_notices::current_at(&db, &scope, due)
         .await
         .unwrap()

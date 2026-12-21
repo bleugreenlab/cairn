@@ -1,18 +1,3 @@
-//! The `?key=value&...` grammar shared by every read and write target.
-//!
-//! A `&` separates params only when the token after it is a query key, so a
-//! literal `&` inside a value (`grep=&mut self`) stays whole. The split set is
-//! derived: every key a resource contract declares in `read_projections`, plus
-//! [`STATIC_QUERY_KEYS`] for the filesystem and universal read-view modifiers no
-//! contract owns. Adding a resource query key therefore means declaring it on
-//! that resource's contract; nothing here changes.
-//!
-//! The set is global, so a value containing `&` followed by any key's exact
-//! name (e.g. `grep=a&state`) splits there. Every target rejects keys it does
-//! not accept by name, so such a collision fails loudly as an unsupported
-//! parameter instead of silently corrupting the preceding value. The escape for
-//! a literal `&` immediately before a key token is `%26`.
-
 use crate::contract::RESOURCE_CONTRACTS;
 pub use cairn_uri::query::QueryParam;
 
@@ -47,9 +32,6 @@ pub const STATUS_PROJECTION_AFFORDANCE: &str =
 const STATUS_PROJECTION_CONFLICT: &str =
     "Use `?status` by itself; it cannot be combined with other query keys.";
 
-/// Select the status projection before ordinary normalization can discard a
-/// conflicting query. The bare flag shares a key with valued collection
-/// filters; those filters remain ordinary reads.
 pub fn status_projection(target: &str) -> Result<Option<&str>, String> {
     let Some((identity, query)) = target.split_once('?') else {
         return Ok(None);
@@ -86,7 +68,6 @@ pub fn status_projection(target: &str) -> Result<Option<&str>, String> {
         keys.insert(param.key.as_str())
             && match param.key.as_str() {
                 "status" => param.value.is_empty(),
-                // The batch view can emit these when even one line won't fit.
                 "offset" | "limit" | "char_offset" => param.value.parse::<usize>().is_ok(),
                 _ => false,
             }
@@ -96,15 +77,7 @@ pub fn status_projection(target: &str) -> Result<Option<&str>, String> {
     Ok(Some(identity))
 }
 
-/// Query keys no resource contract can own: the filesystem-target projections
-/// and the universal read-view modifiers every target shares. Every other split
-/// key comes from a contract's `read_projections` (see [`is_query_key`]), so a
-/// resource's new query key is declared there, never here.
-/// `static_keys_are_a_true_remainder` keeps this list from regrowing into a
-/// mirror of the contracts.
 const STATIC_QUERY_KEYS: &[&str] = &[
-    // Universal body grep (file targets, and any rendered target via the batch
-    // view layer) and its ripgrep-style modifiers.
     "grep",
     "type",
     "context",
@@ -118,40 +91,21 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     "multiline",
     "only_matching",
     "exclude",
-    // Shared read-view continuation for a single line larger than the batch
-    // budget, consumed together with `offset` to resume within a line.
     "char_offset",
-    // File targets: issues that touched the file, a read at another revision,
-    // and the structural projections.
     "issue_history",
     "branch",
     "ast",
     "outline",
-    // Blocking long-poll on a call/task-artifact URI: the workflow harness
-    // `agent()` await. A machine protocol whose body the harness parses, so the
-    // task-artifact contract deliberately does not advertise it to agents.
+    // WHY: the workflow harness's agent() long-poll; the task-artifact contract
+    // deliberately does not advertise it to agents.
     "wait",
-    // `full`: a web read's whole page (the read batch peels it off the URL);
-    // accepted and ignored by terminal reads. `annotations`: accepted and
-    // ignored by terminal and file reads, kept splitting so old URIs parse.
     "full",
     "annotations",
-    // A resource read's affordance form, `full` or `short` (the default): the
-    // read batch peels it off before any reader sees it.
     "affordance",
-    // Retired project-issues filter: the reader refuses it with a message
-    // naming its replacement, which only reaches the caller if it splits.
     "ready",
-    // A read alias [`normalize_read_target`] rewrites before any reader sees
-    // it: `pattern` for `grep`. (`lines`, its other alias, already splits as
-    // the vcs blame contract's own key.)
     "pattern",
 ];
 
-/// Whether `token` is a query key the grammar splits on: a key some resource
-/// contract declares in its `read_projections`, or one of
-/// [`STATIC_QUERY_KEYS`]. The set is global rather than scoped to the target's
-/// kind, so a `cairn:~/` or `cairn:@/` target parses before it resolves.
 fn is_query_key(token: &str) -> bool {
     STATIC_QUERY_KEYS.contains(&token)
         || RESOURCE_CONTRACTS
@@ -160,8 +114,6 @@ fn is_query_key(token: &str) -> bool {
             .any(|projection| projection.key == token)
 }
 
-/// The complete split vocabulary, sorted and deduplicated for native emitters
-/// and consumers outside the resource registry.
 pub fn query_keys() -> Vec<&'static str> {
     STATIC_QUERY_KEYS
         .iter()
@@ -201,8 +153,6 @@ pub const GREP_MODIFIER_KEYS: &[&str] = &[
     "exclude",
 ];
 
-/// Read modifiers shared by normalization and the affordance renderer.
-/// The value grammar is deliberately narrow: an invalid suffix remains text.
 pub const READ_MODIFIERS: &[(&str, &str, bool)] = &[
     ("grep", "text", false),
     ("exclude", "text", false),
@@ -228,9 +178,6 @@ pub const READ_MODIFIERS: &[(&str, &str, bool)] = &[
     ("issue_history", "true|verbose", true),
 ];
 
-/// A flag's value: bare (`?only_matching`), `true` or `1`, is the flag set;
-/// `false` or `0` is the flag absent. Every read flag parses through this, so
-/// what one flag accepts every flag accepts.
 pub fn parse_flag(value: Option<&str>, key: &str) -> Result<Option<bool>, String> {
     match value {
         None => Ok(None),
@@ -251,8 +198,6 @@ pub fn read_modifier_label(key: &str, grammar: &str) -> String {
     }
 }
 
-/// Split only a contiguous valid suffix, never words inside a literal.
-/// Conflicting explicit values refuse this target rather than choosing one.
 fn normalize_read_modifiers(
     identity: &str,
     params: &mut [QueryParam],
@@ -264,8 +209,6 @@ fn normalize_read_modifiers(
     let mut mapped = Vec::new();
     let mut adjustments = Vec::new();
     for param in params.iter_mut() {
-        // These are language payloads with an explicitly literal contract,
-        // not percent-decoded read-view values.
         if cairn_uri::query::RAW_VALUE_KEYS.contains(&param.key.as_str()) {
             continue;
         }
@@ -338,8 +281,6 @@ fn normalize_read_modifiers(
     Ok((mapped, adjustments))
 }
 
-/// Query keys whose value is an integer: a line or record window, a match
-/// window, and grep context. `offset` may be negative (a tail).
 const INTEGER_READ_KEYS: &[&str] = &[
     "offset",
     "limit",
@@ -364,8 +305,6 @@ const SINGLE_BODY_COUNT: &str =
 const UNKNOWN_OUTPUT_MODE: &str = "a single body's grep renders content";
 const EXCLUDE_WITHOUT_GREP: &str = "exclude= removes lines from a grep's matches; add grep= (grep=^ matches every line, so grep=^&exclude=B reads everything except B)";
 
-/// `lines 11–50`, `lines 11 onward` or `the last 5 lines`: the window an
-/// `offset`/`limit` pair names.
 pub fn describe_line_window(offset: i64, limit: Option<usize>) -> String {
     match limit {
         _ if offset < 0 => format!("the last {} lines", offset.unsigned_abs()),
@@ -374,10 +313,6 @@ pub fn describe_line_window(offset: i64, limit: Option<usize>) -> String {
     }
 }
 
-/// The adjustment a grep that searched only an `offset`/`limit` window carries.
-/// Named by the reader that applied the window, since only it knows whether
-/// `offset` was a line window (one file, one rendered body) or something else
-/// (a resource's own record paging, a tree of files).
 pub fn windowed_grep_adjustment(
     offset: i64,
     limit: Option<usize>,
@@ -390,8 +325,6 @@ pub fn windowed_grep_adjustment(
     )
 }
 
-/// [`windowed_grep_adjustment`] for a target's query, when it carries both
-/// `grep` and an integer `offset`.
 pub fn windowed_grep_adjustment_for(
     params: &[QueryParam],
 ) -> Option<crate::adjustment::Adjustment> {
@@ -409,7 +342,6 @@ pub fn windowed_grep_adjustment_for(
     Some(windowed_grep_adjustment(offset, limit))
 }
 
-/// `text` with every `%` not followed by two hex digits written as `%25`.
 fn escape_malformed_percents(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut fixed = String::with_capacity(text.len() + 4);
@@ -442,9 +374,6 @@ pub fn normalize_read_target(
     let mut raw_query = raw_query;
     if let Some(query) = raw_query.as_deref() {
         if parse_query_params(query).is_err_and(|error| error.contains("percent")) {
-            // Repaired a segment at a time: a `sql=`/`q=` value is taken
-            // verbatim, so its `%` is already literal and escaping it would
-            // change the statement or query it carries.
             let fixed = cairn_uri::query::split_query_segments(query, is_query_key)
                 .into_iter()
                 .map(|segment| {
@@ -535,9 +464,6 @@ pub fn normalize_read_target(
         }
     }
     let has = |params: &[QueryParam], key: &str| params.iter().any(|p| p.key == key);
-    // An alias applies only where it cannot be the target's own key: a file
-    // read, or a canonical resource whose contract does not declare it. A
-    // home-relative resource is not resolved here, so it is left alone.
     let aliasable = |key: &str| {
         if identity.starts_with("file:") {
             return true;
@@ -781,11 +707,9 @@ mod normalize_read_target_tests {
         assert_eq!(target, "file:src?grep=needle");
         assert_eq!(said.len(), 2, "{said:?}");
 
-        // A resource whose own key is `lines` keeps it.
         let blame = "cairn://p/CAIRN/vcs/blame?path=a.rs&lines=3-9";
         assert_eq!(normalized(blame).0, blame);
 
-        // grep beside offset is the reader's to carry out and name.
         let windowed = "file:a.rs?grep=foo&offset=10&limit=40";
         assert_eq!(normalized(windowed), (windowed.to_string(), Vec::new()));
     }
@@ -800,7 +724,6 @@ mod normalize_read_target_tests {
         let (target, _) = normalized("cairn://p/CAIRN/search?q=100%done");
         let reparsed = split_target_query(&target).unwrap();
         assert_eq!(reparsed.params[0].value, "100%done");
-        // A `&` inside a SQL literal is SQL text, not a separator.
         let reparsed = split_target_query(
             "cairn://p/CAIRN/search?sql=SELECT key FROM hits('x', 'kind=post&since=2026-01-01')&limit=5",
         )
@@ -864,7 +787,6 @@ mod normalize_read_target_tests {
         assert_eq!(said.len(), 1);
         let (target, _) = normalized("cairn://p/CAIRN/7?grep=x&output_mode=lines");
         assert_eq!(target, "cairn://p/CAIRN/7?grep=x");
-        // A tree keeps its modes.
         let tree = "file:src?grep=x&output_mode=files_with_matches";
         assert_eq!(normalized(tree).0, tree);
     }
@@ -957,7 +879,6 @@ mod tests {
 
     #[test]
     fn literal_plus_is_preserved() {
-        // A regex `\d+` must survive intact rather than becoming `\d ` (space).
         let split = split_target_query("file:lib.rs?grep=\\d+&output_mode=count").unwrap();
         assert_eq!(
             split.params,
@@ -976,7 +897,6 @@ mod tests {
 
     #[test]
     fn percent_escaped_ampersand_before_known_key_is_literal() {
-        // `%26` is the escape for a literal `&` immediately preceding a key token.
         let split = split_target_query("file:lib.rs?grep=a%26limit=5").unwrap();
         assert_eq!(
             split.params,
@@ -989,8 +909,6 @@ mod tests {
 
     #[test]
     fn encode_decode_round_trip_for_reserved_bytes() {
-        // Values containing `&`, `+`, and a space must re-parse identically after
-        // a canonical re-encode (every reserved byte percent-encodes).
         let params = vec![QueryParam {
             key: "grep".to_string(),
             value: "a & b + c d".to_string(),
@@ -1024,9 +942,6 @@ mod tests {
 
     #[test]
     fn raw_value_keys_skip_percent_decoding() {
-        // A SQL LIKE wildcard carries a literal `%` that is NOT a valid percent
-        // escape. For `sql` (a raw-value key) it rides through verbatim rather
-        // than failing with "Invalid percent escape", and `&limit=` still splits.
         let split =
             split_target_query("cairn://db?sql=SELECT * FROM issues WHERE t LIKE '%bug%'&limit=5")
                 .unwrap();
@@ -1044,7 +959,6 @@ mod tests {
             ]
         );
 
-        // Web search `q` is a raw-value key too: `100%` no longer breaks parsing.
         let split = split_target_query("cairn://search/web?q=100% uptime claims").unwrap();
         assert_eq!(
             split.params,
@@ -1057,8 +971,6 @@ mod tests {
 
     #[test]
     fn non_raw_value_keys_still_reject_bad_percent_escapes() {
-        // Only sql/q are raw; a stray `%` in an ordinary value (grep) still fails
-        // fast rather than corrupting the pattern.
         assert!(split_target_query("file:lib.rs?grep=100%25done")
             .unwrap()
             .params
@@ -1106,8 +1018,6 @@ mod tests {
             .collect()
     }
 
-    /// A concrete target for a contract's URI template: every `{placeholder}`
-    /// becomes `x`, so the grammar sees the resource's real path shape.
     fn instantiate(template: &str) -> String {
         let mut out = String::new();
         let mut in_placeholder = false;
@@ -1214,10 +1124,6 @@ mod tests {
         }
     }
 
-    /// Several contract keys are everyday identifiers (`new`, `state`, `table`,
-    /// `match`, `diff`, `process`). A token after `&` is a key only when the key
-    /// is followed by `=`, `&`, or the end of the query, so code-shaped text
-    /// that merely starts with one stays inside the grep value.
     #[test]
     fn code_shaped_ampersands_do_not_split() {
         for pattern in [
@@ -1236,9 +1142,6 @@ mod tests {
         }
     }
 
-    /// The one ambiguous shape: a key name ending the query. It splits as a
-    /// bare flag, which the file target then rejects by name (`%26full` keeps
-    /// it literal).
     #[test]
     fn a_trailing_bare_key_splits_as_a_flag() {
         assert_eq!(

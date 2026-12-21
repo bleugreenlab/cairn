@@ -1,29 +1,8 @@
-//! Reporting a test that ran again in a child process.
-//!
-//! A test that needs a private process (its own environment, resource limits,
-//! or panic hook) runs itself, or another test, again through this same test
-//! binary and fails when the child does. The child is a libtest run like the
-//! parent, so its output holds `running 1 test` and `test <name> ... FAILED`
-//! lines. nextest's libtest-json reporter keeps a failed test's output only up
-//! to the line `test <name> ... FAILED` (`strip_human_stdout_or_combined`), so a
-//! parent that panics with the child's output dumped as-is has its recorded
-//! failure end at the child's header, before the child's own panic.
-//!
-//! [`report`] is the one shape such a failure takes: the cause leads, with no
-//! blank line before it, and every line of the dump is indented so none can
-//! match the reporter's end marker. [`assert_passed`] is the check every
-//! re-running test makes with it.
-
 use std::process::Output;
 
-/// How many panics, and how many lines of each, lead a child's report.
 const LEAD_PANICS: usize = 4;
 const LEAD_PANIC_LINES: usize = 12;
 
-/// A child test run's failure as the parent panics with it: `headline` (which
-/// may span lines), then the child's own panics and any libtest slow-test
-/// notice, then its whole output, stdout then stderr, each line prefixed
-/// `  | `. `name` is the libtest name the child ran.
 pub fn report(headline: &str, name: &str, stdout: &str, stderr: &str) -> String {
     let output = format!("{stdout}\n{stderr}");
     let lines: Vec<&str> = output.lines().collect();
@@ -57,9 +36,6 @@ pub fn report(headline: &str, name: &str, stdout: &str, stderr: &str) -> String 
     report.join("\n")
 }
 
-/// Panics with a [`report`] unless the child that ran the libtest test `name`
-/// exited successfully and ran it: a child whose filter matched nothing also
-/// exits successfully. `context` names the fixture, as the headline's lead.
 pub fn assert_passed(output: &Output, name: &str, context: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -91,10 +67,6 @@ pub fn assert_passed(output: &Output, name: &str, context: &str) {
 mod tests {
     use super::*;
 
-    /// A child's failure survives nextest's libtest-json reporter, which keeps
-    /// a failed test's output from its first `running 1 test` up to the line
-    /// `test <name> ... FAILED`: the child's panic leads, and no dump line ends
-    /// the capture.
     #[test]
     fn a_childs_failure_leads_its_report() {
         let name = "m::t";
@@ -125,7 +97,6 @@ mod tests {
         );
     }
 
-    /// A child that printed no panic says so where its panic would lead.
     #[test]
     fn a_child_without_a_panic_says_so() {
         let report = report("m::t failed", "m::t", "running 1 test\n", "");

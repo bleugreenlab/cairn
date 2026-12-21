@@ -1,71 +1,37 @@
-//! An executor installation this machine ran before the transport inversion,
-//! retired: its supervisor stopped, its generation proven released, and its home
-//! handed to the current executor's storage ladder.
-//!
-//! Two halves share these types. The executor binary's `service retire-legacy`
-//! subcommand finds and stops the legacy supervisor, proves its generation dead,
-//! and records each home it retired in [`RETIRED_EXECUTOR_HOMES_FILE`] inside the
-//! current executor home. The runner reads the [`LegacyRetirementReport`] that
-//! command prints over ssh. The executor's storage sweep reads the record back,
-//! re-validates every entry with [`validate_retired_home`], and reclaims it.
-//!
-//! A retired home is never removed wholesale while it holds runner state: a
-//! pre-rename runner kept its database and single-owner lock beside its build
-//! slots, and those are the operator's to remove, not the janitor's.
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The record of retired homes, inside the current executor home.
 pub const RETIRED_EXECUTOR_HOMES_FILE: &str = "retired-executor-homes.json";
 
-/// Where the pre-inversion remote executor kept its home, relative to the
-/// user's home directory.
 pub const PRE_INVERSION_EXECUTOR_HOME: &str = ".cairn-executor";
 
-/// The default home of a pre-rename runner whose unit names none.
 pub const PRE_RENAME_RUNNER_HOME: &str = ".cairn";
 
-/// The pre-inversion ssh-launched executor's owner record, suffixed with the
-/// executor id: `nonce pid start`.
 pub const PRE_INVERSION_OWNER_FILE_PREFIX: &str = ".cairn-executor-owner";
 
-/// Written into a legacy home once the retirement has validated it and proven
-/// its generation released, naming the executor home that retired it. It is
-/// the validator's evidence that outlasts the build slots: the storage rung
-/// removes it last, so a reclamation interrupted after `build-slots/` is gone
-/// still finds the home its own.
+// WHY: the storage rung removes this marker last, so a reclamation interrupted
+// after `build-slots/` is gone still recognizes the home as retired.
 pub const RETIRED_HOME_MARKER: &str = ".cairn-retired-executor-home";
 
-/// Mark `home` as retired by `executor_home`.
 pub fn write_retired_home_marker(home: &Path, executor_home: &Path) -> Result<(), String> {
     let path = home.join(RETIRED_HOME_MARKER);
     std::fs::write(&path, format!("{}\n", executor_home.display()))
         .map_err(|error| format!("write {}: {error}", path.display()))
 }
 
-/// One home the retirement handed to the storage ladder.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RetiredExecutorHome {
     pub path: PathBuf,
     pub retired_at_unix_ms: u64,
-    /// The legacy supervisor that kept it alive, by the identity it was
-    /// registered under, or `None` when the home was found only by the
-    /// pre-inversion convention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<String>,
-    /// The home holds a runner's database or single-owner lock, so only its
-    /// build slots and managed objects are the ladder's.
     pub runner_state: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reclaimed_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_freed: Option<u64>,
-    /// The entry the last bounded reclamation pass stopped in, while the home
-    /// is unfinished. Where the next pass resumes is what is still on disk;
-    /// this names it for a reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<PathBuf>,
 }
@@ -81,7 +47,6 @@ pub fn retired_homes_path(executor_home: &Path) -> PathBuf {
     executor_home.join(RETIRED_EXECUTOR_HOMES_FILE)
 }
 
-/// Every home recorded as retired in `executor_home`. No record is none.
 pub fn read_retired_homes(executor_home: &Path) -> Result<Vec<RetiredExecutorHome>, String> {
     let path = retired_homes_path(executor_home);
     match std::fs::read(&path) {
@@ -111,8 +76,6 @@ fn write_retired_homes(
         })
 }
 
-/// Merge `retired` into the record. A home already listed keeps its entry, so
-/// a retirement run twice never duplicates one or forgets what was reclaimed.
 pub fn record_retired_homes(
     executor_home: &Path,
     retired: &[RetiredExecutorHome],
@@ -130,9 +93,6 @@ pub fn record_retired_homes(
     write_retired_homes(executor_home, homes)
 }
 
-/// Add what the storage ladder freed from the home at `path`, and with
-/// `reclaimed_at_unix_ms` mark it finished. The entry stays, so the executor
-/// page can still say what was reclaimed.
 pub fn record_retired_home_progress(
     executor_home: &Path,
     path: &Path,
@@ -154,15 +114,6 @@ pub fn record_retired_home_progress(
     write_retired_homes(executor_home, homes)
 }
 
-/// Candidate homes a retirement validated and has not yet handed to the
-/// ladder, inside the current executor home.
-///
-/// A legacy supervisor's unit is the only thing that names a home outside the
-/// conventions, and the retirement removes that unit before the home is
-/// handed over. This record carries the name across a retirement that fails
-/// after that point. It authorizes nothing: every later retirement validates
-/// the home again and must prove its generation released before reaping or
-/// recording anything.
 pub const PENDING_LEGACY_HOMES_FILE: &str = "legacy-executor-homes-pending.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,7 +142,6 @@ pub fn read_pending_legacy_homes(executor_home: &Path) -> Result<Vec<PendingLega
     }
 }
 
-/// Replace the pending record; an empty list removes it.
 pub fn write_pending_legacy_homes(
     executor_home: &Path,
     homes: &[PendingLegacyHome],
@@ -220,8 +170,6 @@ pub fn write_pending_legacy_homes(
         })
 }
 
-/// Whether `home` holds a runner's own state: its database or a single-owner
-/// lock, under the current or pre-rename name.
 pub fn home_holds_runner_state(home: &Path) -> bool {
     if home.join("orch.lock").exists() || home.join("runner.lock").exists() {
         return true;
@@ -233,19 +181,6 @@ pub fn home_holds_runner_state(home: &Path) -> bool {
     })
 }
 
-/// Whether `candidate` may be treated as a retired executor home, checked
-/// against the executor home that is running now and the user's home.
-///
-/// The retirement and the storage rung both call this, the rung on every
-/// sweep, because the record is a file on disk and the deletion it authorizes
-/// cannot be taken back. A path is refused unless all of these hold: it is
-/// absolute and a real directory, not a symlink; it is owned by this user; it
-/// neither contains nor lies inside the current executor home; it is not the
-/// user's home or an ancestor of it; it carries an executor's marks, a
-/// `build-slots` directory, a pre-inversion owner record, or the retirement's
-/// own [`RETIRED_HOME_MARKER`]; and a `build-slots` it has is a real directory,
-/// because a link there would carry every deletion and the process scan beyond
-/// the home.
 pub fn validate_retired_home(
     candidate: &Path,
     current_home: &Path,
@@ -309,11 +244,6 @@ pub fn validate_retired_home(
     Ok(())
 }
 
-/// What `cairn-exec service retire-legacy --json` prints.
-///
-/// Empty is the answer for a machine with nothing to retire. A home whose
-/// generation is [`GenerationRelease::StillHeld`] was not retired: no record
-/// was written for it and nothing under it was signalled by the tree scan.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyRetirementReport {
@@ -323,19 +253,10 @@ pub struct LegacyRetirementReport {
     pub homes: Vec<LegacyHomeOutcome>,
     #[serde(default)]
     pub reaped: Vec<ReapedProcess>,
-    /// Processes the retirement signalled that were still running at its
-    /// deadline. They do not fail it: the storage rung's occupancy gate keeps
-    /// their tree, and the executor page names them.
     #[serde(default)]
     pub survivors: Vec<ReapedProcess>,
-    /// Candidate homes that failed validation, and why. Nothing in them was
-    /// touched.
     #[serde(default)]
     pub refused: Vec<RefusedHome>,
-    /// Homes whose generation was released but which could not be handed to
-    /// the ladder (the marker could not be written, on a full volume say).
-    /// Unlike a refusal this is an operation that failed, so the retirement is
-    /// not complete and is asked for again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<RefusedHome>,
 }
@@ -343,10 +264,7 @@ pub struct LegacyRetirementReport {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RetiredSupervisor {
-    /// The identity it was registered under: a launchd label, a systemd unit,
-    /// or a Run-key value name.
     pub identity: String,
-    /// Where its registration lived, when it was a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,8 +272,6 @@ pub struct RetiredSupervisor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub outcome: SupervisorOutcome,
-    /// Why its registration could not be removed, for
-    /// [`SupervisorOutcome::EvictionFailed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -363,13 +279,9 @@ pub struct RetiredSupervisor {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum SupervisorOutcome {
-    /// It was running, and its process is gone.
     Stopped,
-    /// It was registered with no live process; its registration was removed.
     NotRunning,
-    /// Its process outlived the deadline.
     Survived,
-    /// Its registration could not be removed.
     EvictionFailed,
 }
 
@@ -388,10 +300,7 @@ pub struct LegacyHomeOutcome {
     tag = "state"
 )]
 pub enum GenerationRelease {
-    /// A non-blocking try-lock of the home's generation lock succeeded: no
-    /// process holds it. The only evidence accepted as proof.
     Released,
-    /// Something still held it at the deadline.
     StillHeld { pid: Option<u32> },
 }
 
@@ -405,20 +314,13 @@ pub struct ReapedProcess {
     pub source: ReapSource,
 }
 
-/// Why a process was signalled.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ReapSource {
-    /// It was the legacy supervisor and outlived its eviction.
     Supervisor,
-    /// It held a legacy home's generation lock after its supervisor stopped.
     GenerationHolder,
-    /// A pre-inversion owner record named it, and its start time matched.
     OwnerRecord,
-    /// A legacy cell's persisted state recorded it.
     Recorded,
-    /// It was running from, or holding files under, a legacy home's build
-    /// slots once that home's generation was proven released.
     TreeScan,
 }
 
@@ -430,7 +332,6 @@ pub struct RefusedHome {
 }
 
 impl LegacyRetirementReport {
-    /// Nothing legacy was found at all.
     pub fn is_empty(&self) -> bool {
         self.supervisors.is_empty()
             && self.homes.is_empty()
@@ -440,8 +341,6 @@ impl LegacyRetirementReport {
             && self.failures.is_empty()
     }
 
-    /// No legacy supervisor remains, and every legacy generation is proven
-    /// released. What lets the runner stop asking.
     pub fn is_complete(&self) -> bool {
         self.supervisors.iter().all(|supervisor| {
             matches!(
@@ -455,7 +354,6 @@ impl LegacyRetirementReport {
             && self.failures.is_empty()
     }
 
-    /// The first home whose generation a live process still holds.
     pub fn still_held(&self) -> Option<(&str, Option<u32>)> {
         self.homes.iter().find_map(|home| match home.generation {
             GenerationRelease::StillHeld { pid } => Some((home.path.as_str(), pid)),
@@ -463,7 +361,6 @@ impl LegacyRetirementReport {
         })
     }
 
-    /// One line per fact, for the runner's account of the machine.
     pub fn summary_lines(&self) -> Vec<String> {
         if self.is_empty() {
             return vec!["nothing found: no pre-inversion supervisor or executor home".into()];
@@ -639,8 +536,6 @@ mod tests {
             refusal(&link);
         }
 
-        // A build-slots that links elsewhere would carry deletion out of the
-        // home.
         #[cfg(unix)]
         {
             let outside = host.path().join("unrelated");
@@ -651,13 +546,11 @@ mod tests {
             refusal(&linked);
         }
 
-        // The retirement's own marker outlasts the build slots.
         let marked = host.path().join("marked");
         std::fs::create_dir_all(&marked).unwrap();
         write_retired_home_marker(&marked, &current).unwrap();
         validate_retired_home(&marked, &current, host.path()).expect("the marker marks it");
 
-        // An owner record alone marks a pre-inversion home.
         let owner_only = host.path().join("owner-only");
         std::fs::create_dir_all(&owner_only).unwrap();
         std::fs::write(owner_only.join(".cairn-executor-owner-bbs"), "n 1 2").unwrap();

@@ -1,24 +1,6 @@
-//! The one way Cairn unpacks an archive it was handed: a headless install's
-//! resource bundle, an executor's managed tool trees (`npm`), and a machine
-//! service's published artifact (a tar.gz or a zip).
-//!
-//! Each arrives over the network and is digest-verified before it gets here,
-//! but a digest only says the bytes are the ones published, not that the
-//! publisher packed nothing hostile. So every entry is held to the shape a
-//! published tree has: a relative path that stays under the destination, and a
-//! plain file or directory. A symlink, hard link, device, or FIFO is refused by
-//! name rather than skipped, since a tree missing an entry its publisher put
-//! there is a tree that fails later in a way nobody can trace back here.
-//!
-//! Permission bits are kept, so a file published executable (npm's
-//! `node-gyp-bin/node-gyp`, a shell script npm execs) stays executable;
-//! ownership is never applied.
-
 use std::io::Read;
 use std::path::{Component, Path};
 
-/// How a published artifact is packed. A declaration that names none ships
-/// one file, which is the executable itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ArchiveKind {
     #[serde(rename = "zip")]
@@ -36,11 +18,6 @@ impl ArchiveKind {
     }
 }
 
-/// Unpack the tar.gz `reader` into `destination`, creating it if absent.
-/// `what` names the archive in every refusal ("resource bundle", "npm tree").
-///
-/// A refusal can leave entries already unpacked behind it, so a caller unpacks
-/// into a staging directory it removes on failure, never over a live tree.
 pub fn unpack_tar_gz(reader: impl Read, destination: &Path, what: &str) -> Result<(), String> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(reader));
     archive.set_preserve_permissions(false);
@@ -53,8 +30,6 @@ pub fn unpack_tar_gz(reader: impl Read, destination: &Path, what: &str) -> Resul
     for entry in entries {
         let mut entry = entry.map_err(|error| format!("{what} is corrupt: {error}"))?;
         let kind = entry.header().entry_type();
-        // Extension headers describe the entry after them (a long path); the
-        // reader has already applied them to it.
         if matches!(
             kind,
             tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
@@ -78,10 +53,6 @@ pub fn unpack_tar_gz(reader: impl Read, destination: &Path, what: &str) -> Resul
                 path.display()
             ));
         }
-        // `unpack_in` answers false, rather than failing, for an entry it
-        // declined to place (one that would land outside `destination`). The
-        // checks above should make that unreachable; if they ever do not, the
-        // tree is incomplete, which is a refusal, not a success.
         let placed = entry
             .unpack_in(destination)
             .map_err(|error| format!("unpack {what} entry {}: {error}", path.display()))?;
@@ -96,14 +67,8 @@ pub fn unpack_tar_gz(reader: impl Read, destination: &Path, what: &str) -> Resul
     Ok(())
 }
 
-/// Unpack the zip `reader` into `destination`, creating it if absent, under
-/// the rules [`unpack_tar_gz`] holds a tar to: every entry a plain file or
-/// directory at a relative path that stays under `destination`, a link refused
-/// by name. Unix permission bits are kept, so a published executable stays one.
-///
-/// Entry names are read with `\` as a separator too. The format says `/`, but
-/// archivers on Windows write `\`, and Axon's own Windows release does; read
-/// literally, such a name is one file called `dir\file.exe` at the top level.
+// WHY: entry names also split on `\`: the zip format says `/`, but Windows
+// archivers (Axon's own Windows release among them) write `\`.
 pub fn unpack_zip(
     reader: impl Read + std::io::Seek,
     destination: &Path,
@@ -227,7 +192,6 @@ mod zip_tests {
         }
     }
 
-    /// Axon's Windows release names its entries with `\`.
     #[test]
     fn a_backslash_separated_entry_lands_in_its_directory() {
         let bytes = zipped(|writer| {
@@ -305,7 +269,6 @@ mod tests {
         builder.append_data(&mut header, path, body).unwrap();
     }
 
-    /// A header whose name is written raw, past the builder's own path checks.
     fn raw(
         builder: &mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>,
         name: &[u8],
@@ -349,8 +312,6 @@ mod tests {
             .is_file());
     }
 
-    /// npm execs `node-gyp-bin/node-gyp` itself; a tree that lost its execute
-    /// bit on the way in would fail every native build, far from here.
     #[cfg(unix)]
     #[test]
     fn an_executable_file_stays_executable() {
@@ -372,7 +333,6 @@ mod tests {
         assert_eq!(mode("package.json") & 0o111, 0);
     }
 
-    /// The deterministic packer writes a PAX record for npm's deepest paths.
     #[test]
     fn a_long_path_carried_by_an_extension_header_unpacks_whole() {
         let long = format!("{}leaf.js", "deep/".repeat(30));

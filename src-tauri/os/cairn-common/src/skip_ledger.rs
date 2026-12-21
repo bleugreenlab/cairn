@@ -1,49 +1,19 @@
-//! The Rust half of the self-skip ledger: how a test that returns early instead
-//! of running says so.
-//!
-//! libtest counts an early return as a pass and swallows its message, so a
-//! self-skip is otherwise indistinguishable from real coverage (#157,
-//! CAIRN-3164). Every skip helper in the workspace therefore appends one
-//! `name<TAB>reason` line to `$CAIRN_SKIP_LOG`, which the Rust test runner
-//! (`scripts/test-rust-nextest.ts`) creates per run. The runner moves each logged
-//! test out of `passed` and into `skipped`, and fails the run on any skip that
-//! neither `src-tauri/skip-manifest.toml` nor a per-run environment declaration
-//! permits (`scripts/lib/skip-ledger.ts`, the TypeScript half).
-//!
-//! `name` is the bare libtest test name with no crate or module prefix, which is
-//! what manifest entries are keyed by. `reason` is the manifest's closed
-//! vocabulary; it is what lets the runner tell a declared capability gap from an
-//! inherited habit.
-//!
-//! Outside the runner (a bare `cargo test` or `cargo nextest run`) the variable is
-//! unset and recording is a no-op: there is no ledger to report to, and the skip
-//! note on stderr is all that survives.
-
 use std::path::Path;
 
-/// The per-run skip log the Rust test runner hands every test process.
 pub const SKIP_LOG_ENV: &str = "CAIRN_SKIP_LOG";
 
-/// The first field of a skip-log line that records an observation about the
-/// run rather than a skip. The ledger reports these by kind and never counts
-/// one as a skip.
 pub const OBSERVATION_MARKER: &str = "#observation";
 
-/// Record that `test` skipped for `reason`, best-effort, when a skip log exists.
 pub fn record_skip(test: &str, reason: &str) {
     if let Some(log) = std::env::var_os(SKIP_LOG_ENV) {
         record_skip_to(Path::new(&log), test, reason);
     }
 }
 
-/// Append the skip line for `test` and `reason` to the skip log at `log`.
 pub fn record_skip_to(log: &Path, test: &str, reason: &str) {
     append_line(log, &format!("{test}\t{reason}\n"));
 }
 
-/// Record an observation of kind `kind` beside the run's skips, best-effort,
-/// when a skip log exists: something the run's owner should see in the skip
-/// report, such as two measurements of one capability disagreeing.
 pub fn record_observation(kind: &str, detail: &str) {
     if let Some(log) = std::env::var_os(SKIP_LOG_ENV) {
         append_line(Path::new(&log), &observation_line(kind, detail));
@@ -51,7 +21,6 @@ pub fn record_observation(kind: &str, detail: &str) {
 }
 
 fn observation_line(kind: &str, detail: &str) -> String {
-    // One line, three fields: a tab or newline in the detail would split it.
     let detail = detail
         .chars()
         .map(|c| {
@@ -72,21 +41,14 @@ fn append_line(log: &Path, line: &str) {
         .append(true)
         .open(log)
     {
-        // One write_all (vs writeln!'s multiple syscalls) keeps the append atomic
-        // when parallel test threads all skip at once.
+        // WHY: one write_all keeps the append atomic when parallel test threads
+        // skip at once.
         let _ = file.write_all(line.as_bytes());
     }
 }
 
-/// The bare name of the test running on this thread, for a skip helper that is
-/// called from inside a test without being told which one.
-///
-/// libtest runs every test on its own thread named after the test's full path
-/// (`module::tests::name`), under both `cargo test` and nextest, so the name is
-/// recoverable without threading it through every call site. A helper called
-/// from a thread the test spawned (a tokio worker, `spawn_blocking`) sees that
-/// thread's name instead; it is still recorded, so the skip stays counted and
-/// visibly unattributable rather than silently becoming a pass.
+// WHY: libtest runs each test on a thread named after its full path, under both
+// cargo test and nextest.
 pub fn current_test_name() -> String {
     let thread = std::thread::current();
     match thread.name() {

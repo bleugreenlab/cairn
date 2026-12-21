@@ -1,29 +1,3 @@
-//! Fresh-pipe capacity: whether a new anonymous pipe on this host can hold what
-//! a producer writes into it before its reader starts.
-//!
-//! On macOS a fresh pipe's buffer starts small and grows only while the
-//! kernel's pipe-memory budget has room (`sys_pipe.c` gates growth on
-//! `amountpipekva < maxpipekva`). When that budget is spent, every new pipe
-//! holds about 512 bytes, and any program that writes more than that before its
-//! reader runs (a Homebrew bash 5.3 here-document, `clang -v` under a build
-//! service that drains late) blocks forever at near-zero CPU (cairn/6023).
-//! Host memory says nothing about this: the host that read 512 B had 46 GiB
-//! free. So it is its own admission floor, beside memory and disk.
-//!
-//! The module has three layers, each usable alone:
-//!
-//! - [`fill_until_full`] is the probe's arithmetic over an injectable writer,
-//!   and [`sample_fresh_pipe`] runs it against a real pipe on this host;
-//! - [`PipeHealth`] is the evidence one host has gathered and the pure policy
-//!   over it ([`PipeHealth::assess`]), serializable so an executor can ship
-//!   it and the runner can evaluate it against its own clock;
-//! - [`PipeHealthMonitor`] owns one host's evidence and a dedicated sampler
-//!   thread.
-//!
-//! A reading is not a reservation. Another process can spend the budget between
-//! a sample and a launch, so admission rechecks at the last practical boundary
-//! and nothing here claims to prevent external exhaustion.
-
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -33,54 +7,29 @@ use crate::wire_vocabulary::{
     CellAdmissionKind, CellPriority, Measurement, MeasurementGap, MeasurementReading,
 };
 
-/// Every probe write is this size, from the first one onward. A large first
-/// write can take the kernel's unconditional initial-allocation path and read
-/// healthy on an exhausted host; small writes see the growth gate.
+// WHY: a large first write can take the kernel's unconditional initial-allocation path and read
+// healthy on an exhausted host.
 pub const PROBE_CHUNK_BYTES: usize = 512;
-/// The probe stops once the pipe has accepted this much and reports the
-/// figure as a lower bound. Enough to tell every threshold apart without
-/// spending more kernel memory than one healthy pipe.
 pub const PROBE_CAP_BYTES: u64 = 64 * 1024;
-/// Write syscalls one probe may issue, `EINTR` retries included: twice the
-/// chunks the cap needs.
 pub const PROBE_MAX_ATTEMPTS: u32 = 2 * (PROBE_CAP_BYTES as u32 / PROBE_CHUNK_BYTES as u32);
 
-/// The macOS kernel's budget for every pipe buffer on the host together: xnu
-/// `bsd/sys/pipe.h` defines `PIPE_KVAMAX` as 16 MiB and `sys_pipe.c` sets
-/// `maxpipekva` to it. Fixed whatever the host's RAM, and a buffer once grown
-/// is never shrunk, so 256 pipes grown to 64 KiB spend all of it.
+// WHY: xnu's PIPE_KVAMAX (bsd/sys/pipe.h), which sys_pipe.c sets maxpipekva to whatever the host's
+// RAM.
 pub const KERNEL_PIPE_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 
-/// How often a monitor samples.
 pub const SAMPLE_INTERVAL_MS: u64 = 5_000;
-/// A fresh reading below this enters the degraded state at once. Operational,
-/// not a guarantee: 4 KiB is well above the observed 512 B failure and below
-/// what a healthy macOS pipe takes (16-64 KiB).
+// WHY: measured: well above the observed 512 B failure, below a healthy macOS pipe's 16-64 KiB.
 pub const DEGRADED_BELOW_BYTES: u64 = 4_096;
-/// A degraded host recovers only on readings at least this large.
 pub const RECOVERED_AT_BYTES: u64 = 16_384;
-/// Two spaced readings at or above [`RECOVERED_AT_BYTES`] clear the latch, so
-/// one lucky sample during churn does not reopen admission.
 pub const RECOVERY_SAMPLES: u8 = 2;
-/// The least separation between the two recovery readings: one sampling
-/// interval, less a second of scheduling jitter on the sampler's own sleep.
 pub const RECOVERY_SPACING_MS: u64 = SAMPLE_INTERVAL_MS - 1_000;
-/// A successful reading is evidence for this long.
 pub const FRESH_FOR_MS: u64 = 30_000;
-/// Once measured evidence expires, new work is held this long (two sampling
-/// intervals) and then admitted with a named gap. Fixed from the last
-/// successful reading, so repeated failures cannot extend it: expired evidence
-/// never holds a host shut indefinitely.
 pub const STALE_HOLD_MS: u64 = 2 * SAMPLE_INTERVAL_MS;
 
-/// What one probe found: the bytes a fresh pipe accepted before it refused a
-/// nonblocking write.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct PipeCapacity {
     pub accepted_bytes: u64,
-    /// The probe stopped at [`PROBE_CAP_BYTES`] before the pipe filled, so the
-    /// pipe holds *at least* `accepted_bytes`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_least: bool,
 }
@@ -95,20 +44,10 @@ impl PipeCapacity {
     }
 }
 
-// ── Probe ───────────────────────────────────────────────────────────────────
-
-/// The one operation the probe needs from a pipe's write end, so a test can
-/// script every syscall outcome.
 pub trait ProbeWriter {
     fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<usize>;
 }
 
-/// Write [`PROBE_CHUNK_BYTES`] chunks into a nonblocking pipe until it refuses
-/// one, and count what it accepted.
-///
-/// Partial writes count for the bytes they took. `EAGAIN` ends the probe with
-/// a measurement, including one of 0 B. A zero-byte write, any other error, or
-/// running out of attempts is a sampling failure, never a reading.
 pub fn fill_until_full(writer: &mut impl ProbeWriter) -> Result<PipeCapacity, String> {
     let chunk = [0u8; PROBE_CHUNK_BYTES];
     let mut accepted = 0u64;
@@ -141,12 +80,8 @@ pub fn fill_until_full(writer: &mut impl ProbeWriter) -> Result<PipeCapacity, St
     ))
 }
 
-/// Probe one fresh pipe on this host now.
-///
-/// No subprocess, shell, reader thread or here-document: the probe must not
-/// depend on the resource it measures. Both descriptors are owned and close on
-/// every path; the reader stays open and undrained for the whole probe, so a
-/// write can only fill the pipe, never raise `SIGPIPE`.
+// WHY: no subprocess, shell or reader thread: the probe must not depend on the resource it
+// measures.
 #[cfg(target_os = "macos")]
 pub fn sample_fresh_pipe(now_unix_ms: u64) -> Measurement<PipeCapacity> {
     match probe_macos() {
@@ -157,8 +92,6 @@ pub fn sample_fresh_pipe(now_unix_ms: u64) -> Measurement<PipeCapacity> {
     }
 }
 
-/// The policy is Darwin-specific: off macOS there is no reading, and the
-/// monitor reports the floor as not applicable rather than as healthy.
 #[cfg(not(target_os = "macos"))]
 pub fn sample_fresh_pipe(now_unix_ms: u64) -> Measurement<PipeCapacity> {
     Measurement::unavailable(now_unix_ms, MeasurementGap::UnsupportedPlatform)
@@ -205,8 +138,7 @@ fn probe_macos() -> Result<PipeCapacity, String> {
     // SAFETY: both descriptors were just returned by `pipe` and nothing else
     // owns them. Owning them before any fallible step closes them on every path.
     let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    // macOS has no `pipe2`, so close-on-exec is set straight after creation,
-    // as the standard library's own pipes are.
+    // WHY: macOS has no pipe2, so close-on-exec is set straight after creation.
     set_flag(&reader, libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC)?;
     set_flag(&writer, libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC)?;
     set_flag(&writer, libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK)?;
@@ -216,9 +148,6 @@ fn probe_macos() -> Result<PipeCapacity, String> {
     result
 }
 
-// ── Evidence and policy ─────────────────────────────────────────────────────
-
-/// A successful probe and when it was taken.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct PipeCapacityObservation {
@@ -226,29 +155,16 @@ pub struct PipeCapacityObservation {
     pub capacity: PipeCapacity,
 }
 
-/// Everything one host has measured about its fresh pipes, and the pure
-/// admission policy over it.
-///
-/// It is the evidence, not a verdict: [`assess`](Self::assess) takes the
-/// caller's clock, so an executor can ship this and the runner judges its age
-/// at the moment it decides, not at the moment it was sent.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct PipeHealth {
-    /// Whether the floor applies on this host's platform at all.
     pub applies: bool,
-    /// The latest successful probe. A failed refresh never replaces or
-    /// re-stamps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_capacity: Option<PipeCapacityObservation>,
-    /// The latest attempt, success or failure, for diagnosis.
     #[serde(default)]
     pub last_attempt: Measurement<PipeCapacity>,
-    /// Latched below [`DEGRADED_BELOW_BYTES`] and cleared only by
-    /// [`RECOVERY_SAMPLES`] spaced fresh readings at [`RECOVERED_AT_BYTES`].
     #[serde(default)]
     pub degraded: bool,
-    /// When the first recovery reading of the current streak was taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_since_unix_ms: Option<u64>,
 }
@@ -260,7 +176,6 @@ impl Default for PipeHealth {
 }
 
 impl PipeHealth {
-    /// Evidence for a host that has not been sampled yet.
     pub fn new(applies: bool) -> Self {
         Self {
             applies,
@@ -275,10 +190,6 @@ impl PipeHealth {
         Self::new(cfg!(target_os = "macos"))
     }
 
-    /// Fold one probe attempt into the evidence.
-    ///
-    /// Attempts older than the latest, and a repeat of the latest, change
-    /// nothing, so a duplicated or reordered delivery cannot advance recovery.
     pub fn observe(&mut self, sample: Measurement<PipeCapacity>) {
         let at = sample.measured_at_unix_ms;
         let latest = self.last_attempt.measured_at_unix_ms;
@@ -326,7 +237,6 @@ impl PipeHealth {
         }
     }
 
-    /// Whether new work may start on this host at `now_unix_ms`, and why.
     pub fn assess(&self, now_unix_ms: u64) -> PipeHealthAssessment {
         let mut assessment = PipeHealthAssessment {
             admission: PipeAdmission::Unmeasured,
@@ -387,8 +297,6 @@ impl PipeHealth {
         assessment
     }
 
-    /// The next instant at which [`assess`](Self::assess) changes its answer
-    /// with no new sample: the end of freshness, then the end of the stale hold.
     pub fn next_transition_at(&self, now_unix_ms: u64) -> Option<u64> {
         let last = self.last_capacity?.measured_at_unix_ms;
         let expires = last.saturating_add(FRESH_FOR_MS + 1);
@@ -416,19 +324,12 @@ impl PipeHealth {
     }
 }
 
-/// The four answers the floor gives.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum PipeAdmission {
-    /// A fresh reading, and the host is not latched degraded.
     Healthy,
-    /// A fresh reading, and the host is latched degraded: new work waits.
     Degraded,
-    /// Measured evidence has expired; new work waits until the bounded hold
-    /// ends.
     StaleHold,
-    /// No current evidence (never sampled, not applicable, or stale past the
-    /// hold): new work starts, under a named gap.
     Unmeasured,
 }
 
@@ -447,38 +348,21 @@ impl PipeAdmission {
     }
 }
 
-/// Which state a refusing floor is in, so a hold names it rather than the
-/// union of both. Derived from the assessment, never sent: the wire carries
-/// [`PipeAdmission`], whose enum older peers decode whole.
+// WHY: never sent: older peers decode PipeAdmission's enum whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldPhase {
-    /// The latest reading is below [`DEGRADED_BELOW_BYTES`]: a fresh pipe is
-    /// too small for a short write right now.
     Degraded,
-    /// The host is latched degraded but its latest reading is back at or above
-    /// the floor: the hysteresis is waiting for spaced recovery readings.
     Recovering,
-    /// Evidence from a host that was never latched has expired; the bounded
-    /// stale hold waits for a current reading.
     Stale,
 }
 
-/// What a piece of work asks of the floor. The distinction is lifetime: a
-/// short-lived agent command against everything that stays (terminals, REPLs,
-/// residencies, check lanes, sessions, servers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeFloorWork {
-    /// An agent's own command batch: one short shell, held only while a fresh
-    /// pipe reads below [`DEGRADED_BELOW_BYTES`]
-    /// ([`PipeHealthAssessment::admits_short_command`]).
     ShortCommand,
-    /// Anything else that starts a process; the full floor applies.
     Process,
 }
 
 impl PipeFloorWork {
-    /// The one classification both the executor and the runner's placement
-    /// apply: an agent-interactive command cell is a short command.
     pub fn of(priority: CellPriority, kind: CellAdmissionKind) -> Self {
         if priority == CellPriority::AgentInteractive && kind == CellAdmissionKind::Command {
             Self::ShortCommand
@@ -488,39 +372,29 @@ impl PipeFloorWork {
     }
 }
 
-/// The floor's answer at one instant, with the evidence behind it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct PipeHealthAssessment {
     pub admission: PipeAdmission,
-    /// The latest successful reading behind the answer, if there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<PipeCapacity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age_ms: Option<u64>,
-    /// The degraded latch, which survives into an unmeasured answer so the
-    /// next fresh readings must still recover.
     #[serde(default)]
     pub degraded_latch: bool,
-    /// Recovery readings so far, out of [`RECOVERY_SAMPLES`].
     #[serde(default)]
     pub recovery_samples: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_hold_until_unix_ms: Option<u64>,
-    /// Why an admitting answer has no current measurement behind it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<String>,
-    /// The latest attempt's failure, when the latest attempt failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<String>,
 }
 
 impl PipeHealthAssessment {
-    /// The answer for a host that sent no pipe evidence at all: an executor
-    /// built before the probe. It admits under a named gap; a missing field is
-    /// neither zero nor healthy.
     pub fn not_reported(reason: impl Into<String>) -> Self {
         Self {
             admission: PipeAdmission::Unmeasured,
@@ -539,7 +413,6 @@ impl PipeHealthAssessment {
         self.admission.admits()
     }
 
-    /// Which state a refusing answer is in; `None` while it admits.
     pub fn hold_phase(&self) -> Option<HoldPhase> {
         if self.admits() {
             return None;
@@ -552,17 +425,10 @@ impl PipeHealthAssessment {
         })
     }
 
-    /// Whether a short-lived agent command may start: everything the floor
-    /// admits, and also a hold whose latest reading is at or above
-    /// [`DEGRADED_BELOW_BYTES`]. Hysteresis exists to stop long-lived
-    /// processes accumulating; a seconds-long shell holding a handful of pipes
-    /// does not tip a host over, and it is the documented victim only while a
-    /// fresh pipe is actually below the floor.
     pub fn admits_short_command(&self) -> bool {
         self.admits() || self.latest_at_or_above_floor()
     }
 
-    /// Whether this answer admits `work`.
     pub fn admits_work(&self, work: PipeFloorWork) -> bool {
         match work {
             PipeFloorWork::ShortCommand => self.admits_short_command(),
@@ -575,8 +441,6 @@ impl PipeHealthAssessment {
             .is_some_and(|capacity| capacity.accepted_bytes >= DEGRADED_BELOW_BYTES)
     }
 
-    /// One line naming the answer and its evidence, for refusals, notices and
-    /// the executor page alike.
     pub fn describe(&self) -> String {
         let reading = match (self.capacity, self.age_ms) {
             (Some(capacity), Some(age)) => {
@@ -611,8 +475,6 @@ impl PipeHealthAssessment {
         }
     }
 
-    /// The fresh, latched answer in whichever phase it is: below the floor,
-    /// or above it and waiting out the recovery hysteresis.
     fn describe_degraded(&self) -> String {
         let spacing_s = RECOVERY_SPACING_MS / 1_000;
         let Some(capacity) = self.capacity.filter(|_| self.latest_at_or_above_floor()) else {
@@ -653,7 +515,6 @@ impl PipeHealthAssessment {
     }
 }
 
-/// A change in a host's admission answer, as a monitor reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeHealthTransition {
     pub from: PipeAdmission,
@@ -661,19 +522,14 @@ pub struct PipeHealthTransition {
 }
 
 impl PipeHealthTransition {
-    /// Whether new work is held now and was not before.
     pub fn engaged(&self) -> bool {
         self.from.admits() && !self.to.admits()
     }
 
-    /// Whether new work admits now and was held before.
     pub fn cleared(&self) -> bool {
         !self.from.admits() && self.to.admits()
     }
 
-    /// How a clearance came about: a measured recovery, or evidence expiring
-    /// into an admission with a gap. The operator should never mistake the
-    /// second for the first.
     pub fn clearance(&self) -> Option<&'static str> {
         self.cleared().then_some(match self.to.admission {
             PipeAdmission::Healthy => "measured recovery",
@@ -682,8 +538,6 @@ impl PipeHealthTransition {
     }
 }
 
-// ── Monitor ─────────────────────────────────────────────────────────────────
-
 fn unix_time_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -691,12 +545,6 @@ fn unix_time_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// One host's pipe evidence, shared between the sampler that gathers it and
-/// every admission boundary that reads it.
-///
-/// Cloning shares the evidence. Reading never probes: only the sampler thread
-/// does, so there is at most one probe in flight per monitor however many
-/// boundaries ask.
 #[derive(Clone, Default)]
 pub struct PipeHealthMonitor {
     evidence: Arc<Mutex<PipeHealth>>,
@@ -707,8 +555,6 @@ impl PipeHealthMonitor {
         Self::default()
     }
 
-    /// A monitor over given evidence, with no sampler: for tests and for
-    /// hosts whose evidence arrives from elsewhere.
     pub fn with_evidence(evidence: PipeHealth) -> Self {
         Self {
             evidence: Arc::new(Mutex::new(evidence)),
@@ -723,8 +569,6 @@ impl PipeHealthMonitor {
         self.evidence.lock().unwrap().assess(now_unix_ms)
     }
 
-    /// The answer now, by the wall clock. Every admission boundary calls this
-    /// at decision time, so evidence ages between sampler ticks too.
     pub fn assess_now(&self) -> PipeHealthAssessment {
         self.assess(unix_time_ms())
     }
@@ -733,19 +577,8 @@ impl PipeHealthMonitor {
         self.evidence.lock().unwrap().observe(sample);
     }
 
-    /// Sample this host's fresh pipes every [`SAMPLE_INTERVAL_MS`] on a
-    /// dedicated thread, calling `on_transition` whenever the admission answer
-    /// changes, including when evidence ages from fresh into the stale hold and
-    /// out of it with no new sample. A hold that stays a hold also publishes
-    /// when its phase or recovery progress moves (degraded to recovering, 0 to
-    /// 1 of 2), so whoever shows the hold can say which state it is in; such a
-    /// transition has `from` equal to `to.admission`.
-    ///
-    /// A thread rather than a task: the probe is a handful of syscalls, but a
-    /// host in trouble is exactly when syscalls stall, and a stalled probe
-    /// should only age the evidence, never occupy a runtime worker. The probe
-    /// runs outside the evidence lock. The thread holds the evidence weakly
-    /// and ends once every monitor clone is gone.
+    // WHY: a thread rather than a task: a host in trouble is when syscalls stall, and a stalled
+    // probe must only age the evidence, never occupy a runtime worker.
     pub fn spawn_sampler(
         &self,
         on_transition: impl FnMut(PipeHealthTransition) + Send + 'static,
@@ -959,19 +792,15 @@ mod tests {
     fn recovery_needs_two_spaced_readings_and_resets_on_a_dip_or_failure() {
         let mut health = PipeHealth::new(true);
         health.observe(reading(0, 512));
-        // The intermediate range holds.
         health.observe(reading(5_000, 8_192));
         assert_eq!(health.assess(5_000).admission, PipeAdmission::Degraded);
-        // One recovery reading is not enough, nor is a second too soon.
         health.observe(reading(10_000, 65_536));
         assert_eq!(health.assess(10_000).recovery_samples, 1);
         health.observe(reading(11_000, 65_536));
         assert_eq!(health.assess(11_000).admission, PipeAdmission::Degraded);
-        // A dip resets progress.
         health.observe(reading(15_000, 8_192));
         assert_eq!(health.assess(15_000).recovery_samples, 0);
         health.observe(reading(20_000, 65_536));
-        // A failure resets it too, and never renews the reading's timestamp.
         health.observe(failure(25_000));
         assert_eq!(health.assess(25_000).recovery_samples, 0);
         assert_eq!(health.assess(25_000).measured_at_unix_ms, Some(20_000));
@@ -1057,7 +886,6 @@ mod tests {
             health.assess(FRESH_FOR_MS).admission,
             PipeAdmission::Degraded
         );
-        // Repeated failures neither freshen nor extend anything.
         for at in (FRESH_FOR_MS..FRESH_FOR_MS + STALE_HOLD_MS + 5_000).step_by(1_000) {
             health.observe(failure(at));
         }
@@ -1068,12 +896,10 @@ mod tests {
             Some(FRESH_FOR_MS + STALE_HOLD_MS)
         );
         assert!(held.describe().contains("EMFILE"), "{}", held.describe());
-        // Even a degraded last reading cannot refuse forever.
         let released = health.assess(FRESH_FOR_MS + STALE_HOLD_MS);
         assert_eq!(released.admission, PipeAdmission::Unmeasured);
         assert!(released.admits());
         assert!(released.degraded_latch);
-        // A fresh reading resumes enforcement, and the latch still needs recovery.
         let at = FRESH_FOR_MS + STALE_HOLD_MS + 6_000;
         health.observe(reading(at, 65_536));
         assert_eq!(health.assess(at).admission, PipeAdmission::Degraded);
@@ -1086,7 +912,6 @@ mod tests {
         let mut health = PipeHealth::new(true);
         health.observe(reading(0, 512));
         health.observe(reading(5_000, 65_536));
-        // The next reading comes after freshness lapsed: the streak restarts.
         health.observe(reading(5_000 + FRESH_FOR_MS + 1, 65_536));
         assert_eq!(
             health.assess(5_000 + FRESH_FOR_MS + 1).admission,
@@ -1201,7 +1026,6 @@ mod tests {
         let started = std::time::Instant::now();
         for _ in 0..50 {
             let sample = sample_fresh_pipe(1);
-            // Valid either way; the host's health is not this test's claim.
             if let Some(capacity) = sample.value() {
                 assert!(capacity.accepted_bytes <= PROBE_CAP_BYTES);
                 assert_eq!(

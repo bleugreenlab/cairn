@@ -1,24 +1,3 @@
-//! OAuth 2.1 (authorization-code + PKCE) client for remote http/SSE MCP
-//! servers. Cairn is the **client**: it discovers the authorization server for a
-//! protected MCP endpoint, drives a browser authorize flow, and stores the
-//! resulting bearer token so the gateway can attach it transparently.
-//!
-//! This module owns the protocol pieces the MCP Authorization spec
-//! (2025-11-25) makes mandatory and that off-the-shelf wrappers do not provide:
-//!
-//! - **RFC8707 `resource` binding** on authorize, token, and refresh requests.
-//! - **`state` generation and verification** (CSRF protection).
-//! - **Protected Resource Metadata (RFC9728)** discovery: parse
-//!   `WWW-Authenticate`, fetch PRM, select an authorization server.
-//! - **Authorization-server metadata** discovery (RFC8414 + OIDC Discovery), in
-//!   the spec's priority order, requiring PKCE `S256`.
-//! - **PKCE `S256`** challenge/verifier generation.
-//! - Token exchange + refresh and **Dynamic Client Registration** (RFC7591).
-//!
-//! Persistence lives in [`store`]. The callback host probes MCP endpoints and
-//! the transport drives the browser authorization flow. The token store and
-//! shared OAuth exchanges use the same HTTP client and resource binding.
-
 pub mod store;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -27,34 +6,17 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Per-request/connect timeout for OAuth HTTP calls (discovery, token, refresh).
 const OAUTH_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Refresh an access token this many seconds before its actual expiry, so a
-/// token never expires mid-call.
 pub(crate) const EXPIRY_SKEW_SECS: i64 = 60;
 
-// ---------------------------------------------------------------------------
-// WWW-Authenticate (RFC9728 §5.1, RFC6750 §3)
-// ---------------------------------------------------------------------------
-
-/// The auth-params Cairn cares about from a `401`/`403` `WWW-Authenticate`
-/// challenge on a protected MCP endpoint.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct WwwAuthenticate {
-    /// `resource_metadata` — the PRM document URL (RFC9728).
     pub resource_metadata: Option<String>,
-    /// `scope` — space-delimited scopes the resource is asking for.
     pub scope: Option<String>,
-    /// `error` — e.g. `insufficient_scope` on a `403` step-up.
     error: Option<String>,
 }
 
-/// Validate the authorization server identifier returned with an authorization
-/// response before the code is sent to a token endpoint. When the authorization
-/// server advertises RFC 9207 support, `iss` is required. Otherwise omission is
-/// allowed, but a returned value must still match exactly; URL normalization
-/// here would weaken the mix-up defense.
 pub fn validate_callback_issuer(
     expected: &str,
     received: Option<&str>,
@@ -73,18 +35,13 @@ pub fn validate_callback_issuer(
 }
 
 impl WwwAuthenticate {
-    /// Whether this challenge is an `insufficient_scope` step-up (RFC6750 §3.1).
     pub fn is_insufficient_scope(&self) -> bool {
         self.error.as_deref() == Some("insufficient_scope")
     }
 }
 
-/// Parse the auth-params out of a `WWW-Authenticate` header value. Tolerant of
-/// the `Bearer ` scheme prefix, quoted or bare values, and surrounding
-/// whitespace. Unknown params are ignored.
 pub fn parse_www_authenticate(header: &str) -> WwwAuthenticate {
     let mut out = WwwAuthenticate::default();
-    // Drop the leading scheme token (`Bearer`, `DPoP`, …) if present.
     let rest = match header.split_once(char::is_whitespace) {
         Some((scheme, params)) if !scheme.contains('=') => params,
         _ => header,
@@ -100,18 +57,14 @@ pub fn parse_www_authenticate(header: &str) -> WwwAuthenticate {
     out
 }
 
-/// Split a comma-separated `key=value` / `key="value"` param list. Values may
-/// contain commas only when quoted (URLs in `resource_metadata` are quoted).
 fn parse_auth_params(input: &str) -> Vec<(String, String)> {
     let mut params = Vec::new();
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        // Skip separators / whitespace.
         while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
             i += 1;
         }
-        // Read key up to '='.
         let key_start = i;
         while i < bytes.len() && bytes[i] != b'=' {
             i += 1;
@@ -120,16 +73,16 @@ fn parse_auth_params(input: &str) -> Vec<(String, String)> {
             break;
         }
         let key = input[key_start..i].trim().to_string();
-        i += 1; // skip '='
+        i += 1;
         let value = if i < bytes.len() && bytes[i] == b'"' {
-            i += 1; // opening quote
+            i += 1;
             let val_start = i;
             while i < bytes.len() && bytes[i] != b'"' {
                 i += 1;
             }
             let v = input[val_start..i].to_string();
             if i < bytes.len() {
-                i += 1; // closing quote
+                i += 1;
             }
             v
         } else {
@@ -146,12 +99,6 @@ fn parse_auth_params(input: &str) -> Vec<(String, String)> {
     params
 }
 
-// ---------------------------------------------------------------------------
-// Protected Resource Metadata (RFC9728)
-// ---------------------------------------------------------------------------
-
-/// A Protected Resource Metadata document (RFC9728), trimmed to the fields the
-/// authorize flow consumes.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProtectedResourceMetadata {
     #[serde(default)]
@@ -162,20 +109,14 @@ pub struct ProtectedResourceMetadata {
     pub scopes_supported: Vec<String>,
 }
 
-/// Parse a PRM JSON document.
 fn parse_protected_resource_metadata(json: &str) -> Result<ProtectedResourceMetadata, String> {
     serde_json::from_str(json).map_err(|e| format!("Invalid protected resource metadata: {e}"))
 }
 
-/// Select an authorization server from PRM (RFC9728 §7.6: pick from the list;
-/// we take the first advertised server).
 pub fn select_authorization_server(prm: &ProtectedResourceMetadata) -> Option<String> {
     prm.authorization_servers.first().cloned()
 }
 
-/// Candidate PRM well-known URLs for a resource URL, in priority order
-/// (RFC9728 §3.1): path-aware well-known first, then the root well-known. Used
-/// only when the `401` omits `resource_metadata`.
 pub fn prm_well_known_urls(resource_url: &str) -> Vec<String> {
     let Ok(url) = reqwest::Url::parse(resource_url) else {
         return Vec::new();
@@ -192,12 +133,6 @@ pub fn prm_well_known_urls(resource_url: &str) -> Vec<String> {
     urls
 }
 
-// ---------------------------------------------------------------------------
-// Authorization Server Metadata (RFC8414 + OIDC Discovery 1.0)
-// ---------------------------------------------------------------------------
-
-/// Authorization-server metadata (RFC8414 / OIDC), trimmed to what the flow
-/// needs.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AuthServerMetadata {
     #[serde(default)]
@@ -208,8 +143,6 @@ pub struct AuthServerMetadata {
     pub token_endpoint: String,
     #[serde(default)]
     pub registration_endpoint: Option<String>,
-    /// RFC 7009 token revocation endpoint (advertised per RFC 8414). Absent
-    /// means the server offers no way to revoke a grant from the client side.
     #[serde(default)]
     pub revocation_endpoint: Option<String>,
     #[serde(default)]
@@ -218,29 +151,20 @@ pub struct AuthServerMetadata {
     code_challenge_methods_supported: Vec<String>,
     #[serde(default)]
     pub grant_types_supported: Vec<String>,
-    /// RFC 9207: whether authorization responses are guaranteed to include
-    /// their authorization-server identifier in the `iss` parameter.
     #[serde(default)]
     pub authorization_response_iss_parameter_supported: bool,
 }
 
-/// Parse an authorization-server metadata JSON document.
 fn parse_auth_server_metadata(json: &str) -> Result<AuthServerMetadata, String> {
     serde_json::from_str(json).map_err(|e| format!("Invalid authorization server metadata: {e}"))
 }
 
-/// Whether the server advertises PKCE `S256` support — mandatory; the flow
-/// refuses to proceed without it.
 fn supports_s256(meta: &AuthServerMetadata) -> bool {
     meta.code_challenge_methods_supported
         .iter()
         .any(|m| m == "S256")
 }
 
-/// Candidate AS-metadata discovery URLs for an issuer, in the spec's priority
-/// order (MCP Authorization § "Authorization Server Metadata Discovery"):
-/// RFC8414 path-aware, OIDC path-aware, then OIDC path-insertion; for an
-/// issuer with no path, the root well-knowns.
 fn as_metadata_urls(issuer: &str) -> Vec<String> {
     let Ok(url) = reqwest::Url::parse(issuer) else {
         return Vec::new();
@@ -261,14 +185,6 @@ fn as_metadata_urls(issuer: &str) -> Vec<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Canonical resource URI (RFC8707 §2)
-// ---------------------------------------------------------------------------
-
-/// Normalize a server URL to its canonical RFC8707 resource identifier:
-/// lowercased scheme + host, default port omitted, query and fragment dropped,
-/// and no trailing slash (a bare-origin path collapses to empty). This is the
-/// value bound as `resource` on every authorize/token/refresh request.
 pub fn canonical_resource_uri(url: &str) -> Result<String, String> {
     let parsed =
         reqwest::Url::parse(url).map_err(|e| format!("Invalid server URL '{url}': {e}"))?;
@@ -277,15 +193,6 @@ pub fn canonical_resource_uri(url: &str) -> Result<String, String> {
     Ok(format!("{origin}{path}"))
 }
 
-/// Whether a token issued for `resource` may be presented to `url`.
-///
-/// RFC 8707 lets a resource identifier be more general than the endpoint it
-/// guards, and protected resource metadata often names the bare origin of an
-/// MCP server mounted at `/mcp`. So `url` is covered when it has the same
-/// origin and its path is the resource's path or lies beneath it on a segment
-/// boundary (`/mcp` covers `/mcp/v2`, never `/mcpx`). Anything unparseable
-/// covers nothing: this is the check that keeps a bearer from reaching a host
-/// it was not issued for.
 pub fn resource_covers(resource: &str, url: &str) -> bool {
     let (Ok(resource), Ok(url)) = (reqwest::Url::parse(resource), reqwest::Url::parse(url)) else {
         return false;
@@ -301,21 +208,16 @@ pub fn resource_covers(resource: &str, url: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// `scheme://host[:port]` with the scheme/host lowercased (reqwest::Url already
-/// lowercases them) and a default port omitted.
 fn origin_string(url: &reqwest::Url) -> String {
     let scheme = url.scheme();
     let host = url.host_str().unwrap_or("");
     match url.port() {
-        // `port()` returns None when the port is the scheme default, so a
-        // present port is always non-default and worth keeping.
+        // WHY: `Url::port()` is None for the scheme's default port.
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
     }
 }
 
-/// Whether a URL uses HTTPS (or is a loopback http URL, allowed for local test
-/// servers). Authorization/token endpoints must be HTTPS per the spec.
 fn is_secure_endpoint(url: &str) -> bool {
     match reqwest::Url::parse(url) {
         Ok(u) if u.scheme() == "https" => true,
@@ -328,14 +230,6 @@ fn is_loopback_host(host: Option<&str>) -> bool {
     matches!(host, Some("127.0.0.1") | Some("localhost") | Some("[::1]"))
 }
 
-// ---------------------------------------------------------------------------
-// Scope strategy
-// ---------------------------------------------------------------------------
-
-/// Pick the scope string to request, per the spec's progressive strategy:
-/// the challenge `scope` if the server asked for specific scopes, else the
-/// resource/server `scopes_supported`, else omit the parameter entirely.
-/// `requested` (user-configured scopes) wins over discovery when non-empty.
 pub fn choose_scope(
     requested: &[String],
     challenge_scope: Option<&str>,
@@ -360,12 +254,6 @@ pub fn choose_scope(
     None
 }
 
-// ---------------------------------------------------------------------------
-// PKCE + state
-// ---------------------------------------------------------------------------
-
-/// A PKCE verifier/challenge pair. The verifier is held until token exchange;
-/// only the `S256` challenge travels to the authorization endpoint.
 #[derive(Debug, Clone)]
 pub struct Pkce {
     pub verifier: String,
@@ -373,8 +261,6 @@ pub struct Pkce {
     pub method: &'static str,
 }
 
-/// Generate a fresh PKCE pair (RFC7636): a 32-byte random verifier (base64url,
-/// no padding) and its `S256` challenge.
 pub fn generate_pkce() -> Pkce {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -387,19 +273,12 @@ pub fn generate_pkce() -> Pkce {
     }
 }
 
-/// Generate a random `state` value for CSRF protection (32 bytes, base64url).
 pub fn generate_state() -> String {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-// ---------------------------------------------------------------------------
-// Authorize URL
-// ---------------------------------------------------------------------------
-
-/// Build the authorization-endpoint URL for an authorization-code + PKCE
-/// request, binding the RFC8707 `resource` and the CSRF `state`.
 pub fn build_authorize_url(
     authorization_endpoint: &str,
     client_id: &str,
@@ -429,16 +308,10 @@ pub fn build_authorize_url(
     Ok(url.to_string())
 }
 
-// ---------------------------------------------------------------------------
-// Tokens
-// ---------------------------------------------------------------------------
-
-/// A token-endpoint response, normalized with an absolute expiry.
 #[derive(Debug, Clone)]
 pub struct TokenSet {
     pub access_token: String,
     pub refresh_token: Option<String>,
-    /// Absolute expiry (unix seconds), if the server returned `expires_in`.
     pub expires_at: Option<i64>,
     pub scope: Option<String>,
     pub token_type: String,
@@ -464,8 +337,8 @@ impl TokenResponseBody {
             .map(|secs| chrono::Utc::now().timestamp() + secs);
         TokenSet {
             access_token: self.access_token,
-            // A refresh response may omit a rotated refresh token; keep the
-            // prior one in that case (non-rotating servers).
+            // WHY: a non-rotating server omits the refresh token from a refresh response,
+            // and the prior one stays valid.
             refresh_token: self.refresh_token.or(prior_refresh),
             expires_at,
             scope: self.scope,
@@ -474,10 +347,6 @@ impl TokenResponseBody {
     }
 }
 
-/// The shared HTTP client for OAuth calls, built once for the process.
-/// Redirects are disabled — token and discovery endpoints must not bounce the
-/// client to another origin. Async because a token refresh can run at boot,
-/// possibly before the root store has loaded.
 pub async fn oauth_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
         std::sync::OnceLock::new();
@@ -496,7 +365,6 @@ pub async fn oauth_http_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-/// Exchange an authorization code for tokens, binding the RFC8707 `resource`.
 #[allow(clippy::too_many_arguments)]
 pub async fn exchange_code(
     token_endpoint: &str,
@@ -529,20 +397,9 @@ pub async fn exchange_code(
         .map_err(|e| e.to_string())
 }
 
-/// Why a token-endpoint request produced no token set.
-///
-/// The split exists for revocation: a refused grant means the stored credential
-/// can never be renewed and the user has to authorize again, while a request
-/// that merely failed says nothing about the grant and must not cost anyone
-/// their authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenRequestError {
-    /// The authorization server answered and refused the grant. RFC 6749 §5.2
-    /// errors (`invalid_grant`, `invalid_client`, ...) come back as `400`, or
-    /// `401` for client authentication; repeating the request cannot succeed.
     Refused(String),
-    /// No usable answer: the request failed in transit, the server errored or
-    /// throttled, or the body was unreadable.
     Failed(String),
 }
 
@@ -554,7 +411,6 @@ impl std::fmt::Display for TokenRequestError {
     }
 }
 
-/// Refresh an access token via the refresh-token grant, re-binding `resource`.
 pub(crate) async fn refresh_access_token(
     token_endpoint: &str,
     client_id: &str,
@@ -563,8 +419,6 @@ pub(crate) async fn refresh_access_token(
     resource: &str,
     scope: Option<&str>,
 ) -> Result<TokenSet, TokenRequestError> {
-    // A stored endpoint that is not HTTPS can never be refreshed against; only
-    // a fresh authorize, which rediscovers it, can repair the record.
     if !is_secure_endpoint(token_endpoint) {
         return Err(TokenRequestError::Refused(format!(
             "Token endpoint must be HTTPS: {token_endpoint}"
@@ -596,7 +450,6 @@ pub(crate) async fn refresh_access_token(
     .await
 }
 
-/// POST a form to the token endpoint and parse the (success or error) response.
 async fn post_token_request(
     client: &reqwest::Client,
     token_endpoint: &str,
@@ -629,11 +482,6 @@ async fn post_token_request(
     Ok(parsed.into_token_set(prior_refresh))
 }
 
-// ---------------------------------------------------------------------------
-// Token revocation (RFC 7009)
-// ---------------------------------------------------------------------------
-
-/// Which token a revocation request names, sent as its `token_type_hint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
     Refresh,
@@ -649,22 +497,12 @@ impl TokenKind {
     }
 }
 
-/// Why a revocation request did not revoke the token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevokeError {
-    /// RFC 7009 §2.2.1 `unsupported_token_type`: the server does not revoke
-    /// tokens of this kind (commonly access tokens, which then simply expire).
     UnsupportedTokenType,
-    /// The request failed or the server refused it for any other reason.
     Failed(String),
 }
 
-/// Revoke one token at an RFC 7009 revocation endpoint.
-///
-/// The client authenticates exactly as it does at the token endpoint here:
-/// `client_id` in the form, plus `client_secret` when the registration issued
-/// one. A `200` is success, including for a token the server already
-/// considers invalid (RFC 7009 §2.2).
 pub async fn revoke_token(
     revocation_endpoint: &str,
     client_id: &str,
@@ -708,8 +546,6 @@ pub async fn revoke_token(
     )))
 }
 
-/// Fetch and parse Protected Resource Metadata, trying each candidate URL until
-/// one parses.
 pub async fn fetch_protected_resource_metadata(
     candidate_urls: &[String],
 ) -> Result<ProtectedResourceMetadata, String> {
@@ -729,8 +565,6 @@ pub async fn fetch_protected_resource_metadata(
     ))
 }
 
-/// Discover authorization-server metadata for an issuer, trying the spec's
-/// priority-ordered well-known URLs and requiring PKCE `S256`.
 pub async fn fetch_auth_server_metadata(issuer: &str) -> Result<AuthServerMetadata, String> {
     let client = oauth_http_client().await?;
     let mut last_err = String::from("no AS metadata candidate URLs");
@@ -774,10 +608,6 @@ async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<String, Strin
         .map_err(|e| format!("Reading {url} failed: {e}"))
 }
 
-// ---------------------------------------------------------------------------
-// Dynamic Client Registration (RFC7591)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Serialize)]
 struct RegistrationRequest<'a> {
     client_name: &'a str,
@@ -797,16 +627,12 @@ struct RegistrationResponse {
     client_secret: Option<String>,
 }
 
-/// A registered (or pre-registered) OAuth client.
 #[derive(Debug, Clone)]
 pub struct ClientCredentials {
     pub client_id: String,
     pub client_secret: Option<String>,
 }
 
-/// Scope the DCR `grant_types` to what the authorization server advertises:
-/// `authorization_code` (always) plus `refresh_token` only when supported. An
-/// empty `supported` list (server didn't advertise) requests both, best-effort.
 fn scoped_grant_types(supported: &[String]) -> Vec<&'static str> {
     if supported.is_empty() {
         return vec!["authorization_code", "refresh_token"];
@@ -818,10 +644,6 @@ fn scoped_grant_types(supported: &[String]) -> Vec<&'static str> {
     grants
 }
 
-/// Register a public client via Dynamic Client Registration (RFC7591). Cairn
-/// registers as a public client (no secret) using the loopback redirect. The
-/// requested `grant_types` are scoped to what the AS advertises so a strict
-/// server doesn't reject an unsupported grant.
 pub async fn register_client(
     registration_endpoint: &str,
     redirect_uri: &str,
@@ -907,7 +729,6 @@ mod tests {
                 "https://api.example.com/.well-known/oauth-protected-resource".to_string(),
             ]
         );
-        // No path -> only the root well-known.
         let urls = prm_well_known_urls("https://api.example.com");
         assert_eq!(
             urls,
@@ -1013,29 +834,23 @@ mod tests {
 
     #[test]
     fn choose_scope_strategy() {
-        // Requested (user-configured) wins.
         assert_eq!(
             choose_scope(&["a".into(), "b".into()], Some("x"), &["y".into()], &[]),
             Some("a b".to_string())
         );
-        // Then the challenge scope.
         assert_eq!(
             choose_scope(&[], Some("read write"), &["y".into()], &[]),
             Some("read write".to_string())
         );
-        // Then PRM scopes_supported.
         assert_eq!(
             choose_scope(&[], None, &["p1".into(), "p2".into()], &["a".into()]),
             Some("p1 p2".to_string())
         );
-        // Then AS scopes_supported.
         assert_eq!(
             choose_scope(&[], None, &[], &["a1".into()]),
             Some("a1".to_string())
         );
-        // Otherwise omit.
         assert_eq!(choose_scope(&[], None, &[], &[]), None);
-        // Blank challenge scope is ignored.
         assert_eq!(choose_scope(&[], Some("   "), &[], &[]), None);
     }
 

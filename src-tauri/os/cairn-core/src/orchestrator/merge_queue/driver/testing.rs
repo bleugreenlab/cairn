@@ -1,7 +1,3 @@
-//! Scripted ports for driving the merge queue in tests: execution answers
-//! from a script the test sets, and promotion, risk and the outcome sink
-//! record what they were given.
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -26,30 +22,21 @@ use crate::orchestrator::merge_queue::seal::{CandidateRegenerator, RegeneratedPa
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-/// What the scripted ports answer and what they were given.
 #[derive(Debug)]
 pub struct Script {
-    /// Whether `pool_ready` answers ready, per lane key; absent keys use
-    /// `ready`.
     pub ready: bool,
     pub busy_lanes: std::collections::BTreeSet<String>,
     pub carry_compatible: bool,
     pub ready_lanes: BTreeMap<String, Result<bool, String>>,
-    /// Each submission's batch, lane keys and recovery flag.
     pub submitted: Vec<(String, Vec<String>, bool)>,
-    /// Each batch's lanes as `reconcile` reports them.
     pub lanes: BTreeMap<String, BTreeMap<String, MergeQueueLaneStatus>>,
     pub aborted: Vec<(String, String)>,
-    /// `(base, lane key)` of each exact-base request.
     pub exact_base_requests: Vec<(String, String)>,
-    /// `(base, lane key)` whose exact-base attempts are all spent.
     pub exact_base_exhausted: std::collections::BTreeSet<(String, String)>,
-    /// `(base, suite, platform)` → evidence; absent is `Absent`.
     pub exact_base: BTreeMap<(String, String, String), ExactBaseEvidence>,
     pub promoted: Vec<(String, TargetReceipt)>,
     pub outcomes: Vec<(String, QueueOutcome)>,
     pub risk: Vec<VerifiedOutcome>,
-    /// What `backstop_wired` answers.
     pub backstop_wired: bool,
 }
 
@@ -84,7 +71,6 @@ impl Scripted {
         f(&mut self.script.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
-    /// Settle `batch`'s `lane` in `state` with `observation`.
     pub fn settle(&self, batch: &str, lane: &str, state: &str, observation: Option<&str>) {
         self.with(|script| {
             script.lanes.entry(batch.to_string()).or_default().insert(
@@ -98,7 +84,6 @@ impl Scripted {
         });
     }
 
-    /// The batches submitted so far, oldest first.
     pub fn submitted(&self) -> Vec<(String, Vec<String>, bool)> {
         self.with(|script| script.submitted.clone())
     }
@@ -368,7 +353,6 @@ impl MergeQueueRegeneration for Port {
     }
 }
 
-/// Install the scripted ports on `orch`; ports already installed stay.
 pub fn install(orch: &Orchestrator) -> Arc<Scripted> {
     let scripted = Arc::new(Scripted {
         script: Mutex::new(Script::default()),
@@ -382,9 +366,6 @@ pub fn install(orch: &Orchestrator) -> Arc<Scripted> {
     scripted
 }
 
-/// Record a complete, whole-suite `merge_queue` observation of `suite` on
-/// linux at `commit`, failing `failed` tests (green when empty), as a
-/// lane's run would.
 pub async fn record_observation(
     db: &LocalDb,
     project_id: &str,

@@ -1,28 +1,14 @@
-//! How much room the volume holding a path has: the one probe every Cairn
-//! process that reclaims disk reads its pressure from.
-
 use std::io;
 use std::path::Path;
 
-/// Cap the configured free-space watermark on small volumes.
 pub fn floor_bytes(total: u64, watermark: u64) -> u64 {
     watermark.min(total / 10)
 }
 
-/// Extra free space required above the floor before readmitting work.
 pub fn recovery_margin_bytes(total: u64) -> u64 {
     (1024 * 1024 * 1024).min(total / 100)
 }
 
-/// A volume's size and the bytes an unprivileged writer may still use on it,
-/// with its inode table where the filesystem has one.
-///
-/// A filesystem can refuse every create while bytes remain: a tmpfs or ext4
-/// sized with a fixed inode table runs out of inodes under many small files.
-/// The inode pair is `None` where the filesystem keeps no fixed table (btrfs,
-/// ZFS, many network filesystems report zero), which means the volume is not
-/// inode-limited, not that it has none left; and on platforms with no such
-/// reading at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VolumeSpace {
     pub total_bytes: u64,
@@ -31,12 +17,8 @@ pub struct VolumeSpace {
     pub free_inodes: Option<u64>,
 }
 
-/// The capacity of the volume `path` lives on, read through its nearest
-/// existing ancestor so a directory that has not been created yet still
-/// answers for the volume it will be on.
-///
-/// Blocking: a `statvfs` on a disk that has stopped completing I/O does not
-/// return, so call it off an async runtime's workers.
+// WHY: blocking: a statvfs on a disk that has stopped completing I/O does not
+// return, so call it off an async runtime's workers.
 pub fn space(path: &Path) -> io::Result<VolumeSpace> {
     let existing = path
         .ancestors()
@@ -50,8 +32,8 @@ fn statvfs_value<T: Into<u64>>(value: T) -> u64 {
     value.into()
 }
 
-/// The inode pair a 64-bit `statfs` reading stands for. APFS keeps no inode
-/// table: XNU synthesizes its counts from free bytes, so they are no limit.
+// WHY: APFS keeps no inode table; XNU synthesizes its counts from free bytes, so
+// they are no limit.
 #[cfg(any(target_os = "macos", test))]
 fn statfs_inodes(kind: &str, files: u64, free: u64) -> (Option<u64>, Option<u64>) {
     if files == 0 || kind == "apfs" {
@@ -61,6 +43,8 @@ fn statfs_inodes(kind: &str, files: u64, free: u64) -> (Option<u64>, Option<u64>
     }
 }
 
+// WHY: statfs, not statvfs: Darwin's statvfs narrows counts to 32 bits, and
+// APFS's synthesized inode count wraps there to near zero.
 #[cfg(target_os = "macos")]
 fn macos_statfs(path: &Path) -> io::Result<libc::statfs> {
     use std::ffi::CString;
@@ -80,9 +64,6 @@ fn macos_fstypename(stats: &libc::statfs) -> String {
     name.to_string_lossy().trim().to_owned()
 }
 
-/// macOS reads `statfs`, not `statvfs`: Darwin's `statvfs` narrows its block
-/// and inode counts to 32 bits, and APFS's synthesized inode count wraps there
-/// to near zero once every 400 GiB or so of free space.
 #[cfg(target_os = "macos")]
 fn platform_space(path: &Path) -> io::Result<VolumeSpace> {
     let stats = macos_statfs(path)?;
@@ -165,11 +146,6 @@ fn platform_space(_path: &Path) -> io::Result<VolumeSpace> {
     ))
 }
 
-/// The kind of filesystem `path` lives on (`tmpfs`, `ext4`, `apfs`, ...), for
-/// naming a volume to a reader. `None` where the platform does not say or the
-/// kind is not one this table knows. Never used to decide anything.
-///
-/// Blocking, like [`space`].
 pub fn filesystem_kind(path: &Path) -> Option<String> {
     let existing = path
         .ancestors()
@@ -188,7 +164,7 @@ fn platform_filesystem_kind(path: &Path) -> Option<String> {
         return None;
     }
     let stats = unsafe { stats.assume_init() };
-    // `f_type`'s width and signedness vary by target; every magic is 32 bits.
+    // WHY: f_type's width and signedness vary by target; every magic is 32 bits.
     #[allow(clippy::unnecessary_cast)]
     let magic = (stats.f_type as u64) & 0xffff_ffff;
     let kind = match magic {
@@ -216,7 +192,6 @@ fn platform_filesystem_kind(_path: &Path) -> Option<String> {
     None
 }
 
-/// Canonical nearest existing ancestor. Blocking, like [space].
 pub fn existing_root(path: &Path) -> io::Result<std::path::PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_owned()
@@ -236,8 +211,6 @@ pub fn existing_root(path: &Path) -> io::Result<std::path::PathBuf> {
     ))
 }
 
-/// Filesystem identity, not allocation-pool identity. APFS volumes sharing a
-/// container remain separate, conservative observations. Blocking.
 pub fn identity(path: &Path) -> io::Result<String> {
     platform_identity(&existing_root(path)?)
 }
@@ -274,10 +247,6 @@ fn platform_identity(_path: &Path) -> io::Result<String> {
     ))
 }
 
-/// Local mounted Windows volumes, including directory-only mounts. The
-/// read-only filesystem flag is checked, not per-account create permission.
-/// This is not exhaustive coverage of reachable UNC/network paths; register
-/// discovered network roots explicitly. No write/create probe is performed.
 #[cfg(windows)]
 pub fn local_writable_roots() -> io::Result<Vec<std::path::PathBuf>> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -302,8 +271,6 @@ pub fn local_writable_roots() -> io::Result<Vec<std::path::PathBuf>> {
         {
             break Err(io::Error::last_os_error());
         }
-        // An unknown mounted volume remains guarded. Its bounded per-root
-        // probe reports the error without hiding observations of other volumes.
         if let Some(end) = paths.iter().position(|c| *c == 0).filter(|end| *end > 0) {
             let root = std::path::PathBuf::from(String::from_utf16_lossy(&paths[..end]));
             retain_writable_root(&mut roots, root, local_writable_status);
@@ -327,7 +294,6 @@ pub fn local_writable_roots() -> io::Result<Vec<std::path::PathBuf>> {
     Ok(Vec::new())
 }
 
-// A failed classification cannot establish that a mounted root is safe to omit.
 #[cfg(any(windows, test))]
 fn retain_writable_root(
     roots: &mut Vec<std::path::PathBuf>,
@@ -339,9 +305,6 @@ fn retain_writable_root(
     }
 }
 
-/// Observe a mounted root's local writable-volume classification. Errors are
-/// root-specific unknown observations, never proof that the root is read-only.
-/// Blocking: run within the same bounded worker as capacity/identity probes.
 #[cfg(windows)]
 pub fn local_writable_status(path: &Path) -> io::Result<bool> {
     use std::os::windows::ffi::OsStrExt;

@@ -1,6 +1,3 @@
-//! The harness's way into the queue: check an authorized exact head in,
-//! inside the caller's own transaction, and withdraw it.
-
 use cairn_db::storage::merge_queue::{
     self as store, CheckIn, EntryPriority, NewEntry, RiskTier, VerifiedPrecondition,
     WithdrawReason, Withdrawal,
@@ -12,7 +9,6 @@ use super::policy::{gate_of_stored, PolicyGate};
 use crate::judgment::check_in_risk::{CheckInEvalMeta, CheckInRiskKey};
 use crate::orchestrator::Orchestrator;
 
-/// An exact head the harness authorized to land.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedExactHead {
     pub project_id: String,
@@ -22,11 +18,8 @@ pub struct AuthorizedExactHead {
     pub publication_id: String,
     pub execution_id: String,
     pub node_id: String,
-    /// The frozen authorization the head lands under.
     pub authorization_ref: String,
-    /// The harness submission the head came from.
     pub submission_id: Option<String>,
-    /// The ejected entry this head re-enters after, as a fix round.
     pub reentry_of: Option<String>,
     pub fix_round: i64,
     pub precondition: Option<VerifiedPrecondition>,
@@ -34,13 +27,8 @@ pub struct AuthorizedExactHead {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckInOutcome {
-    Inserted {
-        entry_id: String,
-    },
-    /// The same head was already checked in.
-    AlreadyActive {
-        entry_id: String,
-    },
+    Inserted { entry_id: String },
+    AlreadyActive { entry_id: String },
 }
 
 impl CheckInOutcome {
@@ -53,22 +41,11 @@ impl CheckInOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckInRefusal {
-    /// The base-merge policy does not let the queue land.
     Policy(String),
-    /// The head's pull request targets another branch than the default.
-    NotDefaultTarget {
-        target: String,
-        default: String,
-    },
-    /// The branch has no open pull request.
+    NotDefaultTarget { target: String, default: String },
     NoOpenPullRequest,
-    /// The PR is active at another head, which must be withdrawn first.
-    ActiveAtOtherHead {
-        entry_id: String,
-        head_sha: String,
-    },
+    ActiveAtOtherHead { entry_id: String, head_sha: String },
     ActiveUnderOtherPrecondition(String),
-    /// The database could not answer.
     Store(String),
 }
 
@@ -108,8 +85,6 @@ impl From<cairn_db::turso::Error> for CheckInRefusal {
     }
 }
 
-/// Check `head` in inside the caller's transaction `conn`. Idempotent for the
-/// same head. After the caller commits, it calls [`after_check_in`].
 pub async fn check_in(
     conn: &TrackedConnection,
     head: &AuthorizedExactHead,
@@ -196,16 +171,12 @@ pub async fn check_in(
     }
 }
 
-/// Wake `project_id`'s driver: a head was checked in.
 pub fn note_check_in(orch: &Orchestrator, project_id: &str) {
     orch.merge_queue_ports()
         .check_in_signal(project_id)
         .notify_one();
 }
 
-/// What a committed check-in owes: the driver's wake, and, for a new entry, a
-/// shadow risk evaluation against the base it would land on. The evaluation
-/// is spawned and never awaited, and its failure is only logged.
 pub fn after_check_in(orch: &Orchestrator, head: &AuthorizedExactHead, outcome: &CheckInOutcome) {
     note_check_in(orch, &head.project_id);
     let CheckInOutcome::Inserted { entry_id } = outcome else {
@@ -242,7 +213,6 @@ pub fn after_check_in(orch: &Orchestrator, head: &AuthorizedExactHead, outcome: 
     });
 }
 
-/// The commit the project store's default bookmark holds.
 pub(crate) async fn default_tip(orch: &Orchestrator, project_id: &str) -> Result<String, String> {
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
@@ -268,13 +238,6 @@ pub(crate) async fn default_tip(orch: &Orchestrator, project_id: &str) -> Result
     .ok_or_else(|| "the store has no default base".to_string())
 }
 
-/// Withdraw an entry. When it was a member of a live batch, that batch's
-/// lanes are aborted: the candidate lost its authority. The withdrawal owes
-/// the abort through the outbox in its own transaction; the abort is then
-/// tried at once and the obligation acknowledged when it succeeds, so one the
-/// execution port cannot take now (or that is not installed), or one a crash
-/// interrupted, is finished by the drainer. An entry whose batch was already
-/// admitted to publication answers [`Withdrawal::Publishing`] unchanged.
 pub async fn withdraw(
     orch: &Orchestrator,
     project_id: &str,
@@ -377,8 +340,6 @@ mod tests {
         }
     }
 
-    /// Check `head` in inside one transaction that also writes a marker row,
-    /// committing only when `commit`.
     async fn check_in_with(
         db: &LocalDb,
         head: &AuthorizedExactHead,

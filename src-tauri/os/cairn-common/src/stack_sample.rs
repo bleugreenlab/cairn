@@ -1,31 +1,15 @@
-//! A report of a running process's stacks, for a process that has stopped
-//! making progress and logs nothing about where.
-//!
-//! Two callers take one: the Codex client samples an app-server whose request
-//! is about to time out, and the runner samples itself when its database write
-//! path is stuck. Both run the sampler on a thread of their own, because a
-//! sample of a large process is slow: on macOS, `sample` spends most of its
-//! time symbolicating, and one second of sampling a 4.7 GB runner took 45 s
-//! end to end (cairn/8702).
-
 use std::time::Duration;
 
-/// Takes a report of a running process's stacks.
 pub trait StackSampler: Send + Sync {
-    /// A report of `pid`'s stacks, sampled for `seconds` and finished within
-    /// `limit`, or why none was.
     fn sample(&self, pid: u32, seconds: u32, limit: Duration) -> Result<String, String>;
 }
 
-/// This machine's sampler. On macOS, `sample <pid> <seconds>`, which needs
-/// only the same user as the target (no root, even against the signed,
-/// hardened runner). On Linux every stack sampler needs ptrace rights over the
-/// process, which a sibling of the target does not have without root, so the
-/// report is each thread's name, state and kernel wait channel from `/proc`
-/// instead. Elsewhere, none.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlatformSampler;
 
+// WHY: macOS `sample` spends most of its time symbolicating (45 s end to end for
+// one second of a 4.7 GB runner), so callers sample on a thread of their own.
+// Linux stack samplers need ptrace rights a sibling process lacks without root.
 impl StackSampler for PlatformSampler {
     #[cfg(target_os = "macos")]
     fn sample(&self, pid: u32, seconds: u32, limit: Duration) -> Result<String, String> {
@@ -33,7 +17,6 @@ impl StackSampler for PlatformSampler {
         use std::process::Stdio;
         use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-        // `-file` keeps `sample` from leaving its own copy in /tmp.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
@@ -46,6 +29,7 @@ impl StackSampler for PlatformSampler {
         let mut child = crate::spawn::command("/usr/bin/sample")
             .arg(pid.to_string())
             .arg(seconds.max(1).to_string())
+            // WHY: `-file` keeps `sample` from leaving its own copy in /tmp.
             .arg("-file")
             .arg(&report)
             .stdin(Stdio::null())
@@ -99,7 +83,6 @@ impl StackSampler for PlatformSampler {
                     .map(|text| text.trim().to_string())
                     .unwrap_or_else(|_| "?".to_string())
             };
-            // The state is the first field after the parenthesized name.
             let stat = read("stat");
             let state = stat
                 .rsplit_once(')')
@@ -139,8 +122,6 @@ impl Drop for RemoveOnDrop<'_> {
 mod tests {
     use super::*;
 
-    /// The machine's own sampler reads a live process, or says why it
-    /// cannot; either way it answers within its limit.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn the_platform_sampler_reports_on_a_live_process() {
@@ -156,8 +137,6 @@ mod tests {
         assert!(started.elapsed() <= LIMIT + Duration::from_secs(2));
         match outcome {
             Ok(report) => assert!(report.contains(&child.id().to_string()), "{report}"),
-            // A confined test shell may be refused the task port; the
-            // refusal is still an answer.
             Err(reason) => assert!(!reason.is_empty()),
         }
     }

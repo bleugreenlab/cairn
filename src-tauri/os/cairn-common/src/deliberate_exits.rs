@@ -1,71 +1,32 @@
-//! The runner's durable ledger of its own deliberate exits: every time it ended
-//! itself on purpose so its service manager would start a fresh one.
-//!
-//! [`crate::abnormal_exit`] carries one such exit to the very next process and
-//! is consumed there. That is right for "why am I young?", and wrong for three
-//! questions that outlive one restart:
-//!
-//! - **The record.** A runner that restarts itself because its database write
-//!   path is wedged cannot write its own `runner_events` row first: every write
-//!   slot is parked. The ledger entry is that row, written as a file before the
-//!   stop begins, and the successor imports it into the journal.
-//! - **The window.** A self-restart may not follow another within an hour; the
-//!   newest self-restart entry says when the last one was.
-//! - **The operator's notice.** The app says the runner restarted itself until
-//!   the operator dismisses it, however many ordinary restarts follow.
-//!
-//! So the ledger is never consumed on read. It is bounded instead, to
-//! [`KEEP_FOR_MS`] and [`KEEP_AT_MOST`] entries, and every write is atomic and
-//! best-effort: a process that has decided to exit must not fail a second way
-//! because a file could not be written.
-
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The ledger file in the runner's data directory.
 pub const LEDGER_FILENAME: &str = "deliberate-exits.json";
 
-/// How long an entry is kept and served: a week away from the desk with the
-/// lid closed, and the notification center's recent window.
 pub const KEEP_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
-/// The most entries kept, newest first, so a loop of exits cannot grow the
-/// file without bound inside the week.
 pub const KEEP_AT_MOST: usize = 64;
 
-/// Why the runner ended itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliberateExitKind {
-    /// Its database write path stayed wedged (cairn/8705).
     DatabaseWriteSelfRestart,
-    /// Its loopback transport stopped serving (the transport watchdog).
     TransportOutage,
 }
 
-/// One deliberate exit.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliberateExit {
-    /// Unique per exit: the self-restart's `restart_id`, which the successor's
-    /// journal row carries and the operator's dismissal keys on.
     pub id: String,
     pub kind: DeliberateExitKind,
-    /// When the process decided to exit, in Unix milliseconds.
     pub at_unix_ms: u64,
-    /// The pid that exited.
     pub pid: u32,
-    /// One sentence for an operator reading it cold.
     pub sentence: String,
-    /// The journal row's cause, when it differs from the operator sentence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
-    /// How long the thing that failed had been failing when the process gave
-    /// up: the wedged holder's age, or how long the transport went unserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stuck_for_ms: Option<u64>,
-    /// The event detail the successor writes as its journal row.
     #[serde(default)]
     pub detail: serde_json::Value,
 }
@@ -96,9 +57,6 @@ pub fn ledger_path(data_dir: &Path) -> PathBuf {
     data_dir.join(LEDGER_FILENAME)
 }
 
-/// Every entry in the ledger, oldest first. A missing ledger is no history,
-/// which is not an error; a ledger that cannot be read or parsed is, because
-/// it may hold a self-restart a reader must not act as though never happened.
 pub fn read(data_dir: &Path) -> Result<Vec<DeliberateExit>, String> {
     let path = ledger_path(data_dir);
     match std::fs::read(&path) {
@@ -109,8 +67,6 @@ pub fn read(data_dir: &Path) -> Result<Vec<DeliberateExit>, String> {
     }
 }
 
-/// The entries a ledger keeps as of `now_unix_ms`: the newest
-/// [`KEEP_AT_MOST`] of those under [`KEEP_FOR_MS`] old, oldest first.
 pub fn retained(mut entries: Vec<DeliberateExit>, now_unix_ms: u64) -> Vec<DeliberateExit> {
     entries.retain(|entry| now_unix_ms.saturating_sub(entry.at_unix_ms) < KEEP_FOR_MS);
     entries.sort_by_key(|entry| entry.at_unix_ms);
@@ -119,14 +75,12 @@ pub fn retained(mut entries: Vec<DeliberateExit>, now_unix_ms: u64) -> Vec<Delib
     entries
 }
 
-/// Entries to show an operator as of `now_unix_ms`, newest first.
 pub fn recent(entries: &[DeliberateExit], now_unix_ms: u64) -> Vec<DeliberateExit> {
     let mut recent = retained(entries.to_vec(), now_unix_ms);
     recent.reverse();
     recent
 }
 
-/// When the newest self-restart in `entries` happened.
 pub fn last_self_restart_at(entries: &[DeliberateExit]) -> Option<u64> {
     entries
         .iter()
@@ -135,13 +89,6 @@ pub fn last_self_restart_at(entries: &[DeliberateExit]) -> Option<u64> {
         .max()
 }
 
-/// Append `entry` and rewrite the ledger atomically: a temporary file in the
-/// same directory, then a rename over the ledger, so a reader sees the old
-/// ledger or the new one and never a torn write.
-///
-/// Best-effort for the caller, which is about to exit either way: the error
-/// is returned for logging. A ledger that could not be parsed is replaced
-/// rather than appended to, since nothing in it can be read anyway.
 pub fn append(data_dir: &Path, entry: DeliberateExit) -> Result<(), String> {
     let existing = match read(data_dir) {
         Ok(entries) => entries,
@@ -166,11 +113,9 @@ pub fn append(data_dir: &Path, entry: DeliberateExit) -> Result<(), String> {
         })
 }
 
-/// The ledger as this process found it at boot.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LedgerAtBoot {
     Read(Vec<DeliberateExit>),
-    /// The ledger existed and could not be read or parsed.
     Unreadable(String),
 }
 
@@ -185,9 +130,6 @@ impl LedgerAtBoot {
 
 static AT_BOOT: OnceLock<LedgerAtBoot> = OnceLock::new();
 
-/// Read the ledger once at boot and hold it for the life of the process, the
-/// way [`crate::abnormal_exit::adopt_predecessor`] holds the marker. Only the
-/// first call reads; later calls return what it found.
 pub fn load_at_boot(data_dir: &Path) -> &'static LedgerAtBoot {
     AT_BOOT.get_or_init(|| match read(data_dir) {
         Ok(entries) => LedgerAtBoot::Read(entries),
@@ -198,8 +140,6 @@ pub fn load_at_boot(data_dir: &Path) -> &'static LedgerAtBoot {
     })
 }
 
-/// What [`load_at_boot`] found, or `None` in a process that never loaded it
-/// (a test, or a desktop-embedded runtime).
 pub fn at_boot() -> Option<&'static LedgerAtBoot> {
     AT_BOOT.get()
 }
@@ -221,8 +161,6 @@ mod tests {
         }
     }
 
-    /// Reading never consumes: the notice and the window both need the entry
-    /// after the boot that first read it.
     #[test]
     fn the_ledger_survives_reads_and_appends_in_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -280,8 +218,6 @@ mod tests {
         assert_eq!(kept[0].id, "5", "the oldest go first");
     }
 
-    /// An unreadable ledger is an error to the reader, which treats the window
-    /// as unknown, and is replaced by the next append.
     #[test]
     fn an_unreadable_ledger_is_reported_then_replaced() {
         let dir = tempfile::tempdir().unwrap();

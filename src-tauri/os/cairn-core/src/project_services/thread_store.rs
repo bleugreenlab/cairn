@@ -1,21 +1,3 @@
-//! Thread-owned services: where their versions live, and the second
-//! [`ServiceSource`].
-//!
-//! A thread writes `cairn:~/services/<name>` the way it writes a page: a
-//! payload of `title`, `description`, `files`, `entry`, and `manifest`,
-//! `create` to replace it and `patch` to revise it (files merge per path). Each
-//! write appends a version to `thread_services`, numbered per (thread, name),
-//! and the newest version is what the supervisor serves. Only the owning
-//! thread writes: its session jobs and the tasks they spawn, the same rule as
-//! its pages.
-//!
-//! A payload becomes a package exactly as a repository directory does. The
-//! package's `service.yaml` is not a file the thread writes: it is built from
-//! the payload's `title` (the manifest's `name`), `description`, `entry`, and
-//! the keys under `manifest` (`start`, `env`, `limits`, `executor`), then
-//! parsed by the same validator, so a thread's service has the same declaration
-//! rules and the same source hash rule as a project's.
-
 use cairn_db::turso::params;
 use serde_json::Value;
 
@@ -25,7 +7,6 @@ use cairn_fleet::project_services::declaration::{
 };
 use cairn_fleet::project_services::ServiceOwner;
 
-/// One stored version of a thread's service.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadServiceRow {
     pub name: String,
@@ -50,7 +31,6 @@ fn row_of(row: &cairn_db::turso::Row) -> DbResult<ThreadServiceRow> {
 
 const COLUMNS: &str = "name, version, data, source_hash, created_at";
 
-/// The thread a service address names, as the owner of its services.
 pub async fn resolve_owner(
     db: &LocalDb,
     project_key: &str,
@@ -88,7 +68,6 @@ async fn latest_conn(
     thread_id: &str,
     name: &str,
 ) -> DbResult<Option<ThreadServiceRow>> {
-    // The address's declared step, which selects `COLUMNS`.
     cairn_db::storage::address_lookup::THREAD_SERVICE_HEAD
         .fetch_one(conn, params![thread_id, name])
         .await?
@@ -96,7 +75,6 @@ async fn latest_conn(
         .transpose()
 }
 
-/// The newest version of `name`, or exactly `version`.
 pub async fn load(
     db: &LocalDb,
     thread_id: &str,
@@ -109,7 +87,6 @@ pub async fn load(
         Box::pin(async move {
             match version {
                 None => latest_conn(conn, &thread_id, &name).await,
-                // The address's declared step, which selects `COLUMNS`.
                 Some(version) => cairn_db::storage::address_lookup::THREAD_SERVICE_BY_VERSION
                     .fetch_one(conn, params![thread_id.as_str(), name.as_str(), version])
                     .await?
@@ -122,8 +99,6 @@ pub async fn load(
     .map_err(|error| format!("Failed to load the thread service: {error}"))
 }
 
-/// Every version of `name`'s package, newest first, as (version, source hash):
-/// what a status read maps a serving hash back to.
 pub async fn versions(
     db: &LocalDb,
     thread_id: &str,
@@ -151,7 +126,6 @@ pub async fn versions(
     .map_err(|error| format!("Failed to load the thread service's versions: {error}"))
 }
 
-/// The newest version of every service the thread owns, by name.
 pub async fn list_latest(db: &LocalDb, thread_id: &str) -> Result<Vec<ThreadServiceRow>, String> {
     Ok(list_latest_with_identity(db, thread_id)
         .await?
@@ -199,7 +173,6 @@ async fn list_latest_with_identity(
     .map_err(|error| format!("Failed to list the thread's services: {error}"))
 }
 
-/// Every (project, thread) that owns a service, for the runner's start.
 pub(crate) async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, String> {
     db.read(move |conn| {
         Box::pin(async move {
@@ -229,13 +202,11 @@ pub(crate) async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, 
     .map_err(|error| format!("Failed to list thread service owners: {error}"))
 }
 
-/// Who is writing a thread's service: an authenticated run, by its job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceWriter {
     pub job_id: String,
 }
 
-/// A version as written, and what it builds.
 #[derive(Debug, Clone)]
 pub struct WrittenVersion {
     pub version: i64,
@@ -250,8 +221,6 @@ fn not_the_owner(uri: &str) -> String {
     )
 }
 
-/// Whether `writer` is one of the thread's own jobs. A service job is never
-/// one: it names its owner in `service_thread_id`, not `thread_id`.
 async fn may_write_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -266,7 +235,6 @@ async fn may_write_conn(
     Ok(rows.next().await?.is_some())
 }
 
-/// One write's inputs, moved into the transaction that performs it.
 #[derive(Clone)]
 struct WriteRequest {
     project_id: String,
@@ -331,8 +299,6 @@ async fn write_conn(
     Ok(Ok(written))
 }
 
-/// Whether `job_id` is one of the thread's own jobs: who may write, start,
-/// stop, or restart the thread's services.
 pub async fn is_owners_job(db: &LocalDb, thread_id: &str, job_id: &str) -> Result<bool, String> {
     let (thread_id, writer) = (
         thread_id.to_string(),
@@ -348,10 +314,6 @@ pub async fn is_owners_job(db: &LocalDb, thread_id: &str, job_id: &str) -> Resul
     .map_err(|error| format!("Failed to check the service's owner: {error}"))
 }
 
-/// Compose `payload` onto the newest version, validate the package it builds,
-/// and append it as the next version, in one write transaction so the version
-/// number and the patch base are the same read. A dry run validates the same
-/// way and stores nothing.
 #[allow(clippy::too_many_arguments)]
 pub async fn write(
     db: &LocalDb,
@@ -398,10 +360,6 @@ pub async fn write(
     outcome.map_err(|error| format!("Failed to store the service: {error}"))?
 }
 
-/// A thread's services as they stand now: the second [`ServiceSource`].
-///
-/// The newest version of each is read up front, so the source is a snapshot
-/// the supervisor reads off the async runtime like any other.
 pub(crate) struct ThreadSource {
     revision: String,
     packages: Vec<(String, Result<ServicePackage, String>)>,

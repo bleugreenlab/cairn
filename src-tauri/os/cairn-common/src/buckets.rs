@@ -1,21 +1,9 @@
-//! Value types for thread-owned durable buckets (tenet 1551).
-//!
-//! A bucket is a named, quota'd set of paths owned by one thread. These are
-//! the validated forms every layer shares: the service that stores bindings,
-//! the `create_bucket` card, and the grant matcher (cairn/9600), which relies
-//! on [`BucketPath`] being canonical so that one path has one spelling.
-
 use serde::{Deserialize, Serialize};
 
-/// The most a single bucket may be granted: 1 TiB of live logical bytes.
 pub const MAX_BUCKET_BYTES: u64 = 1 << 40;
-/// The longest superseded-blob retention a bucket may ask for.
 pub const MAX_RETENTION_DAYS: u32 = 3650;
-/// The longest a lineage note may be, in bytes.
 pub const MAX_LINEAGE_BYTES: usize = 2048;
 
-/// A bucket's name: `[a-z0-9][a-z0-9-]{0,62}`, unique among one thread's live
-/// buckets.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct BucketName(String);
@@ -101,8 +89,6 @@ impl From<BucketPath> for String {
     }
 }
 
-/// How long a superseded or deleted binding keeps its blob before GC may
-/// collect it. The binding row itself is history and is never collected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetentionPolicy {
@@ -124,15 +110,11 @@ impl RetentionPolicy {
     }
 }
 
-/// What the bytes are, as the operator accepted it on the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sensitivity {
-    /// Working data any of the project's agents may see.
     Internal,
-    /// Data whose disclosure outside the project would matter.
     Confidential,
-    /// Data that must reach no one beyond the grants that name it.
     Restricted,
 }
 
@@ -157,7 +139,6 @@ impl Sensitivity {
     }
 }
 
-/// The quota as the card prints it, in GiB with up to two decimals.
 pub fn format_gib(bytes: u64) -> String {
     let gib = bytes as f64 / (1u64 << 30) as f64;
     let text = format!("{gib:.2}");

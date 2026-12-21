@@ -1,27 +1,3 @@
-//! Sealing: the exact tree a batch tests and publishes.
-//!
-//! Screening combines the members textually, as their authors wrote them.
-//! Sealing then does what landing would do to each, before anything is
-//! tested, so the tested tree is byte-identical to the published one:
-//!
-//! 1. Each included member is merged again onto the previous member's sealed
-//!    commit (with its own fork point, as screening merged it) and its
-//!    provisional identifiers are bound against that commit by the landing
-//!    binder's one allocation path ([`bind::plan_between`]). Numbers count up
-//!    across members in member order, and each member's sealed commit carries
-//!    its own allocations.
-//! 2. Each `landing.regenerate` rule (read at the base) whose globs the
-//!    candidate's diff touches, old or new path, regenerates its outputs at
-//!    the sealed tip; one Cairn-authored commit per rule, admitting only paths
-//!    inside the rule's globs.
-//! 3. The final diff is classified again. A candidate that now needs another
-//!    pool, barrier or lane set is refused with its new scope, so it is
-//!    requeued rather than tested under the wrong lanes.
-//!
-//! Every commit is written with the queue's fixed identity and time, so the
-//! same inputs seal to the same commit ids. Sealing writes objects and moves
-//! no ref; nothing after it writes to the chain.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -36,12 +12,8 @@ use crate::config::project_settings::LandingRegenerateRule;
 use crate::orchestrator::landing::bind::{self, BindError, FileEdit, GitBindTrees};
 use crate::orchestrator::landing::path_matches;
 
-/// What a regeneration produced: each changed path's new content, or `None`
-/// for a deletion.
 pub type RegeneratedPaths = BTreeMap<String, Option<Vec<u8>>>;
 
-/// Runs one `landing.regenerate` rule at one commit and reports what it
-/// changed. Production runs it in an executor cell; there is no default.
 pub(crate) trait CandidateRegenerator {
     fn regenerate(
         &self,
@@ -50,29 +22,28 @@ pub(crate) trait CandidateRegenerator {
     ) -> Result<RegeneratedPaths, String>;
 }
 
-/// Why a candidate did not seal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SealRefusal {
-    /// The binder refuses what this member authored; its author fixes it.
-    Binding { entry_id: String, error: String },
-    /// The member no longer merges onto the earlier members' sealed commits.
+    Binding {
+        entry_id: String,
+        error: String,
+    },
     MemberConflict {
         entry_id: String,
         paths: Vec<String>,
     },
-    /// A regeneration did not run to an answer. Infrastructure, never red.
-    Regeneration { rule: Vec<String>, error: String },
-    /// A regeneration wrote paths outside its rule's globs.
+    Regeneration {
+        rule: Vec<String>,
+        error: String,
+    },
     RegenerationOutside {
         rule: Vec<String>,
         paths: Vec<String>,
     },
-    /// The sealed candidate needs another pool, barrier or lane set than it
-    /// was admitted under.
-    ScopeChanged { scope: Box<CandidateScope> },
-    /// The base config could not be read, so its rules are unknown.
+    ScopeChanged {
+        scope: Box<CandidateScope>,
+    },
     BaseConfig,
-    /// Git could not answer. Infrastructure.
     Git(String),
 }
 
@@ -82,7 +53,6 @@ impl From<String> for SealRefusal {
     }
 }
 
-/// One value a member's binding allocated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SealedAllocation {
@@ -97,7 +67,6 @@ pub struct SealedAllocation {
 pub struct SealedMember {
     pub entry_id: String,
     pub head_sha: String,
-    /// The member's commit on the sealed chain.
     pub commit: String,
     pub allocations: Vec<SealedAllocation>,
 }
@@ -105,12 +74,10 @@ pub struct SealedMember {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SealedRegeneration {
-    /// The rule's globs.
     pub rule: Vec<String>,
     pub commit: String,
 }
 
-/// The candidate a batch tests and publishes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SealedCandidate {
@@ -123,13 +90,11 @@ pub struct SealedCandidate {
 }
 
 impl SealedCandidate {
-    /// The `sealed_json` the batch row records.
     pub fn sealed_json(&self) -> String {
         serde_json::to_string(self).expect("a sealed candidate serializes")
     }
 }
 
-/// Seal `candidate`, admitted under `admitted`.
 pub(crate) fn seal(
     git_dir: &Path,
     candidate: &TextualCandidate,
@@ -208,7 +173,6 @@ pub(crate) fn seal(
     })
 }
 
-/// The commit message `screen` gave a member's chain commit.
 fn commit_message(git_dir: &Path, commit: &str) -> Result<String, String> {
     let output = screen::run(
         screen::git(git_dir).args(["log", "-1", "--format=%B", commit]),
@@ -294,8 +258,6 @@ fn seal_member(
     })
 }
 
-/// Run `rule` at `tip` and commit what it changed; `None` when it changed
-/// nothing.
 fn regenerate(
     git_dir: &Path,
     tip: &str,
@@ -339,7 +301,6 @@ fn regenerate(
     )?))
 }
 
-/// A git index in a private file, for editing one tree without a checkout.
 struct PrivateIndex<'a> {
     git_dir: &'a Path,
     _dir: tempfile::TempDir,
@@ -380,7 +341,6 @@ impl<'a> PrivateIndex<'a> {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    /// The mode and blob of `path`, when the index holds it.
     fn entry(&self, path: &str) -> Result<Option<(String, String)>, String> {
         let listed = self.git(&["ls-files", "-s", "--", path], None, "git ls-files (seal)")?;
         Ok(listed.lines().find_map(|line| {
@@ -418,7 +378,6 @@ impl<'a> PrivateIndex<'a> {
         self.put(&mode, &blob, to)
     }
 
-    /// Write `content` at `path`, keeping its mode; `None` deletes it.
     fn write(&mut self, path: &str, content: Option<&[u8]>) -> Result<(), String> {
         let Some(content) = content else {
             return self.remove(path);

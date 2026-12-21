@@ -1,15 +1,3 @@
-//! A place inside a thread-owned bucket, as authority sees it.
-//!
-//! A bucket is addressed to people and agents by names
-//! (`cairn://p/<key>/<thread>[/<child>]/buckets/<name>[/<path>]`), but names
-//! are not identities: a thread can be renamed and a former name reused
-//! (tenet 1517), and a bucket name is unique only among live buckets. Authority
-//! therefore keys a bucket place by ids, as [`crate::authorization::AuthorityPlace::SecretSlot`]
-//! keys a slot by its minted reference. [`BucketPlace::to_canonical_uri`] is
-//! that key.
-//!
-//! Containment is by decoded path segment: `data` covers `data/x` and not
-
 use cairn_uri::bucket::encoded_path;
 use cairn_uri::percent::{decode_component, encode_component};
 
@@ -22,22 +10,15 @@ use crate::authorization::{AuthorityAction, AuthorityMutation, AuthorityPlace, A
 const PLACE_PREFIX: &str = "cairn://p/";
 const BUCKETS_SEGMENT: &str = "buckets";
 
-/// One bucket, or one folder or object in it, keyed by ids.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BucketPlace {
     pub project_id: String,
-    /// The owning thread, by id.
     pub thread_id: String,
-    /// The bucket, by id: a bucket deleted and recreated under its name is a
-    /// different place.
     pub bucket_id: String,
-    /// Decoded segments below the bucket root; empty for the root.
     pub path: Vec<String>,
 }
 
 impl BucketPlace {
-    /// A place from resolved ids and canonical segments. Refuses an empty id
-    /// or a segment [`canonical_segments`] would not have produced.
     pub fn new(
         project_id: impl Into<String>,
         thread_id: impl Into<String>,
@@ -61,13 +42,6 @@ impl BucketPlace {
         Ok(place)
     }
 
-    /// The authority key: `cairn://p/{project_id}/@{thread_id}/buckets/{bucket_id}[/{seg}…]`,
-    /// every byte outside the RFC 3986 unreserved set percent-encoded in
-    /// uppercase hex.
-    ///
-    /// This is an authority key, never an address: it is not rendered to a
-    /// person or an agent (summaries name places through names resolved at
-    /// render time), and no URI grammar registers it as a resource shape.
     pub fn to_canonical_uri(&self) -> String {
         let mut uri = format!(
             "{PLACE_PREFIX}{}/@{}/{BUCKETS_SEGMENT}/{}",
@@ -82,8 +56,6 @@ impl BucketPlace {
         uri
     }
 
-    /// The strict inverse of [`Self::to_canonical_uri`]: a string that does
-    /// not round-trip byte for byte is not a bucket place.
     pub fn parse_canonical(uri: &str) -> Option<Self> {
         let rest = uri.strip_prefix(PLACE_PREFIX)?;
         let mut parts = rest.split('/');
@@ -100,7 +72,6 @@ impl BucketPlace {
         (place.to_canonical_uri() == uri).then_some(place)
     }
 
-    /// Whether `other` is this place or lies beneath it, by whole segments.
     pub fn contains(&self, other: &BucketPlace) -> bool {
         self.project_id == other.project_id
             && self.thread_id == other.thread_id
@@ -109,7 +80,6 @@ impl BucketPlace {
             && other.path[..self.path.len()] == self.path[..]
     }
 
-    /// This place and every place above it, up to the bucket root.
     pub fn ancestors(&self) -> Vec<BucketPlace> {
         (0..=self.path.len())
             .rev()
@@ -120,31 +90,25 @@ impl BucketPlace {
             .collect()
     }
 
-    /// The authority place this bucket place is.
     pub fn place(&self) -> AuthorityPlace {
         AuthorityPlace::Resource {
             canonical_uri: self.to_canonical_uri(),
         }
     }
 
-    /// The authority scope of `action` here.
     pub fn scope(&self, action: AuthorityAction) -> AuthorityScope {
         AuthorityScope::new(self.place(), action)
     }
 
-    /// The path as a person reads it, `/`-joined and decoded; empty at the root.
     pub fn display_path(&self) -> String {
         self.path.join("/")
     }
 }
 
-/// One act at a bucket place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BucketAct {
     Read,
-    /// Writing a path that holds no object.
     Create,
-    /// Overwriting a path that holds an object.
     Update,
     Delete,
 }
@@ -164,7 +128,6 @@ impl BucketAct {
         }
     }
 
-    /// The mutation the act states: none for a read.
     pub fn mutation(self) -> Option<AuthorityMutation> {
         match self {
             BucketAct::Read => None,
@@ -184,16 +147,11 @@ impl BucketAct {
     }
 }
 
-/// The access a grant at a bucket place confers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BucketMode {
-    /// `Read`.
     ReadOnly,
-    /// `Read` and `Write`.
     ReadWrite,
-    /// `Write` narrowed to `Create`: new paths only, never an overwrite or a
-    /// delete.
     Append,
 }
 
@@ -225,7 +183,6 @@ impl BucketMode {
         }
     }
 
-    /// The acts the mode allows.
     pub fn acts(self) -> &'static [BucketAct] {
         match self {
             BucketMode::ReadOnly => &[BucketAct::Read],
@@ -234,8 +191,6 @@ impl BucketMode {
         }
     }
 
-    /// The grants the mode mints: each scope's action, and the mutations it
-    /// is narrowed to (`None` for an unnarrowed action).
     pub fn grants(self) -> Vec<(AuthorityAction, Option<Vec<AuthorityMutation>>)> {
         match self {
             BucketMode::ReadOnly => vec![(AuthorityAction::Read, None)],
@@ -251,7 +206,6 @@ impl BucketMode {
     }
 }
 
-/// Which acts a holder may perform at a place: what a thread may hand on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BucketAccessSet {
     pub read: bool,
@@ -287,12 +241,10 @@ impl BucketAccessSet {
         }
     }
 
-    /// Whether every act `mode` allows is in this set.
     pub fn covers(&self, mode: BucketMode) -> bool {
         mode.acts().iter().all(|act| self.allows(*act))
     }
 
-    /// The set as a person reads it, e.g. `read, create`.
     pub fn describe(&self) -> String {
         let acts: Vec<&str> = BucketAct::ALL
             .into_iter()
@@ -351,8 +303,6 @@ mod tests {
             Some(root)
         );
         for other in [
-            // Not canonical: lowercase hex, an unneeded escape, a trailing
-            // slash, a traversal, a name instead of an id marker.
             "cairn://p/proj/@thread-1/buckets/bkt-1/caf%c3%a9",
             "cairn://p/proj/@thread-1/buckets/bkt-1/%61",
             "cairn://p/proj/@thread-1/buckets/bkt-1/",

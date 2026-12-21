@@ -1,7 +1,3 @@
-//! Secret-act encodings and their ceremonies, driven through the production
-//! verifier and claim storage with a software Ed25519 authenticator that
-//! produces real signatures.
-
 use super::test_authenticator::{assert_over, enroll, CREDENTIAL};
 use cairn_common::identity::{
     Address, AppearanceEvidence, VerificationStrength, DEVICE_OWNER_AUTHENTICATION_ISSUER,
@@ -116,8 +112,6 @@ fn supply_context() -> CeremonyContext {
     })
 }
 
-/// Each act signs under its own domain, and a secret reaches the signed bytes
-/// only through a commitment that changes with the salt.
 #[test]
 fn encodings_are_domain_separated_and_commit_to_secrets_only_salted() {
     let (id, scope) = (CeremonyId::mint(), scope());
@@ -171,9 +165,6 @@ fn encodings_are_domain_separated_and_commit_to_secrets_only_salted() {
     );
 }
 
-/// A changed value ends its ceremony before anything is done; a valid tap
-/// raises only the desktop credential's appearance, claims one store act
-/// exactly once, and settles once; a replayed counter is refused.
 #[tokio::test]
 async fn a_tap_verifies_its_exact_act_and_claims_it_once() {
     let db = migrated_test_db("secret-key-acts").await;
@@ -248,7 +239,6 @@ async fn a_tap_verifies_its_exact_act_and_claims_it_once() {
         Some(hex::encode(challenge.client_data_hash))
     );
     assert_eq!(verified.principal, *template.principal());
-    // Taken: the same tap cannot be verified a second time.
     assert!(
         verify(&db, &scope, &presented, &context, &encoded, &template)
             .await
@@ -273,7 +263,6 @@ async fn a_tap_verifies_its_exact_act_and_claims_it_once() {
         .await
         .unwrap());
 
-    // The claim applied counter 5; a later tap reporting 5 again is refused.
     let challenge = prepare_fido(
         &db,
         &scope,
@@ -300,10 +289,6 @@ async fn a_tap_verifies_its_exact_act_and_claims_it_once() {
         Err(Refusal::Refused(_))
     ));
 
-    // A slot supply verified, then its key revoked before the claim: the
-    // claim (which the supply takes before writing the sealed store) is
-    // refused and leaves no claim, so nothing is written; and the tap's
-    // salt is spent, so it cannot be verified again.
     let typed = values("first");
     let challenge = prepare_fido(&db, &scope, supply_context(), &supply(&typed))
         .await
@@ -384,12 +369,6 @@ mod mac_signer {
         )
     }
 
-    /// A Mac key ceremony is bound to the active key and names it on the wire
-    /// by its bare record id; its signature pair raises the desktop's
-    /// appearance to the Mac key method and claims its exact act once. A
-    /// replay, a signature over another hash, and a FIDO2 assertion on a Mac
-    /// ceremony (or the reverse) are refused, as is any signature once the
-    /// key is removed.
     #[tokio::test]
     async fn a_mac_key_signature_claims_its_exact_act_once() {
         let db = migrated_test_db("mac-key-acts").await;
@@ -398,7 +377,6 @@ mod mac_signer {
         let owner = desktop(VerificationMethod::DeviceOwnerAuthentication);
         let (context, act) = store_act();
 
-        // No Mac key yet: the chosen signer is refused, never substituted.
         assert!(prepare_mac(&db, &scope, context.clone(), &act)
             .await
             .is_err());
@@ -437,7 +415,6 @@ mod mac_signer {
             "a replayed Mac key proof claims nothing"
         );
 
-        // A signature over another hash than the one issued.
         let challenge = prepare_mac(&db, &scope, context.clone(), &act)
             .await
             .unwrap();
@@ -448,8 +425,6 @@ mod mac_signer {
             Err(Refusal::Refused(_))
         ));
 
-        // A FIDO2 assertion on a Mac ceremony, and a Mac signature on a
-        // FIDO2 ceremony.
         let challenge = prepare_mac(&db, &scope, context.clone(), &act)
             .await
             .unwrap();
@@ -481,7 +456,6 @@ mod mac_signer {
         .await
         .is_err());
 
-        // Another key's signature, and any signature once the key is removed.
         let challenge = prepare_mac(&db, &scope, context.clone(), &act)
             .await
             .unwrap();

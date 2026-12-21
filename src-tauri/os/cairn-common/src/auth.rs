@@ -1,58 +1,19 @@
-//! Shared secret utilities for the two credentials a Cairn install holds.
-//!
-//! `mcp_auth_secret` authenticates MCP callbacks from outside any run, and
-//! reaches no process Cairn spawns ([`FORBIDDEN_LAUNCH_ENV`]). `operator_auth_secret` authenticates a desktop operator
-//! answering an authority prompt and is deliberately handed to nothing but the
-//! native desktop shell. They are the same shape and must never be the same
-//! value, which is why the two file names live here beside each other.
-
 use std::fmt;
 
-/// Number of bytes in a shared secret.
 pub const SECRET_LEN: usize = 32;
 
-/// File name of the MCP callback credential, under a Cairn home.
 pub const MCP_SECRET_FILE: &str = "mcp_auth_secret";
 
-/// File name of the desktop operator credential, under a Cairn home.
-///
-/// This one is a capability: presenting it to `/api/invoke` is what lets an
-/// answer to an authority prompt mint an authority grant. It is never placed in
-/// an agent's environment. On macOS, agent shells are refused the file in every
-/// Cairn home by the kernel (`cairn_sandbox::operator_credential`, which also
-/// lists what it does not yet cover and how Linux and Windows report it), and
-/// `cairn_core::authorization::protected` refuses it to the structured verbs.
 pub const OPERATOR_SECRET_FILE: &str = "operator_auth_secret";
 
-/// File name of the sealed secret store, under a Cairn home.
-///
-/// Every value in it is sealed, but a run is refused even the ciphertext: on
-/// macOS the operator credential floor names this file beside the two above
-/// (`cairn_sandbox::operator_credential`). See the `cairn-secret-store` crate.
 pub const SECRET_STORE_FILE: &str = "secrets.sealed";
 
-/// Every credential file a Cairn home holds. No agent process may read one
-/// (`cairn_sandbox::operator_credential`), and no secret import may read one
-/// into a slot (the desktop's `secret_slot` file import).
-///
-/// The sealed secret store is here although every value in it is sealed: its
-/// key is a keychain item a run's binaries cannot pass silently (production
-/// macOS) or a key file any same-user process can read (Linux, dev on macOS),
-/// and refusing the ciphertext means a run never holds both halves.
 pub const CREDENTIAL_FILES: [&str; 3] = [OPERATOR_SECRET_FILE, MCP_SECRET_FILE, SECRET_STORE_FILE];
 
-/// The name every Cairn home directly inside the OS user's home begins with:
-/// `~/.cairn`, `~/.cairn-dev`, every `~/.cairn-dev-<key>`.
 pub const HOME_FAMILY_PREFIX: &str = ".cairn";
 
-/// Whether the secret store's data key for mode `env` (`dev`, `prod`) is held
-/// in a key file ([`secret_store_key_path`]) on operating system `os` (a
-/// `std::env::consts::OS` value), rather than in the platform keychain.
-///
-/// Linux and every other unix use the file in every mode. macOS uses it in dev
-/// mode only: its keychain item admits only the binary that created it, every
-/// dev build is a new binary, and so every dev launch prompted for the login
-/// password. Production macOS and Windows keep the keychain.
+// WHY: a macOS keychain item admits only the binary that created it, and every
+// dev build is a new binary, so a keychain-held dev key prompted on every launch.
 pub fn secret_store_key_in_file(os: &str, env: &str) -> bool {
     match os {
         "macos" => env == "dev",
@@ -61,13 +22,6 @@ pub fn secret_store_key_in_file(os: &str, env: &str) -> bool {
     }
 }
 
-/// Where the secret store's data key for one mode (`dev`, `prod`) is kept when
-/// [`secret_store_key_in_file`] says a file holds it:
-/// `$XDG_CONFIG_HOME/cairn/secret-store-{env}.key`, defaulting to
-/// `~/.config/cairn/`, on macOS too.
-///
-/// Deliberately outside every Cairn home, so copying or backing up a home does
-/// not carry the key that opens it. `None` when no config directory resolves.
 pub fn secret_store_key_path(env: &str) -> Option<std::path::PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
@@ -77,23 +31,10 @@ pub fn secret_store_key_path(env: &str) -> Option<std::path::PathBuf> {
     Some(config.join("cairn").join(format!("secret-store-{env}.key")))
 }
 
-/// Where the lock that serializes minting a keychain-held secret store key
-/// lives: the per-user local data directory (`~/Library/Application
-/// Support/cairn` on macOS, `%LOCALAPPDATA%\cairn` on Windows).
-///
-/// Outside every Cairn home on purpose: one key serves every home of a mode,
-/// so only a lock every home resolves to can serialize minting it.
 pub fn secret_store_lock_dir() -> Option<std::path::PathBuf> {
     dirs::data_local_dir().map(|dir| dir.join("cairn"))
 }
 
-/// Every secret store data-key file this machine may hold: each mode whose key
-/// [`secret_store_key_in_file`] puts in a file (both on Linux, dev on macOS,
-/// none on Windows).
-///
-/// A refusal list for anything that would read files on an agent's behalf: the
-/// key sits outside the Cairn home, so a rule that covers only home paths does
-/// not cover it.
 pub fn secret_store_key_paths() -> Vec<std::path::PathBuf> {
     ["dev", "prod"]
         .into_iter()
@@ -102,34 +43,14 @@ pub fn secret_store_key_paths() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// The HTTP header the desktop operator credential is presented in.
-///
-/// A wire contract between the native desktop shell that sends it and the
-/// runner transport that checks it, which share no other type. It lives beside
-/// the file name so a rename cannot move one without the other.
 pub const OPERATOR_TOKEN_HEADER: &str = "x-cairn-operator-token";
 
-/// A shared secret whose bytes cannot escape by accident.
-///
-/// There is no `Serialize`, so a struct that holds one and derives `Serialize`
-/// does not compile — wholesale serialization of app or session state cannot
-/// carry a secret out. `Debug` and `Display` redact, so an incidental `{:?}` in
-/// a log line cannot either. Everything else has to go through [`Self::expose`]
-/// or [`Self::expose_base64`], which makes every deliberate exposure a named,
-/// greppable, countable call site rather than a discipline someone has to
-/// remember.
-///
-/// The wrapper narrows the surface; it does not close it. What pins the set of
-/// deliberate exposures is a test that enumerates them
-/// (`cairn_core::internal::callback::auth::tests::the_operator_credential_has_no_unexpected_exposure_sites`),
-/// which fails naming the new site on the change that adds one.
+// WHY: deliberately not `Serialize`, so state that derives it cannot carry a
+// secret out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SharedSecret([u8; SECRET_LEN]);
 
 impl SharedSecret {
-    /// Adopt raw bytes as a secret. Rejects any length but [`SECRET_LEN`], so a
-    /// truncated or corrupt secret file can never become a short credential
-    /// that still validates.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != SECRET_LEN {
             return None;
@@ -139,7 +60,6 @@ impl SharedSecret {
         Some(Self(secret))
     }
 
-    /// Adopt a base64-encoded secret.
     pub fn from_base64(encoded: &str) -> Option<Self> {
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD
@@ -148,24 +68,15 @@ impl SharedSecret {
         Self::from_bytes(&bytes)
     }
 
-    /// The raw bytes. A deliberate exposure; see the type's documentation.
     pub fn expose(&self) -> &[u8; SECRET_LEN] {
         &self.0
     }
 
-    /// The wire encoding used by both bearer-token paths. A deliberate
-    /// exposure; see the type's documentation.
     pub fn expose_base64(&self) -> String {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(self.0)
     }
 
-    /// Whether `token` is this secret's base64 encoding.
-    ///
-    /// Compared in constant time over the decoded bytes. A wrong length short
-    /// circuits, which leaks only the length of a fixed public-format token,
-    /// while a same-length candidate is compared without an early exit so the
-    /// number of leading correct bytes is not observable through timing.
     pub fn matches_token(&self, token: &str) -> bool {
         let Some(candidate) = Self::from_base64(token) else {
             return false;
@@ -190,37 +101,23 @@ impl fmt::Display for SharedSecret {
     }
 }
 
-/// Decode a base64-encoded secret.
 pub fn decode_secret(encoded: &str) -> Option<[u8; SECRET_LEN]> {
     SharedSecret::from_base64(encoded).map(|secret| *secret.expose())
 }
 
-/// Load a bearer token from a named secret file under a Cairn home.
 fn load_token_from(home: &std::path::Path, file_name: &str) -> Option<String> {
     let secret = std::fs::read(home.join(file_name)).ok()?;
     SharedSecret::from_bytes(&secret).map(|secret| secret.expose_base64())
 }
 
-/// Load the MCP bearer token from the `mcp_auth_secret` under a specific home
-/// directory. Used to authenticate to a *different* Cairn instance (e.g. a
-/// running `dev:instance`) whose secret lives under its own `CAIRN_HOME`.
 pub fn load_mcp_token_from(home: &std::path::Path) -> Option<String> {
     load_token_from(home, MCP_SECRET_FILE)
 }
 
-/// Load the local MCP bearer token from the on-disk secret under this process's
-/// own Cairn home.
 pub fn load_local_mcp_token() -> Option<String> {
     load_mcp_token_from(&crate::paths::cairn_home())
 }
 
-/// The callback credential a local client presents: the one its environment
-/// gave it, or, for a process outside any run, this home's machine credential.
-///
-/// A process in a run never falls back to the file. The machine credential
-/// speaks for no run, so a run reaching for it can only have lost the credential
-/// it was given, and that is said here rather than left to surface as a refused
-/// call.
 pub fn callback_token(
     explicit: Option<String>,
     run_id: Option<&str>,
@@ -241,20 +138,10 @@ pub fn callback_token(
     }
 }
 
-/// The variable naming the file that holds an enrolled outside agent's client
-/// key. Only the path travels; the key is read from the file when a call is
-/// made, and never put in an environment or an argument list (tenet 1381).
 pub const CLIENT_KEY_FILE_ENV: &str = "CAIRN_CLIENT_KEY_FILE";
 
-/// The prefix of a key Cairn mints for a served-API client.
 pub const CLIENT_KEY_PREFIX: &str = "cak-";
 
-/// The callback credential an outside client presents: the client key in
-/// `client_key_file` when one is named, else [`callback_token`].
-///
-/// A client key speaks for an enrolled outside agent and never for a run, so a
-/// process inside a run that names a key file is refused rather than served
-/// as the client.
 pub fn client_callback_token(
     client_key_file: Option<&std::path::Path>,
     explicit: Option<String>,
@@ -273,8 +160,6 @@ pub fn client_callback_token(
     read_client_key(path).map(Some)
 }
 
-/// The client key held in `path`: the file Cairn wrote when it minted the key,
-/// or any file holding just the key.
 pub fn read_client_key(path: &std::path::Path) -> Result<String, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read client key file {}: {error}", path.display()))?;
@@ -288,27 +173,16 @@ pub fn read_client_key(path: &std::path::Path) -> Result<String, String> {
     Ok(key.to_string())
 }
 
-/// The variable a callback credential travels in where one still sits in a
-/// launch environment: Windows, which has no lineage socket. `cairn-cmd` and
-/// the SDKs read it there.
 pub const CALLBACK_CREDENTIAL_ENV: &str = "CAIRN_MCP_SECRET";
 
-/// The credentials an executor is launched with: its runner token (the machine
-/// credential, on a colocated executor), its enrollment token, and the nonce its
-/// supervisor admits it by. They are the executor's alone, on every platform.
 pub const EXECUTOR_LAUNCH_CREDENTIAL_ENV: [&str; 3] = [
     crate::wire_vocabulary::EXECUTOR_AUTH_TOKEN_ENV,
     crate::wire_vocabulary::EXECUTOR_ENROLLMENT_TOKEN_ENV,
     crate::wire_vocabulary::EXECUTOR_SUPERVISION_NONCE_ENV,
 ];
 
-/// Every credential that never reaches the launch environment of a process
-/// Cairn spawns, whatever the spawning process's own environment holds (tenet
-/// #1381: credentials travel by inherited descriptor or broker). On macOS and
-/// Linux that includes the callback credential, because a caller there is
-/// identified by its lineage on the callback socket. Windows has no socket, so
-/// each process there still carries its run-bound callback credential, the
-/// residual `docs/identity.md` names.
+// WHY: Windows has no lineage callback socket, so processes there still carry
+// their run-bound callback credential (the residual docs/identity.md names).
 #[cfg(unix)]
 pub const FORBIDDEN_LAUNCH_ENV: [&str; 4] = [
     CALLBACK_CREDENTIAL_ENV,
@@ -319,16 +193,10 @@ pub const FORBIDDEN_LAUNCH_ENV: [&str; 4] = [
 #[cfg(not(unix))]
 pub const FORBIDDEN_LAUNCH_ENV: [&str; 3] = EXECUTOR_LAUNCH_CREDENTIAL_ENV;
 
-/// Dummy credentials for the tests that pin [`FORBIDDEN_LAUNCH_ENV`], one per
-/// process class: a value for each credential, planted wherever a launch could
-/// pick it up, and a check that finds any of them in what a spawned process
-/// saw, by name or by value, so a credential moved under a new name is found
-/// too.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod launch_canary {
     use super::{CALLBACK_CREDENTIAL_ENV, EXECUTOR_LAUNCH_CREDENTIAL_ENV, FORBIDDEN_LAUNCH_ENV};
 
-    /// One dummy value per credential name.
     pub const CANARIES: [(&str, &str); 4] = [
         (CALLBACK_CREDENTIAL_ENV, "canary-callback-credential-6454"),
         (
@@ -345,24 +213,12 @@ pub mod launch_canary {
         ),
     ];
 
-    /// Set only in the child [`in_planted_child`] starts.
     const CHILD_ENV: &str = "CAIRN_LAUNCH_CANARY_CHILD";
 
-    /// Whether this is the planted child of `test`, which should now run its
-    /// body.
-    ///
-    /// Called first in the test's own process, it runs `test` again in a child
-    /// of this test binary whose own environment holds every canary, as a
-    /// runner's or an executor's environment could, panics unless that child
-    /// ran it and passed, and answers `false`, so the caller returns. In the
-    /// child it answers `true`. The canaries never enter the shared test
-    /// process's environment. `module` is the caller's `module_path!()`, and
-    /// `test` its function's name.
     pub fn in_planted_child(module: &str, test: &str) -> bool {
         if std::env::var_os(CHILD_ENV).is_some() {
             return true;
         }
-        // A libtest name omits the crate, the first segment of a module path.
         let name = match module.split_once("::") {
             Some((_, path)) => format!("{path}::{test}"),
             None => test.to_owned(),
@@ -402,14 +258,8 @@ pub mod launch_canary {
         false
     }
 
-    /// What a canary check that fired says first, so a planted child's report
-    /// can tell a leak from any other failure.
     pub const CANARY_FOUND: &str = "CANARY FOUND";
 
-    /// A planted child's failure as the parent panics with it: the shared
-    /// child report ([`crate::child_test::report`]) with whether a canary
-    /// check fired leading right after `headline`, so a leak reads apart from
-    /// any other failure.
     pub(crate) fn child_failure(headline: &str, name: &str, stdout: &str, stderr: &str) -> String {
         let found: Vec<&str> = stdout
             .lines()
@@ -424,16 +274,6 @@ pub mod launch_canary {
         crate::child_test::report(&format!("{headline}\n{verdict}"), name, stdout, stderr)
     }
 
-    /// Every credential `observed` shows: a name in [`FORBIDDEN_LAUNCH_ENV`]
-    /// set to anything; a canary or one of `composed` (a credential the test
-    /// knows was minted for this launch) under any name; or, under any name,
-    /// any credential registered in this process for output scrubbing
-    /// (`security::registry`), which every batch context, resident capability
-    /// and run bearer is while it lives. A test that runs the runner and its
-    /// executors in one process therefore catches a credential it never learns
-    /// the value of, provided it looks while the process still holds it.
-    /// `observed` is a process's environment as `NAME=value` lines (what `env`
-    /// prints), as JSON, or as any text derived from it, such as its argv.
     pub fn leaks(observed: &str, composed: &[&str]) -> Vec<String> {
         let mut found = Vec::new();
         for name in FORBIDDEN_LAUNCH_ENV {
@@ -467,13 +307,10 @@ pub mod launch_canary {
         found
     }
 
-    /// Panic, naming `class`, if `observed` shows any credential.
     pub fn assert_no_credential(class: &str, observed: &str, composed: &[&str]) {
         assert_none_found(class, observed, &leaks(observed, composed));
     }
 
-    /// Panic, naming `class` and leading with [`CANARY_FOUND`], unless `found`
-    /// (what [`leaks`] answered for `observed`) is empty.
     pub fn assert_none_found(class: &str, observed: &str, found: &[String]) {
         assert!(
             found.is_empty(),
@@ -481,9 +318,6 @@ pub mod launch_canary {
         );
     }
 
-    /// Panic, naming `class`, unless `observed` names the callback socket
-    /// `socket` under `CAIRN_CALLBACK_SOCKET`, as an `env` line or within a
-    /// rendered MCP server entry.
     #[cfg(unix)]
     pub fn assert_names_socket(class: &str, observed: &str, socket: &str) {
         let name = crate::lineage::CALLBACK_SOCKET_ENV;
@@ -504,12 +338,6 @@ pub mod launch_canary {
     mod tests {
         use super::*;
 
-        /// The executor's own credentials reach no child anywhere. The callback
-        /// credential is forbidden on macOS and Linux only: Windows has no
-        /// lineage socket, so each seam there carries a run-bound one in
-        /// `CAIRN_MCP_SECRET`, the residual `docs/identity.md` names and the
-        /// seams' own Windows tests assert (`configure_relay_environment`'s in
-        /// `cairn-exec`, `CAIRN_STDIO_INHERITED_ENV`'s in `cairn-models`).
         #[test]
         fn the_callback_credential_is_a_named_residual_on_windows_alone() {
             for name in EXECUTOR_LAUNCH_CREDENTIAL_ENV {
@@ -526,7 +354,6 @@ pub mod launch_canary {
             assert!(leaks("PATH=/bin\nHOME=/h\n", &["minted"]).is_empty());
             for (name, value) in CANARIES {
                 if FORBIDDEN_LAUNCH_ENV.contains(&name) {
-                    // A name is matched whole, not as a prefix.
                     assert!(leaks(&format!("{name}_HINT=x"), &[]).is_empty());
                     assert_eq!(
                         leaks(&format!("{name}=x"), &[]),
@@ -542,9 +369,6 @@ pub mod launch_canary {
             assert_eq!(leaks("--flag minted", &["minted"]).len(), 1);
         }
 
-        /// Whether a canary check fired leads a planted child's report, right
-        /// after the headline and before the child's panic. The report's
-        /// survival under nextest's capture rule is `child_test`'s guard.
         #[test]
         fn a_planted_childs_failure_leads_with_the_canary_verdict() {
             let name = "m::t";
@@ -568,8 +392,6 @@ pub mod launch_canary {
             );
         }
 
-        /// A credential this process registered for scrubbing is found under
-        /// any name, though the test never learned its value.
         #[test]
         fn a_registered_credential_is_found_under_any_name() {
             use crate::security::{registry, SecretCategory, SecretId, SecretMaterial};
@@ -594,17 +416,6 @@ pub mod launch_canary {
     }
 }
 
-/// Load the desktop operator token from the `operator_auth_secret` under a
-/// specific home directory.
-///
-/// The native desktop shell reads it on behalf of a human operator, forwarding
-/// an operator answer to its own runner with the caller's own permissions;
-/// `cairn storage` reads it when the operator runs it from their own shell.
-/// Where the operator credential boundary is enforced, an agent shell that
-/// runs the CLI is refused the file like any other read, so the CLI's call
-/// arrives without authority. Nothing else in an agent's process tree may
-/// reach for it: a caller that reads it some other way would defeat the
-/// boundary the credential exists to draw.
 pub fn load_operator_token_from(home: &std::path::Path) -> Option<String> {
     load_token_from(home, OPERATOR_SECRET_FILE)
 }
@@ -653,8 +464,6 @@ mod tests {
                 .expose_base64()
         ));
 
-        // A prefix of the right secret is not the right secret, and neither is
-        // a longer value that starts with it.
         let mut truncated = [0x42u8; SECRET_LEN];
         truncated[SECRET_LEN - 1] = 0;
         assert!(!secret.matches_token(

@@ -1,6 +1,3 @@
-//! A software Mac key: real P-256 and ML-DSA-65 signatures over the Mac key
-//! assertion message, for exercising the runner's verifier and settlement.
-
 use cairn_common::identity::AppearanceSnapshot;
 use cairn_common::mac_key::{self, Assertion, Challenge, PublicKeys, Signatures};
 use cairn_common::pq::sig::{SigAlg, SigningKey};
@@ -14,7 +11,6 @@ pub struct TestMacKey {
 }
 
 impl TestMacKey {
-    /// A deterministic key pair; different seeds give different keys.
     pub fn new(seed: u8) -> Self {
         let seed = seed.max(1);
         Self {
@@ -45,7 +41,6 @@ impl TestMacKey {
         }
     }
 
-    /// The desktop's answer to an act challenge.
     pub fn answer(&self, challenge: &Challenge) -> Assertion {
         Assertion {
             ceremony_id: challenge.ceremony_id.clone(),
@@ -58,7 +53,6 @@ impl TestMacKey {
         }
     }
 
-    /// The desktop's enrollment of this key for an enrollment challenge.
     pub fn enrollment(&self, challenge: &Challenge) -> mac_key::Enrollment {
         mac_key::Enrollment {
             ceremony_id: challenge.ceremony_id.clone(),
@@ -72,8 +66,6 @@ impl TestMacKey {
         }
     }
 
-    /// Insert this key as the scope's active Mac key, unvouched, attributed
-    /// to `owner` (a device-owner appearance), skipping the ceremony.
     pub async fn enroll(
         &self,
         db: &LocalDb,
@@ -104,8 +96,6 @@ impl TestMacKey {
         id
     }
 
-    /// Revoke the Mac key `id` as its own signature would, attributed to a
-    /// Mac-key-verified appearance of the desktop machine.
     pub async fn revoke(db: &LocalDb, scope: &SecurityKeyScope, id: &SecurityKeyId) {
         use cairn_common::identity::{
             Address, AppearanceEvidence, AppearanceTransport, CredentialRef, PrincipalRef,

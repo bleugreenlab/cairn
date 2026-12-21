@@ -1,6 +1,3 @@
-//! Count live async tasks by runtime and spawning source location, without Tokio hooks.
-//! Counts include queued, unpolled futures; blocking tasks and raw Tokio spawns
-//! are not attributed. Local tasks use the currently entered runtime.
 use std::collections::HashMap;
 use std::future::Future;
 use std::panic::Location;
@@ -37,7 +34,6 @@ impl Drop for Guard {
     }
 }
 
-/// Spawn on the current runtime, retaining the external caller's location.
 #[track_caller]
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
@@ -47,7 +43,6 @@ where
     spawn_boxed_on(&Handle::current(), Box::pin(future))
 }
 
-/// Spawn on an explicit runtime, even when a different runtime is entered.
 #[track_caller]
 pub fn spawn_on<F>(handle: &Handle, future: F) -> JoinHandle<F::Output>
 where
@@ -57,16 +52,15 @@ where
     spawn_boxed_on(handle, Box::pin(future))
 }
 
-// Box at the public entry points, before forwarding or capturing the future:
-// carrying it inline through those frames multiplies large callers' stack use.
-// Erase the boxed future so Tokio only specializes the task by output type.
+// WHY: futures are boxed at the public entry points; carrying them inline
+// through these frames multiplies large callers' stack use.
 #[track_caller]
 fn spawn_boxed_on<T: Send + 'static>(
     handle: &Handle,
     future: Pin<Box<dyn Future<Output = T> + Send + 'static>>,
 ) -> JoinHandle<T> {
-    // Construct outside the async body: cancellation before first poll must
-    // retire the count too. Capturing the guard also covers spawn panics.
+    // WHY: built outside the async body so a task cancelled before its first
+    // poll still retires its count.
     let guard = Guard::new(handle, Location::caller());
     handle.spawn(async move {
         let _guard = guard;
@@ -74,19 +68,8 @@ fn spawn_boxed_on<T: Send + 'static>(
     })
 }
 
-/// Run `future` on a counted task of the current runtime and wait for it.
-///
-/// A caller that stops waiting (a timeout, a `select!`, a dropped request)
-/// leaves the future running to its end instead of cancelling it part-way. It
-/// is for database writes: a transaction must not be abandoned between its
-/// `BEGIN` and its `COMMIT` (docs/database.md, "A commit can wait on another
-/// transaction's commit"). The task starts when this is called, not when the
-/// returned future is first polled, and is attributed to the caller.
-///
-/// Do not await it while holding a lock: put the whole locked section in the
-/// future instead. A waiter that holds a lock while the task it waits on is not
-/// yet polled can deadlock a runtime whose threads are all blocked on that
-/// lock, as a current-thread test runtime readily is.
+// WHY: never await this while holding a lock: a runtime whose threads all block
+// on that lock never polls the task (a current-thread test runtime readily).
 #[track_caller]
 pub fn to_completion<F>(future: F) -> impl Future<Output = F::Output>
 where
@@ -98,15 +81,11 @@ where
         match task.await {
             Ok(output) => output,
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            // Nothing aborts this handle, so only a runtime shutting down
-            // cancels the task, and then this waiter is being dropped too.
             Err(error) => panic!("a task run to completion was cancelled: {error}"),
         }
     }
 }
 
-/// Spawn a non-Send task on the current LocalSet, attributed to the entered
-/// runtime. Like Tokio's spawn_local, panics outside a local execution context.
 #[track_caller]
 pub fn spawn_local<F>(future: F) -> JoinHandle<F::Output>
 where
@@ -121,7 +100,6 @@ where
     })
 }
 
-/// A source location with live counted futures.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SiteSnapshot {
@@ -131,9 +109,6 @@ pub struct SiteSnapshot {
     pub live: i64,
 }
 
-/// Runtime-scoped census. Fields are sampled, not an atomic view of Tokio's
-/// scheduler; completion can race reads and local tasks need not be included
-/// in Tokio's alive-task metric.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -143,9 +118,6 @@ pub struct Snapshot {
     pub runtime_alive_tasks: usize,
 }
 
-/// Read all counted sites on this runtime and retain at most `limit` leaders.
-/// Zero counters (including retired runtimes) are pruned without retaining
-/// runtime handles or futures. Totals include sites omitted by the limit.
 pub fn snapshot(handle: &Handle, limit: usize) -> Snapshot {
     let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
     let mut sites = Vec::new();
@@ -215,8 +187,6 @@ mod tests {
 
     #[test]
     fn large_inline_future_fits_in_a_small_spawn_stack() {
-        // Build off the measured stack so this isolates submission and polling,
-        // not the caller's construction of the inline state.
         let state = [7_u8; 256 * 1024];
         let future = Box::new(async move {
             tokio::task::yield_now().await;

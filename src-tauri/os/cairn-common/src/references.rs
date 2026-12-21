@@ -1,82 +1,35 @@
-//! The trailing `## References` block a message carries for the URIs it names.
-//!
-//! A message that cites `cairn://p/cairn/execution/chat/turn/1758` should not
-//! need its author to paste the operator's words beside the URI: every paste is
-//! a copy that drifts from the one place the words live. Instead the reader is
-//! handed one bounded block, appended after the author's own prose, that says
-//! what each cited URI is. A chat turn or a comment is quoted verbatim with its
-//! author and time, an issue or node is previewed in one line, and a file is
-//! named with its line range.
-//!
-//! This module is the data and the text form of that block, and nothing that
-//! needs a database. Which entry a URI resolves to is decided once, by
-//! cairn-core's resolver, and both readers consume that one answer: an agent
-//! receives [`render_references_block`] appended to its delivered message, and
-//! the transcript shows one URI's [`ReferenceEntry`] in the hover card of its
-//! address chip, from a read-only invoke command. Neither reader re-derives an
-//! entry, so they cannot disagree.
-//!
-//! The agent's block carries only what the agent cannot cheaply get or would
-//! otherwise mis-paraphrase. Quotations keep the cited words verbatim, which is
-//! the block's purpose; a preview is one line (kind, title, status) because the
-//! agent can read the URI for more; a file is left out, since its path is
-//! already in the message text. The transcript's card shows the whole entry.
-//!
-//! The bounds are part of the contract, because the block rides in prompts
-//! under the launch lock: at most [`MAX_REFERENCE_ENTRIES`] entries with a
-//! count of the rest, a quotation cut at [`QUOTATION_CHARS`] with the URI that
-//! holds the remainder, a preview's title cut at [`PREVIEW_TITLE_CHARS`], and
-//! no recursion, since an earlier block or a quoted passage is never itself
-//! scanned for references.
-
 use serde::{Deserialize, Serialize};
 
 use crate::contract::contract_for;
 use cairn_uri::ResourceKind;
 
-/// The heading that opens the block. It is also how a reader recognizes a
-/// block already appended to a text, so it is never scanned or appended twice.
 pub const REFERENCES_HEADING: &str = "## References";
 
-/// How many entries one block shows before it counts the rest.
 pub const MAX_REFERENCE_ENTRIES: usize = 8;
 
-/// How much of a quoted passage the block carries before it elides the rest and
-/// points at the URI that holds it.
 pub const QUOTATION_CHARS: usize = 600;
 
-/// How much of a preview's title the agent's block carries. Issue titles here
-/// often run past 250 characters, and the agent can read the URI for the rest.
 pub const PREVIEW_TITLE_CHARS: usize = 120;
 
-/// What one cited URI means to a reader who has not opened it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ReferenceEntry {
-    /// Somebody's words, verbatim: a chat turn, an issue comment, a post
-    /// comment. `elided` says `text` stops short of the whole passage.
     Quotation {
         uri: String,
-        /// The quoted resource's kind, as its [`ResourceKind`] slug.
         resource: String,
         author: String,
-        /// When the words were written, epoch seconds.
         at: Option<i64>,
         text: String,
         elided: bool,
     },
-    /// A resource's current state in one line: never its whole body.
     Preview {
         uri: String,
-        /// The previewed resource's kind, as its [`ResourceKind`] slug.
         resource: String,
         title: String,
         status: Option<String>,
         line: Option<String>,
-        /// When the resource last moved, epoch seconds.
         at: Option<i64>,
     },
-    /// A file target: its path and line range, never its content.
     File {
         uri: String,
         path: String,
@@ -92,16 +45,12 @@ impl ReferenceEntry {
     }
 }
 
-/// One text's references: the entries shown, in first-appearance order, and how
-/// many more the text named that the block does not show.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct References {
     pub entries: Vec<ReferenceEntry>,
     pub more: usize,
 }
 
-/// `text` without a references block already appended to it. Everything from
-/// the block's heading on is block material rather than the author's prose.
 pub fn without_references_block(text: &str) -> &str {
     if text.starts_with(REFERENCES_HEADING) {
         return "";
@@ -113,8 +62,6 @@ pub fn without_references_block(text: &str) -> &str {
     }
 }
 
-/// The distinct URIs `text` names, in first-appearance order, ignoring any
-/// references block already appended to it.
 pub fn reference_uris(text: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     cairn_uri::scan_reference_uris(without_references_block(text))
@@ -123,9 +70,6 @@ pub fn reference_uris(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The URIs an agent's references block resolves for `text`: its distinct
-/// URIs other than `file:` paths, which the text already carries. Text with
-/// none has no block, so a caller can skip the resolver.
 pub fn cited_resource_uris(text: &str) -> Vec<String> {
     reference_uris(text)
         .into_iter()
@@ -133,8 +77,6 @@ pub fn cited_resource_uris(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// A passage cut to [`QUOTATION_CHARS`], and whether anything was cut. The cut
-/// lands on a word break when one keeps at least half the bound.
 pub fn quotation_excerpt(text: &str) -> (String, bool) {
     let text = text.trim();
     if text.chars().count() <= QUOTATION_CHARS {
@@ -155,12 +97,6 @@ pub fn quotation_excerpt(text: &str) -> (String, bool) {
     (text[..cut].trim_end().to_string(), true)
 }
 
-/// The entry for a `file:` URI: the path and, when the URI names one, its line
-/// range. `None` when no path follows the scheme.
-///
-/// The range is read from the forms a reference is written in: the read
-/// window `?offset=N&limit=M` (1-based lines `N+1` to `N+M`, a negative offset
-/// being the last `N` lines), and a `path:12` or `path:12-20` suffix.
 pub fn file_reference(uri: &str) -> Option<ReferenceEntry> {
     let target = uri.strip_prefix("file:")?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -190,7 +126,6 @@ pub fn file_reference(uri: &str) -> Option<ReferenceEntry> {
     })
 }
 
-/// A `path:12` or `path:12-20` line suffix split off its path.
 fn split_line_suffix(path: &str) -> (&str, Option<String>) {
     let Some((head, tail)) = path.rsplit_once(':') else {
         return (path, None);
@@ -208,13 +143,6 @@ fn split_line_suffix(path: &str) -> (&str, Option<String>) {
     (head, Some(lines))
 }
 
-/// The block as an agent reads it, or `None` when there is nothing to show.
-///
-/// Shaped like the affordance block every resource read ends with: a `##`
-/// heading, then one list item per entry whose link is the URI it explains.
-/// `stamp` renders an epoch-seconds instant in the reader's local time. A
-/// file entry renders nothing; the agent's resolution leaves files out before
-/// the cap so they do not take an entry's place.
 pub fn render_references_block(
     references: &References,
     stamp: &dyn Fn(i64) -> Option<String>,
@@ -242,11 +170,6 @@ pub fn render_references_block(
     Some(out.trim_end().to_string())
 }
 
-/// The word an entry's link carries for its kind: the kind's [`ResourceContract`]
-/// name, the one registry of resource names. A condensed address label is
-/// never composed here; the URI beside it already says which resource it is.
-///
-/// [`ResourceContract`]: crate::contract::ResourceContract
 fn kind_word(resource: &str) -> &str {
     ResourceKind::from_slug(resource)
         .and_then(contract_for)
@@ -297,7 +220,6 @@ fn render_entry(entry: &ReferenceEntry, stamp: &dyn Fn(i64) -> Option<String>) -
     }
 }
 
-/// A preview title on one line, cut at [`PREVIEW_TITLE_CHARS`] with an ellipsis.
 fn bounded_title(title: &str) -> String {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.chars().count() <= PREVIEW_TITLE_CHARS {

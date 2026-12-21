@@ -1,31 +1,7 @@
-//! Single-pass, pure validation for the canonical `write` (change) carrier.
-//!
-//! This is the one place that decides whether a `write` payload is well-formed,
-//! shared by every call site so the error text is identical everywhere:
-//!
-//! - `cairn-cmd`'s `write()` runs it pre-flight on the raw arguments, so the
-//!   model gets every problem in one response with no server round-trip. The
-//!   rmcp-facing input type is deliberately lenient (all fields optional) so
-//!   serde never hard-rejects with an opaque `-32602 missing field 'changes'`;
-//!   this validator owns the message instead.
-//! - `cairn-core`'s `handle_write` runs the same function as the authoritative
-//!   gate before the strict typed deserialize, so external MCP clients and the
-//!   headless server are held to the same contract.
-//!
-//! It operates on the raw `serde_json::Value` (not a typed struct) so it can run
-//! before any rewrite/expansion and report the *actual* JSON shape it found.
-//! Crucially, it collects **all** blocking problems and returns them together
-//! rather than stopping at the first — the model should learn every requirement
-//! in a single pass.
-
 use crate::adjustment::Adjustment;
 use crate::contract::ChangeMode;
 use serde_json::Value;
 
-/// Coarse classification of a change target, used by validation and (via
-/// `cairn-core`'s `target_family`) by the dispatcher. A strict superset of the
-/// dispatcher's rule: it accepts both `cairn://` and `cairn:~` as resources so
-/// it is correct on raw, pre-rewrite input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     File,
@@ -33,11 +9,6 @@ pub enum TargetKind {
     Invalid,
 }
 
-/// Classify a change target by its URI scheme.
-///
-/// - `file:...` -> File (worktree-relative, absolute, or bare `file:` root)
-/// - `cairn:...` -> Resource (covers canonical `cairn://` and home-relative `cairn:~`)
-/// - anything else -> Invalid
 pub fn classify_target(target: &str) -> TargetKind {
     if target.starts_with("file:") {
         TargetKind::File
@@ -48,9 +19,6 @@ pub fn classify_target(target: &str) -> TargetKind {
     }
 }
 
-/// One blocking problem with a `write` payload. `index` is the offending
-/// `changes[]` position when the problem is item-scoped, or `None` for a
-/// whole-call problem (e.g. `changes` absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeValidationError {
     pub index: Option<usize>,
@@ -58,7 +26,6 @@ pub struct ChangeValidationError {
     pub message: String,
 }
 
-/// Human-readable name for a JSON value's type, for shape-mismatch messages.
 fn json_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
@@ -70,7 +37,6 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// Comma-separated list of every accepted mode, for invalid-mode messages.
 fn allowed_modes() -> String {
     ChangeMode::ALL
         .iter()
@@ -79,7 +45,6 @@ fn allowed_modes() -> String {
         .join(", ")
 }
 
-/// Parse a mode string against the canonical `ChangeMode` enum (lowercase).
 fn parse_mode(raw: &str) -> Option<ChangeMode> {
     serde_json::from_value::<ChangeMode>(Value::String(raw.to_string())).ok()
 }
@@ -89,7 +54,6 @@ const COMMIT_MSG_GUIDANCE: &str =
      uncommitted worktree edits are lost permanently if the worktree is cleaned up. \
      Pass a descriptive commit_msg (or \"^\" to commit with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous commit in place).";
 
-/// Mode spellings the enum does not define, each with the one mode it means.
 const MODE_SYNONYMS: &[(&str, ChangeMode)] = &[
     ("update", ChangeMode::Patch),
     ("add", ChangeMode::Append),
@@ -97,7 +61,6 @@ const MODE_SYNONYMS: &[(&str, ChangeMode)] = &[
     ("remove", ChangeMode::Delete),
 ];
 
-/// The kinds a thread's starter `journal` row takes; the table's CHECK.
 const JOURNAL_KINDS: &[&str] = &[
     "event",
     "decision",
@@ -119,23 +82,6 @@ fn is_journal_collection(target: &str) -> bool {
     path.trim_end_matches('/').ends_with("/db/journal")
 }
 
-/// Bring a raw `write` payload to the shape [`validate_change_value`] accepts
-/// wherever an item can mean exactly one thing, and return what was changed,
-/// each keyed to its `changes[]` index. Run before validation by every caller
-/// that validates, so the pre-flight and the host agree.
-///
-/// - A mode synonym (`update`, `add`, `insert`, `remove`) or a mode in another
-///   case becomes the mode it means.
-/// - On a thread's `.../db/journal` collection, a journal kind used as the
-///   mode (`decision`, `watch`, ...) becomes `append` with `kind` set, unless
-///   the payload already names a different kind.
-/// - A write with file targets and no `commit_msg` gets one derived from its
-///   targets ([`derived_commit_message`]), keyed to its first file item. A
-///   preview-shaped call writes nothing and gets none.
-/// - A key anywhere in an item whose whole text is one JSON string literal
-///   (`"\"index.js\""`) becomes the key it quotes
-///   ([`crate::adjustment::unquote_keys`]), unless its object also spells that
-///   key plainly, which validation refuses.
 pub fn normalize_change_value(payload: &mut Value) -> Vec<(usize, Adjustment)> {
     let mut adjustments = Vec::new();
     let Some(obj) = payload.as_object_mut() else {
@@ -244,8 +190,6 @@ pub fn normalize_change_value(payload: &mut Value) -> Vec<(usize, Adjustment)> {
     adjustments
 }
 
-/// A preview writes nothing, so it carries no commit message: an explicit
-/// `preview:true`, or a bare `mode:"rename"`, which defaults to the preview.
 fn is_preview_shaped(obj: &serde_json::Map<String, Value>) -> bool {
     match obj.get("preview").and_then(Value::as_bool) {
         Some(explicit) => explicit,
@@ -260,11 +204,6 @@ fn is_preview_shaped(obj: &serde_json::Map<String, Value>) -> bool {
     }
 }
 
-/// The commit message a write's file items describe themselves with, or
-/// `None` when it names no file. `Update a.rs, b.rs` for up to three paths,
-/// `Update 7 files under src/` past that (`Add`/`Delete` when every item
-/// creates or deletes), and `Revert <commit>` for a revert. A unified patch
-/// on the bare `file:` target is read for the paths its envelope names.
 pub fn derived_commit_message<'a>(
     items: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a Value>)>,
 ) -> Option<String> {
@@ -339,12 +278,6 @@ pub fn derived_commit_message<'a>(
     })
 }
 
-/// Validate a raw `write` payload and return **every** blocking problem.
-///
-/// An empty result means the payload is structurally valid (the strict typed
-/// deserialize that follows should then succeed). A non-empty result should be
-/// rendered with [`render_validation_errors`] and returned to the caller
-/// without forwarding the call.
 pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
     let mut errors = Vec::new();
 
@@ -363,9 +296,6 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
         }
     };
 
-    // Absent and explicit-null are treated identically: the field the model is
-    // required to provide simply was not there. This is the precise message that
-    // replaces the opaque rmcp `-32602 missing field 'changes'`.
     let changes = match obj.get("changes") {
         None | Some(Value::Null) => {
             errors.push(ChangeValidationError {
@@ -404,16 +334,10 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
         return errors;
     }
 
-    // A null commit_msg is treated as absent (the lenient cairn-cmd struct may
-    // serialize a missing commit_msg as null).
     let commit_msg_present = obj
         .get("commit_msg")
         .map(|value| !value.is_null())
         .unwrap_or(false);
-    // A preview-shaped call writes nothing — it computes the change report and
-    // returns it (an explicit `preview:true`, or a bare `mode:"rename"` which
-    // defaults to the preview path). The `commit_msg` is carried by the later
-    // `mode:"apply"` call that lands the edits, so a preview never needs one.
     let preview_shaped = match obj.get("preview").and_then(|value| value.as_bool()) {
         Some(explicit) => explicit,
         None => array
@@ -439,7 +363,6 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
             }
         };
 
-        // --- target ---
         let target_str = match item_obj.get("target") {
             None | Some(Value::Null) => {
                 errors.push(ChangeValidationError {
@@ -482,7 +405,6 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
             });
         }
 
-        // --- mode ---
         let mode = match item_obj.get("mode") {
             None | Some(Value::Null) => {
                 errors.push(ChangeValidationError {
@@ -593,7 +515,6 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
             }
         }
 
-        // --- target classification + commit_msg tracking ---
         if let Some(target) = target_str {
             match classify_target(target) {
                 TargetKind::Invalid => {
@@ -608,10 +529,6 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
                     });
                 }
                 TargetKind::File => {
-                    // Structural validation only checks that *some* commit_msg is
-                    // present for file targets; the mutation handler owns the
-                    // commit/restore decision (it needs filesystem access this
-                    // crate does not have).
                     if !commit_msg_present && first_file_without_commit.is_none() {
                         first_file_without_commit = Some(index);
                     }
@@ -655,9 +572,6 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
         }
     }
 
-    // commit_msg is surfaced in the same pass as structural errors, keyed to the
-    // first file target that lacks it — unless the call is preview-shaped, in
-    // which case nothing is written and the message rides the later apply.
     if !preview_shaped {
         if let Some(index) = first_file_without_commit {
             errors.push(ChangeValidationError {
@@ -671,7 +585,6 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
     errors
 }
 
-/// Render a non-empty error list into one human-readable, multi-error message.
 pub fn render_validation_errors(errors: &[ChangeValidationError]) -> String {
     if errors.is_empty() {
         return String::new();
@@ -713,7 +626,6 @@ mod tests {
         assert_eq!(adjusted[0].0, 1, "keyed to the first file item");
         assert!(validate_change_value(&call).is_empty());
 
-        // An explicit message wins.
         let mut explicit =
             json!({"changes": [{"target": "file:a", "mode": "delete"}], "commit_msg": "mine"});
         assert!(normalize_change_value(&mut explicit).is_empty());
@@ -802,8 +714,6 @@ mod tests {
 
     #[test]
     fn bare_rename_needs_no_commit_msg() {
-        // A bare mode=rename defaults to the preview path (it writes nothing), so
-        // it is exempt even without an explicit preview flag.
         let errors = validate_change_value(&json!({
             "changes": [{ "target": "file:src/lib.rs", "mode": "rename", "payload": { "old_name": "a", "new_name": "b" } }]
         }));

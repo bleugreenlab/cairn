@@ -1,13 +1,3 @@
-//! Cryptographic checks for a Mac Secure Enclave key's signature pair.
-//! Success is not authority: the caller must atomically recheck enrolment,
-//! scope and expiry and consume the single-use ceremony with the effect's
-//! claim. There is no counter; that consumption is the replay defence.
-//!
-//! A verified pair shows possession of the enrolled key and a fresh signature
-//! over the issued challenge. It does not show that the private keys live in
-//! the Enclave or that `.userPresence` gates them: that is the enrolment
-//! contract, accepted on trust on first use.
-
 use cairn_common::mac_key::{self, Signatures, MLDSA65_PUBLIC_KEY_LEN, P256_SIGNATURE_MAX_LEN};
 use cairn_common::pq::sig::{self, SigAlg};
 use cairn_common::security_key::PublicKey;
@@ -22,16 +12,12 @@ pub enum Rejected {
     MlDsa65,
 }
 
-/// The enrolled public halves of one Mac key.
 pub struct EnrolledMacKey<'a> {
     pub key_id: &'a str,
     pub p256: &'a PublicKey,
     pub mldsa65: &'a [u8],
 }
 
-/// Verify both halves over the assertion message for `ceremony_id` and the
-/// runner-issued `expected_hash`. `presented_key_id` is what the desktop
-/// claims it signed with; it must be the enrolled key's.
 pub fn verify(
     key: &EnrolledMacKey<'_>,
     presented_key_id: &str,
@@ -71,8 +57,6 @@ fn verify_mldsa65(key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Re
     sig::verify(SigAlg::MlDsa65, key, message, signature).map_err(|_| Rejected::MlDsa65)
 }
 
-/// Whether `p256` is a point on the curve, checked once at enrolment so a
-/// key that could never verify is never stored.
 pub fn valid_p256(p256: &PublicKey) -> bool {
     let PublicKey::Es256 { x, y } = p256 else {
         return false;
@@ -89,8 +73,6 @@ mod tests {
     use super::*;
     use cairn_common::mac_key::p256_from_x963;
 
-    /// One real signing by CryptoKit's `SecureEnclave.P256.Signing` and
-    /// `SecureEnclave.MLDSA65` keys, produced by `scripts/mac-key-spike.swift`.
     fn fixture() -> serde_json::Value {
         serde_json::from_str(include_str!("mac_key_cryptokit_fixture.json")).unwrap()
     }
@@ -99,9 +81,6 @@ mod tests {
         hex::decode(value.as_str().unwrap()).unwrap()
     }
 
-    /// CryptoKit's ML-DSA-65 signature is pure ML-DSA with the empty context
-    /// (not HashML-DSA, not a context string), so aws-lc-rs verifies it, and
-    /// its message is exactly the documented assertion layout.
     #[test]
     fn a_cryptokit_secure_enclave_signing_verifies_here() {
         let f = fixture();
@@ -126,7 +105,6 @@ mod tests {
         };
         verify(&key, key_id, ceremony, &hash, &signatures).unwrap();
 
-        // Every half is required, bound to the hash, ceremony and key.
         let mut forged = signatures.clone();
         forged.p256[10] ^= 1;
         assert_eq!(
@@ -177,7 +155,6 @@ mod tests {
             ),
             Err(Rejected::Key)
         );
-        // The right signatures under another enrolled key are refused.
         let other = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
         let point = other.verifying_key().to_encoded_point(false);
         let other = p256_from_x963(point.as_bytes()).unwrap();

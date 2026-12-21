@@ -1,28 +1,13 @@
-//! Which kernel process a pid names, and signalling only that one.
-//!
-//! A pid is reused once its process is reaped, so a recorded pid on its own
-//! proves nothing about the process it names now. A process's start time is
-//! fixed by the kernel at creation and never repeats for a reused pid, so the
-//! pair is an identity. Every place Cairn signals a process it did not just
-//! spawn checks that pair immediately before the signal, and treats a changed
-//! start time as "the process I meant is gone", never as a target.
-
-/// The kernel's start time for `pid`, including an exited, unreaped child.
-/// A token identifies a lifetime, not liveness; use [`process_presence`] when
-/// deciding whether a recorded process is still present.
 pub fn process_start_token(pid: u32) -> Option<String> {
     cairn_procmem::platform::read_start_token(pid)
 }
 
-/// Whether start tokens are available from this platform's kernel.
 pub const START_TOKENS_SUPPORTED: bool = cairn_procmem::platform::MEMORY_SUPPORTED;
 
-/// Whether `pid` names a live process, of any identity.
 #[cfg(unix)]
 pub fn process_is_alive(pid: u32) -> bool {
-    // Signal 0 runs the existence and permission checks without delivering
-    // anything. `EPERM` means the process exists under another user, which is
-    // still alive for this question.
+    // WHY: signal 0 runs the existence and permission checks without delivering anything; EPERM
+    // means a process of another user, still alive.
     let probed = unsafe { libc::kill(pid as libc::pid_t, 0) };
     probed == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
 }
@@ -36,10 +21,10 @@ pub fn process_is_alive(pid: u32) -> bool {
 
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
-        // A process this user may not query still exists.
+        // WHY: a process this user may not query still exists.
         return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
     }
-    // An exited process stays openable while anyone holds a handle to it.
+    // WHY: an exited process stays openable while anyone holds a handle to it.
     let mut code = 0;
     let alive =
         unsafe { GetExitCodeProcess(handle, &mut code) } != 0 && code == STILL_ACTIVE as u32;
@@ -47,23 +32,15 @@ pub fn process_is_alive(pid: u32) -> bool {
     alive
 }
 
-/// What a recorded (pid, start token) pair names right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessPresence {
-    /// The recorded process is still running.
     Present,
-    /// No process has this pid.
     Gone,
-    /// A different process has this pid now. The recorded one is gone, and this
-    /// one must never be signalled on the record's behalf.
     Reused,
-    /// Something has this pid, and this platform cannot say whether it is the
-    /// recorded process.
     Unverifiable,
 }
 
 impl ProcessPresence {
-    /// Whether the recorded process is certainly no longer running.
     pub fn is_gone(self) -> bool {
         matches!(self, Self::Gone | Self::Reused)
     }
@@ -72,9 +49,8 @@ impl ProcessPresence {
 pub fn process_presence(pid: u32, expected_start_token: &str) -> ProcessPresence {
     #[cfg(any(target_os = "macos", windows))]
     {
-        // Capture identity survives exit for Darwin zombies and held Windows
-        // process objects. Only the live-state reader distinguishes those from
-        // running processes and preserves unreadable identity as uncertainty.
+        // WHY: capture identity survives exit for Darwin zombies and held Windows process objects;
+        // only the live-state reader tells them from running processes.
         presence_from_kernel_read(
             cairn_procmem::platform::read_kernel_state(pid),
             expected_start_token,
@@ -82,8 +58,8 @@ pub fn process_presence(pid: u32, expected_start_token: &str) -> ProcessPresence
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        // Linux can retain a zombie thread-group leader while other threads
-        // still hold resources, so presence keeps its token-based contract.
+        // WHY: Linux can retain a zombie thread-group leader while other threads still hold
+        // resources.
         match process_start_token(pid) {
             Some(actual) if actual == expected_start_token => ProcessPresence::Present,
             Some(_) => ProcessPresence::Reused,
@@ -111,33 +87,14 @@ fn presence_from_kernel_read(
     }
 }
 
-/// What [`signal_verified`] did.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalOutcome {
-    /// The process was verified and signalled.
-    Delivered {
-        /// The whole process group was signalled, not only the pid.
-        group: bool,
-    },
-    /// The recorded process no longer exists; nothing was signalled.
+    Delivered { group: bool },
     Gone,
-    /// The pid names another process now; nothing was signalled.
     Reused,
 }
 
-/// Signal the process recorded as (`pid`, `expected_start_token`), checking
-/// that identity immediately before the signal.
-///
-/// With `process_group_id`, the group is signalled too, but only while it is
-/// still the group the recorded process leads: a group id is a pid, and a group
-/// whose leader has gone can be reused just as a pid can. A process that moved
-/// itself out of that group is still reached through its own pid.
-///
-/// Once the group signal is delivered, the leader is one of the processes it
-/// reached: a fatal signal can end it and let its parent reap it before the
-/// leader's own signal, which then finds no such pid. That is still this
-/// call's delivery, never [`SignalOutcome::Gone`].
 #[cfg(unix)]
 pub fn signal_verified(
     pid: u32,
@@ -185,14 +142,12 @@ pub fn signal_verified(
     })
 }
 
-/// Whether the group may still contain a live process. Uncertainty counts as alive.
-/// Linux retains its signal-probe contract, including zombie thread-group leaders.
 #[cfg(unix)]
 pub fn process_group_is_alive(process_group_id: u32) -> bool {
     #[cfg(target_os = "macos")]
     {
-        // Darwin returns EPERM, not ESRCH, for a zombie-only group. EPERM can
-        // also mean a live member we may not signal, so inspect members instead.
+        // WHY: Darwin returns EPERM, not ESRCH, for a zombie-only group, and EPERM can also mean a
+        // live member we may not signal.
         if unsafe { libc::kill(-(process_group_id as libc::pid_t), 0) } != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         {
@@ -215,8 +170,6 @@ fn group_may_be_live_in_census(
     complete: bool,
     census: &cairn_procmem::Census,
 ) -> bool {
-    // An unreadable PID could belong to this group; absence from rows proves
-    // nothing unless every enumerated identity could be read.
     !complete
         || census.enumeration_incomplete
         || !census.unreadable.is_empty()
@@ -226,32 +179,18 @@ fn group_may_be_live_in_census(
             .any(|row| row.process.process_group_id == process_group_id)
 }
 
-/// What the kernel says a process's threads are doing: what a pid's presence
-/// cannot say about a process that has gone silent, or that will not finish
-/// exiting.
-///
-/// A signalled process is gone only once every one of its threads has left the
-/// kernel. A thread in uninterruptible sleep (`D`, almost always waiting on
-/// storage) leaves when that wait returns and not before, SIGKILL included.
-/// Until then the leader can read as a zombie that `waitpid` does not report,
-/// and the group's open files, its locks among them, stay open. Telling that
-/// apart from a zombie nobody reaped is what this is for.
+// WHY: a thread in uninterruptible sleep leaves the kernel only when its wait returns, SIGKILL
+// included; until then the leader can read as an unreported zombie while the group's files and
+// locks stay open.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KernelThreadStates {
-    /// The thread-group leader's state letter (`R`, `S`, `D`, `Z`, ...).
     pub leader: Option<char>,
-    /// Every thread the kernel still lists, the leader included.
     pub threads: usize,
-    /// The threads in uninterruptible sleep, each with the kernel function it
-    /// is waiting in where the kernel will say.
     pub uninterruptible: Vec<(u32, Option<String>)>,
 }
 
 impl KernelThreadStates {
-    /// Whether any thread is in uninterruptible sleep: the process is in the
-    /// kernel's hands, and nothing sent to it, SIGKILL included, acts until
-    /// that wait returns.
     pub fn waiting_in_kernel(&self) -> bool {
         !self.uninterruptible.is_empty()
     }
@@ -298,8 +237,6 @@ impl std::fmt::Display for KernelThreadStates {
     }
 }
 
-/// The state of every thread of `pid`, or `None` when the kernel no longer
-/// lists it or this platform cannot say.
 #[cfg(target_os = "linux")]
 pub fn kernel_thread_states(pid: u32) -> Option<KernelThreadStates> {
     let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
@@ -324,7 +261,7 @@ pub fn kernel_thread_states(pid: u32) -> Option<KernelThreadStates> {
             states.leader = Some(state);
         }
         if state == 'D' {
-            // `0` is the kernel declining to name the function.
+            // WHY: `0` is the kernel declining to name the function.
             let wchan = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/wchan"))
                 .ok()
                 .map(|wchan| wchan.trim().to_owned())
@@ -341,8 +278,8 @@ pub fn kernel_thread_states(_pid: u32) -> Option<KernelThreadStates> {
     None
 }
 
-/// The state letter of a `/proc/.../stat` line: the first field after the
-/// comm's final `)`.
+// WHY: comm may hold spaces and parentheses, so the state letter is the first field after its final
+// `)`.
 #[cfg(target_os = "linux")]
 fn thread_state(stat: &str) -> Option<char> {
     stat.rsplit_once(')')?
@@ -353,16 +290,8 @@ fn thread_state(stat: &str) -> Option<char> {
         .next()
 }
 
-/// How long, in total since boot, every non-idle task on this host was stalled
-/// on I/O at once: the `full` line of `/proc/pressure/io`, whose `total` the
-/// kernel keeps in microseconds. `None` where the kernel keeps no pressure
-/// accounting (built without PSI, or booted with it off) or the platform has
-/// none.
-///
-/// `full` rather than `some` because only `full` is time in which nothing on
-/// the host could have run: a process that was runnable during a `some` stall
-/// was runnable, and a host where something always waits on its disk would
-/// otherwise read as permanently stalled.
+// WHY: `full`, not `some`: only `full` is time nothing on the host could run, and under `some` a
+// host where something always waits on disk reads as permanently stalled.
 #[cfg(target_os = "linux")]
 pub fn host_io_full_stall() -> Option<std::time::Duration> {
     io_full_stall_total(&std::fs::read_to_string("/proc/pressure/io").ok()?)
@@ -385,9 +314,6 @@ fn io_full_stall_total(pressure: &str) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_micros(micros))
 }
 
-/// An identifier the kernel mints once per boot, or `None` where this platform
-/// cannot say. Two different values prove a restart in between, and so that
-/// no process running before it still runs.
 #[cfg(target_os = "linux")]
 pub fn boot_id() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -423,8 +349,6 @@ pub fn boot_id() -> Option<String> {
     None
 }
 
-/// A process identified by its pid and kernel start time, kept as evidence
-/// about the process group it was seen in.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessAnchor {
@@ -432,8 +356,6 @@ pub struct ProcessAnchor {
     pub start_token: String,
 }
 
-/// Every live process now in `process_group_id`. Zombies are left out: they
-/// hold nothing, cannot be signalled into exiting, and leave once reaped.
 #[cfg(target_os = "linux")]
 pub fn process_group_members(process_group_id: u32) -> Result<Vec<ProcessAnchor>, String> {
     let entries =
@@ -455,8 +377,7 @@ pub fn process_group_members(process_group_id: u32) -> Result<Vec<ProcessAnchor>
         .collect())
 }
 
-/// `proc_listpids` selector for "members of process group N", from the macOS
-/// SDK's `sys/proc_info.h`. The `libc` crate does not export it.
+// WHY: selector from the macOS SDK's sys/proc_info.h; the libc crate does not export it.
 #[cfg(target_os = "macos")]
 const PROC_PGRP_ONLY: u32 = 2;
 
@@ -471,7 +392,6 @@ pub fn process_group_members(process_group_id: u32) -> Result<Vec<ProcessAnchor>
             std::io::Error::last_os_error()
         ));
     }
-    // Room for members that join between the size query and the listing.
     let mut pids = vec![0 as libc::c_int; needed as usize / pid_size + 64];
     let filled = unsafe {
         libc::proc_listpids(
@@ -517,27 +437,9 @@ pub fn process_group_members(_process_group_id: u32) -> Result<Vec<ProcessAnchor
     Err("process group membership cannot be read on this platform".into())
 }
 
-/// Signal a process group whose leader is gone, but only while one of
-/// `anchors`, processes seen in that group while its leader was verified
-/// alive, is verified to still be in it. Returns the anchor that justified the
-/// signal, or `None` when no anchor remains in the group and nothing was sent.
-///
-/// Without a live leader a group id fences nothing on its own: once the group
-/// empties, the number can be handed out again. But the kernel never hands out
-/// a pid that is still in use as a group id, so a group a recorded member has
-/// stayed in has existed continuously since that member was seen there, and is
-/// the group the leader led.
-///
-/// The fence is a check, not a handle, and the gap between the last check and
-/// the signal is not closed. If the anchor is the group's last member and exits
-/// inside it, the group ends and its number becomes free; signalling a
-/// stranger then needs the kernel to hand the number to a new group before the
-/// very next syscall. Both kernels allocate pids in sequence and skip numbers in
-/// use, so that is a wrap of the whole pid space (99,999 on macOS, `pid_max` on
-/// Linux) between two adjacent syscalls. The anchor's start token is therefore
-/// checked last, after its group, to keep the gap to exactly those two calls.
-/// Darwin offers no unprivileged process handle that would close it; on Linux
-/// a caller that can hold a pidfd should signal through that instead.
+// WHY: the kernel never hands out a pid still in use as a group id, so an anchor still in the group
+// proves it is the leader's. Darwin has no unprivileged process handle to close the gap before the
+// signal, so the anchor's start token is checked last to keep it to two syscalls.
 #[cfg(unix)]
 pub fn signal_anchored_group(
     process_group_id: u32,
@@ -548,9 +450,6 @@ pub fn signal_anchored_group(
         process_presence(anchor.pid, &anchor.start_token) == ProcessPresence::Present
             && unsafe { libc::getpgid(anchor.pid as libc::pid_t) }
                 == process_group_id as libc::pid_t
-            // Again, immediately before the signal: an anchor that exited
-            // between the first check and `getpgid` is caught here, so the
-            // pid `getpgid` answered for is the anchor's.
             && process_presence(anchor.pid, &anchor.start_token) == ProcessPresence::Present
     }) else {
         return Ok(None);
@@ -752,13 +651,9 @@ mod tests {
         }
     }
 
-    /// The group signal can kill the leader and its parent reap it before the
-    /// leader's own signal is sent. Whichever wins, the call delivered.
     #[test]
     fn a_leader_its_group_signal_killed_and_a_reaper_took_is_delivered_not_gone() {
         use std::os::unix::process::CommandExt;
-        // Each round is a fresh race between the reaper thread and the
-        // leader's own signal; neither ordering may read as gone.
         for _ in 0..32 {
             let mut child = std::process::Command::new("sleep")
                 .arg("60")
@@ -784,8 +679,7 @@ mod tests {
             io_full_stall_total(pressure),
             Some(std::time::Duration::from_secs(51))
         );
-        // A kernel that keeps only `some` (memory pressure on old kernels,
-        // for one) has no answer here, which is not a zero.
+        // WHY: a kernel that keeps only `some` has no answer here, which is not a zero.
         assert_eq!(
             io_full_stall_total("some avg10=0.00 avg60=0.00 avg300=0.00 total=12\n"),
             None
@@ -816,9 +710,6 @@ mod tests {
         assert!(!matches!(states.leader, None | Some('Z')), "{states:?}");
     }
 
-    /// The case a SIGKILLed executor that will not finish exiting has to be
-    /// told apart from: a child that has exited completely and that only a
-    /// missed `waitpid` keeps listed.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_exited_child_nobody_has_reaped_reads_as_a_zombie_with_nothing_left_waiting() {

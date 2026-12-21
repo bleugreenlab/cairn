@@ -45,8 +45,6 @@ fn identity() -> CandidateIdentity {
     }
 }
 
-/// A base carrying the config, a bound migration, the protocol ledger and a
-/// regenerable source.
 fn base(repo: &Repo) -> String {
     let protocol = format!("/// Version 157 adds main's.\n{CONSTANT}");
     repo.commit_files(&[
@@ -60,11 +58,8 @@ fn base(repo: &Repo) -> String {
     ])
 }
 
-/// A member's name and the files its branch writes (`None` deletes).
 type Member<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
 
-/// Screen `members` branched from `base`, and the scope the textual
-/// candidate was admitted under.
 fn screened(repo: &Repo, base: &str, members: &[Member<'_>]) -> (TextualCandidate, CandidateScope) {
     let heads: Vec<ScreenMember> = members
         .iter()
@@ -142,7 +137,6 @@ fn members_bind_consecutively_in_member_order_and_reseal_identically() {
     )
     .unwrap();
 
-    // Member order, not lexical order, decides the numbers.
     assert_eq!(names(&sealed.members[0]), ["0284_b"]);
     assert_eq!(names(&sealed.members[1]), ["0285_a", "Version 158"]);
     let tip = &sealed.candidate_sha;
@@ -158,7 +152,6 @@ fn members_bind_consecutively_in_member_order_and_reseal_identically() {
     assert!(repo
         .show(tip, PROTOCOL)
         .contains("/// Version 158 (cairn/2) a."));
-    // Each member's own commit carries its own allocation.
     assert_eq!(
         repo.show(
             &sealed.members[0].commit,

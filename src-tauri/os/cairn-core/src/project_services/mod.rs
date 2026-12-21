@@ -1,12 +1,3 @@
-//! Services: long-running processes supervised by the runner and reachable
-//! from pages only through the bridge's `service` verb. A project declares one
-//! in its repository (`cairn://p/<project>/services/<id>`); a thread writes
-//! one like a page (`cairn://p/<project>/<thread>/services/<name>`). The design
-//! is in `docs/services.md`.
-//!
-//! Named `project_services` because `cairn_core_base::services` is the dependency
-//! injection module.
-
 pub mod authority;
 pub(crate) mod host;
 pub mod launches;
@@ -28,11 +19,6 @@ pub mod thread_store;
 use crate::orchestrator::Orchestrator;
 use cairn_fleet::project_services::{log, ServiceOwner};
 
-/// Deliver a notice to a service's owning thread and wake it, once per
-/// `dedupe_key`: the one way a service reaches its thread's attention. Two
-/// things send one: the first failure of a schedule's streak, and a service
-/// whose services-only machine was lost under it. A project's service has no
-/// owning thread, so its notices are recorded in its log and status only.
 pub(crate) async fn notify_owner(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
@@ -81,8 +67,6 @@ pub(crate) async fn notify_owner(
         })
         .await
         .map_err(|error| format!("Failed to record the notice: {error}"))?;
-    // The notice is durable by now and the thread's next idle drain delivers
-    // it; a wake that cannot be issued this instant is not a lost notice.
     if let Some(job_id) = nudge {
         if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(
             orch,
@@ -95,7 +79,6 @@ pub(crate) async fn notify_owner(
     Ok(())
 }
 
-/// The runner's project-services state, held on the orchestrator.
 #[derive(Default)]
 pub struct ProjectServices {
     pub runs: cairn_fleet::project_services::runs::ServiceRuns,
@@ -110,9 +93,6 @@ impl std::fmt::Debug for ProjectServices {
     }
 }
 
-/// What confinement does and does not cover for a service process today.
-/// Shown in `/status` and repeated in `docs/services.md`; a service is never
-/// described as confined without it.
 pub const CONFINEMENT_NOTE: &str = "Confinement: the process runs under the executor's \
      confined sandbox with a write fence, and its only channel to Cairn is its own stdio pipe \
      (no listening endpoint). Not covered today: on Linux, filesystem reads are not enforced \
@@ -120,7 +100,6 @@ pub const CONFINEMENT_NOTE: &str = "Confinement: the process runs under the exec
      macOS, outbound unix sockets and XPC are not blocked (cairn/5493). The measured edges for \
      each machine are at cairn://executors.";
 
-/// The project id for a project key.
 pub async fn project_id_for_key(orch: &Orchestrator, key: &str) -> Result<String, String> {
     let key = cairn_uri::canonical_project(key);
     orch.db
@@ -134,7 +113,6 @@ pub async fn project_id_for_key(orch: &Orchestrator, key: &str) -> Result<String
         .ok_or_else(|| format!("No project found with key '{key}'"))
 }
 
-/// Record a refused tool call in the service's log.
 pub(crate) async fn note_refusal(
     orch: &Orchestrator,
     run: &cairn_fleet::project_services::runs::ServiceRun,
@@ -180,8 +158,6 @@ pub(crate) async fn note_refusal(
     }
 }
 
-/// Record a tool target a call invoked (an MCP tool or a skill script) in the
-/// service's log: every one the owner scope admits is a row naming it.
 pub(crate) async fn note_target(
     orch: &Orchestrator,
     run: &cairn_fleet::project_services::runs::ServiceRun,
@@ -262,8 +238,6 @@ mod tests {
     use super::*;
     use crate::models::Fence;
 
-    /// The fence a service run gets is fixed, and a job with no execution
-    /// snapshot must not fall through to "no fence configured".
     #[tokio::test]
     async fn a_service_run_is_always_fenced_deny() {
         let (orch, _config) =
@@ -279,8 +253,6 @@ mod tests {
             Some(Fence::Deny)
         );
 
-        // A service run the supervisor does not hold is refused at the gate,
-        // never served as an ordinary agent run; an ordinary run passes.
         let request = |run_id: &str| cairn_common::protocol::CallbackRequest {
             tool: "read_batch".into(),
             payload: serde_json::json!({"paths": ["cairn://help"]}),
@@ -309,7 +281,6 @@ mod tests {
             .await
             .is_none());
 
-        // And the run authenticates as the service's own Agent principal.
         let agent = cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, &run)
             .await
             .unwrap();

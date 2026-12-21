@@ -1,8 +1,3 @@
-//! Placement's model records in the orch's database: the requests
-//! (`inference_requests`), the pins (`model_pins`) and each pool's
-//! preferences (`model_pool_preferences`). The residents themselves are not
-//! stored: they are rebuilt from the act side's phases, which are.
-
 use std::collections::BTreeMap;
 
 use cairn_db::turso::params;
@@ -14,7 +9,6 @@ use super::settings::Ms;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_fleet::pools::PoolKey;
 
-/// How long an answered request is kept as demand history and on the page.
 pub const ANSWERED_KEPT_MS: Ms = 7 * 24 * 3_600_000;
 
 fn stored_state(state: &str, at: Option<Ms>, reason: Option<String>) -> RequestState {
@@ -39,13 +33,6 @@ fn state_columns(state: &RequestState) -> (&'static str, Option<Ms>, Option<Stri
     }
 }
 
-// Every answered request is kept a week as demand history, and every model
-// call makes one, so the table holds tens of thousands of rows. Each read below
-// seeks an index rather than walking them (the `store` tests pin each plan).
-// The pinned engine walks the whole table in rowid order for an `ORDER BY id`
-// it cannot pair with a selective index (`WHERE state = 'waiting' ORDER BY id`
-// scans), so the readers that want id order sort the few rows they get.
-
 const REQUEST_BY_ID: &str =
     "SELECT id, pool, deployment, model, requester, created_at, state, state_at, reason
        FROM inference_requests WHERE id = ?1";
@@ -55,8 +42,8 @@ const WAITING: &str =
 const RECENT_ANSWERED: &str =
     "SELECT id, pool, deployment, model, requester, created_at, state, state_at, reason
        FROM inference_requests WHERE state != 'waiting' ORDER BY id DESC LIMIT ?1";
-// `+state` keeps the engine on the requester index: the state index matches
-// nearly every row, and the engine picks it otherwise.
+// WHY: `+state` keeps the engine on the requester index: the state index
+// matches nearly every row, and the engine picks it otherwise.
 const NEWEST_OF: &str =
     "SELECT id, pool, deployment, model, requester, created_at, state, state_at, reason
        FROM inference_requests WHERE requester = ?1 ORDER BY id DESC LIMIT 1";
@@ -89,14 +76,12 @@ fn read_error(error: impl std::fmt::Display) -> String {
     format!("read inference_requests: {error}")
 }
 
-/// Request `id`, in whatever state it is.
 pub async fn load_request(db: &LocalDb, id: RequestId) -> Result<Option<Request>, String> {
     db.query_opt(REQUEST_BY_ID, params![id], request_from)
         .await
         .map_err(read_error)
 }
 
-/// Every waiting request, oldest first.
 pub async fn load_waiting(db: &LocalDb) -> Result<Vec<Request>, String> {
     let mut waiting = db
         .query_all(WAITING, (), request_from)
@@ -106,8 +91,6 @@ pub async fn load_waiting(db: &LocalDb) -> Result<Vec<Request>, String> {
     Ok(waiting)
 }
 
-/// The newest answered requests (ready, failed or cancelled), at most
-/// `limit`, oldest first.
 pub async fn recent_answered(db: &LocalDb, limit: usize) -> Result<Vec<Request>, String> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut answered = db
@@ -118,8 +101,6 @@ pub async fn recent_answered(db: &LocalDb, limit: usize) -> Result<Vec<Request>,
     Ok(answered)
 }
 
-/// The newest request `requester` made; with `live`, the newest still waiting
-/// or answered ready.
 pub async fn newest_request_of(
     db: &LocalDb,
     requester: &str,
@@ -131,7 +112,6 @@ pub async fn newest_request_of(
         .map_err(read_error)
 }
 
-/// When `requester` last asked for `deployment`, in any state.
 pub async fn last_asked_by(
     db: &LocalDb,
     requester: &str,
@@ -147,7 +127,6 @@ pub async fn last_asked_by(
     .map_err(read_error)
 }
 
-/// Whether anyone but `requester` asked for `deployment` at or after `since`.
 pub async fn others_asked_since(
     db: &LocalDb,
     deployment: &DeploymentId,
@@ -164,13 +143,6 @@ pub async fn others_asked_since(
     .map_err(read_error)
 }
 
-/// When each deployment last answered a request ready: the clock its idle
-/// window runs from, and its last use as the served API lists it. Only an
-/// answered request counts; a waiting one holds its resident instead. A
-/// deployment nothing asked for within [`ANSWERED_KEPT_MS`] has no entry.
-///
-/// Two index seeks per deployment ever asked for, stepping from one
-/// deployment to the next, rather than an aggregate over every answered row.
 pub async fn last_answered(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Ms>, String> {
     let mut last = BTreeMap::new();
     let mut after = String::new();
@@ -194,7 +166,6 @@ pub async fn last_answered(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Ms>, S
     Ok(last)
 }
 
-/// Every stored request, in id order. Unbounded: a test's view of the table.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn load_every_request(db: &LocalDb) -> Result<Vec<Request>, String> {
     db.query_all(
@@ -241,8 +212,6 @@ pub async fn insert_request(
     .map_err(|error| format!("write inference_requests: {error}"))
 }
 
-/// Record that `settled` requests stopped waiting. A request already answered
-/// (cancelled meanwhile) keeps its answer.
 pub async fn settle(db: &LocalDb, settled: &[(RequestId, RequestState)]) -> Result<(), String> {
     for (id, state) in settled {
         let (state, at, reason) = state_columns(state);
@@ -257,7 +226,6 @@ pub async fn settle(db: &LocalDb, settled: &[(RequestId, RequestState)]) -> Resu
     Ok(())
 }
 
-/// Cancel a waiting request.
 pub async fn cancel_request(
     db: &LocalDb,
     id: RequestId,
@@ -298,7 +266,6 @@ pub async fn prune_answered(db: &LocalDb, now: Ms) -> Result<(), String> {
     .map_err(|error| format!("prune inference_requests: {error}"))
 }
 
-/// A pin as stored: the model's real name beside the lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPin {
     pub model: String,
@@ -421,8 +388,6 @@ mod tests {
 
     const DECIDE: &str = "d-decide";
 
-    /// `count` requests answered ready, one model call each, in one statement:
-    /// the shape a week of decisions leaves behind.
     async fn seed_ready(db: &LocalDb, count: i64) {
         let rows: Vec<String> = (0..count)
             .map(|i| {
@@ -462,9 +427,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Every read seeks an index or the primary key; none walks the table.
-    /// The newest answered requests walk the rowid backwards and stop at the
-    /// limit.
     #[tokio::test]
     async fn every_read_seeks_an_index() {
         let db = migrated_test_db("models-requests-plans").await;
@@ -516,8 +478,6 @@ mod tests {
         assert_eq!(recent, "SCAN inference_requests", "{recent}");
     }
 
-    /// Over thousands of answered requests and a few waiting ones, each read
-    /// returns what a filter over the whole table would.
     #[tokio::test]
     async fn the_reads_answer_what_the_whole_table_says() {
         let db = migrated_test_db("models-requests-reads").await;

@@ -1,28 +1,3 @@
-//! The device-owner choke point: whether a device-owner check (Touch ID or the
-//! Mac password, reported by the desktop as a bare `verifiedAtMs` timestamp)
-//! may stand as local user verification in a scope right now.
-//!
-//! The runner cannot verify that check; nothing comes back from
-//! LocalAuthentication. Once this Mac has an enrolled Secure Enclave key
-//! (`mac_keys`), its signature is the runner-verifiable form of the same
-//! prompt, so the timestamp is refused for as long as that key is active,
-//! with exactly two named carve-outs:
-//!
-//! - [`CarveOut::FirstMacKeyEnrollment`]: enrolling the first Mac key in a
-//!   scope with no active Mac key and no active security key. With a
-//!   security key active, the enrollment must be that key's signature
-//!   instead. The enrollment is journaled as unvouched and announced.
-//! - [`CarveOut::ForcedRemovalRequest`]: requesting the forced removal of a
-//!   Mac key whose holder can no longer sign. It takes effect only after the
-//!   runner-held cooldown (`mac_keys::FORCED_REMOVAL_COOLDOWN_MS`) and is
-//!   announced; a signature cancels it.
-//!
-//! Nothing else admits a timestamp while a Mac key is active, including
-//! during a forced-removal cooldown. Signed paths (a Mac key or a security
-//! key) never consult this module, so they keep working during the
-//! cooldown. Every check first settles forced removals the runner's clock
-//! says are due, so a completed removal reopens the timestamp path on time.
-
 use cairn_common::identity::{AppearanceSnapshot, VerificationMethod};
 use cairn_db::storage::mac_keys::{self, ScopeSigners};
 use cairn_db::storage::security_keys::SecurityKeyScope;
@@ -30,19 +5,14 @@ use cairn_db::storage::{DbResult, LocalDb, TrackedConnection};
 
 use crate::orchestrator::Orchestrator;
 
-/// The only acts a device-owner timestamp may authorize while it would
-/// otherwise be refused, or that need a narrower rule than the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CarveOut {
     FirstMacKeyEnrollment,
     ForcedRemovalRequest,
 }
 
-/// Why a timestamp is refused while this Mac's key is active.
 pub const MAC_KEY_ACTIVE_REFUSAL: &str = "This Mac has an enrolled key, so Touch ID or the Mac password alone is not accepted; approve with this Mac's key or an enrolled security key";
 
-/// The desktop operator credential's scope on this installation: the one
-/// every key, ceremony and device-owner check of this runner belongs to.
 pub fn operator_scope(orch: &Orchestrator) -> Result<SecurityKeyScope, String> {
     SecurityKeyScope::new(
         orch.anon_device_manager.device_id(),
@@ -67,9 +37,6 @@ fn decide(signers: &ScopeSigners, carve_out: Option<CarveOut>) -> Result<(), Str
     }
 }
 
-/// Whether a device-owner timestamp may stand in `scope` at the runner's
-/// `now`, after settling due forced removals. See the module docs for the
-/// two carve-outs.
 pub async fn device_owner_admissible(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -82,8 +49,6 @@ pub async fn device_owner_admissible(
     decide(&signers, carve_out)
 }
 
-/// [`device_owner_admissible`] inside the caller's transaction, so the check
-/// and the effect it admits commit together.
 pub async fn device_owner_admissible_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -94,9 +59,6 @@ pub async fn device_owner_admissible_conn(
     Ok(decide(&signers, carve_out))
 }
 
-/// The choke point applied to an appearance an effect is about to rely on:
-/// a device-owner appearance must be admissible now; any other method passes
-/// through untouched (a key's signature was verified by its own ceremony).
 pub async fn admit_appearance(
     orch: &Orchestrator,
     appearance: &AppearanceSnapshot,

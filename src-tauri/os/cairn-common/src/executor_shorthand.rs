@@ -1,19 +1,7 @@
-//! A placement selector written as a string at the agent-facing ingress.
-//!
-//! Agents write `executor:"linux"` or `executor:"bginf-studio"` where a
-//! selector object is expected. This module reads such a string as the one
-//! `ExecutorSelector` object it
-//! means, or refuses it. It is a base module: it uses only the shared
-//! vocabulary, so the run grammar can call it without naming the executor wire,
-//! and only the object it produces is ever placed or persisted.
-
 use crate::wire_vocabulary::EXECUTOR_PLATFORMS;
 
-/// What a public executor name is, in one sentence, for every message that has
-/// to reject one.
 pub const EXECUTOR_NAME_RULE: &str = "an executor name is hostname-like: lowercase ASCII letters, digits, and hyphens, beginning and ending with a letter or digit";
 
-/// Whether two labels address the same machine.
 pub fn executor_names_match(left: &str, right: &str) -> bool {
     match (
         cairn_uri::normalize_executor_name(left),
@@ -24,27 +12,15 @@ pub fn executor_names_match(left: &str, right: &str) -> bool {
     }
 }
 
-/// Why a string placement selector was rewritten, in the words every
-/// `Adjusted:` line for one uses.
 pub const EXECUTOR_SHORTHAND_REASON: &str =
     "a string names one platform or one machine; the object is the selector it means";
 
-/// The public names placement answers to, as one fleet knew them at one
-/// moment: the runner's own executor, every attached machine and every
-/// enrolled one, attached or not.
-///
-/// Keyed by machine identity, because one machine may answer to more than one
-/// label (its enrolled name and the name it now advertises) while two machines
-/// that share a label are still two machines. Whether a named machine could
-/// take work right now is placement's question, never this one's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutorNameSnapshot {
     machines: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl ExecutorNameSnapshot {
-    /// A snapshot of `(identity, label)` pairs; a label repeated for one
-    /// identity is the same machine.
     pub fn new(machines: impl IntoIterator<Item = (String, String)>) -> Self {
         let mut snapshot = Self::default();
         for (identity, label) in machines {
@@ -56,7 +32,6 @@ impl ExecutorNameSnapshot {
         snapshot
     }
 
-    /// The public name of each distinct machine that answers to `wanted`.
     fn machines_named(&self, wanted: &str) -> Vec<String> {
         self.machines
             .values()
@@ -69,7 +44,6 @@ impl ExecutorNameSnapshot {
             .collect()
     }
 
-    /// Every public name in the snapshot, sorted and once each.
     fn names(&self) -> Vec<String> {
         self.machines
             .values()
@@ -81,31 +55,12 @@ impl ExecutorNameSnapshot {
     }
 }
 
-/// What a string placement selector is checked against.
 #[derive(Debug, Clone, Copy)]
 pub enum ShorthandScope<'a> {
-    /// No fleet is in reach: the MCP preflight and the views that compare two
-    /// spellings of one call. A platform token means that platform and any
-    /// other addressable string is read as a machine name, unconfirmed. This
-    /// view never places work; the host confirms it against its fleet and may
-    /// refuse it, but never reads the string as something else.
     Provisional,
-    /// The host's fleet, which decides what the string names.
     Fleet(&'a ExecutorNameSnapshot),
 }
 
-/// Read a raw `executor` value written as a string (`"linux"`,
-/// `"bginf-studio"`) as the selector object it means. `Ok(None)` leaves every
-/// other value (an object, `null`) for the surface's own typed parser;
-/// `Ok(Some)` carries the canonical object and the adjustment that reports it.
-///
-/// A string is accepted only when it names exactly one thing: a platform from
-/// [`EXECUTOR_PLATFORMS`] (case-insensitively, surrounding whitespace
-/// ignored) or one machine by its public name under [`executor_names_match`].
-/// A string that names both, or names several machines, is refused with the
-/// object forms that say which; so are blank, unaddressable and unknown ones.
-/// `location` names the value in the request (`executor`,
-/// `commands[0].executor`, `payload.executor`).
 pub fn normalize_executor_shorthand(
     location: &str,
     value: &serde_json::Value,
@@ -176,15 +131,12 @@ pub fn normalize_executor_shorthand(
 mod tests {
     use super::*;
 
-    /// A string selector is read as the one platform or one machine it names,
-    /// and refused whenever it names none or more than one.
     #[test]
     fn a_string_selector_names_one_platform_or_one_machine() {
         use serde_json::json;
         let fleet = ExecutorNameSnapshot::new([
             ("colocated".to_string(), "local".to_string()),
             ("id-studio".to_string(), "BGInf Studio".to_string()),
-            // Enrolled under one label, attached under another: one machine.
             ("id-studio".to_string(), "bginf-studio".to_string()),
             ("id-detached".to_string(), "fedora".to_string()),
             ("id-linux".to_string(), "Linux".to_string()),
@@ -227,8 +179,6 @@ mod tests {
                 .unwrap_err()
                 .contains("{name:\"linux\"}")
         );
-        // Two machines named for the platform: the name object would not pick
-        // one, so it is not offered.
         let crowded = ExecutorNameSnapshot::new([
             ("id-a".to_string(), "linux".to_string()),
             ("id-b".to_string(), "Linux".to_string()),
@@ -246,15 +196,12 @@ mod tests {
             "{crowded}"
         );
 
-        // Without a fleet the reading is provisional: a platform is that
-        // platform, any other addressable string a name the host confirms.
         let provisional = ShorthandScope::Provisional;
         assert_eq!(accept("linux", provisional).0, json!({"os": "linux"}));
         assert_eq!(accept("Nowhere", provisional).0, json!({"name": "nowhere"}));
         normalize_executor_shorthand("executor", &json!(""), provisional).unwrap_err();
         normalize_executor_shorthand("executor", &json!("***"), provisional).unwrap_err();
 
-        // Only a string is shorthand; every other value is the surface's own.
         for untouched in [
             json!({"name": "fedora"}),
             json!(null),

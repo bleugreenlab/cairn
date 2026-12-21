@@ -1,7 +1,3 @@
-//! Cryptographic checks for native CTAP2 evidence. Success is not authority:
-//! the caller must atomically recheck enrollment, scope, expiry, counter and
-//! projection and consume the single-use ceremony with the effect's claim.
-
 use cairn_common::security_key::{Assertion, Attachment, KeyAlgorithm, Protocol, PublicKey, RP_ID};
 use sha2::{Digest, Sha256};
 
@@ -25,8 +21,6 @@ pub enum Rejected {
     Counter,
 }
 
-/// Candidate checked outside a database transaction. Its counter is deliberately
-/// not committed here: concurrent completions must arbitrate in storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckedAssertion {
     counter: u32,
@@ -48,9 +42,6 @@ impl CheckedAssertion {
     }
 }
 
-/// Zero means the authenticator provides no counter. It never lowers a stored
-/// high-water mark. Increasing jumps are valid because internal credential
-/// filtering and other relying parties may also advance a shared counter.
 pub fn check_counter(stored: u32, presented: u32) -> Result<(), Rejected> {
     if presented != 0 && presented <= stored {
         return Err(Rejected::Counter);
@@ -58,8 +49,6 @@ pub fn check_counter(stored: u32, presented: u32) -> Result<(), Rejected> {
     Ok(())
 }
 
-/// `expected_hash` comes only from the runner's issued ceremony. There is no
-/// client-supplied hash or "verified" flag to trust, and no browser origin claim.
 pub fn verify(
     credential_id: &[u8],
     key: &PublicKey,
@@ -79,8 +68,8 @@ pub fn verify(
     if key.algorithm() != enrolled_algorithm {
         return Err(Rejected::Algorithm);
     }
-    // No attested data or extensions are requested for an assertion. Refuse
-    // their flags even if a truncated response happens to have 37 bytes.
+    // WHY: an assertion requests no attested credential data or extensions, so the AT
+    // (0x40) and ED (0x80) flags are refused even on an exactly 37-byte response.
     let data: &[u8; 37] = assertion
         .authenticator_data
         .as_slice()

@@ -1,23 +1,8 @@
-//! Shared startup-maintenance admission policy.
-//!
-//! Hosts keep their serving plane live and feed their own demand signals into
-//! this small state machine. Work is admitted only after both the boot grace and
-//! an uninterrupted quiet window, and only one operation may hold the gate.
-//!
-//! A host may also bound the deferral. Quiet is opportunistic: on a machine with
-//! constant demand it never arrives, so a gate without a bound can hold its work
-//! back for the process's whole lifetime. Once the bound has passed since boot,
-//! each operation is admitted as soon as no other operation holds the gate.
-
 use std::time::{Duration, Instant};
 
-/// Why the gate admitted an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
-    /// The boot grace and a sustained quiet window both passed.
     Quiet,
-    /// The maximum deferral passed without a quiet window; `since_boot` is how
-    /// long after boot the operation was admitted.
     Deadline { since_boot: Duration },
 }
 
@@ -32,9 +17,6 @@ pub struct StartupMaintenanceGate {
 }
 
 impl StartupMaintenanceGate {
-    /// `max_deferral`, measured from boot, bounds how long quiet may be waited
-    /// for. `None` waits for quiet indefinitely, which is only sound for work
-    /// that has an independent path to run on a machine that is never quiet.
     pub fn new(
         boot_grace: Duration,
         quiet_window: Duration,
@@ -59,10 +41,6 @@ impl StartupMaintenanceGate {
         }
     }
 
-    /// Observe current demand and return whether, and why, one maintenance
-    /// operation may start. Demand resets the sustained-quiet clock, including
-    /// while work is running; callers use the same demand signal to
-    /// cooperatively yield the active operation.
     pub fn poll(&mut self, quiet: bool) -> Option<Admission> {
         self.poll_at(Instant::now(), quiet)
     }
@@ -92,9 +70,6 @@ impl StartupMaintenanceGate {
         None
     }
 
-    /// Mark the current operation complete. Before the deadline, the next
-    /// operation requires a new sustained quiet window, preventing adjacent
-    /// expensive scans.
     pub fn complete(&mut self) {
         self.running = false;
         self.quiet_since = None;
@@ -159,7 +134,6 @@ mod tests {
                 since_boot: secs(600)
             })
         );
-        // The first unit still holds the gate.
         assert_eq!(gate.poll_at(start + secs(601), false), None);
         assert_eq!(gate.poll_at(start + secs(900), false), None);
         gate.complete();
@@ -186,7 +160,6 @@ mod tests {
         assert_eq!(gate.poll_at(start + secs(60), true), None);
         assert_eq!(gate.poll_at(start + secs(75), true), Some(Admission::Quiet));
         assert!(gate.is_running());
-        // Neither sustained quiet nor the deadline admits while a unit runs.
         for t in 76..2_000 {
             assert_eq!(gate.poll_at(start + secs(t), true), None, "t={t}");
         }

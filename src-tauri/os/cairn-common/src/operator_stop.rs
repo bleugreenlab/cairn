@@ -1,39 +1,14 @@
-//! A person's durable request that the local orchestrator stay stopped.
-//!
-//! The orchestrator is supervised as always-on from every direction: launchd's
-//! `RunAtLoad` + `KeepAlive`, a systemd unit wanted by `default.target`, a
-//! Windows Run value read at logon, and a desktop whose startup repair reinstalls
-//! any service that is not answering. Each of those reads "not running" as a
-//! fault to correct, so a stop that lives only in the service manager's
-//! transient state is undone by the next app launch or login, and the work it
-//! was meant to halt resumes silently.
-//!
-//! This marker is the one record that a person asked for the stop. It lives in
-//! the Cairn home beside the database it protects, is written BEFORE the service
-//! is unloaded (so a stop interrupted halfway still leaves what the operator
-//! asked for), and is removed only by an explicit start. Every path that can
-//! start the orchestrator consults it: `cairn-orch install` and `restart`
-//! refuse, the daemon re-applies the stop when something launches it anyway, the
-//! desktop's repair paths leave a stopped orchestrator alone and offer Start, and
-//! the `cairn` CLI names the stop instead of reporting a connection failure.
-
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The marker's file name inside the Cairn home.
 pub const MARKER_FILENAME: &str = "orch-stopped.json";
 
-/// How a person lifts the stop, named in every refusal.
 pub const HOW_TO_START: &str = "choose Start Cairn in the Cairn app, or run `cairn-orch start`";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorStop {
-    /// When the stop was requested, in Unix milliseconds. Zero when the marker
-    /// exists but its contents could not be read.
     pub at_unix_ms: u64,
-    /// The surface the person used, as a phrase that completes "stopped it
-    /// via ...", e.g. "the Cairn app's quit dialog".
     pub via: String,
 }
 
@@ -45,8 +20,6 @@ impl OperatorStop {
         }
     }
 
-    /// One sentence for a refusal: what state the orchestrator is in, who put
-    /// it there and when, and who can lift it.
     pub fn refusal(&self, now_unix_ms: u64) -> String {
         format!(
             "The Cairn orchestrator is stopped: a person stopped it {} via {}. Nothing starts it again until someone does so explicitly: {HOW_TO_START}.",
@@ -82,8 +55,6 @@ pub fn marker_path(data_dir: &Path) -> PathBuf {
     data_dir.join(MARKER_FILENAME)
 }
 
-/// Record the stop. Written to a sibling file and renamed into place, so a
-/// reader never sees a half-written marker.
 pub fn record(data_dir: &Path, stop: &OperatorStop) -> Result<(), String> {
     let path = marker_path(data_dir);
     let staging = data_dir.join(format!("{MARKER_FILENAME}.tmp"));
@@ -96,12 +67,6 @@ pub fn record(data_dir: &Path, stop: &OperatorStop) -> Result<(), String> {
     std::fs::rename(&staging, &path).map_err(|error| format!("record {}: {error}", path.display()))
 }
 
-/// The standing stop, if any.
-///
-/// Fails closed: a marker that exists but cannot be read or parsed still means
-/// a person asked for the stop, so it reads as stopped at an unrecorded time.
-/// Treating it as absent would let a corrupt write resurrect the orchestrator,
-/// which is the one outcome this marker exists to prevent.
 pub fn read(data_dir: &Path) -> Option<OperatorStop> {
     let path = marker_path(data_dir);
     match std::fs::read(&path) {
@@ -119,7 +84,6 @@ pub fn read(data_dir: &Path) -> Option<OperatorStop> {
     }
 }
 
-/// Lift the stop. Only an explicit start calls this.
 pub fn clear(data_dir: &Path) -> Result<(), String> {
     let path = marker_path(data_dir);
     match std::fs::remove_file(&path) {
@@ -141,7 +105,6 @@ mod tests {
         let stop = OperatorStop::now("the Cairn app's quit dialog");
         record(dir.path(), &stop).unwrap();
         assert_eq!(read(dir.path()), Some(stop.clone()));
-        // Reading never consumes it: every start path must see the same stop.
         assert_eq!(read(dir.path()), Some(stop));
 
         clear(dir.path()).unwrap();
@@ -149,7 +112,6 @@ mod tests {
         clear(dir.path()).expect("clearing an absent stop is a no-op");
     }
 
-    /// A corrupt marker must not resurrect the orchestrator.
     #[test]
     fn an_unreadable_marker_still_reads_as_stopped() {
         let dir = tempfile::tempdir().unwrap();

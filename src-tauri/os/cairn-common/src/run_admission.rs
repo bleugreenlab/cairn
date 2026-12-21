@@ -1,32 +1,11 @@
-//! A `run` call's or item's `admission`: what its caller states about work
-//! Cairn cannot see inside it (cairn/8888), read into one canonical shape
-//! before anything runs. Beside `commands` it is one statement for the whole
-//! batch; on an item it is that item's, and the run handler combines the two
-//! (`StatedAdmission::with_call`).
-//!
-//! The grammar follows tenets 1463 and 1464: a statement is refused only when
-//! it cannot be carried out (a key with no single meaning, a class or size that
-//! names nothing, a floor of zero), and every other mismatch is carried out
-//! and named in an `Adjusted:` line: an alias, a spelling of a class or a size,
-//! a statement that states nothing, a class at or below what the command
-//! already classifies as, and an admission on an item, or a batch, no machine
-//! runs.
-//!
-//! The canonical form a statement leaves with is
-//! `{class: "<wire name>", memory: <bytes>, exclusive: true}`, each key present
-//! only when it states something.
-
 use serde_json::{Map, Value};
 
 use crate::adjustment::{unique_nearest, Adjustment};
 
-/// The key a statement lives under, beside `commands` or on an item.
 pub const ADMISSION_KEY: &str = "admission";
 
-/// The keys an `admission` takes.
 pub const ADMISSION_KEYS: &[&str] = &["class", "memory", "exclusive"];
 
-/// Other names for the keys inside `admission`, each with one meaning.
 const INNER_ALIASES: &[(&str, &str)] = &[
     ("mem", "memory"),
     ("memoryBytes", "memory"),
@@ -35,10 +14,8 @@ const INNER_ALIASES: &[(&str, &str)] = &[
     ("kind", "class"),
 ];
 
-/// The wire names of the classes a caller may state: every command class
-/// but `other`, heaviest first. This module names no wire type, so it reads
-/// classes by name; the executor protocol's tests hold this list to
-/// `CellCommandClass::STATABLE`.
+// WHY: this module may not name the executor wire, so classes are read by name;
+// the executor protocol's tests hold this list to `CellCommandClass::STATABLE`.
 pub const STATABLE_CLASS_NAMES: [&str; 7] = [
     "releaseBuild",
     "cargoClippy",
@@ -49,18 +26,12 @@ pub const STATABLE_CLASS_NAMES: [&str; 7] = [
     "vitest",
 ];
 
-/// Item keys that mean `admission` itself.
 const ITEM_ALIASES: &[&str] = &["resources", "reservation"];
 
-/// The largest floor a statement may name: past any machine Cairn enrolls, so
-/// a larger figure is a unit mistake rather than a requirement.
 const MAX_MEMORY_BYTES: u64 = 1 << 40;
 
 const ACCEPTED_SIZES: &str = "integer bytes, or a size with a binary suffix such as \"16GiB\", \"16 GiB\" or \"512MiB\" (a decimal suffix such as \"16GB\" is read as a power of ten)";
 
-/// Move every key that means `admission`, or one of its keys, under
-/// `admission` in `map`, the call or one item. Runs before the map's own keys
-/// are judged, so an alias is never refused as an unknown key.
 pub fn gather_admission(
     map: &mut Map<String, Value>,
     prefix: &str,
@@ -120,7 +91,6 @@ pub fn gather_admission(
     }
 }
 
-/// Where a statement was made, which words its `Adjusted:` lines use.
 #[derive(Clone, Copy)]
 enum Scope {
     Item,
@@ -147,8 +117,6 @@ impl Scope {
     }
 }
 
-/// Read item `index`'s `admission` into its canonical shape, or take it away
-/// when it states nothing, naming each change.
 pub fn normalize_item_admission(
     item: &mut Map<String, Value>,
     index: usize,
@@ -166,10 +134,6 @@ pub fn normalize_item_admission(
     );
 }
 
-/// Read the call's own `admission`, the statement for its whole batch, into
-/// its canonical shape. It applies when any of `items` is placed on a machine,
-/// or when the call re-runs a recorded batch (`rerun`), whose items are judged
-/// once they are expanded.
 pub fn normalize_call_admission(
     call: &mut Map<String, Value>,
     items: &[Value],
@@ -210,7 +174,6 @@ fn normalize_admission(
         ));
         return;
     };
-    // Inner keys first, so an alias is mapped before its value is read.
     for key in admission.keys().cloned().collect::<Vec<_>>() {
         if ADMISSION_KEYS.contains(&key.as_str()) {
             continue;
@@ -300,9 +263,6 @@ fn normalize_admission(
         ));
         return;
     }
-    // Whether a stated class raises what the command classifies as is the
-    // run handler's to judge, since classifying a command is behaviour of the
-    // executor wire this module does not name.
     if let Some(class) = stated_class {
         canonical.insert("class".into(), Value::from(class));
     }
@@ -326,8 +286,6 @@ fn normalize_admission(
     map.insert(ADMISSION_KEY.into(), Value::Object(canonical));
 }
 
-/// Whether an item runs as a process on a machine: a shell `command`, inline
-/// `code` outside a REPL, or a skill script.
 fn is_process_item(item: &Map<String, Value>) -> bool {
     if item.contains_key("waitFor") || item.contains_key("repl") {
         return false;
@@ -360,7 +318,6 @@ pub fn is_scoped_tool_target(target: &str) -> bool {
     )
 }
 
-/// The wire name of the class `value` names, with the spelling it arrived in.
 fn parse_class(value: &Value) -> Result<(&'static str, String), String> {
     let accepted = || {
         STATABLE_CLASS_NAMES
@@ -405,8 +362,6 @@ fn parse_class(value: &Value) -> Result<(&'static str, String), String> {
     }
 }
 
-/// The bytes `value` names, and the echo an `Adjusted:` line carries when its
-/// spelling was not already integer bytes or a binary size.
 fn parse_memory(value: &Value) -> Result<(u64, Option<String>), String> {
     let (bytes, echo) = match value {
         Value::Number(number) => match number.as_u64() {
@@ -472,8 +427,6 @@ fn parse_size(text: &str) -> Result<(u64, Option<String>), String> {
         ));
     }
     let bytes = bytes as u64;
-    // `16GiB` and `512MiB` are the documented spellings; anything else is
-    // echoed in the figure it was read as.
     let canonical = !spaced && unit == canonical_unit && !number.contains('.');
     let echo = (decimal || !canonical).then(|| {
         format!(
@@ -518,8 +471,6 @@ mod tests {
         normalize_run_input(&call).expect_err("refused")
     }
 
-    /// The item every SDK's test sends reads into the statement the fixture
-    /// names.
     #[test]
     fn the_sdk_fixture_reads_into_its_canonical_statement() {
         let fixture: Value =
@@ -606,8 +557,6 @@ mod tests {
         );
     }
 
-    /// The two-item call every SDK's test sends reads into the call-level
-    /// statement the fixture names, with no line and its items untouched.
     #[test]
     fn a_call_level_admission_is_canonical_over_any_number_of_items() {
         let fixture: Value =
@@ -627,8 +576,6 @@ mod tests {
         assert!(lines.is_empty(), "{lines:?}");
     }
 
-    /// A call's statement and its items' own are separate statements the run
-    /// handler combines, so items that differ are never a conflict.
     #[test]
     fn a_call_level_and_differing_item_level_admissions_are_both_kept() {
         let (value, lines) = normalized(json!({
@@ -704,7 +651,6 @@ mod tests {
                 "{lines:?}"
             );
         }
-        // A re-run's recorded items are judged once they are expanded.
         let rerun = json!({"from": "cairn:~/batches/5", "admission": {"memory": "8GiB"}});
         let (value, lines) = normalized(rerun);
         assert_eq!(value["admission"], json!({"memory": 8 * GIB}));
@@ -758,8 +704,6 @@ mod tests {
             assert!(value["commands"][0].get("admission").is_none(), "{value}");
             assert!(lines[0].contains("stated nothing"), "{lines:?}");
         }
-        // A class is carried by name; whether it raises the command's own is
-        // the run handler's to judge.
         let (value, _) = normalized(json!({"commands": [{
             "command": "cargo check", "admission": {"class": "cargoTest"}
         }]}));

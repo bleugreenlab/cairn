@@ -1,14 +1,9 @@
-//! Wire grammar common to JavaScript calls of read and run.
-
 use serde_json::Value;
 
 use crate::protocol::CALLBACK_ORIGIN_KEY;
 
 pub const MAX_SOURCE_BYTES: usize = 128 * 1024;
 
-/// Classify the JavaScript form before ordinary read/run normalization can move
-/// or drop options. The tool summary and stamped callback origin are metadata,
-/// not script inputs. Ordinary forms keep their own grammar.
 pub fn source(input: &Value) -> Result<Option<&str>, &'static str> {
     let Some(call) = input.as_object() else {
         return Ok(None);
@@ -32,8 +27,6 @@ pub fn source(input: &Value) -> Result<Option<&str>, &'static str> {
     Ok(Some(source))
 }
 
-/// A cell can fail after producing output or admitting a child effect. Keep its
-/// failure distinct from a refused invocation and from ordinary batch statuses.
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct CellEnvelope {
     pub text: String,

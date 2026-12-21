@@ -1,8 +1,3 @@
-//! Public wire contract for an attached, runner-owned development instance launch.
-//!
-//! Lease authority stays inside the runner. In particular, none of these types
-//! contain a `ResidencyFence` or permit clients to issue lease operations.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -15,40 +10,21 @@ use crate::executor_protocol::{
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DevInstanceLaunchRequest {
-    /// Stable identity of a project registered with the runner.
     pub project_id: String,
-    /// Runner-resolvable logical branch, node URI, or immutable commit selector.
-    /// When absent, the runner must prove a managed-workspace coordinate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
-    /// Absolute path of the checkout the caller launched from. An implicit
-    /// launch names "the commit this checkout is on", and only the caller knows
-    /// which checkout that is — the runner cannot infer it from a connection.
-    /// The runner proves the path belongs to the project before reading its
-    /// refs, and falls back to the project's own checkout when it is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<String>,
-    /// Terminal process key that initiated this launch, when the client runs
-    /// inside a tracked terminal. This is relationship metadata, not authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_terminal_session_id: Option<String>,
     pub seed: String,
-    /// Environment overrides the caller names for this launch. The runner starts
-    /// the runtime with its own environment, not the caller's shell, so these
-    /// are the only caller variables that reach the instance. The runner
-    /// forwards them verbatim as runtime `--env KEY=VALUE` arguments; the
-    /// runtime applies them last and is the authority that refuses the
-    /// variables it owns for isolation (`scripts/dev-instance-env.ts`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }
 
 impl DevInstanceLaunchRequest {
-    /// Check that every override can cross to the runtime exactly as named: a
-    /// portable variable name (so `KEY=VALUE` splits back at the first `=`) and
-    /// no NUL byte, which no process argument can carry.
     pub fn validate_env(&self) -> Result<(), String> {
         for (name, value) in &self.env {
             let mut chars = name.chars();
@@ -139,11 +115,6 @@ pub enum DevInstanceLaunchEvent {
     },
 }
 
-/// Machine-readable launch failures at the public runner boundary.
-///
-/// Diagnostics remain human-readable context. Structured executor storage and
-/// admission evidence is retained in the variants where the lower protocol
-/// supplies it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "kind",
@@ -172,9 +143,6 @@ pub enum DevInstanceLaunchFailure {
     WorkingCopyCoordinateUnproven {
         diagnostic: String,
     },
-    /// The coordinate resolved, but the commit it names cannot host a dev
-    /// instance: it is absent from the project's object database, or its tree
-    /// does not carry the development runtime entrypoint.
     UnbuildableCoordinate {
         diagnostic: String,
     },
@@ -206,9 +174,6 @@ pub enum DevInstanceLaunchFailure {
     ConflictingLaunch {
         diagnostic: String,
     },
-    /// The instance home this launch names was created by another actor, and
-    /// an agent's launch never uses a home its own job did not create. Refused
-    /// before any lease, runner, database or file is touched.
     InstanceHomeRefused {
         diagnostic: String,
     },
@@ -235,8 +200,6 @@ pub enum DevInstanceLaunchFailure {
 }
 
 impl DevInstanceLaunchFailure {
-    /// Translate a lower-level lifetime failure without leaking lease authority.
-    /// Detailed cell outcomes take precedence over the coarse lifetime kind.
     pub fn from_residency_failure(
         kind: ResidencyFailureKind,
         diagnostic: String,

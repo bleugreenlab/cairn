@@ -1,27 +1,3 @@
-//! Enrolling a security key: three runner steps behind the trusted native
-//! transport, sharing one deadline.
-//!
-//! 1. [`prepare_enrollment`] requires the operator's fresh, direct device-owner
-//!    verification and issues a registration ceremony. Its deadline, issue
-//!    plus [`CEREMONY_LIFETIME_MS`], bounds the whole enrollment.
-//! 2. [`stage_registration`] takes the native makeCredential result, consumes
-//!    the registration ceremony, records the key as pending, and issues a
-//!    possession ceremony under the registration's original deadline, in one
-//!    transaction.
-//! 3. [`finish_enrollment`] verifies a user-present assertion by that key over
-//!    the possession challenge, then consumes the ceremony and activates the
-//!    key (journaled with the original device-owner attribution) in one
-//!    transaction.
-//!
-//! Every failure after a ceremony is named ends that ceremony and discards its
-//! pending key: an enrollment never activates on a failed, cancelled, expired
-//! or replayed step, and a failed step cannot be retried. The registration is
-//! the native adapter's parse and is trusted only as far as the desktop-only
-//! endpoint that carries it; the runner rechecks its structure, and possession
-//! is what proves the key. The attestation is captured, never verified.
-//!
-//! Errors name the failed check, never a credential id, key or challenge.
-
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::security_key::{
     Assertion, Attachment, AttestationFormat, PossessionChallenge, Protocol, PublicKey,
@@ -48,8 +24,6 @@ const POSSESSION_DOMAIN: &[u8] = b"cairn.security-key.enrollment.possession.v1\0
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnrollmentError {
-    /// The device-owner check was missing, stale, delegated or for another
-    /// credential.
     #[error("{0}")]
     Authorization(String),
     #[error("A security key label must be 1 to 64 printable characters")]
@@ -72,19 +46,12 @@ impl From<DbError> for EnrollmentError {
     }
 }
 
-/// A key the operator just enrolled, for the operator-visible notice: its
-/// summary and its enrollment's journal entry, both as the activating
-/// transaction left them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EnrolledKey {
     pub key: SecurityKeySummary,
     pub event: SecurityKeyEvent,
 }
 
-/// The trusted clock. Each transaction samples it inside, after admission,
-/// so time spent queued for the database counts against the deadline and
-/// the device-owner freshness. Tests inject one; production reads the system
-/// clock.
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 fn system_clock() -> Clock {
@@ -108,10 +75,6 @@ fn possession_hash(id: &CeremonyId, key: &SecurityKeyId) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// The registration rules the runner can check on the native parse: CTAP2
-/// over a cross-platform key, `packed` or `none` attestation, this relying
-/// party, the user present, and a public key that decodes as a point of its
-/// algorithm.
 fn checked_registration(
     registration: &Registration,
 ) -> Result<(CredentialMaterial, UnverifiedAttestation), EnrollmentError> {
@@ -164,7 +127,6 @@ fn checked_registration(
     Ok((material, attestation))
 }
 
-/// The ceremony, if it is still open for `purpose` and unexpired at `now`.
 async fn open_ceremony(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -184,9 +146,6 @@ async fn open_ceremony(
     }
 }
 
-/// Issue the registration ceremony after a fresh, direct device-owner check.
-/// Issuing supersedes any open ceremony in the scope, so a pending key of an
-/// earlier, unfinished enrollment can no longer activate and is discarded.
 pub async fn prepare_enrollment(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -223,8 +182,6 @@ async fn prepare_at(
         principal.clone(),
         appearance.clone(),
     );
-    // Issue time, and so the one deadline, is read after admission, and the
-    // device-owner check must still be fresh at that instant.
     let expires_at_ms = db
         .exclusive(move |conn| {
             let now = clock();
@@ -278,9 +235,6 @@ async fn prepare_at(
     })
 }
 
-/// The attribution an enrollment ceremony carries, rechecked against the
-/// instant the registration was issued: the operator's device-owner
-/// verification must have been fresh then, which the shared deadline bounds.
 fn original_authorization(
     scope: &SecurityKeyScope,
     principal: &PrincipalRef,
@@ -291,8 +245,6 @@ fn original_authorization(
         .map_err(EnrollmentError::Authorization)
 }
 
-/// Record the native registration as a pending key and issue its possession
-/// ceremony. Any failure ends the registration ceremony.
 pub async fn stage_registration(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -311,8 +263,6 @@ async fn stage_at(
 ) -> Result<PossessionChallenge, EnrollmentError> {
     let staged = stage_inner(db, scope, id, registration, clock.clone()).await;
     if staged.is_err() {
-        // The transaction rolled back, so the ceremony is still open unless
-        // it was never open; end it so the step cannot be retried.
         let _ = ceremonies::burn(db, scope, id, Burn::Failed, clock()).await;
     }
     staged
@@ -419,7 +369,6 @@ async fn stage_inner(
                         },
                         client_data_hash,
                         created_at_ms: now,
-                        // The original deadline: possession never extends it.
                         expires_at_ms: consumed.expires_at_ms,
                     },
                 )
@@ -436,8 +385,6 @@ async fn stage_inner(
     })
 }
 
-/// Verify possession and activate the key. Any failure ends the possession
-/// ceremony and discards the pending key.
 pub async fn finish_enrollment(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -465,7 +412,6 @@ async fn finish_at(
     finished
 }
 
-/// The pending key an open possession ceremony names.
 async fn pending_key_of(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -505,8 +451,6 @@ async fn finish_inner(
         return Err(EnrollmentError::Ceremony);
     };
     let key_id = SecurityKeyId::parse(key_id).ok_or(EnrollmentError::Ceremony)?;
-    // Possession inherits the registration's deadline, which was issue plus
-    // the full lifetime; the device-owner check must have been fresh then.
     original_authorization(
         scope,
         principal,
@@ -600,8 +544,6 @@ async fn finish_inner(
     .map_err(EnrollmentError::from)
 }
 
-/// End an enrollment at either step without its effect, discarding a pending
-/// key. False when the ceremony was not an open enrollment step in the scope.
 pub async fn cancel_enrollment(
     db: &LocalDb,
     scope: &SecurityKeyScope,

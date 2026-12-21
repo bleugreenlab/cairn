@@ -1,10 +1,7 @@
-//! Entity and session identifier minting.
-
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// A backend conversation/session id. Always a bare v4 UUID (`claude --session-id`
-/// validates it as a UUID).
+// WHY: claude --session-id rejects any id that is not a bare UUID.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BareSessionId(String);
 
@@ -34,17 +31,14 @@ impl From<BareSessionId> for String {
     }
 }
 
-/// Mint a bare v4 UUID entity id.
 pub fn mint_local() -> String {
     Uuid::new_v4().to_string()
 }
 
-/// Mint a bare session id.
 pub fn mint_session_id() -> BareSessionId {
     BareSessionId(Uuid::new_v4().to_string())
 }
 
-/// Mint a child entity id as a bare v4 UUID.
 pub fn mint_child(_parent_id: &str) -> String {
     Uuid::new_v4().to_string()
 }

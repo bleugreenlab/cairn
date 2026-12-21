@@ -1,9 +1,8 @@
-//! Protected native-to-runner security-key data. These carriers must never be
-//! returned to a webview, included in generic resources, or logged as JSON.
-
 use serde::{Deserialize, Serialize};
 
-/// The application's relying party, independent of the isolated hardware gate.
+// WHY: these carriers must never reach a webview or a generic resource, or be
+// logged as JSON.
+
 pub const RP_ID: &str = "approvals.cairn.computer";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,7 +12,6 @@ pub enum KeyAlgorithm {
     Ed25519,
 }
 
-/// Public coordinates extracted from a validated COSE enrollment key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "algorithm", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PublicKey {
@@ -38,8 +36,6 @@ impl std::fmt::Debug for PublicKey {
     }
 }
 
-/// Protocol provenance is asserted by the strict native HID adapter, not signed
-/// by the authenticator. The runner still rejects anything but CTAP2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
@@ -56,7 +52,6 @@ pub enum Attachment {
     Unknown,
 }
 
-/// Raw evidence, not verification. Length and flags are checked by the runner.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Assertion {
@@ -81,8 +76,6 @@ impl std::fmt::Debug for Assertion {
 pub struct InvalidPublicKey;
 
 impl PublicKey {
-    /// The canonical COSE_Key persisted after native enrollment. Only public
-    /// coordinates are encoded; no private-key parameter is admitted.
     pub fn to_cose(&self) -> Vec<u8> {
         use serde_cbor::Value;
         let integer = Value::Integer;
@@ -102,13 +95,9 @@ impl PublicKey {
                 fields.insert(integer(-2), Value::Bytes(x.to_vec()));
             }
         }
-        // This bounded map contains only integers and byte strings; its
-        // serializer has no fallible user-provided implementation.
         serde_cbor::to_vec(&Value::Map(fields)).expect("bounded public COSE key")
     }
 
-    /// Read only the canonical representation Cairn itself writes. The exact
-    /// re-encoding check also refuses duplicate map keys and trailing data.
     pub fn from_cose(bytes: &[u8]) -> Result<Self, InvalidPublicKey> {
         use serde_cbor::Value;
         if bytes.len() > 128 {
@@ -155,9 +144,6 @@ impl PublicKey {
     }
 }
 
-/// Runner to native: the makeCredential an enrollment issued. `exclude` holds
-/// raw credential ids of the scope's active keys; it never leaves the native
-/// transport.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationChallenge {
@@ -165,7 +151,6 @@ pub struct RegistrationChallenge {
     pub client_data_hash: [u8; 32],
     pub user_handle: [u8; 16],
     pub exclude: Vec<Vec<u8>>,
-    /// The one deadline for the whole enrollment, possession included.
     pub expires_at_ms: i64,
 }
 
@@ -179,7 +164,6 @@ impl std::fmt::Debug for RegistrationChallenge {
     }
 }
 
-/// The attestation statement format a registration carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttestationFormat {
     #[serde(rename = "none")]
@@ -192,10 +176,6 @@ pub enum AttestationFormat {
     Other,
 }
 
-/// Native to runner: a makeCredential result as the strict native transport
-/// parsed it. Evidence, not verification: the runner rechecks every field it
-/// can and establishes possession with a separate assertion before the key
-/// authorizes anything. The attestation is captured, never verified.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registration {
@@ -203,7 +183,6 @@ pub struct Registration {
     pub public_key: PublicKey,
     pub aaguid: [u8; 16],
     pub attestation_format: AttestationFormat,
-    /// SHA-256 over the length-prefixed certificate chain, when one came.
     pub attestation_chain_sha256: Option<[u8; 32]>,
     pub rp_id_hash: [u8; 32],
     pub user_present: bool,
@@ -224,15 +203,12 @@ impl std::fmt::Debug for Registration {
     }
 }
 
-/// Runner to native: the possession assertion an enrollment requires before
-/// its key becomes active. `credential_id` is the only allowed credential.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PossessionChallenge {
     pub ceremony_id: String,
     pub client_data_hash: [u8; 32],
     pub credential_id: Vec<u8>,
-    /// The registration's deadline, unchanged.
     pub expires_at_ms: i64,
 }
 
@@ -245,11 +221,6 @@ impl std::fmt::Debug for PossessionChallenge {
     }
 }
 
-/// Runner to native: the one user-present assertion a verified act needs.
-/// `client_data_hash` is the runner's hash of the act's domain-separated
-/// encoding; the native side signs it as given and never computes one.
-/// `allow_credentials` holds raw credential ids of the scope's active keys and
-/// never leaves the native transport.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActChallenge {
@@ -269,9 +240,6 @@ impl std::fmt::Debug for ActChallenge {
     }
 }
 
-/// Native to runner: the assertion answering an [`ActChallenge`], carried as
-/// a verified act's `securityKey` argument beside the act's own arguments.
-/// Evidence only; the runner verifies it against the hash it issued.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActAssertion {

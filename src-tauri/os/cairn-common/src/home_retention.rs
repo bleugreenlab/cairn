@@ -1,57 +1,9 @@
-//! Every directory Cairn writes under its home, and the retention rule that
-//! bounds it.
-//!
-//! Tenet cairn://p/cairn/tenets/1446: every directory Cairn writes under its
-//! home has a retention rule its writer enforces, and bytes the sweep measures
-//! that no rule can reclaim are filed by name. This registry is that contract
-//! for the filesystem, in the shape `TABLE_RETENTION` (cairn-db's
-//! `storage::retention`) gives it for tables: one line per top-level entry,
-//! naming the writer, the thread that owns it, and the rule. A writer with no
-//! rule yet is [`HomeRule::Undecided`] and names the issue that will give it
-//! one, so its absence is a recorded obligation rather than a silence.
-//!
-//! Three readers hold the registry to the code and the code to the registry:
-//!
-//! - the executor's categorized walk (`cairn-exec`'s storage accounting)
-//!   classifies every top-level entry it prices here, and names the ones at or
-//!   above [`UNRECLAIMABLE_THRESHOLD_BYTES`] that are unclaimed or undecided;
-//! - this module's tests pin that a production-shaped home is fully claimed and
-//!   that the registry is well formed (`home_retention::tests`, run by rust-tests);
-//! - a source scan (in the `source-scans` lane) refuses a literal joined onto a
-//!   home root whose first component is not registered here, so a new writer
-//!   cannot be born without a line.
-//!
-//! The registry describes the default layout, where the build root is the home.
-//! When a build root is configured apart, the home's own derived entries
-//! ([`FORMER_BUILD_ROOT_ENTRIES`]) are a former build root's, which no ladder
-//! rung reaches; the walk prices them as such and `cairn-exec`'s
-//! `build_root_retirement` retires them (cairn/6762).
-
 use std::path::{Path, PathBuf};
 
-/// How large an unclaimed or undecided entry must be before the walk names it
-/// as an unreclaimable holding. Small enough to catch a writer early, large
-/// enough that a stray lock file or a Finder `.DS_Store` never raises one.
 pub const UNRECLAIMABLE_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// How many unreclaimable holdings one walk reports by name. The true count
-/// travels beside the bounded list.
 pub const UNRECLAIMABLE_LIMIT: usize = 16;
 
-/// The home entries that are a former build root's when the build root is
-/// configured apart from the home: everything [`crate::executor_paths::ExecutorPaths`]
-/// derives from the build root, other than the scratch trees (which the home
-/// keeps for its own machine-authority cells), and the legacy `warm-caches/`.
-///
-/// The one inventory of a root's derived state: the storage walk prices these
-/// as a former root's, and `cairn-exec`'s `build_root_retirement` retires
-/// exactly these (plus a separate root's own cache home), so the two cannot
-/// disagree about what a former root holds.
-///
-/// `rebuilds/` is deliberately absent: under a build root it holds the release
-/// tree, which the next rebuild moves to the new root itself
-/// (`placeReleaseTree` in scripts/rebuild-lib.ts), and retiring it first would
-/// throw away its warm target.
 pub const FORMER_BUILD_ROOT_ENTRIES: &[&str] = &[
     crate::runtime::BUILD_SLOTS_DIR,
     crate::executor_paths::MANAGED_OBJECTS_DIR,
@@ -62,56 +14,48 @@ pub const FORMER_BUILD_ROOT_ENTRIES: &[&str] = &[
     WARM_CACHES_DIR,
 ];
 
-/// A cache directory an older executor wrote under its build root. Nothing
-/// writes it now; a former root's copy is retired with the rest.
 pub const WARM_CACHES_DIR: &str = "warm-caches";
 
 pub const EXECUTION_OUTPUTS_DIR: &str = "execution-outputs";
 pub const LEGACY_TERMINAL_OUTPUT_DIR: &str = "terminal-output";
 
-/// The S3 storage backend's local read cache: disposable, refetched from the
-/// bucket, and never the archive.
 pub const BLOB_CACHE_DIR: &str = "blob-cache";
 
-/// The local blob backend's `buckets/` namespace: the content-addressed bytes
-/// of thread-owned buckets, never the archive and never `blob-cache`.
 pub const BUCKET_BLOBS_DIR: &str = "bucket-blobs";
 
-/// What bounds an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeRule {
-    /// Removed once older than a fixed age.
     Window {
         max_age_secs: u64,
         enforcer: &'static str,
     },
-    /// Held under a byte budget its enforcer reclaims down to.
-    Budget { enforcer: &'static str },
-    /// Removed with the thing it belongs to.
+    Budget {
+        enforcer: &'static str,
+    },
     Lifecycle {
         keyed_on: &'static str,
         enforcer: &'static str,
     },
-    /// Tiered or evicted row by row (the database and its archive).
-    Tiered { enforcer: &'static str },
-    /// Rebuildable from, and bounded by, another entry.
-    Derived { of: &'static str },
-    /// Rewritten in place: a refresh replaces what was there.
-    Replaced { enforcer: &'static str },
-    /// One small piece of machine or process state, rewritten in place.
+    Tiered {
+        enforcer: &'static str,
+    },
+    Derived {
+        of: &'static str,
+    },
+    Replaced {
+        enforcer: &'static str,
+    },
     Singleton(&'static str),
-    /// Authored by the operator or by configuration, and removed with its
-    /// declaration or by hand.
     Authored(&'static str),
-    /// A retired layout; a one-time cleanup removes what is left.
-    Legacy { cleanup: &'static str },
-    /// No rule yet. Names the issue that will give it one, as a
-    /// `cairn://p/<project>/<number>` URI.
-    Undecided { issue: &'static str },
+    Legacy {
+        cleanup: &'static str,
+    },
+    Undecided {
+        issue: &'static str,
+    },
 }
 
 impl HomeRule {
-    /// The issue an undecided entry names.
     pub fn issue(&self) -> Option<&'static str> {
         match self {
             Self::Undecided { issue } => Some(issue),
@@ -120,7 +64,6 @@ impl HomeRule {
     }
 }
 
-/// How an entry's name matches what is on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeEntryShape {
     File,
@@ -131,18 +74,13 @@ pub enum HomeEntryShape {
 pub struct HomeEntry {
     pub name: &'static str,
     pub shape: HomeEntryShape,
-    /// The code that creates it.
     pub writer: &'static str,
-    /// The thread that owns its rule, as a label: the registry ships in the
-    /// product, and another workspace has no such thread to address.
     pub owner: &'static str,
     pub rule: HomeRule,
-    /// Entries one level down whose rule differs from this one's.
     pub children: &'static [HomeEntry],
 }
 
 impl HomeEntry {
-    /// This entry's path under `home`.
     pub fn join(&self, home: &Path) -> PathBuf {
         home.join(self.name)
     }
@@ -262,8 +200,6 @@ const INFERENCE_CHILDREN: &[HomeEntry] = &[
     ),
 ];
 
-/// How a Claude transcript store is bounded: the managed accounts' shared one
-/// and the API-key home's are held to the same rule by the same pass.
 const CLAUDE_TRANSCRIPT_RULE: HomeRule = Lifecycle {
     keyed_on: "the Cairn session whose backend_id names the transcript",
     enforcer: "cairn-core backends::claude_transcript_retention: rotation closures at once, \
@@ -286,7 +222,6 @@ const CLAUDE_API_KEY_CHILDREN: &[HomeEntry] = &[dir(
     CLAUDE_TRANSCRIPT_RULE,
 )];
 
-/// Every top-level entry Cairn writes under its home.
 pub const HOME_RETENTION: &[HomeEntry] = &[
     dir(
         "agy-profiles",
@@ -298,7 +233,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
                        abandoned staging homes and removed accounts",
         },
     ),
-    // Executor state: cells, caches, scratch.
     HomeEntry {
         children: BUILD_SLOTS_CHILDREN,
         ..dir(
@@ -435,8 +369,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
             enforcer: "node_scratch::store::delete when the node closes; .uploads/ write-back staging by its expiry and ObjectPlaneState::reclaim_orphaned_uploads at startup",
         },
     ),
-    // The orchestrator's database and its derivatives. Exact names: a
-    // `cairn.db.backup` beside them is nothing TABLE_RETENTION can evict.
     file(
         crate::paths::RUNNER_DB_FILENAME,
         "the orchestrator database",
@@ -550,7 +482,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
             enforcer: "threads::cairn_core_base::threads::store::remove",
         },
     ),
-    // Logs.
     dir(
         "logs",
         "every Cairn process's JSONL log",
@@ -560,8 +491,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
             enforcer: "logging housekeeping (logRetentionDays, default 7)",
         },
     ),
-    // The runner service's launchd logs, by their exact names: only the
-    // stderr stream and its one archive are rotated.
     file(
         "orch.err.log",
         "launchd's capture of the runner's stderr (service::runner_stderr_log)",
@@ -586,7 +515,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
             issue: "cairn://p/cairn/7046",
         },
     ),
-    // Builds of Cairn itself.
     HomeEntry {
         children: REBUILDS_CHILDREN,
         ..dir(
@@ -681,7 +609,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
             enforcer: "rewritten at startup",
         },
     ),
-    // Providers and accounts.
     dir(
         "codex",
         "Cairn's CODEX_HOME and the Codex child",
@@ -715,9 +642,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "models",
         Singleton("one lock file per credential scope"),
     ),
-    // The executor's inference directory in the default layout. Under a
-    // separate build root it moves there (`ExecutorPaths::inference_dir`), and
-    // the same pass prunes what is left here, never `engine-pins/`.
     HomeEntry {
         children: INFERENCE_CHILDREN,
         ..dir(
@@ -767,7 +691,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
             enforcer: "the desktop's sweep_stale_imports",
         },
     ),
-    // Configuration: the workspace config repository and what it holds.
     dir(
         ".git",
         "the workspace config repository",
@@ -908,7 +831,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "models",
         Authored("one key per client"),
     ),
-    // Machine and process singletons.
     file(
         "build-slot-residency-routes.json",
         "cairn-core orchestrator",
@@ -927,9 +849,8 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "security",
         Singleton("the MCP callback secret"),
     ),
-    // Spelled out rather than through `auth`'s constant: the registry names
-    // the file and never reaches its value, and the operator-credential reach
-    // audit (`cairn-core` `mcp::auth`) counts every file naming that constant.
+    // WHY: spelled out rather than through `auth`'s constant, which the
+    // operator-credential reach audit (cairn-core `callback::auth`) counts per file.
     file(
         "operator_auth_secret",
         "cairn-common auth",
@@ -1025,7 +946,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "execution",
         Singleton("a fixed-size reserve file"),
     ),
-    // Retired layouts.
     dir(
         "worktrees",
         "none now",
@@ -1044,9 +964,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
 ];
 
-/// The registry entry `top` (a home-relative top-level name) belongs to,
-/// refined by `second` (the name beneath it) where the entry's rule differs one
-/// level down. Names match exactly.
 pub fn classify(top: &str, second: Option<&str>) -> Option<&'static HomeEntry> {
     let entry = find(HOME_RETENTION, top)?;
     Some(
@@ -1060,7 +977,6 @@ fn find(entries: &'static [HomeEntry], name: &str) -> Option<&'static HomeEntry>
     entries.iter().find(|entry| entry.name == name)
 }
 
-/// The top-level names under `home` the registry does not claim, sorted.
 pub fn unclaimed_entries(home: &Path) -> std::io::Result<Vec<String>> {
     let mut unclaimed = std::fs::read_dir(home)?
         .filter_map(Result::ok)

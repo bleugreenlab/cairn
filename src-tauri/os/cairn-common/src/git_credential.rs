@@ -1,57 +1,25 @@
-//! What a git credential failure looks like, in git's own words.
-//!
-//! A git dependency fetched over HTTPS or SSH fails the same way wherever it is
-//! fetched from: git, asked for a credential it cannot get, prints one of a
-//! handful of `fatal:` lines and exits 128. Cargo then wraps that exit in a
-//! chain (`failed to load source for dependency`, `unable to update <url>`,
-//! `revision … not found`) that reads as a bad pin, though the pin was never
-//! checked. The wrappers are not evidence of anything on their own: a
-//! genuinely missing revision prints them too. Only git's auth line is.
-//!
-//! Two readers share this one matcher so they cannot disagree. The runner's
-//! check classifier reads a failed check's output with it to store a
-//! credential-less fetch as infrastructure rather than as a verdict on the
-//! tree. The executor's GitHub credential probe reads `git ls-remote`'s stderr
-//! with it to tell "the credential was refused" from "the network was down".
-
-/// A git credential failure found in some output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialFailure {
-    /// Index, among the output's lines, of the first line that names the
-    /// failure.
     pub line_index: usize,
-    /// That line, trimmed.
     pub line: String,
-    /// The host that refused or could not be asked, lowercased, when the
-    /// output names one.
     pub host: Option<String>,
-    /// The repository being fetched, normalised to `scheme://host/owner/repo`
-    /// (no query, fragment, trailing slash or `.git`), when the output names
-    /// one.
     pub repository: Option<String>,
 }
 
 impl CredentialFailure {
-    /// Whether the refusing host is github.com.
     pub fn is_github(&self) -> bool {
         self.host.as_deref() == Some("github.com")
     }
 }
 
-/// The first git credential failure in `text`, if any.
 pub fn credential_failure(text: &str) -> Option<CredentialFailure> {
     credential_failure_in(text.lines())
 }
 
-/// [`credential_failure`] over lines a caller has already split, so a caller
-/// that blanks some lines (a test runner's report rows) keeps its indices.
 pub fn credential_failure_in<'a>(
     lines: impl IntoIterator<Item = &'a str>,
 ) -> Option<CredentialFailure> {
     let lines: Vec<&str> = lines.into_iter().collect();
-    // `Permission denied (publickey)` is ssh's, and ssh prints it for refusals
-    // that have nothing to do with git. Git's own line beside it is what makes
-    // it a fetch that failed for want of a key.
     let remote_unreadable = lines.iter().any(|line| {
         line.trim()
             .to_ascii_lowercase()
@@ -71,13 +39,6 @@ pub fn credential_failure_in<'a>(
     })
 }
 
-/// Whether `line` is one of git's credential failures; if so, the host it
-/// names (`Some(None)` when it names none).
-///
-/// Each form must open the (trimmed) line, as git, ssh and cargo print it.
-/// Text that merely quotes one is not evidence: rustc and clippy echo source
-/// lines in their diagnostics (`6287 |  fatal: could not read Username …`),
-/// and a compile error that quotes a fixture must stay the tree's red.
 fn auth_line_host(line: &str, remote_unreadable: bool) -> Option<Option<String>> {
     let line = line.trim();
     let lower = line.to_ascii_lowercase();
@@ -115,10 +76,6 @@ fn auth_line_host(line: &str, remote_unreadable: bool) -> Option<Option<String>>
     None
 }
 
-/// The repository a cargo or git line names: cargo's `unable to update <url>`,
-/// git's quoted remote in a `git fetch …` or `git ls-remote …` command line,
-/// cargo's libgit2 `failed to authenticate when downloading repository: <url>`,
-/// or git's own `Authentication failed for '<url>'` when it carries a path.
 fn repository_named_by(line: &str) -> Option<String> {
     let trimmed = line.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -149,8 +106,6 @@ fn repository_named_by(line: &str) -> Option<String> {
     None
 }
 
-/// `url` as a repository: a remote with an owner and a name, without the query,
-/// fragment, trailing slash or `.git` cargo and git decorate it with.
 fn normalise_repository(url: &str) -> Option<String> {
     let url = url.split(['?', '#']).next()?.trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
@@ -167,7 +122,6 @@ fn normalise_repository(url: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-/// The first `'…'`-quoted span of `line` that looks like a remote URL.
 fn quoted_url(line: &str) -> Option<&str> {
     line.split('\'')
         .skip(1)
@@ -175,8 +129,6 @@ fn quoted_url(line: &str) -> Option<&str> {
         .find(|span| span.contains("://") || span.contains('@'))
 }
 
-/// The host of `https://user@host/path`, `ssh://git@host:22/path`, or
-/// `git@host:owner/repo`, lowercased.
 pub fn url_host(url: &str) -> Option<String> {
     let url = url.trim();
     let authority = match url.split_once("://") {
@@ -188,7 +140,6 @@ pub fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// The host of ssh's `git@github.com: Permission denied (publickey).`
 fn scp_host(line: &str) -> Option<String> {
     let (prefix, _) = line.split_once(": ")?;
     let host = prefix.rsplit('@').next()?;
@@ -199,8 +150,6 @@ fn scp_host(line: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Observation 96e4e69d's tail (tm/230, bginf-sp1): cargo fetching the
-    /// private `tm-cards` dependency on a machine with no credential helper.
     const TM_230_TAIL: &str = "stderr:\n\
         fatal: could not read Username for 'https://github.com': No such device or address\n\
         fatal: could not read Username for 'https://github.com': No such device or address\n\
@@ -263,17 +212,11 @@ mod tests {
     #[test]
     fn cargos_wrappers_and_lookalikes_are_not_a_credential_failure() {
         for text in [
-            // A genuinely bad pin: cargo's whole chain, and no auth line.
             "error: failed to get `tm-cards` as a dependency\n\nCaused by:\n  failed to load source for dependency `tm-cards`\n\nCaused by:\n  revision 3ef623ee not found",
-            // ssh refusing something that is not a git remote.
             "dev@bginf-sp1: Permission denied (publickey).",
-            // A compile error.
             "error[E0425]: cannot find value `turn_id` in this scope",
-            // The words without git's `fatal:` framing.
             "could not read Username for 'https://github.com'",
-            // A rustc diagnostic quoting a fixture line of this very matcher.
             "error[E0308]: mismatched types\n    --> os/cairn-core/src/execution/checks.rs:6287:9\n     |\n6287 |         fatal: could not read Username for 'https://github.com': No such device or address\n     |         ^^^^^ expected `&str`, found `()`\nerror: could not compile `cairn-core` (lib test) due to 1 previous error",
-            // A clippy diagnostic quoting the other forms.
             "warning: this could be simplified\n   --> src/git_credential.rs:12:5\n   |\n12 |     \"git@github.com: Permission denied (publickey).\\nfatal: Could not read from remote repository.\",\n13 |     \"failed to authenticate when downloading repository\",\n14 |     \"fatal: could not read Password for 'https://github.com': terminal prompts disabled\",",
             "",
         ] {

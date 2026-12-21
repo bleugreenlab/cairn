@@ -1,5 +1,3 @@
-//! Canonical paths and limits for native files staged by the desktop.
-
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
@@ -20,7 +18,6 @@ use uuid::Uuid;
 
 pub const IMPORTS_ROOT_DIR: &str = "imports";
 pub const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// The six-hour transcription ceiling plus two hours of cleanup grace.
 pub const IMPORT_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 pub const TRANSCRIPTION_LEASE_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 pub const FALLBACK_GRACE: Duration = Duration::from_secs(15 * 60);
@@ -307,8 +304,7 @@ fn acquire_transcription_at(
             "staged payload has an invalid size",
         ));
     }
-    // Claim before allocating the private snapshot. A losing concurrent or
-    // replayed request therefore creates no durable names.
+    // WHY: claiming first means a losing concurrent or replayed request creates no durable names.
     let lease = ImportLease {
         state: LeaseState::Active,
         expires_at_ms: now_ms()? + TRANSCRIPTION_LEASE_MAX.as_millis(),
@@ -319,9 +315,8 @@ fn acquire_transcription_at(
     let _ = fs::remove_file(&temp);
     published?;
 
-    // The sidecar is a separate process and cannot receive the held descriptor
-    // over its JSON protocol. Stream that descriptor into an exclusive private
-    // file, then validate the exact read-only object the sidecar will reopen.
+    // WHY: the sidecar is a separate process and its JSON protocol cannot carry the held
+    // descriptor, so it reopens an exclusive private copy validated here.
     let suffix = payload
         .extension()
         .and_then(|value| value.to_str())

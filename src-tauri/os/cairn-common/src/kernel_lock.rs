@@ -1,24 +1,10 @@
-//! Exclusive kernel advisory locks on files, and the note a holder leaves in one.
-//!
-//! The kernel releases these locks when the holding handle closes, including on
-//! an abnormal exit, so a contended attempt always means a live holder and never
-//! a crashed one. That is what makes them usable as fences between processes
-//! that never otherwise talk: one runtime installer and the next, or an outgoing
-//! executor generation and its successor.
-
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// Take the OS's exclusive advisory lock without blocking. `Ok(false)` means
-/// another holder has it right now.
-///
-/// Deliberately implemented per platform rather than left to one of them: Cairn
-/// runs executors on Windows as well as Unix, and a lock that is a no-op there
-/// is worse than no lock at all, because the code above it reads as serialized.
-/// A platform that is neither fails to compile here on purpose, so the gap is a
-/// build error rather than a silently unserialized fence.
+// WHY: no fallback on purpose: a no-op lock would leave callers silently unserialized, so a
+// platform that is neither unix nor windows fails to compile.
 #[cfg(unix)]
 pub fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
@@ -42,8 +28,6 @@ pub fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<bool> {
     };
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
-    // Lock the whole conceivable file rather than a byte range: what the file
-    // carries is a diagnostic note, and the lock is the token.
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
     let locked = unsafe {
         LockFileEx(
@@ -59,8 +43,8 @@ pub fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<bool> {
         return Ok(true);
     }
     let error = std::io::Error::last_os_error();
-    // `LOCKFILE_FAIL_IMMEDIATELY` reports contention as a lock violation rather
-    // than as a would-block, and Rust does not map it to a named ErrorKind.
+    // WHY: LOCKFILE_FAIL_IMMEDIATELY reports contention as a lock violation, which Rust maps to no
+    // named ErrorKind.
     if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
         Ok(false)
     } else {
@@ -68,26 +52,14 @@ pub fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<bool> {
     }
 }
 
-/// What a kernel-held lock file records about the process holding it.
-///
-/// A contended acquisition is positive evidence that a *live* process holds the
-/// file, never that a crashed owner left a claim behind. This record exists so
-/// the contention can name that process, rather than reporting the
-/// unfalsifiable "owned by another runner" that sent CAIRN-3420 hunting for a
-/// corpse to evict. It never authorizes anything: the record is written just
-/// after the lock is taken, so a contender reading inside that window sees the
-/// previous holder, and a pid alone does not prove which process it names.
+// WHY: written just after the lock is taken, so a contender may read the previous holder's note; it
+// names a holder for diagnostics and never authorizes anything.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockHolderRecord {
     pub pid: u32,
     pub acquired_at_unix_ms: u64,
 }
 
-/// Stamp the calling process's identity into the lock file it now owns.
-///
-/// Best effort by construction: a lock that could not be annotated is still
-/// perfectly held, and the only thing lost is a phrase in someone else's log
-/// line.
 pub fn record_lock_holder(mut file: &std::fs::File, path: &Path) {
     let Ok(encoded) = serde_json::to_vec(&LockHolderRecord {
         pid: std::process::id(),
@@ -105,9 +77,6 @@ pub fn record_lock_holder(mut file: &std::fs::File, path: &Path) {
     }
 }
 
-/// Whatever the lock file at `path` currently claims about its holder. Absent
-/// or unreadable degrades to `None`, never to an error, because nothing may
-/// decide on it.
 pub fn read_lock_holder(path: &Path) -> Option<LockHolderRecord> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
@@ -141,8 +110,7 @@ mod tests {
         record_lock_holder(&first, &path);
         let second = open();
         assert!(!try_lock_exclusive(&second).unwrap());
-        // Windows refuses reads of a locked range, so the note is only legible
-        // to a contender on unix.
+        // WHY: Windows refuses reads of a locked range, so only a unix contender can read the note.
         #[cfg(unix)]
         assert_eq!(
             read_lock_holder(&path).map(|record| record.pid),

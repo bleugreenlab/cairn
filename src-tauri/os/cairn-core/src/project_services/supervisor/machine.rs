@@ -1,30 +1,8 @@
-//! Machine services: a pack's native service, run as one cell of the services
-//! supervisor on each machine the fleet row (`buildSlots.machineServices`)
-//! selects it on.
-//!
-//! Everything that is a service's lifecycle stays the supervisor's: the cell,
-//! its generations, the crash window, backoff and `failed`, the lease, the log.
-//! What is particular to a machine service lives here:
-//!
-//! - its source, [`MachineSource`]: the pack's declaration plus what this one
-//!   machine runs (the operator's override, or the pack artifact the executor
-//!   installed), hashed together so a bump or a new override is a rolling
-//!   replace;
-//! - [`apply_machine_services`], which turns "the row, the installed packs, the
-//!   attached machines or their installed artifacts may have changed" into
-//!   starts, replacements and drains, as `apply_source` does for a project;
-//! - the probe, which says whether the resident is ready, and why not;
-//! - the facade, through which the MCP gateway reaches an `mcp-stdio`
-//!   resident's stdio, and which the cell owns, so there is one per instance;
-//! - the instance set, which every surface reads state from. State is derived
-//!   here, live, and never stored.
-
 use super::*;
 use cairn_common::executor_protocol::RemotePlatform;
 use cairn_config::fleet::MachineServicesConfig;
 use cairn_fleet::project_services::machine::{facade_for, MachineSource, McpToolDef};
 
-/// The machines attached to this runner now.
 pub(crate) fn attached_machines(orch: &Orchestrator) -> Vec<MachineView> {
     orch.fleet
         .inspect_executors(cairn_fleet::unix_time_ms())
@@ -42,13 +20,10 @@ pub(crate) fn attached_machines(orch: &Orchestrator) -> Vec<MachineView> {
         .collect()
 }
 
-/// The machines attached now, through the host every instance is derived from.
 pub(crate) fn attached_now(orch: &Orchestrator) -> Vec<MachineView> {
     supervisor(orch).host().machines(orch)
 }
 
-/// Open the source a machine service cell reads: the pack's declaration as
-/// this machine runs it.
 pub(super) fn open_source(
     orch: &Orchestrator,
     packs: Vec<(String, Arc<dyn ServiceSource>)>,
@@ -127,8 +102,6 @@ impl cairn_fleet::project_services::machine::MachineServiceHost for Orchestrator
     }
 }
 
-/// Run [`apply_machine_services`] on its own task, from code that is not
-/// async or must not wait on placement.
 pub(crate) fn spawn_apply(orch: &Orchestrator, reason: &'static str) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;

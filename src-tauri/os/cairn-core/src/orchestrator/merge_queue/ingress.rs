@@ -1,8 +1,3 @@
-//! The harness's way into the queue (docs/checks.md, "Harness: check-in,
-//! freeze and outcomes"): whether the queue is open to a project, the exact
-//! head an issue may check in, the one transaction that checks it in, and
-//! withdrawal by issue.
-
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -19,19 +14,12 @@ use crate::config::project_settings::MergeQueueSettings;
 use crate::execution::review_verdicts::{self, Approval, RecipeReview};
 use crate::orchestrator::Orchestrator;
 
-/// The queue as it stands open to a project.
 #[derive(Debug, Clone)]
 pub struct OpenQueue {
     pub settings: MergeQueueSettings,
-    /// The checks the queue runs itself for every candidate: a filer's
-    /// check-in does not wait for them on the branch.
     pub queue_lanes: BTreeSet<String>,
 }
 
-/// The queue's configuration for `project_id` when it may take check-ins:
-/// the project opted in at its default tip and every port is installed.
-/// `Err` names why not; it is never a refusal to merge, only the answer that
-/// merges land directly.
 pub async fn queue_open(orch: &Orchestrator, project_id: &str) -> Result<OpenQueue, String> {
     let config = super::driver::config_at_tip(orch, project_id).await?;
     ports::capabilities(orch, &config.queue).map_err(|missing| {
@@ -145,9 +133,6 @@ pub async fn authorize(
     })
 }
 
-/// Every `gate` lane at the authorized head passed, except the lanes the
-/// queue runs itself (`queue_lanes`), which a check-in never waits for. The
-/// one rule both an agent's merge and a repair's re-entry check in under.
 pub async fn branch_gates_clear(
     orch: &Orchestrator,
     authorized: &Authorized,
@@ -175,16 +160,13 @@ pub async fn branch_gates_clear(
     }
 }
 
-/// A fix re-entry: the ejected entry the repaired head follows.
 #[derive(Debug, Clone)]
 pub struct Reentry {
     pub ejected: QueueEntry,
 }
 
-/// Why a check-in transaction did not check the head in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
-    /// The submission was superseded after it was authorized.
     Stale,
     Queue(check_in::CheckInRefusal),
 }
@@ -201,11 +183,6 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// Check `authorized` in, in one transaction of the project's database: the
-/// submission is re-read as current at its head, the entry is written, and a
-/// re-entry settles its fix `reentered`. The seat release and branch freeze
-/// are read off the entry, so they take effect with this commit. The driver is
-/// woken after it.
 pub async fn check_in_authorized(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -220,8 +197,6 @@ pub async fn check_in_authorized(
         issue_id: head.issue_id.clone(),
         branch: head.branch.clone(),
         head_sha: head.head_oid.clone(),
-        // A project without an origin publishes nothing: the submission that
-        // sealed the head is its publication.
         publication_id: authorized
             .submission
             .publish_attempt_id
@@ -237,8 +212,6 @@ pub async fn check_in_authorized(
     };
     let ejected_submission = reentry.and_then(|r| r.ejected.submission_id.clone());
     let now_ms = chrono::Utc::now().timestamp_millis();
-    // Every refusal is decided by reads before anything is written, so a
-    // refused transaction commits nothing.
     let written = {
         let _gate = orch
             .merge_queue_branch_gate(&head.project_id, &head.issue_id)
@@ -303,7 +276,6 @@ pub async fn check_in_authorized(
     Ok(outcome)
 }
 
-/// The reply an agent's merge gets once its head checked in.
 pub fn checked_in_reply(outcome: &CheckInOutcome, head: &str) -> String {
     format!(
         "Checked in to the merge queue as entry `{}` at `{}`. The branch is frozen. The issue \
@@ -313,15 +285,10 @@ pub fn checked_in_reply(outcome: &CheckInOutcome, head: &str) -> String {
     )
 }
 
-/// Which of the issue's active entry a withdrawal applies to.
 #[derive(Debug, Clone, Copy)]
 pub enum EntryMatch<'a> {
-    /// Whatever the issue has checked in.
     Any,
-    /// Only an entry of this branch: a superseded PR of the issue leaves the
-    /// current one's entry alone.
     Branch(&'a str),
-    /// Only an entry of this branch at another head than this one.
     MovedOff { branch: &'a str, head: &'a str },
 }
 
@@ -347,8 +314,6 @@ pub async fn matching_active_entry(
     Ok(entry.filter(|entry| entry.project_id == project_id && which.matches(entry)))
 }
 
-/// Withdraw the issue's active entry, if it has one that `which` matches, for
-/// `reason`. `Ok(None)` when nothing matching was checked in.
 pub async fn withdraw_issue(
     orch: &Orchestrator,
     project_id: &str,
@@ -371,8 +336,6 @@ pub async fn withdraw_issue(
     Ok(Some(withdrawal))
 }
 
-/// [`withdraw_issue`] where nothing may be refused for it: an error is
-/// logged, never returned.
 pub async fn withdraw_issue_logged(
     orch: &Orchestrator,
     project_id: &str,
@@ -392,9 +355,6 @@ pub async fn withdraw_issue_logged(
     }
 }
 
-/// What closing an issue without merging owes the queue: its entry is
-/// withdrawn and its open repair settled `withdrawn`. The issue's live work,
-/// the repair's execution among it, is stopped by the resolution itself.
 pub async fn withdraw_closed_issue(orch: &Orchestrator, db: &LocalDb, issue_id: &str) {
     let project_id = match db
         .query_opt_text(
@@ -421,8 +381,6 @@ pub async fn withdraw_closed_issue(orch: &Orchestrator, db: &LocalDb, issue_id: 
     settle_open_fix(db, issue_id, FixState::Withdrawn, Some("issue_closed")).await;
 }
 
-/// The issue's open fix, settled with `state`: what closing the issue or PR,
-/// or a landing, owes a repair in flight. Returns the settled row.
 pub async fn settle_open_fix(
     db: &LocalDb,
     issue_id: &str,

@@ -1,42 +1,3 @@
-//! Replay of retirement at merge: the evidence worker's own candidate choice
-//! and judge input, over merges exported from a live instance.
-//!
-//! `scripts/tenet-retirement-replay.ts export` writes the fixture directory;
-//! this reads it, builds each merge's digest with the worker's own
-//! `digest_at` against a git repository holding the merged commits (its patch,
-//! renames, and the merged tree's answer about removed names and tenet
-//! anchors), runs `prepare` exactly as the worker would, and writes one JSON
-//! line per merge to `prepared.jsonl`; `scripts/tenet-retirement-replay.ts
-//! judge` then sends each decision to `cairn://models/decide`. No database is
-//! opened.
-//!
-//! Merges are replayed in the order they were written, and a tenet judged
-//! `retires` at or above `RETIRE_FLOOR` leaves the candidates of every later
-//! merge, as `without_retired` takes it out of the worker's (no replayed
-//! retirement is dismissed). Which tenets that removes depends on verdicts
-//! this binary does not ask for, so each prepared decision carries a `key`
-//! (a hash of its exact input and questions), a verdict counts only for the
-//! key it answered, and the replay is run, judged and run again until the
-//! judge has nothing left to ask.
-//!
-//! The fixture directory holds:
-//! - `tenets.json`: the project's approved and superseded tenets (`number`,
-//!   `thread`, `statement`, `rationale`, `status`, `answeredAt`,
-//!   `supersededBy`);
-//! - `events.jsonl`: one merged issue per line (`source`, `createdAt`, `text`,
-//!   `commit`, `prUrl`, `mergedAt`, and `similarity`, each tenet number's
-//!   cosine similarity to `text`);
-//! - `verdicts.jsonl`, once judged: one answered decision per line (`key`,
-//!   `answers`).
-//!
-//! `GIT_DIR` is a repository's object database root, such as the output of
-//! `git rev-parse --path-format=absolute --git-common-dir` in a checkout
-//! whose history holds the merges.
-//!
-//! Usage:
-//!   cargo run --example tenet_retirement_replay --features internal-api \
-//!     -- <FIXTURE_DIR> <GIT_DIR> [PROJECT_KEY=cairn]
-
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -150,10 +111,6 @@ fn view(project_key: &str, tenet: FixtureTenet) -> TenetView {
     }
 }
 
-/// Each event's merge digest, by position, built in parallel: each is a
-/// walk of the whole merged tree. The tree is asked about the anchors of
-/// every tenet approved when the event was written, a superset of what the
-/// worker asks once retired tenets leave, which changes no candidate.
 fn digests(
     git_dir: &Path,
     events: &[FixtureEvent],
@@ -207,7 +164,6 @@ fn digests(
         .collect()
 }
 
-/// The verdicts already given, by the key of the decision they answered.
 fn verdicts(dir: &Path) -> HashMap<String, Vec<Answer>> {
     let Ok(file) = std::fs::File::open(dir.join("verdicts.jsonl")) else {
         return HashMap::new();
@@ -223,7 +179,6 @@ fn verdicts(dir: &Path) -> HashMap<String, Vec<Answer>> {
         .collect()
 }
 
-/// Whether `answer` is a `retires` the worker would store.
 fn stored_retirement(answer: &Answer) -> bool {
     answer.pick.as_deref() == Some("retires")
         && answer

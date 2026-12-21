@@ -1,11 +1,3 @@
-//! What the queue reads of a check observation: a lane's verdict, and the
-//! failures it names, as identities that compare across runs.
-//!
-//! A failure's identity is what recurs when the same fault recurs: the test,
-//! the compile error and where it points, the lint or audit finding. Recovery
-//! matches identities to decide whether a fresh red is the same fault, and the
-//! P0 unblock compares a candidate's identities with the exact base's.
-
 use std::collections::BTreeSet;
 
 use crate::execution::check_parsers::is_test_runner_parser;
@@ -16,28 +8,20 @@ use cairn_db::storage::RowExt;
 
 pub use cairn_domain::merge_queue::{ExactBaseEvidence, FailureIdentity, FailureKind, LaneVerdict};
 
-/// One stored observation as the queue reads it: main's own row
-/// ([`checks_main::load_row`]) with the columns that row leaves out.
 pub(crate) struct ObservationRead {
     pub(crate) suite: String,
     pub(crate) row: CadenceRow,
-    /// Whether the row is a test runner's, whose per-test enumeration is its
-    /// verdict; otherwise its exit is. An observation does not store its
-    /// command, so this is the parser its result named, or any per-test row
-    /// it recorded.
+    // WHY: an observation does not store its command.
     per_test: bool,
     pub(crate) deferred: i64,
     pub(crate) reusable: bool,
     pub(crate) schema_version: i64,
-    /// The environment the row's verdict is reused under.
     pub(crate) verdict_environment_hash: Option<String>,
     compile: Option<StoredCompileEvidence>,
     failure_signature: Option<String>,
-    /// Tests that needed more than one attempt or are marked flaky.
     retried_tests: BTreeSet<String>,
 }
 
-/// `observation_id`'s row, or `None` when no such observation exists.
 pub(crate) async fn read_observation(
     db: &LocalDb,
     observation_id: &str,
@@ -101,8 +85,6 @@ pub(crate) async fn read_observation(
         reusable,
         schema_version,
         verdict_environment_hash,
-        // An unreadable record names no compile identity; the row's other
-        // facts still classify it.
         compile: compile.and_then(|json| serde_json::from_str(&json).ok()),
         failure_signature: signature,
         retried_tests,
@@ -110,7 +92,6 @@ pub(crate) async fn read_observation(
 }
 
 impl ObservationRead {
-    /// How main's lane classifier reads the row.
     pub(crate) fn classified(&self) -> CadenceVerdict {
         let kind = match self.per_test {
             true => checks_main::LaneVerdict::PerTest,
@@ -127,7 +108,6 @@ impl ObservationRead {
         }
     }
 
-    /// The compile errors the row's stored compile record names.
     fn compile_failures(&self) -> BTreeSet<FailureIdentity> {
         let Some(StoredCompileEvidence::Failed {
             fingerprint,
@@ -141,8 +121,6 @@ impl ObservationRead {
             .as_ref()
             .map(|fingerprint| fingerprint.crates.iter().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
-        // A diagnostic's crate is its package; a text-only record names its
-        // crates together.
         let together = crates.join(",");
         let kinds: Vec<FailureKind> = if !diagnostics.is_empty() {
             diagnostics
@@ -186,9 +164,6 @@ impl ObservationRead {
         kinds.into_iter().map(|kind| self.identity(kind)).collect()
     }
 
-    /// Every failure the row names: its compile errors, failed tests and
-    /// gating audit findings. An exit lane's red with none of those is named
-    /// by its stored failure signature, else its exit code.
     pub(crate) fn failures(&self) -> BTreeSet<FailureIdentity> {
         let mut failures = self.compile_failures();
         failures.extend(
@@ -222,10 +197,6 @@ impl ObservationRead {
         failures
     }
 
-    /// The row as a lane verdict. A run that died, ended with a failure kind,
-    /// deferred tests or never reached a verdict is infrastructure, except
-    /// that a compile break is red wherever it stopped the run: a test lane
-    /// whose build broke is stored incomplete, with its compile record.
     pub(crate) fn lane_verdict(&self) -> LaneVerdict {
         let infrastructure = |reason: String| LaneVerdict::Infrastructure { reason };
         let classified = self.classified();
@@ -261,9 +232,6 @@ impl ObservationRead {
     }
 }
 
-/// What a lane's observation says, as the queue acts on it. A lane with no
-/// observation, or one whose observation does not exist, is infrastructure.
-/// The suite and platform are the observation's own.
 pub(crate) async fn lane_verdict(
     db: &LocalDb,
     observation_id: Option<&str>,

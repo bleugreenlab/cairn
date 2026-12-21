@@ -1,6 +1,3 @@
-//! Trusted key management. The invoke boundary proves the desktop credential;
-//! these checks keep a key proof from managing its own enrollment or revocation.
-
 use cairn_common::identity::{
     AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationMethod, VerificationStatus,
 };
@@ -11,12 +8,6 @@ use cairn_db::storage::LocalDb;
 
 use super::local_verification;
 
-/// Internal assertion of the Mac's own verification for managing security
-/// keys, not a signature verifier: a device-owner check (only a verified
-/// desktop-credential invoke may construct one, and the choke point decides
-/// whether it may stand), or a signature by this Mac's enrolled key that its
-/// ceremony already verified. A security key never vouches for managing
-/// security keys. Both must be fresh at `now_ms`.
 pub(crate) fn require_device_owner(
     scope: &SecurityKeyScope,
     principal: &PrincipalRef,
@@ -53,16 +44,10 @@ pub(crate) fn require_device_owner(
     Ok(())
 }
 
-/// Whether `appearance` is a device-owner timestamp, which the choke point
-/// must also admit; a Mac key signature was verified by its ceremony.
 pub(crate) fn is_timestamp(appearance: &AppearanceSnapshot) -> bool {
     appearance.evidence().verification.method() == VerificationMethod::DeviceOwnerAuthentication
 }
 
-/// Revocation needs no connected key. The transaction rechecks freshness and
-/// the device-owner choke point, and journals the act alongside the state
-/// transition. Answers with the removal's journal entry; a key already revoked
-/// answers with the entry of the removal that revoked it.
 pub async fn revoke(
     db: &LocalDb,
     scope: &SecurityKeyScope,

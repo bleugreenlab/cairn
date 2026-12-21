@@ -1,9 +1,3 @@
-//! Wire contract for companion endpoints.
-//!
-//! Companion links are independent from executor links. In particular, this
-//! module owns its version and framing, and a companion endpoint is never an
-//! executor or an acting principal.
-
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -11,10 +5,9 @@ use thiserror::Error;
 pub const COMPANION_PROTOCOL_VERSION: u32 = 1;
 pub const COMPANION_FRAMING_VERSION: u32 = 1;
 
+// WHY: cairn-core/examples/generate_ios_companion_wire.rs copies the text between these
+// markers into the generated Swift.
 // IOS_WIRE_DESCRIPTION_BEGIN
-/// Generator-facing description kept with the serde-owned companion contract.
-/// Its tests below compare these names with real serialization, so drift fails
-/// before another language can generate a parallel dialect.
 pub struct CompanionProtocolWireDescription {
     pub enrollment_variants: &'static [&'static str],
     pub client_variants: &'static [&'static str],
@@ -109,8 +102,6 @@ pub enum ServerMessage {
     },
 }
 
-/// Encryption-ready frame. Metadata needed to select framing and keys remains
-/// visible while the business message is wholly contained by `payload`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionEnvelope {
@@ -126,11 +117,9 @@ pub struct CompanionEnvelope {
     rename_all_fields = "camelCase"
 )]
 pub enum EnvelopePayload {
-    /// Transitional harness framing. Production business-message handling still
-    /// decodes through the envelope rather than inspecting this JSON directly.
-    UnsealedJson { message: Value },
-    /// Reserved sealed framing; cryptographic processing is intentionally not
-    /// specified by protocol v1.
+    UnsealedJson {
+        message: Value,
+    },
     Sealed {
         algorithm: String,
         key_id: String,
@@ -160,8 +149,6 @@ impl CompanionEnvelope {
         })
     }
 
-    /// Decodes the business payload. Callers must separately enforce supported
-    /// protocol and framing versions before acting on the returned message.
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T, EnvelopeError> {
         match &self.payload {
             EnvelopePayload::UnsealedJson { message } => {

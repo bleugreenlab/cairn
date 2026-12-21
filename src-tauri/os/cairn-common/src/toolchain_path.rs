@@ -1,23 +1,3 @@
-//! The PATH a Cairn process gives the commands it runs.
-//!
-//! Every host Cairn runs on starts from a stunted PATH. A signed macOS app
-//! inherits the launch services environment, a launchd daemon inherits
-//! `/usr/bin:/bin:/usr/sbin:/sbin`, and a non-interactive `ssh` session gets
-//! whatever sshd hands it — none of which include the user-installed toolchains
-//! (`bun`, `node`, `cargo`, `gh`, `claude`) that project commands invoke by bare
-//! name. This module composes the PATH a user's own login shell would give, so
-//! a bare `bun i` resolves the same way no matter how the process that runs it
-//! was started.
-//!
-//! It lives in `cairn-common` because the answer must not depend on which
-//! binary asked, or on which machine asked on another machine's behalf. A PATH
-//! is a fact about ONE host's filesystem: composing it here and shipping it to a
-//! process elsewhere names directories that do not exist there. So each process
-//! composes its own, on its own machine — the runner for what it spawns, and the
-//! executor for everything it runs, cell setup commands and batch commands
-//! alike. Nothing about a spawn path or a placement decision may decide what a
-//! command can see.
-
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -26,8 +6,6 @@ use std::process::{Command, Output, Stdio};
 #[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
-/// Resolved once per process: the composition shells out to a login shell, and
-/// the answer cannot change without the process restarting anyway.
 static USER_PATH: OnceLock<String> = OnceLock::new();
 
 #[cfg(windows)]
@@ -35,7 +13,6 @@ const PATH_SEP: char = ';';
 #[cfg(not(windows))]
 const PATH_SEP: char = ':';
 
-/// cmd's default when the environment does not supply PATHEXT.
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 #[cfg(not(windows))]
 const EXECUTABLE_SUFFIX: &str = "";
@@ -51,15 +28,6 @@ fn executable_extensions() -> String {
     }
 }
 
-/// The OS account this process runs as — the identity whose home directory and
-/// per-user tool installs [`user_path`] composes around.
-///
-/// This is load-bearing for toolchain detection rather than decoration. A
-/// per-user install belongs to exactly one account, so a machine can carry a
-/// perfectly good toolchain that the account Cairn logs in as cannot reach.
-/// Naming the account is what lets "this machine has no Rust" and "this machine
-/// has Rust, installed for somebody else" be told apart at the fleet surface,
-/// instead of both arriving as an unexplained empty list.
 pub fn account_name() -> String {
     #[cfg(windows)]
     {
@@ -73,13 +41,8 @@ pub fn account_name() -> String {
     }
 }
 
-/// Where a spawn of `program` would find it, searching this process's own PATH
-/// the way the platform's spawner does.
-///
-/// A diagnostic, not the spawn's own lookup: Windows also consults the
-/// application directory and the system directories ahead of PATH, so `None`
-/// here means "not on PATH", never "unspawnable". A caller that also ran the
-/// command should believe the exit status over this answer and report both.
+// WHY: a diagnostic, not the spawn's lookup: Windows also searches the
+// application and system directories ahead of PATH.
 pub fn locate_program(program: &str) -> Option<PathBuf> {
     resolve_on_path(
         &std::env::var("PATH").unwrap_or_default(),
@@ -89,18 +52,14 @@ pub fn locate_program(program: &str) -> Option<PathBuf> {
     )
 }
 
-/// PATH resolution with explicit platform inputs, so Windows PATHEXT ordering
-/// is tested on every host. Unix supplies an empty extension string and searches
-/// for the literal name; Windows supplies its semicolon-separated PATHEXT.
+// WHY: CMD tries a dotted name as written before appending PATHEXT, and PATH
+// directory order takes precedence over extension order.
 fn resolve_on_path(
     path: &str,
     separator: char,
     executable_extensions: &str,
     program: &str,
 ) -> Option<PathBuf> {
-    // A name carrying a path component is never searched for: the spawner uses
-    // it as written, so reporting a PATH entry instead would name a directory
-    // that had nothing to do with what ran.
     let given = Path::new(program);
     if given
         .parent()
@@ -116,8 +75,6 @@ fn resolve_on_path(
         } else {
             executable_extensions
         };
-        // CMD tries a dotted name exactly before appending extensions. A dot
-        // alone does not make "some.tool.cmd" invisible to "some.tool".
         let mut names = if given.extension().is_some() {
             vec![program.to_string()]
         } else {
@@ -128,14 +85,10 @@ fn resolve_on_path(
                 .split(';')
                 .map(str::trim)
                 .filter(|ext| ext.starts_with('.') && !ext.contains(['/', '\\', ':']))
-                // Windows compares names case-insensitively. Normalize here so
-                // the same fixtures exercise this algorithm on Unix hosts.
                 .map(|ext| format!("{program}{}", ext.to_ascii_lowercase())),
         );
         names
     };
-    // PATH directories take precedence over extensions: a managed npm.cmd in
-    // the first directory must beat a host npm.exe in a later one.
     path.split(separator)
         .map(|entry| {
             if separator == ';' {
@@ -153,9 +106,8 @@ fn resolve_on_path(
         })
 }
 
-/// Whether `execve` would run `candidate` for this process: a regular file the
-/// *effective* user may execute. An execute bit for some other class of user is
-/// not enough, and `execvp` passes over such a file and keeps walking PATH.
+// WHY: execvp passes over a file only another user class may execute (EACCES)
+// and keeps walking PATH, so this asks about the effective user.
 #[cfg(not(windows))]
 fn executable_by_this_process(candidate: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -169,20 +121,13 @@ fn executable_by_this_process(candidate: &Path) -> bool {
     unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
-/// What a PATH walk concluded.
 #[cfg(not(windows))]
 enum PathWalk {
     Found(PathBuf),
     NotFound,
-    /// The walk reached a relative or empty entry (empty means the current
-    /// directory) before any match, so the answer depends on a working
-    /// directory this walk does not know.
     DependsOnWorkingDirectory,
 }
 
-/// `execvp`'s walk: entries in order, the first file this process may execute.
-/// `relative_base` is the directory relative and empty entries are read
-/// against; `None` stops the walk at the first such entry instead of guessing.
 #[cfg(not(windows))]
 fn walk_path(program: &str, search_path: &str, relative_base: Option<&Path>) -> PathWalk {
     for entry in search_path.split(PATH_SEP) {
@@ -203,9 +148,6 @@ fn walk_path(program: &str, search_path: &str, relative_base: Option<&Path>) -> 
     PathWalk::NotFound
 }
 
-/// Where a lookup of `program` under `search_path`, made from this process and
-/// its working directory, finds it: the answer `which` gives. A name carrying a
-/// path component is taken as written. `None` means it is not found.
 #[cfg(not(windows))]
 pub fn resolve_spawn_program(program: &str, search_path: &str) -> Option<PathBuf> {
     if program.contains('/') {
@@ -224,26 +166,9 @@ pub fn resolve_spawn_program(program: &str, search_path: &str) -> Option<PathBuf
     resolve_on_path(search_path, PATH_SEP, &executable_extensions(), program)
 }
 
-/// A command that runs `program` with `search_path` as its PATH.
-///
-/// Windows first tries PATH/PATHEXT, then retains std's native search on a
-/// miss. Call `command_on_path_strict` on Windows when a miss must be an error
-/// rather than allowing std's application/system-directory and .exe fallback.
-///
-/// On Unix a bare name is resolved up front, so the spawn names an absolute
-/// program and stays on `posix_spawn`; `argv[0]` keeps the name the caller
-/// gave. Rust's std can only use `posix_spawn` when it knows what to execute
-/// before spawning; a bare name under a PATH the *child* is given has to be
-/// searched for in the child, so std forks, and on macOS `fork()` holds every
-/// malloc zone lock for as long as it takes to copy the address space, which in
-/// a long-lived runner is long enough to stall every thread that allocates.
-///
-/// The resolution must pick exactly what the child's own `execvp` would, and
-/// the child's working directory is set by the caller after this returns. So
-/// only absolute PATH entries are walked: if a relative or empty entry comes
-/// before any match, the name is left bare and the child resolves it itself,
-/// paying the fork to stay correct. A name with a path component, or one that
-/// is found nowhere, is also left as given.
+// WHY: on Unix a bare name is resolved up front so std can use posix_spawn;
+// otherwise it forks, and macOS fork() holds every malloc zone lock while it
+// copies a long-lived runner's address space.
 pub fn command_on_path(program: &str, search_path: &str) -> std::process::Command {
     #[cfg(not(windows))]
     let mut command = match (!program.contains('/')).then(|| walk_path(program, search_path, None))
@@ -263,9 +188,6 @@ pub fn command_on_path(program: &str, search_path: &str) -> std::process::Comman
     command
 }
 
-/// Windows argv spawning using this process's PATHEXT, with no native .exe
-/// fallback on a bare-name miss. Use for measured probes and executor argv so
-/// what runs agrees with the advertised PATH lookup.
 #[cfg(windows)]
 pub fn command_on_path_strict(
     program: &str,
@@ -274,15 +196,8 @@ pub fn command_on_path_strict(
     command_on_path_with_pathext(program, search_path, &executable_extensions())
 }
 
-/// Windows argv spawning under the same PATHEXT used by the child. Resolve
-/// before spawning: Rust's bare-name lookup only appends .exe, while an explicit
-/// .cmd or .bat is dispatched by std through the system cmd with batch argument
-/// escaping. Do not turn direct argv into a shell command string.
-///
-/// Lookup is PATH-only, directory first, then PATHEXT order. Relative entries
-/// are interpreted by this process, before the caller sets the child's cwd,
-/// matching std's Windows lookup. Supply the effective child PATHEXT here;
-/// changing it later on the returned command cannot redo this resolution.
+// WHY: std's Windows bare-name lookup only appends .exe, and it dispatches an
+// explicit .cmd or .bat through cmd with batch escaping.
 #[cfg(windows)]
 pub fn command_on_path_with_pathext(
     program: &str,
@@ -290,8 +205,6 @@ pub fn command_on_path_with_pathext(
     path_ext: &str,
 ) -> std::io::Result<std::process::Command> {
     let given = Path::new(program);
-    // Explicit paths retain std's own handling, including extensionless .exe
-    // paths. Only bare names are subject to the PATH/PATHEXT search policy.
     let resolved = if given
         .parent()
         .is_some_and(|parent| !parent.as_os_str().is_empty())
@@ -310,7 +223,6 @@ pub fn command_on_path_with_pathext(
     Ok(command)
 }
 
-/// The user's home directory, as the platform names it.
 pub fn user_home() -> String {
     #[cfg(windows)]
     {
@@ -332,14 +244,11 @@ pub fn user_home() -> String {
     }
 }
 
-/// The default shell for this user, used both to probe for a login PATH and to
-/// open interactive terminals.
 pub fn default_shell() -> String {
     std::env::var("SHELL")
-        .or_else(|_| std::env::var("COMSPEC")) // Windows shell env var
+        .or_else(|_| std::env::var("COMSPEC"))
         .unwrap_or_else(|_| {
             if cfg!(windows) {
-                // Prefer PowerShell if available, fall back to cmd
                 if std::path::Path::new(
                     "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
                 )
@@ -371,10 +280,6 @@ fn compose_unix_path(home: &str, shell_path: Option<&str>, inherited_path: &str)
     paths.join(":")
 }
 
-/// A PATH for finding CLI tools on THIS machine: the common install locations
-/// under this user's home, the PATH their login shell resolves, the PATH this
-/// process inherited, and the standard system directories. Cached after the
-/// first call, which is the only one that pays for the login-shell probe.
 pub fn user_path() -> &'static str {
     USER_PATH.get_or_init(|| {
         #[cfg(any(test, feature = "test-utils"))]
@@ -386,7 +291,6 @@ pub fn user_path() -> &'static str {
 
         #[cfg(windows)]
         {
-            // Windows common paths where CLI tools are installed
             let common_paths = [
                 format!("{}\\.bun\\bin", home),
                 format!("{}\\AppData\\Local\\Programs\\bun", home),
@@ -398,7 +302,6 @@ pub fn user_path() -> &'static str {
                 "C:\\Program Files\\Git\\cmd".to_string(),
             ];
 
-            // Get existing PATH and prepend common paths
             let existing_path = std::env::var("PATH").unwrap_or_default();
             let mut all_paths: Vec<&str> = common_paths.iter().map(|s| s.as_str()).collect();
             if !existing_path.is_empty() {
@@ -419,53 +322,27 @@ pub fn user_path() -> &'static str {
     })
 }
 
-/// The host-owned bin directory (`<cairn_home>/bin`) that holds Cairn's own tool
-/// shims (`cairn`, `jj`, `bun`, `uv`). Keyed off the resolved Cairn home, so a
-/// dev instance's separate home gets its own shim dir.
 pub fn cairn_bin_dir() -> PathBuf {
     crate::paths::cairn_home().join("bin")
 }
 
-/// Compose an agent-shell PATH by placing `bin_dir` ahead of `user_path`.
 fn prepend_cairn_bin(bin_dir: &Path, user_path: &str) -> String {
     format!("{}{}{}", bin_dir.display(), PATH_SEP, user_path)
 }
 
-/// The PATH every command Cairn runs resolves against: the host-owned shim dir
-/// ahead of [`user_path`]. Prepending the shim dir is what makes `cairn`, `jj`,
-/// `bun`, and `uv` resolve regardless of how the user's own PATH is configured,
-/// and lets Cairn's bundled copies win over a system install.
 pub fn agent_shell_path() -> String {
     prepend_cairn_bin(&cairn_bin_dir(), user_path())
 }
 
-/// Adopt [`agent_shell_path`] as this process's own PATH, so every command it
-/// spawns inherits it without each spawn site restating it. Returns the composed
-/// value so the caller can log what its machine resolved.
-///
-/// Call this once, early, before any threads that read the environment exist.
 pub fn install_process_path() -> String {
     let path = agent_shell_path();
     std::env::set_var("PATH", &path);
     path
 }
 
-/// The PATH an executor gives every command it runs: its own home's bin dir
-/// first, then [`agent_shell_path`].
-///
-/// The executor's home is the one its launch named, not [`crate::paths::cairn_home`].
-/// A resident executor is started by a service manager with `--config` and no
-/// environment, so `cairn_home()` answers `~/.cairn` — a directory the executor
-/// does not own, holding whatever `cairn` a person once installed there at
-/// whatever version. The runner installs the CLI matching the executor's own
-/// publication into `<executor home>/bin`, so that directory has to lead, or a
-/// stale CLI that parses some subcommands and not others decides what a cell's
-/// `cairn` is.
-///
-/// The default home's bin dir stays on the PATH behind it, because another Cairn
-/// install on the same machine may hold `jj`/`bun`/`uv` shims a cell resolves;
-/// it just never decides which `cairn` runs. A colocated executor's home is the
-/// runner's own, so for it this is exactly [`agent_shell_path`].
+// WHY: a service manager starts a resident executor with no environment, so
+// cairn_home() names ~/.cairn, whose `cairn` may be a stale CLI; the executor
+// home's bin leads.
 pub fn executor_shell_path(executor_home: &Path) -> String {
     compose_executor_path(&executor_home.join("bin"), &cairn_bin_dir(), user_path())
 }
@@ -478,31 +355,20 @@ fn compose_executor_path(executor_bin: &Path, default_bin: &Path, user_path: &st
     }
 }
 
-/// Adopt [`executor_shell_path`] as this process's own PATH. The same
-/// single-threaded precondition as [`install_process_path`] applies.
 pub fn install_executor_process_path(executor_home: &Path) -> String {
     let path = executor_shell_path(executor_home);
     std::env::set_var("PATH", &path);
     path
 }
 
-/// The line a login-shell environment probe prints before `command env -0`,
-/// so whatever the shell's rc files print first is never read as a variable.
+// WHY: a login shell's rc files may print before the probe runs, so only the
+// records after the last sentinel are read.
 pub const LOGIN_ENV_SENTINEL: &str = "__CAIRN_LOGIN_ENVIRONMENT_FOLLOWS__";
 
-/// The script a shell runs, after `-ilc`, to print its environment behind
-/// [`LOGIN_ENV_SENTINEL`] as NUL-terminated `NAME=value` records (GNU and
-/// BSD `env -0`). Valid in bash, zsh and fish alike.
 pub fn login_env_probe_script() -> String {
     format!("printf '%s\\n' {LOGIN_ENV_SENTINEL}; command env -0")
 }
 
-/// The environment a probe printed: every NUL-terminated `NAME=value` record
-/// after the last sentinel. Records are unambiguous, so a value's own lines
-/// can never be read as further variables; a value that spans lines is still
-/// dropped, since the act's environment carries single-line values only.
-/// Output with no NUL at all is an `env` that ignored `-0`, and reads as no
-/// environment rather than a guess.
 pub fn parse_login_env(output: &str) -> std::collections::BTreeMap<String, String> {
     let mut env = std::collections::BTreeMap::new();
     let Some((_, after)) = output.rsplit_once(&format!("{LOGIN_ENV_SENTINEL}\n")) else {
@@ -530,9 +396,6 @@ fn is_env_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The environment `shell` builds as an interactive login shell, bounded by
-/// `timeout`. The one probe of a user's login environment: the composed PATH
-/// reads its `PATH`.
 #[cfg(not(windows))]
 pub fn resolve_user_shell_env(
     shell: &str,
@@ -566,7 +429,6 @@ fn resolve_user_shell_path() -> Option<String> {
     let shell = default_shell();
     #[cfg(any(test, feature = "test-utils"))]
     {
-        // nextest processes share a run's temp directory, but not OnceLock.
         let cache = std::env::temp_dir().join(test_shell_path_cache_key(&shell, &user_home()));
         cached_test_shell_path(&cache, || probe_user_shell_path(&shell))
     }
@@ -578,7 +440,6 @@ fn resolve_user_shell_path() -> Option<String> {
 fn test_shell_path_cache_key(shell: &str, home: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    // Length-prefix each input so field boundaries cannot alias.
     for input in [shell, home] {
         hash.update((input.len() as u64).to_le_bytes());
         hash.update(input.as_bytes());
@@ -605,7 +466,6 @@ fn cached_test_shell_path(cache: &Path, probe: impl FnOnce() -> Option<String>) 
         None => "0\n".to_string(),
     };
     let temporary = cache.with_extension(uuid::Uuid::new_v4().to_string());
-    // Publish only complete files; simultaneous misses may probe independently.
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -694,9 +554,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
-    /// The bgsrv-ub shape: a resident executor whose home is `~/.cairn-exec`
-    /// on a machine where `~/.cairn/bin/cairn` is somebody's old CLI. The
-    /// runner-installed CLI's directory must come first, or the stale one runs.
     #[test]
     fn an_executor_home_bin_leads_ahead_of_the_default_cairn_bin() {
         let composed = compose_executor_path(
@@ -715,8 +572,6 @@ mod tests {
         );
     }
 
-    /// npm's twin: `<home>/bin/npm` is the wrapper running the publication's
-    /// tree, and a host's npm later on PATH must never answer for it.
     #[cfg(not(windows))]
     #[test]
     fn a_cells_bare_npm_is_the_executor_bins_wrapper() {
@@ -741,8 +596,6 @@ mod tests {
         );
     }
 
-    /// A colocated executor shares the runner's home, and its PATH is the
-    /// runner's agent PATH with no duplicated entry.
     #[test]
     fn a_colocated_executor_path_is_the_agent_path() {
         let bin = Path::new("/home/dev/.cairn/bin");
@@ -818,9 +671,6 @@ mod tests {
         assert_eq!(resolve_on_path(&path, ';', "CMD;../exe;.BAT", "npm"), None);
     }
 
-    /// The Unix lookup is literal: a `cargo.exe` sitting on a Unix PATH is not
-    /// the `cargo` a spawn would find, and claiming otherwise would advertise a
-    /// toolchain that cannot run.
     #[test]
     fn unix_resolution_never_invents_an_executable_suffix() {
         let temp = tempfile::tempdir().unwrap();
@@ -830,8 +680,6 @@ mod tests {
         assert_eq!(resolve_on_path(&path, ':', "", "cargo"), None);
     }
 
-    /// The composed Windows PATH names install locations that need not exist;
-    /// an absent directory is skipped, not treated as a resolution failure.
     #[test]
     fn resolution_skips_empty_and_absent_path_entries() {
         let temp = tempfile::tempdir().unwrap();
@@ -844,8 +692,6 @@ mod tests {
         );
     }
 
-    /// A directory named like the program is not the program. `is_file` is what
-    /// keeps `.../cargo/` from being reported as a resolved `cargo`.
     #[test]
     fn resolution_ignores_a_directory_sharing_the_program_name() {
         let temp = tempfile::tempdir().unwrap();
@@ -855,8 +701,6 @@ mod tests {
         assert_eq!(resolve_on_path(&path, ':', "", "cargo"), None);
     }
 
-    /// A program named by path is used as given. Searching PATH for it would
-    /// report a directory that had no part in running it.
     #[test]
     fn a_program_named_by_path_is_not_searched_for_on_path() {
         let temp = tempfile::tempdir().unwrap();
@@ -883,9 +727,6 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// `execvp` passes over a file it cannot execute and keeps walking PATH, so
-    /// the in-process resolution must as well, or it would name a different
-    /// program than the forked lookup it replaces.
     #[cfg(not(windows))]
     #[test]
     fn spawn_resolution_skips_files_without_an_execute_bit() {
@@ -912,8 +753,6 @@ mod tests {
         );
     }
 
-    /// A file this user cannot execute is passed over even when some other
-    /// class of user holds an execute bit on it, as `execvp` does after EACCES.
     #[cfg(not(windows))]
     #[test]
     fn resolution_requires_execute_permission_for_this_user() {
@@ -923,8 +762,6 @@ mod tests {
         let second = temp.path().join("second");
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
-        // Other-execute only, and owned by this user: an ordinary user may not
-        // run it, while root may run any file carrying some execute bit.
         for (dir, mode, says) in [(&first, 0o645, "first"), (&second, 0o755, "second")] {
             let tool = dir.join("tool");
             std::fs::write(&tool, format!("#!/bin/sh\nprintf {says}\n")).unwrap();
@@ -945,11 +782,6 @@ mod tests {
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected_output);
     }
 
-    /// Relative and empty PATH entries are read against the *child's* working
-    /// directory, which the caller sets after the command is built. The
-    /// resolver must not answer for them from this process's directory: the
-    /// child has to find `bin/tool` and `./tool` under its own cwd ahead of
-    /// an absolute fallback later in PATH.
     #[cfg(not(windows))]
     #[test]
     fn relative_path_entries_resolve_against_the_childs_directory() {
@@ -977,7 +809,6 @@ mod tests {
 
         assert_eq!(run(format!("bin:{}", fallback.display())), "child-bin");
         assert_eq!(run(format!(":{}", fallback.display())), "child-cwd");
-        // An absolute entry ahead of any relative one decides on its own.
         assert_eq!(run(format!("{}:bin", fallback.display())), "fallback");
         assert_eq!(
             command_on_path("tool", &format!("{}:bin", fallback.display())).get_program(),
@@ -985,9 +816,6 @@ mod tests {
         );
     }
 
-    /// The resolved command runs the program it names while the child still
-    /// sees the PATH it was given, and a name that resolves nowhere is left
-    /// bare to fail exactly as an unresolved spawn would.
     #[cfg(not(windows))]
     #[test]
     fn command_on_path_resolves_the_program_under_the_given_path() {
@@ -1010,12 +838,8 @@ mod tests {
         assert_eq!(unresolved.get_program(), "no-such-tool-anywhere");
     }
 
-    /// rc-file chatter before the sentinel is never a variable, and a value
-    /// that spans lines is dropped rather than passed truncated.
     #[test]
     fn the_login_env_is_read_after_the_sentinel_and_drops_multiline_values() {
-        // A multiline value whose continuation looks like a variable must not
-        // invent one or override a real one.
         let output = format!(
             "PATH=/from/rc/noise\nWelcome back!\n{LOGIN_ENV_SENTINEL}\n\
              PATH=/opt/homebrew/bin:/usr/bin\0GH_HOST=github.com\0\
@@ -1033,7 +857,6 @@ mod tests {
         assert!(!env.contains_key("BANNER"));
         assert_eq!(env.len(), 4);
         assert!(parse_login_env("PATH=/no/sentinel\0").is_empty());
-        // An `env` that ignored `-0` printed lines, which are not records.
         let lines = format!("{LOGIN_ENV_SENTINEL}\nPATH=/usr/bin\nGH_HOST=github.com\n");
         assert!(parse_login_env(&lines).is_empty());
     }

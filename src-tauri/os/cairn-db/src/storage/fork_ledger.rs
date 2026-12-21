@@ -60,7 +60,6 @@ pub async fn sources(db: &LocalDb, contribution_id: &str) -> DbResult<Vec<Source
     .await
 }
 
-// A reference belongs to the issue, not to any individual landing.
 pub(super) const OWED_REFERENCE: &str = "s.issue_id IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM upstream_contribution_sources done WHERE done.contribution_id=c.id
      AND done.issue_id=s.issue_id AND done.referenced_state=c.state)";
@@ -218,7 +217,6 @@ pub async fn mark_upstreamed(db: &LocalDb, mark: NewMark<'_>) -> DbResult<bool> 
     Ok(changed > 0)
 }
 
-/// Clear the exact mark the caller read, not a later mark on the same landing.
 pub async fn clear_manual_mark(
     db: &LocalDb,
     project_id: &str,
@@ -325,7 +323,6 @@ pub async fn cursor(db: &LocalDb, project_id: &str) -> DbResult<Option<Cursor>> 
     .await
 }
 
-/// Landing commits and combined `base..head` ranges compared through the cursor.
 pub async fn coverage(db: &LocalDb, project_id: &str) -> DbResult<HashSet<String>> {
     Ok(db
         .query_all(
@@ -338,8 +335,6 @@ pub async fn coverage(db: &LocalDb, project_id: &str) -> DbResult<HashSet<String
         .collect())
 }
 
-/// Move the cursor and its coverage together, so a reader never pairs a tip
-/// with a coverage set that was not compared through it.
 pub async fn advance_cursor(
     db: &LocalDb,
     project_id: &str,

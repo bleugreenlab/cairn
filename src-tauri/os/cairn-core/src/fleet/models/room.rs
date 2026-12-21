@@ -1,21 +1,3 @@
-//! Room: what the model residents on a machine take from the memory batch
-//! work uses, and how a loading model drains the work already on its gang.
-//!
-//! A resident's reservation on a machine is its footprint there, and the part
-//! it holds back from batches is the part it has not taken yet: `footprint -
-//! allocated now`. A loading model therefore keeps nearly all of its footprint
-//! off-limits, and a healthy one keeps almost none, so batches run beside it as
-//! measured room allows. A model held in discrete VRAM takes nothing batches
-//! use and never refuses one.
-//!
-//! A reserving start goes on FIT, not on empty: once every gang machine's
-//! measured free memory covers the model's need, work still running there is
-//! no reason to wait, and short of it only the memory it needs is drained
-//! ([`drain`]). Every start has a need to drain for: measured, stated, or
-//! predicted from what its profile runs
-//! ([`crate::orchestrator::inference_control::need_of`]); one with nothing to
-//! predict from is refused before it reaches the drain.
-
 use std::collections::BTreeMap;
 
 #[cfg(test)]
@@ -28,33 +10,19 @@ use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_fleet::model_room::RunningBatch;
 use cairn_inference::control::gib;
 
-/// How long a reserving start lets the restartable batch work already on its
-/// machines run before it preempts the checks whose measured memory is in its
-/// way. Well inside the act side's fit bound
-/// ([`cairn_inference::control::FIT_WAIT_SECS`]), so preempted work has time to
-/// end and its memory to be measured free before the start gives up.
 pub const DRAIN_BOUND_SECS: u64 = 300;
 
-/// What one machine has left for a deployment and what the deployment needs
-/// there, both in bytes of the same kind of memory (system RAM on a
-/// unified-memory machine, VRAM on a discrete card). `None` free memory is
-/// unmeasured; a `None` need is a share of memory the machine has not
-/// reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Room {
     pub free_bytes: Option<u64>,
     pub need_bytes: Option<u64>,
 }
 
-/// One machine short of room: its name, what it has free and what the
-/// deployment needs there, either unknown until the machine reports it.
 pub type Shortfall = (String, Option<u64>, Option<u64>);
 
-/// Whether a gang fits, from each machine's [`Room`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fit {
     Fits,
-    /// These machines lack room, or have not reported enough to tell.
     Short(Vec<Shortfall>),
 }
 
@@ -82,9 +50,6 @@ impl Fit {
     }
 }
 
-/// Whether every machine has the room the deployment needs on it. A machine
-/// with no measured free memory, or whose need is a share of memory it has not
-/// reported, does not fit: an unmeasured reading is never read as room.
 pub fn fit(rooms: &BTreeMap<String, Room>) -> Fit {
     let short: Vec<_> = rooms
         .iter()
@@ -100,59 +65,34 @@ pub fn fit(rooms: &BTreeMap<String, Room>) -> Fit {
     }
 }
 
-/// One gang machine as the drain sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GangMachine {
     pub room: Room,
-    /// Whether the memory the deployment needs here is the memory batch work
-    /// uses: system RAM, as on a unified-memory machine. False for a discrete
-    /// card, whose VRAM no batch touches, so stopping a batch frees none of
-    /// what the deployment is short of.
     pub shared_with_batches: bool,
     pub capacity_limited: bool,
     pub batches: Vec<RunningBatch>,
 }
 
-/// A batch to stop so the deployment fits, with the readings behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreemptionChoice {
     pub machine: String,
     pub request_id: String,
     pub attempt_id: String,
-    /// What the batch held when it was chosen.
     pub resident_bytes: u64,
-    /// What the deployment needs on the machine, and what was free there.
     pub need_bytes: u64,
     pub free_bytes: u64,
 }
 
-/// What a reserving start does next about the batch work on its machines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drain {
-    /// Send the start: every gang machine has the room.
     Start,
-    /// Keep waiting, with what it waits on.
     Wait(String),
-    /// Stop these batches, then keep waiting for their memory.
     Preempt {
         batches: Vec<PreemptionChoice>,
         waiting: String,
     },
 }
 
-/// Drain a reserving start's machines. Placement already keeps new batches
-/// off the room the model has not taken ([`cairn_fleet::model_room::resident_misfit`]), so this decides
-/// only about the work already there.
-///
-/// The start goes on FIT, not on empty, and never waits for its machines to
-/// run no batch work: the only conflict is memory. Short of room, restartable
-/// work is left to finish for [`DRAIN_BOUND_SECS`]; past that, only checks
-/// whose measured memory is in the way are preempted, the fewest that cover
-/// each short machine's shortfall, largest first. Agent turns and unmeasured
-/// batches are never preempted. All or nothing across the gang: when any short
-/// machine cannot be covered that way, nothing is preempted anywhere, because
-/// the start could not be sent anyway. `predicted` is how the need was
-/// predicted, when nothing measured or stated it, and the wait says so.
 pub fn drain(
     gang: &BTreeMap<String, GangMachine>,
     predicted: Option<&str>,
@@ -331,9 +271,6 @@ mod tests {
     const T0: i64 = 1_000_000;
     const GIB: u64 = 1 << 30;
 
-    /// bbs: a 4090's VRAM in use, and an integrated Radeon's mapped system
-    /// memory beside it. The footprint a model on the card is measured by is
-    /// the card's alone; on an APU-only machine the GTT share is the figure.
     #[test]
     fn an_integrated_gpu_beside_a_card_adds_nothing_to_its_vram() {
         use cairn_common::executor_protocol::{
@@ -379,8 +316,6 @@ mod tests {
         assert_eq!(gpu_allocated_bytes(&host(vec![integrated])), Some(GIB));
     }
 
-    /// An Apple machine whose driver counter reads 20 MB under a 15.8 GiB
-    /// MLX model, with the engines' own readings beside it.
     fn apple_host(engines: Vec<EngineMemoryReading>) -> HostHealth {
         use cairn_common::executor_protocol::{GpuDevice, GpuVendor, UnifiedPool};
         HostHealth {
@@ -474,8 +409,6 @@ mod tests {
             deployment: deployment.into(),
             ..resident(phase, Some(held_gib), true)
         };
-        // Inkling healthy at its stated 34 GB (as GiB here), another model
-        // loading toward 40 GiB and 30 GiB of the way there.
         let residents = vec![
             resident(INKLING, "healthy", 32),
             resident("loading", "starting", 40),
@@ -491,8 +424,6 @@ mod tests {
             10 * GIB,
             "the loading model's progress is credited from its own engine"
         );
-        // One engine unread: nothing is credited, and the loading model's
-        // whole footprint stays held back, never the 20 MB counter's view.
         let unread = apple_host(vec![engine(
             INKLING,
             EngineMemoryState::Complete,
@@ -529,8 +460,6 @@ mod tests {
                 held_bytes: 0
             }
         );
-        // 110 GiB free, 100 GiB of it about to go to the model: a 20 GiB
-        // batch does not fit beside it, though it fits the raw reading.
         let Some(PlacementRejectionReason::ModelResident {
             model,
             phase,
@@ -548,7 +477,6 @@ mod tests {
             None,
             "what the model leaves is still room"
         );
-        // Half loaded: half its footprint is already taken from the reading.
         assert_eq!(
             resident_room(&loading, Some(60 * GIB)).unmet_bytes,
             40 * GIB
@@ -572,8 +500,6 @@ mod tests {
             None,
             "an unread GPU never counts a healthy model twice"
         );
-        // Short of room, evicting it would return its memory: it is the
-        // reason, so placement may evict it.
         assert!(matches!(
             resident_misfit(20 * GIB, 64 * GIB, &healthy, Some(100 * GIB)),
             Some(PlacementRejectionReason::ModelResident { .. })
@@ -597,8 +523,6 @@ mod tests {
             evictable_at_unix_ms: None,
             ..resident("healthy", Some(101), true)
         };
-        // sp1 with DeepSeek pinned and healthy and 20 GiB free while its
-        // checks run: a 24 GiB check waits for those checks, not the model.
         assert_eq!(
             resident_room(std::slice::from_ref(&pinned), Some(101 * GIB)),
             ResidentRoom::default()
@@ -612,8 +536,6 @@ mod tests {
             ),
             None
         );
-        // Beside an unpinned model, only the unpinned one is relief, and it
-        // is the one named.
         let idle = MachineModelResident {
             model: "Qwen/Qwen3-Embedding-8B".into(),
             deployment: "qwen-embed".into(),
@@ -641,7 +563,6 @@ mod tests {
             resident("healthy", Some(40), true),
             resident("starting", Some(50), true),
         ];
-        // 40 GiB is the healthy model's; 20 more is the loading one's so far.
         assert_eq!(
             resident_room(&both, Some(60 * GIB)),
             ResidentRoom {
@@ -682,10 +603,6 @@ mod tests {
         assert_eq!(resident_misfit(8 * GIB, 6 * GIB, &vram, Some(0)), None);
     }
 
-    /// A loading model's footprint is unknown only on a machine that has not
-    /// reported the memory its share is of. That holds back no arithmetic
-    /// "everything": measured work is weighed on the room the machine reports,
-    /// and unmeasured work, which nothing shows fits, is still refused.
     #[test]
     fn a_loading_model_with_no_footprint_holds_back_no_arithmetic_everything() {
         let unknown = [resident("reserving", None, true)];
@@ -751,11 +668,6 @@ mod tests {
         assert!(matches!(fit(&rooms), Fit::Short(_)));
     }
 
-    /// The operator's rule (cairn/5881): a load drains only the memory it
-    /// needs. A profile stating no memory and running vLLM at
-    /// `--gpu-memory-utilization 0.85` needs 0.85 of each 128 GiB Spark,
-    /// predicted, and past the bound only the checks covering that are
-    /// preempted while other work runs on beside it.
     #[test]
     fn a_predicted_need_drains_only_the_checks_covering_it_never_waiting_for_empty() {
         let need = (128 * GIB) as f64 * 0.85;
@@ -804,7 +716,6 @@ mod tests {
         );
         assert!(waiting.contains("a predicted need"), "{waiting}");
 
-        // Room enough on both: the start goes beside every batch still running.
         let roomy = gang_with_free(&gang, 112);
         assert_eq!(drain(&roomy, Some(how), T0, T0), Drain::Start);
     }
@@ -822,8 +733,6 @@ mod tests {
             .collect()
     }
 
-    /// A share of memory a machine has not reported waits on that reading,
-    /// preempting nothing, however many batches run or how long it has waited.
     #[test]
     fn a_share_of_unreported_memory_waits_for_the_reading_and_preempts_nothing() {
         let gang = gang(vec![(

@@ -1,53 +1,23 @@
-//! A pool's three windows for the models placement runs on it: the idle
-//! window, the minimum residency and the load bound.
-//!
-//! One idle window governs both directions of a pool's idleness: a resident
-//! with no request for that long may be evicted when other work is refused
-//! for its room, and a pool with no batch work for that long places its warm
-//! model. It derives from what a reload costs now, with one operator override
-//! per pool. The minimum residency and the load bound always derive: a load
-//! measured at four minutes is protected for sixteen and given up at twelve,
-//! whatever anyone sets. The multiples are starting values, not a cost model.
-//!
-//! What a reload costs now is each deployment's latest measured engine load:
-//! the time from its engine's launch to health, which its head clocks apart
-//! from fetching weights, pulling an image or installing a runtime
-//! ([`inference_control::reference_load`](crate::orchestrator::inference_control::reference_load)).
-//! A load whose start was not split measures nothing here, since its startup
-//! total may be mostly downloading; with no engine load measured, the
-//! built-in windows hold. The pool takes the slowest of its deployments'
-//! figures, since its windows must cover reloading whichever model it holds.
-//! It is never the slowest load on record, which would let one load on a
-//! saturated machine govern the pool for as long as the record kept it.
-
 use std::fmt;
 
 use serde::Serialize;
 
-/// Epoch milliseconds.
 pub type Ms = i64;
 
-/// The load a pool's windows derive from: an engine load, from launch to
-/// health, in whole seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeasuredLoad {
     pub secs: u64,
 }
 
-/// Where an effective setting came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SettingOrigin {
-    /// The operator set the pool's idle window.
     Operator,
-    /// Derived from the latest measured load on the pool (see the module).
     Measured(MeasuredLoad),
-    /// No load recorded yet.
     BuiltIn,
 }
 
-/// One effective setting and its origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Setting {
@@ -76,24 +46,14 @@ impl fmt::Display for Setting {
     }
 }
 
-/// The windows a pool's models run under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveSettings {
-    /// How long a resident goes without a request before it may be evicted
-    /// for room, and how long the pool goes without batch work before it
-    /// places its warm model.
     pub idle: Setting,
-    /// How long a resident stays after it comes healthy, whatever else wants
-    /// its machines.
     pub min_residency: Setting,
-    /// How long a load may take, from the head starting it, before it is
-    /// given up and the requests waiting on it fail.
     pub load_bound: Setting,
 }
 
-/// One setting's derivation: `multiple` times the measured load, never below
-/// `floor`, or `built_in` with nothing measured.
 struct Rule {
     multiple: u64,
     floor: u64,
@@ -132,8 +92,6 @@ fn derived(rule: Rule, measured: Option<MeasuredLoad>) -> Setting {
 }
 
 impl EffectiveSettings {
-    /// The windows in force, given the pool's idle override and the load
-    /// they derive from (see the module).
     pub fn derive(idle_override_secs: Option<u64>, measured: Option<MeasuredLoad>) -> Self {
         Self {
             idle: match idle_override_secs {
@@ -155,7 +113,6 @@ impl Default for EffectiveSettings {
     }
 }
 
-/// A duration in seconds as `1h 5m`, `12m 30s` or `45s`.
 pub fn duration_label(secs: u64) -> String {
     let (h, m, s) = (secs / 3_600, (secs % 3_600) / 60, secs % 60);
     match (h, m, s) {
@@ -167,7 +124,6 @@ pub fn duration_label(secs: u64) -> String {
     }
 }
 
-/// How long ago `at` was, or how far off, relative to `now`.
 pub fn relative(at: Ms, now: Ms) -> String {
     let secs = |ms: Ms| u64::try_from(ms / 1_000).unwrap_or(0);
     if at <= now {

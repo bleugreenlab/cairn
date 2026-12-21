@@ -1,81 +1,29 @@
-//! Who is calling, told by the kernel: a Unix socket's peer, identified by its
-//! process lineage.
-//!
-//! A credential in a process's launch environment is readable by every process
-//! of the same user (`KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on
-//! Linux), so a callback that authenticates by one is answerable by anyone who
-//! reads it. A Unix socket needs no credential: the kernel reports which
-//! process connected, and a server that recorded the processes it spawned can
-//! walk the caller's parent chain to one of them. That spawned process is a
-//! *root*, and the root decides what the caller speaks for. The socket's path
-//! is not secret; the lineage check is the access control.
-//!
-//! The rules, which the security thread set as conditions C1 to C4 (cairn/5949,
-//! cairn/6153):
-//!
-//! - **An identity that cannot be recycled (C1).** A pid alone names nothing
-//!   once its process is reaped. On macOS a process is its `p_uniqueid`, and
-//!   each child records its parent's as `p_puniqueid`, so every parent link is
-//!   checked against it. On Linux a process is its pid and start time, and a
-//!   parent may not have started after its child. The peer is identified again
-//!   after the walk, and a peer that changed is refused.
-//! - **Registered before it can be answered for (C2).** The spawner opens a
-//!   [`PendingRoot`] before it spawns and records the root from the unreaped
-//!   child. A caller whose walk finds no root while an earlier registration is
-//!   still open waits for it, bounded, then walks once more. So a child whose
-//!   first act is to connect is admitted, and nothing is granted before its
-//!   root is recorded.
-//! - **Fail closed (C3).** A walk that reaches pid 1, an ancestor it cannot
-//!   read, a broken parent link or its depth limit, without finding a root, is
-//!   refused. A daemonized or reparented process loses access by design.
-//! - **The root decides (C4).** What a root maps to is the server's business;
-//!   this module only answers which root, if any, a peer descends from.
-//!
-//! What a lineage check cannot prove is integrity: a same-user process that
-//! can inject code into a registered lineage (Linux with
-//! `kernel.yama.ptrace_scope` at 0) can make it connect. And attestation is per
-//! connection, so a process that passes its connected socket to another
-//! (`SCM_RIGHTS`) lends its own authority, as handing over a bearer would.
-//! Both are named residuals in `docs/identity.md`.
-
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// The variable naming the callback socket a process reaches its server on.
-/// Not a secret: the path grants nothing without a recorded lineage.
 pub const CALLBACK_SOCKET_ENV: &str = "CAIRN_CALLBACK_SOCKET";
 
-/// How far up a parent chain a walk goes before it gives up.
 const MAX_DEPTH: usize = 64;
 
-/// How long a rootless caller waits for registrations already in flight.
 pub const DEFAULT_PENDING_WAIT: Duration = Duration::from_secs(5);
 
-/// One process lifetime: a pid together with what the kernel never repeats
-/// for it (macOS `p_uniqueid`; Linux start time in clock ticks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LineageId {
     pub pid: u32,
     pub key: u64,
 }
 
-/// What the kernel says about one process, for a walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProcessRecord {
     id: LineageId,
     parent_pid: u32,
-    /// macOS: the parent's `p_uniqueid` as the child recorded it.
     parent_key: Option<u64>,
-    /// macOS: the pid version an audit token carries.
     pid_version: Option<i32>,
 }
 
 impl ProcessRecord {
-    /// Whether `parent` is the process this one was born to (macOS), or at
-    /// least is no younger than it (Linux), so a recycled parent pid is never
-    /// walked through.
     fn is_child_of(&self, parent: &ProcessRecord) -> bool {
         if self.parent_pid != parent.id.pid {
             return false;
@@ -87,8 +35,6 @@ impl ProcessRecord {
     }
 }
 
-/// Why a caller was refused. Every message names pids and reasons, never a
-/// value, since these reach logs and the caller.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("the socket's peer could not be identified: {0}")]
@@ -116,7 +62,6 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// Whether a registration still in flight could change this answer.
     fn awaits_registration(&self) -> bool {
         matches!(
             self,
@@ -125,8 +70,6 @@ impl Refusal {
     }
 }
 
-/// The process at the other end of a Unix socket, as the kernel reported it
-/// when it connected.
 #[derive(Debug)]
 pub struct Peer {
     pid: u32,
@@ -137,8 +80,6 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// The peer of the connected socket `socket`. Read at once on accept: the
-    /// macOS audit token and the Linux pidfd pin the process that connected.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn of(socket: std::os::fd::BorrowedFd<'_>) -> Result<Self, Refusal> {
         platform::peer(socket)
@@ -153,8 +94,6 @@ impl Peer {
         self.pid
     }
 
-    /// The peer's record now, refused unless it is still the process that
-    /// connected.
     fn record(&self) -> Result<ProcessRecord, Refusal> {
         #[cfg(target_os = "macos")]
         {
@@ -167,8 +106,8 @@ impl Peer {
         #[cfg(target_os = "linux")]
         {
             let record = platform::read_record(self.pid).map_err(|_| Refusal::PeerChanged)?;
-            // Read after the record: a live pidfd means the record was this
-            // process's, since the pid cannot have been reused while it lives.
+            // WHY: read after the record: a live pidfd means the record was this process's, since
+            // the pid cannot be reused while it lives.
             if !platform::pidfd_alive(&self.pidfd) {
                 return Err(Refusal::PeerChanged);
             }
@@ -181,8 +120,6 @@ impl Peer {
     }
 }
 
-/// The identity of `pid` as a root is recorded: refused for a process that
-/// is not this process's own live child.
 pub fn child_identity(pid: u32) -> Result<LineageId, String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -202,7 +139,6 @@ pub fn child_identity(pid: u32) -> Result<LineageId, String> {
     }
 }
 
-/// Walk from `start` up its parents to the first process `lookup` names.
 fn walk<R>(
     start: ProcessRecord,
     mut lookup: impl FnMut(&LineageId) -> Option<R>,
@@ -240,7 +176,6 @@ fn read_ancestor(pid: u32) -> Result<ProcessRecord, Refusal> {
 
 struct State<R> {
     roots: HashMap<LineageId, (u64, R)>,
-    /// Registrations opened and not yet closed, by sequence number.
     open: BTreeSet<u64>,
     next: u64,
 }
@@ -250,8 +185,6 @@ struct Inner<R> {
     settled: Condvar,
 }
 
-/// The processes one server spawned and answers for, each mapped to what its
-/// descendants speak for. One map serves the runner and every executor.
 pub struct LineageRoots<R> {
     inner: Arc<Inner<R>>,
 }
@@ -291,9 +224,6 @@ impl<R: Clone + Send + 'static> LineageRoots<R> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Open a registration, before spawning the process it will record. It
-    /// closes when recorded, or when dropped on any failure path, so a spawn
-    /// error, a panic or a cancelled future never leaves it open.
     pub fn pending(&self) -> PendingRoot<R> {
         let mut state = self.lock();
         let seq = state.next;
@@ -314,7 +244,6 @@ impl<R: Clone + Send + 'static> LineageRoots<R> {
         self.lock().roots.get(id).map(|(_, root)| root.clone())
     }
 
-    /// How many roots are recorded.
     pub fn len(&self) -> usize {
         self.lock().roots.len()
     }
@@ -323,16 +252,10 @@ impl<R: Clone + Send + 'static> LineageRoots<R> {
         self.len() == 0
     }
 
-    /// Which root `peer` descends from, and what it maps to.
-    ///
-    /// Blocking: a caller whose first walk finds no root waits up to `wait` for
-    /// registrations opened before it began, then walks once more. Expiry is a
-    /// refusal. Run it off an async executor's worker threads.
     pub fn attest(&self, peer: &Peer, wait: Duration) -> Result<R, Refusal> {
         self.attest_observed(peer, wait, |_| {})
     }
 
-    /// [`Self::attest`], calling `step` with each process the walk visits.
     fn attest_observed(
         &self,
         peer: &Peer,
@@ -352,8 +275,6 @@ impl<R: Clone + Send + 'static> LineageRoots<R> {
         let root = match first {
             Ok(root) => root,
             Err(refusal) if !refusal.awaits_registration() => return Err(refusal),
-            // Nothing was in flight when the walk began, so every root it
-            // could descend from was already recorded.
             Err(refusal) if !in_flight => return Err(refusal),
             Err(_) => {
                 if !self.await_registrations_before(horizon, wait) {
@@ -365,12 +286,10 @@ impl<R: Clone + Send + 'static> LineageRoots<R> {
                 })?
             }
         };
-        // The walk took time; the peer it answered for must still be there.
         peer.record()?;
         Ok(root)
     }
 
-    /// Wait until no registration opened before `horizon` is still open.
     fn await_registrations_before(&self, horizon: u64, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut state = self.lock();
@@ -390,18 +309,12 @@ impl<R: Clone + Send + 'static> LineageRoots<R> {
     }
 }
 
-/// A registration opened before a spawn. Record the spawned child with
-/// [`Self::record`]; dropping it unrecorded closes it as failed.
 pub struct PendingRoot<R: Clone + Send + 'static> {
     roots: LineageRoots<R>,
     seq: Option<u64>,
 }
 
 impl<R: Clone + Send + 'static> PendingRoot<R> {
-    /// Record `pid`, this process's unreaped child, as a root mapping to
-    /// `root`. The identity is read from the child itself; a child that has
-    /// already exited, or is not this process's, is refused, and the
-    /// registration closes as failed so its descendants are refused too.
     pub fn record(mut self, pid: u32, root: R) -> Result<RootGuard<R>, String> {
         let id = child_identity(pid);
         let seq = self.seq.take().expect("a pending root is recorded once");
@@ -426,8 +339,6 @@ impl<R: Clone + Send + 'static> Drop for PendingRoot<R> {
     }
 }
 
-/// A recorded root. Dropping it removes the root, after which its
-/// descendants are refused.
 pub struct RootGuard<R: Clone + Send + 'static> {
     roots: LineageRoots<R>,
     id: LineageId,
@@ -449,8 +360,6 @@ impl<R: Clone + Send + 'static> std::fmt::Debug for RootGuard<R> {
 impl<R: Clone + Send + 'static> Drop for RootGuard<R> {
     fn drop(&mut self) {
         let mut state = self.roots.lock();
-        // A guard removes only its own entry, never a later root that a
-        // recycled identity could in principle have put under the same key.
         if state
             .roots
             .get(&self.id)
@@ -461,12 +370,8 @@ impl<R: Clone + Send + 'static> Drop for RootGuard<R> {
     }
 }
 
-/// Where a server named `name` listens under the Cairn home `home`: a short
-/// path in an owner-only directory, since macOS caps a socket path at 104
-/// bytes. A home too long for that gets a directory under `/tmp` named for the
-/// user and the home instead.
 pub fn socket_path(home: &Path, name: &str) -> PathBuf {
-    // sun_path holds 104 bytes on macOS, 108 on Linux, NUL included.
+    // WHY: sun_path holds 104 bytes on macOS, 108 on Linux, NUL included.
     const LIMIT: usize = 103;
     let preferred = home.join("sock").join(format!("{name}.sock"));
     if preferred.as_os_str().len() <= LIMIT {
@@ -482,9 +387,6 @@ pub fn socket_path(home: &Path, name: &str) -> PathBuf {
         .join(format!("{}-{name}.sock", hex::encode(&digest[..6])))
 }
 
-/// Bind a listener at `path`: its directory created owner-only (and refused
-/// if another user owns it), a stale socket from a previous process removed,
-/// anything else at the path left alone and refused.
 #[cfg(unix)]
 pub fn bind(path: &Path) -> Result<std::os::unix::net::UnixListener, String> {
     use std::os::unix::fs::{
@@ -533,7 +435,7 @@ mod platform {
 
     use super::{Peer, ProcessRecord, Refusal};
 
-    /// `struct proc_uniqidentifierinfo`, from the SDK's `sys/proc_info.h`.
+    // WHY: layout of `struct proc_uniqidentifierinfo` in the macOS SDK's sys/proc_info.h.
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct UniqIdentifierInfo {
@@ -545,8 +447,8 @@ mod platform {
         reserved: [u64; 2],
     }
 
-    /// `struct proc_bsdinfowithuniqid`: the parent pid and both unique ids in
-    /// one read, so they describe one moment.
+    // WHY: layout of `struct proc_bsdinfowithuniqid`; one read keeps the parent pid and both unique
+    // ids from one moment.
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct BsdInfoWithUniqId {
@@ -558,8 +460,7 @@ mod platform {
     const SOL_LOCAL: libc::c_int = 0;
     const LOCAL_PEERTOKEN: libc::c_int = 0x006;
 
-    /// A live process's record. A zombie is not readable this way, so an
-    /// exited process is never a link or a root.
+    // WHY: proc_pidinfo cannot read a zombie, so an exited process is never a link or a root.
     pub(super) fn read_record(pid: u32) -> Result<ProcessRecord, String> {
         let mut info: BsdInfoWithUniqId = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<BsdInfoWithUniqId>() as libc::c_int;
@@ -606,7 +507,6 @@ mod platform {
                 std::io::Error::last_os_error()
             )));
         }
-        // `audit_token_to_pid` and `audit_token_to_pidversion`.
         Ok(Peer {
             pid: token[5],
             pid_version: token[7] as i32,
@@ -620,7 +520,7 @@ mod platform {
 
     use super::{Peer, ProcessRecord, Refusal};
 
-    /// `SO_PEERPIDFD`, Linux 6.5: a pidfd for the process that connected.
+    // WHY: SO_PEERPIDFD needs Linux 6.5.
     const SO_PEERPIDFD: libc::c_int = 77;
 
     pub(super) fn read_record(pid: u32) -> Result<ProcessRecord, String> {
@@ -629,9 +529,8 @@ mod platform {
         parse_stat(pid, &stat).ok_or_else(|| format!("/proc/{pid}/stat is malformed or a zombie's"))
     }
 
-    /// Fields counted from after the command's final `)`, which may itself
-    /// hold spaces and parentheses: 0 the state, 1 the parent, 19 the start
-    /// time. A zombie has no live lineage and is no record.
+    // WHY: comm may hold spaces and parentheses, so fields count from after its final `)`: 0 state,
+    // 1 parent, 19 start time.
     pub(super) fn parse_stat(pid: u32, stat: &str) -> Option<ProcessRecord> {
         let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
         if *fields.first()? == "Z" {
@@ -684,9 +583,8 @@ mod platform {
         let pidfd = if status == 0 && pidfd >= 0 {
             pidfd
         } else {
-            // Before 6.5 the pidfd is opened by pid, a moment after connect;
-            // a peer that exited and was recycled in that moment is the one
-            // gap, named in `docs/identity.md`.
+            // WHY: before Linux 6.5 the pidfd is opened by pid just after connect, so a peer that
+            // exits and has its pid recycled in that moment is an unclosed gap.
             // SAFETY: `pidfd_open` takes a pid and flags and returns a new fd.
             let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, cred.pid, 0) };
             if opened < 0 {
@@ -702,7 +600,6 @@ mod platform {
         Ok(Peer { pid, pidfd })
     }
 
-    /// Whether the process `pidfd` pins is still running.
     pub(super) fn pidfd_alive(pidfd: &OwnedFd) -> bool {
         // SAFETY: signal 0 only checks; the pidfd is open.
         let sent = unsafe {
@@ -746,14 +643,10 @@ mod tests {
         }
     }
 
-    /// What a forked process does: only async-signal-safe calls.
     #[derive(Clone, Copy)]
     enum Act {
-        /// Connect, then hold the connection until the server hangs up.
         Connect,
-        /// Fork a grandchild that sleeps, connects and holds; exit at once.
         OrphanThenConnect,
-        /// Fork a grandchild that connects at once and holds; then wait for it.
         ParentOfConnector,
     }
 
@@ -775,7 +668,6 @@ mod tests {
         }
     }
 
-    /// Fork a child that performs `act` against `path`. Answers its pid.
     fn fork(act: Act, path: &Path) -> u32 {
         let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: the child calls only async-signal-safe functions.
@@ -818,8 +710,6 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(200);
 
-    /// C1: a root recorded under an identity that is not the process at that
-    /// pid now answers for nothing.
     #[test]
     fn a_root_recorded_with_a_mismatched_start_identity_is_refused() {
         let socket = socket();
@@ -840,8 +730,6 @@ mod tests {
         reap(child);
     }
 
-    /// C1: a peer that is gone by the end of the walk is refused, even though
-    /// the walk itself found its root.
     #[test]
     fn a_peer_that_changes_during_the_walk_is_refused() {
         let socket = socket();
@@ -853,7 +741,6 @@ mod tests {
         let mut stream = Some(stream);
         let refused = roots
             .attest_observed(&peer, SHORT, |_| {
-                // The connector exits and is reaped mid-walk.
                 if let Some(stream) = stream.take() {
                     drop(stream);
                     reap(child);
@@ -863,8 +750,6 @@ mod tests {
         assert_eq!(refused, Refusal::PeerChanged);
     }
 
-    /// C2: a child whose very first act is to connect is admitted, though its
-    /// root is recorded only afterwards.
     #[test]
     fn a_child_that_connects_before_its_root_is_recorded_is_admitted() {
         let socket = socket();
@@ -882,8 +767,6 @@ mod tests {
         reap(child);
     }
 
-    /// Condition 1: the wait for a registration is bounded, and its expiry is
-    /// a refusal, never an admission.
     #[test]
     fn a_registration_that_never_finishes_ends_in_refusal() {
         let socket = socket();
@@ -901,8 +784,6 @@ mod tests {
         reap(child);
     }
 
-    /// Condition 3: a registration dropped on a failure path closes, so a
-    /// rootless caller is refused at once rather than after the bound.
     #[test]
     fn a_dropped_registration_closes_and_never_delays_a_refusal() {
         let socket = socket();
@@ -927,15 +808,12 @@ mod tests {
         reap(child);
     }
 
-    /// C3 and condition 2: a child that forks and exits before its root is
-    /// recorded leaves no root, and its orphaned grandchild is refused.
     #[test]
     fn an_orphan_whose_root_exited_before_recording_is_refused() {
         let socket = socket();
         let roots = LineageRoots::<&str>::new();
         let pending = roots.pending();
         let child = fork(Act::OrphanThenConnect, &socket.path);
-        // Let the child exit (a zombie until reaped) before recording.
         std::thread::sleep(Duration::from_millis(100));
         assert!(
             pending.record(child, "run-a").is_err(),
@@ -951,8 +829,6 @@ mod tests {
         drop(stream);
     }
 
-    /// C3: a double-forked process whose recorded parent has exited has been
-    /// reparented, and its root no longer answers for it.
     #[test]
     fn a_reparented_descendant_of_a_recorded_root_is_refused() {
         let socket = socket();
@@ -970,8 +846,6 @@ mod tests {
         drop(stream);
     }
 
-    /// C4 and C6: with roots for two runs, a descendant of one is attested as
-    /// that run and never the other, and a process outside both gets nothing.
     #[test]
     fn a_descendant_is_attested_as_its_own_root_and_an_outsider_as_none() {
         let socket = socket();
@@ -990,8 +864,8 @@ mod tests {
         let (server_side, _) = socket.listener.accept().unwrap();
         let peer = Peer::of(server_side.as_fd()).unwrap();
         assert_eq!(peer.pid(), std::process::id());
-        // Under an operator's terminal the walk can meet a root-owned
-        // ancestor (`login`) it may not read before it reaches pid 1.
+        // WHY: under an operator's terminal the walk can meet a root-owned ancestor (`login`) it
+        // may not read before it reaches pid 1.
         assert!(matches!(
             roots.attest(&peer, SHORT),
             Err(Refusal::NoRoot { .. } | Refusal::AncestorUnreadable { .. })
@@ -1001,7 +875,6 @@ mod tests {
         reap(b);
     }
 
-    /// A dropped root answers for nothing more.
     #[test]
     fn a_removed_root_admits_nothing() {
         let socket = socket();

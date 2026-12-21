@@ -1,6 +1,5 @@
 use super::*;
 
-/// One observation row of suite `rust-tests` on linux, as a fixture writes it.
 pub(crate) struct Obs<'a> {
     pub(crate) id: &'a str,
     pub(crate) commit: &'a str,
@@ -11,15 +10,12 @@ pub(crate) struct Obs<'a> {
     pub(crate) failure_kind: Option<&'a str>,
     pub(crate) exit_code: i64,
     pub(crate) compile: Option<&'a str>,
-    /// The lane contract's input key and verdict environment it ran under.
     pub(crate) input: &'a str,
     pub(crate) environment: &'a str,
-    /// (test, status, attempt_count, flaky)
     pub(crate) tests: &'a [(&'a str, &'a str, i64, bool)],
 }
 
 impl<'a> Obs<'a> {
-    /// A complete whole-suite main row that passed `a` and `b`.
     pub(crate) fn green(id: &'a str, commit: &'a str) -> Self {
         Self {
             id,
@@ -37,7 +33,6 @@ impl<'a> Obs<'a> {
         }
     }
 
-    /// A complete whole-suite main row that failed `a`.
     pub(crate) fn red(id: &'a str, commit: &'a str) -> Self {
         Self {
             exit_code: 100,
@@ -47,7 +42,6 @@ impl<'a> Obs<'a> {
     }
 }
 
-/// A migrated database holding project `p` (key `cairn`).
 pub(crate) async fn ledger(temp: &tempfile::TempDir) -> LocalDb {
     let db = LocalDb::open_migrated_for_test(temp.path().join("evidence.db"))
         .await
@@ -120,8 +114,6 @@ pub(crate) fn test_failure(id: &str) -> FailureIdentity {
     identity(FailureKind::Test { id: id.into() })
 }
 
-/// A test lane whose build broke: stored incomplete, no failure kind, with
-/// rustc's structured error.
 const COMPILE_BREAK: &str = r#"{"kind":"failed","command":"cargo nextest run","diagnostics":[{"code":"E0061","message":"m","package":"cairn-core","primary":{"file":"src-tauri/os/cairn-core/src/lib.rs","line":5}}]}"#;
 
 async fn verdict_of(db: &LocalDb, id: &str) -> LaneVerdict {

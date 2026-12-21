@@ -1,35 +1,16 @@
-//! Standing grants of reach (tenet 1531): an agent asks once for a named reach
-//! (a host it logs in to, a signed-in tool), the operator accepts it with one
-//! verified press, and the holder's runs use it by citing its label.
-//!
-//! The request freezes one [`GrantAct`] at filing: the label, the holder, the
-//! lifetime, the executor the reach lives on, and every resolved
-//! [`ResolvedReach`] with its [`ReachWidening`]. The card's text, the material
-//! projection the press signs and the minted `authority_grants` rows all derive
-//! from that one stored act, and nothing is resolved again at accept or mint.
-//! A minted row binds its widening by [`ReachWidening::fingerprint`], so a row
-//! whose stored widening no longer fingerprints to what was signed covers
-//! nothing.
-
 use serde::{Deserialize, Serialize};
 
 use crate::authorization::{AuthorityPlace, CanonicalEncoder};
 use crate::signed_in_tool::{SignedInTool, WITHHELD_FROM_FENCED_RUNS};
 
-/// The provider a host login is granted under: `ExternalAccount{ssh, user@host}`.
 pub const SSH_PROVIDER: &str = "ssh";
-/// The home-relative directory a host grant lifts from the read denylist.
 pub const SSH_HOME_READ: &str = ".ssh";
-/// How long a label may be.
 pub const MAX_LABEL_CHARS: usize = 48;
-/// How many reaches one grant may name.
 pub const MAX_REACHES: usize = 8;
 
 const WIDENING_DOMAIN: &str = "cairn.grant.widening";
 const WIDENING_ENCODING: u32 = 1;
 
-/// A label is the operator-facing name of a grant (`sgpd-rig`): lowercase
-/// letters, digits and single hyphens, starting with a letter.
 pub fn validate_label(label: &str) -> Result<(), String> {
     let shape = "a grant label is lowercase letters, digits and hyphens, starting with a letter, at most 48 characters (`sgpd-rig`)";
     let mut chars = label.chars();
@@ -48,8 +29,6 @@ pub fn validate_label(label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A host login an agent names: `user@host`, as ssh takes it. The host may be
-/// a name from the operator's ssh config.
 pub fn validate_host_account(account: &str) -> Result<(), String> {
     let refused = || {
         format!(
@@ -72,7 +51,6 @@ pub fn validate_host_account(account: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The withheld login a tool name resolves to (`gh` is GitHub's).
 pub fn withheld_tool(tool: &str) -> Option<&'static SignedInTool> {
     WITHHELD_FROM_FENCED_RUNS
         .iter()
@@ -80,7 +58,6 @@ pub fn withheld_tool(tool: &str) -> Option<&'static SignedInTool> {
         .find(|withheld| withheld.tool == tool || withheld.provider == tool)
 }
 
-/// The withheld login a provider names.
 pub fn withheld_provider(provider: &str) -> Option<&'static SignedInTool> {
     WITHHELD_FROM_FENCED_RUNS
         .iter()
@@ -88,14 +65,12 @@ pub fn withheld_provider(provider: &str) -> Option<&'static SignedInTool> {
         .find(|withheld| withheld.provider == provider)
 }
 
-/// What one reach an agent asks for names, before Cairn resolves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReachAsk {
-    /// Log in to `account` (`user@host`) with the operator's ssh keys.
-    Host { account: String },
-    /// Use a signed-in tool (`gh`) as the account its login selects. An
-    /// `account` the agent names must equal the one the executor observes.
+    Host {
+        account: String,
+    },
     Tool {
         tool: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,8 +78,6 @@ pub enum ReachAsk {
     },
 }
 
-/// Whether the grant is for the whole project until revoked, or for the
-/// asking run alone. Chosen at filing and signed with the rest of the act.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantLifetime {
@@ -122,29 +95,20 @@ impl GrantLifetime {
     }
 }
 
-/// Whose runs may cite a grant. Matched against facts read from the citing
-/// run's own job at use time, never against anything the run wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "holder", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GrantHolder {
-    /// Every run in the project, its sub-agent tasks included.
-    Project { project_id: String },
-    /// The one run that asked (a `once` grant).
-    Run { project_id: String, run_id: String },
-    /// Every run acting for one thread, its sub-agent tasks included. A run
-    /// that acts for no thread is not inside it.
+    Project {
+        project_id: String,
+    },
+    Run {
+        project_id: String,
+        run_id: String,
+    },
     Thread {
         project_id: String,
         thread_id: String,
     },
-    /// Every run of one issue, across its re-runs and fresh nodes, while the
-    /// issue is unresolved. Each act is still the acting run's own.
-    ///
-    /// `under_thread` is set when a thread delegated the grant out of its own
-    /// authority: the issue is then inside the holder only while that thread
-    /// is its nearest thread ancestor and is active, so moving the issue away
-    /// or closing the thread ends the grant at its next check. An operator's
-    /// standing approval sets none.
     Issue {
         project_id: String,
         issue_id: String,
@@ -154,7 +118,6 @@ pub enum GrantHolder {
 }
 
 impl GrantHolder {
-    /// The key one live label is unique under.
     pub fn key(&self) -> String {
         match self {
             Self::Project { project_id } => format!("project:{project_id}"),
@@ -180,7 +143,6 @@ impl GrantHolder {
         }
     }
 
-    /// Whether a run with these facts is inside the holder.
     pub fn covers(&self, facts: &HolderFacts) -> bool {
         match self {
             Self::Project { project_id } => facts.project_id == *project_id,
@@ -213,24 +175,19 @@ impl GrantHolder {
     }
 }
 
-/// The holder key of an issue: `project:{p}/issue:{id}`.
 pub fn issue_holder_key(project_id: &str, issue_id: &str) -> String {
     format!("project:{project_id}/issue:{issue_id}")
 }
 
-/// The issue a run belongs to, read from storage when the run asks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HolderIssue {
     pub issue_id: String,
-    /// Whether the issue is resolved (merged, closed or done).
     pub resolved: bool,
-    /// The issue's nearest thread ancestor, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread: Option<ParentThread>,
 }
 
-/// An issue's nearest thread ancestor and whether that thread is active.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParentThread {
@@ -238,23 +195,19 @@ pub struct ParentThread {
     pub active: bool,
 }
 
-/// Who a citing run is, read from its own job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HolderFacts {
     pub project_id: String,
     pub run_id: String,
-    /// The thread the run acts for, when it acts for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    /// The issue the run belongs to, when it belongs to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<HolderIssue>,
 }
 
-/// The machine a reach lives on, by the identities the runner's registry
-/// gives it. Its display name is not part of the binding: anyone who renames
-/// the executor controls it.
+// WHY: the executor's display name is not part of the binding: anyone who
+// renames the executor controls it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GrantExecutor {
@@ -263,24 +216,17 @@ pub struct GrantExecutor {
     pub device_id: String,
 }
 
-/// What a cited grant adds to a fenced run's own policy, frozen at filing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReachWidening {
     pub executor: GrantExecutor,
-    /// Directories under the executor account's home that come off the read
-    /// denylist and are allowed for reads (never writes): `.ssh` for a host.
     #[serde(default)]
     pub home_reads: Vec<String>,
-    /// Withheld logins this run holds, by provider: `github` for `gh`.
     #[serde(default)]
     pub lifted_logins: Vec<String>,
 }
 
 impl ReachWidening {
-    /// The digest a minted row binds. Covers the executor, the reads and the
-    /// lifted logins, each list in sorted order, so any change to what the
-    /// widening opens is a new grant and a new card.
     pub fn fingerprint(&self) -> String {
         let mut encoder = CanonicalEncoder::new(WIDENING_DOMAIN, WIDENING_ENCODING);
         encoder.field("runner_device_id", &self.executor.runner_device_id);
@@ -292,8 +238,6 @@ impl ReachWidening {
         encoder.finish()
     }
 
-    /// The union of several widenings on one executor; `None` when they name
-    /// different machines, which one run cannot satisfy.
     pub fn union<'a>(widenings: impl IntoIterator<Item = &'a ReachWidening>) -> Option<Self> {
         let mut widenings = widenings.into_iter();
         let mut merged = widenings.next()?.clone();
@@ -322,7 +266,6 @@ fn sorted(values: &[String]) -> Vec<String> {
     values
 }
 
-/// The two kinds a grant can name in this version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReachKind {
@@ -330,24 +273,18 @@ pub enum ReachKind {
     Tool,
 }
 
-/// One reach as Cairn resolved it at filing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResolvedReach {
     pub kind: ReachKind,
-    /// `ssh`, or the signed-in tool's provider (`github`).
     pub provider: String,
-    /// The host login (`dev@bgcar`), or the account the tool's local
-    /// configuration selects on the executor, as the executor asserted it.
     pub account: String,
-    /// The program, for a tool (`gh`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     pub widening: ReachWidening,
 }
 
 impl ResolvedReach {
-    /// The place a minted row names.
     pub fn place(&self) -> AuthorityPlace {
         AuthorityPlace::ExternalAccount {
             provider: self.provider.clone(),
@@ -355,7 +292,6 @@ impl ResolvedReach {
         }
     }
 
-    /// What this reach opens, in the operator's words.
     pub fn sentence(&self, machine: &str) -> String {
         match self.kind {
             ReachKind::Host => format!(
@@ -385,8 +321,6 @@ impl ResolvedReach {
     }
 }
 
-/// The frozen act of a `grant` request: everything the card shows, the press
-/// signs and acceptance mints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GrantAct {
@@ -395,16 +329,12 @@ pub struct GrantAct {
     pub project_key: String,
     pub lifetime: GrantLifetime,
     pub holder: GrantHolder,
-    /// The executor's display name when the request was filed, for the card.
     pub machine: String,
     pub reach: Vec<ResolvedReach>,
-    /// The node that asked, for provenance and a `once` holder's wording.
     pub asker_node: String,
 }
 
 impl GrantAct {
-    /// The first line of the card: the lifetime, before anything else, since
-    /// the press offers no other choice than accepting or declining it.
     pub fn lifetime_line(&self) -> String {
         match self.lifetime {
             GrantLifetime::Always => format!(
@@ -415,12 +345,10 @@ impl GrantAct {
         }
     }
 
-    /// The card's title: `<project> wants <label>`.
     pub fn headline(&self) -> String {
         format!("{} wants {}", self.project_key, self.label)
     }
 
-    /// What each reach opens, one sentence each.
     pub fn reach_lines(&self) -> Vec<String> {
         self.reach
             .iter()
@@ -428,17 +356,14 @@ impl GrantAct {
             .collect()
     }
 
-    /// Every reach's widening as one, on the one executor they share.
     pub fn widening(&self) -> Option<ReachWidening> {
         ReachWidening::union(self.reach.iter().map(|reach| &reach.widening))
     }
 
-    /// The request's target identity: one label under one holder.
     pub fn target_identity(&self) -> String {
         format!("{}#{}", self.holder.key(), self.label)
     }
 
-    /// The executor every reach lives on.
     pub fn executor(&self) -> Option<&GrantExecutor> {
         self.reach.first().map(|reach| &reach.widening.executor)
     }
@@ -495,8 +420,6 @@ mod tests {
         }
     }
 
-    /// Any change to what a widening opens changes its fingerprint; the order
-    /// lists arrived in does not.
     #[test]
     fn a_changed_widening_does_not_match_the_fingerprint() {
         let base = host();
@@ -586,26 +509,21 @@ mod tests {
             under_thread: Some("storage".into()),
         };
         assert_eq!(operator.key(), "project:cairn/issue:issue-9612");
-        // Any run of the issue: a re-run and a fresh node alike.
         for run_id in ["run-1", "run-2"] {
             assert!(operator.covers(&run(run_id, Some(open(None)))));
             assert!(delegated.covers(&run(run_id, Some(open(Some(("storage", true)))))));
         }
-        // Not another issue, nor a run with no issue.
         let mut other = open(None);
         other.issue_id = "issue-1".into();
         assert!(!operator.covers(&run("run-1", Some(other))));
         assert!(!operator.covers(&run("run-1", None)));
-        // Not once resolved.
         let mut resolved = open(Some(("storage", true)));
         resolved.resolved = true;
         assert!(!operator.covers(&run("run-1", Some(resolved.clone()))));
         assert!(!delegated.covers(&run("run-1", Some(resolved))));
-        // A delegated grant: not once the issue moved or the thread closed.
         assert!(!delegated.covers(&run("run-1", Some(open(Some(("ui", true)))))));
         assert!(!delegated.covers(&run("run-1", Some(open(Some(("storage", false)))))));
         assert!(!delegated.covers(&run("run-1", Some(open(None)))));
-        // Not in another project.
         assert!(!operator.covers(&HolderFacts {
             project_id: "sgpd".into(),
             ..run("run-1", Some(open(None)))

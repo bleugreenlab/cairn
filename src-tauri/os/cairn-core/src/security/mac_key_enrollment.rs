@@ -1,32 +1,3 @@
-//! Enrolling and removing this Mac's Secure Enclave key.
-//!
-//! Enrollment is two runner steps behind the trusted native transport:
-//!
-//! 1. [`prepare_enrollment`] requires the operator credential's appearance and
-//!    no active Mac key in the scope. When any security key is active, the
-//!    appearance must be that key's signature over the operator act
-//!    `mac_key.enroll` and a device-owner timestamp is refused. Otherwise a
-//!    fresh device-owner timestamp stands under the choke point's
-//!    first-key carve-out (`local_verification::CarveOut::FirstMacKeyEnrollment`).
-//!    It mints the key's id and issues a ceremony bound to it, whose hash
-//!    covers a domain-separated encoding of the installation, scope, key id,
-//!    label and ceremony id.
-//! 2. [`finish_enrollment`] takes the freshly generated public halves and their
-//!    possession signatures over that challenge, verifies both, and in one
-//!    transaction consumes the ceremony, inserts the key as active and
-//!    journals it: `enrolled` when a security key vouched, otherwise
-//!    `mac_key_enrolled_unvouched`, which `mac_key_notices` announces.
-//!
-//! Possession shows only that the submitter holds the private halves. That
-//! they were generated in the Enclave under `.userPresence` is the enrollment
-//! contract, accepted on trust on first use: macOS attests neither.
-//!
-//! Removal ([`remove`]) and cancelling a forced removal
-//! ([`cancel_forced_removal`]) take a signature only, by the key itself or an
-//! enrolled security key. A forced removal ([`request_forced_removal`]) takes a
-//! device-owner timestamp under its carve-out and completes only after the
-//! runner-held cooldown (`mac_keys::FORCED_REMOVAL_COOLDOWN_MS`).
-
 use cairn_common::identity::{
     AppearanceSnapshot, AppearanceTransport, PrincipalRef, SignedCoverage, VerificationMethod,
     VerificationStatus,
@@ -64,9 +35,6 @@ fn put(out: &mut Sha256, bytes: &[u8]) {
     out.update(bytes);
 }
 
-/// The hash the new key's possession signatures cover: the enrollment's
-/// domain, then the installation, the operator credential scope, the key's
-/// bare record id, its label and the ceremony id, each length-prefixed.
 fn enrollment_hash(
     scope: &SecurityKeyScope,
     record_id: &str,
@@ -87,16 +55,12 @@ fn enrollment_hash(
     hash.finalize().into()
 }
 
-/// A key the operator just enrolled: its summary and its enrollment's
-/// journal entry, as the inserting transaction left them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MacKeyEnrolled {
     pub key: MacKeySummary,
     pub event: SecurityKeyEvent,
 }
 
-/// Whether `appearance` is a security key's verified signature over the
-/// operator act `mac_key.enroll`.
 fn vouched_by_security_key(appearance: &AppearanceSnapshot) -> bool {
     let verification = &appearance.evidence().verification;
     verification.method() == VerificationMethod::Fido2SecurityKeyUserPresence
@@ -109,8 +73,6 @@ fn vouched_by_security_key(appearance: &AppearanceSnapshot) -> bool {
         )
 }
 
-/// A direct, fresh, verified desktop appearance whose method `evidence`
-/// admits.
 fn require_direct(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
@@ -133,8 +95,6 @@ fn require_direct(
     Ok(())
 }
 
-/// Issue the enrollment ceremony for a key about to be created. See the
-/// module docs for which verification admits it.
 pub async fn prepare_enrollment(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -199,8 +159,6 @@ pub(crate) async fn prepare_at(
         let new = issued.clone();
         Box::pin(async move {
             let admitted = if vouched {
-                // A security key's signature needs no carve-out; only the one
-                // active Mac key per scope applies.
                 match mac_keys::signers_conn(conn, &new.scope, now).await?.mac_key {
                     Some(_) => Err(
                         "This Mac already has an enrolled key; remove it before enrolling another"
@@ -231,8 +189,6 @@ pub(crate) async fn prepare_at(
     })
 }
 
-/// Verify the new key's possession signatures over its enrollment challenge
-/// and enroll it. Any failure ends the ceremony, so it never completes later.
 pub async fn finish_enrollment(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -336,8 +292,6 @@ async fn finish_inner(
                 return Err(DbError::internal("the enrollment ceremony changed"));
             };
             if !new.vouched {
-                // The carve-out must still hold: a security key enrolled
-                // since the prepare now has to vouch instead.
                 local_verification::device_owner_admissible_conn(
                     conn,
                     &scope,
@@ -362,8 +316,6 @@ async fn finish_inner(
 const SIGNATURE_REFUSAL: &str =
     "This needs a fresh signature by this Mac's enrolled key or an enrolled security key";
 
-/// Remove the Mac key `id` now, on a signature by itself or an enrolled
-/// security key. A pending forced removal ends with it.
 pub async fn remove(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -406,10 +358,6 @@ pub async fn remove(
     }
 }
 
-/// Request the forced removal of the active Mac key `id` on a fresh
-/// device-owner timestamp, the choke point's forced-removal carve-out. It
-/// takes effect after the cooldown on the runner's clock unless a signature
-/// cancels it. A removal already pending is answered as it stands.
 pub async fn request_forced_removal(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -478,8 +426,6 @@ pub(crate) async fn request_forced_removal_at(
     }
 }
 
-/// Cancel a pending forced removal of `id` on a signature by the key or an
-/// enrolled security key.
 pub async fn cancel_forced_removal(
     db: &LocalDb,
     scope: &SecurityKeyScope,

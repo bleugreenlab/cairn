@@ -1,15 +1,3 @@
-//! The durable record of every machine-service launch (cairn/6097, tenet 300).
-//!
-//! A machine service runs on one of two paths: a resident the supervisor
-//! starts on a machine (`project_services::host`), or, for a
-//! `placement: fleet` service, a stdio child the runner's MCP gateway spawns
-//! on its host when a session first uses it. Both are recorded here in one
-//! shape: which machine, which service, whether the program was the pack's
-//! pinned artifact or an override and who chose it, the confinement it ran
-//! under, and for the gateway the session it connected for. The table
-//! (`machine_service_launches`) is the record; the latest launch is also kept
-//! in memory so a synchronous rendering can name it.
-
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -20,7 +8,6 @@ use crate::config::mcp_servers::FleetLaunchMark;
 use crate::orchestrator::Orchestrator;
 use cairn_fleet::project_services::declaration::{LaunchSource, NativeLaunch};
 
-/// Which of the two paths launched the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchPath {
     Resident,
@@ -36,27 +23,20 @@ impl LaunchPath {
     }
 }
 
-/// One launch, as recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineServiceLaunch {
     pub at_ms: u64,
     pub machine: String,
     pub service_key: String,
     pub path: LaunchPath,
-    /// `artifact` or `override`.
     pub source: &'static str,
     pub program: String,
-    /// The row's `SetBy` for the selection, as JSON; absent for an artifact
-    /// no row entry chose, or a selection made before attribution existed.
     pub set_by_json: Option<String>,
-    /// `unconfined` or `credential_floor`.
     pub confinement: &'static str,
-    /// The session the gateway connected for.
     pub session_id: Option<String>,
 }
 
 impl MachineServiceLaunch {
-    /// A resident the supervisor started for `service_key` on `machine`.
     pub(crate) fn resident(service_key: &str, machine: &str, native: &NativeLaunch) -> Self {
         Self {
             at_ms: cairn_fleet::unix_time_ms(),
@@ -74,7 +54,6 @@ impl MachineServiceLaunch {
         }
     }
 
-    /// A fleet entry the gateway spawned as `program` for `session`.
     pub fn gateway(mark: &FleetLaunchMark, program: &str, session: Option<&str>) -> Self {
         Self {
             at_ms: cairn_fleet::unix_time_ms(),
@@ -97,7 +76,6 @@ impl MachineServiceLaunch {
         }
     }
 
-    /// The launch as one line: what ran, under what, chosen by whom, when.
     pub fn sentence(&self) -> String {
         let set_by = self
             .set_by_json
@@ -137,8 +115,6 @@ fn confinement(mode: ProcessSandboxMode) -> &'static str {
     }
 }
 
-/// (service key, machine). A runner runs one orchestrator, so the cache is
-/// that runner's.
 type LatestKey = (String, String);
 
 fn latest_launches() -> &'static Mutex<HashMap<LatestKey, MachineServiceLaunch>> {
@@ -146,8 +122,6 @@ fn latest_launches() -> &'static Mutex<HashMap<LatestKey, MachineServiceLaunch>>
     LATEST.get_or_init(Mutex::default)
 }
 
-/// Write `launch` to the record. A write that fails is logged at warn rather
-/// than failing the launch it describes: the process is already running.
 pub(crate) async fn record(orch: &Orchestrator, launch: MachineServiceLaunch) {
     let written = orch
         .db
@@ -182,7 +156,6 @@ pub(crate) async fn record(orch: &Orchestrator, launch: MachineServiceLaunch) {
         .insert((launch.service_key.clone(), launch.machine.clone()), launch);
 }
 
-/// The gateway's half: record that it spawned a fleet entry for `session`.
 pub async fn record_gateway_spawn(
     orch: &Orchestrator,
     mark: &FleetLaunchMark,
@@ -192,8 +165,6 @@ pub async fn record_gateway_spawn(
     record(orch, MachineServiceLaunch::gateway(mark, program, session)).await;
 }
 
-/// The latest launch of `service_key` on `machine` since this runner started,
-/// as one line.
 pub fn latest_sentence(service_key: &str, machine: &str) -> Option<String> {
     latest_launches()
         .lock()
@@ -202,7 +173,6 @@ pub fn latest_sentence(service_key: &str, machine: &str) -> Option<String> {
         .map(MachineServiceLaunch::sentence)
 }
 
-/// Every recorded launch of `service_key`, newest first.
 #[cfg(test)]
 pub(crate) async fn recorded(
     orch: &Orchestrator,
@@ -226,8 +196,6 @@ mod tests {
     use super::*;
     use cairn_fleet::project_services::declaration::NativeLaunch;
 
-    /// One row per resident start and per gateway spawn, with its source,
-    /// confinement and, for the gateway, its session; the latest is named.
     #[tokio::test]
     async fn each_launch_is_recorded_on_its_path() {
         let orch = crate::orchestrator::models::testing::seeded_orchestrator().await;

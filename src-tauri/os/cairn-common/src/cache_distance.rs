@@ -1,5 +1,3 @@
-//! Measured source distance and conservative workspace dependency attribution.
-
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -17,19 +15,14 @@ pub struct CacheDistance {
 }
 
 impl CacheDistance {
-    /// Lexicographic (reverse dependency count, file count), reserving MAX for unknown.
     pub fn rank(&self) -> u64 {
         (((self.crates_transitive as u64) << 32) | self.files as u64).min(u64::MAX - 1)
     }
 
-    /// Whether a build at one end is current at the other: no workspace crate,
-    /// directly or through its dependencies, and no JavaScript workspace
-    /// changed between them.
     pub fn rebuilds_nothing(&self) -> bool {
         self.crates_transitive == 0 && self.js_workspaces == 0
     }
 
-    /// `12 files / 3 crates`: what a warm tree still has to rebuild.
     pub fn describe_short(&self) -> String {
         format!("{} files / {} crates", self.files, self.crates)
     }
@@ -56,11 +49,9 @@ impl DistanceUnknown {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrateFanout {
     pub direct: Vec<String>,
-    /// Includes the directly touched members.
     pub transitive: Vec<String>,
 }
 
-/// Minimal projection of `cargo metadata` output. Unknown fields are ignored.
 #[derive(Debug, Deserialize, Serialize)]
 struct CargoMetadata {
     packages: Vec<CargoPackage>,
@@ -79,11 +70,6 @@ struct CargoDependency {
     name: String,
 }
 
-/// Pure core of the crate-graph resolver: parse metadata JSON, map changed files
-/// to members, and expand to the reverse-dependency closure. Split from the
-/// `cargo` invocation so it can be unit-tested with a fixture without shelling
-/// out. Returns `None` on the same uncertainty conditions as
-/// the test-target selector.
 pub fn affected_crates(
     metadata_json: &str,
     changed_files: &[String],
@@ -91,7 +77,6 @@ pub fn affected_crates(
 ) -> Option<CrateFanout> {
     let metadata: CargoMetadata = serde_json::from_str(metadata_json).ok()?;
 
-    // Member name -> package directory (the manifest's parent).
     let member_dirs: Vec<(String, PathBuf)> = metadata
         .packages
         .iter()
@@ -103,9 +88,6 @@ pub fn affected_crates(
         .collect();
     let member_names: BTreeSet<&str> = metadata.packages.iter().map(|p| p.name.as_str()).collect();
 
-    // Map each changed file to its owning member by longest package-dir prefix
-    // (deepest wins, so a file in a nested member is attributed to that member,
-    // not an ancestor workspace member). Any unmappable file is uncertain.
     let mut seeds: BTreeSet<String> = BTreeSet::new();
     for file in changed_files {
         let file_abs = repo_root.join(file);
@@ -121,8 +103,6 @@ pub fn affected_crates(
         }
     }
 
-    // Reverse edges: member -> members that depend on it (workspace-internal
-    // only). Built from each package's declared dependencies filtered to members.
     let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
     for pkg in &metadata.packages {
         for dep in &pkg.dependencies {
@@ -135,7 +115,6 @@ pub fn affected_crates(
         }
     }
 
-    // Transitive reverse-dependency closure over the seeds.
     let mut affected: BTreeSet<String> = BTreeSet::new();
     let direct: Vec<String> = seeds.into_iter().collect();
     let mut stack = direct.clone();
@@ -158,8 +137,6 @@ pub fn affected_crates(
     })
 }
 
-/// Measure against the named target's committed workspace manifests, including in bare repositories.
-/// Callers must not hold fleet or queue locks across this subprocess boundary.
 pub fn cache_distance(
     repository: &Path,
     from: &str,
@@ -168,8 +145,6 @@ pub fn cache_distance(
     measure(repository, from, to, &mut command_output)
 }
 
-/// Measure JavaScript workspace distance without resolving the Rust crate graph.
-/// Rust inputs still contribute to the file count, but not to rebuild attribution.
 pub fn js_cache_distance(
     repository: &Path,
     from: &str,
@@ -214,11 +189,6 @@ fn command_output(
         .map_err(|error| DistanceUnknown(format!("{program} output is not UTF-8: {error}")))
 }
 
-/// The Cargo home the spawned `cargo` reads its user configuration from,
-/// resolved as Cargo does: a non-empty `CARGO_HOME` (relative to Cargo's working
-/// directory), else `.cargo` in the user's home. The spawned command inherits
-/// this process's environment apart from PATH, so these are its values too.
-/// Canonical, or `None` when it does not exist.
 fn cargo_home(
     cargo_home_env: Option<std::ffi::OsString>,
     user_home: &str,
@@ -232,11 +202,6 @@ fn cargo_home(
     home.canonicalize().ok()
 }
 
-/// The nearest `.cargo/config[.toml]` above `directory` that Cargo would merge
-/// into the metadata run from the ancestry alone. The Cargo home's own config
-/// is trusted user configuration Cargo reads wherever it runs, so an ancestor
-/// whose `.cargo` is that home is not a stray config even when the temporary
-/// directory sits beneath the user's home. `directory` must be canonical.
 fn untrusted_ancestry_cargo_config(directory: &Path, cargo_home: Option<&Path>) -> Option<PathBuf> {
     directory.ancestors().find_map(|ancestor| {
         let dot_cargo = ancestor.join(".cargo");
@@ -253,8 +218,6 @@ fn untrusted_ancestry_cargo_config(directory: &Path, cargo_home: Option<&Path>) 
     })
 }
 
-// A process sees unbounded commits and repositories over its lifetime. Retain
-// only a small recent working set globally, not a growing per-repository budget.
 const CACHE_ENTRY_LIMIT: usize = 16;
 
 struct BoundedCache<K, V> {
@@ -287,11 +250,8 @@ impl<K: Eq, V> BoundedCache<K, V> {
     }
 }
 
-// Source content does not change the graph, but manifests and target discovery
-// (the tracked path layout) do. Both are needed alongside the committed lockfile.
 type MetadataKey = (PathBuf, [u8; 32]);
 static METADATA: OnceLock<Mutex<BoundedCache<MetadataKey, String>>> = OnceLock::new();
-// Shared, not cloned, on a hit: a tree listing is every path in the repository.
 type TreeCache = Mutex<BoundedCache<(PathBuf, String), std::sync::Arc<CommitTree>>>;
 static TREES: OnceLock<TreeCache> = OnceLock::new();
 
@@ -353,8 +313,8 @@ impl CommitTree {
             if fields.len() != 3 {
                 return Err(DistanceUnknown("invalid git tree header".into()));
             }
-            // Apply portable rules even on Unix: this tree may later be measured
-            // on Windows, where backslashes and drive prefixes are structural.
+            // WHY: portable rules even on Unix, since the tree may later be
+            // measured on Windows, where backslashes and drive prefixes are structural.
             if path.split('/').any(|part| {
                 part.is_empty()
                     || part == "."
@@ -395,9 +355,6 @@ impl CommitTree {
     }
 }
 
-/// This directory is never registered as a worktree and contains no executable
-/// source, repository config, hooks or toolchain overrides. Cargo only describes
-/// its manifests; no build is run. Cleanup is limited to this uniquely owned tree.
 struct MetadataDirectory(PathBuf);
 
 impl MetadataDirectory {
@@ -426,9 +383,6 @@ impl Drop for MetadataDirectory {
     }
 }
 
-/// Cargo is the only manifest parser. Its trusted user configuration/cache may
-/// resolve dependencies, so this is not an OS sandbox or a promise of no host
-/// reads. No outside package, dependency, or target path may inform our graph.
 fn validate_metadata_paths(
     output: &str,
     root: &Path,
@@ -646,8 +600,6 @@ fn measure_with_rust(
     let repository = repository
         .canonicalize()
         .map_err(|error| DistanceUnknown(format!("repository: {error}")))?;
-    // NUL framing preserves whitespace/newlines; no rename folding means both
-    // owners of a moved source file contribute to invalidation.
     let changed = run(
         "git",
         &repository,
@@ -693,9 +645,6 @@ fn measure_with_rust(
             transitive: Vec::new(),
         }
     } else {
-        // Global configuration can affect every crate, even when a root package
-        // would otherwise claim it by prefix. Manifest edits can alter the graph
-        // without changing the lockfile, so cached metadata cannot establish them.
         if rust_files.iter().any(|file| {
             let path = Path::new(file);
             path.file_name().is_some_and(|name| {
@@ -971,8 +920,6 @@ mod tests {
         let directory = home.join(".cairn-exec/tmp/cairn-distance-x");
         std::fs::create_dir_all(&directory).unwrap();
         let home_str = home.to_str().unwrap();
-        // The test's own temp dir may sit under a real home with a real Cargo
-        // config; only the fake home's config must not be the refusal.
         let refused_under_fake_home = |cargo_home: Option<PathBuf>| {
             untrusted_ancestry_cargo_config(&directory, cargo_home.as_deref())
                 .is_some_and(|config| config.starts_with(&home))
@@ -1010,7 +957,6 @@ mod tests {
             untrusted_ancestry_cargo_config(&directory, trusted.as_deref()),
             Some(home.join("work/.cargo/config"))
         );
-        // With Cargo's home elsewhere, the user-home config is a stray too.
         let elsewhere = temp.path().canonicalize().unwrap().join("cargo-home");
         std::fs::create_dir_all(&elsewhere).unwrap();
         let other = home.join("other");
@@ -1163,7 +1109,6 @@ mod tests {
                 bare.to_str().unwrap(),
             ],
         );
-        // Named target is independent of both the checkout HEAD and dirty manifests.
         git(root, &["checkout", "--detach", &from]);
         write(root, "src-tauri/Cargo.toml", "not a manifest");
         write(root, "src-tauri/Cargo.lock", "not a lockfile");
@@ -1224,7 +1169,6 @@ mod tests {
         write(root, "src-tauri/middle/src/lib.rs", "pub fn changed() {}\n");
         write(root, "packages/sdk/index.ts", "export {};\n");
         git(root, &["add", "."]);
-        // Index-only fixtures are portable and never follow either link.
         let oid = git(root, &["rev-parse", &format!("{from}:package.json")]);
         git(
             root,

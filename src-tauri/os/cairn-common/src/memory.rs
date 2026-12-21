@@ -1,20 +1,12 @@
-//! Canonical system-wide memory availability measurement.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemMemory {
     pub total: u64,
     pub available: u64,
 }
 
-/// What a [`SystemMemory`] reading measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryScope {
-    /// The whole machine's physical memory.
     Host,
-    /// The memory limit on this process's cgroup, reported in place of the
-    /// host's because it is what bounds this process. It does not bound what a
-    /// device driver allocates for other processes, so it is not a unified
-    /// GPU's pool.
     CgroupLimit,
 }
 
@@ -22,11 +14,7 @@ pub fn system_memory() -> Option<SystemMemory> {
     system_memory_scoped().map(|(memory, _)| memory)
 }
 
-/// This process's own resident memory, in bytes: the physical footprint on
-/// macOS (`proc_pid_rusage`'s `ri_phys_footprint`, which is what `footprint`
-/// reports and what memory-pressure kills count, compressed pages included)
-/// and `VmRSS` on Linux. `None` where it cannot be read; a caller enforcing a
-/// memory cap should treat that as a reason to stop, not to carry on.
+// WHY: `ri_phys_footprint` is what memory-pressure kills count, compressed pages included.
 pub fn own_resident_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -45,9 +33,6 @@ pub fn own_resident_bytes() -> Option<u64> {
     None
 }
 
-/// [`system_memory`] together with what it measured. The one implementation
-/// of the host-or-cgroup choice, so a reader asking whether this reading is
-/// the host's cannot come to answer it differently from the reading itself.
 pub fn system_memory_scoped() -> Option<(SystemMemory, MemoryScope)> {
     #[cfg(windows)]
     {
@@ -117,8 +102,8 @@ pub fn system_memory_scoped() -> Option<(SystemMemory, MemoryScope)> {
     }
     #[cfg(target_os = "linux")]
     {
-        // A container's cgroup namespace makes its own cgroup the root, so a
-        // limit there is the machine as far as this process can tell.
+        // WHY: a cgroup namespace makes a container's own cgroup the root, so a limit there is the
+        // machine as far as this process can tell.
         if let (Ok(max), Ok(current)) = (
             std::fs::read_to_string("/sys/fs/cgroup/memory.max"),
             std::fs::read_to_string("/sys/fs/cgroup/memory.current"),
@@ -142,17 +127,6 @@ pub fn system_memory_scoped() -> Option<(SystemMemory, MemoryScope)> {
     None
 }
 
-/// The memory this process's own work may still use: [`system_memory`],
-/// narrowed by the tightest memory limit on this process's cgroup ancestry
-/// when one is tighter than it.
-///
-/// The difference from [`system_memory`] is a limit below the root, such as
-/// the `MemoryMax=` on the executor's own systemd unit. That limit bounds the
-/// executor and every command it runs, and nothing else on the machine (a
-/// model server in a container, the operator's own processes), so it is what
-/// the executor admits its own work against, while the machine reading it
-/// reports to the runner, which places work that is not the executor's too,
-/// stays the machine's.
 pub fn executor_admissible_memory() -> Option<SystemMemory> {
     #[cfg(target_os = "linux")]
     {
@@ -165,9 +139,6 @@ pub fn executor_admissible_memory() -> Option<SystemMemory> {
     system_memory()
 }
 
-/// The whole machine's physical memory, never a cgroup's: what a bound is
-/// computed from, and what a result names as the machine. `MemTotal` on
-/// Linux; elsewhere the host reading, which is already the machine's.
 pub fn host_total_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -178,10 +149,8 @@ pub fn host_total_bytes() -> Option<u64> {
     system_memory().map(|memory| memory.total)
 }
 
-/// Where the unified cgroup hierarchy is mounted.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// `MemTotal` and `MemAvailable` from `/proc/meminfo`, in bytes.
 #[cfg(any(target_os = "linux", test))]
 fn parse_meminfo(meminfo: &str) -> Option<SystemMemory> {
     let mut total = None;
@@ -200,8 +169,6 @@ fn parse_meminfo(meminfo: &str) -> Option<SystemMemory> {
     })
 }
 
-/// The cgroup v2 path `/proc/self/cgroup` names for this process: its `0::`
-/// line. `None` on a v1-only host.
 pub fn unified_cgroup_path(proc_self_cgroup: &str) -> Option<&str> {
     proc_self_cgroup
         .lines()
@@ -209,25 +176,15 @@ pub fn unified_cgroup_path(proc_self_cgroup: &str) -> Option<&str> {
         .filter(|path| path.starts_with('/'))
 }
 
-/// The memory limit that bounds this process, and what is charged against it.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CgroupMemoryBound {
-    /// The tightest `memory.max` from this process's cgroup up to the root.
     max: u64,
-    /// `memory.current` of the cgroup that set it.
     current: u64,
-    /// Its active and inactive file cache plus reclaimable slab, excluding
-    /// shmem: tmpfs cannot be reclaimed without swap.
+    // WHY: the `file` stat would include shmem, and tmpfs cannot be reclaimed without swap.
     reclaimable: u64,
 }
 
-/// Walk from the cgroup `/proc/self/cgroup` names up to `root`, and take the
-/// tightest `memory.max` on the way. A unit's bound sits on the unit, which
-/// may be this process's own cgroup or an ancestor of it, and the root
-/// cgroup has no limit, so reading only the root (or only the leaf) misses
-/// it. In a container whose cgroup namespace makes its own cgroup `/`, the
-/// walk is one step.
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_memory_bound(
     root: &std::path::Path,
@@ -267,12 +224,6 @@ fn cgroup_memory_bound(
     })
 }
 
-/// `memory` narrowed by `bound` when the bound is tighter: the limit is the
-/// total, and what is left under it caps what is available. What is left is
-/// counted against the working set rather than everything charged, since the
-/// kernel can reclaim active and inactive file cache and reclaimable slab
-/// inside the cgroup before it kills anything there. The `file` stat is not
-/// used: it includes shmem, which cannot be reclaimed without swap.
 #[cfg(any(target_os = "linux", test))]
 fn within_bound(
     memory: Option<SystemMemory>,
@@ -298,8 +249,6 @@ mod tests {
     const UNIT: &str =
         "0::/user.slice/user-1000.slice/user@1000.service/app.slice/cairn-exec.service\n";
 
-    /// A cgroup tree under a temporary root: each `(path, files)` is a
-    /// directory relative to the root and the files it holds.
     fn tree(dirs: &[(&str, &[(&str, &str)])]) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         for (dir, files) in dirs {
@@ -329,8 +278,6 @@ mod tests {
         assert_eq!(within_bound(Some(host), None), Some(host));
     }
 
-    /// The executor's unit bound sits two levels below the slice that
-    /// holds it, and is what the reading reports.
     #[test]
     fn a_bounded_unit_below_the_root_is_found() {
         let root = tree(&[
@@ -357,7 +304,6 @@ mod tests {
         );
     }
 
-    /// A slice above the unit with a tighter limit is the one that binds.
     #[test]
     fn a_tighter_ancestor_wins() {
         let root = tree(&[
@@ -384,7 +330,6 @@ mod tests {
                 reclaimable: 0,
             })
         );
-        // A container whose namespace roots it at its own cgroup.
         let container = tree(&[(
             "",
             &[("memory.max", "2147483648\n"), ("memory.current", "0\n")],
@@ -395,8 +340,6 @@ mod tests {
         );
     }
 
-    /// Most of what is charged to the unit is cache the
-    /// kernel would reclaim before killing, so it is not counted as used.
     #[test]
     fn cache_under_the_bound_is_still_available() {
         let bound = CgroupMemoryBound {
@@ -415,7 +358,6 @@ mod tests {
                 available: bound.max,
             })
         );
-        // The host's own shortage still caps it.
         let starved = SystemMemory {
             available: GIB,
             ..host
@@ -424,7 +366,6 @@ mod tests {
             within_bound(Some(starved), Some(bound)).map(|memory| memory.available),
             Some(GIB)
         );
-        // A limit no tighter than the machine bounds nothing.
         let loose = CgroupMemoryBound {
             max: 256 * GIB,
             ..bound

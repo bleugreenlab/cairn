@@ -1,5 +1,3 @@
-//! Software CTAP2 authenticator for exercising the real runner verifier.
-
 use super::*;
 use cairn_common::security_key::{Assertion, Attachment, Protocol, PublicKey, RP_ID};
 use cairn_db::storage::security_keys::{

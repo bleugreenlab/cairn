@@ -1,32 +1,12 @@
-//! The one vocabulary for what a machine must carry before it can prepare a
-//! cell for a project: the toolchains an executor advertises, the programs
-//! that need them, and the provisioning scripts whose verdict says whether the
-//! workspace can be compiled there.
-//!
-//! The executor's attach probe and the runner's placement gate both read these
-//! tables, so the name a machine advertises is, by construction, the name a
-//! project's setup is found to require. A drift between the two would turn
-//! every gate into a silent refusal (or a silent pass).
-
-/// One toolchain an executor probes for and placement can require.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Toolchain {
-    /// The advertised name, as it appears in `ExecutorCapabilities::toolchains`
-    /// and in a selector's `required_toolchains`.
     pub name: &'static str,
-    /// The program the executor runs (`<probe> --version`) to decide whether
-    /// the toolchain is present.
     pub probe: &'static str,
-    /// Every program whose invocation means the toolchain is needed. The probe
-    /// program is always one of them.
     pub programs: &'static [&'static str],
 }
 
-/// The toolchain the `cairn` command line belongs to.
 pub const CAIRN_CLI_TOOLCHAIN: &str = "cairn-cli";
 
-/// Every toolchain the fleet knows how to probe for and require, in the order
-/// the executor probes them.
 pub const TOOLCHAINS: &[Toolchain] = &[
     Toolchain {
         name: "rust",
@@ -55,7 +35,6 @@ pub const TOOLCHAINS: &[Toolchain] = &[
     },
 ];
 
-/// The toolchain a program belongs to, when the fleet knows one.
 pub fn toolchain_for_program(program: &str) -> Option<&'static str> {
     TOOLCHAINS
         .iter()
@@ -63,21 +42,7 @@ pub fn toolchain_for_program(program: &str) -> Option<&'static str> {
         .map(|toolchain| toolchain.name)
 }
 
-/// The toolchains a project's setup commands certainly invoke, sorted and
-/// deduplicated.
-///
-/// Every cell for a project runs its setup commands before its first command,
-/// whatever the batch asked for, so what they invoke is a requirement of the
-/// project on every machine that would host it. This feeds hard admission and
-/// eviction, so it claims only what it can be sure of: a line contributes only
-/// when it is a [`claimable_chain`] — a plain `&&` chain made only of command
-/// forms whose effect on the shell is known, so that every one of them must
-/// run, and succeed, for the line to. Any other line contributes nothing,
-/// rather than a guess about which commands the shell will actually run.
 pub fn setup_toolchain_requirements(commands: &[String]) -> Vec<String> {
-    // A setup that composes its own PATH resolves programs the checkout may
-    // provide (`PATH=./tools bun install`), so nothing it runs is a host
-    // requirement we can be sure of.
     if commands.iter().any(|command| modifies_path(command)) {
         return Vec::new();
     }
@@ -93,8 +58,6 @@ pub fn setup_toolchain_requirements(commands: &[String]) -> Vec<String> {
     required
 }
 
-/// A digest of a project's setup commands. A preparation refusal recorded
-/// under one setup says nothing about a different one, so it is keyed by this.
 pub fn setup_identity(commands: &[String]) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
@@ -105,19 +68,8 @@ pub fn setup_identity(commands: &[String]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Which host program a setup command that exited "command not found" could
-/// not find, when that is provably a fact about the host.
-///
-/// Exit 127 alone proves nothing about the machine: a missing branch-owned
-/// script, or a script that propagates 127 from inside, fails the same way on
-/// an equipped host. So this answers only when the failed line is a
-/// [`claimable_chain`], every command before the first non-builtin is a builtin the
-/// executor's actual `shell` is guaranteed to have (so cannot exit 127), and
-/// that first command is a bare-named known host
-/// toolchain that `is_on_host_path` cannot resolve — so it is the command
-/// that produced the 127. It also declines when any setup command touches
-/// PATH, since resolution is then the checkout's. Anything less certain is
-/// `None`, and the failure stays the branch's.
+// WHY: exit 127 alone proves nothing about the host, since a branch script can
+// propagate it, so only a provably absent bare-named toolchain is blamed.
 pub fn missing_host_program(
     setup_commands: &[String],
     failed_command: &str,
@@ -137,19 +89,13 @@ pub fn missing_host_program(
     .then_some(first.program)
 }
 
-/// The shell an executor runs setup commands under, which decides which
-/// leading commands are guaranteed builtins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupShell {
-    /// `/bin/sh`: whatever POSIX shell the platform provides (dash, ash,
-    /// bash), every one of which has `cd` as a builtin.
     PosixSh,
-    /// `cmd.exe`, which shares no builtin vocabulary this can rely on.
     Cmd,
 }
 
 impl SetupShell {
-    /// The shell this platform's executor runs setup under.
     pub fn current() -> Self {
         if cfg!(windows) {
             Self::Cmd
@@ -158,13 +104,10 @@ impl SetupShell {
         }
     }
 
-    /// Leading commands that are builtins of every such shell and so cannot
-    /// exit 127: a chain that did failed in a later command. Only `cd`, the
-    /// one builtin [`claimable_chain`] admits; `pushd` is not a builtin of
-    /// every POSIX `/bin/sh` (dash has none), and `cmd.exe` is relied on for
-    /// nothing.
     fn builtins_that_cannot_exit_127(self) -> &'static [&'static str] {
         match self {
+            // WHY: dash has no pushd, so cd is the one builtin every /bin/sh
+            // guarantees; cmd.exe guarantees none.
             Self::PosixSh => &["cd"],
             Self::Cmd => &[],
         }
@@ -177,28 +120,13 @@ fn modifies_path(command: &str) -> bool {
         .any(|word| word == "PATH")
 }
 
-/// One simple command of a setup line, as far as placement needs to know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleCommand {
-    /// The program it runs (file name, without `.exe`/`.cmd`), after leading
-    /// assignments and a plain `env NAME=value` prefix.
     pub program: String,
-    /// Whether the program was named with a path rather than looked up on PATH.
     pub qualified: bool,
-    /// The words after the program.
     pub arguments: Vec<String>,
 }
 
-/// The commands of a setup line whose effect on which commands run is fully
-/// known, or `None`.
-///
-/// An [`and_chain`] alone is not enough: a command that changes the shell's
-/// own control flow (`exit 0 && bun install`, `set -n && bun install`) makes a
-/// later command not run while the line still succeeds. So every command must
-/// be one of the forms this supports — `cd` into one directory, or a
-/// bare-named known host toolchain, which runs as its own process and can
-/// affect the line only by succeeding or failing. Anything else (another
-/// builtin, a script, a program no toolchain owns) declines the whole line.
 pub fn claimable_chain(line: &str) -> Option<Vec<SimpleCommand>> {
     let chain = and_chain(line)?;
     chain
@@ -219,17 +147,6 @@ pub fn claimable_chain(line: &str) -> Option<Vec<SimpleCommand>> {
         .then_some(chain)
 }
 
-/// The simple commands of a line that is nothing but simple commands joined
-/// by `&&`, in order, or `None` for any other line.
-///
-/// Deliberately not a shell parser. Quotes and escapes are honoured so a
-/// separator inside quotes is data; outside them, any construct whose effect
-/// on which commands run is not simply "each must succeed" — `;`, newline,
-/// `||`, `|`, a lone `&`, `#`, `<`, `$(`, backticks, parentheses, braces —
-/// makes the whole line unclaimable, as does a wrapper (`exec`, `command`,
-/// `env` with a flag, `sudo`, and the like). Output redirections (`>`, `2>&1`) are
-/// kept as arguments. A segment that runs nothing (`command -v x`, only
-/// assignments) also makes the line unclaimable.
 pub fn and_chain(line: &str) -> Option<Vec<SimpleCommand>> {
     let mut segments: Vec<Vec<String>> = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -275,7 +192,6 @@ pub fn and_chain(line: &str) -> Option<Vec<SimpleCommand>> {
                 }
                 segments.push(std::mem::take(&mut words));
             }
-            // `2>&1`, `&>file`: redirections, kept as an argument.
             '&' if previous == Some('>') || chars.peek() == Some(&'>') => {
                 word.push(character);
                 in_word = true;
@@ -315,23 +231,18 @@ pub fn and_chain(line: &str) -> Option<Vec<SimpleCommand>> {
         .collect()
 }
 
-/// The word naming the program a simple command runs, past assignments and
-/// the wrappers that run their argument.
 fn program_word(words: &[String]) -> Option<&str> {
     let mut rest = words
         .iter()
         .map(String::as_str)
         .skip_while(|word| is_assignment(word));
     match rest.next()? {
-        // `env NAME=value... program` runs the program; any flag (`env -i`,
-        // `env --help`) changes what it does, so the segment is unclaimable.
         "env" => {
             let program = rest.find(|word| !is_assignment(word))?;
             (!program.starts_with('-')).then_some(program)
         }
-        // Wrappers whose effect on control flow or on what runs this does not
-        // model: `exec` replaces the shell (`exec true && cargo build` never
-        // runs cargo), `command -v` only asks, `sudo` changes the account.
+        // WHY: exec replaces the shell, command -v only asks, and sudo changes the
+        // account, so what runs after them is not modelled.
         "exec" | "command" | "time" | "builtin" | "eval" | "source" | "." | "nohup" | "sudo" => {
             None
         }
@@ -357,20 +268,12 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// The repository scripts that declare what each platform needs in order to
-/// build the workspace, keyed by `std::env::consts::OS`.
-///
-/// The executor runs the script for its own platform at attach and advertises
-/// the verdict (`BuildPrerequisiteCheck`). That verdict speaks only for a
-/// repository that declares the same script: a project whose checkout holds no
-/// such file is described by nothing the probe measured.
 pub const BUILD_PREREQUISITE_SCRIPTS: &[(&str, &str)] = &[
     ("linux", "scripts/setup-self-hosted-runner-linux.sh"),
     ("macos", "scripts/setup-self-hosted-runner-macos.sh"),
     ("windows", "scripts/setup-self-hosted-runner-windows.ps1"),
 ];
 
-/// The prerequisite script declared for one platform.
 pub fn build_prerequisite_script(os: &str) -> Option<&'static str> {
     BUILD_PREREQUISITE_SCRIPTS
         .iter()
@@ -378,9 +281,6 @@ pub fn build_prerequisite_script(os: &str) -> Option<&'static str> {
         .map(|(_, path)| *path)
 }
 
-/// A project's placement requirements: the toolchains its setup commands
-/// invoke, and the prerequisite scripts its checkout at `project_root`
-/// declares.
 pub fn project_placement_requirements(
     setup_commands: &[String],
     capabilities: &[crate::executor_protocol::ProjectCapability],
@@ -401,8 +301,6 @@ pub fn project_placement_requirements(
     }
 }
 
-/// The repository path a `BuildPrerequisiteCheck::script` names. The verdict
-/// records the invocation (`<path> --check`), so the path is its first word.
 pub fn prerequisite_script_path(invocation: &str) -> &str {
     invocation.split_whitespace().next().unwrap_or_default()
 }
@@ -423,20 +321,13 @@ mod tests {
     #[test]
     fn a_setup_command_requires_the_toolchain_of_the_program_it_runs() {
         assert_eq!(required(&["FOO=1 cargo build"]), ["rust"]);
-        // A program named by path is not looked up on PATH, so it says nothing
-        // about the toolchains the machine advertises.
         assert!(required(&["/usr/local/bin/bun.exe install"]).is_empty());
         assert_eq!(
             required(&["npx prettier --check . || cargo fetch", "bun install"]),
-            // The `||` line is not claimed at all; the plain one is.
             ["bun"]
         );
     }
 
-    /// Only a plain `&&` chain is claimed, so nothing the shell might not run
-    /// — quoted data, a comment, a here-document, a fallback, a recoverable
-    /// failure, a wrapper that changes control flow, a program the checkout
-    /// puts on PATH — becomes a hard requirement.
     #[test]
     fn only_a_plain_and_chain_contributes_requirements() {
         for unclaimable in [
@@ -452,10 +343,7 @@ mod tests {
             "exec true && cargo build",
             "env --help bun",
             "sudo bun install",
-            // A prefix that changes the shell's control flow: the line succeeds
-            // and bun never runs.
             "exit 0 && bun install",
-            // Opaque prefixes prove nothing about what runs after them.
             "./scripts/prepare.sh && bun install",
             "cd -P api && bun install",
         ] {
@@ -471,9 +359,6 @@ mod tests {
         );
     }
 
-    /// Exit 127 is the host's fault only when the command that produced it is
-    /// provably a bare-named host toolchain the host does not have — judged
-    /// against the builtins the executor's actual shell guarantees, not bash's.
     #[test]
     fn only_a_provably_executed_missing_host_toolchain_is_the_hosts_fault() {
         let setup = |commands: &[&str]| commands.iter().map(|c| c.to_string()).collect::<Vec<_>>();
@@ -490,12 +375,10 @@ mod tests {
             blame("bun install && cargo fetch", &nothing_installed),
             Some("bun".into())
         );
-        // Only `cd` may precede the blamed command.
         assert_eq!(
             blame("export CI=1 && bun install", &nothing_installed),
             None
         );
-        // bun never runs here; the 127 is the branch script's.
         assert_eq!(
             blame(
                 "true || bun install; ./missing-branch-script",
@@ -507,12 +390,10 @@ mod tests {
             blame("./missing-branch-script && bun install", &nothing_installed),
             None
         );
-        // Present on the host: the 127 came from somewhere inside it.
         assert_eq!(
             blame("bun run setup", &|program: &str| program == "bun"),
             None
         );
-        // Setup composes its own PATH, so resolution is the checkout's.
         assert_eq!(
             missing_host_program(
                 &setup(&["export PATH=$PWD/node_modules/.bin:$PATH", "bun install"]),
@@ -522,7 +403,6 @@ mod tests {
             ),
             None
         );
-        // cmd.exe guarantees none of the POSIX builtins.
         let line = "cd api && bun install";
         assert_eq!(
             missing_host_program(&setup(&[line]), line, SetupShell::Cmd, nothing_installed),

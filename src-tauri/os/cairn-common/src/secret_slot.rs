@@ -1,12 +1,3 @@
-//! Secret slots: the non-secret vocabulary of a named credential the operator
-//! supplies on a `secret_slot` request card, and of the binding that says which
-//! consumer may use it.
-//!
-//! Nothing in this module ever holds a value. A slot is a name, a scope, a set
-//! of field names and labels, and the one consumer (and audience) the operator
-//! bound it to when they pressed Store. The value lives in the credential store
-//! and becomes plaintext only inside the broker.
-
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -15,24 +6,17 @@ use serde_json::{Map, Value};
 
 use crate::adjustment::Adjustment;
 
-/// The request kind's wire name.
 pub const KIND: &str = "secret_slot";
 
-/// The one sentence a value-shaped filing is refused with.
 pub const VALUE_SHAPED_REFUSAL: &str =
     "A secret_slot request never carries the value; the operator supplies it on the card.";
 
-/// The most fields one slot may hold.
 pub const MAX_FIELDS: usize = 8;
 
-/// The most bytes an imported env file may hold.
 pub const MAX_IMPORT_BYTES: u64 = 64 * 1024;
 
-/// Keys that name a value rather than a slot's shape. A filing carrying one
-/// anywhere is refused: the card is where a value enters, never the request.
 const VALUE_KEYS: &[&str] = &["value", "secret", "password", "token"];
 
-/// Keys of a slot spec, lifted into `slot` when given beside `kind`.
 const SPEC_KEYS: &[&str] = &[
     "name",
     "label",
@@ -43,16 +27,12 @@ const SPEC_KEYS: &[&str] = &[
     "scope",
 ];
 
-/// Keys of the request target, moved into `target` from beside `kind`.
 const TARGET_KEYS: &[&str] = &["slot", "suggestedImport", "rotate"];
 
 const LIFTED_SPEC: &str = "a slot's name, label, fields, consumer and audience live in `slot`";
 const BARE_FIELD: &str = "a field given as a name is labelled by its name";
 const DEFAULT_SCOPE: &str = "an omitted scope is the workspace";
 
-/// Where a slot lives: the whole workspace, or one project by its id.
-///
-/// On the wire `"workspace"` or `{"project":"<id>"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum SlotScope {
     #[default]
@@ -63,8 +43,6 @@ pub enum SlotScope {
 }
 
 impl SlotScope {
-    /// The scope's segment in a store key and a coalescing key: `ws` or
-    /// `project:<id>`.
     pub fn key(&self) -> String {
         match self {
             Self::Workspace => "ws".to_string(),
@@ -72,7 +50,6 @@ impl SlotScope {
         }
     }
 
-    /// The scope a [`Self::key`] names.
     pub fn from_key(key: &str) -> Option<Self> {
         match key {
             "ws" => Some(Self::Workspace),
@@ -85,7 +62,6 @@ impl SlotScope {
         }
     }
 
-    /// The scope in words, as the card and the resume text name it.
     pub fn label(&self) -> String {
         match self {
             Self::Workspace => "workspace".to_string(),
@@ -128,7 +104,6 @@ impl<'de> Deserialize<'de> for SlotScope {
     }
 }
 
-/// One field of a slot: its name (the key a consumer reads) and its label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SlotField {
@@ -138,19 +113,14 @@ pub struct SlotField {
     pub optional: bool,
 }
 
-/// Which consumer a filing names. The bound form, with the consumer's
-/// configuration identity, is [`crate::authorization::SlotConsumer`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SlotConsumerSpec {
-    /// The storage backend's request signer.
     StorageBackend,
-    /// One configured MCP server, by name.
     McpServer { server: String },
 }
 
 impl SlotConsumerSpec {
-    /// The consumer in words: `storage backend`, `MCP server linear`.
     pub fn label(&self) -> String {
         match self {
             Self::StorageBackend => "storage backend".to_string(),
@@ -158,7 +128,6 @@ impl SlotConsumerSpec {
         }
     }
 
-    /// The stable tag: `storage_backend`, `mcp_server`.
     pub fn tag(&self) -> &'static str {
         match self {
             Self::StorageBackend => "storage_backend",
@@ -167,8 +136,6 @@ impl SlotConsumerSpec {
     }
 }
 
-/// What an agent asks for: a named slot, its fields, and the consumer it is
-/// for. Never a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SecretSlotSpec {
@@ -180,25 +147,18 @@ pub struct SecretSlotSpec {
     pub description: Option<String>,
     pub fields: Vec<SlotField>,
     pub consumer: SlotConsumerSpec,
-    /// The canonical origin the consumer presents to. Required for the storage
-    /// backend, derived for a remote MCP server, absent for a stdio one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
 }
 
-/// The agent's suggestion for where the operator might import from. Only an
-/// assertion: what binds is the path the card showed when the operator
-/// pressed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SuggestedImport {
     pub path: String,
-    /// Field name to the env-file key the agent expects holds it.
     #[serde(default)]
     pub map: BTreeMap<String, String>,
 }
 
-/// A `secret_slot` request's structured target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SecretSlotTarget {
@@ -209,8 +169,6 @@ pub struct SecretSlotTarget {
     pub rotate: bool,
 }
 
-/// What the card showed when the operator pressed Store: the scope, consumer
-/// and audience the operator left or edited. The runner binds exactly this.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SecretSlotBinding {
@@ -220,8 +178,6 @@ pub struct SecretSlotBinding {
     pub audience: Option<String>,
 }
 
-/// How the values reached the desktop: typed into the card, or read from a
-/// host file by the desktop process at the press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SlotSource {
@@ -238,8 +194,6 @@ impl SlotSource {
     }
 }
 
-/// A slot's state as the card and the resume text describe it: presence,
-/// never a value, and no fingerprint of one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretSlotPresence {
@@ -253,35 +207,24 @@ pub struct SecretSlotPresence {
     pub consumer: SlotConsumerSpec,
     #[serde(default)]
     pub audience: Option<String>,
-    /// How the supplying operator was verified, read from the store's
-    /// provenance; absent when it is not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_by: Option<crate::identity::VerificationMethod>,
 }
 
-/// The MCP server a card's consumer names, as the runner resolved it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlotMcpFacts {
     pub server: String,
     pub transport: String,
-    /// The short form of the server's current configuration identity.
     pub fingerprint: String,
-    /// The remote server's origin, the audience a slot bound to it carries.
     #[serde(default)]
     pub origin: Option<String>,
-    /// The full configuration digest the binding names. A supply refuses when
-    /// the server's current digest differs, so what the operator saw is what
-    /// binds.
     #[serde(default)]
     pub digest: String,
-    /// For a local server, what it runs, from the same authored configuration
-    /// the digest covers.
     #[serde(default)]
     pub runs: Option<SlotMcpRuns>,
 }
 
-/// What a local MCP server runs, as configured: shown whole on the card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlotMcpRuns {
@@ -289,9 +232,7 @@ pub struct SlotMcpRuns {
     pub args: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    /// The environment variables whose configured value references this slot.
     pub slot_env: Vec<String>,
-    /// The names, never the values, of the other variables it sets.
     pub other_env: Vec<String>,
 }
 
@@ -299,34 +240,23 @@ fn first_generation() -> u64 {
     1
 }
 
-/// The card document of a `secret_slot` request (`ActorFacts::document`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretSlotFacts {
     pub spec: SecretSlotSpec,
     #[serde(default)]
     pub suggested_import: Option<SuggestedImport>,
-    /// Whether this card replaces a filled slot.
     pub replace: bool,
-    /// The slot's current state, when it has been supplied.
     #[serde(default)]
     pub current: Option<SecretSlotPresence>,
-    /// The generation this card's supply will write: one past the store's,
-    /// which a value stored without its transaction can leave ahead of any
-    /// `current`; 1 when the store holds nothing.
     #[serde(default = "first_generation")]
     pub next_generation: u64,
     #[serde(default)]
     pub mcp: Option<SlotMcpFacts>,
-    /// The operator filed this card from Settings → Storage, so its scope,
-    /// consumer and audience are the spec's and a supply binds nothing else.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub binding_fixed: bool,
 }
 
-/// The prompt the desktop's Touch ID check shows, built natively from the
-/// binding at the press: `store secret "s3.cairn" (2 fields) for storage
-/// backend at http://s3.bglab.lan:9000 from ~/.config/bglab/s3-cairn.env`.
 pub fn prompt_reason(
     name: &str,
     fields: usize,
@@ -350,12 +280,6 @@ pub fn prompt_reason(
         .collect()
 }
 
-// ============================================================================
-// Names
-// ============================================================================
-
-/// Whether `name` is a slot name: up to four dot-separated lowercase segments,
-/// each a letter then up to 31 letters, digits or hyphens.
 pub fn valid_slot_name(name: &str) -> bool {
     let segments: Vec<&str> = name.split('.').collect();
     !name.is_empty()
@@ -369,8 +293,6 @@ pub fn valid_slot_name(name: &str) -> bool {
         && crate::identity::CredentialRef::new(name).is_ok()
 }
 
-/// Whether `name` is a field name: a letter then up to 63 letters, digits or
-/// underscores.
 pub fn valid_field_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -378,8 +300,6 @@ pub fn valid_field_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Whether `slot_ref` is a minted slot reference: `secret-store/sl_` and 32
-/// lowercase hex digits.
 pub fn valid_slot_ref(slot_ref: &str) -> bool {
     slot_ref
         .strip_prefix("secret-store/sl_")
@@ -392,9 +312,6 @@ pub fn valid_slot_ref(slot_ref: &str) -> bool {
 }
 
 impl SecretSlotSpec {
-    /// Check the spec's shape: name and field grammar, field count and
-    /// uniqueness, and that the label is present. The consumer and audience
-    /// are checked against live configuration by the runner.
     pub fn validate(&self) -> Result<(), String> {
         if !valid_slot_name(&self.name) {
             return Err(format!(
@@ -443,19 +360,11 @@ impl SecretSlotSpec {
         Ok(())
     }
 
-    /// The field names, in the spec's order.
     pub fn field_names(&self) -> Vec<String> {
         self.fields.iter().map(|field| field.name.clone()).collect()
     }
 }
 
-// ============================================================================
-// Origins
-// ============================================================================
-
-/// A canonical HTTP(S) origin: scheme, lowercase host, explicit port. Two
-/// services on one host at different ports are different origins, and so are
-/// `http` and `https` on one port.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpOrigin {
@@ -465,9 +374,6 @@ pub struct HttpOrigin {
 }
 
 impl HttpOrigin {
-    /// Parse an audience: an origin and nothing else. Userinfo, a path other
-    /// than `/`, a query and a fragment are all refused, so an audience can
-    /// never be read two ways.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let url = url::Url::parse(raw.trim())
             .map_err(|_| format!("`{raw}` is not an origin like http://host:9000"))?;
@@ -484,8 +390,6 @@ impl HttpOrigin {
         Self::of(&url)
     }
 
-    /// The origin of any http(s) URL, path and query included: where a
-    /// request to it is actually sent.
     pub fn of_url(raw: &str) -> Result<Self, String> {
         let url = url::Url::parse(raw.trim()).map_err(|_| format!("`{raw}` is not a URL"))?;
         Self::of(&url)
@@ -507,7 +411,6 @@ impl HttpOrigin {
         Ok(Self { scheme, host, port })
     }
 
-    /// Whether requests to this origin travel in cleartext.
     pub fn is_cleartext(&self) -> bool {
         self.scheme == "http"
     }
@@ -519,19 +422,10 @@ impl fmt::Display for HttpOrigin {
     }
 }
 
-/// The canonical text of an audience, or why it is not one.
 pub fn canonical_audience(raw: &str) -> Result<String, String> {
     HttpOrigin::parse(raw).map(|origin| origin.to_string())
 }
 
-// ============================================================================
-// Filing
-// ============================================================================
-
-/// Whether `value` carries a key that names a value, anywhere. `own_key` is the
-/// key `value` sits under. The keys of `suggestedImport.map` are field names,
-/// so a field may be called `token`; its values are env-file key names, never
-/// objects.
 fn value_shaped(value: &Value, own_key: &str, import_map: bool) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, child)| {
@@ -546,11 +440,6 @@ fn value_shaped(value: &Value, own_key: &str, import_map: bool) -> bool {
     }
 }
 
-/// Bring a `secret_slot` filing to its canonical shape: refuse a value-shaped
-/// filing, move `slot`, `suggestedImport` and `rotate` into `target`, lift a
-/// flat spec into `slot`, label bare-string fields by their names and default
-/// the scope, reporting one adjustment per shape read differently. A filing of
-/// another kind is left as it is.
 pub fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String> {
     if payload.get("kind").and_then(Value::as_str) != Some(KIND) {
         return Ok(Vec::new());
@@ -695,7 +584,6 @@ mod tests {
 
     #[test]
     fn each_forgiving_shape_is_one_adjusted_line() {
-        // Bare-string fields.
         let mut payload = filing();
         payload["slot"]["fields"] = json!(["accessKeyId", "secretAccessKey"]);
         let adjusted = lift_filing(&mut payload).unwrap();
@@ -708,13 +596,11 @@ mod tests {
                 optional: false,
             }
         );
-        // An omitted scope.
         let mut payload = filing();
         payload["slot"].as_object_mut().unwrap().remove("scope");
         let adjusted = lift_filing(&mut payload).unwrap();
         assert_eq!(adjusted.len(), 1, "{adjusted:?}");
         assert_eq!(target(&payload).slot.scope, SlotScope::Workspace);
-        // A flat spec beside kind.
         let mut payload = filing();
         let slot = payload.as_object_mut().unwrap().remove("slot").unwrap();
         for (key, value) in slot.as_object().unwrap() {
@@ -765,12 +651,10 @@ mod tests {
         let mut payload = filing();
         payload["slot"]["fields"][0]["value"] = json!("AKIA");
         assert_eq!(lift_filing(&mut payload).unwrap_err(), VALUE_SHAPED_REFUSAL);
-        // A field may be named token, and mapped by that name.
         let mut payload = filing();
         payload["slot"]["fields"] = json!([{"name": "token", "label": "Token"}]);
         payload["suggestedImport"]["map"] = json!({"token": "GITEA_TOKEN"});
         assert!(lift_filing(&mut payload).is_ok());
-        // But the map's values are key names, never objects.
         let mut payload = filing();
         payload["suggestedImport"]["map"] = json!({"token": {"value": "x"}});
         assert_eq!(lift_filing(&mut payload).unwrap_err(), VALUE_SHAPED_REFUSAL);

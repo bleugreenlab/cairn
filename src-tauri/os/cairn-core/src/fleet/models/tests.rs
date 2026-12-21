@@ -20,7 +20,6 @@ pub(crate) async fn seed_catalog_placement(orch: &crate::orchestrator::Orchestra
     book.pools.push(pool(&["catalog-box"]));
 }
 const MIN: Ms = 60_000;
-/// What `store::last_answered` reads from the table, over requests in memory.
 fn last_answered(requests: &[Request]) -> BTreeMap<DeploymentId, Ms> {
     let mut last: BTreeMap<DeploymentId, Ms> = BTreeMap::new();
     for request in requests {
@@ -31,7 +30,6 @@ fn last_answered(requests: &[Request]) -> BTreeMap<DeploymentId, Ms> {
     }
     last
 }
-/// Every window ten minutes, so the arithmetic is legible.
 fn ten_minutes() -> EffectiveSettings {
     let setting = Setting {
         secs: 600,
@@ -43,7 +41,6 @@ fn ten_minutes() -> EffectiveSettings {
         load_bound: setting,
     }
 }
-/// Placement over the Sparks, stepped pass by pass.
 struct Harness {
     pools: Vec<Pool>,
     catalog: BTreeMap<DeploymentId, Acquirable>,
@@ -54,17 +51,13 @@ struct Harness {
     preferences: BTreeMap<PoolKey, Preference>,
     settings: BTreeMap<PoolKey, EffectiveSettings>,
     activity: Activity,
-    /// What placement weighs residents sharing a machine by; empty, every
-    /// figure is unknown and each model has its machines to itself.
     needs: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
     capacity: BTreeMap<String, u64>,
-    /// Machines a whole-machine lease holds.
     held: BTreeSet<String>,
     workspace_fence: BTreeSet<String>,
     last: Option<Plan>,
 }
 impl Harness {
-    /// Placement starting at 0 with nothing running.
     fn new() -> Self {
         Self {
             pools: vec![pool(&["sp1", "sp2"])],
@@ -84,7 +77,6 @@ impl Harness {
         }
     }
 
-    /// Placement starting at 0 with `id` healthy since then, adopted.
     fn with_loaded(id: &str) -> Self {
         let mut harness = Self::new();
         harness.phases.insert(d(id), healthy(0));
@@ -126,7 +118,6 @@ impl Harness {
             let request = self.requests.iter_mut().find(|r| r.id == *id).unwrap();
             request.state = state.clone();
         }
-        // A room refusal is reported once, and read once.
         self.activity.refused.clear();
         self.last = Some(plan.clone());
         plan
@@ -172,8 +163,6 @@ fn workspace_teardown_stops_only_deployments_entirely_on_fenced_hosts() {
     assert!(h.residents().is_empty());
 }
 
-/// A leased machine is emptied at once, whatever the idle and residency
-/// windows say, and placement puts nothing there until the hold ends.
 #[test]
 fn a_held_machine_evicts_unpinned_residents_at_once_and_places_nothing_until_released() {
     let mut h = Harness::with_loaded("qwen36-fast");
@@ -201,7 +190,6 @@ fn a_held_machine_evicts_unpinned_residents_at_once_and_places_nothing_until_rel
         "the eviction is stopped on this pass"
     );
 
-    // A request for a model on the held machine waits, and is not failed.
     h.requests.push(request(1, "qwen36-fast", 3_000));
     let plan = h.tick(4_000);
     assert!(plan.starts.is_empty());
@@ -212,7 +200,6 @@ fn a_held_machine_evicts_unpinned_residents_at_once_and_places_nothing_until_rel
         }
     );
     assert_eq!(h.state_of(1), &RequestState::Waiting);
-    // A model on the other machine is placed as usual.
     h.requests.push(request(2, "other", 4_500));
     h.tick(5_000);
     assert_eq!(h.residents(), ["other"]);
@@ -377,8 +364,6 @@ fn what_runs_unasked_is_adopted_and_an_unknown_deployment_is_left_alone() {
         "a deployment with no phase is unknown: never started or stopped on that account"
     );
 
-    // Unknown again (its row is gone): it keeps its residency, and nothing
-    // stops it.
     h.phases.remove(&d("qwen36-fast"));
     let plan = h.tick(2 * MIN);
     assert_eq!(
@@ -556,7 +541,6 @@ fn a_model_with_requests_waiting_on_it_is_never_evicted() {
     let mut h = Harness::new();
     h.requests.push(request(1, "dsv4f-tp2", 0));
     h.tick(0);
-    // Never loaded, so nothing but the waiting request protects it.
     h.phases.insert(d("dsv4f-tp2"), reserving(0));
     h.refused(&["sp1"]);
     h.tick(5 * MIN);
@@ -714,9 +698,6 @@ fn a_pinned_deployment_is_started_but_a_failure_since_the_pin_stands() {
     );
 }
 
-/// A pin is a standing lease (tenet 1321): an engine that dies under a pinned
-/// model that had come healthy is started again, and what waits on it waits
-/// for the restart instead of failing. A load that then fails still stands.
 #[test]
 fn a_pinned_resident_whose_engine_dies_is_started_again() {
     let mut h = Harness::new();
@@ -764,9 +745,6 @@ fn a_pinned_resident_whose_engine_dies_is_started_again() {
     );
 }
 
-/// The 12-05 incident: the orch's own machine rebooted under a pinned model,
-/// so placement starts with an empty book, a pin from before, and an engine
-/// that died after it had come healthy. It starts it again on its first pass.
 #[test]
 fn placement_starting_on_a_pinned_model_whose_engine_died_starts_it_again() {
     let mut h = Harness::new();
@@ -787,8 +765,6 @@ fn placement_starting_on_a_pinned_model_whose_engine_died_starts_it_again() {
     assert_eq!(h.state_of(1), &RequestState::Waiting);
 }
 
-/// An engine that dies under a model nothing holds lets its machines go,
-/// saying so, and the next request acquires it again.
 #[test]
 fn an_unheld_resident_whose_engine_dies_lets_its_machines_go() {
     let mut h = Harness::with_loaded("qwen36-fast");
@@ -846,9 +822,6 @@ fn a_request_on_free_machines_joins_without_displacing_anything() {
     assert!(plan.departures.is_empty());
     assert_eq!(plan.starts, [d("other")]);
 }
-/// Each Spark with room for 100 GiB of models, and `sizes` (deployment,
-/// GiB) as what each needs on each of its machines; a deployment the
-/// catalog lacks is added on sp1.
 fn sized(h: &mut Harness, sizes: &[(&str, u64)]) {
     for machine in ["sp1", "sp2"] {
         h.capacity.insert(machine.into(), 100 << 30);
@@ -894,7 +867,6 @@ fn a_model_that_does_not_fit_displaces_only_the_idlest_that_makes_room() {
     h.phases.insert(d("qwen36-fast"), healthy(0));
     h.phases.insert(d("inkling"), healthy(0));
     h.tick(0);
-    // inkling answered last: qwen36-fast is the idler.
     h.requests.push(ready(request(1, "qwen36-fast", MIN), MIN));
     h.requests
         .push(ready(request(2, "inkling", 5 * MIN), 5 * MIN));
@@ -1013,8 +985,6 @@ fn a_pin_displaces_only_what_it_does_not_fit_beside() {
 fn an_earlier_request_keeps_its_machines_against_a_later_one() {
     let mut h = Harness::with_loaded("qwen36-fast");
     h.requests.push(ready(request(1, "qwen36-fast", MIN), MIN));
-    // dsv4f-tp2 asks first and waits for qwen36-fast on sp1; other asks later
-    // for sp2, which dsv4f-tp2 is owed.
     h.requests.push(request(2, "dsv4f-tp2", 2 * MIN));
     h.requests.push(request(3, "other", 3 * MIN));
     h.tick(3 * MIN);
@@ -1151,8 +1121,6 @@ fn a_request_names_a_real_model_and_is_never_served_by_another() {
             "{not_a_name}: an alias, a served name, an id or a partial name is not a model"
         );
     }
-    // Two pools serve the embedder: an idle pool is preferred over one
-    // already holding a model, then the lowest id; a named pool narrows it.
     assert_eq!(
         choose_deployment(
             &catalog,
@@ -1201,15 +1169,10 @@ fn a_request_names_a_real_model_and_is_never_served_by_another() {
         Ok(d("embed-fedora"))
     );
 }
-/// A request made to serve a verb goes only to a deployment whose profile
-/// serves it, whatever placement would otherwise prefer; when none does it
-/// is refused naming what each serves.
 #[test]
 fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
     use cairn_models::types::catalog::VerbKind;
     let pools = [pool(&["sp1", "sp2"]), pool(&["fedora"]), pool(&["bbs"])];
-    // The bbs profile uses registered embedding facts. The fedora profile
-    // declares chat, and a third profile serves decisions via settings.
     let mut inventory = inventory();
     let embed = "Qwen/Qwen3-Embedding-4B";
     inventory.models.get_mut(embed).unwrap().facts.verbs = Some([VerbKind::Embed].into());
@@ -1249,7 +1212,6 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
         BTreeSet::from([VerbKind::Embed])
     );
 
-    // fedora resident would be preferred, but it only serves chat.
     let fedora_resident = BTreeMap::from([(
         d("embed-fedora"),
         super::rules::Resident {
@@ -1297,7 +1259,6 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
         ),
         Ok(d("decide-fedora"))
     );
-    // Narrowed to a pool whose deployments do not embed.
     choose_deployment(
         &catalog,
         &fedora_resident,
@@ -1307,7 +1268,6 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
         Some(&"fedora".into()),
     )
     .unwrap_err();
-    // No deployment of the model serves the verb at all.
     choose_deployment(
         &catalog,
         &fedora_resident,
@@ -1318,9 +1278,6 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
     )
     .unwrap_err();
 }
-/// A standby deployment serves its model only while none of the model's other
-/// deployments can answer: the embedder's primary on bbs and its standby on
-/// fedora. The standby has the lower id, so id order would pick it.
 #[test]
 fn a_standby_serves_only_while_the_primary_cannot_answer() {
     use super::rules::Resident;
@@ -1376,35 +1333,20 @@ fn a_standby_serves_only_while_the_primary_cannot_answer() {
     gone.pool = None;
     gone.refused = Some("bbs is in no detected pool".into());
 
-    // Both can answer: the primary.
     assert_eq!(choose(&catalog, &BTreeMap::new(), &[]), Ok(d(BBS)));
-    // bbs is busy (another model holds its machine): the request waits for
-    // bbs rather than moving.
     let bbs_busy = BTreeMap::from([resident("other-on-bbs", "other", "bbs")]);
     assert_eq!(choose(&catalog, &bbs_busy, &[]), Ok(d(BBS)));
-    // bbs resident and healthy while its machine drops out of detection for
-    // a moment: still bbs.
     let bbs_loaded = BTreeMap::from([resident(BBS, MODEL, "bbs")]);
     assert_eq!(choose(&bbs_gone, &bbs_loaded, &[]), Ok(d(BBS)));
-    // bbs in no detected pool (a driver outage, a reboot): fedora.
     assert_eq!(choose(&bbs_gone, &BTreeMap::new(), &[]), Ok(d(FEDORA)));
-    // bbs's engine died after it had been healthy (a reboot): placement
-    // restarts it, but while its machine is away it answers nothing: fedora.
     let mut bbs_restarting = bbs_loaded.clone();
     bbs_restarting.get_mut(&d(BBS)).unwrap().healthy_since = None;
     assert_eq!(choose(&bbs_gone, &bbs_restarting, &[]), Ok(d(FEDORA)));
-    // Its machine back, the restart is what the request waits for: bbs.
     assert_eq!(choose(&catalog, &bbs_restarting, &[]), Ok(d(BBS)));
-    // bbs pinned and its load failed since the pin: resident and in its
-    // pool, but not retried until started by hand, so fedora.
     assert_eq!(choose(&catalog, &bbs_loaded, &[BBS]), Ok(d(FEDORA)));
-    // bbs back, fedora still loaded from the outage: the model returns to
-    // bbs.
     let fedora_loaded = BTreeMap::from([resident(FEDORA, MODEL, "fedora")]);
     assert_eq!(choose(&catalog, &fedora_loaded, &[]), Ok(d(BBS)));
 }
-/// A load recorded before starts were split, or by an executor that does
-/// not split them: `secs` to health, all of it unaccounted.
 fn unsplit_load(secs: u64) -> LoadRow {
     LoadRow {
         timing: None,
@@ -1420,8 +1362,6 @@ fn failed_load() -> LoadRow {
         ..load(0, 0)
     }
 }
-/// The Sparks pool's windows with `history`, each deployment's loads newest
-/// first as `load_history` reads them.
 fn sparks_windows(history: &[(&str, Vec<LoadRow>)]) -> EffectiveSettings {
     let history = history
         .iter()
@@ -1438,8 +1378,6 @@ fn sparks_windows(history: &[(&str, Vec<LoadRow>)]) -> EffectiveSettings {
 fn measured(secs: u64) -> SettingOrigin {
     SettingOrigin::Measured(MeasuredLoad { secs })
 }
-/// The 11-02 bbs case: a first load of 3m 31s, then two of 12 s. The
-/// windows follow the 12 s reload, down to their floors.
 #[test]
 fn a_pools_windows_follow_its_latest_load_not_its_slowest() {
     let windows = sparks_windows(&[("dsv4f-tp2", vec![load(12, 0), load(12, 0), load(211, 0)])]);
@@ -1460,8 +1398,6 @@ fn a_pools_windows_follow_its_latest_load_not_its_slowest() {
         "a failed start measures nothing"
     );
 }
-/// A load that was never split measures nothing, however recent: legacy
-/// rows keep the built-in windows rather than a startup total.
 #[test]
 fn a_pool_with_no_measured_engine_load_keeps_the_built_in_windows() {
     for history in [
@@ -1479,9 +1415,6 @@ fn a_pool_with_no_measured_engine_load_keeps_the_built_in_windows() {
         "an older split load still counts"
     );
 }
-/// Inkling-2-Mini's first load: 8m 44s to health, 8m 31s of it fetching
-/// weights, 5 s of engine load. The windows derive from the 5 s, so all three
-/// sit at their floors.
 #[test]
 fn a_first_load_that_downloaded_its_weights_counts_only_its_engine_load() {
     let windows = sparks_windows(&[("dsv4f-tp2", vec![load(5, 511 + 8)])]);
@@ -1499,8 +1432,6 @@ fn a_first_load_that_downloaded_its_weights_counts_only_its_engine_load() {
         "15m (from the latest measured engine load of 5s)"
     );
 }
-/// One pool's windows cover reloading whichever model it holds: the slowest
-/// of its deployments' latest loads.
 #[test]
 fn a_pool_takes_the_slowest_of_its_deployments_latest_loads() {
     let windows = sparks_windows(&[
@@ -1608,7 +1539,6 @@ async fn a_cached_catalog_reads_live_placement_and_phase_changes() {
             EffectiveSettings::derive(None, Some(MeasuredLoad { secs: 10 })),
         );
     }
-    // Placement chooses the earlier deployment id, not the shortest load estimate.
     assert_eq!(
         read(),
         ModelAvailability::Loadable {
@@ -1616,7 +1546,6 @@ async fn a_cached_catalog_reads_live_placement_and_phase_changes() {
             expected_load_ms: Some(1211000),
         }
     );
-    // A read must not write its availability back to the discovery cache.
     assert_eq!(orch.cached_model_catalog_for_test("inference"), cached);
     orch.fleet.models.book.lock().await.pools.clear();
     let catalog = Models::catalog(&orch, &ModelScope::workspace()).unwrap();
@@ -1632,9 +1561,6 @@ async fn a_cached_catalog_reads_live_placement_and_phase_changes() {
         .is_empty());
 }
 
-/// A trial engine whose admission is withdrawn (its profile edited) is still
-/// resident until the sweep stops it, and in that window an ordinary request
-/// for its model must not be served by it.
 #[test]
 fn a_trial_resident_stays_reserved_after_its_admission_is_withdrawn() {
     use super::requests::choose_deployment;

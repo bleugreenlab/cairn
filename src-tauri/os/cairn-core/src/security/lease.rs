@@ -1,70 +1,3 @@
-//! Short-lived, audience-bound, revocable credential leases.
-//!
-//! # What a lease is for
-//!
-//! The broker's first preference is that a credential never leaves it at all:
-//! it performs or signs the operation and hands back a typed non-secret result.
-//! Some credentials cannot be used that way. A bearer token has to reach the
-//! provider that will check it, and a model backend reads its key out of the
-//! subprocess environment. For those, the question stops being *whether*
-//! plaintext exists and becomes *how much it is worth*.
-//!
-//! A lease is the answer to that second question. It is the same bytes with
-//! three properties the raw credential does not have:
-//!
-//! 1. **A deadline.** Every lease carries an `expires_at`, and
-//!    [`CredentialLease::present`] refuses past it, so Cairn stops handing the
-//!    value out on its own schedule rather than when someone remembers to stop.
-//! 2. **An audience.** A lease names the one destination it may be presented to,
-//!    and presenting it anywhere else is refused by the call itself rather than
-//!    by review. This is only a real check when the audience a caller presents
-//!    is derived from where the credential is actually going — a caller that
-//!    passes the same constant the lease was minted with has checked nothing.
-//!    `broker::github` derives it by parsing the URL of the request it is about
-//!    to send, which is why the authorities there expose request methods rather
-//!    than a `headers()` accessor: a header map handed back to a caller is a
-//!    bearer that has already passed its check and can then be attached to any
-//!    URL at all.
-//! 3. **A revocation.** Every handle to a lease shares one state, so revoking it
-//!    reaches holders that already have it. That is why [`CredentialLease`] may
-//!    be cloned where [`super::BrokeredSecret`] may not:
-//!    `BrokeredSecret` forbids `Clone` because a copy is an un-zeroized
-//!    duplicate nobody can reach, while a lease handle points at one revocable
-//!    cell, so a copy is exactly as revocable as the original.
-//!
-//! # What a lease is not
-//!
-//! A lease does not make plaintext safe. Once a value is presented — written
-//! into a header, an environment variable, or a request body — the consuming
-//! process holds it, and nothing here reaches into that process to take it
-//! back.
-//!
-//! Both the deadline and the revocation act on *this* process's willingness to
-//! hand the value out again. Neither reaches the provider that will accept it.
-//! A bearer already copied out of a lease keeps working at its provider until
-//! that provider's own expiry, whatever the lease says — so revoking a GitHub
-//! installation token stops Cairn presenting it and stops the next request
-//! reusing it, but a copy someone else took would still authenticate at GitHub
-//! for the remainder of the hour GitHub minted it for.
-//!
-//! Where the two coincide the guarantee is stronger, and that is not an
-//! accident: a provider-minted token is leased for exactly the deadline the
-//! provider gave it, so the lease expiring and the credential dying are the
-//! same moment. Where they do not — a key injected into an agent process — the
-//! deadline governs re-issuance only.
-//!
-//! What a lease bounds, then, is how long Cairn will keep handing a value out
-//! and how far a value can travel from the one call site allowed to send it.
-//! The blast radius keeps its shape but stops being open-ended.
-//!
-//! # Why the book is process-local
-//!
-//! Leases live in one process-local [`LeaseBook`], for the same reason the
-//! secret registry is process-local: shipping live credential material anywhere
-//! is the exact disclosure this module exists to prevent. The book is a cache
-//! and a revocation point, not a store. Nothing here is persisted, and a
-//! restart correctly leaves every lease behind.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
@@ -76,10 +9,6 @@ use super::broker::CredentialSource;
 use super::registry::registry;
 use super::secret::SecretId;
 
-/// Non-secret identity for one lease.
-///
-/// Names the lease, never its material, so it is safe in logs, refusal
-/// messages, and the operator-facing inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct LeaseId(String);
 
@@ -97,10 +26,6 @@ impl std::fmt::Display for LeaseId {
 
 use cairn_common::security::LeaseAudience;
 
-/// Why a presentation was refused.
-///
-/// Every variant names places and times only. These messages reach logs and can
-/// reach an operator, so they must stay as non-secret as the audience itself.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LeaseDenied {
     #[error("lease {lease} is bound to {bound} and was presented to {presented}")]
@@ -115,35 +40,16 @@ pub enum LeaseDenied {
     Revoked { lease: LeaseId },
 }
 
-/// One lease's shared state.
-///
-/// Held behind an `Arc` so every handle observes one revocation, and the
-/// material sits behind an `RwLock<Option<..>>` so revoking it *takes the bytes
-/// away* rather than setting a flag a later reader could ignore.
 struct LeaseState {
     id: LeaseId,
     secret_id: SecretId,
-    /// The CAIRN-3803 scope shorthand of the credential behind this lease.
-    /// Non-secret; carried so the inventory can say which authority a live
-    /// lease exercises.
     scope: String,
     audience: LeaseAudience,
     issued_at: i64,
     expires_at: i64,
-    /// `None` once revoked. Dropping the `Zeroizing` wipes the bytes.
     material: RwLock<Option<Zeroizing<String>>>,
 }
 
-/// A handle to a leased credential.
-///
-/// Deliberately missing: `Debug`, `Display`, `Serialize`, `Deserialize`. There
-/// is exactly one way to reach the bytes — [`Self::present`] — and it takes the
-/// audience, so every place plaintext leaves a lease is a call that had to name
-/// where it was sending it.
-///
-/// `Clone` is deliberately present, and it is the one impl this type has that
-/// [`super::BrokeredSecret`] refuses. See the module docs: a clone here
-/// duplicates a pointer to one revocable cell, not the material.
 #[derive(Clone)]
 pub struct CredentialLease(Arc<LeaseState>);
 
@@ -152,7 +58,6 @@ impl CredentialLease {
         &self.0.id
     }
 
-    /// The registered identity of the material, for detection reports.
     pub fn secret_id(&self) -> &SecretId {
         &self.0.secret_id
     }
@@ -165,7 +70,6 @@ impl CredentialLease {
         self.0.expires_at
     }
 
-    /// Whether this lease would still be presentable at `now`.
     pub fn is_live(&self, now: i64) -> bool {
         self.0.expires_at > now
             && self
@@ -176,22 +80,10 @@ impl CredentialLease {
                 .is_some()
     }
 
-    /// The credential's plaintext, for presenting to `audience`.
-    ///
-    /// The deliberate exposure, and the only one. The audience is checked, the
-    /// deadline is checked, and revocation is checked under the same read lock
-    /// that yields the bytes, so a lease cannot be revoked between the check and
-    /// the use.
-    ///
-    /// The returned value belongs in an HTTP header, a child process
-    /// environment, or a request body addressed to `audience` — never in a log
-    /// line, a serializer, a database row, or anything a model observes.
     pub fn present(&self, audience: &LeaseAudience) -> Result<Presented<'_>, LeaseDenied> {
         self.present_at(audience, now())
     }
 
-    /// [`Self::present`] with the deadline judged at `now` (unix seconds), for
-    /// a holder that keeps its own clock.
     pub fn present_at(
         &self,
         audience: &LeaseAudience,
@@ -223,16 +115,6 @@ impl CredentialLease {
         Ok(Presented { guard })
     }
 
-    /// Take the material away from every holder of this lease.
-    ///
-    /// Returns whether this call was the one that revoked it. Idempotent: a
-    /// second revocation is a no-op, so a teardown path may revoke
-    /// unconditionally without knowing whether the lease already expired.
-    ///
-    /// Revocation deliberately does *not* unregister the value for scrubbing.
-    /// Output produced while the lease was live can still be crossing a
-    /// boundary after it is revoked, and unregistering would un-protect exactly
-    /// that in-flight output.
     pub fn revoke(&self) -> bool {
         self.0
             .material
@@ -243,11 +125,6 @@ impl CredentialLease {
     }
 }
 
-/// A lease's plaintext, borrowed for the length of one presentation.
-///
-/// Holds the read lock, so the material cannot be revoked out from under a
-/// caller mid-use. Like every carrier in this subsystem it has no `Debug`, no
-/// `Display`, and no `serde`.
 pub struct Presented<'a> {
     guard: RwLockReadGuard<'a, Option<Zeroizing<String>>>,
 }
@@ -260,50 +137,30 @@ impl Presented<'_> {
     }
 }
 
-/// Terms a lease is issued under. Every field is non-secret.
 pub struct LeaseTerms<'a> {
-    /// The credential the material came from. Supplies the scope and the
-    /// registered identity, so a lease cannot claim an authority its source
-    /// does not have.
     pub source: &'a CredentialSource,
-    /// The one destination the material may be presented to.
     pub audience: LeaseAudience,
-    /// Unix seconds after which [`CredentialLease::present`] refuses.
     pub expires_at: i64,
-    /// Audit metadata, recorded with the registration and never consulted to
-    /// decide anything.
     pub purpose: &'a str,
 }
 
-/// A non-secret row of the live lease inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaseRecord {
     pub id: LeaseId,
     pub secret_id: SecretId,
-    /// The CAIRN-3803 scope shorthand of the authority behind this lease.
     pub scope: String,
     pub audience: LeaseAudience,
     pub issued_at: i64,
     pub expires_at: i64,
-    /// `active`, `expired`, or `revoked`.
     pub status: &'static str,
 }
 
-/// The process-local set of live leases.
-///
-/// Two jobs, and they are the same job seen from two sides: it is the cache
-/// that keeps Cairn from minting a fresh provider token per request, and it is
-/// the handle a teardown path revokes through. Those were separate concerns
-/// before this module — a global token cache with no revocation — and keeping
-/// them together is what makes "disconnect this account" reach the tokens
-/// already minted under it.
 pub struct LeaseBook {
     leases: Mutex<HashMap<LeaseId, Arc<LeaseState>>>,
     sequence: AtomicU64,
 }
 
-/// The process's lease book.
 pub fn leases() -> &'static LeaseBook {
     static BOOK: OnceLock<LeaseBook> = OnceLock::new();
     BOOK.get_or_init(LeaseBook::new)
@@ -327,14 +184,6 @@ impl LeaseBook {
         }
     }
 
-    /// Register `material` for scrubbing and hand back a lease over it.
-    ///
-    /// Registration happens before the lease exists, so there is no window in
-    /// which leased plaintext is live and unprotected. A registration the
-    /// registry refuses (a value too short or too repetitive to scrub for
-    /// safely) still yields a lease — refusing to issue would break the
-    /// operation to protect output that was never at risk — but it is logged,
-    /// because an operator needs to know that observed output is not covered.
     pub fn issue(&self, terms: LeaseTerms<'_>, material: String) -> CredentialLease {
         let secret_id = super::broker::register(
             terms.source,
@@ -343,9 +192,6 @@ impl LeaseBook {
             material.clone(),
         )
         .unwrap_or_else(super::broker::Unregistered::logged);
-        // Advisory on the registry, load-bearing on the lease: the registry
-        // keeps scrubbing a stale value because output can outlive it, while
-        // presentation stops at the deadline.
         registry().set_expiry(&secret_id, Some(terms.expires_at));
 
         let id = LeaseId(format!(
@@ -362,19 +208,11 @@ impl LeaseBook {
             material: RwLock::new(Some(Zeroizing::new(material))),
         });
         let mut leases = self.leases.lock().expect("lease book poisoned");
-        // Bound the book by the one thing that makes an entry worthless: a lease
-        // nobody can present. Sweeping on issue means a long-lived process never
-        // accumulates dead state without a background task to do it.
         leases.retain(|_, state| is_live(state, now()));
         leases.insert(id, state.clone());
         CredentialLease(state)
     }
 
-    /// A live lease for this credential and audience, if one is already issued
-    /// and still valid at `not_before`.
-    ///
-    /// Callers pass `now + margin` rather than `now`, so a lease about to expire
-    /// is re-minted before it is used rather than after it fails.
     pub fn live(
         &self,
         source: &CredentialSource,
@@ -398,7 +236,6 @@ impl LeaseBook {
             .map(|state| CredentialLease(state.clone()))
     }
 
-    /// Revoke one lease by id. Returns whether it was live.
     pub fn revoke(&self, id: &LeaseId) -> bool {
         let leases = self.leases.lock().expect("lease book poisoned");
         leases
@@ -406,51 +243,19 @@ impl LeaseBook {
             .is_some_and(|state| CredentialLease(state.clone()).revoke())
     }
 
-    /// Revoke every live lease presentable to `audience`. Returns how many.
-    ///
-    /// The shape a teardown wants: an executor leaves the fleet, and every lease
-    /// that named it stops working without the caller tracking their ids.
     pub fn revoke_audience(&self, audience: &LeaseAudience) -> usize {
         self.revoke_matching(|state| &state.audience == audience)
     }
 
-    /// Revoke every live lease minted from `source`. Returns how many.
-    ///
-    /// The shape a disconnect wants: an account is signed out, and every token
-    /// already derived from it stops working regardless of who holds a handle.
     pub fn revoke_source(&self, source: &CredentialSource) -> usize {
         self.revoke_secret(&source.secret_id())
     }
 
-    /// Revoke every live lease minted from the credential registered under
-    /// `secret_id`. Returns how many.
-    ///
-    /// The shape a *disclosure* wants, which is why it exists beside
-    /// [`Self::revoke_source`]. A detection reports a `SecretId` and nothing
-    /// else — the crossing that caught the value knows what was registered, not
-    /// which store it came out of — so a response that had to name a
-    /// `CredentialSource` first could not act on its own evidence.
-    ///
-    /// Revoking does not unregister, and that is load-bearing here rather than
-    /// incidental: an incident's scan matches by registered value, so a response
-    /// that unregistered as it revoked would blind itself before it finished
-    /// looking. See `security::remediation::inventory`.
     pub fn revoke_secret(&self, secret_id: &SecretId) -> usize {
         let wanted = secret_id.clone();
         self.revoke_matching(move |state| state.secret_id == wanted)
     }
 
-    /// The distinct authority scopes the leases for `secret_id` exercise.
-    ///
-    /// A disclosure names a credential; authority grants are keyed by scope. The
-    /// lease book is what already holds that correspondence — every lease
-    /// records both — so this reads it back rather than making the caller
-    /// reconstruct a `CredentialSource` it was never given.
-    ///
-    /// Process-local, so this answers for leases *this* runner minted. A
-    /// credential that has not been leased since startup yields nothing, which
-    /// is why an incident reports what it revoked rather than claiming to have
-    /// revoked everything.
     pub fn scopes_for_secret(&self, secret_id: &SecretId) -> Vec<String> {
         let leases = self.leases.lock().expect("lease book poisoned");
         let mut scopes: Vec<String> = Vec::new();
@@ -472,7 +277,6 @@ impl LeaseBook {
             .count()
     }
 
-    /// Every lease the book still holds, newest first. Non-secret throughout.
     pub fn inventory(&self) -> Vec<LeaseRecord> {
         let at = now();
         let leases = self.leases.lock().expect("lease book poisoned");
@@ -544,8 +348,6 @@ mod tests {
         )
     }
 
-    /// The audience is the point: the same bytes are refused at any destination
-    /// but the one they were leased for.
     #[test]
     fn a_lease_is_refused_at_the_wrong_audience() {
         let book = LeaseBook::new();
@@ -553,18 +355,13 @@ mod tests {
         let lease = issue(&book, bound.clone(), now() + 600, "ghs-Kd82Lq04Zx91Wm");
 
         assert!(lease.present(&bound).is_ok());
-        // `unwrap_err` is unavailable here on purpose: it needs `T: Debug`, and
-        // a presentation deliberately has none. Destructuring is the shape a
-        // caller of this API has to use, so the test uses it too.
         let Err(denied) = lease.present(&LeaseAudience::https("evil.example.com")) else {
             panic!("a lease must be refused at an audience it was not issued for");
         };
         assert!(matches!(denied, LeaseDenied::Audience { .. }), "{denied:?}");
-        // The refusal names places, never the value.
         assert!(!denied.to_string().contains("ghs-"));
     }
 
-    /// Host comparison is case-insensitive, so one destination is one audience.
     #[test]
     fn an_https_audience_is_one_audience_regardless_of_case() {
         let book = LeaseBook::new();
@@ -579,8 +376,6 @@ mod tests {
             .is_ok());
     }
 
-    /// A lease stops working on its own. This is what bounds an exposure whose
-    /// holder never comes back to give it up.
     #[test]
     fn a_lease_is_refused_after_its_deadline() {
         let book = LeaseBook::new();
@@ -594,9 +389,6 @@ mod tests {
         assert!(!lease.is_live(now()));
     }
 
-    /// The property that justifies letting a lease handle be cloned at all:
-    /// revocation reaches a holder that took its handle before the revocation
-    /// happened. A copied `String` could never be recalled this way.
     #[test]
     fn revocation_reaches_a_handle_taken_before_it() {
         let book = LeaseBook::new();
@@ -611,12 +403,9 @@ mod tests {
             panic!("a revoked lease must be refused through a handle taken earlier");
         };
         assert!(matches!(denied, LeaseDenied::Revoked { .. }), "{denied:?}");
-        // Idempotent: a teardown may revoke without knowing the current state.
         assert!(!book.revoke(lease.id()));
     }
 
-    /// Bulk revocation by destination — the shape a teardown wants when an
-    /// account is disconnected or an executor leaves the fleet.
     #[test]
     fn revoking_an_audience_takes_every_lease_for_that_destination() {
         let book = LeaseBook::new();
@@ -635,8 +424,6 @@ mod tests {
         );
     }
 
-    /// Reuse is the other half of the book's job: a live lease is handed back
-    /// rather than re-minted, and one inside the caller's refresh margin is not.
     #[test]
     fn the_book_reuses_a_live_lease_and_passes_over_a_stale_one() {
         let book = LeaseBook::new();
@@ -659,9 +446,6 @@ mod tests {
         );
     }
 
-    /// The inventory is what an operator reads, so it must carry no material —
-    /// asserted against the serialized form rather than field by field, because
-    /// a future field would slip past a field-by-field check.
     #[test]
     fn the_inventory_carries_no_material() {
         let book = LeaseBook::new();
@@ -687,8 +471,6 @@ mod tests {
         );
     }
 
-    /// Status is reported honestly for each of the three ways a lease stops
-    /// working.
     #[test]
     fn the_inventory_reports_expired_and_revoked_distinctly() {
         let book = LeaseBook::new();
@@ -707,9 +489,6 @@ mod tests {
         assert_eq!(by_id(revoked.id()).status, "revoked");
     }
 
-    /// Compile-time proof that a lease and its presentation cannot be formatted
-    /// or serialized. Mirrors the probes on `BrokeredSecret`; see
-    /// `security::broker` for how they work.
     mod no_leaking_impls {
         macro_rules! absence_probe {
             ($module:ident, $target:ty, $bound:path, $test:ident, $message:literal) => {

@@ -94,9 +94,6 @@ mod tests {
         }
     }
 
-    /// The whole launch path with a real process: the lease, the confined
-    /// resident process, the package and `@cairn/sdk` as runtime assets, the
-    /// entry's bare import resolving, and the protocol over the real pipe.
     #[tokio::test]
     async fn the_echo_service_boots_answers_and_drains_as_a_real_process() {
         if cairn_sandbox::skip_without_nested_sandbox(
@@ -246,12 +243,6 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
             .unwrap();
     }
 
-    /// A service is always relayed, the colocated machine included, so the run
-    /// bearer the supervisor composes into its environment is held by its
-    /// executor and never reaches the process on macOS and Linux (tenet #1381).
-    /// The bearer is planted as the supervisor composes it, and a canary for
-    /// every other credential in this process's own environment, which the
-    /// colocated executor's children inherit.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_relayed_service_carries_no_callback_credential() {
@@ -324,8 +315,6 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
         };
         launch_canary::assert_no_credential("a relayed project service", &env, &[BEARER]);
         launch_canary::assert_names_socket("a relayed project service", &env, &socket);
-        // What the executor applied, not only what was declared: the fence
-        // marks every spawn it confines.
         assert!(
             env.contains("\"CAIRN_SANDBOXED\":\"1\""),
             "a project service runs fenced: {env}"
@@ -333,8 +322,6 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
         host.release("p", &ServiceOwner::Project, "probe").await;
     }
 
-    /// A service that no executor routes is refused before anything starts,
-    /// rather than launched with its bearer in its environment.
     #[tokio::test]
     async fn a_service_with_no_executor_route_is_refused_and_never_launched() {
         let config = tempfile::tempdir().unwrap();
@@ -358,7 +345,6 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
         )
         .build();
         let mut spec = echo_spec();
-        // Named, so the start does not wait for a colocated machine to attach.
         spec.declaration.executor = Some(cairn_common::executor_protocol::ExecutorSelector {
             name: Some("absent".into()),
             ..Default::default()
@@ -386,9 +372,6 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
         );
     }
 
-    /// The service protocol is scrubbed line by line. With a registered value
-    /// that begins with a newline, a byte-stream pass withholds the `ready`
-    /// frame's terminator and the service sends nothing more to release it.
     #[tokio::test]
     async fn a_service_answers_when_a_registered_secret_begins_with_a_newline() {
         use crate::security::{registry, SecretCategory, SecretId, SecretMaterial};

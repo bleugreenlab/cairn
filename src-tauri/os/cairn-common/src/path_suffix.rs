@@ -1,15 +1,3 @@
-//! The one rule for reading a path that names no file as the file it most
-//! plausibly means. Compilers, linters and test runners print paths relative
-//! to their own workspace (`os/cairn-core/src/lib.rs` under `src-tauri/`), so
-//! the path an agent has in hand is often a tracked path with its leading
-//! directories missing. A read that misses resolves through this rule when
-//! exactly one tracked path qualifies; the file read and the store's blame
-//! both use it, so the two can never disagree about what a path means.
-
-/// Whether `candidate` is `entered` with leading directories added: it ends
-/// in `entered` on a path-component boundary. A path equal to `entered` is not
-/// a suffix match (it would have been found), and a path that climbs (`..`)
-/// names no suffix.
 pub fn ends_in_path(candidate: &str, entered: &str) -> bool {
     !entered.is_empty()
         && !entered.contains("..")

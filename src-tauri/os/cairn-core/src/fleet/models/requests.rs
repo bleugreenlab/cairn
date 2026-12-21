@@ -1,12 +1,3 @@
-//! Model requests: waiting work that leases a model resident, loading it if
-//! it is absent, and what each one waits on while it waits.
-//!
-//! A request names one deployment, chosen when it is made from the
-//! deployments serving the model's real name, and is never served by another
-//! model. While it waits it leases the resident: a resident with a waiting
-//! request is never evicted. Once answered it counts as demand, so the
-//! resident's idle window runs from the last request it answered.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_inference::DeploymentId;
@@ -17,18 +8,14 @@ use super::rules::{Acquirable, Resident};
 use super::settings::{relative, Ms};
 use cairn_fleet::pools::PoolKey;
 
-/// A request's id, assigned by the store.
 pub type RequestId = i64;
 
-/// One caller's request for a model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
     pub id: RequestId,
-    /// The pool the deployment was in when the request was made.
     pub pool: PoolKey,
     pub deployment: DeploymentId,
-    /// The model's real name, as the request door resolved it.
     pub model: String,
     pub requester: String,
     pub at: Ms,
@@ -39,17 +26,9 @@ pub struct Request {
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum RequestState {
     Waiting,
-    /// The deployment was healthy at `at`.
-    Ready {
-        at: Ms,
-    },
-    Failed {
-        at: Ms,
-        reason: String,
-    },
-    Cancelled {
-        at: Ms,
-    },
+    Ready { at: Ms },
+    Failed { at: Ms, reason: String },
+    Cancelled { at: Ms },
 }
 
 impl RequestState {
@@ -63,31 +42,22 @@ impl RequestState {
     }
 }
 
-/// Why a resident cannot give its machines up yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum HoldCause {
-    /// A standing lease: never idle, never evicted for room.
     Pinned { holder: String },
-    /// Requests wait on it.
     Wanted { requests: u32 },
-    /// It is loading.
     Loading,
-    /// Its minimum residency has not run.
     Residency,
-    /// It was requested within its idle window.
     RecentRequest,
 }
 
-/// A resident holding machines something else needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hold {
     pub deployment: DeploymentId,
     pub model: String,
     pub because: HoldCause,
-    /// When the hold ends if nothing changes; `None` while it is pinned or
-    /// requests wait on it.
     pub until: Option<Ms>,
 }
 
@@ -115,39 +85,33 @@ impl Hold {
     }
 }
 
-/// What a waiting request waits on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Wait {
-    /// Its deployment is resident; others placement released still occupy
-    /// its machines while they stop.
-    Unloading { deployments: Vec<DeploymentId> },
-    /// Its deployment is resident and nothing is in the way; the start is
-    /// asked of the act side on this pass.
+    Unloading {
+        deployments: Vec<DeploymentId>,
+    },
     Starting,
-    /// Its machines are reserved and the start has not been sent: placement
-    /// waits for every gang machine to have the memory the model needs
-    /// (`waiting_on`, in the drain's words) and fails the start if it never
-    /// fits.
     Fitting {
         since: Ms,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         waiting_on: Option<String>,
     },
-    /// The head is loading it.
-    Loading { since: Ms, bound_at: Ms },
-    /// The act side is still stopping its previous run.
+    Loading {
+        since: Ms,
+        bound_at: Ms,
+    },
     Stopping,
-    /// Residents hold machines it needs.
-    Held { by: Vec<Hold> },
-    /// An earlier request waits for machines it needs.
+    Held {
+        by: Vec<Hold>,
+    },
     Queued {
         behind: RequestId,
         deployment: DeploymentId,
     },
-    /// Machines it needs are leased whole to one holder; it stays queued
-    /// until the lease ends.
-    MachineLeased { machines: Vec<String> },
+    MachineLeased {
+        machines: Vec<String>,
+    },
 }
 
 fn ids_label(ids: &[DeploymentId]) -> String {
@@ -166,7 +130,6 @@ pub(crate) fn plural(count: u32, one: &str, many: &str) -> String {
 }
 
 impl Wait {
-    /// What the request waits on, in a sentence fragment.
     pub fn describe(&self, now: Ms) -> String {
         match self {
             Self::Unloading { deployments } => {
@@ -214,8 +177,6 @@ impl Wait {
     }
 }
 
-/// A waiting request in one line, naming the model, the deployment, the pool
-/// and what it waits on.
 pub fn describe_waiting(request: &Request, wait: &Wait, now: Ms) -> String {
     format!(
         "{} (deployment {}) on pool {} for {}, waiting {}: {}",
@@ -239,22 +200,6 @@ fn verbs_said(verbs: &BTreeSet<VerbKind>) -> String {
         .join(", ")
 }
 
-/// The deployment a request for `model` leases: one whose profile's real name
-/// is `model` (case-insensitive, exact: an alias or a partial name is never
-/// matched, and another model never serves it) and, for a request made to
-/// serve `verb`, whose profile serves it, so an embedding never reaches an
-/// engine that only chats nor the reverse; narrowed to `pool` when the caller
-/// names one. A resident serves requests whether or not its machines form a
-/// detected pool now; only acquiring a model anew needs one.
-///
-/// Among those, one that can answer now is preferred (see [`answers_now`]),
-/// then one that is not a standby, so a standby serves only while every
-/// other deployment of the model cannot, and its model returns to them as
-/// soon as one can, even while the standby is the one loaded. A primary that
-/// is merely busy (loading, or waiting for its machines) still answers, so
-/// the request waits for it rather than moving. Then a deployment already
-/// resident or loading, then one on a pool holding no other resident, then
-/// the lowest id.
 pub fn choose_deployment(
     catalog: &BTreeMap<DeploymentId, Acquirable>,
     residents: &BTreeMap<DeploymentId, Resident>,
@@ -274,10 +219,6 @@ pub fn choose_deployment(
     )
 }
 
-/// [`choose_deployment`] with `held` machines, leased whole to one holder,
-/// ranked last: a deployment on none of them is chosen ahead of every one
-/// that touches one, a standby included, so a request routes around a lease
-/// and waits on one only when nothing else serves it.
 pub fn choose_deployment_around(
     catalog: &BTreeMap<DeploymentId, Acquirable>,
     residents: &BTreeMap<DeploymentId, Resident>,
@@ -392,12 +333,6 @@ pub fn choose_deployment_around(
         .ok_or_else(|| format!("no deployment serves '{model}'"))
 }
 
-/// Whether a request for `candidate` would be answered: it is on a detected
-/// pool, where a request starts it, or it is resident and was last seen
-/// healthy (its machines dropping out of detection for a moment takes
-/// nothing away). A pinned deployment whose failure since the pin stands
-/// (`stalled`) is never restarted, so it answers nothing whatever the pool
-/// says.
 fn answers_now(
     candidate: &Acquirable,
     residents: &BTreeMap<DeploymentId, Resident>,

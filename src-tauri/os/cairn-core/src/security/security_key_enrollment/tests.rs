@@ -1,7 +1,3 @@
-//! Enrollment driven end to end through real storage and the production
-//! verifier, with software ES256 and Ed25519 authenticators producing real
-//! signatures.
-
 use cairn_common::identity::{
     Address, AppearanceEvidence, AppearanceTransport, CredentialRef, VerificationMethod,
     VerificationRecord, VerificationStatus, VerificationStrength,
@@ -18,8 +14,6 @@ fn at(now: i64) -> Clock {
     Arc::new(move || now)
 }
 
-/// Reads `entry` the first time and `admitted` ever after: a step whose checks
-/// ran in time but whose transaction was admitted later.
 fn queued(entry: i64, admitted: i64) -> Clock {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     Arc::new(move || {
@@ -96,7 +90,6 @@ fn operator(verified_at: i64) -> (PrincipalRef, AppearanceSnapshot) {
     (principal, appearance)
 }
 
-/// A software authenticator holding one credential.
 struct SoftKey {
     algorithm: KeyAlgorithm,
     credential_id: Vec<u8>,
@@ -192,9 +185,6 @@ async fn states(db: &LocalDb) -> Vec<SecurityKeyState> {
         .collect()
 }
 
-/// The lifecycle for both algorithms: registration leaves only a pending key,
-/// possession is issued under the registration's deadline, a valid possession
-/// assertion activates exactly once, and each step's ceremony is single-use.
 #[tokio::test]
 async fn possession_activates_once_under_the_original_deadline() {
     for (algorithm, seed) in [(KeyAlgorithm::Es256, 5u8), (KeyAlgorithm::Ed25519, 6)] {
@@ -261,10 +251,6 @@ async fn possession_activates_once_under_the_original_deadline() {
     }
 }
 
-/// A stale or missing device-owner check, a refused registration, a wrong
-/// possession signature, the original deadline passing, a superseding
-/// enrollment and a cancel each end the step without activating anything, and
-/// a failed step cannot be retried with valid evidence.
 #[tokio::test]
 async fn no_failed_or_late_step_ever_activates() {
     let db = migrated_test_db("enrollment-failures").await;
@@ -276,7 +262,6 @@ async fn no_failed_or_late_step_ever_activates() {
         Err(EnrollmentError::Authorization(_))
     ));
 
-    // A refused registration burns its ceremony.
     let refusals: [fn(&mut Registration); 6] = [
         |r| r.attestation_format = AttestationFormat::FidoU2f,
         |r| r.attestation_format = AttestationFormat::Other,
@@ -300,13 +285,10 @@ async fn no_failed_or_late_step_ever_activates() {
     }
     assert!(states(&db).await.is_empty());
 
-    // A signature over anything but the issued possession hash fails, discards
-    // the pending key, and leaves nothing a valid retry could complete.
     let mut wrongs = vec![Sha256::digest(b"").into()];
     let mut last = None;
     while let Some(wrong) = wrongs.pop() {
         let registration = prepare(&db, T0).await;
-        // The registration's own hash is the other hash a key could be fooled into.
         if last.is_none() {
             wrongs.push(registration.client_data_hash);
         }
@@ -341,7 +323,6 @@ async fn no_failed_or_late_step_ever_activates() {
         Err(EnrollmentError::Ceremony)
     );
 
-    // Possession never outlives the registration's deadline.
     let registration = prepare(&db, T0).await;
     let possession = stage_at(
         &db,
@@ -365,7 +346,6 @@ async fn no_failed_or_late_step_ever_activates() {
     );
     assert!(states(&db).await.is_empty());
 
-    // A new enrollment supersedes an unfinished one and discards its key.
     let first = prepare(&db, T0).await;
     let orphan = stage_at(
         &db,
@@ -390,7 +370,6 @@ async fn no_failed_or_late_step_ever_activates() {
         Err(EnrollmentError::Ceremony)
     );
 
-    // Cancelling the possession step discards its key.
     let registration = prepare(&db, T0).await;
     let possession = stage_at(
         &db,
@@ -411,8 +390,6 @@ async fn no_failed_or_late_step_ever_activates() {
         .unwrap());
 }
 
-/// An enrolled credential cannot be enrolled again, even as a new pending
-/// record, and the refused attempt's ceremony ends.
 #[tokio::test]
 async fn an_enrolled_credential_is_refused_at_registration() {
     let db = migrated_test_db("enrollment-duplicate").await;
@@ -453,10 +430,6 @@ async fn an_enrolled_credential_is_refused_at_registration() {
     assert_eq!(states(&db).await, [SecurityKeyState::Active]);
 }
 
-/// Expiry is judged when each transaction is admitted, not when the step
-/// began: a step that checked in time but reached the database after the
-/// original deadline, or after the device-owner check went stale, changes
-/// nothing and activates nothing.
 #[tokio::test]
 async fn a_step_admitted_after_its_deadline_never_takes_effect() {
     let db = migrated_test_db("enrollment-queued").await;

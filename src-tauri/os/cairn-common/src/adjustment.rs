@@ -1,32 +1,12 @@
-//! One way to report that Cairn did the nearest correct version of what an
-//! agent asked for.
-//!
-//! Tenet 1463: a request is refused only when the caller lacks authority, the
-//! target does not exist or the request is not one definite act, or carrying it
-//! out would corrupt state no later act can repair. Every other mismatch is
-//! carried out, and the reply names what was changed on the way in. Every verb
-//! reports those changes through [`Adjustment`] so the wording is the same
-//! wherever an agent meets it: one `Adjusted:` line per change, at the top of
-//! the reply surface it reads (a read's target header, a write item's applied
-//! summary, a run's result notes).
-
 use std::fmt;
 
 use serde_json::{Map, Value};
 
-/// One change Cairn made to a request before carrying it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adjustment {
-    /// Where in the request the change was made: `payload`, `commands[0]`,
-    /// `?lines`.
     pub location: String,
-    /// What the request said there, as the agent wrote it.
     pub received: String,
-    /// What was applied instead.
     pub applied: String,
-    /// Why the received form could not be taken as written, and, when the
-    /// agent might want something else, how to get it. A fixed phrase per
-    /// kind of adjustment, so the same change always reads the same way.
     pub reason: &'static str,
 }
 
@@ -56,8 +36,6 @@ impl fmt::Display for Adjustment {
     }
 }
 
-/// Every adjustment on its own line, in the order they were made; empty when
-/// there were none.
 pub fn render(adjustments: &[Adjustment]) -> String {
     adjustments
         .iter()
@@ -66,8 +44,6 @@ pub fn render(adjustments: &[Adjustment]) -> String {
         .join("\n")
 }
 
-/// `summary` with the adjustments that produced it on the lines after it, or
-/// `summary` unchanged when there were none.
 pub fn with_summary(summary: String, adjustments: &[Adjustment]) -> String {
     if adjustments.is_empty() {
         summary
@@ -76,9 +52,6 @@ pub fn with_summary(summary: String, adjustments: &[Adjustment]) -> String {
     }
 }
 
-/// `summary` with already-rendered `Adjusted:` lines after it, for an answer
-/// given by something that carried the lines rather than the adjustments, or
-/// `summary` unchanged when there are none.
 pub fn with_rendered(summary: String, lines: &[String]) -> String {
     if lines.is_empty() {
         summary
@@ -87,17 +60,10 @@ pub fn with_rendered(summary: String, lines: &[String]) -> String {
     }
 }
 
-/// The valid key the caller most plausibly meant: the same key in another case
-/// convention (`commitMsg` for `commit_msg`), or one within two edits of a key
-/// of at least four characters. A suggestion further away than that teaches
-/// the wrong key, so none is made. On a tie the earlier candidate is named;
-/// use [`unique_nearest`] when the answer is applied rather than suggested.
 pub fn nearest<'a>(key: &str, valid: &[&'a str]) -> Option<&'a str> {
     ranked(key, valid).first().map(|(_, candidate)| *candidate)
 }
 
-/// [`nearest`], but only when exactly one candidate is closest: the form a key
-/// may be mapped by, since a tie could mean either.
 pub fn unique_nearest<'a>(key: &str, valid: &[&'a str]) -> Option<&'a str> {
     let ranked = ranked(key, valid);
     match ranked.as_slice() {
@@ -108,7 +74,6 @@ pub fn unique_nearest<'a>(key: &str, valid: &[&'a str]) -> Option<&'a str> {
     }
 }
 
-/// Every close candidate with its distance, nearest first, stable on ties.
 fn ranked<'a>(key: &str, valid: &[&'a str]) -> Vec<(usize, &'a str)> {
     let wanted = fold(key);
     let mut close: Vec<(usize, &'a str)> = valid
@@ -123,8 +88,6 @@ fn ranked<'a>(key: &str, valid: &[&'a str]) -> Vec<(usize, &'a str)> {
     close
 }
 
-/// A key with case and `_`/`-` separators folded away, so `commitMsg`,
-/// `commit_msg` and `COMMIT-MSG` compare equal.
 pub fn fold(key: &str) -> String {
     key.chars()
         .filter(|c| *c != '_' && *c != '-')
@@ -134,10 +97,6 @@ pub fn fold(key: &str) -> String {
 
 const QUOTED_KEY: &str = "a key that is wholly one JSON string means the text it quotes";
 
-/// The key `key` means when its whole text is one JSON string literal:
-/// `"index.js"`, quotes included, means `index.js`. Gemini's function calls
-/// deliver a key that is not a bare identifier this way. `None` for any other
-/// key, and for one that quotes nothing.
 pub fn unquoted_key(key: &str) -> Option<String> {
     if key.len() < 2 || !key.starts_with('"') || !key.ends_with('"') {
         return None;
@@ -147,11 +106,6 @@ pub fn unquoted_key(key: &str) -> Option<String> {
         .filter(|meant| !meant.is_empty())
 }
 
-/// Replace every quoted key under `value` with the key it means, at any
-/// depth, and return one adjustment per key replaced. `location` names
-/// `value` in the request (`changes[0]`). A quoted key whose meaning its
-/// object already spells another way is left as written:
-/// [`quoted_key_collisions`] names it so the caller refuses.
 pub fn unquote_keys(value: &mut Value, location: &str) -> Vec<Adjustment> {
     let mut adjustments = Vec::new();
     unquote_into(value, location, &mut adjustments);
@@ -163,8 +117,6 @@ fn unquote_into(value: &mut Value, location: &str, adjustments: &mut Vec<Adjustm
         Value::Object(map) => {
             if map.keys().any(|key| unquoted_key(key).is_some()) {
                 let colliding = collisions_in(map);
-                // Rebuilt rather than renamed in place so the keys keep their
-                // order whether or not the map preserves insertion order.
                 for (key, child) in std::mem::take(map) {
                     let key = match unquoted_key(&key) {
                         Some(meant) if !colliding.iter().any(|(quoted, _)| *quoted == key) => {
@@ -194,9 +146,6 @@ fn unquote_into(value: &mut Value, location: &str, adjustments: &mut Vec<Adjustm
     }
 }
 
-/// Every quoted key under `value` that names a key its object already holds
-/// under another spelling, each as a refusal naming both spellings: such a
-/// key could mean either entry.
 pub fn quoted_key_collisions(value: &Value, location: &str) -> Vec<String> {
     let mut found = Vec::new();
     collisions_into(value, location, &mut found);
@@ -224,8 +173,6 @@ fn collisions_into(value: &Value, location: &str, found: &mut Vec<String>) {
     }
 }
 
-/// The quoted keys of `map` whose meaning another key of `map` also spells,
-/// each with that meaning.
 fn collisions_in(map: &Map<String, Value>) -> Vec<(String, String)> {
     map.keys()
         .filter_map(|key| {
@@ -239,7 +186,6 @@ fn collisions_in(map: &Map<String, Value>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Levenshtein distance between `left` and `right`, by characters.
 pub fn edit_distance(left: &str, right: &str) -> usize {
     let right: Vec<char> = right.chars().collect();
     let mut previous: Vec<usize> = (0..=right.len()).collect();

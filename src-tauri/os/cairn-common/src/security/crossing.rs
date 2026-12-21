@@ -1,20 +1,3 @@
-//! The four typed crossings.
-//!
-//! A crossing is a place where a value changes trust domain. Cairn has four that
-//! matter for credential disclosure, and they do not share one seam: an
-//! asynchronous backend event reaches the transcript without ever passing
-//! through tool dispatch, and a tool result reaches the model without ever
-//! becoming a transcript event. Each therefore gets its own type, and the type
-//! is what makes the check unforgettable:
-//!
-//! - [`CheckedInvocation`] gates model-originated input *into* a handler.
-//! - [`ObservedSafe`] gates observed output *out* to a model, a transcript row,
-//!   or a frontend subscriber.
-//!
-//! Neither wrapper can be built from raw data by any other means, so a new
-//! dispatch entry or transcript writer cannot silently opt out: it will not
-//! compile without naming the constructor.
-
 use std::ops::Deref;
 
 use serde::Serialize;
@@ -24,29 +7,14 @@ use super::registry::Detections;
 use super::sanitize::Sanitizer;
 use super::secret::{MatchRule, SecretCategory, SecretId};
 
-/// Where a value was inspected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Crossing {
-    /// Model-originated tool input, before handler dispatch.
     Invocation,
-    /// A dispatch result, before it reaches a backend or model.
     FinalResponse,
-    /// A backend event, before it becomes a persisted transcript row.
     Transcript,
-    /// A transcript or model event, before it reaches frontend subscribers.
     LiveEvent,
-    /// Output read back from a process — a batch item, a terminal, a REPL, a
-    /// workflow, or a remote executor's relay — before it reaches a buffer, a
-    /// subscriber, or a result.
-    ///
-    /// Distinct from [`Self::FinalResponse`] because it is not a dispatch
-    /// result: it crosses on its own schedule, often long after the call that
-    /// started the process returned, and a detection here names a *process* that
-    /// echoed a credential rather than a tool that returned one.
     ProcessOutput,
-    /// A result, catalog, or error coming back from an external MCP server,
-    /// before it reaches any Cairn code.
     ExternalTool,
     GrantDelivery,
     WorkspaceExport,
@@ -67,11 +35,8 @@ impl Crossing {
     }
 }
 
-/// A non-secret record that a registered credential was seen at a crossing.
-///
-/// Deliberately carries no value and no surrounding context: context around a
-/// match is the value's immediate neighbourhood, and reporting it would leak
-/// exactly what the report exists to protect.
+// WHY: no value and no surrounding context: a match's neighbourhood would leak
+// the value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetectionReport {
@@ -81,13 +46,10 @@ pub struct DetectionReport {
     pub rule: MatchRule,
     pub count: usize,
     pub run_id: Option<String>,
-    /// Identity of the event or call the detection belongs to, when the crossing
-    /// has one.
     pub event_ref: Option<String>,
 }
 
 impl DetectionReport {
-    /// Build reports for one scrub pass.
     pub fn from_detections(
         detections: &Detections,
         crossing: Crossing,
@@ -109,11 +71,6 @@ impl DetectionReport {
             .collect()
     }
 
-    /// Emit the operator-visible signal for a detection.
-    ///
-    /// Structural matches are routine on untrusted payloads and stay quiet; an
-    /// exact match on a registered Cairn credential is an incident signal and is
-    /// logged at warn.
     pub fn log(&self) {
         if !self.rule.is_exact() {
             return;
@@ -135,16 +92,12 @@ impl DetectionReport {
     }
 }
 
-// ── Inbound invocation crossing ────────────────────────────────────────────
-
-/// What a dispatch entry needs from a request to check it.
 pub trait ModelInvocation {
     fn tool_name(&self) -> &str;
     fn tool_input(&self) -> &Value;
     fn run_identity(&self) -> Option<&str>;
 }
 
-/// A model-originated invocation that carried a registered credential.
 #[derive(Debug, Clone)]
 pub struct RejectedInvocation {
     pub tool: String,
@@ -152,12 +105,8 @@ pub struct RejectedInvocation {
 }
 
 impl RejectedInvocation {
-    /// What the caller sees instead of a tool result.
-    ///
-    /// Generic on purpose. Naming which secret matched, where in the payload it
-    /// sat, or how much of it was recognized would hand an agent an oracle for
-    /// probing the registry one byte at a time. The non-secret detail goes to
-    /// the operator's log through [`DetectionReport::log`], not to the caller.
+    // WHY: generic, so a refusal is no oracle for probing the registry; the detail
+    // goes to the operator's log.
     pub fn refusal(&self) -> String {
         format!(
             "This `{}` call was refused: its input contains a credential this session is not \
@@ -170,36 +119,13 @@ impl RejectedInvocation {
     }
 }
 
-/// A tool invocation that has passed the inbound crossing.
-///
-/// Handlers are reached only through this wrapper, so "was this input checked?"
-/// is answered by the signature rather than by reviewer memory.
 pub struct CheckedInvocation<'a, T> {
     request: &'a T,
 }
 
 impl<'a, T: ModelInvocation> CheckedInvocation<'a, T> {
-    /// Check a model-originated invocation.
-    ///
-    /// There is no second constructor, and deliberately no origin parameter.
-    /// Every caller of authenticated tool dispatch is an agent process, and the
-    /// `_cairn_origin` marker a standalone CLI sets is not evidence of a human:
-    /// an agent's own shell can invoke the `cairn` CLI, so honouring that marker
-    /// would make this gate bypassable from inside a `run` item.
-    /// Operator-authored content reaches the system through the desktop
-    /// resource-mutation paths, which do not pass through tool dispatch at all.
-    /// When the broker gives typed secret-store operations a genuine second
-    /// origin (CAIRN-3825), it arrives as its own constructor — never as a flag
-    /// on this one, which a caller could set to skip the check.
-    ///
-    /// Recursively inspects the parsed tool input for exact registered values.
-    /// A match rejects; it never rewrites. Rewriting a model-authored write to
-    /// make it safe would commit corrupted content under the agent's name, so
-    /// the only honest answers are "run it" and "refuse it".
-    ///
-    /// Structural heuristics deliberately do not reject: a false positive here
-    /// would block a legitimate write, which is a far worse failure than the
-    /// speculative leak it would prevent.
+    // WHY: no origin parameter: an agent's shell can run the `cairn` CLI, so
+    // `_cairn_origin` is no evidence of a human.
     pub fn from_model(request: &'a T) -> Result<Self, RejectedInvocation> {
         let mut sanitizer = Sanitizer::exact();
         if !sanitizer.is_noop() {
@@ -230,12 +156,6 @@ impl<'a, T: ModelInvocation> CheckedInvocation<'a, T> {
     }
 }
 
-// ── Observed-output crossings ──────────────────────────────────────────────
-
-/// A value that has been sanitized for a specific crossing.
-///
-/// `Deref` gives read access, because reading an already-sanitized value is
-/// safe by construction. The gate is on *making* one.
 pub struct ObservedSafe<T> {
     value: T,
     crossing: Crossing,
@@ -243,11 +163,6 @@ pub struct ObservedSafe<T> {
 }
 
 impl<T: Sanitize> ObservedSafe<T> {
-    /// Sanitize a value for a crossing.
-    ///
-    /// Infallible by construction: the sanitizer replaces bytes in place and has
-    /// no failure mode that could leave a partially-scrubbed value. Callers that
-    /// serialize afterwards must fail closed on their own serialization errors.
     pub fn observe(value: T, crossing: Crossing) -> Self {
         Self::observe_with(value, crossing, Sanitizer::exact())
     }
@@ -377,16 +292,10 @@ impl<T> ObservedSafe<T> {
         self.value
     }
 
-    /// Re-stamp an already-sanitized value for a downstream crossing.
-    ///
-    /// The live-event crossing must emit *the same* value persistence used;
-    /// forwarding the wrapper rather than re-deriving from raw data is what
-    /// prevents a raw/sanitized fork.
     pub fn forwarded(self, crossing: Crossing) -> Self {
         Self { crossing, ..self }
     }
 
-    /// Non-secret reports for what this pass matched.
     pub fn reports(&self, run_id: Option<&str>, event_ref: Option<&str>) -> Vec<DetectionReport> {
         DetectionReport::from_detections(&self.detections, self.crossing, run_id, event_ref)
     }
@@ -419,11 +328,6 @@ impl<T: Clone> Clone for ObservedSafe<T> {
     }
 }
 
-/// Types that know how to scrub themselves for an observed-output crossing.
-///
-/// Implementations live in this module and in the two modules that own a guarded
-/// payload type (`dispatch`, `agent_process::stream`). A source-level check keeps
-/// that list closed, so a new type cannot become "safe" by implementing a no-op.
 pub trait Sanitize {
     fn sanitize_observed(&mut self, sanitizer: &mut Sanitizer<'_>);
 }

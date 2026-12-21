@@ -1,13 +1,3 @@
-//! The merge queue's supervisor (docs/checks.md, "Merge queue"): one
-//! [`driver::run`] per project whose settings at the default tip let the
-//! queue run.
-//!
-//! Each pass reaps drivers that stopped, enumerates every project, and starts
-//! a driver for one that opted in while every port is installed and main's
-//! backstop is wired. A project's settings are re-read only when its default
-//! tip moves, so an unchanged project costs one bookmark read per pass.
-//! Reasons are logged only when they change, never per pass.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,28 +12,20 @@ use super::scope::{queue_settings_at, SettingsReadError};
 use crate::config::project_settings::MergeQueueSettings;
 use crate::orchestrator::Orchestrator;
 
-/// How often the supervisor looks at every project.
 pub const SCAN_INTERVAL: Duration = Duration::from_secs(30);
-/// How long shutdown waits for running drivers to return.
 const DRIVER_DRAIN: Duration = Duration::from_secs(10);
-/// The logged state of a project with a running driver.
 const RUNNING: &str = "running";
 
 impl Orchestrator {
-    /// Start the merge queue's supervisor. Execution hosts only, once startup
-    /// recovery is ready.
     pub fn spawn_merge_queue_supervisor(&self, shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         cairn_common::task::spawn(run(self.clone(), shutdown, SCAN_INTERVAL))
     }
 
-    /// Whether a merge queue driver runs for `project_id`.
     pub fn merge_queue_driver_running(&self, project_id: &str) -> bool {
         self.merge_queue_ports().driver_running(project_id)
     }
 }
 
-/// Scan every `interval` until `shutdown`, then wait briefly for the drivers,
-/// which watch the same signal.
 pub async fn run(orch: Orchestrator, mut shutdown: watch::Receiver<bool>, interval: Duration) {
     let mut supervisor = Supervisor::default();
     loop {
@@ -63,16 +45,11 @@ pub async fn run(orch: Orchestrator, mut shutdown: watch::Receiver<bool>, interv
     supervisor.join_drivers(DRIVER_DRAIN).await;
 }
 
-/// What one pass found.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScanReport {
-    /// Projects whose driver this pass started.
     pub started: Vec<String>,
-    /// Projects whose driver was already running.
     pub running: Vec<String>,
-    /// Projects that opted in but may not run yet, with why.
     pub blocked: Vec<(String, Vec<MissingPort>)>,
-    /// Projects whose settings could not be read, with why.
     pub unreadable: Vec<(String, String)>,
 }
 
@@ -82,21 +59,16 @@ struct Project {
     default_branch: String,
 }
 
-/// The supervisor's memory between passes.
 #[derive(Default)]
 pub struct Supervisor {
     drivers: HashMap<String, JoinHandle<Result<(), String>>>,
-    /// Each project's last-read default tip and the settings it carried.
     tips: HashMap<String, (String, Result<MergeQueueSettings, String>)>,
-    /// The state last logged per project, so a reason is logged once.
     last_logged: HashMap<String, String>,
-    /// The last error each project's driver stopped with.
     last_exit: HashMap<String, String>,
     enumeration_failure: Option<String>,
 }
 
 impl Supervisor {
-    /// One pass over every project.
     pub async fn scan(
         &mut self,
         orch: &Orchestrator,
@@ -116,7 +88,6 @@ impl Supervisor {
         report
     }
 
-    /// Take every finished driver's result.
     async fn reap(&mut self) {
         let finished: Vec<String> = self
             .drivers
@@ -150,8 +121,6 @@ impl Supervisor {
         }
     }
 
-    /// Every project with a repository and a default branch, across every
-    /// database. A database that cannot be read is skipped for this pass.
     async fn projects(&mut self, orch: &Orchestrator) -> Vec<Project> {
         let mut projects = Vec::new();
         let mut failure = None;
@@ -193,8 +162,6 @@ impl Supervisor {
         report: &mut ScanReport,
     ) {
         let id = &project.id;
-        // The handle covers the window between spawning a driver and its
-        // claim; the claim covers a driver something else started.
         if self.drivers.contains_key(id) || orch.merge_queue_ports().driver_running(id) {
             report.running.push(id.clone());
             return;
@@ -241,9 +208,6 @@ impl Supervisor {
         report.started.push(id.clone());
     }
 
-    /// The project's queue settings at its default tip, read again only when
-    /// the tip moved. A Git read failure is not remembered: the next pass
-    /// reads the same tip again.
     async fn settings(
         &mut self,
         orch: &Orchestrator,
@@ -283,7 +247,6 @@ impl Supervisor {
         }
     }
 
-    /// Record `state` as `id`'s logged state; true when it changed.
     fn note(&mut self, id: &str, state: &str) -> bool {
         if self.last_logged.get(id).map(String::as_str) == Some(state) {
             return false;
@@ -292,7 +255,6 @@ impl Supervisor {
         true
     }
 
-    /// Wait up to `limit` for every driver to return.
     pub async fn join_drivers(&mut self, limit: Duration) {
         let drivers: Vec<_> = self.drivers.drain().collect();
         let joined = tokio::time::timeout(

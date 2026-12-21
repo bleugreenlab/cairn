@@ -1,18 +1,11 @@
 use std::io::Read;
 use std::path::Path;
 
-/// Content identity for an executable. Unlike the package semver, this changes
-/// whenever a rebuilt sidecar's bytes change and remains stable for identical
-/// binaries.
 pub fn executable_build_id(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path)
         .map_err(|error| format!("open executable {}: {error}", path.display()))?;
-    // Two independently-seeded word-at-a-time lanes give a compact deterministic
-    // content fingerprint without making the low-level common crate depend on a
-    // cryptography package. This is an equality identity, not a trust boundary.
-    // Hashing u64 words instead of every byte matters at process startup: debug
-    // runner binaries are large enough that the former byte loop delayed the
-    // first health response by more than a second.
+    // WHY: hashing u64 words rather than bytes is measured: a byte loop over a
+    // debug runner binary delayed its first health response by over a second.
     let mut first = 0xcbf29ce484222325_u64;
     let mut second = 0x84222325cbf29ce4_u64;
     let total_len = file
@@ -49,14 +42,6 @@ pub fn executable_build_id(path: &Path) -> Result<String, String> {
     Ok(format!("content-v2:{first:016x}{second:016x}"))
 }
 
-/// A value that changes every time this process starts.
-///
-/// Containment evidence is bound to it so a measurement cannot outlive the
-/// process that took it. A restart re-probes; it does not inherit. The identity
-/// is per-process rather than per-machine on purpose — a host reboot, an
-/// executor restart, and a re-exec all invalidate a prior measurement equally,
-/// and a process-scoped value is the one thing that reliably moves for all
-/// three.
 pub fn process_boot_generation() -> String {
     static GENERATION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     GENERATION
@@ -69,33 +54,17 @@ pub fn current_executable_build_id() -> Result<String, String> {
     executable_build_id(&path)
 }
 
-/// Delimiters of the version stamp `sidecar_version_stamp!` embeds in every
-/// sidecar built from this workspace.
-///
-/// Content identity above answers "are these the same bytes"; the stamp answers
-/// "which version produced these bytes", which no hash can, because the expected
-/// hash exists only after a rebuild. Build tooling reads the stamp by scanning
-/// the file (`scripts/verify-bundle-sidecars.ts`) rather than running the binary:
-/// a release leg must be able to check a cross-compiled sidecar it cannot
-/// execute, and a build step must never hand argv to a daemon that could read an
-/// unrecognized flag as "start up and take ownership of shared state".
+// WHY: build tooling (scripts/verify-bundle-sidecars.ts) scans files for this
+// stamp instead of running them, since a release leg cannot execute a
+// cross-compiled sidecar.
 pub const SIDECAR_VERSION_STAMP_OPEN: &str = "[cairn-sidecar-version:";
 pub const SIDECAR_VERSION_STAMP_CLOSE: &str = "]";
 
-/// Longest version a stamp may carry, bounding how far past an opening
-/// delimiter [`read_embedded_version`] looks for the closing one.
 const MAX_STAMPED_VERSION_LENGTH: usize = 64;
 
-/// The version stamped into a binary's bytes, or `None` when it carries no
-/// readable stamp.
-///
-/// The Rust twin of `readEmbeddedVersion` in `scripts/lib/sidecars.ts`, and
-/// fail-closed the same way: a stamp that cannot be found is never a pass.
-/// Rust string literals are length-prefixed rather than terminated and land
-/// packed together in read-only data, so the closing delimiter is what bounds
-/// the version. Scanning continues past an occurrence that does not parse,
-/// because the opening delimiter also appears on its own wherever a crate links
-/// the constant above.
+// WHY: must answer exactly as `readEmbeddedVersion` in scripts/lib/sidecars.ts
+// does. The opening delimiter is also linked on its own as the constant above,
+// so a non-parsing occurrence is skipped rather than ending the scan.
 pub fn read_embedded_version(bytes: &[u8]) -> Option<&str> {
     let open = SIDECAR_VERSION_STAMP_OPEN.as_bytes();
     let close = SIDECAR_VERSION_STAMP_CLOSE.as_bytes()[0];
@@ -114,8 +83,6 @@ pub fn read_embedded_version(bytes: &[u8]) -> Option<&str> {
     None
 }
 
-/// First occurrence of `needle`, scanning for its first byte so a multi-hundred
-/// megabyte binary is not compared window by window.
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let first = *needle.first()?;
     let mut from = 0;
@@ -129,9 +96,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// `MAJOR.MINOR.PATCH`, optionally followed by one `-` or `+` suffix of
-/// `[0-9A-Za-z.-]` — the grammar `STAMP_PATTERN` in `scripts/lib/sidecars.ts`
-/// accepts.
+// WHY: the grammar `STAMP_PATTERN` in scripts/lib/sidecars.ts accepts.
 fn is_stamped_version(candidate: &[u8]) -> bool {
     let mut rest = candidate;
     for part in 0..3 {
@@ -159,36 +124,21 @@ fn is_stamped_version(candidate: &[u8]) -> bool {
     }
 }
 
-/// Embed the invoking binary's package version where build tooling can find it
-/// by reading the file. Invoke once at the crate root of every sidecar staged
-/// into `src-tauri/binaries/`, then call `retain_sidecar_version_stamp()` from
-/// that binary's entry point.
-///
-/// `env!` expands against the invoking crate, so each sidecar stamps its own
-/// `CARGO_PKG_VERSION` — which every sidecar crate inherits from
-/// `[workspace.package]`, making the stamp the release version of record.
 #[macro_export]
 macro_rules! sidecar_version_stamp {
     () => {
-        /// `#[used]` keeps the compiler from discarding the stamp before linking.
-        /// The entry-point reference below is also required: MSVC's linker may
-        /// discard an otherwise unreferenced data section despite `#[used]`.
+        // WHY: MSVC's linker may discard an unreferenced data section despite
+        // `#[used]`, so the entry point must also reference the stamp.
         #[used]
         static CAIRN_SIDECAR_VERSION_STAMP: &str =
             concat!("[cairn-sidecar-version:", env!("CARGO_PKG_VERSION"), "]");
 
-        // `build-cmd.ts` supplies this tracked input. Its value changing makes
-        // Cargo rebuild stamped sidecars after a workspace version bump. The
-        // build script's schema-keyed target namespace handles artifacts compiled
-        // before this input existed. `option_env!` keeps ordinary cargo-only
-        // development and test builds valid.
+        // WHY: build-cmd.ts sets this so a version bump rebuilds stamped
+        // sidecars; plain cargo builds leave it unset.
         #[used]
         static CAIRN_SIDECAR_BUILD_VERSION_INPUT: Option<&str> =
             option_env!("CAIRN_SIDECAR_BUILD_VERSION");
 
-        /// Make the stamp reachable from the executable entry point so every
-        /// supported linker retains its bytes. `black_box` prevents optimization
-        /// from proving that loading the static has no observable effect.
         #[inline(always)]
         fn retain_sidecar_version_stamp() {
             std::hint::black_box(CAIRN_SIDECAR_VERSION_STAMP);
@@ -199,9 +149,6 @@ macro_rules! sidecar_version_stamp {
 
 #[cfg(test)]
 mod stamp_tests {
-    // Expand the stamp into this test binary. Build tooling reads these bytes out
-    // of a linked artifact, so proving the macro's text is right proves nothing;
-    // what has to hold is that the stamp survives compilation and linking.
     crate::sidecar_version_stamp!();
 
     #[test]
@@ -233,12 +180,8 @@ mod stamp_tests {
     }
 }
 
-/// Parity with `readEmbeddedVersion` in `scripts/lib/sidecars.ts`: the same
-/// inputs, the same answers. Nothing else ties the two readers together.
-///
-/// Every well-formed stamp here is assembled at runtime. A complete stamp
-/// written as a literal would be linked into this test binary ahead of the
-/// macro's own, and `stamp_survives_into_the_linked_binary` would read it.
+// WHY: every well-formed stamp here is assembled at runtime; a literal one would
+// be linked ahead of the macro's and read by `stamp_survives_into_the_linked_binary`.
 #[cfg(test)]
 mod read_stamp_tests {
     use super::{read_embedded_version, SIDECAR_VERSION_STAMP_CLOSE, SIDECAR_VERSION_STAMP_OPEN};
@@ -264,8 +207,6 @@ mod read_stamp_tests {
 
     #[test]
     fn a_bare_delimiter_is_skipped_for_the_real_stamp_after_it() {
-        // The opening delimiter linked on its own (as the constant), followed
-        // by the real stamp later in the image.
         let bytes = surround(b"[cairn-sidecar-version:]]]padding", "1.2.3", b"");
         assert_eq!(read_embedded_version(&bytes), Some("1.2.3"));
     }

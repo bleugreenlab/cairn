@@ -1,17 +1,3 @@
-//! The merge queue's effect driver (docs/checks.md, "Driver").
-//!
-//! [`tick`] does all the work for one project: it reads the queue's rows,
-//! does its I/O (git, the fleet, the forge) with no lock held, and writes each
-//! state change as one fenced transition carrying the batch's claim
-//! generation and its outbox rows. A transition another actor won is logged
-//! and re-read on the next tick. Nothing is held between ticks, so the first
-//! tick after a restart is the boot: it settles batches a publication left
-//! `publishing`, reconciles running lanes, and drains the outbox.
-//!
-//! [`run`] loops on [`tick`] for one project, woken by check-ins, base
-//! advances, room changes in the fleet, the earliest hold, and a heartbeat at
-//! which it re-reads the queue's configuration.
-
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -50,27 +36,19 @@ use cairn_fleet::check_declaration::RequestedSelection;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 
-/// How many outbox rows one drain pass reads, and the passes one drain
-/// makes.
 const DRAIN_BATCH: usize = 32;
 const DRAIN_PASSES: usize = 8;
 
-/// The breaker bookkeeping one recovery decision owes.
 #[derive(Default)]
 struct BreakerEffects {
     rounds: u32,
     escalate: bool,
     notices: Vec<NewOutboxItem>,
 }
-/// The longest a failed delivery waits before its next attempt.
 const MAX_REDELIVERY_MS: i64 = 3_600_000;
-/// The infrastructure backoff's first step and ceiling.
 const BACKOFF_BASE_MS: i64 = 30_000;
 const BACKOFF_MAX_MS: i64 = 1_800_000;
 
-// ─── The typed outbox ──────────────────────────────────────────────────────────────────────────────────
-
-/// What an outbox row owes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxKind {
     AcceptedReceipt,
@@ -115,9 +93,6 @@ impl OutboxKind {
         Self::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
 
-    /// A landed batch's follow-ups deliver in phase order: its lanes are
-    /// promoted as main's verdict, then the base advance is followed (which
-    /// arms main's cadence on those rows), then each head is told.
     pub fn phase(self) -> Option<u8> {
         match self {
             Self::Promote => Some(0),
@@ -128,13 +103,10 @@ impl OutboxKind {
     }
 }
 
-/// Every dedupe key, one form per kind.
 pub mod keys {
     pub fn accepted(entry_id: &str, batch_id: &str) -> String {
         format!("accepted:{entry_id}:{batch_id}")
     }
-    /// `judged_on` is the batch that ejected it, or the tip a queued head
-    /// was ejected against.
     pub fn ejected(entry_id: &str, judged_on: &str) -> String {
         format!("ejected:{entry_id}:{judged_on}")
     }
@@ -204,8 +176,6 @@ pub struct RiskPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
     pub entry_id: String,
-    /// The witness, except a pairwise collision's, whose partner's record is
-    /// resolved at delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub witness: Option<OutcomeWitnessKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,9 +230,6 @@ fn outbox_item(
     }
 }
 
-// ─── What a tick did ────────────────────────────────────────────────────────────────────────────────────
-
-/// One effect a tick took.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Assembled {
@@ -315,7 +282,6 @@ pub enum Effect {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickReport {
     pub effects: Vec<Effect>,
-    /// The earliest coalescing hold, backoff expiry or renotify time.
     pub next_wake_ms: Option<i64>,
 }
 
@@ -356,9 +322,6 @@ fn duration_ms(duration: &cairn_domain::merge_queue::ConfigDuration, fallback: i
         .unwrap_or(fallback)
 }
 
-// ─── Entry points ────────────────────────────────────────────────────────────────────────────────────────
-
-/// One pass of the driver over `project_id` at `now_ms`.
 pub async fn tick(
     orch: &Orchestrator,
     project_id: &str,
@@ -380,9 +343,6 @@ async fn tick_with_carry_cache(
     Ok(driver.report)
 }
 
-/// Run `project_id`'s driver until `shutdown`, or until its configuration
-/// stops letting it run. Refuses unless [`ports::capabilities`] passes and no
-/// other driver of the project runs.
 pub async fn run(
     orch: Orchestrator,
     project_id: String,
@@ -453,7 +413,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// The one driver of a project, released when dropped.
 struct Flight {
     orch: Orchestrator,
     project_id: String,
@@ -476,8 +435,6 @@ impl Drop for Flight {
     }
 }
 
-/// The project's queue settings at its default tip, and a digest of them
-/// with the base-merge policy, which the heartbeat compares.
 async fn current_settings(
     orch: &Orchestrator,
     project_id: &str,
@@ -504,9 +461,6 @@ async fn read_settings(git_dir: PathBuf, tip: String) -> Result<MergeQueueSettin
     .map_err(|error| format!("read the queue's settings: {error}"))?
 }
 
-/// The project's queue settings and checks contract at its default tip: what
-/// the harness's check-in reads to decide whether the queue is open and which
-/// gate lanes the queue runs itself.
 pub(crate) async fn config_at_tip(
     orch: &Orchestrator,
     project_id: &str,
@@ -555,7 +509,6 @@ impl ProjectContext {
     }
 }
 
-/// A lane's settled answer.
 enum LaneState {
     Open,
     Settled(Option<String>),
@@ -563,7 +516,6 @@ enum LaneState {
 
 const OPEN_LANE_STATES: [&str; 4] = ["accepted", "queued", "granted", "running"];
 
-/// What a batch's lanes came to, once every lane settled.
 struct Settled {
     observed_candidates: BTreeMap<String, String>,
     verdicts: BTreeMap<String, (Option<String>, LaneVerdict)>,
@@ -700,8 +652,8 @@ impl<'a> Driver<'a> {
     }
 
     async fn tick(&mut self, carry: &mut CarryCache) -> Result<(), String> {
-        // 1b. Publication settlement runs before the policy stop, so a
-        // refusal never strands a batch that already landed.
+        // WHY: settlement precedes the policy stop so a refusal never strands a
+        // batch that already landed.
         self.settle_publications().await?;
         if let PolicyGate::Refused(reason) =
             policy::guard(&self.db, self.project_id, self.now_ms).await
@@ -877,8 +829,6 @@ impl<'a> Driver<'a> {
         Ok(true)
     }
 
-    /// End `batch` aborted with `reason`, requeueing every entry it holds
-    /// into `wait`.
     async fn abort_requeue(
         &mut self,
         batch: &QueueBatch,
@@ -905,7 +855,7 @@ impl<'a> Driver<'a> {
         if !applied {
             return Ok(Vec::new());
         }
-        // The transition cleared each entry's wait; a crash before this only
+        // WHY: the transition cleared each entry's wait; a crash before this only
         // readmits it early.
         if wait.is_some() {
             for entry in &held {
@@ -919,12 +869,6 @@ impl<'a> Driver<'a> {
         Ok(held)
     }
 
-    // ─── 1b. Publication settlement ──────────────────────────────────────────────────────────────────
-
-    /// A batch waiting `publishing` whose attempt landed is finished here.
-    /// A pending attempt is landing recovery's; one that settled not landed
-    /// is released by recovery and then stales or republishes as a running
-    /// batch with green lanes.
     async fn settle_publications(&mut self) -> Result<(), String> {
         use crate::merge_requests::landing_journal::{publication_settlement, AttemptSettlement};
         for batch in self.live().await? {
@@ -942,8 +886,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// Record `batch` landed, owing its follow-ups in phase order, and
-    /// deliver them at once.
     async fn finish_landed(
         &mut self,
         batch: &QueueBatch,
@@ -963,8 +905,6 @@ impl<'a> Driver<'a> {
                 strict = false;
                 continue;
             };
-            // A tolerated red (a P0 unblock's inherited failure) is never
-            // promoted as main's verdict.
             let verdict = lane_verdict(&self.db, Some(&observation)).await?;
             strict &= verdict == LaneVerdict::StrictGreen;
             if !matches!(
@@ -1013,7 +953,6 @@ impl<'a> Driver<'a> {
                 },
             ));
         }
-        // A head that landed alone was judged on its own suites.
         if let [only] = held.as_slice() {
             outbox.push(outbox_item(
                 OutboxKind::RiskOutcome,
@@ -1068,8 +1007,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    // ─── 2. Stale ──────────────────────────────────────────────────────────────────────────────────────────
-
     async fn stale(&mut self, carry: &mut CarryCache) -> Result<(), String> {
         let live = self.live().await?;
         if carry.tip != self.tip {
@@ -1079,10 +1016,6 @@ impl<'a> Driver<'a> {
         carry
             .batches
             .retain(|id, _| live.iter().any(|batch| &batch.id == id));
-        // A red batch whose survivor landed holds only its suspects, and its
-        // remaining contrast (their probes) is judged on its own base, which
-        // that landing is expected to have moved. It and its probes finish
-        // where they are.
         let mut settling = BTreeSet::new();
         for batch in &live {
             if batch.state != BatchState::VerifyingSurvivors {
@@ -1171,9 +1104,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    // ─── 7. Settle ─────────────────────────────────────────────────────────────────────────────────────────
-
-    /// Each lane's state, recording any observation execution has settled.
     async fn lane_states(&self, batch: &QueueBatch) -> Result<BTreeMap<String, LaneState>, String> {
         let recorded = store::batch_lanes(&self.db, &batch.id)
             .await
@@ -1202,7 +1132,6 @@ impl<'a> Driver<'a> {
         Ok(states)
     }
 
-    /// The batch's verdicts once every lane settled, else `None`.
     async fn settled(&self, batch: &QueueBatch) -> Result<Option<Settled>, String> {
         let mut observed_candidates = BTreeMap::new();
         let mut verdicts = BTreeMap::new();
@@ -1440,7 +1369,6 @@ impl<'a> Driver<'a> {
                 batch_id: batch.id.clone(),
             });
             if batch.purpose == BatchPurpose::MainRedFix {
-                // A P0 unblock may still land, so it stays running.
                 self.recover(&batch).await?;
                 continue;
             }
@@ -1474,8 +1402,6 @@ impl<'a> Driver<'a> {
             .await
             .map_err(|error| error.to_string())
     }
-
-    // ─── 8. Publish ──────────────────────────────────────────────────────────────────────────────────────────
 
     async fn publish(&mut self, batch: &QueueBatch) -> Result<(), String> {
         if batch.base_sha != self.tip
@@ -1520,7 +1446,6 @@ impl<'a> Driver<'a> {
                         .await?;
                 }
             }
-            // The next tick finds the batch stale.
             Ok(BatchPublication::Stale(_)) => {}
             Ok(BatchPublication::Refused(why)) => {
                 if let Some(fresh) = fresh {
@@ -1528,7 +1453,6 @@ impl<'a> Driver<'a> {
                         .await?;
                 }
             }
-            // Landing recovery settles it; step 1b then finishes it.
             Ok(BatchPublication::Unknown { .. }) => {}
             Err(error) => log::warn!(
                 "merge queue {}: batch {} was not published: {error}",
@@ -1539,10 +1463,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    // ─── 3–6. Plan, coalesce, assemble, submit ──────────────────────────────────────────────────────────────────
-
-    /// Whether a queued entry's wait still holds it out of planning,
-    /// clearing a wait that no longer does.
     async fn admissible(&mut self, entry: &QueueEntry) -> Result<bool, String> {
         match entry.wait {
             Some(EntryWait::Infrastructure) => {
@@ -1579,8 +1499,6 @@ impl<'a> Driver<'a> {
         Ok(true)
     }
 
-    /// The scope each entry's head classifies to, classifying any not yet
-    /// classified against the tip.
     async fn scopes(
         &mut self,
         entries: &[QueueEntry],
@@ -1730,7 +1648,6 @@ impl<'a> Driver<'a> {
         if in_pool.is_empty() {
             return Ok(());
         }
-        // Each distinct platform lane asked once.
         let mut ready = BTreeMap::new();
         let execution = self.execution()?;
         for (_, scope) in &in_pool {
@@ -2065,8 +1982,6 @@ impl<'a> Driver<'a> {
             .map_err(|error| format!("screen: {error}"))?
     }
 
-    /// The scope the screened candidate classifies to, which sealing must
-    /// keep.
     async fn admitted_scope(
         &self,
         base: &str,
@@ -2088,7 +2003,6 @@ impl<'a> Driver<'a> {
         .map_err(|error| format!("classify the candidate: {error}"))?
     }
 
-    /// Eject a still-queued head on a contrast it carries alone.
     async fn eject_queued(
         &mut self,
         entry: &QueueEntry,
@@ -2207,9 +2121,6 @@ impl<'a> Driver<'a> {
         self.submit_sealed(batch_id, &sealed, probe_lanes).await
     }
 
-    /// Pin and file a sealed batch's lanes (all of them, or for a probe only
-    /// `probe_lanes`, at `Related`), then run it. Lane ids are deterministic,
-    /// so filing a batch again joins the rows it already filed.
     async fn submit_sealed(
         &mut self,
         batch_id: &str,
@@ -2313,8 +2224,6 @@ impl<'a> Driver<'a> {
             .ok_or_else(|| format!("merge queue batch {batch_id} is gone"))
     }
 
-    /// A candidate that did not seal ends aborted, its members requeued, and
-    /// a member whose own commit breaks a bound-identifier rule is ejected.
     async fn seal_refused(
         &mut self,
         batch: &QueueBatch,
@@ -2367,11 +2276,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// A batch still `queued` at the start of a tick was interrupted between
-    /// assembly and running (one driver runs per project, and it assembles,
-    /// seals and submits in one pass). A sealed one is filed again, joining
-    /// any lanes it already filed; an unsealed one is screened and sealed on
-    /// its base again.
     async fn adopt_queued(&mut self) -> Result<(), String> {
         for batch in self.live().await? {
             if batch.state != BatchState::Queued
@@ -2430,7 +2334,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// The lanes a settled red batch failed.
     async fn red_lanes(&self, batch: &QueueBatch) -> Result<Vec<LaneRef>, String> {
         Ok(match self.settled(batch).await? {
             Some(settled) => settled
@@ -2444,8 +2347,6 @@ impl<'a> Driver<'a> {
         })
     }
 
-    // ─── Recovery ───────────────────────────────────────────────────────────────────────────────────────
-
     async fn recover_all(&mut self) -> Result<(), String> {
         for batch in self.live().await? {
             if batch.state == BatchState::VerifyingSurvivors {
@@ -2455,7 +2356,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// One recovery step for a red batch, from its rows.
     async fn recover(&mut self, batch: &QueueBatch) -> Result<(), String> {
         let Some(settled) = self.settled(batch).await? else {
             return Ok(());
@@ -2540,9 +2440,6 @@ impl<'a> Driver<'a> {
                 )
                 .await
             {
-                // An absent base is filed now, so a run whose every attempt
-                // was lost is known before recovery judges: it cannot answer,
-                // which recovery reads as unusable evidence, never a wait.
                 Ok(ExactBaseEvidence::Absent) => {
                     let evidence = match self.request_exact_base(batch, &lane).await? {
                         Some(reason) => ExactBaseEvidence::Unusable { reason },
@@ -2588,8 +2485,6 @@ impl<'a> Driver<'a> {
             .await
     }
 
-    /// What a member changed against its fork from `base`; empty when git
-    /// cannot say, which only narrows attribution.
     async fn member_diff(&self, base: &str, head: &str) -> MemberDiff {
         let (git_dir, base, head) = (self.git_dir.clone(), base.to_string(), head.to_string());
         tokio::task::spawn_blocking(move || -> Result<MemberDiff, String> {
@@ -2679,7 +2574,6 @@ impl<'a> Driver<'a> {
                     )
                     .await?;
                 }
-                // Filed while the evidence was read.
                 RecoveryAction::RequestExactBase { lane } => self.effect(Effect::Recovery {
                     batch_id: batch.id.clone(),
                     action: format!("awaiting the base's {} on {}", lane.suite, lane.platform),
@@ -2792,8 +2686,6 @@ impl<'a> Driver<'a> {
         )
     }
 
-    /// Start a recovery child of `parent` on its base: a survivor under its
-    /// full manifest, or a probe on `lanes` only. Never held by coalescing.
     async fn start_child(
         &mut self,
         parent: &QueueBatch,
@@ -2854,8 +2746,6 @@ impl<'a> Driver<'a> {
         self.seal_and_submit(&child, textual, admitted, lanes).await
     }
 
-    /// File the exact base's run of `lane`; `Some(reason)` when its attempts
-    /// are spent.
     async fn request_exact_base(
         &mut self,
         batch: &QueueBatch,
@@ -3008,9 +2898,8 @@ impl<'a> Driver<'a> {
         }
         outbox.extend(breaker.notices);
         let ejected_ids: Vec<String> = step.attached.iter().map(|id| id.to_string()).collect();
-        // The breaker's count, escalation and the ejected entries' incident
-        // commit with the decision, so a lost or replayed decision charges
-        // nothing twice.
+        // WHY: the breaker's count, escalation and incident attachment commit
+        // with the decision, so a lost or replayed decision charges nothing twice.
         let incident_update = store::IncidentUpdate {
             incident_id: incident.id.clone(),
             rounds: breaker.rounds,
@@ -3067,7 +2956,6 @@ impl<'a> Driver<'a> {
         for (entry_id, wait, base) in step.waits {
             self.set_wait(entry_id, Some(wait), base).await?;
         }
-        // A probe still running proves nothing once its parent settled.
         for child in children {
             if child.purpose == BatchPurpose::RecoveryProbe && !child.state.is_terminal() {
                 let child = self.batch(&child.id).await?;
@@ -3081,12 +2969,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    // ─── 9. Drain ──────────────────────────────────────────────────────────────────────────────────────────
-
-    /// Deliver the project's due outbox rows. A landing follow-up is not
-    /// eligible while an earlier-phase follow-up of the same batch is
-    /// undelivered; passes repeat while they deliver, so a phase another pass
-    /// unblocked goes out in the same tick.
     async fn drain(&mut self) -> Result<(), String> {
         let phases: Vec<(&str, i64)> = OutboxKind::ALL
             .iter()
@@ -3196,7 +3078,7 @@ impl<'a> Driver<'a> {
             OutboxKind::RiskOutcome => {
                 let p: RiskPayload = payload(item)?;
                 if let Err(error) = self.deliver_risk(p).await {
-                    // Fail open: the ledger is shadow evidence, never routing.
+                    // WHY: fail open; the risk ledger is shadow evidence, never routing.
                     log::info!(
                         "merge queue {}: risk outcome {} not attached: {error}",
                         self.project_id,
@@ -3308,8 +3190,6 @@ impl<'a> Driver<'a> {
         risk.attach_outcome(self.orch, outcome).await
     }
 
-    /// Post a notice to the project's `mergeQueue.noticeThread`, named by
-    /// its slug or its thread URI.
     async fn post_notice(&self, text: &str) -> Result<(), String> {
         let Some(thread) = self.settings.notice_thread.as_deref() else {
             log::info!("merge queue {} (no notice thread): {text}", self.project_id);
@@ -3344,7 +3224,6 @@ impl<'a> Driver<'a> {
     }
 }
 
-/// Whether a sealed lane is the one a failure names.
 fn lane_matches(lane: &super::scope::ScopedLane, named: &LaneRef) -> bool {
     lane.suite == named.suite
         && lane
@@ -3353,7 +3232,6 @@ fn lane_matches(lane: &super::scope::ScopedLane, named: &LaneRef) -> bool {
             .is_none_or(|platform| platform.eq_ignore_ascii_case(&named.platform))
 }
 
-/// The changed paths and new-side line ranges of a `git diff -U0`.
 fn parse_diff(text: &str) -> MemberDiff {
     let mut diff = MemberDiff::default();
     let mut current: Option<String> = None;

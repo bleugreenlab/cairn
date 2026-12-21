@@ -1,41 +1,14 @@
-//! Which `write` appends block: the one classifier the host (to group and run
-//! them) and every sender and the host's answer bound (to size how long they
-//! wait) share.
-//!
-//! A blocking append holds its call until something outside Cairn's control
-//! finishes: a delegated task returns, a user answers, the operator acts on a
-//! request. Such a call has no host-side bound of its own, so the answer
-//! bound must not undercut it (`host_answer_bound`, in the callback contract,
-//! reads this module).
-//! What blocks, read from the handlers that serve each kind:
-//!
-//! | Append to | Kind | Waits for | Unless |
-//! |---|---|---|---|
-//! | a node's or task's `tasks` (nested tasks included), a thread's or child thread's `tasks` | `Tasks` | the child tasks' results (inline, then a durable suspend) | `background`/`runInBackground: true` |
-//! | a node's or thread's `calls` | `Calls` | the calls' results | `background`/`runInBackground: true` |
-//! | a node's, task's, thread's or child thread's `questions` | `Questions` | the answer (inline, then a durable suspend) | `blocking: false`, `background: true`, or an `ordinal` |
-//! | `cairn://requests` | `Requests` | the operator's outcome | `wait: false`; a kind other than `fenced_command` or `secret_slot` waits only with `wait: true` |
-//!
-//! A home- or project-relative target (`cairn:~/tasks`, `cairn:@/<thread>/questions`)
-//! is classified by resolving it against a stand-in home first: its kind does
-//! not depend on whose home it is, and the shim forwards the shorthand
-//! verbatim for the host to resolve, so a sender only ever sees the shorthand.
-
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::Value;
 
-/// What a blocking append waits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockingKind {
     Tasks,
     Calls,
     Questions,
-    /// A `cairn://requests` filing whose call waits for its outcome.
     Requests,
 }
 
-/// A canonical home no target ever names, against which a relative target
-/// resolves to a shape of the same kind.
 const STAND_IN_PROJECT: &str = "cairn://p/blocking-classifier";
 const STAND_IN_HOME: &str = "cairn://p/blocking-classifier/1/1/node";
 
@@ -74,11 +47,6 @@ pub fn waiting_settings_patch(target: &str, payload: Option<&Value>) -> bool {
         .is_some_and(|(_, draft)| settings_filing_waits(draft) == Ok(true))
 }
 
-/// The kind of blocking group an item joins, if it is a blocking append: an
-/// append to a tasks, calls or questions collection, or a waiting request
-/// filing. A malformed request `wait` is not blocking, so the ordinary filing
-/// path refuses it by name. This groups the item; whether its call actually
-/// waits is [`append_waits`].
 pub fn blocking_append_kind(
     target: &str,
     is_append: bool,
@@ -92,14 +60,9 @@ pub fn blocking_append_kind(
         let waits = payload.is_some_and(|payload| request_filing_waits(payload) == Ok(true));
         return waits.then_some(BlockingKind::Requests);
     }
-    // A thread addresses these collections beneath its own name; the
-    // resolver turns `<thread>/tasks` into `NodeTasks`, as read and write
-    // dispatch do.
     match cairn_uri::delegate_thread_descendant(resource).ok()? {
         CairnResource::NodeTasks { .. } => Some(BlockingKind::Tasks),
         CairnResource::NodeCalls { .. } => Some(BlockingKind::Calls),
-        // A sub-agent task's `cairn:~/questions` resolves beneath its parent
-        // node; the ask itself is raised as the calling run either way.
         CairnResource::NodeQuestions { .. }
         | CairnResource::ThreadQuestions { .. }
         | CairnResource::TaskQuestions { .. } => Some(BlockingKind::Questions),
@@ -107,8 +70,6 @@ pub fn blocking_append_kind(
     }
 }
 
-/// Whether an append of `kind` with `payload` holds its call for a result.
-/// A background task or call and a non-blocking question return at once.
 pub fn append_waits(kind: BlockingKind, payload: Option<&Value>) -> bool {
     let flag = |key: &str| {
         payload
@@ -127,14 +88,10 @@ pub fn append_waits(kind: BlockingKind, payload: Option<&Value>) -> bool {
                 .and_then(|payload| payload.get("ordinal"))
                 .is_none_or(Value::is_null),
         },
-        // Classified as blocking only when it waits.
         BlockingKind::Requests => true,
     }
 }
 
-/// Whether a `cairn://requests` filing holds its call for the outcome: its
-/// `wait`, or by default whether its kind is one only the operator's own shell
-/// can act on (`fenced_command`, `secret_slot`).
 pub fn request_filing_waits(payload: &Value) -> Result<bool, String> {
     use crate::requests::RequestKind;
     match payload.get("wait") {
@@ -150,8 +107,6 @@ pub fn request_filing_waits(payload: &Value) -> Result<bool, String> {
     }
 }
 
-/// True if a `write` payload holds an append whose call waits on something
-/// with no host-side bound: a blocking append that [`append_waits`].
 pub fn change_has_blocking_append(payload: &Value) -> bool {
     let Some(changes) = payload.get("changes").and_then(Value::as_array) else {
         return false;
@@ -169,7 +124,6 @@ pub fn change_has_blocking_append(payload: &Value) -> bool {
     })
 }
 
-/// `target` with a home- or project-relative prefix replaced by the stand-in.
 fn stand_in_canonical(target: &str) -> String {
     if let Some(suffix) = cairn_uri::home_relative_suffix(target) {
         return if suffix.is_empty() || suffix.starts_with('?') {
@@ -209,14 +163,11 @@ mod tests {
             .map(|kind| (kind, append_waits(kind, payload)))
     }
 
-    /// Every blocking collection, canonical and relative, for each kind of
-    /// home; what does not wait; and near misses that are not blocking.
     #[test]
     fn one_table_classifies_every_blocking_append() {
         use BlockingKind::*;
         let task = json!({"description": "d", "prompt": "p"});
         let ask = json!({"questions": [{"question": "q?"}]});
-        /// `(target, mode, payload, expected kind and whether it waits)`.
         type Row = (
             &'static str,
             &'static str,
@@ -224,7 +175,6 @@ mod tests {
             Option<(BlockingKind, bool)>,
         );
         let rows: Vec<Row> = vec![
-            // Node home.
             (
                 "cairn://p/cairn/1/1/builder/tasks",
                 "append",
@@ -245,7 +195,6 @@ mod tests {
                 ask.clone(),
                 Some((Questions, true)),
             ),
-            // Task home, nested tasks included.
             (
                 "cairn://p/cairn/1/1/builder/task/explore/tasks",
                 "append",
@@ -258,7 +207,6 @@ mod tests {
                 ask.clone(),
                 Some((Questions, true)),
             ),
-            // Thread and child thread homes.
             (
                 "cairn://p/cairn/harness/tasks",
                 "append",
@@ -283,7 +231,6 @@ mod tests {
                 ask.clone(),
                 Some((Questions, true)),
             ),
-            // Operator requests.
             (
                 "cairn://requests",
                 "append",
@@ -320,7 +267,6 @@ mod tests {
                 json!({"kind": "fenced_command", "wait": "yes"}),
                 None,
             ),
-            // Grouped as blocking, but the call does not wait.
             (
                 "cairn:~/tasks",
                 "append",
@@ -363,7 +309,6 @@ mod tests {
                 json!({"questions": [], "blocking": true}),
                 Some((Questions, true)),
             ),
-            // Near misses.
             ("cairn:~/tasks", "patch", task.clone(), None),
             ("cairn:~/tasks", "create", task.clone(), None),
             ("cairn:~/todos", "append", json!({"todos": []}), None),

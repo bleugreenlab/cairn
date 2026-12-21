@@ -1,22 +1,3 @@
-//! Which merge queue lanes a candidate needs, and which pool runs them.
-//!
-//! The answer is read off the declared check inputs alone, the same selectors
-//! the check cadences key verdicts on: a lane applies when its check carries a
-//! `mergeQueue` block and its inputs intersect the candidate's diff against
-//! the base (old and new path of every rename both count). The base config is
-//! planned on the base tree and the candidate config on the candidate tree,
-//! and the lanes are their union, so a candidate cannot waive a lane its base
-//! requires.
-//!
-//! A candidate runs in Pool M only when every lane it needs is `fast`, every
-//! queue check's inputs resolved, and both configs read in full; anything
-//! unproven is Pool H. A change to a barrier path or to the checks contract
-//! itself runs alone. A platform lane runs when a changed path matches its
-//! declared `paths`, or, with `cfg`, when a Rust change inside its inputs
-//! touches code gated to its OS ([`cairn_cfg_gates::changes_touch_os`], or a
-//! file a crate's module tree gates whole); a detector that cannot answer
-//! counts as triggered.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -40,31 +21,21 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub use cairn_domain::merge_queue::ScopedLane;
 
-/// How far the declared inputs answered for a candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum LaneProof {
-    /// Every input resolved; `lanes` is exactly what the candidate needs.
     Proven,
-    /// Every input resolved and no queue lane applies. Not a green verdict:
-    /// nothing was judged.
     NoLanes,
-    /// Something could not be read or resolved; the lanes listed are those
-    /// known to apply, and the candidate runs in Pool H.
     Unproven { reasons: Vec<String> },
 }
 
-/// What a candidate's diff needs from the queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateScope {
-    /// `None` when unproven, which runs as Pool H and never as Pool M.
     #[serde(with = "pool_text")]
     pub pool: Option<Pool>,
     pub all_scope_barrier: bool,
-    /// Sorted.
     pub lanes: Vec<ScopedLane>,
-    /// The `landing.identifiers` rules the diff touches.
     pub identifier_rules: BTreeSet<String>,
     pub proof: LaneProof,
     #[serde(default)]
@@ -72,7 +43,6 @@ pub struct CandidateScope {
 }
 
 impl CandidateScope {
-    /// What the planner reads of a scope.
     pub fn entry_scope(&self) -> EntryScope {
         EntryScope {
             pool: self.pool,
@@ -87,8 +57,6 @@ impl CandidateScope {
         }
     }
 
-    /// Whether `other` would run differently: another pool, barrier or lane
-    /// set.
     pub fn runs_like(&self, other: &CandidateScope) -> bool {
         self.pool == other.pool
             && self.all_scope_barrier == other.all_scope_barrier
@@ -116,13 +84,11 @@ mod pool_text {
     }
 }
 
-/// The config one side of a candidate is classified under.
 #[derive(Debug, Clone, Default)]
 pub struct ScopeConfig {
     pub checks: ChecksContract,
     pub queue: MergeQueueSettings,
     pub identifiers: Vec<(String, IdentifierRule)>,
-    /// `landing.regenerate`, in config order.
     pub regenerate: Vec<LandingRegenerateRule>,
 }
 
@@ -149,8 +115,6 @@ impl ScopeConfig {
         }
     }
 
-    /// The config `tree` carries: the default when it has none, `None` when
-    /// it does not read.
     pub(crate) fn in_tree(tree: &GitTree<'_>) -> Option<Self> {
         match tree.text(crate::config::project_source::CONFIG_REL_PATH) {
             Ok(None) => Some(Self::default()),
@@ -161,8 +125,6 @@ impl ScopeConfig {
         }
     }
 
-    /// The checks that carry a `mergeQueue` block: the lanes the queue runs
-    /// itself for every candidate.
     pub fn queue_check_names(&self) -> BTreeSet<String> {
         self.checks
             .checks
@@ -193,11 +155,6 @@ impl ScopeConfig {
     }
 }
 
-// ── Reading a tree through git ────────────────────────────────────────────────
-
-/// The project's `mergeQueue` settings in its config at `rev`, reading that
-/// one file rather than the tree: the default when the file or the block is
-/// absent, `Err` when the file does not load.
 pub(crate) fn queue_settings_at(
     git_dir: &Path,
     rev: &str,
@@ -233,12 +190,9 @@ pub fn queue_enabled_at(git_dir: &Path, rev: &str) -> bool {
     queue_settings_at(git_dir, rev).is_ok_and(|settings| settings.enabled)
 }
 
-/// Why [`queue_settings_at`] has no settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettingsReadError {
-    /// Git could not read the commit or the file; it may on a retry.
     Git(String),
-    /// The file at that commit does not load, and never will.
     Invalid(String),
 }
 
@@ -274,7 +228,6 @@ fn records(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
         .map(|record| String::from_utf8_lossy(record).into_owned())
 }
 
-/// Blobs read from a git object database, many per process.
 pub(crate) struct GitBlobs<'a> {
     pub git_dir: &'a Path,
 }
@@ -326,7 +279,6 @@ impl BlobReader for GitBlobs<'_> {
     }
 }
 
-/// One commit's tree, listed once and read through git.
 pub(crate) struct GitTree<'a> {
     pub blobs: GitBlobs<'a>,
     pub entries: Vec<(String, String)>,
@@ -366,7 +318,6 @@ impl<'a> GitTree<'a> {
     }
 }
 
-/// The files `candidate` changes against `base`, renames paired.
 pub(crate) fn changes_between(
     git_dir: &Path,
     base: &str,
@@ -418,9 +369,6 @@ pub(crate) fn changes_between(
     Ok(changes)
 }
 
-/// Classify `candidate` against `base`, reading both through git. `None`
-/// for a config that did not read. An error is git failing, which is
-/// infrastructure.
 pub fn classify(
     git_dir: &Path,
     base: &str,
@@ -438,9 +386,6 @@ pub fn classify(
     ))
 }
 
-// ── The classification ───────────────────────────────────────────────────────
-
-/// One side of a candidate: its config and its tree.
 pub(crate) struct ScopeSide<'a> {
     pub config: Option<&'a ScopeConfig>,
     pub entries: &'a [(String, String)],
@@ -468,8 +413,6 @@ impl ScopeSide<'_> {
             .map_err(|_| format!("`{path}` is not UTF-8"))
     }
 
-    /// The crate roots of the package holding `path`: its nearest ancestor
-    /// directory with a `Cargo.toml`.
     fn crate_of(&self, path: &str) -> Option<(String, Vec<String>)> {
         let mut dir = path;
         while let Some((parent, _)) = dir.rsplit_once('/') {
@@ -566,7 +509,6 @@ impl ModuleSources {
     }
 }
 
-/// Whether some crate's module tree gates the whole of `path` to `os`.
 fn gated_whole(
     side: &ScopeSide<'_>,
     path: &str,
@@ -601,7 +543,6 @@ fn gated_whole(
     Ok(false)
 }
 
-/// Whether `trigger` fires for `changes`, with `selector` the check's inputs.
 fn platform_triggered(
     trigger: &MergeQueuePlatformTrigger,
     selector: &InputSelector,
@@ -666,7 +607,6 @@ fn platform_triggered(
     false
 }
 
-/// Classify a candidate from its two sides and the diff between them.
 pub(crate) fn classify_sides(
     base: &ScopeSide<'_>,
     candidate: &ScopeSide<'_>,
@@ -715,8 +655,6 @@ pub(crate) fn classify_sides(
             let Some(declared) = checks[&plan.name].merge_queue.as_ref() else {
                 continue;
             };
-            // A platform lane's declared paths trigger it on their own, inside
-            // its inputs or not; its cfg trigger reads only files inside them.
             let needed = match &declared.platform {
                 Some(trigger) => {
                     platform_triggered(trigger, selector, changes, base, candidate, &sources)
@@ -732,9 +670,6 @@ pub(crate) fn classify_sides(
                 selection: declared.selection,
                 platform: declared.platform.as_ref().map(|trigger| trigger.os.clone()),
             };
-            // Both sides may declare the same lane; the stronger requirement
-            // stands (heavy over fast, a full selection over none), so a
-            // candidate cannot weaken what its base requires.
             lanes
                 .entry(lane.lane_key())
                 .and_modify(|held| {

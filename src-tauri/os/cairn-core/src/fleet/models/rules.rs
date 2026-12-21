@@ -1,56 +1,3 @@
-//! The rules placement runs local models by (tenets 1336, 1337): a pure
-//! function of the model residents, the deployments placement may acquire on
-//! the detected pools, the act side's phases, the requests, the pins, each
-//! pool's warm preference and windows, and the batch activity placement saw on
-//! the pools' machines since the last pass.
-//!
-//! A resident is a deployment placement holds on its gang's machines, which
-//! reserve the model's measured footprint while it loads and run batches beside
-//! it as room allows once it is healthy. A machine holds as many residents as
-//! fit in what models may take of its memory ([`Memory`]): a deployment is
-//! acquired beside the residents already there when its need and theirs fit
-//! on every machine it shares with them, and otherwise displaces the idlest of
-//! those that may give way, one at a time, until it fits. It displaces nothing
-//! when even all of them going would leave it short, and a figure that is
-//! unknown never reads as fitting, so a model whose footprint nothing measured
-//! or stated has its machines to itself. A pass applies, in order:
-//!
-//! 1. A pin is a standing lease: a pinned deployment is acquired at once,
-//!    displacing unpinned residents it does not fit beside, and is never idle.
-//! 2. A request for a deployment that is not resident acquires it once it fits
-//!    beside the residents on its machines, displacing those that can give
-//!    their machines up. Requests are served first come, first served, and an
-//!    earlier request's machines are reserved for it so a later one cannot
-//!    overtake it onto part of a gang.
-//! 3. On a machine that refused work for room the residents there hold, the
-//!    idlest that can give its machines up is evicted: no lease, no pin, past
-//!    its minimum residency and past its idle window since its last request.
-//!    Another goes on a later pass if work is refused again.
-//! 4. Otherwise a pool with no batch work and no waiting request for its idle
-//!    window places its warm model, displacing residents that can give way.
-//!
-//! A resident whose engine fails after it had come healthy (the machine
-//! rebooted, the engine crashed or stopped answering) is restarted when a pin
-//! or a waiting request holds it, and otherwise lets its machines go; the next
-//! request acquires it again. A load that never came healthy is not retried
-//! on its own: it fails the requests waiting on it and, pinned, stands until
-//! it is started again by hand.
-//!
-//! A resident gives its machines up only when nothing waits on it, it is not
-//! pinned, not mid-load, its minimum residency has run and its idle window has
-//! passed since its last request: so between two models that do not fit
-//! together the loaded one keeps its machines until it goes idle, and the
-//! other queues. There is no
-//! arbitration by queue depth or age.
-//!
-//! Phases are the act side's ([`Phase`]), keyed by deployment. A deployment
-//! missing from the map is unknown: the act side has never acted on it, and
-//! placement neither starts nor stops it on that account. A deployment the act
-//! side reports reserving, starting or healthy that placement neither holds nor
-//! released (one found answering when placement started, one started by hand,
-//! one back after a power cycle) is adopted as a resident. Placement stops only
-//! what it released.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_common::executor_protocol::MachineRole;
@@ -63,37 +10,20 @@ use super::requests::{Hold, HoldCause, Request, RequestId, RequestState, Wait};
 use super::settings::{relative, EffectiveSettings, Ms};
 use cairn_fleet::pools::{Pool, PoolKey};
 
-/// How long after a deployment placement released ended failed it is asked to
-/// stop again, so a head that cannot be reached is not sent a stop on every
-/// pass.
 pub const RESTOP_AFTER_MS: Ms = 60_000;
 
-/// A deployment, as placement may acquire it on the pools detected now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Acquirable {
     pub deployment: DeploymentId,
-    /// The real name of the model its profile serves.
     pub model: String,
     pub machines: BTreeSet<String>,
     pub head: String,
-    /// The detected pool every machine of the gang is in, when it may run.
     pub pool: Option<PoolKey>,
-    /// Why it may not run now, when it may not.
     pub refused: Option<String>,
-    /// What its profile serves ([`cairn_inference::resolve_capabilities`]): a
-    /// request for any other verb is never routed here.
     pub verbs: BTreeSet<VerbKind>,
-    /// The one requester that may choose it, when only that requester may: a
-    /// generation's trial engine (`trial:<generation>`), admitted only while
-    /// its profile awaits confirmation. Placement serves a resident by model
-    /// name whatever the gate says, so without this an ordinary request for
-    /// the same model could land on an unconfirmed draft. It is never pinned,
-    /// warmed or requested for anyone else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserved_for: Option<String>,
-    /// The deployment record's standby: chosen for its model only while no
-    /// other deployment of it can serve ([`super::requests::choose_deployment`]).
     pub standby: bool,
 }
 
@@ -102,7 +32,6 @@ impl Acquirable {
         !self.machines.is_disjoint(machines)
     }
 
-    /// Whether `requester` may choose it.
     pub fn open_to(&self, requester: &str) -> bool {
         self.reserved_for
             .as_deref()
@@ -110,11 +39,6 @@ impl Acquirable {
     }
 }
 
-/// What placement may acquire: every deployment of `inventory`, placed on
-/// the detected `pools`. A gang must lie wholly inside one pool, number the
-/// machines its profile states, and avoid machines whose role runs no
-/// deployment ([`MachineRole::runs_inference_deployments`], tenet 1176); one
-/// machine is the degenerate gang.
 pub fn catalog(
     inventory: &Inventory,
     pools: &[Pool],
@@ -194,25 +118,26 @@ pub fn catalog(
         .collect()
 }
 
-/// Why a resident is resident.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Why {
-    /// Found reserving or answering when placement started, and kept.
     Adopted,
-    /// A request acquired it.
     Requested {
         request: RequestId,
         requester: String,
     },
-    /// A pin acquired it.
-    Pinned { holder: String },
-    /// Its pin was released or revoked, and it stayed.
-    PinReleased { holder: String },
-    /// Its pool was idle and it is the pool's warm model.
-    Warm { idle_since: Ms },
-    /// Started by hand on its deployment page.
-    Started { by: String },
+    Pinned {
+        holder: String,
+    },
+    PinReleased {
+        holder: String,
+    },
+    Warm {
+        idle_since: Ms,
+    },
+    Started {
+        by: String,
+    },
 }
 
 impl Why {
@@ -236,7 +161,6 @@ impl Why {
     }
 }
 
-/// A model placement holds on its gang's machines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resident {
@@ -245,14 +169,11 @@ pub struct Resident {
     pub pool: PoolKey,
     pub machines: BTreeSet<String>,
     pub chosen_at: Ms,
-    /// When the head was first seen starting it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loading_since: Option<Ms>,
-    /// When it was first seen healthy: the start of its minimum residency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healthy_since: Option<Ms>,
     pub why: Why,
-    /// Its latest start again after a failure, by placement or by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restarted: Option<Restart>,
 }
@@ -272,9 +193,6 @@ impl Resident {
         }
     }
 
-    /// Whether a failure at `at_ms` is behind its current attempt: from before
-    /// it was chosen or pinned, or one it was already started again from. A
-    /// failure behind it is no reason to hold back its start.
     pub fn failure_behind(&self, at_ms: Ms, pin: Option<&Pin>) -> bool {
         let since = pin.map_or(self.chosen_at, |pin| pin.at.max(self.chosen_at));
         at_ms < since
@@ -284,8 +202,6 @@ impl Resident {
                 .is_some_and(|restart| at_ms <= restart.failed_at)
     }
 
-    /// Start it again from the failure at `failed_at`: whatever comes back is
-    /// a new load.
     pub fn restart(&mut self, failed_at: Ms, reason: &str, by: Option<String>, now: Ms) {
         self.loading_since = None;
         self.healthy_since = None;
@@ -297,8 +213,6 @@ impl Resident {
         });
     }
 
-    /// The failure the act side reports for its current attempt, as `(at,
-    /// reason, was_healthy)`, when there is one.
     fn current_failure<'p>(
         &self,
         phase: Option<&'p Phase>,
@@ -316,15 +230,12 @@ impl Resident {
     }
 }
 
-/// A resident started again after it failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Restart {
     pub at: Ms,
-    /// When the failure it was started again from happened.
     pub failed_at: Ms,
     pub reason: String,
-    /// Who started it again by hand; `None` when placement did on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }
@@ -346,40 +257,18 @@ impl Restart {
     }
 }
 
-/// Why a resident left.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Left {
-    /// Work was refused for the room it held on `machines`, and it was idle.
-    Evicted {
-        machines: Vec<String>,
-    },
-    /// Another resident took its machines: a pin, a request, the warm model.
-    Displaced {
-        by: DeploymentId,
-    },
-    LoadFailed {
-        reason: String,
-    },
-    /// Its engine failed after it had been healthy, and no pin or waiting
-    /// request held it to be started again.
-    Lost {
-        reason: String,
-    },
-    /// Stopped by hand.
-    Stopped {
-        by: String,
-    },
-    /// Its deployment left the inventory.
+    Evicted { machines: Vec<String> },
+    Displaced { by: DeploymentId },
+    LoadFailed { reason: String },
+    Lost { reason: String },
+    Stopped { by: String },
     Removed,
-    /// A whole-machine lease took `machines` (docs/executor.md, "Machine
-    /// leases"). Evicted at once, whatever its idle and residency windows say.
-    MachineLeased {
-        machines: Vec<String>,
-    },
+    MachineLeased { machines: Vec<String> },
 }
 
-/// A resident leaving, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Departure {
@@ -425,7 +314,6 @@ impl Departure {
     }
 }
 
-/// A standing lease on one resident.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pin {
@@ -433,8 +321,6 @@ pub struct Pin {
     pub at: Ms,
 }
 
-/// A pool's preferences: the model it places when idle, and its idle window
-/// when the operator overrides the derived one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preference {
@@ -444,15 +330,10 @@ pub struct Preference {
     pub idle_override_secs: Option<u64>,
 }
 
-/// A pool's idle clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolClock {
-    /// The last time batch work ran on, or was refused room on, the pool's
-    /// machines.
     pub last_work_at: Ms,
-    /// When the warm model last failed to load, so a warm model that will not
-    /// load is retried at most once an idle window rather than every pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_failed_at: Option<Ms>,
 }
@@ -464,33 +345,20 @@ impl PoolClock {
     }
 }
 
-/// What placement saw on the pools' machines since the last pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Activity {
-    /// Machines running batch work now.
     pub running: BTreeSet<String>,
-    /// Machines that refused work for room a model resident holds, where
-    /// nothing else would take it.
     pub refused: BTreeSet<String>,
 }
 
-/// What a pass carries to the next.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
     pub residents: BTreeMap<DeploymentId, Resident>,
     pub clocks: BTreeMap<PoolKey, PoolClock>,
-    /// Deployments placement let go that may still occupy their machines:
-    /// what it asks the act side to stop, until they are stopped.
     pub released: BTreeSet<DeploymentId>,
 }
 
-/// A deployment the act side reports occupying its machines, adopted as it
-/// stands: residency counts from now, so adopting it takes nothing away.
-/// The pinned deployments whose failed load since the pin stands, each with
-/// its reason: the pin keeps it resident, it is not retried until it is
-/// started by hand, and every request for it fails. An engine that died after
-/// it had come healthy is not among them, since placement restarts it.
 pub fn stalled(
     pins: &BTreeMap<DeploymentId, Pin>,
     phases: &BTreeMap<DeploymentId, Phase>,
@@ -528,13 +396,6 @@ fn adopted(acquirable: &Acquirable, phase: &Phase, now: Ms) -> Resident {
     resident
 }
 
-/// What placement weighs residents sharing a machine by: each deployment's
-/// need on each of its machines (its phase-correct footprint,
-/// [`super::need_of`]), and what models may take of each machine's memory
-/// ([`cairn_inference::fit::MachineHw::usable_bytes`]: Metal's wired limit on
-/// Apple silicon, a share of a card's VRAM or a unified machine's memory
-/// elsewhere). A deployment missing, or missing a machine, has an unknown need
-/// there; a machine missing, an unknown capacity.
 #[derive(Debug, Clone, Copy)]
 pub struct Memory<'a> {
     pub needs: &'a BTreeMap<DeploymentId, BTreeMap<String, u64>>,
@@ -550,12 +411,6 @@ impl Memory<'_> {
         self.needs.get(id)?.get(machine).copied()
     }
 
-    /// `Ok` when `id`, on `machines`, fits beside `others` (each a deployment
-    /// and its machines) on every machine it shares with one of them: its need
-    /// and theirs within what models may take there. Otherwise why not,
-    /// machine by machine. A machine it shares with none is no constraint
-    /// here (the drain checks what is free there before it starts), and any
-    /// unknown figure on a shared machine reads as not fitting.
     pub fn beside(
         &self,
         id: &DeploymentId,
@@ -619,27 +474,19 @@ impl Memory<'_> {
     }
 }
 
-/// Everything one pass reads besides the state it carries.
 #[derive(Debug, Clone, Copy)]
 pub struct Input<'a> {
     pub now: Ms,
     pub pools: &'a [Pool],
     pub catalog: &'a BTreeMap<DeploymentId, Acquirable>,
     pub phases: &'a BTreeMap<DeploymentId, Phase>,
-    /// The waiting requests, which are planned.
     pub waiting: &'a [Request],
-    /// When each deployment last answered a request
-    /// ([`super::store::last_answered`]): the clock its idle window runs from.
     pub demand: &'a BTreeMap<DeploymentId, Ms>,
     pub pins: &'a BTreeMap<DeploymentId, Pin>,
     pub preferences: &'a BTreeMap<PoolKey, Preference>,
-    /// Each pool's windows; a pool missing here runs the built-in ones.
     pub settings: &'a BTreeMap<PoolKey, EffectiveSettings>,
     pub activity: &'a Activity,
-    /// What residents sharing a machine are weighed by.
     pub memory: Memory<'a>,
-    /// Machines a whole-machine lease holds: no model stays or is placed
-    /// there, pinned residents aside (a lease is refused while one stands).
     pub held: &'a BTreeSet<String>,
 }
 
@@ -653,37 +500,25 @@ impl Input<'_> {
     }
 }
 
-/// What one pass decided.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
     pub state: State,
-    /// Requests that stopped waiting, and how.
     pub settled: Vec<(RequestId, RequestState)>,
-    /// What each request still waiting waits on.
     pub waits: BTreeMap<RequestId, Wait>,
-    /// Residents that left on this pass.
     pub departures: Vec<Departure>,
-    /// What the act side is asked for: every stop, then every start.
     pub stops: Vec<DeploymentId>,
     pub starts: Vec<DeploymentId>,
-    /// Why each resident cannot give its machines up yet, or `None` when it
-    /// can: what placement shows beside the room it holds.
     pub holds: BTreeMap<DeploymentId, Option<Hold>>,
-    /// When each resident may be evicted for room if nothing changes
-    /// ([`Pass::evictable_at`]).
     pub evictable_at: BTreeMap<DeploymentId, Option<Ms>>,
 }
 
-/// One pass's view, shared by the rules.
 struct Pass<'a> {
     input: Input<'a>,
-    /// Waiting requests per deployment.
     wanted: BTreeMap<DeploymentId, u32>,
 }
 
 impl Pass<'_> {
-    /// Why `resident` cannot give its machines up, or `None` when it can.
     fn hold(&self, resident: &Resident) -> Option<Hold> {
         let id = &resident.deployment;
         let hold = |because, until| {
@@ -709,7 +544,6 @@ impl Pass<'_> {
         let Some(healthy_since) = resident.healthy_since else {
             return match resident.loading_since {
                 Some(since) => hold(HoldCause::Loading, Some(since + settings.load_bound.ms())),
-                // Chosen but never loaded: nothing to protect.
                 None => None,
             };
         };
@@ -734,11 +568,6 @@ impl Pass<'_> {
         })
     }
 
-    /// When `resident` may give its machines up if nothing changes: when its
-    /// hold ends, or when the hold it had last ended. A resident idle for an
-    /// hour reads the same instant on every pass, so publishing it changes
-    /// nothing until something about the resident does. `None` while it is
-    /// pinned, leased or loading.
     fn evictable_at(&self, resident: &Resident) -> Option<Ms> {
         let id = &resident.deployment;
         if self.input.pins.contains_key(id) || self.wanted.contains_key(id) {
@@ -783,8 +612,6 @@ fn overlapping(
         .collect()
 }
 
-/// The order residents give way in: the idlest first, the one that may be
-/// evicted soonest ([`Pass::evictable_at`]), then the one chosen first.
 fn idlest_first(pass: &Pass<'_>, resident: &Resident) -> (Ms, Ms, DeploymentId) {
     (
         pass.evictable_at(resident).unwrap_or(Ms::MAX),
@@ -793,10 +620,6 @@ fn idlest_first(pass: &Pass<'_>, resident: &Resident) -> (Ms, Ms, DeploymentId) 
     )
 }
 
-/// The residents `acquirable` displaces to fit on its machines: none when it
-/// fits beside every resident there; otherwise, of those `may_go` lets give
-/// way, the idlest first until it fits. `None` when it does not fit even with
-/// all of them gone, which displaces nothing.
 fn displaced(
     pass: &Pass<'_>,
     residents: &BTreeMap<DeploymentId, Resident>,
@@ -834,7 +657,6 @@ fn displaced(
     None
 }
 
-/// Take `ids` out of `residents`, recording each departure as `why`.
 fn release(
     residents: &mut BTreeMap<DeploymentId, Resident>,
     ids: &[DeploymentId],
@@ -863,9 +685,6 @@ pub(super) fn plan_with_workspace_fence(
     let mut departures: Vec<Departure> = Vec::new();
     let mut settled: Vec<(RequestId, RequestState)> = Vec::new();
 
-    // What placement let go and the act side has since stopped is done with;
-    // what the act side runs that placement neither holds nor let go is
-    // adopted.
     released.retain(|id| {
         !residents.contains_key(id)
             && phase(id).is_some_and(|p| p.reserves() || matches!(p, Phase::Failed { .. }))
@@ -883,9 +702,6 @@ pub(super) fn plan_with_workspace_fence(
         }
     }
 
-    // Batch work, running or refused room, restarts a pool's idle clock. A
-    // pool seen for the first time starts its clock now, so placing its warm
-    // model waits a whole window.
     clocks.retain(|key, _| input.pools.iter().any(|pool| &pool.key == key));
     for pool in input.pools {
         let clock = clocks.entry(pool.key.clone()).or_insert(PoolClock {
@@ -903,8 +719,6 @@ pub(super) fn plan_with_workspace_fence(
     waiting.sort_by_key(|r| (r.at, r.id));
     waiting.retain(|r| {
         let reason = match input.catalog.get(&r.deployment) {
-            // A resident serves requests whatever detection says now; only
-            // acquiring a model anew needs a detected pool.
             Some(_) if residents.contains_key(&r.deployment) => return true,
             Some(acquirable) if acquirable.pool.is_some() => return true,
             Some(acquirable) => format!(
@@ -932,12 +746,6 @@ pub(super) fn plan_with_workspace_fence(
         false
     });
 
-    // A leased machine is emptied at once: every unpinned resident there
-    // leaves, whatever its idle and residency windows say. Ahead of the
-    // restart step, so an engine that died on a held machine is not started
-    // again there. The pin door and the lease door refuse each other, so a
-    // pinned resident on a held machine is only one rehydrated across a
-    // restart, and it stays.
     if !input.held.is_empty() {
         let leased: Vec<(DeploymentId, Vec<String>)> = residents
             .values()
@@ -958,10 +766,6 @@ pub(super) fn plan_with_workspace_fence(
         }
     }
 
-    // What the act side reported about each resident since it was chosen. A
-    // pin or a waiting request holds a resident whose engine died after it
-    // came healthy, so it is started again; one nothing holds lets its
-    // machines go.
     let held: BTreeSet<&DeploymentId> = waiting
         .iter()
         .map(|r| &r.deployment)
@@ -991,8 +795,6 @@ pub(super) fn plan_with_workspace_fence(
             None => {}
         }
         match phase(id) {
-            // The load is timed from the head receiving the start, not from
-            // the wait for the gang to fit.
             Some(Phase::Starting { since_ms, .. }) => {
                 resident.loading_since.get_or_insert(*since_ms);
             }
@@ -1000,7 +802,6 @@ pub(super) fn plan_with_workspace_fence(
                 resident.healthy_since.get_or_insert(*since_ms);
             }
             Some(Phase::Stopped { .. } | Phase::Stopping { .. } | Phase::Failed { .. }) => {
-                // Seen healthy, now gone: whatever comes back is a new load.
                 if resident.healthy_since.is_some() {
                     resident.healthy_since = None;
                     resident.loading_since = None;
@@ -1030,9 +831,6 @@ pub(super) fn plan_with_workspace_fence(
             departures.push(Departure::of(&resident, Left::Lost { reason }, now));
         }
     }
-    // A pinned deployment's failed load since the pin fails the requests
-    // waiting on it too, resident or not yet (placement just started); the
-    // pin keeps it resident and it is not retried until started by hand.
     for (id, reason) in stalled(input.pins, input.phases, &residents) {
         if !failed.iter().any(|(f, _)| *f == id) {
             failed.push((id, reason));
@@ -1078,9 +876,6 @@ pub(super) fn plan_with_workspace_fence(
         *pass.wanted.entry(request.deployment.clone()).or_default() += 1;
     }
 
-    // Pins: a standing lease is acquired at once and displaces what it does
-    // not fit beside, unless that is pinned too, which the pin door already
-    // refused.
     let mut pinned: Vec<(&DeploymentId, &Pin)> = input.pins.iter().collect();
     pinned.sort_by_key(|(id, pin)| (pin.at, (*id).clone()));
     for (id, pin) in pinned {
@@ -1118,17 +913,12 @@ pub(super) fn plan_with_workspace_fence(
             now,
         );
         resident.chosen_at = pin.at.min(now);
-        // Placement taking up a pin it already held before it started (the
-        // orch's own machine rebooted under the model): an engine that died
-        // after it came healthy is started again, as for a resident.
         if let Some((at_ms, reason, true)) = resident.current_failure(phase(id), Some(pin)) {
             resident.restart(at_ms, reason, None, now);
         }
         residents.insert(id.clone(), resident);
     }
 
-    // Requests, first come first served. Machines an earlier waiting request
-    // is owed, and which request owes them.
     let mut reserved: BTreeMap<String, RequestId> = BTreeMap::new();
     let mut considered = BTreeSet::new();
     for request in &waiting {
@@ -1144,8 +934,6 @@ pub(super) fn plan_with_workspace_fence(
             continue;
         };
         let needs = &acquirable.machines;
-        // A request for a model on a leased machine waits for the lease to
-        // end; it reserves nothing meanwhile.
         if !needs.is_disjoint(&blocked) {
             continue;
         }
@@ -1185,9 +973,6 @@ pub(super) fn plan_with_workspace_fence(
     }
 
     if !input.activity.refused.is_empty() {
-        // Work was refused for room on these machines and went nowhere: on
-        // each, the idlest resident that can give way is evicted, and only
-        // that one; if work is refused again, the next goes on a later pass.
         let mut chosen: BTreeSet<DeploymentId> = BTreeSet::new();
         for machine in &input.activity.refused {
             if residents
@@ -1221,8 +1006,6 @@ pub(super) fn plan_with_workspace_fence(
             }
         }
     } else {
-        // The warm preference: a pool with no batch work and no waiting
-        // request for its idle window places its warm model.
         for pool in input.pools {
             let Some(warm) = input
                 .preferences
@@ -1292,9 +1075,6 @@ pub(super) fn plan_with_workspace_fence(
         }
     }
 
-    // Deployments placement released that still reserve their machines, which
-    // a resident's start waits on when it does not fit beside them and the
-    // residents there.
     let releasing: Vec<(&DeploymentId, &Acquirable)> = input
         .phases
         .iter()
@@ -1322,7 +1102,6 @@ pub(super) fn plan_with_workspace_fence(
         near.into_iter().map(|(other, _)| other.clone()).collect()
     };
 
-    // What each request still waiting waits on.
     let mut waits = BTreeMap::new();
     for request in waiting {
         let id = &request.deployment;
@@ -1393,7 +1172,6 @@ pub(super) fn plan_with_workspace_fence(
         waits.insert(request.id, wait);
     }
 
-    // Converge: stop what placement released, then start what it holds.
     for departure in &departures {
         released.insert(departure.deployment.clone());
     }

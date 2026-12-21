@@ -1,69 +1,46 @@
-//! Textual screening: which approved heads combine onto the exact base, and
-//! the candidate commit chain they combine into.
-//!
-//! Each head is first merged against the base alone. A textual conflict there
-//! is the head's own (it needs a rebase, not a culprit search) and removes it
-//! from the batch. A head clean against the base is then merged onto the
-//! accumulating candidate with its own fork point as the explicit merge base;
-//! a conflict there is with an earlier member, so the head is deferred to a
-//! later batch with its place kept, and the remaining heads still fill the
-//! slot. A git failure that is not a complete conflict record is
-//! infrastructure, never a conflict.
-//!
-//! The candidate is one commit per included member on a linear chain from the
-//! base, written with a fixed identity and timestamp, so the same base, heads
-//! and identity always produce the same commit ids. Screening writes objects
-//! and moves no ref; landing-time identifier binding and regeneration run on
-//! this chain before it is sealed.
-
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A head to screen, in admission order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenMember {
     pub entry_id: String,
     pub head_sha: String,
 }
 
-/// The author and committer every candidate commit carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateIdentity {
     pub name: String,
     pub email: String,
-    /// Seconds since the epoch, UTC.
     pub timestamp: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberScreen {
-    /// Combined; `commit` is the candidate chain's commit for this member.
     Included {
         entry_id: String,
         head_sha: String,
         commit: String,
     },
-    /// Conflicts with the base itself.
     BaseConflict {
         entry_id: String,
         paths: Vec<String>,
     },
-    /// Clean on the base but conflicts with an earlier member.
     Deferred {
         entry_id: String,
         paths: Vec<String>,
     },
-    /// Git could not answer for this head.
-    Infrastructure { entry_id: String, reason: String },
+    Infrastructure {
+        entry_id: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextualCandidate {
     pub base: String,
-    /// The chain's last commit; the base when nothing was included.
     pub tip: String,
     pub tree: String,
     pub members: Vec<MemberScreen>,
@@ -208,8 +185,6 @@ fn screen_member(
     })
 }
 
-/// Screen `members` onto `base` in order. Fails only when the base itself
-/// cannot be read; a head git cannot answer for is reported per member.
 pub fn screen(
     git_dir: &Path,
     base: &str,
@@ -266,7 +241,6 @@ mod tests {
         let y = repo.commit("a.txt", "1\n2\n3\n4\nfive\n");
         repo.branch_from(&base, "z");
         let z = repo.commit("a.txt", "uno\n2\n3\n4\n5\n");
-        // Forked before the base advanced, and edits what the base edited.
         repo.branch_from(&fork, "w");
         let w = repo.commit("b.txt", "stale edit\n");
 

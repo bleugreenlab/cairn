@@ -1,43 +1,3 @@
-//! Where the Cairn-owned JavaScript runtime is installed, and why that location
-//! is the mechanism rather than an implementation detail.
-//!
-//! Cairn promises that inline TypeScript/JavaScript can `import { read } from
-//! "@cairn/sdk"` in ANY project, including one with no JavaScript toolchain at
-//! all, while a project that genuinely depends on the SDK keeps resolving its
-//! own copy. Both halves of that promise are satisfied by *placement*: the
-//! runner-owned package tree is installed in a Cairn-owned directory that is an
-//! ANCESTOR of the checkout, and Node/Bun resolution walks upward from the
-//! importer taking the first `node_modules` it meets. A project's own
-//! `node_modules` lives inside the checkout and is therefore always nearer than
-//! ours, so project-local precedence IS the resolution algorithm rather than
-//! code we wrote and could get wrong.
-//!
-//! ## Why not a resolver hook (measured on Bun 1.3.13)
-//!
-//! The obvious design is a Bun preload registering `Bun.plugin` with an
-//! `onResolve` hook for `@cairn/sdk` that maps the specifier to the runner tree.
-//! It does not work. The preload loads and runs, but the `onResolve` callback is
-//! never invoked for a bare specifier: not for a static `import`, not for
-//! `await import()`, not for `require()`, and not only under `bun -e` but also
-//! for an ordinary entry file. Bun's runtime plugins do not participate in
-//! bare-specifier resolution. The failure mode is the worst kind, because the
-//! hook appears to be installed and the import still fails with Bun's ordinary
-//! missing-dependency error, which reads as the user's mistake rather than ours.
-//!
-//! `NODE_PATH` is likewise ignored by Bun, as
-//! [`crate::scratch::link_scratch_dependency_resolution`] already documents.
-//! Placement is what remains, and it is also the simplest thing that works.
-//!
-//! ## The consequence: only a Cairn-owned ancestor will do
-//!
-//! Cairn materializes checkouts as build-slot cells
-//! (`<root>/build-slots/<project>/slot-N`), so a slot's parent is Cairn-owned and
-//! shared by every slot of that project. That is where the runtime goes. A run
-//! against a user's own repository has no Cairn-owned ancestor, and Cairn does
-//! not write there, so no runtime is installed for it and an import of a Cairn
-//! package fails with the runtime's ordinary missing-module error. Such a
-//! project must depend on `@cairn/sdk` itself. See [`shared_runtime_parent`].
-
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -46,62 +6,28 @@ use crate::wire_vocabulary::{
     MAX_RESIDENT_RUNTIME_ASSET_BYTES,
 };
 
-/// Directory name of an installed JavaScript dependency tree.
 pub const NODE_MODULES: &str = "node_modules";
 
-/// The path component marking a Cairn-owned cell root. A checkout has a
-/// Cairn-owned parent exactly when it lives under one of these.
 pub const BUILD_SLOTS_DIR: &str = "build-slots";
 
-/// The npm scope every Cairn-owned package lives under, and therefore the single
-/// directory an install swaps. Having exactly one swap unit is what lets the
-/// version stamp live inside the thing it describes.
 pub const SCOPE_DIR: &str = "@cairn";
 
-/// Records which runtime the shared tree currently holds, so a Cairn upgrade
-/// re-syncs it and staleness is detectable without rehashing on every run.
-///
-/// It lives INSIDE [`SCOPE_DIR`], not beside it. A stamp written as a separate
-/// file is a second thing to keep in step with the first, and two installers
-/// racing can leave one's stamp describing the other's tree -- which certifies
-/// the wrong SDK permanently, because the next run takes the fast path and
-/// believes it. Inside the swapped directory the two move as one: a reader sees
-/// either the whole previous install or the whole next one.
+// WHY: inside SCOPE_DIR so the stamp swaps with the tree it describes; a stamp
+// beside it can be left describing another installer's tree for good.
 pub const RUNTIME_MARKER: &str = ".cairn-runtime-version";
 
-/// The Cairn-owned directory the runtime is installed into for `checkout`, or
-/// `None` when this checkout has no Cairn-owned ancestor.
-///
-/// `None` is a real answer rather than a failure to compute one: a run against a
-/// user's live checkout genuinely has nowhere Cairn may write. Callers skip the
-/// install rather than failing the run, because most work never imports a Cairn
-/// package; a run that does import one gets the runtime's ordinary
-/// missing-module error.
 pub fn shared_runtime_parent(checkout: &Path) -> Option<PathBuf> {
     let parent = checkout.parent()?;
-    // The parent must be a strict DESCENDANT of a `build-slots` directory.
-    // `build-slots/<project>` is one project's cell parent and a legitimate
-    // install root, while `build-slots` itself is the root of every project and
-    // belongs to no single one of them. `any` leaves the iterator positioned just
-    // past the match, so a remaining component is exactly that strictness.
     let mut components = parent.components();
     let under_build_slots = components
         .any(|component| matches!(component, Component::Normal(name) if name == BUILD_SLOTS_DIR));
     (under_build_slots && components.next().is_some()).then(|| parent.to_path_buf())
 }
 
-/// The installed location of one runner-provided package under `parent`.
 pub fn installed_package_dir(parent: &Path, scope: &str, name: &str) -> PathBuf {
     parent.join(NODE_MODULES).join(scope).join(name)
 }
 
-/// Validate runner-supplied runtime assets against decoded-payload limits and
-/// the path policy: relative, non-empty, no parent escape, no duplicates.
-/// These security caps do not bound encoded JSON size. The runner additionally
-/// admits the complete serialized launch frame against the link frame limit.
-///
-/// Shared by every carrier of runtime assets, so runner-supplied bytes have one
-/// security policy rather than one per call site.
 pub fn validate_runtime_assets(assets: &[ResidentRuntimeAsset]) -> Result<(), String> {
     if assets.len() > MAX_RESIDENT_RUNTIME_ASSETS {
         return Err(format!(
@@ -149,12 +75,6 @@ pub fn validate_runtime_assets(assets: &[ResidentRuntimeAsset]) -> Result<(), St
     Ok(())
 }
 
-/// A content identity for one runtime asset set, used as the install stamp.
-///
-/// Derived from the bytes rather than taken from the build version, so the stamp
-/// answers the question the install actually asks -- is what is on disk what I am
-/// about to write -- which stays correct across a dev build whose version string
-/// does not move while its packages do.
 pub fn assets_version(assets: &[ResidentRuntimeAsset]) -> String {
     use sha2::{Digest, Sha256};
     let mut ordered: Vec<&ResidentRuntimeAsset> = assets.iter().collect();
@@ -169,31 +89,12 @@ pub fn assets_version(assets: &[ResidentRuntimeAsset]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Install `assets` (paths relative to `<parent>/node_modules`) as the shared
-/// runtime for every checkout under `parent`, and report the `node_modules` root.
-///
-/// Every slot of a project shares this tree and their batches run concurrently,
-/// so the install is staged and swapped rather than written in place: a
-/// concurrent reader sees either the previous complete tree or the new complete
-/// tree, never a partially written one. `version` stamps the result, and a
-/// matching stamp makes the call a cheap no-op, so the common path costs one
-/// file read and takes no lock at all.
-///
-/// Concurrency is handled in two independent ways, because the failure they
-/// prevent is silent and permanent. The stamp lives inside the swapped directory
-/// (see [`RUNTIME_MARKER`]), so no interleaving can leave it describing another
-/// installer's tree. The swap itself is then serialized by a lock, so two
-/// installers of different versions cannot collide mid-rename and fail a batch
-/// that had nothing wrong with it.
 pub fn install_shared_runtime(
     parent: &Path,
     assets: &[ResidentRuntimeAsset],
     version: &str,
 ) -> Result<PathBuf, String> {
     validate_runtime_assets(assets)?;
-    // One scope means one swap unit. This is enforced here rather than in
-    // `validate_runtime_assets`, which also guards workflow assets that are
-    // addressed under their own roots.
     if let Some(stray) = assets
         .iter()
         .find(|asset| !asset.path.starts_with(&format!("{SCOPE_DIR}/")))
@@ -213,16 +114,10 @@ pub fn install_shared_runtime(
         .map_err(|error| format!("create runtime root {}: {error}", root.display()))?;
 
     let _lock = InstallLock::acquire(&root)?;
-    // Re-read under the lock. Waiting for the lock is exactly the window in which
-    // another installer may have put our own version in place, which turns this
-    // call back into the no-op it should have been.
     if stamped_with(&marker, version) {
         return Ok(root);
     }
 
-    // Stage beside the destination so the swap below is a rename within one
-    // filesystem. The name carries pid and a nanosecond stamp so a crashed
-    // installer's leftovers can never be mistaken for this one's.
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -239,19 +134,14 @@ pub fn install_shared_runtime(
         std::fs::write(&target, &asset.data)
             .map_err(|error| format!("write runtime asset {}: {error}", asset.path))?;
     }
-    // Stamp the staged tree BEFORE it is published, so the directory that appears
-    // is already self-describing.
     let staged_scope = staging.join(SCOPE_DIR);
     std::fs::write(staged_scope.join(RUNTIME_MARKER), format!("{version}\n"))
         .map_err(|error| format!("stamp runtime version: {error}"))?;
 
-    // A directory rename cannot land on a non-empty directory, so the outgoing
-    // tree is moved aside first and deleted after. The window in which the scope
-    // is absent is two renames wide and only opens on a version change, where the
-    // alternative -- writing in place -- would expose a half-written package for
-    // the whole copy instead.
     let retired = root.join(format!(".cairn-runtime-retired-{unique}"));
     let _ = std::fs::remove_dir_all(&retired);
+    // WHY: a directory rename cannot land on a non-empty directory, so the
+    // outgoing tree moves aside first.
     if scope.exists() && std::fs::rename(&scope, &retired).is_err() {
         let _ = std::fs::remove_dir_all(&scope);
     }
@@ -266,13 +156,6 @@ fn stamped_with(marker: &Path, version: &str) -> bool {
     std::fs::read_to_string(marker).is_ok_and(|held| held.trim() == version)
 }
 
-/// Serializes installs into one shared tree across every process that shares it.
-///
-/// Slots of a project run concurrently and all install into the same directory,
-/// so without this two installers of different versions can interleave their
-/// renames: one retires the tree the other just published, and a batch fails on
-/// an install that had nothing wrong with it. The kernel drops the lock when its
-/// holder exits, so a crashed installer never wedges the next one.
 struct InstallLock(#[allow(dead_code)] std::fs::File);
 
 impl InstallLock {
@@ -317,9 +200,6 @@ mod tests {
         }
     }
 
-    /// The case from the field report: a build-slot checkout installs into the
-    /// project directory that holds every slot, which is the nearest ancestor
-    /// Cairn owns.
     #[test]
     fn a_build_slot_checkout_installs_into_its_project_directory() {
         assert_eq!(
@@ -328,9 +208,6 @@ mod tests {
         );
     }
 
-    /// A live checkout in the user's own repository has no Cairn-owned ancestor.
-    /// `None` is the answer that makes the caller say so out loud instead of
-    /// writing packages into a repository Cairn does not own.
     #[test]
     fn a_live_checkout_has_nowhere_cairn_may_write() {
         assert_eq!(
@@ -340,9 +217,6 @@ mod tests {
         assert_eq!(shared_runtime_parent(Path::new("/")), None);
     }
 
-    /// `build-slots` holds every project, so installing there would place one
-    /// project's runtime above another's checkout. Only a directory strictly
-    /// beneath it is a project's own.
     #[test]
     fn the_build_slots_root_is_not_an_install_root() {
         assert_eq!(
@@ -351,9 +225,6 @@ mod tests {
         );
     }
 
-    /// Packages outside the Cairn scope would make the install more than one
-    /// directory, and the single swap unit is what keeps the stamp and the tree
-    /// inseparable.
     #[test]
     fn an_unscoped_package_is_refused() {
         let temp = tempfile::tempdir().unwrap();
@@ -362,12 +233,6 @@ mod tests {
         assert!(install_shared_runtime(temp.path(), &assets, &version).is_err());
     }
 
-    /// The failure this guards is silent and permanent, so it is worth racing
-    /// for real. Installers carrying DIFFERENT contents run concurrently against
-    /// one shared tree; whichever wins, the stamp must describe the tree that is
-    /// actually on disk. A stamp kept beside the tree instead of inside it lets
-    /// one installer's marker outlive another's content, and every later run
-    /// takes the fast path and resolves against an SDK it was never told about.
     #[test]
     fn racing_installs_leave_the_stamp_agreeing_with_the_tree() {
         let temp = tempfile::tempdir().unwrap();
@@ -403,10 +268,6 @@ mod tests {
         );
     }
 
-    /// Every batch of every slot of a project reaches this call, so the common
-    /// path has to be a cheap no-op rather than a rewrite. A sentinel left inside
-    /// the installed tree survives a same-version call and is swept by a
-    /// different-version one, which is the observable difference between the two.
     #[test]
     fn a_matching_version_is_a_no_op_and_a_new_one_replaces_the_tree() {
         let temp = tempfile::tempdir().unwrap();
@@ -429,8 +290,6 @@ mod tests {
         );
     }
 
-    /// The bytes come from a runner, so the path policy is a security boundary:
-    /// a runner may say what to install, never where.
     #[test]
     fn runner_supplied_paths_may_not_escape_their_root() {
         for path in ["../outside/package.json", "/etc/passwd", ""] {
@@ -442,8 +301,6 @@ mod tests {
         assert!(validate_runtime_assets(&[asset("@cairn/sdk/package.json", b"{}")]).is_ok());
     }
 
-    /// A duplicate path makes the installed result depend on iteration order, so
-    /// it is refused rather than resolved by last-writer-wins.
     #[test]
     fn duplicate_asset_paths_are_refused() {
         let duplicated = vec![
@@ -453,8 +310,6 @@ mod tests {
         assert!(validate_runtime_assets(&duplicated).is_err());
     }
 
-    /// The stamp answers "is what is on disk what I am about to write", so it has
-    /// to move with content and stand still under reordering.
     #[test]
     fn the_version_stamp_tracks_content_not_order() {
         let one = asset("@cairn/sdk/package.json", b"{}");

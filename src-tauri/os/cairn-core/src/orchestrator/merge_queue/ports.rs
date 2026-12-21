@@ -1,15 +1,3 @@
-//! The queue's consumer-side ports onto its siblings, and the check that the
-//! driver may run.
-//!
-//! Each port is a trait the queue calls through and something else installs
-//! on the [`Orchestrator`]: execution files and settles a batch's lanes,
-//! promotion records a landed batch's observations as main's verdict, risk
-//! keeps judgment's shadow ledger, the outcome sink tells the harness what
-//! became of a head, and the regeneration port runs a `landing.regenerate`
-//! rule for sealing. The real delegates live in [`super::adapters`]. Nothing
-//! installs them by default and there is no permissive stand-in: until every
-//! port is installed, [`capabilities`] refuses and the driver does not start.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,8 +22,6 @@ use crate::orchestrator::Orchestrator;
 use cairn_db::storage::merge_queue::Pool;
 use cairn_fleet::check_declaration::RequestedSelection;
 
-/// Files, aborts and reads a batch's check lanes (`execution::checks::
-/// requests`'s merge-queue seam).
 pub trait MergeQueueExecution: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn open_lanes_compatible<'a>(
@@ -50,8 +36,6 @@ pub trait MergeQueueExecution: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
-    /// Whether a batch of `lanes` could start now on `revision`. `Ok(false)`
-    /// is a wait; `Err` is configuration, which escalates and never waits.
     fn pool_ready<'a>(
         &'a self,
         orch: &'a Orchestrator,
@@ -61,7 +45,6 @@ pub trait MergeQueueExecution: Send + Sync {
         lanes: &'a [SealedLane],
     ) -> BoxFuture<'a, Result<crate::execution::checks::requests::MergeQueueReadiness, String>>;
 
-    /// File every lane of a batch: lane key to check request id.
     fn submit<'a>(
         &'a self,
         orch: &'a Orchestrator,
@@ -75,20 +58,14 @@ pub trait MergeQueueExecution: Send + Sync {
         reason: &'a str,
     ) -> BoxFuture<'a, Result<bool, String>>;
 
-    /// Where each lane of a batch stands, by lane key.
     fn reconcile<'a>(
         &'a self,
         orch: &'a Orchestrator,
         batch_id: &'a str,
     ) -> BoxFuture<'a, Result<BTreeMap<String, MergeQueueLaneStatus>, String>>;
 
-    /// Changes whenever merge-queue room may have.
     fn room_changes(&self, orch: &Orchestrator) -> watch::Receiver<u64>;
 
-    /// File the exact base's own whole-suite run of `lane` at `base_sha`,
-    /// outside the queue's cadence, so main's exact-base evidence reads it
-    /// once it settles. Idempotent: the current attempt is joined. Answers
-    /// `Exhausted` once every bounded attempt ended without an observation.
     fn request_exact_base<'a>(
         &'a self,
         orch: &'a Orchestrator,
@@ -98,8 +75,6 @@ pub trait MergeQueueExecution: Send + Sync {
     ) -> BoxFuture<'a, Result<ExactBaseFiling, String>>;
 }
 
-/// Records a landed batch's lane observations on main's ledger, and answers
-/// what main's own rows say at an exact base.
 pub(crate) trait MergeQueuePromotion: Send + Sync {
     fn promote<'a>(
         &'a self,
@@ -118,13 +93,9 @@ pub(crate) trait MergeQueuePromotion: Send + Sync {
         platform: &'a str,
     ) -> BoxFuture<'a, Result<ExactBaseEvidence, String>>;
 
-    /// Whether main's independent forced backstop (a periodic run that
-    /// ignores promotions) is wired. The queue never runs without it.
     fn backstop_wired(&self, orch: &Orchestrator) -> bool;
 }
 
-/// Judgment's shadow risk ledger. Fail-open: callers spawn these, never
-/// await them on admission, and never route on their answers.
 pub trait MergeQueueRisk: Send + Sync {
     fn evaluate_check_in<'a>(
         &'a self,
@@ -140,29 +111,23 @@ pub trait MergeQueueRisk: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>>;
 }
 
-/// What became of a checked-in head, as the harness is told.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum QueueOutcome {
-    /// The head landed on the base inside `landed_sha`.
     #[serde(rename_all = "camelCase")]
     AcceptedLandingReceipt {
         landed_sha: String,
         batch_id: String,
         publication_id: String,
     },
-    /// The head's ejection is confirmed by a reproducible contrast; its fix
-    /// opens.
     #[serde(rename_all = "camelCase")]
     ConfirmedEjection {
         ejection: EjectionKind,
-        /// The base the ejection was judged on.
         landed_sha: String,
         original_head: String,
         incident_ref: Option<String>,
         diagnostics: String,
     },
-    /// The queue stopped repairing and asks a person.
     #[serde(rename_all = "camelCase")]
     Escalation {
         terminal: bool,
@@ -173,8 +138,6 @@ pub enum QueueOutcome {
 }
 
 impl QueueOutcome {
-    /// The key delivery is idempotent under, with the entry id: the outbox may
-    /// deliver the same outcome more than once.
     pub fn key(&self) -> String {
         match self {
             Self::AcceptedLandingReceipt { batch_id, .. } => format!("accepted:{batch_id}"),
@@ -201,8 +164,8 @@ impl QueueOutcome {
 
 pub use cairn_domain::merge_queue::EjectionKind;
 
-/// The harness's receiver of queue outcomes. Delivery must be idempotent per
-/// `(entry_id, outcome.key())`.
+// WHY: the outbox may deliver an outcome more than once, so implementors must be
+// idempotent per `(entry_id, outcome.key())`.
 pub trait MergeQueueOutcomeSink: Send + Sync {
     fn on_queue_outcome<'a>(
         &'a self,
@@ -212,8 +175,6 @@ pub trait MergeQueueOutcomeSink: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>>;
 }
 
-/// Builds the regenerator sealing runs a project's `landing.regenerate`
-/// rules through.
 pub(crate) trait MergeQueueRegeneration: Send + Sync {
     fn regenerator(
         &self,
@@ -222,7 +183,6 @@ pub(crate) trait MergeQueueRegeneration: Send + Sync {
     ) -> Result<Box<dyn CandidateRegenerator + Send>, String>;
 }
 
-/// The queue's installed ports and wake signals.
 #[derive(Clone, Default)]
 pub(crate) struct MergeQueuePorts {
     execution: Arc<OnceLock<Arc<dyn MergeQueueExecution>>>,
@@ -265,17 +225,14 @@ impl MergeQueuePorts {
         self.regeneration.get().cloned()
     }
 
-    /// The signal a project's driver waits on for new check-ins.
     pub(crate) fn check_in_signal(&self, project_id: &str) -> Arc<Notify> {
         project_signal(&self.check_ins, project_id)
     }
 
-    /// The signal a project's driver waits on for its default branch to move.
     pub(crate) fn base_advance_signal(&self, project_id: &str) -> Arc<Notify> {
         project_signal(&self.base_advances, project_id)
     }
 
-    /// Claim `project_id`'s one driver; false when one already runs.
     pub(crate) fn begin_driver(&self, project_id: &str) -> bool {
         self.drivers
             .lock()
@@ -283,7 +240,6 @@ impl MergeQueuePorts {
             .insert(project_id.to_string())
     }
 
-    /// Whether `project_id`'s one driver is claimed.
     pub(crate) fn driver_running(&self, project_id: &str) -> bool {
         self.drivers
             .lock()
@@ -299,8 +255,6 @@ impl MergeQueuePorts {
     }
 }
 
-/// Wake `project_id`'s driver: its default branch moved, so a live batch
-/// built on the old tip is stale.
 pub fn note_base_advance(orch: &Orchestrator, project_id: &str) {
     orch.merge_queue_ports()
         .base_advance_signal(project_id)
@@ -348,19 +302,15 @@ impl Orchestrator {
     }
 }
 
-/// Why the queue may not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MissingPort {
-    /// The project's `mergeQueue.enabled` is not set.
     NotEnabled,
-    /// The queue is enabled with no `mergeQueue.noticeThread`.
     NoticeThread,
     Execution,
     Promotion,
     Risk,
     OutcomeSink,
     Regeneration,
-    /// Main's forced backstop is not wired.
     Backstop,
 }
 
@@ -381,9 +331,6 @@ impl fmt::Display for MissingPort {
     }
 }
 
-/// `Ok` only when the project opted in, names its notice thread, every port
-/// is installed and main's forced backstop is wired. Otherwise every reason,
-/// in a fixed order.
 pub fn capabilities(
     orch: &Orchestrator,
     settings: &MergeQueueSettings,
@@ -424,12 +371,6 @@ pub fn capabilities(
     }
 }
 
-/// The lanes a batch of `scope` seals: readiness asks with exactly these, and
-/// the batch's submission carries them unchanged. A lane declared
-/// `selection: full` runs its check's whole-suite command; every other runs at
-/// `Related`, which for a candidate judged as its own base is the whole tree.
-/// A platform lane names its OS; any other keeps its check's configured
-/// placement.
 pub fn sealed_lanes(scope: &CandidateScope) -> Vec<SealedLane> {
     scope.lanes.iter().map(sealed_lane).collect()
 }
@@ -451,8 +392,6 @@ pub fn sealed_lane(lane: &ScopedLane) -> SealedLane {
     }
 }
 
-/// How a pool's lanes share machines: Pool H's heavy lanes hold theirs
-/// within the batch alone; Pool M's are placed as any check lane is.
 pub fn isolation(pool: Pool) -> MergeQueueIsolation {
     match pool {
         Pool::H => MergeQueueIsolation::Batch,

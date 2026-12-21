@@ -1,21 +1,3 @@
-//! The operator's notices for this Mac's key: an enrollment no security key
-//! vouched for, a pending forced removal, and how each recent forced removal
-//! ended. All are workspace-wide entries in the notification center, derived
-//! from the registry and the removals' committed state, so removing the key
-//! resolves its notices with nothing else to clear, and a cancellation or
-//! completion stays reported as resolved for
-//! [`mac_keys::SETTLED_REMOVAL_SHOWN_MS`].
-//!
-//! Each waits on the operator: an unvouched enrollment he did not make is
-//! removed, and a forced removal he did not request is cancelled with a
-//! signature before its effective time. The phone push identity also
-//! requires for both is not wired yet: the approvals contract carries no
-//! intent for them.
-//!
-//! Holds are read synchronously, so the source carries the notices computed
-//! at its last [`refresh`]; every Mac key change refreshes it, and so does
-//! startup.
-
 use std::sync::Arc;
 
 use cairn_db::storage::mac_keys::{self, MacKeySummary, RemovalOutcome, SettledRemoval};
@@ -45,9 +27,6 @@ fn utc(ms: i64) -> String {
         .unwrap_or_else(|| ms.to_string())
 }
 
-/// The notices the scope's active Mac key warrants, and a resolved one for
-/// each recently settled forced removal: whether it was cancelled or took
-/// effect is something the operator must hear either way.
 pub(crate) fn notices(keys: &[MacKeySummary], settled: &[SettledRemoval]) -> Vec<Hold> {
     let mut holds: Vec<Hold> = settled
         .iter()
@@ -112,7 +91,6 @@ pub(crate) fn notices(keys: &[MacKeySummary], settled: &[SettledRemoval]) -> Vec
     holds
 }
 
-/// The notices standing in `scope` now, after settling due forced removals.
 pub async fn current(db: &LocalDb, scope: &SecurityKeyScope) -> DbResult<Vec<Hold>> {
     current_at(db, scope, mac_keys::now_ms()).await
 }
@@ -137,8 +115,6 @@ pub(crate) async fn current_at(
     .await
 }
 
-/// Recompute the notices and replace the registered source, which announces
-/// the center's change.
 pub async fn refresh(orch: &Orchestrator) {
     let holds = match super::local_verification::operator_scope(orch) {
         Ok(scope) => current(&orch.db.local, &scope).await,

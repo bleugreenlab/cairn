@@ -1,7 +1,3 @@
-//! The fleet regenerator over a scripted lease: what the lease's delta
-//! changed comes back as paths, sealing commits or refuses it, and a lease
-//! that outlives its bound is an error.
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,12 +32,9 @@ checks:
     command: bun run gen:check
 "#;
 
-/// What the scripted lease does at the commit it is asked to run at.
 #[derive(Clone)]
 enum Answer {
-    /// Both commands pass, having written (or, for `None`, deleted) these.
     Writes(Vec<(&'static str, Option<&'static str>)>),
-    /// The check command exits 1.
     CheckFails,
     WaitsForSettlement(Arc<ScriptedSettlement>),
 }
@@ -58,8 +51,6 @@ struct Fixture {
     _home: tempfile::TempDir,
 }
 
-/// A repository whose base carries [`CONFIG`], a trusted project over it,
-/// and leases of its store answered by `answer`.
 async fn fixture(db_name: &str, answer: Answer) -> (Fixture, String) {
     let repo = Repo::new();
     let base = repo.commit_files(&[
@@ -77,9 +68,6 @@ async fn fixture(db_name: &str, answer: Answer) -> (Fixture, String) {
     ))
     .await
     .unwrap();
-    // The rule is the selected InTree config's, in force only when trusted.
-    // Trust is stored, not only registered, so the orchestrator's startup
-    // refresh keeps it.
     crate::projects::library_trust::trust_for_test(&db, PROJECT).await;
     let home = tempfile::tempdir().unwrap();
     let config_dir = home.path().to_path_buf();
@@ -203,8 +191,6 @@ fn scripted(answer: Answer, jj: cairn_core_base::jj::JjEnv) -> Arc<ScriptedLease
 
 use futures_util::future::BoxFuture;
 
-/// A commit on `base` writing `files`, made off to the side through a private
-/// index and referenced by nothing, the shape a cell's delta arrives in.
 fn delta_commit(work: &Path, base: &str, files: &[(&str, Option<&str>)]) -> String {
     let dir = tempfile::tempdir().unwrap();
     let index: PathBuf = dir.path().join("index");
@@ -268,7 +254,6 @@ fn identity() -> CandidateIdentity {
     }
 }
 
-/// One member editing the rule's source, screened onto `base`.
 fn candidate(repo: &Repo, base: &str) -> (TextualCandidate, CandidateScope) {
     repo.branch_from(base, "member");
     let head_sha = repo.commit("gen/source.txt", "edited\n");

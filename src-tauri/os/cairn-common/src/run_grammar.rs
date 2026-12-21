@@ -1,16 +1,8 @@
-//! The `run` verb's key grammar, stated once for every surface that accepts a
-//! run call.
-//!
-//! Unknown keys are mapped only when one valid key at one location matches.
-//! Normalization happens before deserialization so no execution can silently
-//! lose an executor selector or commit message. Ambiguous calls refuse as a whole.
-
 use serde_json::{Map, Value};
 
 use crate::adjustment::{nearest, unique_nearest, Adjustment};
 use crate::executor_shorthand::{normalize_executor_shorthand, ShorthandScope};
 
-/// Keys a `run` call accepts beside `commands`.
 pub const RUN_CALL_KEYS: &[&str] = &[
     "commands",
     "sequential",
@@ -25,18 +17,12 @@ pub const RUN_CALL_KEYS: &[&str] = &[
     crate::run_admission::ADMISSION_KEY,
 ];
 
-/// Keys valid both beside `commands` and inside an item, each with its own
-/// meaning at each level, so neither relocation moves them: a call-level
-/// `admission` states the whole batch's and an item's states that item's.
 const BOTH_LEVEL_KEYS: &[&str] = &[crate::run_admission::ADMISSION_KEY];
 
-/// Keys one entry of a re-run's `patch` accepts.
 pub const RUN_PATCH_KEYS: &[&str] = &["old_string", "new_string", "replace_all", "item"];
 
-/// Keys a call may carry only beside `from`, never on an ordinary batch.
 const RERUN_ONLY_KEYS: &[&str] = &["patch"];
 
-/// Keys one item of `commands` accepts.
 pub const RUN_ITEM_KEYS: &[&str] = &[
     "command",
     "description",
@@ -52,26 +38,14 @@ pub const RUN_ITEM_KEYS: &[&str] = &[
     crate::run_admission::ADMISSION_KEY,
 ];
 
-/// Keys an item's `payload` accepts.
 pub const RUN_ITEM_PAYLOAD_KEYS: &[&str] = &["args", "args_json"];
 
-/// The placement key `executor` replaced. Refused by name so a caller who still
-/// writes it learns the key that took its place.
 const RETIRED_PLACEMENT_KEY: &str = "constraints";
 
-/// Normalize only keys with one meaning, before any execution or deserialization.
-/// All findings are returned together; no partially normalized call may execute.
-///
-/// A string `executor` is read provisionally (see [`ShorthandScope`]): this is
-/// the view for surfaces with no fleet in reach, which validate a call or
-/// compare two spellings of it but never place it.
 pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), String> {
     normalize_run_input_in(raw, ShorthandScope::Provisional)
 }
 
-/// [`normalize_run_input`], reading each string `executor` against `scope`.
-/// The host that executes a call passes its fleet, so the machine a string
-/// names is confirmed before anything runs.
 pub fn normalize_run_input_in(
     raw: &Value,
     scope: ShorthandScope<'_>,
@@ -122,8 +96,6 @@ pub fn normalize_run_input_in(
         .iter()
         .filter(|key| !BOTH_LEVEL_KEYS.contains(key))
     {
-        // A re-run names no items of its own: its call-level `timeout` sets
-        // every recorded item's, so it stays beside `from`.
         if rerun && !had_commands && *key == "timeout" {
             continue;
         }
@@ -174,7 +146,6 @@ pub fn normalize_run_input_in(
         if item.contains_key("commands") {
             findings.push(format!("`commands[{index}].commands` cannot name a nested batch; split it into a separate run call"));
         }
-        // Payload argument keys have only one location, never a batch-wide meaning.
         for key in RUN_ITEM_PAYLOAD_KEYS {
             if let Some(value) = item.remove(*key) {
                 let payload = item
@@ -209,8 +180,6 @@ pub fn normalize_run_input_in(
                 &mut adjustments,
                 &mut findings,
             );
-            // An MCP tool's named arguments are the one free-form map a run
-            // carries, so a quoted key there means the key it quotes.
             if let Some(args) = payload.get_mut("args_json").filter(|_| !scoped_tool) {
                 let location = format!("{prefix}payload.args_json");
                 findings.extend(crate::adjustment::quoted_key_collisions(args, &location));
@@ -219,8 +188,6 @@ pub fn normalize_run_input_in(
         }
     }
 
-    // Each spelling is read as its object first, so a string in one item and
-    // the object it means in another name the same selector below.
     let call_selector = call
         .get_mut("executor")
         .map(|value| ("executor".to_string(), value));
@@ -443,7 +410,6 @@ fn rerun_only_finding(key: &str) -> String {
     )
 }
 
-/// Why a call-level key cannot ride on one item.
 fn call_level_reason(key: &str) -> &'static str {
     match key {
         "executor" => "one batch runs on one machine",
@@ -466,8 +432,6 @@ fn key_list(keys: &[&str]) -> String {
         .join(", ")
 }
 
-/// A value rendered for a copy-paste example, shortened when it is long enough
-/// to bury the shape it illustrates.
 fn compact(value: &Value) -> String {
     const MAX: usize = 60;
     let rendered = value.to_string();
@@ -531,9 +495,6 @@ mod tests {
         normalize_run_input(&call).expect("mapped");
     }
 
-    /// A string selector is read as its object before items are compared, so
-    /// both spellings of one selector hoist together, and each rewritten field
-    /// is reported once.
     #[test]
     fn string_selectors_are_read_as_their_objects_before_the_hoist() {
         let shorthand = crate::executor_shorthand::EXECUTOR_SHORTHAND_REASON;
@@ -561,24 +522,20 @@ mod tests {
         );
 
         for refused in [
-            // Two machines in one batch.
             json!({"commands": [
                 {"command": "a", "executor": "fedora"},
                 {"command": "b", "executor": "linux"}
             ]}),
-            // One item pinned, one not.
             json!({"commands": [
                 {"command": "a", "executor": "fedora"},
                 {"command": "b"}
             ]}),
-            // An item that contradicts the call.
             json!({"commands": [{"command": "a", "executor": "macos"}], "executor": {"os": "linux"}}),
             json!({"commands": [{"command": "a"}], "executor": "  "}),
         ] {
             assert!(normalize_run_input(&refused).is_err(), "{refused}");
         }
 
-        // The host confirms the name against its fleet and may refuse it.
         let fleet = crate::executor_shorthand::ExecutorNameSnapshot::new([(
             "id".to_string(),
             "bginf-studio".to_string(),
@@ -597,7 +554,6 @@ mod tests {
         );
     }
 
-    /// Transport metadata stays at call level and is silently stripped from items.
     #[test]
     fn the_callback_origin_is_accepted_beside_commands_and_stripped_from_items() {
         let stamped = json!({"commands": [{"command": "true"}], "_cairn_origin": "model"});
@@ -656,9 +612,6 @@ mod tests {
         assert_eq!(normalize_run_input(&call).unwrap(), (call.clone(), vec![]));
     }
 
-    /// A re-run names a recorded batch instead of items: its `timeout` stays
-    /// beside `from`, its patch entries' keys are normalized, and `patch`
-    /// without `from` is refused.
     #[test]
     fn a_rerun_keeps_its_timeout_and_normalizes_its_patch_entries() {
         let call = json!({
@@ -687,7 +640,6 @@ mod tests {
         .unwrap_err();
         assert!(refused.contains("only beside `from`"), "{refused}");
 
-        // Without `from`, a lone call-level timeout still belongs to the one item.
         let (moved, _) =
             normalize_run_input(&json!({"commands": [{"command": "true"}], "timeout": 5})).unwrap();
         assert_eq!(moved["commands"][0]["timeout"], json!(5));

@@ -1,39 +1,3 @@
-//! What a service's runs may do, and who may call a service.
-//!
-//! A service holds two kinds of run, both under its home
-//! (`cairn://p/<project>/services/<id>`, or for a thread's service
-//! `cairn://p/<project>/<thread>/services/<name>`) and both attributed to the
-//! service's own Agent principal.
-//!
-//! A thread's service is callable only by its owning thread: the thread
-//! itself, one of its tasks, or one of its pages ([`admit_caller`]). So the
-//! thread every call acts for is the owner, and every delegation below is
-//! bounded by the owning thread's own authority: a thread cannot mint a
-//! service that outranks it.
-//!
-//! - The **standing** run is the incarnation used by startup code, timers, and
-//!   background loops.
-//! - A **delegated** run is minted for one call and finalized when the call
-//!   ends. Its authority is the service's intersected with the caller's, and
-//!   every Cairn request the service makes while serving that call carries it.
-//!   For an agent caller in the same project that intersection is
-//!   representable: project resources, under the service's `deny` fence, with
-//!   every `run` batch verdict-only and nothing committed. A page caller's
-//!   viewer grants never enter it: a page's call reaches its owning thread's
-//!   database and may run code only as a page-call batch, which the run tool
-//!   places under the page-call sandbox policy (no checkout, reads confined to
-//!   the system, the interpreter, and its own scratch; see
-//!   `docs/worktree-fence.md`).
-//!
-//! The intersection is enforced here, at the one dispatch door every tool call
-//! passes (cairn-mcp's `dispatch::dispatch_tool`), and it is narrower than the
-//! caller wherever narrowing was simpler than modelling: no `file:` writes, no
-//! service control or service calls (no chains, no loops), no places outside
-//! the project, no REPLs or workflow targets. One caller is not narrowed that
-//! far: the thread that owns a service, calling it itself (its schedule, its
-//! session, its tasks), also invokes its MCP tools, skill scripts, and executor
-//! verbs ([`DelegatedScope::Owner`]), each logged, and never a prompt.
-
 #[cfg(test)]
 use serde_json::Value;
 
@@ -50,9 +14,6 @@ use cairn_fleet::project_services::{
     runs::{admit_caller, delegation_for, BatchStop, BatchStopHost, ServiceRuns},
 };
 
-/// The refusal for a tool call from a service run, or `None` when it may
-/// proceed (including every call that is not from a service run at all).
-/// A refusal is also written to the service's log.
 pub async fn refuse(orch: &Orchestrator, request: &CallbackRequest) -> Option<String> {
     authority::refuse(
         orch,
@@ -81,8 +42,6 @@ impl authority::ServiceAuthorityHost for Orchestrator {
     }
 }
 
-/// Whether `run_id`'s job is a service job. A run no database knows is not
-/// one; the ownership fences answer for unknown runs.
 async fn run_belongs_to_a_service(orch: &Orchestrator, run_id: &str) -> Result<bool, String> {
     let Ok(db) = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id).await else {
         return Ok(false);
@@ -596,8 +555,6 @@ mod tests {
         }
     }
 
-    /// A thread's service serves its thread, the thread's tasks, and the
-    /// thread's pages; no other thread, issue node, or project.
     #[test]
     fn a_thread_service_admits_only_callers_acting_for_its_thread() {
         let owner = spanish();
@@ -611,8 +568,6 @@ mod tests {
         }
     }
 
-    /// A thread service's standing run reads only its own home, which sits
-    /// beneath its thread.
     #[test]
     fn a_thread_services_standing_run_reaches_only_its_home() {
         let mut standing = run(ServiceRunRole::Standing);
@@ -637,10 +592,6 @@ mod tests {
         .is_err());
     }
 
-    /// A thread's service may push a reading to a metric of its project, on
-    /// its own account or inside its thread's call, and nothing more there:
-    /// no definition, patch or other project's metric, and a project service
-    /// not at all. Whether its thread owns the metric is the dispatch's check.
     #[test]
     fn a_thread_service_may_push_metric_readings_and_nothing_else_of_metrics() {
         let write = |run: &ServiceRun, target: &str, mode: &str| {
@@ -680,7 +631,6 @@ mod tests {
                 );
             }
         }
-        // A push beside any other write is judged as that write.
         let mixed = classify(
             &standing,
             "write",
@@ -755,8 +705,6 @@ mod tests {
         ));
     }
 
-    /// The owner scope invokes tool targets; the narrowed agent scope and a
-    /// page's do not; nothing invokes a workflow, a response, or a REPL.
     #[test]
     fn only_the_owner_scope_runs_tool_targets() {
         let delegated_as = |scope: DelegatedScope| {
@@ -825,8 +773,6 @@ mod tests {
             &json!({"paths": ["cairn://mcp/cairn-bugs"]})
         )
         .is_err());
-        // The batch's executor chooses which machine serves a machine-service
-        // call, so an owner's call may carry one.
         assert!(classify(
             &owner,
             "run",
@@ -910,8 +856,6 @@ mod tests {
         }
     }
 
-    /// A delegated run's batches are held until they settle or the call ends;
-    /// an ordinary run's are never held.
     #[tokio::test]
     async fn a_call_holds_its_batches_and_its_end_stops_what_is_in_flight() {
         let orch = crate::authorization::permission::testing::test_orchestrator().await;
@@ -921,9 +865,7 @@ mod tests {
         let running = std::sync::Arc::new(CountingStop::default());
         assert!(runs.hold_batch("run-1", "settled", settled.clone()));
         assert!(runs.hold_batch("run-1", "running", running.clone()));
-        // An ordinary (non-service) run holds nothing: its caller is told so.
         assert!(!runs.hold_batch("ordinary-run", "ignored", running.clone()));
-        // One batch settled on its own, with a placement refusal.
         runs.release_batch(
             "run-1",
             "settled",
@@ -936,11 +878,8 @@ mod tests {
         assert_eq!(runs.stop_batches(&orch, "run-1"), 1);
         assert_eq!(running.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(settled.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        // The call has ended: a batch that reaches hold_batch now is refused.
         assert!(!runs.hold_batch("run-1", "late", running.clone()));
         assert_eq!(runs.stop_batches(&orch, "run-1"), 0, "stopped once");
-        // The settled batch keeps its own refusal; the stopped one is logged
-        // as stopped, never as "ran".
         assert_eq!(
             runs.take_batches("run-1"),
             vec![
@@ -957,8 +896,6 @@ mod tests {
         assert!(runs.take_batches("run-1").is_empty());
     }
 
-    /// A page's call runs `command` and `code` items, and nothing that
-    /// commits, picks a branch or a machine, invokes a tool, or holds a turn.
     #[test]
     fn a_page_call_runs_only_verdict_only_command_and_code_items() {
         let page = page_call();
@@ -1027,7 +964,6 @@ mod tests {
             "cairn://p/cairn/services/echo",
             "file:src/lib.rs",
             "https://example.com",
-            // Home-relative, but attachments resolve to the project.
             "cairn:~/attachments",
         ] {
             classify(&standing, "read_batch", &json!({"paths": [outside]})).expect_err(outside);
@@ -1060,7 +996,6 @@ mod tests {
                 "{outside}"
             );
         }
-        // Other read doors are not a way around the per-target check.
         for tool in ["read", "read_web", "read_resource", "read_issue_resource"] {
             assert!(
                 classify(&call, tool, &json!({"path": "cairn://p/other/1"})).is_err(),

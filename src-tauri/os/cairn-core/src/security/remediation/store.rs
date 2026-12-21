@@ -1,25 +1,11 @@
-//! Durable persistence for incidents, their affected-record inventory, and the
-//! action journal that makes a response reconstructable afterwards.
-//!
-//! Every column here is non-secret by construction. The inventory holds a sink
-//! name, a locator, and a count; the journal holds an action name, an actor, and
-//! a detail string built from counts and sink labels. Nothing in this module
-//! accepts record content, so there is no parameter through which matched
-//! plaintext could reach a row — which is the point, since these rows are
-//! themselves a durable store that a future disclosure would have to remediate.
-
 use cairn_db::storage::{DbResult, LocalDb, RowExt};
 
 use super::inventory::AffectedRecord;
 use super::sink::Disposition;
 
-/// How a disclosure came to light.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveredVia {
-    /// A live crossing detected the credential in output it was about to serve.
     Crossing,
-    /// An operator declared it — a provider alerted them, or they found it
-    /// somewhere Cairn cannot see.
     Declared,
 }
 
@@ -32,28 +18,12 @@ impl DiscoveredVia {
     }
 }
 
-/// Where a response has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncidentStatus {
-    /// Recorded, nothing done yet.
     Open,
-    /// Every reachable store has been scanned.
     Inventoried,
-    /// Every affected record is withheld, purged, or rebuilt, and authority is
-    /// revoked. Not the same as resolved: the credential may still be live at
-    /// its provider.
-    ///
-    /// Only ever set when *nothing* the response found is still being served.
-    /// An incident that reads `contained` while a credential is still returned
-    /// from some ungated store would be the most damaging summary this
-    /// subsystem could produce, because a believable "contained" is exactly
-    /// what stops an operator looking further.
     Contained,
-    /// The automatic response finished, but records remain readable in stores
-    /// with no read gate. Containment now needs a person: edit or delete the
-    /// records the incident names, and rotate the credential.
     ActionRequired,
-    /// An operator has confirmed the credential was rotated.
     Resolved,
 }
 
@@ -79,7 +49,6 @@ impl IncidentStatus {
     }
 }
 
-/// One recorded disclosure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidentRecord {
     pub id: String,
@@ -97,7 +66,6 @@ pub struct IncidentRecord {
     pub updated_at: i64,
 }
 
-/// Open an incident. Returns its id.
 #[allow(clippy::too_many_arguments)]
 pub async fn open_incident(
     db: &LocalDb,
@@ -127,7 +95,6 @@ pub async fn open_incident(
     Ok(id)
 }
 
-/// Move an incident to a new status.
 pub async fn set_status(
     db: &LocalDb,
     incident_id: &str,
@@ -142,7 +109,6 @@ pub async fn set_status(
     Ok(())
 }
 
-/// Record what revocation took.
 pub async fn record_revocation(
     db: &LocalDb,
     incident_id: &str,
@@ -159,9 +125,6 @@ pub async fn record_revocation(
     Ok(())
 }
 
-/// Mark the credential rotated, which is the only thing that resolves an
-/// incident. Deliberately an operator assertion rather than something inferred:
-/// nothing here can observe a third party's key store.
 pub async fn confirm_rotation(
     db: &LocalDb,
     incident_id: &str,
@@ -183,7 +146,6 @@ pub async fn confirm_rotation(
     Ok(changed > 0)
 }
 
-/// Record one affected record and its disposition.
 pub async fn record_affected(
     db: &LocalDb,
     incident_id: &str,
@@ -212,11 +174,6 @@ pub async fn record_affected(
     Ok(())
 }
 
-/// Append one step to an incident's action journal.
-///
-/// `detail` carries counts and sink names. It is the one free-text column in
-/// this module, and every caller builds it from labels and numbers — never from
-/// a record's content.
 pub async fn journal(
     db: &LocalDb,
     incident_id: &str,
@@ -262,7 +219,6 @@ pub async fn journal(
     Ok(())
 }
 
-/// One journal entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionRecord {
     pub seq: i64,
@@ -272,7 +228,6 @@ pub struct ActionRecord {
     pub created_at: i64,
 }
 
-/// Every incident, newest first.
 pub async fn list_incidents(db: &LocalDb, limit: i64) -> DbResult<Vec<IncidentRecord>> {
     db.read(move |conn| {
         Box::pin(async move {
@@ -313,7 +268,6 @@ pub async fn list_incidents(db: &LocalDb, limit: i64) -> DbResult<Vec<IncidentRe
     .await
 }
 
-/// One incident by id.
 pub async fn get_incident(db: &LocalDb, id: &str) -> DbResult<Option<IncidentRecord>> {
     let wanted = id.to_string();
     Ok(list_incidents(db, 10_000)
@@ -322,7 +276,6 @@ pub async fn get_incident(db: &LocalDb, id: &str) -> DbResult<Option<IncidentRec
         .find(|incident| incident.id == wanted))
 }
 
-/// The affected records recorded for an incident, grouped-friendly order.
 pub async fn affected_for(
     db: &LocalDb,
     incident_id: &str,
@@ -348,7 +301,6 @@ pub async fn affected_for(
     .await
 }
 
-/// An incident's action journal, in order.
 pub async fn actions_for(db: &LocalDb, incident_id: &str) -> DbResult<Vec<ActionRecord>> {
     let incident = incident_id.to_string();
     db.read(move |conn| {

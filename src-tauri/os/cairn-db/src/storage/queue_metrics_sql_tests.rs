@@ -1,12 +1,9 @@
-//! The daily stop and wake-cohort readings documented in
-//! `docs/execution-lifecycle-map.md`, run against the migrated private chain.
-
 use chrono::{FixedOffset, TimeZone};
 use turso::Value;
 
 use super::{LocalDb, RowExt};
 
-/// Verbatim from the lifecycle map's daily stop reading.
+// WHY: verbatim from docs/execution-lifecycle-map.md's daily stop reading.
 const DAILY_STOPS_SQL: &str = "SELECT count(*) AS value FROM (
   SELECT DISTINCT runner_id, loss_decision_id, membership_id
   FROM queue_turn_stops
@@ -19,9 +16,6 @@ const DAILY_STOPS_SQL: &str = "SELECT count(*) AS value FROM (
     AND started_at < :to AND observed_through > :from
 ) * 20 >= (:to - :from) * 19;";
 
-/// The wake cohort as the map words it: rows grouped by the day containing
-/// `ready_at`, completed waits as `seated_at - ready_at`, closure reported
-/// separately, and still-open intervals censored at the reading time.
 const WAKE_COHORT_SQL: &str = "SELECT
   count(seated_at),
   COALESCE(sum(seated_at - ready_at), 0),
@@ -43,7 +37,6 @@ const WAKE_ROWS_SQL: &str = "SELECT membership_id,
     AND ready_at >= :from AND ready_at < :to
   ORDER BY ready_at";
 
-/// 2026-12-09 in America/Los_Angeles (PST, UTC-8), as Unix seconds.
 fn pacific_day() -> (i64, i64) {
     let from = FixedOffset::west_opt(8 * 3600)
         .unwrap()
@@ -140,18 +133,11 @@ async fn daily_stops(db: &LocalDb, project: &str, from: i64, to: i64) -> Option<
     .unwrap()
 }
 
-/// One displacement is counted once however many jobs' turns it stopped; own
-/// slice trades, a mover demoting its own entry, decisions that left no waiter
-/// seated, other projects, runners and days are not counted; and a reading
-/// exists only when this runner's intervals, clipped to the day and summed,
-/// cover 95 percent of it, so an observed zero differs from no data. Spans
-/// split by a twenty-minute restart add up; six hours asleep voids the day.
 #[tokio::test]
 async fn daily_stop_reading_counts_covered_distinct_displacements() {
     let (_temp, db) = private_db("stops").await;
     let (from, to) = pacific_day();
     for (turn, runner, project, member, loss, at, cause, waiters) in [
-        // Two jobs of one membership stopped by one loss decision.
         (
             "t1",
             "r1",
@@ -184,7 +170,6 @@ async fn daily_stop_reading_counts_covered_distinct_displacements() {
         ),
         ("t4", "r1", "p1", "m3", 11, from + 300, "own_slice_trade", 3),
         ("t10", "r1", "p1", "m9", 17, from + 350, "self_demotion", 2),
-        // A cap cut that took every waiter first.
         (
             "t5",
             "r1",
@@ -220,7 +205,6 @@ async fn daily_stop_reading_counts_covered_distinct_displacements() {
     ] {
         stop(&db, turn, runner, project, member, loss, at, cause, waiters).await;
     }
-    // A replayed outbox publication of t1 is ignored by the ledger's key.
     stop(
         &db,
         "t1",
@@ -237,7 +221,6 @@ async fn daily_stop_reading_counts_covered_distinct_displacements() {
     let mut readings = Vec::new();
     for (label, spans) in [
         ("none", vec![]),
-        // 82,079 covered seconds, one short of 95 percent.
         ("stale", vec![("r1", from - 600, to - 4_321)]),
         ("threshold", vec![("r1", from + 4_320, to + 60)]),
         (
@@ -284,9 +267,6 @@ async fn daily_stop_reading_counts_covered_distinct_displacements() {
     );
 }
 
-/// Seated, closed and still-open wake intervals are reported apart: only
-/// seated rows are completed waits, a closure is counted on its own, and an
-/// open interval is censored at the reading time.
 #[tokio::test]
 async fn wake_cohort_separates_seated_closed_and_open_intervals() {
     let (_temp, db) = private_db("wakes").await;
@@ -297,13 +277,10 @@ async fn wake_cohort_separates_seated_closed_and_open_intervals() {
     }
     for (project, member, cycle, ready, seated, closed) in [
         ("p1", "m1", 1, from + 100, Some(from + 400), None),
-        // Seated at the wake itself, as the runtime records it.
         ("p1", "m2", 2, from + 200, Some(from + 200), None),
         ("p1", "m3", 3, from + 300, None, Some(from + 900)),
         ("p1", "m4", 4, from + 1000, None, None),
-        // A second wait cycle of the same membership.
         ("p1", "m1", 5, from + 2000, Some(from + 2600), None),
-        // Ready the previous day: still open, but not in this day's cohort.
         ("p1", "m5", 6, from - 10, None, None),
         ("p2", "m6", 7, from + 100, Some(from + 150), None),
     ] {
@@ -369,10 +346,8 @@ async fn wake_cohort_separates_seated_closed_and_open_intervals() {
     );
 }
 
-/// Pruning deletes `queue_decisions` rows on every settle. The engine's
-/// foreign-key counter finds a child only through an index on exactly its key
-/// column; a composite primary key leading with that column is scanned, which
-/// would walk the whole child table per deleted decision.
+// WHY: the engine's foreign-key counter finds a child only through an index on
+// exactly its key column; a composite primary key leading with it is scanned.
 #[tokio::test]
 async fn deleting_a_queue_decision_seeks_every_child() {
     let (_temp, db) = private_db("decision-delete").await;
