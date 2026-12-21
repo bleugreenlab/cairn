@@ -20,9 +20,6 @@ async fn migrated_db() -> LocalDb {
     cairn_core_base::storage::migrated_test_db("wakes.db").await
 }
 
-/// Write a thread's standing definition through the canonical update path and
-/// name the session job it establishes — the derived trigger index these tests
-/// inspect is rebuilt inside that one transaction.
 async fn write_thread_definition(
     db: &LocalDb,
     thread_id: &str,
@@ -105,13 +102,6 @@ async fn a_thread_child_establishes_and_reaches_its_thread_session() {
     assert_eq!(pushes[0].wake, Wake::Wake);
 }
 
-/// A thread child's recorded filer (`issues.parent_job_id`) never steers its
-/// attention. Here the filer is a live, resumable root job on another issue,
-/// exactly what would win were the spawner layer consulted on the thread axis;
-/// the thread's own session is still the coordinator, watcher and inverse
-/// projection owner. Re-parenting the child under an issue moves it to that
-/// issue's coordinator, and a thread-session filer, sitting on no issue, is
-/// passed over there too.
 #[tokio::test(flavor = "current_thread")]
 async fn a_thread_childs_recorded_filer_never_steers_its_attention() {
     let db = migrated_db().await;
@@ -174,12 +164,6 @@ async fn a_thread_childs_recorded_filer_never_steers_its_attention() {
     );
 }
 
-/// Closing a thread quiets the RECIPIENT, never the child's fact.
-///
-/// The distinction is the whole design: the child issue keeps producing
-/// attention and every other watcher keeps receiving it; what disappears is the
-/// derived coordinator on the thread axis, and it comes back on reopen without
-/// anything being rebuilt.
 #[tokio::test(flavor = "current_thread")]
 async fn a_closed_thread_stops_coordinating_its_children_without_silencing_them() {
     let db = migrated_db().await;
@@ -214,7 +198,6 @@ async fn a_closed_thread_stops_coordinating_its_children_without_silencing_them(
         "and resolving that answer establishes no session behind the closure"
     );
 
-    // An explicit watcher on the same child is untouched.
     super::store::subscribe(&db, "j-watcher", "issue", Some(CHILD_URI), None, "agent")
         .await
         .unwrap();
@@ -268,9 +251,6 @@ async fn a_closed_thread_stops_coordinating_its_children_without_silencing_them(
     );
 }
 
-/// A wake addressed at a closed thread's session is DROPPED, not delivered and
-/// not consumed. A one-shot subscription the thread was holding when it closed
-/// still fires on reopen — dormancy suspends delivery rather than spending it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_targeted_wake_to_a_closed_thread_is_dropped_and_spends_nothing() {
     let db = migrated_db().await;
@@ -298,8 +278,6 @@ async fn a_targeted_wake_to_a_closed_thread_is_dropped_and_spends_nothing() {
     .await
     .unwrap();
 
-    // Delivering the reopened wake resumes the thread's session, which cold-starts
-    // its agent process; this test asserts routing, not process mechanics.
     let orch = test_orchestrator_with_services(
         db,
         TestServicesBuilder::new()
@@ -405,9 +383,6 @@ async fn thread_definition_triggers_rebuild_and_route_to_a_new_session() {
         Some(&["resolved".into()][..])
     );
 
-    // Delivering a wake to a session-less thread cold-starts its agent process
-    // (the thread message-delivery path), so the orchestrator needs a spawner
-    // that accepts the launch; this test asserts routing, not process mechanics.
     let orch = test_orchestrator_with_services(
         db,
         TestServicesBuilder::new()
@@ -594,8 +569,6 @@ fn test_orchestrator_with_services(
     .build()
 }
 
-/// A run for `job_id`, so a delivery to it persists a direct message rather
-/// than cold-starting an agent: these tests assert routing, not launches.
 async fn seed_run(db: &LocalDb, job_id: &str) {
     db.execute(
         "INSERT INTO runs(id, project_id, job_id, created_at, updated_at) VALUES(?1, 'p', ?2, 1, 1)",
@@ -628,8 +601,6 @@ async fn seed_second_job(db: &LocalDb) {
         .unwrap();
 }
 
-/// The child-attention fixture's child issue: `cairn://p/p/2`, parented to the
-/// fixture issue `i` that `seed_job` puts jobs on.
 const CHILD_URI: &str = "cairn://p/p/2";
 
 async fn seed_child_issue(db: &LocalDb) {
@@ -642,13 +613,6 @@ async fn seed_child_issue(db: &LocalDb) {
         .unwrap();
 }
 
-/// A `plan>coordinator` execution on the fixture's parent issue `i`, plus the
-/// child issue it owns.
-///
-/// Both agent nodes are recipe-root, both already hold a session, and both carry
-/// the SAME `created_at` — that is not a convenience, it is how
-/// `create_jobs_for_execution` mints a graph: one pass, one timestamp for every
-/// node. Neither has started yet.
 async fn seed_plan_coordinator_graph(db: &LocalDb) {
     db.execute_script(
             "
@@ -668,8 +632,6 @@ async fn seed_plan_coordinator_graph(db: &LocalDb) {
     seed_child_issue(db).await;
 }
 
-/// Record `job_id` as the node that filed the fixture's child issue, the way
-/// `create_issue_row` stamps it.
 async fn stamp_spawning_node(db: &LocalDb, job_id: &str) {
     let job_id = job_id.to_string();
     db.write(move |conn| {
@@ -706,8 +668,6 @@ async fn set_issue_status(db: &LocalDb, issue_id: &str, status: &str) {
     .unwrap();
 }
 
-/// Active thread `thread` > issue `i` (builder `j`, complete, with a session)
-/// > the fixture child, filed by `j`. Returns the thread's session job.
 async fn seed_thread_parent_chain(db: &LocalDb) -> String {
     seed_job(db).await;
     db.execute_script(
@@ -724,9 +684,6 @@ async fn seed_thread_parent_chain(db: &LocalDb) -> String {
         .unwrap()
 }
 
-/// A planner on the fixture child holding an unanswered question and an
-/// unconfirmed plan, so a `question:` and a `review:` push about the child are
-/// both live.
 async fn seed_child_planner_asking(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO jobs(id, project_id, issue_id, status, current_session_id, created_at, updated_at)
@@ -746,8 +703,6 @@ async fn seed_child_planner_asking(db: &LocalDb) {
 const CHILD_QUESTION_KEY: &str = "question:cairn://p/p/2/1/planner/questions/q";
 const CHILD_REVIEW_KEY: &str = "review:cairn://p/p/2";
 
-/// A pending question push and a delivered, unconfirmed review push about the
-/// fixture child, both held by `recipient`.
 async fn seed_child_pushes_on(db: &LocalDb, recipient: &str) {
     db.execute(
         "INSERT INTO attention_pushes
@@ -770,9 +725,6 @@ async fn push_count(db: &LocalDb, filter: &str, recipient: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// A merged parent issue's builder can never run again, so its child's gate
-/// passes to the thread the parent hangs from: routing, the `/wakes`
-/// projection and confirm authority all name the thread, never the builder.
 #[tokio::test(flavor = "current_thread")]
 async fn a_resolved_parents_child_is_owned_by_the_thread_above_it() {
     use cairn_attention::wakes::GateOwner;
@@ -827,8 +779,6 @@ async fn a_resolved_parents_child_is_owned_by_the_thread_above_it() {
     );
 }
 
-/// Past a resolved parent the next issue up answers with the same two layers:
-/// its spawner of the parent when still valid, else its newest live root job.
 #[tokio::test(flavor = "current_thread")]
 async fn a_resolved_parents_child_is_owned_by_the_open_issue_above_it() {
     use cairn_attention::wakes::GateOwner;
@@ -865,8 +815,6 @@ async fn a_resolved_parents_child_is_owned_by_the_open_issue_above_it() {
     );
 }
 
-/// The walk ends at the operator: under a closed thread, above a resolved root,
-/// and around a cyclic ancestry, which must also terminate.
 #[tokio::test(flavor = "current_thread")]
 async fn an_ancestry_with_no_live_owner_ends_at_the_operator() {
     use cairn_attention::wakes::GateOwner;
@@ -909,8 +857,6 @@ async fn an_ancestry_with_no_live_owner_ends_at_the_operator() {
     );
 }
 
-/// An open parent whose only job failed has nothing able to act on it, so its
-/// child's gate passes up just as a resolved parent's does.
 #[tokio::test(flavor = "current_thread")]
 async fn an_open_parent_with_no_live_job_passes_its_child_up() {
     let db = migrated_db().await;
@@ -931,9 +877,6 @@ fn handoff(woken: &[&str], reviews_owed: &[&str]) -> cairn_attention::wakes::Chi
     }
 }
 
-/// Resolving the parent moves the pending question its builder still owes to
-/// the thread that now owns the child and wakes it, names the child whose
-/// review the builder held for re-evaluation, and a second pass moves nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn resolving_a_parent_hands_its_childs_owed_attention_up() {
     let db = migrated_db().await;
@@ -998,11 +941,6 @@ async fn review_rows(db: &LocalDb, recipient: &str) -> Vec<(String, String)> {
     .unwrap()
 }
 
-/// The builder's stored review is neither copied nor trusted: resolution
-/// re-evaluates the child, which emits its current head to the thread at the
-/// level a normal emission reaches it. The builder's muted, passive row says
-/// nothing about the thread, and a same-key row the thread already held at the
-/// same timestamp is superseded by the current head rather than compared.
 #[tokio::test(flavor = "current_thread")]
 async fn a_handoff_re_emits_the_childs_current_review_at_the_new_owners_level() {
     let db = migrated_db().await;
@@ -1044,8 +982,6 @@ async fn a_handoff_re_emits_the_childs_current_review_at_the_new_owners_level() 
     );
 }
 
-/// A question key names one ask: an owner that already holds a row for it is
-/// not handed it again, and the builder's pending copy is dropped.
 #[tokio::test(flavor = "current_thread")]
 async fn a_question_the_new_owner_already_holds_is_not_handed_again() {
     let db = migrated_db().await;
@@ -1072,8 +1008,6 @@ async fn a_question_the_new_owner_already_holds_is_not_handed_again() {
     assert_eq!(push_count(&db, "delivered_event_id IS NULL", "j").await, 0);
 }
 
-/// The builder's own mute made its question passive; the thread, unmuted, is
-/// woken as a fresh emission would wake it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_passive_question_wakes_an_unmuted_new_owner() {
     let db = migrated_db().await;
@@ -1102,8 +1036,6 @@ async fn a_passive_question_wakes_an_unmuted_new_owner() {
     assert_eq!(pending[0].wake, Wake::Wake);
 }
 
-/// An owner that unsubscribed from the child is not handed what the next
-/// emission would not bring it; the push stays where it was.
 #[tokio::test(flavor = "current_thread")]
 async fn a_handoff_respects_the_new_owners_unsubscribe() {
     let db = migrated_db().await;
@@ -1124,8 +1056,6 @@ async fn a_handoff_respects_the_new_owners_unsubscribe() {
     assert_eq!(push_count(&db, "delivered_event_id IS NULL", "j").await, 1);
 }
 
-/// Attention stranded on an issue that resolved earlier moves when the next
-/// issue up resolves: the handoff reaches through resolved intermediates.
 #[tokio::test(flavor = "current_thread")]
 async fn resolving_an_ancestor_hands_off_attention_stranded_below_it() {
     let db = migrated_db().await;
@@ -1186,15 +1116,6 @@ struct QueueableNodeFixture {
     terminal_uri: &'static str,
 }
 
-/// Seed a deliverable node whose wake delivery path queues but does not
-/// resume/spawn.
-///
-/// The fixture includes a complete execution/session/run graph and a running
-/// head turn. That makes the node deliverable (`latest_run_for_job` resolves
-/// a recipient run) while `nudge_job_for_urgency` sees an active turn and
-/// leaves Queue/Steer wakes pending for the next prompt boundary. Insert the
-/// turn before updating `jobs.current_turn_id`; FK enforcement rejects the
-/// opposite order.
 async fn seed_queueable_node(db: &LocalDb) -> QueueableNodeFixture {
     db.execute_script(
             "
@@ -1359,11 +1280,6 @@ fn terminal_exit_message_carries_slug_code_runtime_uri_and_tail() {
     assert!(msg.contains("error: boom"), "{msg}");
 }
 
-/// The cairn/4820 specimen: one settlement routed by all three callers (the
-/// edge, the subscribe-time fire and the verdictless confirm) is one message
-/// per watcher, a persistent subscriber and a one-shot one alike. A new
-/// actionable verdict on the same lanes is a second message; routing the
-/// unchanged settlement again after it is none.
 #[tokio::test(flavor = "current_thread")]
 async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed() {
     use crate::execution::checks_settlement::{classify, ChecksSnapshot};
@@ -1473,7 +1389,6 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
     assert_eq!(told("j-run").await, 2, "and routing it again is not");
 }
 
-/// One review lane in the shape the settlement snapshot carries it.
 fn handoff_lane(
     name: &str,
     state: crate::execution::checks_status::NodeCheckState,
@@ -1547,7 +1462,6 @@ fn handoff_wave(head: &str) -> HandoffWave {
     }
 }
 
-/// The handoff-checks messages the child's coordinator `j` has received.
 async fn handoff_messages(db: &LocalDb) -> Vec<String> {
     db.query_all(
         "SELECT m.content FROM messages m JOIN message_recipients mr ON mr.message_id = m.id
@@ -1560,13 +1474,6 @@ async fn handoff_messages(db: &LocalDb) -> Vec<String> {
     .unwrap()
 }
 
-/// The cairn/8860 sequence. The builder handed off at one head, took a second
-/// turn that moved its head and refreshed its artifact, and the wave on the new
-/// head settled green. The first head's wave was replaced before it settled, so
-/// it is owed nothing; the new head's settlement reaches the coordinator
-/// through the derived parent edge (nobody subscribed, as nobody had for
-/// 8860) exactly once, however many review edges route it, and names the head
-/// and every lane's verdict.
 #[tokio::test(flavor = "current_thread")]
 async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
     use crate::execution::checks_status::NodeCheckState::{NotApplicable, Passed, Pending};
@@ -1576,8 +1483,6 @@ async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
     seed_child_issue(&db).await;
     let orch = test_orchestrator(db);
 
-    // The first head's wave, replaced mid-flight: its lanes still owe verdicts
-    // and the successor is in flight, so the reading is moving.
     let replaced = handoff_snapshot(vec![handoff_lane("rust-tests", Pending, None)], true);
     assert!(
         !handoff_wave_due(&replaced),
@@ -1612,8 +1517,6 @@ async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
     assert!(message.contains(HANDOFF_CHECKS), "{message}");
 }
 
-/// A reviewer gating on a handoff wave sees what an unverified lint lane's
-/// tree holds, beneath that lane, and never rolled up with others.
 #[test]
 fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
     use crate::execution::checks_status::NodeCheckState::{Failed, Passed, Unverified};
@@ -1684,8 +1587,6 @@ fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
     assert!(message.contains("- migrations [failed]"), "{message}");
 }
 
-/// A red wave is what a merge gate is waiting for as much as a green one, and a
-/// new head is a new fact: its own settlement is its own message.
 #[tokio::test(flavor = "current_thread")]
 async fn a_red_wave_and_each_new_head_are_their_own_wake() {
     use crate::execution::checks_status::NodeCheckState::{Failed, Passed};
@@ -1732,10 +1633,6 @@ async fn a_red_wave_and_each_new_head_are_their_own_wake() {
     );
 }
 
-/// A coordinator that muted the child is not woken; the verdict rides along
-/// with its next run, as the artifact's own review wake does. A wave kept across
-/// a base carry names it, and a head judged without its carry says the merge
-/// carries it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
     use crate::execution::checks_status::NodeCheckState::Passed;
@@ -1774,9 +1671,6 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
         told[0]
     );
 
-    // The same head and verdicts, now judged behind a newer base: the reviewer
-    // is told once that the merge will carry it, and not again as the base
-    // keeps advancing.
     let mut same_head = handoff_wave("3333333333333333");
     same_head.kept_across = wave.kept_across.clone();
     same_head.declined_onto = Some("main@abcdef012345".to_string());
@@ -1812,11 +1706,6 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
     );
 }
 
-/// The cairn/8862 shape. A handed-off node's wave could not be prepared because
-/// its branch conflicts with base, so it seals no head and no lane runs. Its
-/// reviewer, who never subscribed, is still told through the handoff edge:
-/// once per conflict (head, base and paths) however the wave's wording of who
-/// was told changes, and again when a new base still conflicts.
 #[tokio::test(flavor = "current_thread")]
 async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_conflict() {
     use crate::execution::checks_status::NodeCheckState::Pending;
@@ -1924,10 +1813,6 @@ async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_con
     assert!(told[1].contains("`main@f43e6130c95b`"), "{}", told[1]);
 }
 
-/// A settled-checks subscription is keyed on the node's canonical `/checks`
-/// URI, so it wakes for that node and no other. The whole point of the
-/// subscription is to let an orchestrator end its turn while a child's suite
-/// runs; a cross-node match would resume it on a stranger's verdict.
 #[tokio::test(flavor = "current_thread")]
 async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
     use crate::execution::checks_settlement::{classify, ChecksSnapshot, Settlement};
@@ -2023,13 +1908,6 @@ async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
     );
 }
 
-/// The subscribe-time read is the one settlement question asked with neither
-/// the routing edges' ordering nor the polling wait's dwell, so it is the one
-/// place the completion-to-arming window can be observed raw. A subscription
-/// landing inside another node's window sees every lane about to run as
-/// verdictless; firing on that would consume the one-shot row and wake the
-/// orchestrator before the checks ran, with nothing left for the correctly
-/// ordered edge to repair.
 #[test]
 fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
     use super::checks::immediate_fire;
@@ -2072,9 +1950,6 @@ fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
         plan_audit_note: None,
     };
 
-    // What a node caught between its turn completing and its wave arming looks
-    // like: idle, no wave in flight, every lane still without a verdict. It
-    // classifies as settled, and must NOT be fired on immediately.
     let mid_arming = [lane("rust-tests", NodeCheckState::Pending)];
     let settlement = classify(&mid_arming, HeadTurn::Idle, false);
     assert!(matches!(settlement, Settlement::Settled { .. }));
@@ -2083,21 +1958,16 @@ fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
         "a verdictless reading is indistinguishable from the arming window and must be confirmed first"
     );
 
-    // Real verdicts are not ambiguous: nothing about that reading could be the
-    // arming window, so the subscriber is woken at once.
     let settled = [
         lane("rust-tests", NodeCheckState::Passed),
         lane("frontend-tests", NodeCheckState::NotApplicable),
     ];
     assert!(immediate_fire(&classify(&settled, HeadTurn::Idle, false)));
 
-    // A node still moving was never a candidate either way.
     let moving = [lane("rust-tests", NodeCheckState::Running)];
     assert!(!immediate_fire(&classify(&moving, HeadTurn::Idle, true)));
 }
 
-/// The resume is what the orchestrator acts on, so it has to carry the verdict
-/// and the lanes rather than only a URI to go read.
 #[test]
 fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
     use crate::execution::checks_settlement::{classify, ChecksSnapshot};
@@ -2207,9 +2077,6 @@ fn compile_hold_settlement_reports_no_review_yet_only_for_an_all_held_wave() {
     }
 }
 
-/// A lane's verdict is cited by the observation it came from, on every surface
-/// that prints the lane: the `/checks` page and PR artifact block, and the
-/// settled wake. A lane with no observation prints none.
 #[test]
 fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
     use crate::execution::checks_settlement::{classify, ChecksSnapshot};
@@ -2286,9 +2153,6 @@ fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
     }
 }
 
-/// A settled wave is read for its verdict, its reds and its greens. Lanes that
-/// need attention lead, and lanes that did not run are rolled up one line per
-/// reason, so a dozen main-only lanes say their shared remedy once.
 #[test]
 fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_run() {
     use crate::execution::checks_settlement::{classify, ChecksSnapshot};
@@ -2329,7 +2193,6 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         evidence: None,
         plan_audit_note: None,
     };
-    // Name order, as `/checks` renders them: the passed lane sorts first.
     let statuses = vec![
         lane("agy-pin", NodeCheckState::NotApplicable, "main"),
         lane("api", NodeCheckState::Passed, "review"),
@@ -2383,7 +2246,6 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         );
     }
 
-    // Platform-gated code leads what did not run, once, and adds nothing else.
     let gap = crate::execution::platform_gaps::PlatformGap {
         os: "macos".to_string(),
         files: vec![crate::execution::platform_gaps::GapFile {
@@ -2428,7 +2290,6 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         message,
         "the gap line is the only difference"
     );
-    // A verdict on the head from a lane that answers it answers the gap.
     let mut answered_statuses = gapped_statuses;
     let compile = answered_statuses
         .iter_mut()
@@ -2455,10 +2316,6 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
     );
 }
 
-/// The cairn/8862 specimen: a review wave that could not be prepared because
-/// the branch conflicts with its base leaves every lane without a verdict, each
-/// carrying the same conflict sentence. The wake says that reason once, names
-/// each lane once, and stays short.
 #[test]
 fn a_reason_every_lane_shares_is_said_once() {
     use crate::execution::checks_status::NodeCheckState::Pending;
@@ -2548,8 +2405,6 @@ fn a_reason_every_lane_shares_is_said_once() {
     assert!(!message.contains("These lanes had no verdict"), "{message}");
 }
 
-/// Lanes with their own detail keep their own lines beside a rolled-up group:
-/// passed lanes with counts and citations, and a failure with its own account.
 #[test]
 fn a_mixed_wave_rolls_up_only_the_lanes_that_share_an_account() {
     use crate::execution::checks_status::NodeCheckState::{Failed, Passed, Pending};
@@ -2591,8 +2446,6 @@ fn a_mixed_wave_rolls_up_only_the_lanes_that_share_an_account() {
         "{lines:#?}"
     );
 
-    // One group line names every verdictless lane, so the wake does not list
-    // them again; the reason it carries is not the wave's, so it stays put.
     let message = format_checks_settled_message("builder", HANDOFF_CHECKS, &snapshot);
     assert!(!message.contains("These lanes had no verdict"), "{message}");
     assert_eq!(
@@ -2603,8 +2456,6 @@ fn a_mixed_wave_rolls_up_only_the_lanes_that_share_an_account() {
     assert!(message.contains("Terminal reason:"), "{message}");
 }
 
-/// A node merged before any review wave recorded a plan has no lanes on
-/// record, and its wake says that in its one line and lists nothing.
 #[test]
 fn a_node_merged_before_any_plan_wakes_with_one_line() {
     use crate::execution::checks_settlement::{classify, ChecksSnapshot, Retirement};
@@ -2636,8 +2487,6 @@ async fn terminal_exit_wake_fires_once_then_is_consumed() {
     let db = migrated_db().await;
     seed_job(&db).await;
     let orch = test_orchestrator(db);
-    // The subscription is keyed on the canonical URI, matching what the route
-    // side emits.
     let uri = "cairn://p/p/1/1/builder/terminal/run-1";
     subscribe_one_shot(
         &orch.db.local,
@@ -2650,7 +2499,6 @@ async fn terminal_exit_wake_fires_once_then_is_consumed() {
     .await
     .unwrap();
 
-    // A same-slug terminal in a different scope must NOT match.
     let other = route_terminal_exit_async(
         &orch,
         "run-1",
@@ -2691,7 +2539,6 @@ async fn terminal_exit_wake_fires_once_then_is_consumed() {
     .unwrap();
     assert_eq!(action, WakeRouteAction::Delivered);
 
-    // The one-shot subscription is consumed on first matching fire.
     let subs = list_subscriptions_for_job(&orch.db.local, "j")
         .await
         .unwrap();
@@ -2702,16 +2549,12 @@ async fn terminal_exit_wake_fires_once_then_is_consumed() {
         "one-shot subscription should be gone after firing"
     );
 
-    // A second exit event for the same terminal finds nothing.
     let again = route_terminal_exit_async(&orch, "run-1", uri, Some(0), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(again, WakeRouteAction::Dropped);
 }
 
-/// An exit notification with a retained record names that record's own URI,
-/// how long it is kept, and what makes it less than the whole transcript. It
-/// never claims "full output".
 #[test]
 fn terminal_exit_message_names_the_retained_record_and_discloses_truncation() {
     let notice = RetainedNotice {
@@ -2741,9 +2584,6 @@ fn terminal_exit_message_names_the_retained_record_and_discloses_truncation() {
     );
 }
 
-/// The wake matches subscribers on the terminal's URI and carries the
-/// retained URI as its detail, so a subscription on the terminal is woken and
-/// the address it is handed outlives the terminal.
 #[test]
 fn terminal_exit_wake_matches_the_terminal_and_details_the_record() {
     let notice = RetainedNotice {
@@ -2763,9 +2603,6 @@ fn terminal_exit_wake_matches_the_terminal_and_details_the_record() {
     assert_eq!(event.detail_uri.as_deref(), Some(notice.uri.as_str()));
 }
 
-/// A terminal Cairn settled after its process was lost has no exit code, and
-/// its exit wake leads with why it ended instead of an "exit code unknown" that
-/// reads like a finished command.
 #[test]
 fn terminal_exit_message_leads_with_a_recorded_reason() {
     let msg = format_terminal_exit_message(
@@ -2846,7 +2683,6 @@ async fn terminal_output_wake_delivers_targeted_and_consumes_one_shot() {
         "one-shot output wake is consumed after delivery"
     );
 
-    // A second output match for the same terminal finds nothing left to wake.
     let again = route_terminal_output_async(
         &orch,
         fixture.job_id,
@@ -2870,9 +2706,6 @@ async fn terminal_output_subscription_also_wakes_on_exit() {
         .unwrap();
     let orch = test_orchestrator(db);
 
-    // The terminal dies before ever printing the phrase; the dual-fact
-    // subscription still wakes the waiting agent on exit rather than
-    // stranding it forever.
     let action = route_terminal_exit_async(
         &orch,
         "dev",
@@ -2936,13 +2769,11 @@ async fn terminal_output_watchers_persist_for_session_hydration() {
         .unwrap();
     by_slug.sort();
     assert_eq!(by_slug, expected);
-    // A different slug on the same job does not match.
     let other_slug = list_terminal_output_watchers_for_job_terminal(&db, "j", "build")
         .await
         .unwrap();
     assert!(other_slug.is_empty());
 
-    // A different terminal URI shares nothing.
     let other = list_terminal_output_watchers(&db, "cairn://p/p/1/1/builder/terminal/other")
         .await
         .unwrap();
@@ -3022,9 +2853,6 @@ async fn scoped_fact_kinds_match_granularly() {
     );
 }
 
-/// A narrow mute on a derived child watch narrows only what it names. The mute
-/// row is the coordinator's only row for the child, but it must not shrink the
-/// watch itself: unnamed facts still wake.
 #[tokio::test(flavor = "current_thread")]
 async fn narrow_mute_downgrades_only_the_facts_it_names() {
     let db = migrated_db().await;
@@ -3138,9 +2966,6 @@ async fn muted_non_interrupt_wake_drops_but_interrupt_pierces_mute() {
     .unwrap();
     let orch = test_orchestrator(db);
 
-    // CAIRN-1900: mute is downgrade-at-creation for pushes; the suppressed_wakes
-    // digest store is gone. A non-interrupt wake to a muted source on these live
-    // non-push callers is dropped and writes no suppressed_wakes row.
     let queue_action = route_wake(
         &orch,
         WakeEvent {
@@ -3168,7 +2993,6 @@ async fn muted_non_interrupt_wake_drops_but_interrupt_pierces_mute() {
         "a muted non-interrupt wake writes no suppressed_wakes digest row"
     );
 
-    // Interrupt still pierces the mute and delivers.
     let interrupt_action = route_wake(
         &orch,
         WakeEvent {
@@ -3251,15 +3075,6 @@ async fn passive_message_like_wake_respects_subscription_state() {
     assert_eq!(dropped, WakeRouteAction::Dropped);
 }
 
-// ---- Child attention: derived from the parent edge (CAIRN-3293) -------------
-//
-// The recipient of a child's attention is the node currently driving the parent
-// issue, resolved at wake time. These cover the three ways a coordinator comes
-// to own a child (it filed the child, someone else filed it pre-parented, it
-// started an execution on an already-parented parent) plus coordinator
-// succession, since a snapshot taken at filing time got the first case right and
-// silently failed the rest.
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_parented_child_reaches_its_coordinator_with_no_subscription_row() {
     let db = migrated_db().await;
@@ -3285,9 +3100,6 @@ async fn a_parented_child_reaches_its_coordinator_with_no_subscription_row() {
     );
 }
 
-/// Coordinator succession. A second execution's coordinator on the parent issue
-/// owns the parent's children from the moment it exists; the retired one stops
-/// receiving them. Both directions of the CAIRN-3293 defect are this assertion.
 #[tokio::test(flavor = "current_thread")]
 async fn a_new_coordinator_execution_takes_over_the_parents_children() {
     let db = migrated_db().await;
@@ -3317,11 +3129,6 @@ async fn a_new_coordinator_execution_takes_over_the_parents_children() {
     );
 }
 
-/// A child filed by a job working some *other* issue, then parented here. The
-/// recorded spawner only names the recipient while it sits on the child's own
-/// parent issue, so this one is rejected and the parent's driver takes it. This
-/// is one of CAIRN-3293's two failure modes, answered by validation rather than
-/// by discarding the record.
 #[tokio::test(flavor = "current_thread")]
 async fn a_child_filed_by_another_issues_job_reaches_the_parents_coordinator() {
     let db = migrated_db().await;
@@ -3346,12 +3153,6 @@ async fn a_child_filed_by_another_issues_job_reaches_the_parents_coordinator() {
     );
 }
 
-/// CAIRN-3712, the reported bug. Every node of a `plan>coordinator` graph is
-/// minted in one pass with one shared `created_at`, so recency alone cannot tell
-/// the upstream planner from the coordinator that actually spawned the children —
-/// and the tie resolved to the planner, which then received every child's
-/// catch-up, question, permission, and review. The child records which node filed
-/// it, so it reaches that node.
 #[tokio::test(flavor = "current_thread")]
 async fn a_spawned_child_reaches_the_node_that_filed_it_not_its_upstream() {
     let db = migrated_db().await;
@@ -3380,9 +3181,6 @@ async fn a_spawned_child_reaches_the_node_that_filed_it_not_its_upstream() {
     );
 }
 
-/// CAIRN-3293's case under the new design. The recorded spawner is validated on
-/// every wake, so a coordinator whose execution has been superseded stops
-/// receiving: the parent's children move to the execution that replaced it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_superseded_spawner_hands_its_children_to_the_new_execution() {
     let db = migrated_db().await;
@@ -3412,8 +3210,6 @@ async fn a_superseded_spawner_hands_its_children_to_the_new_execution() {
         .is_empty());
 }
 
-/// A spawner that can no longer receive anything is no recipient: resolution
-/// falls through to whoever is driving the parent now.
 #[tokio::test(flavor = "current_thread")]
 async fn a_dead_spawner_falls_through_to_the_parents_driver() {
     let db = migrated_db().await;
@@ -3434,16 +3230,11 @@ async fn a_dead_spawner_falls_through_to_the_parents_driver() {
     );
 }
 
-/// With no spawner recorded (a human-created child, a legacy row, an adopted
-/// issue) the recipient is derived — and the same one-pass `created_at` tie is
-/// broken by which node has actually started.
 #[tokio::test(flavor = "current_thread")]
 async fn the_derived_driver_is_the_node_that_started_last() {
     let db = migrated_db().await;
     seed_plan_coordinator_graph(&db).await;
 
-    // The planner ran and finished; the coordinator started after it and is now
-    // holding the issue open.
     db.execute_script(
         "
             UPDATE jobs SET started_at = 6, status = 'complete' WHERE id = 'planner';
@@ -3458,8 +3249,6 @@ async fn the_derived_driver_is_the_node_that_started_last() {
         "a started coordinator outranks the finished planner it came from"
     );
 
-    // Rewind: the coordinator has not started yet, so the planner is still the
-    // node driving the parent.
     db.execute(
         "UPDATE jobs SET started_at = NULL, status = 'pending' WHERE id = 'coordinator'",
         (),
@@ -3473,9 +3262,6 @@ async fn the_derived_driver_is_the_node_that_started_last() {
     );
 }
 
-/// Acquisition path 3: the child is already parented before any execution runs on
-/// the parent, and the coordinator arrives later. Execution start mints nothing,
-/// which is exactly why the recipient must be derived rather than minted.
 #[tokio::test(flavor = "current_thread")]
 async fn a_coordinator_started_after_the_child_still_receives_it() {
     let db = migrated_db().await;
@@ -3506,10 +3292,6 @@ async fn a_coordinator_started_after_the_child_still_receives_it() {
     );
 }
 
-/// A coordinator's delegated sub-task is not a coordinator, even when it is the
-/// newest job on the parent issue and holds a live session. This mis-pick is what
-/// originally motivated snapshotting the spawning job (CAIRN-1302); the
-/// recipe-root filter is what makes the live derivation safe from it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delegated_sub_task_never_coordinates_a_child() {
     let db = migrated_db().await;
@@ -3529,8 +3311,6 @@ async fn a_delegated_sub_task_never_coordinates_a_child() {
     );
 }
 
-/// A failed job, or one that never ran, cannot be the coordinator — attention
-/// falls back to the newest job that can actually receive it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_or_never_run_parent_job_does_not_coordinate() {
     let db = migrated_db().await;
@@ -3574,9 +3354,6 @@ async fn an_unparented_issue_has_no_derived_watcher() {
     assert!(issue_watchers(&db, CHILD_URI).await.unwrap().is_empty());
 }
 
-/// Opting out of a derived watch has no row to flip, so the refusal is recorded
-/// as one. Without that, the derivation would re-add the coordinator on the very
-/// next wake.
 #[tokio::test(flavor = "current_thread")]
 async fn an_explicit_unsubscribe_opts_a_coordinator_out_of_its_derived_watch() {
     let db = migrated_db().await;
@@ -3611,17 +3388,12 @@ async fn manual_watchers_and_the_derived_coordinator_both_watch() {
         .await
         .unwrap();
 
-    // `manual` is the newest recipe-root job on the parent, so it is also the
-    // derived coordinator; its explicit row is what governs it, and no duplicate
-    // recipient appears.
     assert_eq!(
         issue_watchers(&db, CHILD_URI).await.unwrap(),
         vec!["manual".to_string()]
     );
 }
 
-/// The broadcast router (external message replies on a child issue) resolves the
-/// derived coordinator too, scoped to the default child fact kinds.
 #[tokio::test(flavor = "current_thread")]
 async fn broadcast_child_facts_match_the_derived_coordinator() {
     let db = migrated_db().await;
@@ -3644,11 +3416,6 @@ async fn broadcast_child_facts_match_the_derived_coordinator() {
         }]
     );
 
-    // The derived watch carries exactly the fact vocabulary the seeded default
-    // carried, so what the broadcast router reaches is unchanged. Notably
-    // `external_message_reply` — the one fact still routed this way — is outside
-    // that vocabulary and has always required an explicit broad issue
-    // subscription, which the derivation deliberately does not widen.
     for outside in ["terminal_exit", "external_message_reply"] {
         assert!(
             issue_recipients(&db, CHILD_URI, outside)
@@ -3845,8 +3612,6 @@ async fn source_matching_returns_best_subscription_for_every_subscriber() {
     .await
     .unwrap();
 
-    // One candidate per subscriber, each reached through its own best row: a
-    // mute keeps its subscriber, passively.
     let matches = issue_recipients(&db, "cairn://p/p/2", "pr_state_change")
         .await
         .unwrap();
@@ -3890,7 +3655,6 @@ async fn digest_render_names_lifted_scope_and_live_wake() {
 async fn mute_downgrade_lowers_wake_for_muted_source_only() {
     let db = migrated_db().await;
     seed_job(&db).await;
-    // Unmuted source: a requested Wake stays Wake.
     assert_eq!(
         mute_downgrade(
             &db,
@@ -3916,7 +3680,6 @@ async fn mute_downgrade_lowers_wake_for_muted_source_only() {
     )
     .await
     .unwrap();
-    // Muted source: a requested Wake is downgraded to Passive (ride-along).
     assert_eq!(
         mute_downgrade(
             &db,
@@ -3930,7 +3693,6 @@ async fn mute_downgrade_lowers_wake_for_muted_source_only() {
         .unwrap(),
         Wake::Passive
     );
-    // Interrupt is never downgraded, even when muted.
     assert_eq!(
         mute_downgrade(
             &db,
@@ -3944,7 +3706,6 @@ async fn mute_downgrade_lowers_wake_for_muted_source_only() {
         .unwrap(),
         Wake::Interrupt
     );
-    // Passive is already the lowest level and short-circuits unchanged.
     assert_eq!(
         mute_downgrade(
             &db,
@@ -3960,8 +3721,6 @@ async fn mute_downgrade_lowers_wake_for_muted_source_only() {
     );
 }
 
-/// The rebuild wake, judged against synthetic boots. Ancestry is answered from
-/// a table here; `cairn_vcs::history::contains` has its own store tests.
 mod rebuild {
     use super::*;
     use crate::orchestrator::build_change::BuildChange;
@@ -3973,14 +3732,10 @@ mod rebuild {
     const CONTAINING: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const OLDER: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
-    /// Two commits off main that share the prefix `abcdef`.
     fn shared(digit: char) -> String {
         format!("abcdef{}", digit.to_string().repeat(34))
     }
 
-    /// Main is `CONTAINING`, which contains `TARGET`; nothing else contains
-    /// anything. A revision resolves by prefix over these commits and the two
-    /// `shared` ones, and `main` names main.
     struct Graph;
 
     impl Containment for Graph {
@@ -4037,7 +3792,6 @@ mod rebuild {
         }
     }
 
-    /// A containing boot that changed builds, so it owes projects a notice.
     fn rebuilt_boot() -> RunnerBoot {
         RunnerBoot {
             build_change: Some(BuildChange {
@@ -4074,7 +3828,6 @@ mod rebuild {
             .count()
     }
 
-    /// The direct messages a run holds once the fact log's drain has run.
     async fn delivered(orch: &Orchestrator, run_id: &str) -> Vec<String> {
         crate::routes::drain_fact_log(orch).await;
         orch.db
@@ -4119,10 +3872,6 @@ mod rebuild {
         }
     }
 
-    /// The harness thread's sequence from cairn/9022: a rebuild wake on the
-    /// 12-character id Cairn prints is resolved once, at subscribe, to the
-    /// full id the clause stores; the reply says what it became; and the first
-    /// boot containing that commit wakes the subscriber.
     #[tokio::test(flavor = "current_thread")]
     async fn a_printed_commit_id_is_stored_whole_and_wakes_when_a_containing_build_boots() {
         let db = migrated_db().await;
@@ -4176,8 +3925,6 @@ mod rebuild {
         resolve_rebuild_clause(&Graph, raw, "p").await.unwrap_err()
     }
 
-    /// What `contains` still cannot be, each refused naming the entry in the
-    /// words a rebuild request's requirement is refused in.
     #[tokio::test(flavor = "current_thread")]
     async fn a_contains_that_is_not_one_commit_on_main_is_refused_naming_it() {
         let ambiguous = refusal("abcdef").await;
@@ -4214,9 +3961,6 @@ mod rebuild {
         );
     }
 
-    /// Mute, unmute and unsubscribe name the stored row by the full id it
-    /// keeps or by the short form subscribe was given, without asking the
-    /// store again.
     #[tokio::test(flavor = "current_thread")]
     async fn unsubscribe_addresses_the_stored_row_by_its_full_id_or_the_printed_form() {
         let printed = &TARGET[..12];
@@ -4254,8 +3998,6 @@ mod rebuild {
         }
     }
 
-    /// A prefix that begins several of the subscriber's own rebuild wakes is
-    /// refused naming them; a longer one names its row.
     #[tokio::test(flavor = "current_thread")]
     async fn an_address_several_own_wakes_share_is_refused_naming_them() {
         let db = migrated_db().await;
@@ -4491,10 +4233,6 @@ mod rebuild {
         );
     }
 
-    /// (e) A closed thread cannot take the wake now. The firing is still
-    /// written and the subscription spent, so no later boot fires it again;
-    /// the receipt waits, listed on the thread's `/wakes`, and is delivered
-    /// once the thread reopens, and never again.
     #[tokio::test(flavor = "current_thread")]
     async fn a_closed_thread_s_firing_waits_queued_and_is_delivered_once_on_reopen() {
         let db = migrated_db().await;
@@ -4571,7 +4309,6 @@ mod rebuild {
         assert_eq!(delivered(&orch, &run_id).await.len(), 1, "and never again");
     }
 
-    /// The direct messages a run holds now, without draining.
     async fn delivered_now(orch: &Orchestrator, run_id: &str) -> Vec<String> {
         orch.db
             .local
@@ -4602,8 +4339,6 @@ mod rebuild {
         .unwrap();
     }
 
-    /// A held firing whose thread never reopens is dropped at the horizon,
-    /// with its reason kept on the thread's `/wakes`, and never delivered.
     #[tokio::test(flavor = "current_thread")]
     async fn a_held_firing_is_dropped_at_its_horizon_and_stays_listed() {
         let db = migrated_db().await;
@@ -4630,7 +4365,6 @@ mod rebuild {
         let now = || chrono::Utc::now().timestamp_millis();
         crate::routes::flush_due_wakes(&orch, now()).await.unwrap();
 
-        // The horizon passes with the thread still closed.
         orch.db
             .local
             .execute_batch(&format!(
@@ -4677,9 +4411,6 @@ mod rebuild {
         );
     }
 
-    /// A project whose open top-level threads are `n0` and the routes
-    /// fixture's thread `t`. The project took no turns, so it is outside the
-    /// rebuild announcement's activity window.
     async fn notice_fixture(temp: &std::path::Path) -> (Orchestrator, Arc<LocalDb>) {
         let (orch, db) = crate::routes::fixture::orchestrator(temp, &[]).await;
         db.execute_batch(
@@ -4706,7 +4437,6 @@ mod rebuild {
         .unwrap()
     }
 
-    /// How each wake owed to `n0` was delivered: (level, action).
     async fn n0_wakes(db: &LocalDb) -> Vec<(String, Option<String>)> {
         db.query_all(
             "SELECT level, delivered_action FROM fact_log_wakes WHERE recipient_key = 'thread:n0' ORDER BY id",
@@ -4721,10 +4451,6 @@ mod rebuild {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or_default()
     }
 
-    /// (d) Nothing more after delivery: a later boot finds nothing pending,
-    /// a repeated evaluator pass fires nothing, a restart's recovery delivers
-    /// nothing, and a firing re-attempted for the same subscription is
-    /// refused by its receipt.
     async fn nothing_more_for_n0(orch: &Orchestrator, db: &LocalDb, subscription_id: &str) {
         assert_eq!(pass_on(orch, &rebuilt_boot()).await, RebuildPass::default());
         cairn_core_base::storage::recover_fact_log(db, i64::MAX / 2, 0)
@@ -4772,9 +4498,6 @@ mod rebuild {
         .expect("the subscription or its firing")
     }
 
-    /// A rebuild notice reaches every open top-level thread of the project
-    /// passively, as Cairn's own line: never a child thread, never a closed
-    /// one, and it wakes no idle thread.
     #[tokio::test]
     async fn a_rebuild_notice_reaches_open_top_level_threads_passively() {
         let temp = tempfile::tempdir().unwrap();
@@ -4926,8 +4649,6 @@ mod rebuild {
         assert_eq!(count(&db, "SELECT COUNT(*) FROM fact_log_wakes").await, 0);
     }
 
-    /// (a) A boot firing for a top-level thread is one message at wake, framed
-    /// as the project's rebuild notice, when the notice was indexed first.
     #[tokio::test]
     async fn a_boot_firing_beside_an_indexed_notice_is_one_notice_message_at_wake() {
         let temp = tempfile::tempdir().unwrap();
@@ -4959,9 +4680,6 @@ mod rebuild {
         nothing_more_for_n0(&orch, &db, &subscription).await;
     }
 
-    /// (a) The other write order, delivered before the notice is even
-    /// indexed, and (f) a project outside the activity window still gets its
-    /// notice: the firing mints it.
     #[tokio::test]
     async fn a_boot_firing_delivered_before_its_notice_is_indexed_is_still_one_message() {
         let temp = tempfile::tempdir().unwrap();
@@ -4996,9 +4714,6 @@ mod rebuild {
         nothing_more_for_n0(&orch, &db, &subscription).await;
     }
 
-    /// (b) Subscribing to a target the current boot already contains, after
-    /// the thread read the boot's notice passively: one more message, at
-    /// wake, with the notice's framing.
     #[tokio::test]
     async fn a_subscribe_time_firing_after_a_passive_notice_line_is_one_notice_message_at_wake() {
         let temp = tempfile::tempdir().unwrap();
@@ -5035,8 +4750,6 @@ mod rebuild {
         assert!(!subscription.is_empty());
     }
 
-    /// (c) Subscribing to an already-contained target on a boot with no
-    /// project notice: one message at wake, in the firing's own words.
     #[tokio::test]
     async fn a_subscribe_time_firing_with_no_notice_is_one_message_in_its_own_words() {
         let temp = tempfile::tempdir().unwrap();
@@ -5046,8 +4759,6 @@ mod rebuild {
         let messages = told(&db, "n0-run").await;
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert_eq!(messages[0].0, "system");
-        // The firing's own wake holds the no-row sentinel, and nothing reads
-        // it as a row: no event line, no events range.
         let sentinel = db
             .query_opt(
                 "SELECT source, first_row_id, last_row_id FROM fact_log_wakes WHERE recipient_key = 'thread:n0'",
@@ -5073,8 +4784,6 @@ mod rebuild {
         assert_eq!(told(&db, "n0-run").await.len(), 1);
     }
 
-    /// Boot-time firings are paced by the drain: each one's wake comes due a
-    /// spacing after the previous one's.
     #[tokio::test]
     async fn boot_firings_come_due_a_spacing_apart() {
         let temp = tempfile::tempdir().unwrap();
@@ -5109,9 +4818,6 @@ mod rebuild {
         );
     }
 
-    /// The single-fact pin, extended to the rebuild notice and its firings:
-    /// however many threads wait on a rebuild, the boot is one project notice
-    /// row, and each waiting thread gets exactly one message, at wake.
     #[tokio::test]
     async fn a_rebuild_is_one_notice_beside_its_firings_at_any_size() {
         for threads in [1usize, 3, 25] {
@@ -5157,21 +4863,14 @@ mod rebuild {
     }
 }
 
-/// cairn/8350: every way a watched node's lanes stop for good wakes a
-/// checks-settled subscriber once, in words that say how; a finished
-/// subscriber holds no armed one-shot.
 mod settled_endings {
     use super::*;
     use crate::orchestrator::TurnEndCancelReason;
 
-    /// The watched node, `cairn://p/p/1/1/builder`, on issue `i`.
     const WATCHED: &str = "cairn://p/p/1/1/builder/checks";
     const TARGET: &str = "target";
     const WATCHER: &str = "watcher";
 
-    /// A builder node with a branch on issue `i`, and a watcher on another
-    /// issue holding a run, so a delivery to it persists a message rather
-    /// than launching anything.
     async fn fixture() -> Orchestrator {
         let db = migrated_db().await;
         db.execute_script(
@@ -5209,7 +4908,6 @@ mod settled_endings {
         .unwrap();
     }
 
-    /// Point the watched node at a review wave that ended `state`.
     async fn wave_ended(orch: &Orchestrator, state: &str, reason: &str) {
         orch.db
             .local
@@ -5238,7 +4936,6 @@ mod settled_endings {
             .unwrap();
     }
 
-    /// Every settled-checks message the watcher was told.
     async fn told(orch: &Orchestrator) -> Vec<String> {
         orch.db
             .local
@@ -5265,9 +4962,6 @@ mod settled_endings {
             .unwrap()
     }
 
-    /// The node finished its turn and its wave (skipped here, as the live
-    /// self-suspended rows were) long before the merge, so no wave announces
-    /// the retirement. The resolution routes it, once.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_resolution_with_no_wave_in_flight_wakes_the_watcher_once() {
         let orch = fixture().await;
@@ -5302,9 +4996,6 @@ mod settled_endings {
         assert_eq!(armed(&orch).await, 0);
     }
 
-    /// A wave the merge cancels is left to its own release, which routes the
-    /// edge with the cancellation in its words; the resolution edge does not
-    /// fire ahead of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_wave_cancelled_by_the_merge_wakes_the_watcher_once_on_release() {
         let orch = fixture().await;
@@ -5354,9 +5045,6 @@ mod settled_endings {
         assert_eq!(armed(&orch).await, 0);
     }
 
-    /// A subscription a restart stranded (its wave was withdrawn, and the edge
-    /// that would have fired is gone with the old process) is fired by the
-    /// startup sweep. Sweeping again after another restart fires nothing more.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_startup_sweep_fires_a_stranded_watch_once_across_restarts() {
         let orch = fixture().await;
@@ -5386,7 +5074,6 @@ mod settled_endings {
         );
     }
 
-    /// A node that can never settle further answers the subscribe itself.
     #[tokio::test(flavor = "multi_thread")]
     async fn subscribing_to_a_resolved_node_fires_at_once() {
         let orch = fixture().await;
@@ -5407,12 +5094,9 @@ mod settled_endings {
         assert_eq!(armed(&orch).await, 0);
     }
 
-    /// A subscribe whose settlement read fails is refused, and leaves no row
-    /// armed behind the refusal.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_subscribe_leaves_nothing_armed() {
         let orch = fixture().await;
-        // Live, with no repository at its path: the read cannot resolve.
         subscribe_checks_settled_once(&orch, WATCHER, TARGET, "builder", WATCHED, "agent")
             .await
             .unwrap_err();
@@ -5444,10 +5128,6 @@ mod settled_endings {
         .unwrap();
     }
 
-    /// A builder that has handed off reads `complete` between turns for as
-    /// long as its PR is in review, and is resumed on a wake in that state. The
-    /// checks wake it arms on its own node and the settle wake filing a check
-    /// request arms for it both survive its turn ending, and each wakes it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_handed_off_builder_is_woken_by_the_settle_wakes_it_armed() {
         use crate::execution::checks_settlement::{classify, ChecksSnapshot};
@@ -5467,7 +5147,6 @@ mod settled_endings {
         subscribe_settle_wake(&orch, TARGET, REQUEST, NOT_PLACED_SETTLE_WAKE_BY)
             .await
             .unwrap();
-        // Its turn ends with the PR in review.
         orch.db
             .local
             .execute("UPDATE jobs SET status='complete' WHERE id='target'", ())
@@ -5516,10 +5195,6 @@ mod settled_endings {
         assert_eq!(one_shots_of(&orch, TARGET).await, 0, "each fired once");
     }
 
-    /// The facts that end delivery for good end a job's one-shots in the same
-    /// write: its issue resolving, or its execution being fenced. A standing
-    /// subscription stays, and so does the one-shot of a job a thread owns,
-    /// which the router never treats as on a resolved issue.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_job_whose_issue_resolves_or_execution_is_fenced_holds_no_one_shot() {
         const ELSEWHERE: &str = "cairn://p/p/9/1/builder/checks";
@@ -5584,9 +5259,6 @@ mod settled_endings {
         assert_eq!(one_shots_of(&orch, "fenced").await, 0, "a fence ends it");
     }
 
-    /// Settled lanes on a live node say how its wave ended when it did not
-    /// answer for the head: skipped with nothing to run, withdrawn with lanes
-    /// that never got a verdict.
     #[test]
     fn a_wave_that_did_not_answer_says_how_it_ended() {
         use crate::execution::checks_settlement::{classify, ChecksSnapshot};

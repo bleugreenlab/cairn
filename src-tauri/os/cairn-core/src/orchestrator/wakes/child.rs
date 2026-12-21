@@ -1,4 +1,3 @@
-//! Application session establishment supplied to attention recipient lookup.
 pub async fn coordinating_job_for_child_issue(
     db: &cairn_core_base::storage::LocalDb,
     child_issue_uri: &str,
@@ -23,9 +22,6 @@ pub(crate) async fn coordinating_job_for_child(
     .await
 }
 
-/// [`cairn_attention::wakes::gate_owner_for_child_conn`] with the application's
-/// recipient host: who a child issue's gates wait on, without establishing a
-/// session.
 pub(crate) async fn gate_owner_for_child_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     child_issue_id: &str,
@@ -38,10 +34,6 @@ pub(crate) async fn gate_owner_for_child_conn(
     .await
 }
 
-/// [`cairn_attention::wakes::hand_off_child_attention`] with the application's
-/// recipient host: move what `resolved_issue_id`'s nodes still owe their
-/// children to the children's new owners, naming the owners to nudge and the
-/// children whose review to re-evaluate.
 pub(crate) async fn hand_off_child_attention(
     db: &cairn_core_base::storage::LocalDb,
     resolved_issue_id: &str,
@@ -54,10 +46,6 @@ pub(crate) async fn hand_off_child_attention(
     .await
 }
 
-/// The jobs an issue question reaches now, sorted: each recipient the
-/// resolver finds, as its job (a thread as its current session, or
-/// `thread:<id>` when it has none). Tests restate the old watcher list as
-/// this set.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn issue_watchers(
     db: &cairn_core_base::storage::LocalDb,
@@ -86,8 +74,6 @@ pub async fn issue_watchers(
     Ok(jobs)
 }
 
-/// Everyone an issue-sourced fact of `fact_kind` reaches, as the resolver
-/// derives them for an issue push: the set, the levels and the reasons.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn issue_recipients(
     db: &cairn_core_base::storage::LocalDb,

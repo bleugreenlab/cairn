@@ -1,33 +1,3 @@
-//! Posts on the fact log.
-//!
-//! A post and a comment are each minted as one fact log row where their
-//! `posts` or `post_comments` row is written, and minting is all this module
-//! does on the write path. Who a row reaches is the log worker's decision, by
-//! the rules every source shares: the registry names the fields that address
-//! recipients (`post_created.mentions`, `post_commented.postAuthor` and
-//! `.mentions`), a Posts watch is an ordinary `{fact: post_created}`
-//! consumer, and jurisdiction, the actor's own home, one wake per recipient
-//! per row, and coalescing are the index lane's.
-//!
-//! **A row stores addresses, never recipients.** An author is stored as the
-//! home URI its principal names and a mention as the canonical URI the text
-//! wrote; the job each reaches is resolved at delivery
-//! ([`super::addressed`]), so a thread that rotated to a new session receives
-//! on the new one.
-//!
-//! **The wake carries the writing.** The row holds no body. The wake renders
-//! the post or comment from its canonical record ([`render_post_wake`]), and
-//! so does a route reading `post_created.text`, which the lane hydrates from
-//! the same renderer.
-//!
-//! **`addressed` says whether the post named anyone.** It is true when its
-//! `mentions` include a home (a node, task or thread URI, or a qualified
-//! `project/thread`). A project's `/all` address is a citation in a post: a
-//! post never reaches the whole project. An issue URI does not count:
-//! the issue's watchers get their own wake, but such a post named no thread.
-//! Post, diff, chat and file URIs are citations. The test reads the URI's
-//! shape and resolves no job, so delivery still resolves late.
-
 use std::collections::BTreeMap;
 
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
@@ -44,18 +14,13 @@ use crate::resource_support::posts::PostForm;
 use crate::routes::{Mint, RouteFact};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The fact source a new post is minted on.
 pub const POST_CREATED: &str = "post_created";
-/// The fact source a new comment is minted on.
 pub const POST_COMMENTED: &str = "post_commented";
 
-/// A post's canonical URI, which its `post_created` row records as its subject.
 pub(crate) fn post_uri(post_id: i64) -> String {
     format!("cairn://posts/{post_id}")
 }
 
-/// The home a stored principal names, when it has one a wake could reach.
-/// Only an agent has a home to resume; a human or external author has none.
 fn principal_home(principal: &PrincipalRef) -> Option<String> {
     let PrincipalRef::Agent { node, .. } = principal else {
         return None;
@@ -92,8 +57,6 @@ struct PostFact {
     project_key: Option<String>,
 }
 
-/// Mint one post fact and return the canonical URI of its event row, or
-/// `None` when the log already holds it.
 async fn mint_post_fact(
     orch: &Orchestrator,
     fact: PostFact,
@@ -128,11 +91,6 @@ async fn mint_post_fact(
     }))
 }
 
-/// Mint a `post_created` fact for a post whose row is already committed.
-///
-/// Best-effort by contract: the `posts` row is the durable content boundary, so
-/// a mint failure is reported to the caller and never unwrites the post.
-/// `actor_job_id` is the job that wrote it, whose own home the post never wakes.
 pub async fn mint_post_created(
     orch: &Orchestrator,
     post: &Post,
@@ -172,8 +130,6 @@ pub async fn mint_post_created(
     if let Some(author) = principal_home(&post.author) {
         fields.insert("author".into(), Value::String(author));
     }
-    // The author's issue coordinate also covers delegated tasks. Only the
-    // direct parent-thread edge owns the post; do not climb issue ancestry.
     let issue = match principal_home(&post.author)
         .as_deref()
         .and_then(cairn_uri::parse_uri)
@@ -247,8 +203,6 @@ pub async fn mint_post_created(
     .await
 }
 
-/// Mint a `post_commented` fact for a comment whose row is already committed.
-/// Same contract as [`mint_post_created`]. The comment takes its post's scope.
 pub async fn mint_post_commented(
     orch: &Orchestrator,
     post: &Post,
@@ -298,17 +252,6 @@ pub async fn mint_post_commented(
     .await
 }
 
-/// The body a post wake carries: the writing itself, not an errand.
-///
-/// A post is short and a wake exists to be classified, ignorable or not, so
-/// sending a recipient somewhere else to read five words costs it a whole read
-/// to learn nothing. The post, or the comment under its post's title, is
-/// rendered through the same renderer `cairn://posts/{id}` uses, bounded by
-/// [`PostForm::Wake`], with the canonical URI kept as the pointer past the
-/// bound.
-///
-/// `None` when `record_ref` names no post or comment that still exists, so the
-/// caller keeps its reference-only header rather than printing a lie.
 pub(crate) async fn render_post_wake(db: &LocalDb, record_ref: &str) -> Option<String> {
     let (post_id, comment_id) = match cairn_uri::parse_uri(record_ref)? {
         CairnResource::Post { id } => (id, None),

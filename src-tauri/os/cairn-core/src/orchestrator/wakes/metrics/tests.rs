@@ -18,9 +18,6 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
     .build()
 }
 
-/// Project `p` with four threads: `execution` (active, with a run),
-/// `storage` (active, never run), `old` (closed, with a session and a run)
-/// and `idle` (active, never run).
 async fn fixture(name: &str) -> (Orchestrator, Arc<LocalDb>) {
     let local = cairn_core_base::storage::migrated_test_db(name).await;
     local
@@ -116,7 +113,6 @@ async fn count(db: &LocalDb, sql: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// The alert messages stored, as (recipient thread name, wake, content).
 async fn alert_messages(db: &LocalDb) -> Vec<(String, String, String)> {
     db.query_all(
         "SELECT t.name, p.wake, m.content FROM messages m
@@ -132,7 +128,6 @@ async fn alert_messages(db: &LocalDb) -> Vec<(String, String, String)> {
     .unwrap()
 }
 
-/// One scheduled read of `id` at `at` that returns `value`.
 async fn read_once(orch: &Orchestrator, db: &Arc<LocalDb>, at: i64, value: f64, n: Option<i64>) {
     let admission = admit(db, at).await.unwrap();
     assert_eq!(admission.started.len(), 1, "one due read starts at {at}");
@@ -147,11 +142,6 @@ async fn read_once(orch: &Orchestrator, db: &Arc<LocalDb>, at: i64, value: f64, 
         .expect("the attempt was current");
 }
 
-/// The acceptance case's alert, end to end through message storage: two
-/// readings over the threshold fire once to each recipient (waking an active
-/// one, passive to a closed one, stored without a turn for one that never
-/// ran); continuing matches and empty readings say nothing; the first miss
-/// recovers once, passively; and a retried completion repeats nothing.
 #[tokio::test]
 async fn the_alert_fires_once_recovers_once_and_never_repeats() {
     let (orch, db) = fixture("metrics-alert.db").await;
@@ -195,8 +185,6 @@ async fn the_alert_fires_once_recovers_once_and_never_repeats() {
         "no turn or run is started to deliver it"
     );
 
-    // A retried completion of the same attempt (a crash between commit and
-    // nudge, then a second finish) commits nothing and repeats nothing.
     assert!(
         record_attempt(&orch, &db, attempt, Ok((720.0, Some(58))), at + 2_000)
             .await
@@ -205,7 +193,6 @@ async fn the_alert_fires_once_recovers_once_and_never_repeats() {
     );
     assert_eq!(alert_messages(&db).await.len(), 3);
 
-    // Holding, then empty readings and a failure: nothing is sent.
     let mut at = metric(&db, id).await.next_due_at_ms.unwrap();
     for outcome in [
         Ok((900.0, Some(58))),
@@ -303,8 +290,6 @@ async fn admission_holds_its_limits_and_owner_states() {
     assert_eq!(orphan.status, MetricStatus::OwnerUnavailable);
     assert_eq!(orphan.unavailable_since_ms, Some(t0));
 
-    // The start budget is the persisted starts, so a restart (a new
-    // admission over the same rows) does not replenish it.
     db.execute_script(format!(
         "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 24)
          INSERT INTO metric_readings (metric_id, generation, status, at_ms, recorded_at_ms, started_at_ms, completed_at_ms, value)
@@ -314,8 +299,6 @@ async fn admission_holds_its_limits_and_owner_states() {
     .await
     .unwrap();
     let later = t0 + 20_000;
-    // Something must be due for the budget to block it: the third metric,
-    // as if its owner's slot had freed.
     db.execute(
         "UPDATE metrics SET next_due_at_ms = ?1 \
          WHERE owner_thread_id = 't-exec' AND current_attempt_id IS NULL",
@@ -331,7 +314,6 @@ async fn admission_holds_its_limits_and_owner_states() {
         "the window frees when its oldest start (this pass's, at t0) leaves it"
     );
 
-    // Past the lease, the two running attempts are interrupted and free.
     let after = t0 + store::ATTEMPT_LEASE_MS + store::BUDGET_WINDOW_MS + 20_000;
     admit(&db, after).await.unwrap();
     assert_eq!(
@@ -344,9 +326,6 @@ async fn admission_holds_its_limits_and_owner_states() {
     );
 }
 
-/// The scheduler wakes at a held metric's next eligibility, which is exactly
-/// its attempt's lease: that attempt expires then, and a row that still
-/// holds an attempt while due is skipped, never aborting the batch.
 #[tokio::test]
 async fn an_attempt_expires_at_exactly_its_lease_and_a_held_row_never_aborts_admission() {
     let (_orch, db) = fixture("metrics-lease-boundary.db").await;
@@ -355,8 +334,6 @@ async fn an_attempt_expires_at_exactly_its_lease_and_a_held_row_never_aborts_adm
     let first = admit(&db, t0).await.unwrap().started[0].attempt;
     let boundary = t0 + store::ATTEMPT_LEASE_MS;
     assert_eq!(metric(&db, held).await.next_due_at_ms, Some(boundary));
-    // Admission at the lease succeeds, records the attempt interrupted, and
-    // reschedules the metric a cadence after recovery (never at once).
     let again = admit(&db, boundary).await.unwrap();
     assert!(again.started.is_empty());
     let status = db
@@ -369,8 +346,6 @@ async fn an_attempt_expires_at_exactly_its_lease_and_a_held_row_never_aborts_adm
     let next = boundary + CADENCE_MS;
     assert_eq!(recovered.next_due_at_ms, Some(next));
 
-    // A due row still holding an unexpired attempt is skipped; a free one
-    // beside it still starts.
     assert_eq!(admit(&db, next).await.unwrap().started.len(), 1);
     let free = insert(&db, sql_metric("free", "t-exec", None), next).await;
     db.execute(
@@ -458,7 +433,6 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
         "the default recipient is the owner"
     );
 
-    // A transfer hands the rights and the default recipient to the new owner.
     let patch = ItemPatch::Change(Patch {
         owner: Some("cairn://p/p/storage".into()),
         ..Patch::default()
@@ -488,8 +462,6 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     );
     assert_eq!(messages[1].0, "storage");
 
-    // A closed owner is visible on the read and stops pushes; the operator
-    // transfers it back into service.
     db.execute(
         "UPDATE threads SET status = 'closed' WHERE id = 't-storage'",
         (),
@@ -533,8 +505,6 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     )
     .await
     .unwrap();
-    // Two pushes were accepted within this minute; age them out of the
-    // per-metric budget rather than wait for the clock.
     db.execute(
         "UPDATE metric_readings SET recorded_at_ms = recorded_at_ms - 120000",
         (),
@@ -545,7 +515,6 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
         .await
         .unwrap();
 
-    // Retired is terminal: no pushes, the name stays taken.
     patch_metric(
         &orch,
         &request,
@@ -630,9 +599,6 @@ fn alert_count(db: &LocalDb) -> impl std::future::Future<Output = i64> + '_ {
     )
 }
 
-/// A transfer that commits between a write's preflight and its commit:
-/// the former owner's push, patch and retirement are each refused at the
-/// commit, against the row that transaction reads, and change nothing.
 #[tokio::test]
 async fn a_former_owner_cannot_commit_after_a_transfer() {
     let (_orch, db) = fixture("metrics-transfer-race.db").await;
@@ -649,7 +615,6 @@ async fn a_former_owner_cannot_commit_after_a_transfer() {
     let preflight = metric(&db, id).await;
     assert!(former.may_change(&preflight), "the preflight passes");
 
-    // The transfer commits now, after the preflight.
     let transfer = MetricChange {
         owner: Some(("t-storage".into(), "storage".into())),
         ..MetricChange::default()
@@ -685,9 +650,6 @@ async fn a_former_owner_cannot_commit_after_a_transfer() {
     let refused = commit_retire(&db, id, &former, t0 + 3).await.unwrap();
     assert!(refused.unwrap_err().contains("now belongs to storage"));
 
-    // A transfer changes no reading, so it starts no generation: the new
-    // owner's patch, checked before it, still commits (ownership is checked
-    // again inside the commit).
     let owner = Actor::Thread {
         id: "t-storage".into(),
         name: "storage".into(),
@@ -696,8 +658,6 @@ async fn a_former_owner_cannot_commit_after_a_transfer() {
         .await
         .unwrap()
         .unwrap();
-    // A change to what is read does start one, and a patch checked against
-    // the definition before it is refused.
     let recadence = MetricChange {
         cadence_seconds: Some(600),
         ..MetricChange::default()
@@ -722,9 +682,6 @@ async fn a_former_owner_cannot_commit_after_a_transfer() {
     assert_eq!(count(&db, "SELECT COUNT(*) FROM metric_readings").await, 0);
 }
 
-/// The owner closed or deleted while its read was running, with no read of
-/// the metric in between: the result is recorded failed, the alert does not
-/// move and nobody is told.
 #[tokio::test]
 async fn an_owner_lost_mid_read_freezes_the_alert() {
     for (name, lose) in [
@@ -732,9 +689,6 @@ async fn an_owner_lost_mid_read_freezes_the_alert() {
             "metrics-owner-closed.db",
             "UPDATE threads SET status = 'closed' WHERE id = 't-exec'",
         ),
-        // What deleting the owner thread does to this row (its key is ON
-        // DELETE SET NULL; storage::metrics pins that the definition and
-        // history survive the delete itself).
         (
             "metrics-owner-deleted.db",
             "UPDATE metrics SET owner_thread_id = NULL",
@@ -768,8 +722,6 @@ async fn an_owner_lost_mid_read_freezes_the_alert() {
     }
 }
 
-/// One owner's backlog filling the due page cannot keep another owner's due
-/// work from the free slots.
 #[tokio::test]
 async fn one_owners_backlog_does_not_hide_another_owners_due_work() {
     let (orch, db) = fixture("metrics-fair-admission.db").await;
@@ -822,7 +774,6 @@ async fn one_owners_backlog_does_not_hide_another_owners_due_work() {
         "the rest wait for a slot, their due time kept"
     );
 
-    // A finished read frees a slot and makes the owner's backlog eligible.
     let first = admission
         .started
         .iter()
@@ -844,9 +795,6 @@ async fn one_owners_backlog_does_not_hide_another_owners_due_work() {
     );
 }
 
-/// The lifecycle map's evaluator definitions (`docs/execution-lifecycle-map.md`,
-/// "Evaluator definitions") as `(name, sql)`, copied verbatim: that document
-/// is not published to the public mirror, so a test cannot include it.
 fn documented_queue_metrics() -> Vec<(String, String)> {
     const WINDOW: &str = "WITH day AS (
   SELECT unixepoch('now', 'start of day', '-1 day') AS starts_at,
@@ -902,11 +850,6 @@ fn documented_queue_metrics() -> Vec<(String, String)> {
     .collect()
 }
 
-/// Each documented definition is one read-only statement the typed evaluator
-/// accepts. A covered day counts only a displacement whose decision left a
-/// waiter seated, and `n` is the day's covered seconds: summed across
-/// intervals, so a twenty-minute restart keeps the day, while six hours
-/// asleep leaves it under 95 percent and reads `n = 0`, which is not evidence.
 #[tokio::test]
 async fn documented_queue_metrics_read_through_the_typed_evaluator() {
     let (_, db) = fixture("queue-metric-evaluator.db").await;
@@ -945,7 +888,6 @@ async fn documented_queue_metrics_read_through_the_typed_evaluator() {
             reading_from_rows(&rows).unwrap()
         }
     };
-    // Intervals as offsets from the start of the previous UTC day.
     let day = 86_400;
     for (label, intervals, covered) in [
         ("whole day", vec![(-600, day + 60)], 86_400),
@@ -983,8 +925,6 @@ async fn documented_queue_metrics_read_through_the_typed_evaluator() {
     }
 }
 
-/// A metric accepted pending its issue's deployment is not promised a read
-/// now: its reply says when it will be read instead.
 #[test]
 fn a_pending_definition_is_not_promised_a_read_now() {
     let week = 7 * 86_400;

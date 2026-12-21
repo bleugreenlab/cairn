@@ -5,7 +5,6 @@ pub use cairn_core_base::execution_outputs::RetainedNotice;
 use super::routing::{route_wake, route_wake_sync};
 use super::types::*;
 
-/// Compact runtime formatting for terminal-exit messages: `45s`, `2m05s`, `1h03m`.
 fn fmt_runtime(secs: i64) -> String {
     let s = secs.max(0);
     if s < 60 {
@@ -17,17 +16,6 @@ fn fmt_runtime(secs: i64) -> String {
     }
 }
 
-/// The rich resume message an agent sees when a subscribed terminal exits:
-/// slug, exit code (or, for a terminal Cairn settled without a delivered exit,
-/// the recorded reason), runtime, where to read its output, and a short output
-/// tail.
-///
-/// With a retained record the message gives that record's own URI, how long it
-/// is kept, and anything that makes it less than the whole transcript (bytes
-/// compaction dropped, a capture gap). It never claims "full output": a
-/// capture is complete only when its record says so, and even then compaction
-/// may have dropped its head. Without a record (a terminal from before retained
-/// capture) it points at the terminal itself.
 pub(crate) fn format_terminal_exit_message(
     slug: &str,
     terminal_uri: &str,
@@ -80,12 +68,6 @@ fn terminal_exit_event(
     urgency: DeliveryUrgency,
 ) -> WakeEvent {
     WakeEvent {
-        // The match key is the terminal's canonical URI, NOT the bare slug:
-        // slugs are only unique per job (and promotion auto-mints run-1, run-2,
-        // … in every job), so a slug reference would cross-match every job's
-        // same-slug subscriber. The slug stays in the human-readable message.
-        // The detail is the retained record, which stays readable after the
-        // terminal is replaced or released; matching stays on the terminal.
         source: WakeSource::Process {
             reference: terminal_uri.to_string(),
         },
@@ -130,7 +112,6 @@ pub(crate) fn terminal_exit_event_for_test(
     )
 }
 
-/// Route a terminal-exit wake (sync, from the PTY/promoted exit threads).
 #[allow(clippy::too_many_arguments)]
 pub fn route_terminal_exit(
     orch: &Orchestrator,
@@ -157,9 +138,6 @@ pub fn route_terminal_exit(
     )
 }
 
-/// Route a terminal-exit wake from an async context (the immediate-fire path when
-/// subscribing to an already-exited terminal). An exit observed live or at
-/// subscribe time is fresh news, so it wakes its subscriber.
 #[allow(clippy::too_many_arguments)]
 pub async fn route_terminal_exit_async(
     orch: &Orchestrator,
@@ -185,9 +163,6 @@ pub async fn route_terminal_exit_async(
     .await
 }
 
-/// Route a terminal-exit wake at a chosen urgency. Reconciliation delivers an
-/// exit that is already stale passively: recorded where its subscriber reads,
-/// consuming the one-shot, and waking nothing.
 #[allow(clippy::too_many_arguments)]
 pub async fn route_terminal_exit_at(
     orch: &Orchestrator,
@@ -216,9 +191,6 @@ pub async fn route_terminal_exit_at(
     .await
 }
 
-/// The resume message an agent sees when a watched phrase appears in a live
-/// terminal's output: slug, the matched phrase, the canonical URI to read, and a
-/// short one-line excerpt (ANSI-stripped, capped) of the matching line.
 pub(crate) fn format_terminal_output_message(
     slug: &str,
     detail_uri: &str,
@@ -248,9 +220,6 @@ fn terminal_output_event(
         },
         fact_kind: FACT_KIND_TERMINAL_OUTPUT.to_string(),
         detail_uri: Some(detail_uri.to_string()),
-        // Targeted, not broadcast: a phrase match is private to the one job whose
-        // watcher matched. Two jobs (or two phrases) watching the same terminal
-        // must not cross-wake on each other's match.
         delivery: WakeDelivery::Targeted {
             subscriber_job_id: subscriber_job_id.to_string(),
             subscription_id: Some(subscription_id.to_string()),
@@ -265,7 +234,6 @@ fn terminal_output_event(
     }
 }
 
-/// Route a terminal-output phrase wake (sync, from the agent PTY read loop).
 fn route_terminal_output(
     orch: &Orchestrator,
     subscriber_job_id: &str,
@@ -288,8 +256,6 @@ fn route_terminal_output(
     )
 }
 
-/// Route a terminal-output phrase wake from an async context (the immediate-fire
-/// path when the phrase is already in the buffer at subscribe time).
 pub async fn route_terminal_output_async(
     orch: &Orchestrator,
     subscriber_job_id: &str,
@@ -313,19 +279,10 @@ pub async fn route_terminal_output_async(
     .await
 }
 
-/// The trailing `<slug>` of a canonical `.../terminal/<slug>` URI.
 fn terminal_slug_from_uri(uri: &str) -> &str {
     uri.rsplit("/terminal/").next().unwrap_or(uri)
 }
 
-/// Scan one freshly read output chunk against a terminal's live phrase-watcher
-/// registry and route a one-shot `terminal_output` wake for each matched phrase,
-/// dropping the matched watcher. Shared by both terminal readers — the agent-MCP
-/// reader in `mcp::handlers::run` and the interactive reader in the app's
-/// terminal command — so output watching behaves identically regardless of which
-/// path created the terminal. Each watcher carries its own canonical
-/// `terminal_uri`, so routing needs no `CairnResource`. A cheap no-op when no
-/// watchers are registered, which is the common case for every terminal.
 pub fn scan_and_route_terminal_output(
     orch: &Orchestrator,
     watchers: &std::sync::Arc<
@@ -333,8 +290,7 @@ pub fn scan_and_route_terminal_output(
     >,
     data: &str,
 ) {
-    // Collect matches under the lock, then route after releasing it so wake
-    // routing never runs while holding the watcher mutex.
+    // WHY: Wake routing must not run under the terminal watcher mutex.
     let matched = {
         let Ok(mut guard) = watchers.lock() else {
             return;
@@ -355,7 +311,7 @@ pub fn scan_and_route_terminal_output(
                         watcher.phrase.clone(),
                         excerpt,
                     ));
-                    false // drop the matched watcher (one-shot)
+                    false
                 }
                 None => {
                     watcher.carry = scan.carry;

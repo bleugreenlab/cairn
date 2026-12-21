@@ -1,29 +1,3 @@
-//! A dispatched launch that launch admission could not take.
-//!
-//! Advancement claims a ready job and hands it to the runner, whose first step
-//! is [`admit_thread_launch`]: a supply hold or the run queue may take the
-//! launch instead. Admission reads the job's database, and when that read
-//! fails it refuses with nothing written. A refusal there used to be logged and dropped:
-//! the job stayed claimed with no run until a later recompute demoted it to
-//! `pending`, and nothing launched it until some unrelated advancement of its
-//! execution happened along. A background task sat "preparing" for as long as
-//! its parent spawned nothing else.
-//!
-//! [`admit_dispatched_launch`] is the runner's admission seam instead. A
-//! refused launch is recorded here and re-dispatched after a backoff, and a
-//! launch refused through every attempt is failed through
-//! [`mark_job_start_failed`], which records the reason on a run and answers
-//! whoever waits on the job. The record is what the job's node page, its task
-//! page, a refused direct message, and a spawn's answer say it is waiting on.
-//!
-//! The record and timer are in memory. On restart, boot reconciliation recovers
-//! the never-launched job (even if recompute already demoted it to pending),
-//! reprojects its execution and enqueues a durable advance. The new host admits
-//! that launch normally; it does not restore this host's refusal history.
-//! See [`crate::runs::queries::reconcile_stale_runs`].
-//!
-//! [`mark_job_start_failed`]: crate::execution::jobs::mark_job_start_failed
-
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -32,8 +6,6 @@ use crate::orchestrator::Orchestrator;
 
 use super::admit_thread_launch;
 
-/// The pause before each re-dispatch of a refused launch. The budget spans
-/// several minutes before the job is failed.
 const REDRIVE_BACKOFF: [Duration; 6] = [
     Duration::from_secs(5),
     Duration::from_secs(15),
@@ -43,14 +15,9 @@ const REDRIVE_BACKOFF: [Duration; 6] = [
     Duration::from_secs(120),
 ];
 
-/// Said of a launch failure that is Cairn's own and not the job's work, so a
-/// parent can tell it from a task that failed at what it was asked to do.
 const CAIRN_FAULT: &str =
     ". This is a Cairn fault, not the job's work; spawning it again may succeed";
 
-/// Where a refused launch stands: when admission first refused it, how many
-/// attempts it has refused out of how many it gets, the latest refusal, and
-/// when the next attempt is due (`None` while one is under way).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchAdmissionWait {
     pub since_unix: i64,
@@ -67,9 +34,6 @@ fn utc(unix: i64) -> String {
 }
 
 impl LaunchAdmissionWait {
-    /// What every surface says about a job whose launch admission refused. It
-    /// reaches parents, direct messengers and node readers alike, so it says
-    /// "the job" and tells the reader that nothing is asked of them.
     pub fn describe(&self) -> String {
         let next = match self.next_attempt_unix {
             Some(at) => format!("next attempt at {}", utc(at)),
@@ -88,16 +52,11 @@ impl LaunchAdmissionWait {
     }
 }
 
-/// What a recorded refusal leaves for the job.
 enum Redrive {
-    /// Dispatch it again after this pause.
     After(Duration),
-    /// Every attempt was refused; fail it.
     Exhausted(LaunchAdmissionWait),
 }
 
-/// Every launch admission refused that has not yet launched or settled, by
-/// job id.
 pub struct LaunchAdmissionWaits {
     waits: Mutex<HashMap<String, LaunchAdmissionWait>>,
     backoff: Mutex<Vec<Duration>>,
@@ -113,7 +72,6 @@ impl Default for LaunchAdmissionWaits {
 }
 
 impl LaunchAdmissionWaits {
-    /// The job's refused launch, while it is being re-driven.
     pub fn get(&self, job_id: &str) -> Option<LaunchAdmissionWait> {
         self.waits
             .lock()
@@ -122,7 +80,6 @@ impl LaunchAdmissionWaits {
             .cloned()
     }
 
-    /// Forget the job's refused launch: it was admitted, held, or settled.
     pub fn settle(&self, job_id: &str) {
         self.waits
             .lock()
@@ -130,7 +87,6 @@ impl LaunchAdmissionWaits {
             .remove(job_id);
     }
 
-    /// The job's re-dispatch has begun: no attempt is pending on a timer.
     fn begin_attempt(&self, job_id: &str) {
         if let Some(wait) = self
             .waits
@@ -177,12 +133,6 @@ impl LaunchAdmissionWaits {
     }
 }
 
-/// Admit a launch the runner was handed, or arrange for it to be re-driven.
-///
-/// `true` means the runner starts the job now. `false` means it starts
-/// nothing now: a hold took the launch (and owns its wake), or admission
-/// refused it and it is re-dispatched after a pause, or failed with the
-/// refusal once every attempt was refused.
 pub async fn admit_dispatched_launch(orch: &Orchestrator, job_id: &str) -> bool {
     match admit_thread_launch(orch, job_id).await {
         Ok(admitted) => {
@@ -196,10 +146,6 @@ pub async fn admit_dispatched_launch(orch: &Orchestrator, job_id: &str) -> bool 
     }
 }
 
-/// Record that admission refused `job_id`'s launch, then re-dispatch it after
-/// the next pause, or fail it if that was its last attempt. Both happen on a
-/// task of their own, so the dispatch that met the refusal moves on to its
-/// other jobs.
 pub(crate) fn redrive_refused_launch(orch: &Orchestrator, job_id: &str, refusal: &str) {
     let now = orch.services.clock.now();
     let redrive = orch
@@ -233,8 +179,6 @@ pub(crate) fn redrive_refused_launch(orch: &Orchestrator, job_id: &str, refusal:
     }
 }
 
-/// Hand `job_id` to the runner again, unless it launched or settled while it
-/// waited.
 async fn redispatch(orch: &Orchestrator, job_id: &str) {
     orch.launch_admission_waits.begin_attempt(job_id);
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)

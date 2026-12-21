@@ -1,14 +1,3 @@
-//! The one hold for a node that cannot run for want of supply.
-//!
-//! A hold has a [`HoldKind`]: a provider limit that landed mid-turn yields its
-//! head turn and the hold owns that head (`yield`); a cold launch refused
-//! before any session ran holds the pending node (`launch`); a continuation
-//! refused before spawn holds the head it rests on (`resume`). Each row owns its
-//! clock: the declared reset, or a bounded re-check when none is declared. A
-//! change to the credential store releases holds early through the same path
-//! (see [`release_on_supply_change`]). A held node is never failed: it holds no
-//! fleet slot and is not placeable, and its execution stays live.
-
 use cairn_common::ids;
 use cairn_db::turso::{params, Row};
 use cairn_models::supply::CapacityRefusal;
@@ -18,19 +7,11 @@ use crate::execution::jobs::ResumeContext;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
-/// How a hold met its want of supply, and so what releasing it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HoldKind {
-    /// A provider limit landed mid-turn. The yielded head owns the wait, and
-    /// release mints its successor and continues.
     Yield,
-    /// A cold launch was refused before any session ran. The node waits
-    /// pending and unplaceable; release makes it placeable, and its launch
-    /// selects again against supply as it then stands.
     Launch,
-    /// A continuation was refused before spawn. The node rests on `turn_id`;
-    /// release continues it, redelivering what the refusal returned.
     Resume,
 }
 
@@ -52,8 +33,6 @@ impl HoldKind {
         }
     }
 
-    /// Whether this hold was armed by a refused launch rather than a limit a
-    /// running session met.
     pub fn is_supply(self) -> bool {
         matches!(self, Self::Launch | Self::Resume)
     }
@@ -64,11 +43,7 @@ impl HoldKind {
 pub struct ProviderLimitHold {
     pub id: String,
     pub job_id: String,
-    /// The run the hold's refusal or limit is recorded on. `None` only for a
-    /// launch hold whose refusal no run has recorded yet.
     pub run_id: Option<String>,
-    /// The head the hold owns: the yielded turn, or the refused one a resume
-    /// rests on. `None` for a launch hold, which owns no turn.
     pub turn_id: Option<String>,
     pub kind: HoldKind,
     pub backend: String,
@@ -78,52 +53,27 @@ pub struct ProviderLimitHold {
     pub observed_text: Option<String>,
     pub observed_count: i64,
     pub launch_attempts: i64,
-    /// Durable launch failures, in observation order: `{at,cause,retryable}`.
     pub launch_failures_json: String,
     pub state: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub resolved_at: Option<i64>,
-    /// Why automatic resolution is withheld whatever the boundary says.
     pub resume_gate: Option<String>,
-    /// The account whose reset the boundary is, when not this hold's own.
     pub boundary_account_id: Option<String>,
-    /// What a launch or resume hold waits for supply of: a `provider/model`,
-    /// or an allotment as `[sm, md, lg]`.
     pub subject: Option<String>,
     pub resume_json: Option<String>,
 }
 
-/// The limit landed while a tool call had no recorded result. Resuming could run
-/// that call a second time, so only an explicit continue resumes the work.
 pub const RESUME_GATE_TOOL_IN_FLIGHT: &str = "tool_in_flight";
 
-/// The provider reported a limit and no time it resets. A provider whose only
-/// voice is its own output (Antigravity) gives Cairn nothing else to wait on,
-/// so the hold waits for the operator rather than re-asking on a clock: each
-/// re-ask would be a turn spent against the same exhausted quota.
 pub const RESUME_GATE_UNDECLARED_RESET: &str = "undeclared_reset";
 
-/// The provider's CLI is not signed in. Only the operator signs in, in the
-/// CLI itself, so only the operator's continue resumes the work.
 pub const RESUME_GATE_AUTHENTICATION_REQUIRED: &str = "authentication_required";
 
-/// A launch cannot be retried without changing durable session state.
-/// Attempt counts alone never establish that a failure is permanent.
 pub const RESUME_GATE_LAUNCH_FAILED: &str = "launch_failed";
 
-/// How long a hold with no declared reset waits before asking again whether
-/// anything can serve it. A change to the accounts asks sooner.
 pub const SUPPLY_RECHECK_SECS: i64 = 900;
 
-/// The `subject` prefix of a resume hold a provider outage armed
-/// (`runs::queries` cut-turn resume): `outage:<backend>`. Credentials do not
-/// say whether the provider answers, so such a hold is never released by a
-/// change to the accounts and never asks routing. Its timer is a probe: only
-/// the oldest outage hold of a backend is released when due, so one job per
-/// backend tries again each [`SUPPLY_RECHECK_SECS`], and every outage hold of
-/// that backend is released once any turn on it has completed since the hold
-/// was armed ([`release_answered_outage_holds`]).
 pub const OUTAGE_SUBJECT_PREFIX: &str = "outage:";
 
 impl ProviderLimitHold {
@@ -134,7 +84,6 @@ impl ProviderLimitHold {
             return None;
         }
         let Some(last) = failures.last() else {
-            // Count-only gates from older runners have no history timestamp.
             return (self.launch_attempts > 0)
                 .then_some(self.retry_not_before)
                 .flatten();
@@ -145,20 +94,10 @@ impl ProviderLimitHold {
             .flatten()
     }
 
-    /// When this hold next asks whether its work can run, or `None` when it
-    /// never does by itself (resolved, gated on the operator, or held by the
-    /// run queue, which releases it).
-    ///
-    /// A declared reset is jittered by a stable FNV-1a hash, independent of
-    /// process hash seeds and restarts, which spreads jobs released by one
-    /// shared reset; a switch to another account has no shared instant to
-    /// spread, so it is due as declared. With no declared reset the hold
-    /// re-checks [`SUPPLY_RECHECK_SECS`] after it last learned anything.
     pub fn next_due_at(&self) -> Option<i64> {
         if self.state != "active" || self.resume_gate.is_some() || self.is_queue_held() {
             return None;
         }
-        // A switch to another account has no shared instant to spread.
         let due = if self.boundary_source == "account_switch" {
             self.retry_not_before?
         } else if let Some(at) = self.retry_not_before {
@@ -181,7 +120,6 @@ impl ProviderLimitHold {
         self.next_due_at().filter(|due| *due <= now)
     }
 
-    /// Whether a change to the accounts may release this hold now.
     pub fn releasable(&self) -> bool {
         self.state == "active" && self.resume_gate.is_none()
     }
@@ -194,12 +132,10 @@ impl ProviderLimitHold {
             && self.resume_gate.as_deref() == Some(RESUME_GATE_UNDECLARED_RESET)
     }
 
-    /// Whether this hold waits on the run queue rather than on supply.
     pub fn is_queue_held(&self) -> bool {
         self.boundary_source == "queue"
     }
 
-    /// Whether a provider outage armed this hold ([`OUTAGE_SUBJECT_PREFIX`]).
     pub fn is_provider_outage(&self) -> bool {
         self.kind == HoldKind::Resume
             && self
@@ -219,11 +155,7 @@ pub struct ProviderLimitObservation {
     pub retry_not_before: Option<i64>,
     pub boundary_source: String,
     pub observed_text: Option<String>,
-    /// [`RESUME_GATE_TOOL_IN_FLIGHT`] when a tool call had no recorded result.
     pub resume_gate: Option<&'static str>,
-    /// The account whose reset `retry_not_before` is, when it is not this
-    /// hold's own: the earliest any account the policy may select can serve.
-    /// `boundary_source` then still says how this hold's own limit was seen.
     pub boundary_account_id: Option<String>,
     pub now: i64,
 }
@@ -269,11 +201,6 @@ async fn load_conn(
     rows.next().await?.as_ref().map(from_row).transpose()
 }
 
-/// Yield the provider-refused head and record the hold that owns it in one
-/// owning-database transaction. Both land or neither does, so a provider-yielded
-/// head never exists without an active hold to resolve it. A repeated observation
-/// of a head that is already provider-yielded coalesces into its hold; a stale
-/// observation never acquires ownership of a newer operator turn.
 pub async fn yield_and_arm_provider_limit_hold(
     db: &LocalDb,
     observation: ProviderLimitObservation,
@@ -291,8 +218,6 @@ pub async fn yield_and_arm_provider_limit_hold(
     {
         return Err("provider limit boundary and source disagree".into());
     }
-    // The gates a provider's refusal arms; `launch_failed` is only ever
-    // restored onto a hold, never observed.
     if observation.resume_gate.is_some_and(|gate| {
         !matches!(
             gate,
@@ -315,8 +240,6 @@ pub async fn yield_and_arm_provider_limit_hold(
                 o.now,
             )
             .await?;
-            // Whether this observation yielded the turn or an earlier one did, the
-            // head must now be exactly this provider-yielded turn.
             let mut rows = conn.query(
                 "SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id
                  JOIN runs r ON r.id=?3 AND r.job_id=j.id
@@ -328,7 +251,6 @@ pub async fn yield_and_arm_provider_limit_hold(
                 return Err(DbError::internal("provider limit no longer owns the yielded job head".to_string()));
             }
             drop(rows);
-            // Any other active hold owns something this head has replaced.
             conn.execute(
                 "UPDATE provider_limit_holds SET state='superseded', updated_at=?1
                  WHERE job_id=?2 AND state='active'
@@ -342,8 +264,6 @@ pub async fn yield_and_arm_provider_limit_hold(
             let existing = rows.next().await?.map(|row| row.text(0)).transpose()?;
             drop(rows);
             let id = if let Some(id) = existing {
-                // NULL observations do not erase a previously declared boundary,
-                // and no later observation lifts a resume gate.
                 let later = "?1 IS NOT NULL AND (retry_not_before IS NULL OR ?1 > retry_not_before)";
                 conn.execute(
                     &format!("UPDATE provider_limit_holds SET
@@ -376,37 +296,17 @@ pub async fn yield_and_arm_provider_limit_hold(
     }).await.map_err(|error| error.to_string())
 }
 
-/// A launch or a continuation refused for want of supply, as a hold arms it.
 #[derive(Clone, Debug)]
 pub struct SupplyRefusal {
     pub job_id: String,
-    /// [`HoldKind::Launch`] or [`HoldKind::Resume`].
     pub kind: HoldKind,
-    /// The provider the refused launch would have run on, which the hold asks
-    /// again when it comes due. A launch hold asks selection instead.
     pub backend: String,
-    /// The run the launch had created, when it got that far.
     pub run_id: Option<String>,
-    /// The head a resume rests on. Required for a resume.
     pub turn_id: Option<String>,
     pub refusal: CapacityRefusal,
     pub now: i64,
 }
 
-/// Hold a refused launch or continuation until something can serve it.
-///
-/// In one transaction: the job's active hold (any earlier one this refusal
-/// supersedes) records the refusal, its text, and its soonest declared reset,
-/// or the bounded re-check when none is declared. A launch hold also returns
-/// its job to `pending` and clears the stored selection, so the launch that
-/// release allows selects again against supply as it then stands; a model the
-/// job was pinned to stays on `jobs.model`, so the pin is chosen again. A
-/// resume keeps its selection, because its conversation lives on the provider
-/// it already chose.
-///
-/// The refusal's caller still returns its error. Whoever records a failed
-/// start reads the active hold and records the run without failing the job
-/// (see [`settle_supply_held_start`]).
 pub async fn arm_supply_hold(
     db: &LocalDb,
     refused: SupplyRefusal,
@@ -414,8 +314,6 @@ pub async fn arm_supply_hold(
     arm_job_hold(db, refused, None, None).await
 }
 
-/// Supply refuses a prepared continuation only after its exact input and cause
-/// have been captured. Publish that payload with the hold, never in a later write.
 pub async fn arm_supply_resume_hold(
     db: &LocalDb,
     refused: SupplyRefusal,
@@ -491,8 +389,6 @@ async fn arm_job_hold(
             };
             conn.execute("UPDATE provider_limit_holds SET resume_json=COALESCE(?2,resume_json) WHERE id=?1",params![id.as_str(),resume_json.as_deref()]).await?;
             if r.kind == HoldKind::Launch && boundary.is_none() {
-                // SET reads the row as it stood, so `model` is cleared only
-                // where a stored selection chose it rather than a pin.
                 conn.execute(
                     "UPDATE jobs SET
                        model = CASE WHEN selection IS NOT NULL
@@ -518,8 +414,6 @@ async fn arm_job_hold(
     .map_err(|error| error.to_string())
 }
 
-/// Synced hold rows are visible to every runner; only their execution owner
-/// may claim them. Refuse before any state transition, not after launch claim.
 async fn owns_held_job(orch: &Orchestrator, db: &LocalDb, job_id: &str) -> Result<bool, String> {
     let row=db.query_opt("SELECT e.runner_device_id FROM jobs j LEFT JOIN executions e ON e.id=j.execution_id WHERE j.id=?1",(job_id.to_string(),),|row|row.opt_text(0)).await.map_err(|e|e.to_string())?;
     Ok(row.is_some_and(|owner| {
@@ -527,16 +421,8 @@ async fn owns_held_job(orch: &Orchestrator, db: &LocalDb, job_id: &str) -> Resul
     }))
 }
 
-/// What a queue hold records as its reason.
 pub const QUEUED: &str = "Queued";
 
-/// Why the run queue does not seat `job_id`'s work now (`Queued 2`), or
-/// `None` when it does. Every launch of an issue execution's work
-/// asks this, whatever woke it, so no turn starts that the queue would not
-/// seat. Only an issue execution's work is queued: a job outside one (a
-/// thread's own session) is never refused here. A launch carrying the
-/// operator's own message to the agent is never refused either: it runs the
-/// addressed agent without changing its place or park state.
 pub async fn queue_job_refusal(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -562,21 +448,9 @@ pub async fn queue_job_refusal(
         return Ok(None);
     }
     let state = crate::execution::queue::read_for_launch(orch, &execution, job_id).await?;
-    // An execution the list does not hold (superseded, resolved, another
-    // runner's) is not the queue's to refuse: the ownership and supersession
-    // fences later in the same launch answer it.
     Ok(state.held_label(&execution))
 }
 
-/// Hold `job_id` while the run queue gives its execution no seat. A queue hold
-/// has no clock: the queue releases it ([`resume_queue_held`]) when it seats
-/// the execution. A job has one active
-/// hold, so arming again returns or refreshes the one there is.
-///
-/// A launch hold returns the job to `pending`. A resume rests on the job's
-/// head and carries `resume_json`, the exact continuation it owes. A yield is
-/// a displacement's intent: it records the running head and its run without
-/// yielding it, and the tool boundary that parks the turn reads this hold.
 pub async fn arm_queue_hold(
     db: &LocalDb,
     job_id: &str,
@@ -623,7 +497,6 @@ pub async fn arm_queue_hold(
     .await
 }
 
-/// [`arm_queue_hold`]'s yield: the running head's displacement intent.
 async fn arm_queue_yield(
     db: &LocalDb,
     job_id: &str,
@@ -686,11 +559,6 @@ async fn arm_queue_yield(
     .map_err(|error| error.to_string())
 }
 
-/// Release every queue hold of `execution_id`'s jobs, now that the queue
-/// admits it. Each goes through its own exactly-once claim, so a repeated
-/// settle releases nothing twice. A yield whose turn is still in its
-/// displacement handoff is left alone: the tool boundary parks it and settles
-/// again.
 pub async fn resume_queue_held(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
@@ -743,7 +611,6 @@ pub async fn resume_queue_held(orch: &Orchestrator, execution_id: &str) -> Resul
     Ok(())
 }
 
-/// [`COLUMNS`] qualified by `table`, for a select that joins.
 fn qualified_columns(table: &str) -> String {
     COLUMNS
         .split(", ")
@@ -752,8 +619,6 @@ fn qualified_columns(table: &str) -> String {
         .join(", ")
 }
 
-/// Whether a queue yield's turn is still in its displacement handoff: still
-/// running, or yielded while its process still serves it.
 async fn queue_yield_in_handoff(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -783,10 +648,6 @@ async fn queue_yield_in_handoff(
     }))
 }
 
-/// The host's cold-launch seam, shared by DAG dispatch and owner pickup:
-/// whether `job_id` launches now. `false` means a hold owns the launch: a
-/// supply hold already did, or the run queue gives its execution no seat and
-/// a queue hold now does.
 pub async fn admit_thread_launch(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -808,9 +669,6 @@ pub async fn admit_thread_launch(orch: &Orchestrator, job_id: &str) -> Result<bo
     Ok(true)
 }
 
-/// The periodic and boot backstop for holds: retire every hold that no longer
-/// owns its node, and recover a claimed continuation a process ended before
-/// driving.
 pub async fn recover_held_work(orch: &Orchestrator, now: i64) -> Result<(), String> {
     for db in orch.db.all_dbs().await {
         recover_undriven_resumes(orch, &db, now).await?;
@@ -820,9 +678,6 @@ pub async fn recover_held_work(orch: &Orchestrator, now: i64) -> Result<(), Stri
     Ok(())
 }
 
-/// Release every provider-outage hold whose backend has answered since the
-/// hold was armed: a turn on a session of that backend completed, or yielded
-/// for anything but a provider limit. Returns how many were released.
 pub async fn release_answered_outage_holds(orch: &Orchestrator, now: i64) -> usize {
     let db = orch.db.local.clone();
     let holds = match load_active_provider_limit_holds(&db).await {
@@ -862,8 +717,6 @@ pub async fn release_answered_outage_holds(orch: &Orchestrator, now: i64) -> usi
     released
 }
 
-/// Whether an older active outage hold of the same backend exists: that one
-/// is the backend's probe, and this one waits for it.
 async fn older_outage_hold(db: &LocalDb, hold: &ProviderLimitHold) -> Result<bool, String> {
     db.query_opt_i64(
         "SELECT 1 FROM provider_limit_holds
@@ -878,12 +731,6 @@ async fn older_outage_hold(db: &LocalDb, hold: &ProviderLimitHold) -> Result<boo
     .map_err(|error| error.to_string())
 }
 
-/// Ask every supply hold not gated on the operator whether the accounts as
-/// they now stand can serve its work, oldest first, and release those they
-/// can. A hold that still cannot run re-arms and stays held; one whose work
-/// the run queue gives no seat becomes a queue hold. Queue
-/// holds are the queue's to release and are not asked. No jitter: a supply
-/// change has no shared instant to spread. Returns how many were released.
 pub async fn release_holds_on_supply_change(orch: &Orchestrator, now: i64) -> usize {
     let mut held = Vec::new();
     for db in orch.db.all_dbs().await {
@@ -918,15 +765,11 @@ const FINISHED_QUEUE_WAIT_HOLD: &str = "state='active' AND kind='resume' AND bou
          WHERE wt.id=aw.successor_turn_id AND wj.id=provider_limit_holds.job_id
            AND (wt.state='pending' OR (wt.state='cancelled' AND wt.end_reason='launch_refused'))))))";
 
-/// A process can end after claiming a hold but before reserving a successor.
-/// The ordinary gate pass recovers that durable obligation, not a separate timer.
 async fn recover_undriven_resumes(
     orch: &Orchestrator,
     db: &LocalDb,
     now: i64,
 ) -> Result<(), String> {
-    // Older runners could count successful/no-op wait resolutions as failed
-    // launches. Retire those obsolete holds without asking for operator state.
     let finished = db
         .query_opt_i64(
             format!("SELECT 1 FROM provider_limit_holds WHERE {FINISHED_QUEUE_WAIT_HOLD} LIMIT 1"),
@@ -993,9 +836,6 @@ async fn recover_undriven_resumes(
                     {
                         return Ok(());
                     }
-                    // Prepared launches live in the runner's own database even
-                    // when the job lives on a team replica. Their admission
-                    // worker already owns recovery, so leave them untouched.
                     let queued = task_orch
                         .db
                         .local
@@ -1030,8 +870,6 @@ async fn recover_undriven_resumes(
     Ok(())
 }
 
-/// The job's launch or resume hold, while it still owns the job (see
-/// `cairn_db::supply_hold_owns_job_sql!`).
 pub async fn active_supply_hold(
     db: &LocalDb,
     job_id: &str,
@@ -1068,20 +906,8 @@ pub async fn active_supply_hold_conn(
     rows.next().await?.as_ref().map(from_row).transpose()
 }
 
-/// Exit reason of a run whose launch was held for want of supply. Not a
-/// verdict on the work: the job projection never reads it as failed.
 pub const SUPPLY_HELD_EXIT_REASON: &str = "supply_held";
 
-/// Record a refused start on a job the refusal held, in place of failing it.
-/// Returns `false`, changing nothing, when the job holds no supply hold.
-///
-/// Every seam that would fail a start calls this first, so a held job is never
-/// failed whichever path tried to launch it. The latest run (one is inserted
-/// when the refusal came before any) ends `crashed` with
-/// [`SUPPLY_HELD_EXIT_REASON`] and keeps the refusal's text; a turn the launch
-/// had prepared and nothing received is cancelled as `launch_refused`, which the
-/// projection reads as an audit row, not work. The job then re-derives:
-/// `pending` for a launch hold, its resting status for a resume.
 pub async fn settle_supply_held_start(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1117,24 +943,12 @@ pub async fn settle_supply_held_start(
     Ok(true)
 }
 
-/// The exact run and turn a refused launch prepared, when its caller knows
-/// them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RefusedLaunch<'a> {
     pub run_id: &'a str,
     pub turn_id: &'a str,
 }
 
-/// [`settle_supply_held_start`]'s record, inside the caller's own write, and
-/// returns the run's id. The caller recomputes the job once the write commits.
-///
-/// With the exact `launch`, its run ends `crashed` with
-/// [`SUPPLY_HELD_EXIT_REASON`] only while no other pending or running turn
-/// owns it, and its turn is cancelled as `launch_refused` only while that turn
-/// is still undelivered on that run: a replacement's newer run or a reattached
-/// turn is left alone. Without it (a refusal before preparation), the job's
-/// latest run takes the record (one is inserted when none exists) and its head
-/// turn is the one cancelled. Hold `hold_id` records the run.
 pub(crate) async fn record_supply_held_start_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job: &str,
@@ -1244,9 +1058,6 @@ pub(crate) async fn record_supply_held_start_conn(
     Ok(run_id)
 }
 
-/// An active `provider_limit_holds` row that no longer owns what it was armed
-/// for. The supersession's read probe and its write both use this one
-/// predicate, so they cannot disagree about what is orphaned.
 const ORPHANED_HOLD: &str = "state='active' AND (
            EXISTS (SELECT 1 FROM jobs j
              LEFT JOIN executions e ON e.id=j.execution_id
@@ -1267,18 +1078,6 @@ const ORPHANED_HOLD: &str = "state='active' AND (
               SELECT 1 FROM jobs j WHERE j.id=provider_limit_holds.job_id
                 AND j.current_turn_id=provider_limit_holds.turn_id AND j.status<>'cancelled')))";
 
-/// Retire every active hold that no longer owns what it was armed for. A yield
-/// hold owns its provider-yielded head, and once an operator continues past it
-/// there is nothing left to resolve. A launch hold owns a pending job, which an
-/// operator's start, a cancel, or a resolution moves on. A resume hold owns the
-/// head it rests on, which a later continue replaces. A timed hold would learn
-/// this when it came due, but a gated hold never comes due.
-///
-/// Every gate pass and scheduler tick asks this of every database, and the
-/// answer is almost always none, so it is asked on the read path first and the
-/// writer is taken only when something is orphaned. The update re-evaluates
-/// the predicate under the write; a hold orphaned after the probe is retired
-/// by the next pass.
 pub async fn supersede_orphaned_provider_limit_holds(
     db: &LocalDb,
     now: i64,
@@ -1296,8 +1095,6 @@ pub async fn supersede_orphaned_provider_limit_holds(
     retire_holds_where(db, "superseded", ORPHANED_HOLD, now).await
 }
 
-/// Move every hold matching `predicate` to `state`, and refresh the run-queue
-/// activity of each job that held one, in one transaction. Returns how many.
 async fn retire_holds_where(
     db: &LocalDb,
     state: &'static str,
@@ -1341,8 +1138,6 @@ pub async fn load_active_provider_limit_holds(
     .map_err(|error| error.to_string())
 }
 
-/// `job_id`'s active hold on its provider, if it has one. A queue hold is the
-/// run queue's seat, not the provider's, and is not one.
 pub async fn active_provider_hold(
     db: &LocalDb,
     job_id: &str,
@@ -1381,8 +1176,6 @@ pub async fn cancel_provider_limit_holds_for_job(db: &LocalDb, job_id: &str) -> 
     .map_err(|error| error.to_string())
 }
 
-/// [`cancel_provider_limit_holds_for_job`] for every job in `job_ids_json` (a
-/// JSON array), inside the caller's transaction.
 pub(crate) async fn cancel_provider_limit_holds_for_jobs_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_ids_json: &str,
@@ -1445,8 +1238,6 @@ async fn set_state_conn(
     Ok(())
 }
 
-/// Whether `job_id` can take no more work: cancelled, on a resolved issue, or
-/// owned by a thread that is no longer active.
 async fn job_ineligible_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1471,8 +1262,6 @@ async fn job_ineligible_conn(
         || row.opt_text(3)?.is_some_and(|status| status != "active"))
 }
 
-/// Store `hold`'s standing on its job: the caller just wrote it active and
-/// read it back, so its columns are the ones this write left.
 async fn store_active_standing(
     conn: &cairn_core_base::storage::TrackedConnection,
     hold: &ProviderLimitHold,
@@ -1487,7 +1276,6 @@ async fn store_active_standing(
     Ok(())
 }
 
-/// Store that `job_id` has no active hold: the caller just retired its one.
 async fn store_no_hold(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1497,8 +1285,6 @@ async fn store_no_hold(
     Ok(())
 }
 
-/// Store the standing a hold `UPDATE ... RETURNING job_id, boundary_source,
-/// retry_not_before, resume_gate` left active, for each row it returned.
 async fn store_returned_standing(
     conn: &cairn_core_base::storage::TrackedConnection,
     mut rows: cairn_core_base::storage::TrackedRows,
@@ -1525,8 +1311,6 @@ async fn store_returned_standing(
     Ok(())
 }
 
-/// Atomically consume a yield hold and publish its sole pending successor.
-/// `forced` skips the clock: supply changed, so the hold is asked now.
 async fn claim(
     db: &LocalDb,
     id: &str,
@@ -1557,8 +1341,6 @@ async fn claim(
                 set_state_conn(conn, &id, "cancelled", now).await?;
                 return Ok(None);
             }
-            // Recheck inside the transaction as well as at the outer admission
-            // edge: execution replacement can race the scheduler.
             if crate::execution::canonical::fence_for_job_conn(conn, &hold.job_id).await?.is_superseded() {
                 set_state_conn(conn, &id, "superseded", now).await?;
                 return Ok(None);
@@ -1588,7 +1370,6 @@ async fn claim(
                 params![now, id],
             ).await?;
             store_no_hold(conn, &hold.job_id).await?;
-            // The pending successor this claim minted heads the job.
             let _ = cairn_db::stored_status::jobs::set_head_turn(
                 conn,
                 &hold.job_id,
@@ -1601,10 +1382,6 @@ async fn claim(
     }).await.map_err(|error| error.to_string())
 }
 
-/// Consume a launch or resume hold whose node still waits where it was held:
-/// a launch hold's job still pending, a resume hold's head still the turn it
-/// rests on. A node something else has moved on is superseded instead, and a
-/// node that can take no more work is cancelled.
 async fn claim_supply_hold(
     db: &LocalDb,
     hold: &ProviderLimitHold,
@@ -1652,8 +1429,6 @@ async fn claim_supply_hold(
     .map_err(|error| error.to_string())
 }
 
-/// Restore only an undriven successor still owned by this claim. Never rewind
-/// an operator's newer head or a successor that actually began doing work.
 async fn restore_after_launch_failure(
     db: &LocalDb,
     hold: &ProviderLimitHold,
@@ -1681,8 +1456,6 @@ async fn restore_after_launch_failure(
             ).await?;
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
             if changed == 0 { return Ok(false) }
-            // Detach the unserved launch from the successor chain so an explicit
-            // Continue can still create a successor from the restored head.
             let restored = conn.execute(
                 "UPDATE jobs SET current_turn_id=?1, updated_at=?2 WHERE id=?3 AND current_turn_id=?4",
                 params![turn_id.as_str(), now, hold.job_id.as_str(), successor.as_str()],
@@ -1694,7 +1467,6 @@ async fn restore_after_launch_failure(
                     let _ = stored::current_turn_moved(conn, &hold.job_id, Some(&turn_id)).await?;
                 }
             }
-            // The head is again the provider-yielded turn checked above.
             let _ = cairn_db::stored_status::jobs::set_head_turn(
                 conn,
                 &hold.job_id,
@@ -1708,10 +1480,6 @@ async fn restore_after_launch_failure(
     }).await.map_err(|error| error.to_string())
 }
 
-/// Record the actual launch error in the same transaction that restores its
-/// owner. Unknown errors remain retryable: repetition is not evidence that a
-/// transient condition needs an operator. Only durable terminal session state
-/// establishes that another automatic launch cannot succeed.
 async fn restore_failed_hold_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     hold_id: &str,
@@ -1772,9 +1540,6 @@ async fn restore_failed_hold_conn(
     store_returned_standing(conn, rows).await
 }
 
-/// Restore a refused resume while its caller still holds the job launch lock.
-/// Only the claimed head or its undriven direct successor may be restored;
-/// an addressed continuation or a turn that reached a process is authoritative.
 pub(crate) async fn restore_resume_hold_after_launch_failure(
     _orch: &Orchestrator,
     db: &LocalDb,
@@ -1793,8 +1558,6 @@ pub(crate) async fn restore_resume_hold_after_launch_failure(
     .map_err(|error| error.to_string())
 }
 
-/// Restore a refused resume claim. Each write below stores the job fact it
-/// changes, beside it.
 async fn restore_resume_claim_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     hold_id: &str,
@@ -1823,8 +1586,6 @@ async fn restore_resume_claim_inner(
     {
         return Ok(false);
     }
-    // A subsequent supply refusal owns the retry. Carry the serialized input
-    // into that hold rather than creating two owners of the same continuation.
     let mut active = conn
         .query(
             "SELECT id FROM provider_limit_holds WHERE job_id=?1 AND state='active' AND id<>?2",
@@ -1911,9 +1672,6 @@ async fn restore_resume_claim_inner(
                 return Ok(false);
             }
             if wait_state == "resolved" {
-                // Queued cold admission can fail after the wait resolver has
-                // finished. Only its still-undriven successor justifies replay;
-                // a completed successor or a resolved collision owes no launch.
                 if successor.as_deref() != Some(current.as_str())
                     || !(state == "pending"
                         || (state == "cancelled"
@@ -1923,7 +1681,6 @@ async fn restore_resume_claim_inner(
                 }
                 let revived = conn.execute("UPDATE agent_waits SET state='resolving',resolved_at=NULL WHERE id=?1 AND state='resolved'", params![wait_id]).await?;
                 if revived > 0 {
-                    // Resolved counted nothing; resolving counts.
                     let _ =
                         cairn_db::stored_status::jobs::add_open_cairn_waits(conn, &hold.job_id, 1)
                             .await?;
@@ -1955,8 +1712,6 @@ async fn restore_resume_claim_inner(
             params![current.as_str(),now],
         ).await?;
         if let Some(wait_id) = durable_wait {
-            // The wait owns its one successor durably. Re-drive that same turn
-            // and keep its result-delivery stamp; no tool result is appended twice.
             let changed = conn
                 .execute(
                     "UPDATE turns SET state='pending',end_reason=NULL,ended_at=NULL,updated_at=?2
@@ -1974,7 +1729,6 @@ async fn restore_resume_claim_inner(
                 cairn_db::stored_status::notifications::FailureOwner::Operator,
             )
             .await?;
-            // The head is this successor, pending again.
             let _ = cairn_db::stored_status::jobs::set_head_turn(
                 conn,
                 &hold.job_id,
@@ -2002,8 +1756,6 @@ async fn restore_resume_claim_inner(
                     let _ = stored::current_turn_moved(conn, &hold.job_id, Some(original)).await?;
                 }
             }
-            // The head is the original again, a terminal turn (it had a
-            // pending successor).
             let _ = cairn_db::stored_status::jobs::set_head_turn(
                 conn,
                 &hold.job_id,
@@ -2023,11 +1775,6 @@ async fn restore_resume_claim_inner(
     Ok(true)
 }
 
-/// Cold admission can fail after the resolver returned: queued launches belong
-/// to the admission worker, not the original call stack. Recover its pending
-/// provider successor before generic failure projection can settle the DAG.
-/// Durable-only: the caller holds the job launch lock across this call, then
-/// publishes and recomputes after releasing it.
 pub(crate) async fn restore_provider_hold_after_admission_failure(
     db: &LocalDb,
     successor: &str,
@@ -2060,9 +1807,7 @@ pub(crate) async fn restore_provider_hold_after_admission_failure(
     }).await.map_err(|error| error.to_string())?;
     let Some(hold) = hold else { return Ok(false) };
     if hold.kind == HoldKind::Resume {
-        // The caller holds the job launch lock, so no successor can launch
-        // between this fence and the restore. Restore only while this exact
-        // successor is still the job's head; an operator's newer head wins.
+        // WHY: The caller's launch lock prevents a successor from launching during restore.
         let (hold_id, job_id, successor) =
             (hold.id.clone(), hold.job_id.clone(), successor.to_owned());
         let error = error.to_owned();
@@ -2089,13 +1834,9 @@ pub(crate) async fn restore_provider_hold_after_admission_failure(
         return Ok(true);
     }
     restore_after_launch_failure(db, &hold, successor, now, error).await?;
-    // A newer head is authoritative too: this stale launch must not fail it.
     Ok(true)
 }
 
-/// Record that a hold came due and its work still cannot run: its new boundary
-/// (the soonest reset now declared, or none), and that it learned this now, so
-/// a hold with no boundary re-checks a full interval later.
 async fn rearm(
     db: &LocalDb,
     hold: &ProviderLimitHold,
@@ -2117,8 +1858,6 @@ async fn rearm(
         let account = account.clone();
         let reason = reason.clone();
         Box::pin(async move {
-            // A queue hold the queue released but supply cannot serve becomes
-            // a supply hold, so its own clock asks again.
             let source = if !supply && !queue_held {
                 None
             } else if at.is_some() {
@@ -2224,16 +1963,6 @@ pub(crate) async fn agy_successor_source_refused(
     Ok(hold.is_some_and(|hold| agy_source_refused(orch, &hold, project_id, model, source, now)))
 }
 
-/// Whether a hold's work has something to run on now. A boundary is a reading
-/// taken when the hold was armed; by the time it comes due, supply may have
-/// moved either way. Launching anyway would only spend a launch on a refusal,
-/// so a hold whose launch would be refused re-arms to the soonest reset now
-/// declared, or to the bounded re-check, and launches nothing.
-///
-/// A launch hold asks selection, because its launch selects again. A yield or
-/// resume hold asks launch routing itself, because its session keeps the
-/// provider it chose, so a healthy pin or an allowed API-key fallback launches
-/// exactly as a continue would.
 async fn hold_can_launch(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2437,17 +2166,11 @@ async fn provider_left_empty(
     )
 }
 
-/// What asked a hold whether its work can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trigger {
-    /// Its clock came due: the declared reset, or the bounded re-check.
     Timer,
-    /// The accounts changed: one added or signed in, a block cleared, a usage
-    /// reading, a credit top-up.
     SupplyChanged,
-    /// The run queue admitted the hold's execution.
     Queue,
-    /// A provider-outage hold's backend answered another turn.
     ProviderAnswered,
 }
 
@@ -2463,9 +2186,6 @@ impl Trigger {
     }
 }
 
-/// Resolve a hold whose clock has come due, through owned-wait admission, never
-/// through an attention push or the model-capacity retry path (both would mint
-/// a competing successor).
 pub async fn resolve_provider_limit_hold(
     orch: &Orchestrator,
     hold: &ProviderLimitHold,
@@ -2474,9 +2194,6 @@ pub async fn resolve_provider_limit_hold(
     resolve(orch, hold, now, Trigger::Timer).await
 }
 
-/// Ask a hold, whatever its clock says, whether the accounts as they now stand
-/// can serve its work, and release it through the same path a reset does when
-/// they can. A hold gated on the operator is never released this way.
 pub async fn release_on_supply_change(
     orch: &Orchestrator,
     hold: &ProviderLimitHold,
@@ -2485,10 +2202,6 @@ pub async fn release_on_supply_change(
     resolve(orch, hold, now, Trigger::SupplyChanged).await
 }
 
-/// Decide one hold, returning whether it was released. Supply is asked first,
-/// then the run queue: work supply can serve again but the queue gives no seat
-/// becomes a queue hold, keeping its kind, head and payload, and the queue
-/// releases it when it seats the execution.
 async fn resolve(
     orch: &Orchestrator,
     hold: &ProviderLimitHold,
@@ -2528,8 +2241,6 @@ async fn resolve(
         return Ok(false);
     }
     if hold.is_provider_outage() {
-        // Routing cannot say whether the provider answers. The timer's probe
-        // is the backend's oldest hold; the rest wait a full interval more.
         if trigger == Trigger::Timer && older_outage_hold(&db, hold).await? {
             rearm(&db, hold, None, None, None, now).await?;
             return Ok(false);
@@ -2549,9 +2260,6 @@ async fn resolve(
     }
 }
 
-/// Turn a hold whose supply returned into a queue hold, keeping its kind, its
-/// head and its payload. A hold that already says exactly this is left
-/// untouched, so a refusal repeated pass after pass writes nothing.
 async fn hold_on_queue(
     db: &LocalDb,
     hold: &ProviderLimitHold,
@@ -2647,11 +2355,6 @@ async fn resolve_yield(
     Ok(true)
 }
 
-/// Release a launch or resume hold. A launch hold's node becomes placeable
-/// and is handed to advancement, so it launches the way any ready node does:
-/// through admission and the fleet cap, never straight from this wake, so a
-/// burst of releases queues rather than stampedes. A resume continues the node
-/// as an operator's Continue would, redelivering what its refusal returned.
 async fn resolve_supply_hold(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2737,9 +2440,6 @@ async fn resolve_supply_hold(
                 .map(|_| ())
             };
             if let Err(error) = resumed {
-                // Decoding or wait lookup may fail before continuation's in-lock
-                // failure guard runs. This fallback restores only an unchanged
-                // head; it cannot rewind a concurrent addressed continuation.
                 let id = hold.id.clone();
                 let failure = error.clone();
                 db.write(move |conn| {
@@ -2883,9 +2583,6 @@ mod tests {
         assert_eq!(hold.due_at(i64::MAX), None);
     }
 
-    /// cairn/5378's timer half: a hold that declares no reset is not left
-    /// waiting forever on an event that may never come. It asks again a
-    /// bounded interval after it last learned anything.
     #[test]
     fn a_hold_with_no_reset_rechecks_on_a_bounded_clock() {
         for kind in [HoldKind::Yield, HoldKind::Launch, HoldKind::Resume] {
@@ -2930,10 +2627,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Every hold writer the queue's activity reads through, entered and left
-    /// on a running job whose turn is not running, so the hold alone decides:
-    /// a timed hold is active, a queue hold wanting, an untimed one dormant.
-    /// No refresh of the test's own follows a write.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hold_writers_store_the_activity_they_leave() {
         use crate::execution::queue::tests::{
@@ -2946,8 +2639,6 @@ mod tests {
         seed_turn_job(&db, 1, "running", "running").await;
         assert_activity(&db, "e1", "active", "seeding").await;
         admit(&orch, "j1").await;
-        // Every hold that still owes the job machine work keeps its seat
-        // against a claim on a full line.
         let spares = |step: &'static str| assert_a_claim_spares(&orch, "e1", step);
 
         let armed = yield_and_arm_provider_limit_hold(
@@ -2992,8 +2683,6 @@ mod tests {
         rearm(&db, &loaded(&db, &armed.id).await, None, None, None, NOW)
             .await
             .unwrap();
-        // The row's own standing is an untimed hold; the hold row itself is
-        // what keeps the recheck in the working group.
         assert_job_facts(&db, "e1", "rearm with no reset").await;
         spares("with an ungated recheck armed").await;
         let queue_activity = db
@@ -3156,10 +2845,6 @@ mod tests {
         .unwrap());
     }
 
-    /// Every gate a provider's refusal arms holds on the operator: a lapsed
-    /// sign-in, a usage limit that printed no reset, a limit that landed with a
-    /// tool call unanswered. Each arms, is never due, and leaves the entry
-    /// waiting on a provider decision rather than working.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_operator_gated_refusal_arms_and_waits_for_the_operator() {
         use crate::execution::queue::tests::{seed_project, seed_turn_job};
@@ -3212,10 +2897,6 @@ mod tests {
         }
     }
 
-    /// The fourth gate, `launch_failed`, is never observed: only a resume
-    /// restored onto a terminal session carries it. The ungated supply hold
-    /// it replaces is machine work; once gated, the entry waits on the
-    /// operator like every other gate.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_launch_failed_gate_turns_a_working_hold_into_a_wait_on_the_operator() {
         use crate::execution::queue::tests::{seed_project, seed_turn_job};
@@ -3277,8 +2958,6 @@ mod tests {
         );
     }
 
-    /// Job `a` running on a stored selection that chose `claude/opus`; job `b`
-    /// pinned to `claude/opus`; job `r` resting on its head turn `head`.
     async fn seeded(name: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(
@@ -3606,7 +3285,6 @@ mod tests {
                 ("resolved".into(), 0, "[]".into()),
                 "{wait_state} {successor:?}"
             );
-            // Repair an obsolete attempt-count gate without operator-written state.
             db.execute("UPDATE provider_limit_holds SET state='active',resume_gate='launch_failed',launch_attempts=3 WHERE id=?1", params![held.id.as_str()]).await.unwrap();
             recover_undriven_resumes(&orch, &db, NOW).await.unwrap();
             assert_eq!(
@@ -3771,7 +3449,6 @@ mod tests {
             "a pending launch and a resting head both still own their holds"
         );
 
-        // An operator starts the held job, and continues past the head.
         db.execute_script(
             "UPDATE jobs SET status='running' WHERE id='a';
              INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)

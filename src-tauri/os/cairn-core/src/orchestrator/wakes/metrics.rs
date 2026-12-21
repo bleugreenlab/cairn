@@ -1,21 +1,3 @@
-//! Project metrics (cairn/8648, tenet 1509): named, owned numbers a project
-//! reads on a schedule or is told, kept over time in one project collection,
-//! each with an optional alert rule. `docs/metrics.md` is the design;
-//! cairn-db `storage::metrics` holds the rows, statements and the alert state
-//! machine this module drives.
-//!
-//! An SQL metric is the scheduled measurement made to recur: the recipe
-//! scheduler admits it, and a bounded task runs its query as the owner
-//! thread's own `cairn://db?sql=` read (the same read-only policy, 60 s cut
-//! and requester name), with no turn started. Admission spends the start
-//! budget by inserting the attempt `running`, in the exclusive writer, so a
-//! restart neither replenishes the budget nor loses the attempt: one that
-//! outlives its lease is recorded interrupted and the metric runs a cadence
-//! later. A finished attempt, its alert state and every alert message commit
-//! in one transaction, each message keyed by metric, reading, transition and
-//! recipient, so a crash before the nudge loses nothing and a retry repeats
-//! nothing; the drain finds the committed push.
-
 pub mod payload;
 
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -38,33 +20,23 @@ use crate::resource_support::sql_values::TypedRows;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 pub use payload::{AlertSpec, Definition, ItemPatch, SourceSpec};
 
-/// The outer bound on one evaluation, past the read's own 60 s cut: a read
-/// that somehow outlives both is failed here rather than holding its lease.
 const EVALUATION_CEILING: std::time::Duration = std::time::Duration::from_secs(75);
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// `cairn://p/<project>/metrics/<name>`.
 pub fn metric_uri(project_key: &str, name: &str) -> String {
     cairn_uri::build_project_metric_uri(project_key, name)
 }
 
-/// The scheduler's wake for metrics: a definition change, a finished
-/// evaluation or a freed budget. A permit is kept when nobody waits, so a
-/// change made while the scheduler runs is seen on its next sleep.
 pub fn scheduler_wake() -> &'static Notify {
     static WAKE: OnceLock<Notify> = OnceLock::new();
     WAKE.get_or_init(Notify::new)
 }
 
-/// When due work that admission could not start (every slot or the start
-/// budget taken) is next worth admitting; 0 when nothing is blocked. A
-/// finished evaluation clears it, so the scheduler never spins on a due row.
 static BLOCKED_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
 
-/// Who a write acts as: the operator, or a thread by stable id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Actor {
     Operator,
@@ -87,9 +59,6 @@ fn owner_refusal(metric: &Metric, uri: &str) -> String {
     )
 }
 
-/// A metric's reading from a query's rows: exactly one row, a finite number
-/// first and optionally a non-negative whole count second. Anything else is
-/// an error, never zero.
 pub fn reading_from_rows(rows: &TypedRows) -> Result<(f64, Option<i64>), String> {
     const SHAPE: &str = "a metric's query returns exactly one row: a finite number, then optionally a count of the events it rests on, and nothing else";
     if !(1..=2).contains(&rows.columns.len()) {
@@ -124,8 +93,6 @@ pub fn reading_from_rows(rows: &TypedRows) -> Result<(f64, Option<i64>), String>
     Ok((value, n))
 }
 
-/// Run a metric's query as `request`'s own `cairn://db?sql=` read and take
-/// its reading.
 pub async fn read_metric_sql(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -163,8 +130,6 @@ pub async fn read_metric_sql(
             })?;
     reading_from_rows(&rows)
 }
-
-// ---- thread lookups -------------------------------------------------------
 
 async fn project_id(
     orch: &Orchestrator,
@@ -204,7 +169,6 @@ async fn thread_status_conn(
         .transpose()
 }
 
-/// A thread address in `project_key` as `(id, name, active)`.
 async fn resolve_thread(
     db: &LocalDb,
     project_id: &str,
@@ -278,12 +242,9 @@ async fn alert_rule(
     }))
 }
 
-/// The run a thread's scheduled read acts through, or why there is none.
 enum OwnerRun {
     Run(String),
-    /// Active, but it has never run: wait without starting a turn.
     Waiting,
-    /// Closed or deleted.
     Unavailable,
 }
 
@@ -314,9 +275,6 @@ async fn owner_run_conn(conn: &TrackedConnection, metric: &Metric) -> DbResult<O
     })
 }
 
-/// Record an active metric whose owner was closed or deleted as
-/// `owner_unavailable`, so the state is never invisibly stale. `true` when
-/// it changed.
 async fn refresh_owner_conn(
     conn: &TrackedConnection,
     metric: &mut Metric,
@@ -341,9 +299,6 @@ async fn refresh_owner_conn(
     Ok(true)
 }
 
-// ---- alert messages -------------------------------------------------------
-
-/// A number as a person writes it: `720`, `0.25`, `1e-9`.
 pub fn format_value(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 {
         format!("{}", value as i64)
@@ -359,9 +314,6 @@ fn with_unit(value: f64, unit: Option<&str>) -> String {
     }
 }
 
-/// The one sentence a transition sends, e.g.
-/// `execution.queue-wait-p95 is 720 seconds, above 600 seconds for 2
-/// consecutive readings. cairn://p/cairn/metrics/execution.queue-wait-p95`.
 pub fn alert_message(
     metric: &Metric,
     rule: &AlertRule,
@@ -393,7 +345,6 @@ pub fn alert_message(
     }
 }
 
-/// The idempotency key of one transition's message to one recipient.
 pub fn alert_key(
     metric_id: i64,
     reading_id: i64,
@@ -406,12 +357,6 @@ pub fn alert_key(
     )
 }
 
-/// Write each recipient's message for `recorded`'s transition inside the
-/// caller's transaction, and return the runs worth nudging after it commits.
-/// An onset wakes an active recipient; a recovery is passive. A closed
-/// recipient's message is recorded passive on its existing session and wakes
-/// nothing; a recipient with no run yet gets a message its first run reads,
-/// and no turn is started for it.
 async fn deliver_conn(
     conn: &TrackedConnection,
     recorded: &Recorded,
@@ -452,13 +397,6 @@ async fn deliver_conn(
     Ok(nudges)
 }
 
-/// Write one system message to a thread inside the caller's transaction,
-/// once per `key`, and return the session worth nudging after it commits.
-/// `wake` asks to wake an active thread; anything else is passive. A closed
-/// thread's message is recorded passive on its existing session and wakes
-/// nothing; a thread with no run yet gets a message its first run reads, and
-/// no turn is started for it. Metric alerts and success-criterion verdicts
-/// share it.
 pub(crate) async fn deliver_to_thread_conn(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -501,8 +439,6 @@ pub(crate) async fn deliver_to_thread_conn(
 
 pub(crate) fn nudge_all(orch: &Orchestrator, nudges: Vec<(String, DeliveryUrgency)>) {
     for (job, urgency) in nudges {
-        // The message is durable once committed: a nudge that cannot reach
-        // the session leaves it for the drain, not undelivered.
         if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(orch, &job, urgency) {
             log::warn!("metric alert committed for {job} but not nudged: {error}");
         }
@@ -518,13 +454,6 @@ fn announce(orch: &Orchestrator, project_id: &str) {
     }
 }
 
-// ---- definitions ----------------------------------------------------------
-
-/// A query refused, or accepted with its validation pending on an
-/// undeployed issue (cairn/8420's rule, shared with wake measures). An
-/// accepted query that prepares is also run once, as the definer, to refuse
-/// a result of the wrong shape now; that trial is neither stored nor
-/// alerted on.
 async fn validate_sql(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -555,7 +484,6 @@ async fn validate_sql(
     Ok((Validation::Validated, issue, None))
 }
 
-/// How a definition's reply says the metric will be read.
 fn schedule_phrase(source: SourceKind, cadence: Option<i64>, validation: Validation) -> String {
     match (source, cadence) {
         (SourceKind::Sql, Some(cadence)) if validation == Validation::Pending => {
@@ -568,12 +496,8 @@ fn schedule_phrase(source: SourceKind, cadence: Option<i64>, validation: Validat
     }
 }
 
-/// What a definition accepted with its validation pending does until then.
 const PENDING_READS: &str = "It is not read, and records no reading, until that boot validates it; it is read at once then.";
 
-/// What an SQL metric's unsettled validation means, as its health and its
-/// page say it: waiting for a build, or invalid with the error. `None` once
-/// validated.
 pub fn validation_state(metric: &Metric) -> Option<String> {
     let issue = metric
         .validation_issue_uri
@@ -602,8 +526,6 @@ pub fn describe_cadence(seconds: i64) -> String {
     }
 }
 
-/// Define a metric. A thread owns what it defines; the operator names the
-/// owner. Returns the write's summary.
 pub async fn define_metric(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -714,7 +636,6 @@ async fn load_named(db: &LocalDb, project_id: &str, name: &str) -> Result<Metric
     .ok_or_else(|| "no metric has that name in this project".to_string())
 }
 
-/// Change, transfer or retire a metric.
 pub async fn patch_metric(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -803,8 +724,6 @@ pub async fn patch_metric(
     } else {
         format!("Updated {uri}: {}", notes.join("; "))
     };
-    // A change to what is read starts a new definition generation, and a
-    // criterion whose window spans two generations cannot be judged.
     let (criteria_project, criteria_metric) = (project_id.clone(), metric.name.clone());
     let judging = if !store::changes_reading(&metric, &change) {
         0
@@ -843,9 +762,6 @@ pub async fn patch_metric(
     Ok(summary)
 }
 
-/// Accept one pushed reading from the owner (or the operator, or a service
-/// acting for the owner, which the caller resolved to `actor`), through the
-/// same budgets, alert state and transactional delivery as a scheduled one.
 pub async fn push_reading(
     orch: &Orchestrator,
     project_key: &str,
@@ -906,8 +822,6 @@ pub async fn push_reading(
     Ok(summary)
 }
 
-/// The refusal a commit gives when its actor no longer owns the metric: a
-/// transfer committed between the caller's read and this transaction.
 fn ownership_moved(metric: &Metric) -> String {
     format!(
         "it now belongs to {}; only its owner or the operator may change, retire or push to it",
@@ -921,8 +835,6 @@ async fn reload_conn(conn: &TrackedConnection, id: i64) -> DbResult<Metric> {
         .ok_or_else(|| DbError::Internal(format!("metric {id} vanished")))
 }
 
-/// Retire `id` as `actor`, authorized against the row this transaction reads.
-/// `Ok(Ok(false))` when it was already retired.
 pub(crate) async fn commit_retire(
     db: &LocalDb,
     id: i64,
@@ -944,9 +856,6 @@ pub(crate) async fn commit_retire(
     .map_err(|error| error.to_string())
 }
 
-/// Apply `change` as `actor`, authorized against the row this transaction
-/// reads, and only to the definition generation the change was validated
-/// against: a concurrent transfer, retirement or edit refuses it.
 pub(crate) async fn commit_patch(
     db: &LocalDb,
     id: i64,
@@ -981,8 +890,6 @@ pub(crate) async fn commit_patch(
     .map_err(|error| error.to_string())
 }
 
-/// Accept `push` as `actor` in the exclusive writer, authorized against the
-/// row this transaction reads, with its alert messages in the same commit.
 pub(crate) async fn commit_push(
     db: &LocalDb,
     id: i64,
@@ -1036,34 +943,19 @@ fn push_value(reading: &Reading) -> f64 {
     reading.value.unwrap_or(f64::NAN)
 }
 
-// ---- scheduling -----------------------------------------------------------
-
-/// One attempt admission started.
 #[derive(Debug, Clone)]
 pub struct Started {
     pub metric: Metric,
     pub attempt: i64,
-    /// The owner's run the read acts as.
     pub run_id: String,
 }
 
 #[derive(Debug, Default)]
 pub struct Admission {
     pub started: Vec<Started>,
-    /// Due work left unstarted for capacity: worth admitting again at this
-    /// time (or on a finished evaluation, whichever is first).
     pub blocked_until_ms: Option<i64>,
 }
 
-/// Admit due SQL metrics in one exclusive transaction: expire attempts past
-/// their lease, then, oldest due first, start each whose owner can be read
-/// as, within the global slots, the start budget and two per owner. A metric
-/// whose active owner has never run waits a minute without a turn; one whose
-/// owner is closed or deleted becomes `owner_unavailable`. A metric whose
-/// owner is at its limit is deferred to when that owner's earliest lease
-/// ends (its due time, and so its lateness, unmoved), and admission walks on
-/// through at most [`ADMISSION_PAGES`] bounded pages, so one owner's backlog
-/// never hides another owner's due work.
 pub async fn admit(db: &LocalDb, now: i64) -> Result<Admission, String> {
     db.exclusive(move |conn| {
         Box::pin(async move {
@@ -1084,12 +976,8 @@ pub async fn admit(db: &LocalDb, now: i64) -> Result<Admission, String> {
     .map_err(|error| error.to_string())
 }
 
-/// Due pages one admission may walk.
 const ADMISSION_PAGES: usize = 4;
 
-/// One page of due metrics; returns how many it moved out of the due set
-/// (deferred or marked unavailable), which is what makes another page worth
-/// reading.
 async fn admit_page(
     conn: &TrackedConnection,
     now: i64,
@@ -1101,9 +989,6 @@ async fn admit_page(
     {
         let due = store::due_metrics_conn(conn, now).await?;
         for mut metric in due {
-            // Still holding an attempt (one past the expiry page, or
-            // another scheduler's unexpired claim): not startable, and
-            // never a reason to abort the rest of the batch.
             if metric.current_attempt_id.is_some() {
                 continue;
             }
@@ -1125,8 +1010,6 @@ async fn admit_page(
                     continue;
                 }
             };
-            // Counted in this transaction, so it includes attempts this
-            // pass already began.
             let owner = metric.owner_thread_id.clone().unwrap_or_default();
             let held = store::owner_running_conn(conn, &metric.project_id, &owner).await?;
             if held >= store::MAX_IN_FLIGHT_PER_OWNER {
@@ -1150,9 +1033,6 @@ async fn admit_page(
     Ok(moved)
 }
 
-/// Finish an attempt and deliver what its reading changed, in one
-/// transaction; nudge after it commits. `None` when the attempt was no
-/// longer current (expired, fenced or already finished).
 pub async fn record_attempt(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1164,11 +1044,6 @@ pub async fn record_attempt(
         .write(move |conn| {
             let outcome = outcome.clone();
             Box::pin(async move {
-                // The owner may have been closed or deleted while the query
-                // ran, and nothing else told this row. Resolved here, in the
-                // completing transaction: an unavailable owner fences the
-                // attempt, so the reading is recorded failed and the alert
-                // stays frozen.
                 let metric_id = {
                     let mut rows = conn
                         .query(
@@ -1220,7 +1095,6 @@ pub async fn record_attempt(
     Ok(Some(recorded))
 }
 
-/// Read one started metric as its owner and record the outcome.
 pub async fn evaluate(orch: Orchestrator, db: Arc<LocalDb>, started: Started) {
     let request = measures::thread_read_request(&started.run_id);
     let sql = started.metric.sql.clone().unwrap_or_default();
@@ -1246,17 +1120,11 @@ pub async fn evaluate(orch: Orchestrator, db: Arc<LocalDb>, started: Started) {
     wake_scheduler();
 }
 
-/// Clear any capacity block and wake the scheduler: a finished evaluation
-/// or a changed definition may make due work startable now, and a frozen or
-/// started success criterion may move the next deadline.
 pub(crate) fn wake_scheduler() {
     BLOCKED_UNTIL_MS.store(0, Ordering::Release);
     scheduler_wake().notify_one();
 }
 
-/// When the scheduler should next admit metrics, if ever: the earliest due
-/// time in any database, or, while due work waits on capacity, the time
-/// capacity frees (a finished evaluation wakes it sooner).
 pub async fn next_metric_wake(orch: &Orchestrator, now: i64) -> Option<i64> {
     let mut soonest: Option<i64> = None;
     for db in orch.db.all_dbs().await {
@@ -1276,11 +1144,6 @@ pub async fn next_metric_wake(orch: &Orchestrator, now: i64) -> Option<i64> {
     })
 }
 
-/// Admit due metrics in every database and start each admitted read as its
-/// own task: the scheduler loop never waits on a query. The capacity block is
-/// recorded before any read starts, so a read that finishes at once clears
-/// it rather than being overwritten by it. `false` when an admission failed,
-/// which the scheduler answers with its error backoff instead of spinning.
 pub async fn fire_due_metrics(orch: &Orchestrator, now: i64) -> bool {
     let mut blocked = 0;
     let mut admitted = Vec::new();
@@ -1311,13 +1174,6 @@ pub async fn fire_due_metrics(orch: &Orchestrator, now: i64) -> bool {
     ok
 }
 
-// ---- boot validation ------------------------------------------------------
-
-/// Validate every metric accepted before its issue's deployment, once a boot
-/// contains that issue, with the checks a definition gets: silently
-/// `validated` and due at once, or `failed` (unscheduled) with one message to
-/// the owner. Until then a pending metric has no due time, so it is never
-/// read and its alert sees no evidence.
 pub async fn validate_pending_metrics(
     orch: &Orchestrator,
     boot: &super::rebuild::RunnerBoot,
@@ -1402,10 +1258,6 @@ pub(super) async fn settle_pending_metrics(
     Ok(settled)
 }
 
-/// Why a pending metric's query fails on this build, if it does: it must
-/// prepare, and then a trial read as its owner must return a reading, as a
-/// definition's does. An owner with no run to read as yet leaves preparing as
-/// the whole check, and the first scheduled read is the trial.
 async fn validation_error(orch: &Orchestrator, db: &LocalDb, metric: &Metric) -> Option<String> {
     let sql = metric.sql.clone().unwrap_or_default();
     if let Err(error) = measures::validate_measure_sql(orch, APP_DB_SOURCE, &sql).await {
@@ -1448,7 +1300,6 @@ fn validation_failure(metric: &Metric, error: &str) -> String {
     )
 }
 
-/// One waking message to a metric's owner, keyed so it is sent once.
 async fn tell_owner_conn(
     conn: &TrackedConnection,
     metric: &Metric,
@@ -1479,7 +1330,6 @@ async fn tell_owner_conn(
     })
 }
 
-/// The boot pass, beside the wake measures' own.
 pub async fn validate_pending_metrics_at_boot(orch: &Orchestrator) {
     let Some(boot) = current_boot() else {
         return;
@@ -1494,14 +1344,9 @@ pub async fn validate_pending_metrics_at_boot(orch: &Orchestrator) {
     }
 }
 
-// ---- reads ----------------------------------------------------------------
-
-/// A metric as a read shows it: its row with the owner's current name and
-/// state, its latest successful reading and its latest attempt.
 #[derive(Debug, Clone)]
 pub struct MetricView {
     pub metric: Metric,
-    /// The owner's current name, or the recorded one once it is deleted.
     pub owner_name: String,
     pub latest_ok: Option<Reading>,
     pub latest: Option<Reading>,
@@ -1529,8 +1374,6 @@ async fn view_conn(conn: &TrackedConnection, metric: Metric) -> DbResult<MetricV
     })
 }
 
-/// Mark any of `metrics` whose owner went away, so a read never shows a
-/// stale active state. Writes only when one changed.
 async fn refresh_owners(db: &LocalDb, metrics: &mut [Metric]) -> Result<(), String> {
     let ids: Vec<i64> = metrics
         .iter()
@@ -1566,19 +1409,15 @@ async fn refresh_owners(db: &LocalDb, metrics: &mut [Metric]) -> Result<(), Stri
     Ok(())
 }
 
-/// Whose metrics a list shows.
 #[derive(Debug, Clone, Default)]
 pub struct ListFilter {
-    /// A thread address in the project.
     pub owner: Option<String>,
     pub alerting: bool,
-    /// The last name a previous page showed.
     pub after: Option<String>,
     pub limit: i64,
     pub trend: bool,
 }
 
-/// One page of a project's metrics by name, and whether more follow.
 pub async fn list_metrics(
     orch: &Orchestrator,
     project_key: &str,
@@ -1590,8 +1429,6 @@ pub async fn list_metrics(
         None => None,
     };
     let (after, limit, alerting) = (filter.after.clone(), filter.limit, filter.alerting);
-    // `alerting` filters after the seek, so read past the page until it is
-    // full or the project's (at most a few hundred) metrics run out.
     let mut metrics = Vec::new();
     let mut cursor = after;
     let mut more = false;
@@ -1678,7 +1515,6 @@ pub struct MetricDetail {
     pub predictions: Option<Vec<cairn_db::storage::criteria::MetricCriterion>>,
 }
 
-/// One metric and independent pages of its requested histories.
 pub async fn metric_detail(
     orch: &Orchestrator,
     project_key: &str,

@@ -1,21 +1,3 @@
-//! One-shot scheduled measurements owned by a durable thread home.
-//!
-//! `append {measure:{at|in, sql, source, reason, issue?}}` on a thread's wakes
-//! resource files a read-only query over existing telemetry (`cairn://db`, or a
-//! search corpus's `?sql=`) to run once at a due time. The statement is
-//! validated when filed, so a typo fails now rather than when it comes due. At
-//! the due time the recipe scheduler, the same loop that fires recurring wake
-//! schedules, runs it as the thread's own read (so the source's read-only rules,
-//! bound and paging all apply) and wakes the thread with the reason, the query,
-//! the rows or the error, and a link that re-runs it. A measurement that names
-//! an issue also lands there as a comment, beside the change it judges.
-//!
-//! A filing can depend on schema added by an open issue's current branch or
-//! by an undeployed merge. Both must declare the missing name in an added line
-//! of their diff. At the first boot containing the merge, pending validation
-//! prepares the query and reports failure once. An unmerged resolution cancels
-//! the filing instead; it never runs against schema that will not deploy.
-
 use super::rebuild::{
     boot_containment, current_boot, issue_merge_commit, unstamped_build_wait, BootContainment,
     Containment, RunnerBoot, StoreContainment, STAMPED_BOOT_SOURCE, UNSTAMPED_BUILD_CAUSE,
@@ -32,22 +14,14 @@ use cairn_db::turso::params;
 use cairn_uri::CairnResource;
 use futures_util::future::BoxFuture;
 
-/// The furthest ahead a measurement may be filed.
 pub const MAX_MEASURE_DELAY_SECS: i64 = 180 * 24 * 60 * 60;
 
-/// The application database, the one source that is not a search corpus.
 pub const APP_DB_SOURCE: &str = "cairn://db";
 
-/// Preparing a statement at filing only plans it; anything longer is a sign
-/// the catalog is locked, not that the statement is wrong.
 const PREPARE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The token budget a delivered result renders under. A message rides in the
-/// recipient's next prompt, so it is sized like one read segment and pages the
-/// rest through the `continue:` footer the read view writes.
 const RESULT_TOKEN_BUDGET: u32 = 4_000;
 
-/// How many due measurements one scheduler pass fires.
 const DUE_PAGE: i64 = 32;
 
 const SOURCE_EXPECTED: &str = "measure source must be cairn://db (the application database), \
@@ -58,33 +32,23 @@ pub struct WakeMeasure {
     pub id: String,
     pub home_id: String,
     pub due_at: i64,
-    /// Canonical: `cairn://db`, `cairn://p/<project>/search` or `cairn://search`.
     pub source: String,
     pub sql: String,
     pub reason: String,
     pub issue_uri: Option<String>,
-    /// `pending` until it fires, then `fired`.
     pub state: String,
-    /// `rows`, `error`, or `closed` (the thread was closed when it came due).
     pub outcome: Option<String>,
     pub fired_at: Option<i64>,
     pub created_by: String,
     pub created_at: i64,
     pub validation: MeasureValidation,
-    /// Why the boot pass found the statement still does not prepare.
     pub validation_error: Option<String>,
 }
 
-/// Whether a measurement's statement has prepared against a schema holding
-/// everything it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeasureValidation {
-    /// Prepared at filing, or at the first boot containing its issue.
     Validated,
-    /// Filed naming schema its undeployed `issue` adds; the first boot whose
-    /// build contains the issue prepares it.
     Pending,
-    /// That boot found it still does not prepare; the thread was told once.
     Failed,
 }
 
@@ -110,7 +74,6 @@ impl MeasureValidation {
 }
 
 impl WakeMeasure {
-    /// The read the measurement runs, which its delivery offers to re-run.
     pub fn read_uri(&self) -> String {
         measure_read_uri(&self.source, &self.sql)
     }
@@ -126,7 +89,6 @@ pub fn measure_read_uri(source: &str, sql: &str) -> String {
     )
 }
 
-/// What a filing names, validated and canonical.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeasureSpec {
     pub due_at: i64,
@@ -137,8 +99,6 @@ pub struct MeasureSpec {
     pub validation: MeasureValidation,
 }
 
-/// The due instant `at` (RFC 3339) or `in` (a compact duration) names, which
-/// must lie in the future and within [`MAX_MEASURE_DELAY_SECS`].
 pub fn parse_due(at: Option<&str>, after: Option<&str>, now: i64) -> Result<i64, String> {
     let due = match (at, after) {
         (Some(_), Some(_)) => return Err("give the measure at or in, not both".to_string()),
@@ -180,8 +140,6 @@ pub fn parse_due(at: Option<&str>, after: Option<&str>, now: i64) -> Result<i64,
     Ok(due)
 }
 
-/// The canonical address `raw` names: `cairn://db`, a project's search (the
-/// deictic `cairn:@/search` resolved against `project`), or `cairn://search`.
 pub fn canonical_source(raw: &str, project: &str) -> Result<String, String> {
     let raw = raw.trim();
     let resource = match raw.strip_prefix("cairn:@/") {
@@ -201,12 +159,9 @@ pub fn canonical_source(raw: &str, project: &str) -> Result<String, String> {
     }
 }
 
-/// Why a statement was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeasureSqlError {
     pub message: String,
-    /// The table or column the statement names but the schema lacks, when
-    /// that is why it does not prepare; `None` for every other refusal.
     pub missing: Option<MissingSchema>,
 }
 
@@ -225,21 +180,17 @@ impl SchemaKind {
     }
 }
 
-/// A table or column a statement names but the schema lacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingSchema {
     pub kind: SchemaKind,
-    /// As the engine reports it, so a column may be qualified (`s.done_at`).
     pub name: String,
 }
 
 impl MissingSchema {
-    /// The name without its qualifier: what a migration would declare.
     pub fn bare(&self) -> &str {
         self.name.rsplit('.').next().unwrap_or(&self.name)
     }
 
-    /// A column's qualifier, a table name or an alias.
     fn qualifier(&self) -> Option<&str> {
         self.name.rsplit_once('.').map(|(qualifier, _)| qualifier)
     }
@@ -251,7 +202,6 @@ impl std::fmt::Display for MeasureSqlError {
     }
 }
 
-/// The name in a prepare error's `no such column: X` or `no such table: X`.
 fn missing_schema(error: &str) -> Option<MissingSchema> {
     [
         ("no such column: ", SchemaKind::Column),
@@ -272,10 +222,6 @@ fn missing_schema(error: &str) -> Option<MissingSchema> {
     })
 }
 
-/// Refuse now what would fail at the due time: the read-only policy
-/// `cairn://db?sql=` and search `sql=` apply, and, for the application
-/// database, a statement that does not prepare (a parse error, an unknown
-/// table or column, the last named in [`MeasureSqlError::missing`]).
 pub async fn validate_measure_sql(
     orch: &Orchestrator,
     source: &str,
@@ -316,7 +262,6 @@ pub async fn validate_measure_sql(
         })
 }
 
-/// `cairn://p/cairn/8251` as `cairn/8251`.
 pub fn issue_label(issue_uri: &str) -> String {
     match cairn_uri::classify_uri(issue_uri) {
         Ok(CairnResource::Issue { project, number }) => {
@@ -326,9 +271,6 @@ pub fn issue_label(issue_uri: &str) -> String {
     }
 }
 
-/// Whether the running build contains an issue's merge, by the rebuild
-/// wake's test: the issue's recorded merge commit against the boot's source
-/// commit, in the issue's project store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueDeployment {
     Deployed,
@@ -337,15 +279,11 @@ pub enum IssueDeployment {
         number: i32,
     },
     Closed(String),
-    /// Merged as `merge` in `project`'s store, and the running build does not
-    /// contain that commit; `unstamped` when that is because it records no
-    /// source commit and so contains nothing.
     Undeployed {
         project: String,
         merge: String,
         unstamped: bool,
     },
-    /// Neither can be established; why.
     Unknown(String),
 }
 
@@ -407,15 +345,11 @@ pub async fn issue_deployment(
     )
 }
 
-/// A filing accepted before the schema its query names is deployed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredValidation {
     pub missing: String,
     pub issue_uri: String,
-    /// The file the issue's merge adds the missing name in.
     pub added_in: String,
-    /// The running build records no source commit, so it is taken to predate
-    /// the merge.
     pub build_unstamped: bool,
     pub issue_open: bool,
 }
@@ -446,10 +380,6 @@ impl DeferredValidation {
 
 const DEFER_HINT: &str = "naming in issue the open or merged issue that adds it lets the measure be accepted while the running build predates that merge, validated at the first boot whose build contains it";
 
-/// The change a merge commit made, as a unified patch against its first
-/// parent. Production reads the project's object database
-/// ([`StoreMergePatch`], the patch `vcs/diff?commit=` renders); a test
-/// answers with a fixed patch.
 pub trait MergePatch: Send + Sync {
     fn open_patch<'a>(
         &'a self,
@@ -548,11 +478,6 @@ impl MergePatch for StoreMergePatch<'_> {
     }
 }
 
-/// Validate a filing's statement: `Ok(None)` when it prepares,
-/// `Ok(Some(..))` when it is accepted with validation pending because the
-/// one thing it lacks is schema its undeployed `issue`'s merge adds, and
-/// otherwise the refusal. The merge's diff is read only on that last path,
-/// once the issue is known merged and undeployed.
 pub async fn validate_measure_filing(
     orch: &Orchestrator,
     source: &str,
@@ -624,11 +549,6 @@ pub async fn validate_measure_filing(
     )))
 }
 
-/// The file in which `patch` adds `missing`: an added line that declares it
-/// (`CREATE TABLE`/`CREATE VIEW` for a table, `ADD [COLUMN]` for a column),
-/// anywhere; failing that, an added line of a migration that names it as a
-/// word, which covers a column declared in a new table's body. Names compare
-/// case-insensitively, as SQLite's do.
 fn schema_added_in(patch: &str, missing: &MissingSchema) -> Option<String> {
     let name = missing.bare();
     let mut mentioned = None;
@@ -647,7 +567,6 @@ fn schema_added_in(patch: &str, missing: &MissingSchema) -> Option<String> {
     mentioned
 }
 
-/// Each line a unified patch adds, beside the path of the file it adds it to.
 fn added_lines(patch: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut path = "";
     patch.lines().filter_map(move |line| {
@@ -664,16 +583,12 @@ fn added_lines(patch: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-/// The SQL words of `text`: runs of letters, digits and underscores, so a
-/// quoted identifier reads as its bare name.
 fn identifiers(text: &str) -> Vec<&str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|word| !word.is_empty())
         .collect()
 }
 
-/// Whether `words` declare `name`: `CREATE [TEMP] TABLE|VIEW [IF NOT EXISTS]
-/// name` for a table, `ADD [COLUMN] name` for a column.
 fn declares(words: &[&str], kind: SchemaKind, name: &str) -> bool {
     let is = |at: usize, word: &str| {
         words
@@ -693,11 +608,8 @@ fn declares(words: &[&str], kind: SchemaKind, name: &str) -> bool {
     })
 }
 
-/// How many existing names a refusal offers.
 const NEAREST_SHOWN: usize = 3;
 
-/// The existing names a refused statement may have meant, as a sentence to
-/// append to the refusal; empty when the schema offers none or cannot be read.
 async fn nearest_existing(orch: &Orchestrator, sql: &str, missing: &MissingSchema) -> String {
     match nearest_existing_names(orch, sql, missing).await {
         Ok(sentence) => sentence,
@@ -783,10 +695,6 @@ async fn nearest_existing_names(
         .collect())
 }
 
-/// The existing tables and views a statement reads, to look a missing column
-/// up in: the one its qualifier names when that is a table, otherwise every
-/// one the statement names as a word (an alias names none, so the aliased
-/// table is found by its own name in the `FROM`).
 fn referenced_relations(sql: &str, qualifier: Option<&str>, relations: &[String]) -> Vec<String> {
     if let Some(table) = qualifier.and_then(|qualifier| {
         relations
@@ -803,11 +711,6 @@ fn referenced_relations(sql: &str, qualifier: Option<&str>, relations: &[String]
         .collect()
 }
 
-/// The candidates `wanted` most plausibly misspells, nearest first: those
-/// sharing its words (`check_result_observations` for `check_observations`)
-/// ahead of those only a few edits away. Each candidate is `(shown,
-/// compared)`. These are offered, never applied: two can be plausible, and a
-/// measurement that runs on the wrong table is worse than a refusal.
 fn nearest<'a>(wanted: &str, candidates: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<&'a str> {
     let wanted = wanted.to_ascii_lowercase();
     let words: Vec<&str> = wanted.split('_').filter(|word| word.len() >= 3).collect();
@@ -830,7 +733,6 @@ fn nearest<'a>(wanted: &str, candidates: impl Iterator<Item = (&'a str, &'a str)
         .collect()
 }
 
-/// The canonical issue `raw` names, refused unless it exists.
 pub async fn validate_measure_issue(orch: &Orchestrator, raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     let Ok(CairnResource::Issue { project, number }) = cairn_uri::classify_uri(raw) else {
@@ -899,7 +801,6 @@ async fn query_measures(
     .map_err(|error| error.to_string())
 }
 
-/// A thread's measurements, pending ones first by due time.
 pub async fn list_wake_measures(db: &LocalDb, thread_id: &str) -> Result<Vec<WakeMeasure>, String> {
     query_measures(
         db,
@@ -984,7 +885,6 @@ pub async fn create_wake_measure(
     Ok(measure)
 }
 
-/// Cancel a measurement, pending or fired.
 pub async fn delete_wake_measure(db: &LocalDb, thread_id: &str, id: &str) -> Result<bool, String> {
     let (thread_id, id) = (thread_id.to_string(), id.to_string());
     db.write(move |conn| {
@@ -1004,7 +904,6 @@ pub async fn delete_wake_measure(db: &LocalDb, thread_id: &str, id: &str) -> Res
     .map_err(|error| error.to_string())
 }
 
-/// The earliest pending due time, read through the partial due index.
 pub async fn next_measure_due(db: &LocalDb) -> Result<Option<i64>, String> {
     db.query_opt_i64(
         "SELECT MIN(due_at) FROM wake_measures WHERE state = 'pending'",
@@ -1026,16 +925,11 @@ async fn due_measures(db: &LocalDb, now: i64) -> Result<Vec<WakeMeasure>, String
     .await
 }
 
-/// What one firing did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeasureFiring {
-    /// Ran and delivered to the thread.
     Delivered,
-    /// The thread was closed; consumed without running.
     Closed,
-    /// Already fired or deleted.
     Gone,
-    /// The thread has no run to address yet; still pending.
     Waiting,
 }
 
@@ -1046,8 +940,6 @@ enum Recipient {
     Gone,
 }
 
-/// The run a thread home's measurement message is addressed to: its latest,
-/// or `Waiting` before its first, or `Closed` when the thread is not active.
 async fn thread_recipient_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -1077,8 +969,6 @@ async fn thread_recipient_conn(
     })
 }
 
-/// Fire every due measurement. `Ok(true)` when one is still waiting for its
-/// thread's first run, which the scheduler retries after a pause.
 pub async fn fire_due_measures(orch: &Orchestrator, now: i64) -> Result<bool, String> {
     let mut waiting = false;
     let mut first_error = None;
@@ -1098,13 +988,6 @@ pub async fn fire_due_measures(orch: &Orchestrator, now: i64) -> Result<bool, St
     }
 }
 
-/// Run one measurement and deliver it, exactly once.
-///
-/// The query runs, and the issue comment is written, before the transaction
-/// that rechecks the row is still pending, inserts the `measure:{id}` push and
-/// marks it fired. A failure anywhere before that commit leaves it due, so it
-/// is retried rather than dropped; the comment is the one effect a crash in
-/// that window can repeat.
 pub async fn fire_wake_measure(
     orch: &Orchestrator,
     measure: &WakeMeasure,
@@ -1223,8 +1106,6 @@ pub async fn fire_wake_measure(
     if !delivered {
         return Ok(MeasureFiring::Gone);
     }
-    // The push is durable once committed: a nudge that cannot resume the
-    // session now leaves it for the thread's next wake, not undelivered.
     if let Err(error) =
         crate::messages::delivery::nudge_job_for_urgency(orch, &job_id, DeliveryUrgency::Steer)
     {
@@ -1236,8 +1117,6 @@ pub async fn fire_wake_measure(
     Ok(MeasureFiring::Delivered)
 }
 
-/// Pending measurements whose validation waits for a build containing their
-/// issue.
 async fn validation_pending_measures(db: &LocalDb) -> Result<Vec<WakeMeasure>, String> {
     query_measures(
         db,
@@ -1250,21 +1129,13 @@ async fn validation_pending_measures(db: &LocalDb) -> Result<Vec<WakeMeasure>, S
     .await
 }
 
-/// What one boot's validation pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MeasureValidationPass {
-    /// Prepared now that the build contains their issue.
     pub validated: usize,
-    /// Still did not prepare; their thread was told.
     pub failed: usize,
-    /// This boot does not contain their issue (or cannot say).
     pub waiting: usize,
 }
 
-/// Prepare every measurement filed ahead of its issue's deployment whose
-/// issue `boot` contains. One that prepares is recorded validated without a
-/// word; one that does not is recorded failed and its thread woken once with
-/// the error, so a typo surfaces at deployment rather than at the due time.
 pub async fn validate_pending_measures(
     orch: &Orchestrator,
     boot: &RunnerBoot,
@@ -1273,7 +1144,6 @@ pub async fn validate_pending_measures(
     settle_pending_measures(orch, Some(boot), containment, None).await
 }
 
-/// Settle definitions after an unmerged resolution without pretending a new build booted.
 pub(crate) async fn settle_closed_issue(
     orch: &Orchestrator,
     issue_uri: &str,
@@ -1348,18 +1218,12 @@ async fn settle_pending_measures(
 }
 
 enum ValidationReport {
-    /// Another pass settled it, or it fired or was deleted meanwhile.
     Settled,
-    /// The thread has no run to address yet; left pending for the next boot.
     Waiting,
-    /// Recorded failed; the thread is closed, so nobody is told.
     RecordedClosed,
-    /// Recorded failed and pushed to this job.
     Told(String),
 }
 
-/// Record `measure` failed and wake its thread with `error`, once. `false`
-/// when the thread has no run to address yet, leaving it for the next boot.
 async fn report_validation_failure(
     orch: &Orchestrator,
     measure: &WakeMeasure,
@@ -1484,9 +1348,6 @@ fn render_validation_failure(measure: &WakeMeasure, error: &str) -> String {
     )
 }
 
-/// The runner's boot-time validation of measurements filed ahead of their
-/// issue's deployment. Called after the startup catch-up, beside the rebuild
-/// wakes, so the store holds the commit this build came from.
 pub async fn validate_pending_measures_at_boot(orch: &Orchestrator) {
     let Some(boot) = current_boot() else {
         return;
@@ -1506,7 +1367,6 @@ pub async fn validate_pending_measures_at_boot(orch: &Orchestrator) {
     }
 }
 
-/// The `cairn:~/wakes` state of a measurement.
 pub fn describe_measure_state(measure: &WakeMeasure) -> String {
     if measure.state != "pending" {
         if measure.outcome.as_deref() == Some("closed") {
@@ -1536,9 +1396,6 @@ pub fn describe_measure_state(measure: &WakeMeasure) -> String {
     }
 }
 
-/// A model-facing read on behalf of the thread's run, so the measurement is
-/// held to exactly what the thread's own `read` of the address would be: its
-/// search grant, the source's read-only bound, and a paged row limit.
 pub fn thread_read_request(run_id: &str) -> McpCallbackRequest {
     let mut payload = serde_json::json!({});
     cairn_common::protocol::stamp_callback_origin(
@@ -1569,8 +1426,6 @@ async fn run_measure_read(
     uri: &str,
 ) -> MeasureResult {
     let rendered = orch.resources().produce_resource(orch, request, uri).await;
-    // A SQL read that succeeds is a page of records; its refusals and failures
-    // (a bound cut, a dropped table) come back as a failed segment or a line.
     if rendered.failed || rendered.natural_unit != NaturalUnit::Record {
         return MeasureResult {
             failed: true,
@@ -1603,8 +1458,6 @@ async fn run_measure_read(
     }
 }
 
-/// `build_unstamped`: the running build records no source commit, which is
-/// why a still-pending validation never happened.
 fn render_report(measure: &WakeMeasure, result: &MeasureResult, build_unstamped: bool) -> String {
     let stamp = |at: i64| crate::clock::stamp(at).unwrap_or_else(|| at.to_string());
     let mut out = format!(
@@ -1679,8 +1532,6 @@ mod tests {
         .build()
     }
 
-    /// A project `p` with issue 7, an active thread with a session and a run,
-    /// and a `samples` table for measurements to count.
     async fn fixture(name: &str) -> (Arc<DbState>, String) {
         let local = cairn_core_base::storage::migrated_test_db(name).await;
         local
@@ -1785,7 +1636,6 @@ mod tests {
     const OLDER: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const UNDEPLOYED_SQL: &str = "SELECT s.done_at FROM samples s";
 
-    /// `CONTAINING` contains `MERGED`; `OLDER` contains nothing.
     struct Graph;
 
     impl Containment for Graph {
@@ -1801,7 +1651,6 @@ mod tests {
         }
     }
 
-    /// What issue 7's merge changed: a migration adding `samples.done_at`.
     const DONE_AT_PATCH: &str = "diff --git a/src-tauri/turso_migrations/0999_done_at.sql b/src-tauri/turso_migrations/0999_done_at.sql
 new file mode 100644
 index 0000000..1111111
@@ -1811,7 +1660,6 @@ index 0000000..1111111
 +ALTER TABLE samples ADD COLUMN done_at INTEGER;
 ";
 
-    /// Every merge's diff is `self.0`.
     struct Patch(&'static str);
 
     impl MergePatch for Patch {
@@ -1953,7 +1801,6 @@ index 0000000..1111111
         }
     }
 
-    /// The fixture, with issue 7 merged as `MERGED` and issue 8 unmerged.
     async fn merged_fixture(name: &str) -> (Orchestrator, String) {
         let (db, job_id) = fixture(name).await;
         db.local
@@ -2032,10 +1879,6 @@ index 0000000..1111111
             .unwrap()
     }
 
-    /// A query naming a column its merged issue adds is accepted while the
-    /// running build predates the merge; a boot that does not contain the
-    /// merge leaves it pending, and the first that does validates it without
-    /// a word once the column exists.
     #[tokio::test]
     async fn an_undeployed_issue_s_column_is_accepted_pending_and_validated_silently() {
         let (orch, _) = merged_fixture("measure-pending-ok.db").await;
@@ -2066,8 +1909,6 @@ index 0000000..1111111
         assert!(validation_pushes(&orch).await.is_empty());
     }
 
-    /// At the first boot containing its issue, a query that still does not
-    /// prepare wakes the filing thread once, with the error and the id.
     #[tokio::test]
     async fn a_pending_query_that_still_fails_at_its_boot_wakes_the_filer_once() {
         let (orch, _) = merged_fixture("measure-pending-fail.db").await;
@@ -2096,8 +1937,6 @@ index 0000000..1111111
         );
     }
 
-    /// Only a missing name with a merged, undeployed issue is deferred; every
-    /// other refusal stands, and a missing name says how to be accepted.
     #[tokio::test]
     async fn every_other_unprepared_query_is_refused_as_before() {
         let (orch, _) = merged_fixture("measure-pending-refuse.db").await;
@@ -2140,13 +1979,8 @@ index 0000000..1111111
         }
     }
 
-    /// A missing name the merged, undeployed issue's diff does not add is a
-    /// typo: refused at filing with the nearest existing names, not accepted
-    /// pending a deployment that will not supply it.
     #[tokio::test]
     async fn a_name_the_merged_issue_does_not_add_is_refused_with_the_nearest_existing() {
-        // The migrated schema is the real one, so the table suggestion is
-        // ranked against every `check_*` table the application has.
         let (orch, _) = merged_fixture("measure-not-added.db").await;
         let refusal = |sql: &'static str| {
             let orch = &orch;
@@ -2193,8 +2027,6 @@ index 0000000..1111111
         );
     }
 
-    /// What issue 7's merge changed in the unstamped case: a new `widgets`
-    /// table.
     const WIDGETS_PATCH: &str = "diff --git a/src-tauri/turso_migrations/0999_widgets.sql b/src-tauri/turso_migrations/0999_widgets.sql
 new file mode 100644
 index 0000000..1111111
@@ -2204,9 +2036,6 @@ index 0000000..1111111
 +CREATE TABLE widgets(id INTEGER PRIMARY KEY);
 ";
 
-    /// A build with no source-commit stamp contains nothing, as the rebuild
-    /// wait already holds, so a table its merged issue adds is accepted
-    /// pending, not refused; the safety is the check that the merge adds it.
     #[tokio::test]
     async fn an_unstamped_build_accepts_a_table_its_merged_issue_adds_pending() {
         let (orch, _) = merged_fixture("measure-unstamped.db").await;

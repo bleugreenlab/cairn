@@ -1,14 +1,3 @@
-//! What a fact row's addressee URIs reach, for the recipient resolver.
-//!
-//! A row stores the URIs it names, never job ids. The index lane asks here
-//! what each one is now: an issue (whose audience the resolver derives in the
-//! issue's own database), a project's `/all` address (whose open top-level
-//! threads it reads in the project's own database), or a home (a node, a task,
-//! a thread) as its stable recipient.
-//! The session that receives a delivery is resolved only at delivery, so a
-//! thread that rotates sessions receives on the new one and a retired home
-//! receives nothing.
-
 use std::sync::Arc;
 
 use cairn_attention::wakes::StableRecipient;
@@ -16,25 +5,19 @@ use cairn_uri::CairnResource;
 
 use cairn_core_base::storage::LocalDb;
 
-/// What one addressed URI reaches.
 pub(crate) enum Addressed {
-    /// An issue: its parent edge and subscriptions, in its owning database.
-    Issue { db: Arc<LocalDb>, uri: String },
-    /// A project as one audience (`cairn://p/<project>/all`): its open
-    /// top-level threads, in the project's own database, so a team project is
-    /// judged against its team database.
+    Issue {
+        db: Arc<LocalDb>,
+        uri: String,
+    },
     Project {
         db: Arc<LocalDb>,
         project_id: String,
     },
-    /// A node, a sub-agent task or a thread: the recipient that home is.
     Home(StableRecipient),
-    /// A citation, not a destination: a link says where to look, not who to
-    /// tell, and routing it would wake a node for being mentioned in passing.
     Nothing,
 }
 
-/// What `uri` reaches now.
 pub(crate) async fn addressed(
     dbs: &cairn_core_base::db::DbState,
     uri: &str,
@@ -52,8 +35,6 @@ pub(crate) async fn addressed(
             let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
             Ok(Addressed::Project { db, project_id })
         }
-        // A node, a task or a thread's home; anything else resolves to no
-        // home job, so it reaches nothing.
         _ => Ok(match home_recipient(&dbs.local, &resource).await? {
             Some(recipient) => Addressed::Home(recipient),
             None => Addressed::Nothing,
@@ -61,7 +42,6 @@ pub(crate) async fn addressed(
     }
 }
 
-/// The stable recipient a home URI names, if it names a home.
 pub(crate) async fn home_recipient_for_uri(
     db: &LocalDb,
     uri: &str,
@@ -84,10 +64,6 @@ async fn home_recipient(
         .map(Some)
 }
 
-/// Whether `resource` has the shape of a home: a node, a sub-agent task, a
-/// thread, or one of a thread's tasks. Shape only, resolving no job, so a post
-/// that names a home is addressed whether or not that home has a session yet,
-/// and which session receives is still decided at delivery.
 pub(crate) fn names_home(resource: &CairnResource) -> bool {
     match resource {
         CairnResource::Node { .. } | CairnResource::Task { .. } => true,
@@ -96,9 +72,6 @@ pub(crate) fn names_home(resource: &CairnResource) -> bool {
     }
 }
 
-/// Which home a thread URI's sub-path names: `Some(None)` for the thread
-/// itself, `Some(Some(task))` for one of its tasks, `None` for a deeper path,
-/// which cites one of the thread's surfaces rather than a home.
 fn thread_home_task(path: &[String]) -> Option<Option<&String>> {
     match path {
         [] => Some(None),
@@ -107,11 +80,6 @@ fn thread_home_task(path: &[String]) -> Option<Option<&String>> {
     }
 }
 
-/// A home URI's current job, through the canonical coordinate resolvers.
-///
-/// Threads resolve through their own helpers rather than the node coordinate so
-/// the *newest* session wins after a rotation, which is the whole point of
-/// resolving late.
 async fn home_job_for_resource(
     db: &LocalDb,
     resource: &CairnResource,
@@ -182,8 +150,6 @@ async fn home_job_for_resource(
 mod tests {
     use super::*;
 
-    /// A child thread's address, and its task's, is a home that resolves to
-    /// the child's own session; its parent's resolves to the parent's.
     #[tokio::test]
     async fn a_child_threads_address_is_its_own_home() {
         let db = cairn_core_base::storage::migrated_test_db("addressed-child.db").await;

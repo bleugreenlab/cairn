@@ -1,14 +1,9 @@
-//! The write payloads of `cairn:@/metrics` and `cairn:@/metrics/<name>`,
-//! parsed and bounded. Nothing here reads the database: names, owners and
-//! recipients are resolved, and SQL validated, by the caller.
-
 use cairn_db::storage::metrics::{
     metric_name_refusal, AlertOp, Push, MAX_CADENCE_SECONDS, MAX_CONSECUTIVE, MAX_PUSH_AGE_MS,
     MAX_RECIPIENTS, MAX_TEXT_BYTES, MAX_UNIT_BYTES, MIN_CADENCE_SECONDS,
 };
 use serde_json::{Map, Value};
 
-/// An alert rule as written: recipients are thread addresses, unresolved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlertSpec {
     pub comparison: AlertOp,
@@ -27,7 +22,6 @@ pub enum SourceSpec {
     Push,
 }
 
-/// `append` to the collection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Definition {
     pub name: String,
@@ -35,11 +29,9 @@ pub struct Definition {
     pub unit: Option<String>,
     pub description: Option<String>,
     pub alert: Option<AlertSpec>,
-    /// The owning thread's address; the operator's to give, never an agent's.
     pub owner: Option<String>,
 }
 
-/// `patch` of one metric. `Some(None)` clears a nullable field.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Patch {
     pub sql: Option<String>,
@@ -57,7 +49,6 @@ pub enum ItemPatch {
     Retire,
 }
 
-/// A parse and the spellings it mapped, each one `Adjusted:` line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parsed<T> {
     pub value: T,
@@ -87,10 +78,7 @@ const PATCH_KEYS: &[&str] = &[
 ];
 const PUSH_KEYS: &[&str] = &["value", "n", "at", "revision"];
 const ALERT_KEYS: &[&str] = &["comparison", "threshold", "consecutive", "recipients"];
-/// Source kinds tenet 1509 names that this step does not read yet.
 const FUTURE_SOURCES: &[&str] = &["command", "external", "source"];
-/// Alert spellings with one meaning, mapped with an `Adjusted:` line.
-/// `comparison` is the word a success criterion uses too.
 const ALERT_ALIASES: &[(&str, &str)] = &[
     ("op", "comparison"),
     ("for", "consecutive"),
@@ -113,7 +101,6 @@ fn refuse_unknown(map: &Map<String, Value>, known: &[&str], what: &str) -> Resul
     }
 }
 
-/// A present string, trimmed and bounded; `Ok(None)` when absent.
 fn text(map: &Map<String, Value>, key: &str, max: usize) -> Result<Option<String>, String> {
     match map.get(key) {
         None => Ok(None),
@@ -128,7 +115,6 @@ fn text(map: &Map<String, Value>, key: &str, max: usize) -> Result<Option<String
     }
 }
 
-/// A nullable string for a patch: absent, `null` (clear), or a value.
 fn nullable_text(
     map: &Map<String, Value>,
     key: &str,
@@ -140,7 +126,6 @@ fn nullable_text(
     }
 }
 
-/// `every` as whole seconds, within a service schedule's bounds.
 pub fn parse_every(raw: &str) -> Result<i64, String> {
     let ms = cairn_core_base::duration::parse_duration_ms(raw.trim()).map_err(|error| {
         format!("invalid every \"{raw}\": {error}; write e.g. \"5m\" or \"1h\"")
@@ -229,9 +214,6 @@ fn sql_text(map: &Map<String, Value>) -> Result<Option<String>, String> {
     text(map, "sql", MAX_TEXT_BYTES)
 }
 
-/// An `append` to `cairn:@/metrics`: `{name, sql, every, unit?, description?,
-/// issue?, alert?}` or `{name, push:true, unit?, description?, alert?}`, with
-/// `owner` the operator's alone.
 pub fn parse_definition(payload: &Value) -> Result<Parsed<Definition>, String> {
     let map = object(payload, "a metric definition")?;
     if let Some(kind) = FUTURE_SOURCES.iter().find(|key| map.contains_key(**key)) {
@@ -301,8 +283,6 @@ pub fn parse_definition(payload: &Value) -> Result<Parsed<Definition>, String> {
     })
 }
 
-/// A `patch` of `cairn:@/metrics/<name>`: a non-empty subset of `{sql,
-/// every, unit, description, issue, alert, owner}`, or `{retire:true}` alone.
 pub fn parse_patch(payload: &Value) -> Result<Parsed<ItemPatch>, String> {
     let map = object(payload, "a metric patch")?;
     refuse_unknown(map, PATCH_KEYS, "a metric patch")?;
@@ -351,8 +331,6 @@ pub fn parse_patch(payload: &Value) -> Result<Parsed<ItemPatch>, String> {
     })
 }
 
-/// An `append` to `cairn:@/metrics/<name>`: one pushed reading `{value, n?,
-/// at?, revision?}`.
 pub fn parse_push(payload: &Value, now_ms: i64) -> Result<Push, String> {
     let map = object(payload, "a pushed reading")?;
     refuse_unknown(map, PUSH_KEYS, "a pushed reading")?;
