@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use cairn_common::upstream_base::UpstreamBase;
 use cairn_vcs::jj::StoreGit;
 
-use crate::models::{BranchTarget, Continuity, ForkSource, UpstreamCut};
+use crate::models::{BranchTarget, Continuity, ForkSource, StackBase, UpstreamCut};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
@@ -234,9 +234,17 @@ impl ResolvedCut {
             .iter()
             .map(|source| format!("{} ({})", source.issue_ref, short(&source.commit)))
             .collect();
+        let start = match &self.cut.onto {
+            Some(onto) => format!(
+                "the branch starts at {}'s head {}, which it needs to apply, and",
+                onto.display(),
+                short(&onto.head)
+            ),
+            None => "the branch starts at upstream's tip and".to_string(),
+        };
         format!(
-            "Porting {} onto {}:{}; the branch starts at upstream's tip and its PR step files a \
-             contribution request instead of opening a fork pull request.",
+            "Porting {} onto {}:{}; {start} its PR step files a contribution request instead of \
+             opening a fork pull request.",
             sources.join(", "),
             self.upstream,
             self.cut.upstream_branch
@@ -286,6 +294,7 @@ pub async fn resolve(
     orch: &Orchestrator,
     project_key: &str,
     named: &[CutSourceRef],
+    onto: Option<&super::stack::CutOntoRef>,
     branch: Option<BranchTarget>,
     continuity: Option<&Continuity>,
     contribution: bool,
@@ -323,17 +332,33 @@ pub async fn resolve(
     let (fork_branch, upstream_branch) =
         (project.fork_branch.clone(), project.upstream_branch.clone());
     let key = project.key.clone();
-    let ordered = tokio::task::spawn_blocking(move || {
+    let line = tokio::task::spawn_blocking(move || {
         order_in_fork(&store, &key, &fork_branch, &upstream_branch, sources)
     })
     .await
     .map_err(|error| format!("the store read failed: {error}"))??;
+    let onto = super::stack::detect(
+        &db,
+        &super::stack::Scope {
+            project_id: &project.project_id,
+            project_key: &project.key,
+            upstream: &project.upstream,
+            upstream_branch: &project.upstream_branch,
+            store: &project.store,
+            upstream_tip: &line.upstream_tip,
+            history: &line.history,
+        },
+        &line.sources,
+        onto,
+    )
+    .await?;
     Ok(ResolvedCut {
         project_id: project.project_id,
         upstream: project.upstream,
         cut: UpstreamCut {
             upstream_branch: project.upstream_branch,
-            sources: ordered,
+            sources: line.sources,
+            onto,
         },
     })
 }
@@ -433,6 +458,12 @@ async fn landings(
         .collect())
 }
 
+struct ForkLine {
+    sources: Vec<ForkSource>,
+    upstream_tip: String,
+    history: Vec<String>,
+}
+
 /// Check every landing against the store and put them in the fork's
 /// first-parent order: the order they landed on its default branch.
 fn order_in_fork(
@@ -441,7 +472,7 @@ fn order_in_fork(
     fork_branch: &str,
     upstream_branch: &str,
     mut sources: Vec<ForkSource>,
-) -> Result<Vec<ForkSource>, String> {
+) -> Result<ForkLine, String> {
     let fork_tip = match cairn_vcs::local_bookmark_targets(store, fork_branch)?.as_slice() {
         [tip] => tip.clone(),
         _ => {
@@ -487,7 +518,12 @@ fn order_in_fork(
         &fork_tip,
         &format!("^{upstream_tip}"),
     ])?;
-    let position = |commit: &str| history.lines().position(|line| line.trim() == commit);
+    let history: Vec<String> = history
+        .lines()
+        .map(|line| line.trim().to_ascii_lowercase())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let position = |commit: &str| history.iter().position(|line| line == commit);
     if let Some(off_line) = sources
         .iter()
         .find(|source| position(&source.commit).is_none())
@@ -501,7 +537,11 @@ fn order_in_fork(
         ));
     }
     sources.sort_by_key(|source| position(&source.commit));
-    Ok(sources)
+    Ok(ForkLine {
+        sources,
+        upstream_tip,
+        history,
+    })
 }
 
 /// Whether `recipe_id` can carry a cut: the shape stewardship needs (a
@@ -574,9 +614,20 @@ pub fn verify_fork_provenance(
     store: &Path,
     cut: &UpstreamCut,
     upstream_tip: &str,
+    stack: Option<&StackBase>,
     head: &str,
 ) -> Result<Vec<CommitProvenance>, ProvenanceRefusal> {
     let git = StoreGit::of(store).map_err(ProvenanceRefusal::Unreadable)?;
+    verify_in(&git, cut, upstream_tip, stack, head)
+}
+
+fn verify_in(
+    git: &StoreGit,
+    cut: &UpstreamCut,
+    upstream_tip: &str,
+    stack: Option<&StackBase>,
+    head: &str,
+) -> Result<Vec<CommitProvenance>, ProvenanceRefusal> {
     if git
         .merge_base(upstream_tip, head)
         .map_err(ProvenanceRefusal::Unreadable)?
@@ -589,8 +640,26 @@ pub fn verify_fork_provenance(
             short(upstream_tip)
         )]));
     }
-    let commits =
-        read_cut_commits(&git, upstream_tip, head).map_err(ProvenanceRefusal::Unreadable)?;
+    let floor = match stack {
+        Some(stack) => {
+            if !git
+                .is_ancestor(&stack.head, head)
+                .map_err(ProvenanceRefusal::Unreadable)?
+            {
+                return Err(ProvenanceRefusal::Commits(vec![format!(
+                    "the branch head {} does not build on {}'s head {}; a cut stacked on {} \
+                     starts on that head and adds its own commits on top.",
+                    short(head),
+                    stack.display(),
+                    short(&stack.head),
+                    stack.display()
+                )]));
+            }
+            stack.head.as_str()
+        }
+        None => upstream_tip,
+    };
+    let commits = read_cut_commits(git, floor, head).map_err(ProvenanceRefusal::Unreadable)?;
     check_provenance(cut, &commits)
 }
 
@@ -777,6 +846,7 @@ pub struct CutHead {
     pub upstream_branch: String,
     /// Upstream's tip the branch was verified against.
     pub upstream_tip: String,
+    pub stack: Option<StackBase>,
     pub provenance: Vec<CommitProvenance>,
     /// The builder's PR title and body, the contribution's agent-written
     /// parts.
@@ -976,36 +1046,67 @@ pub async fn file_open(
         requests::{file_check_request, CheckRequestSpec},
         CheckConsumer,
     };
-    for check in &policy.checks {
-        let suite = format!(
-            "{}{}",
-            cairn_config::project_settings::CONTRIBUTION_CHECK_PREFIX,
-            check.name
-        );
-        if let Err(why) = file_check_request(
-            orch,
-            CheckRequestSpec {
-                consumer: CheckConsumer::Requested,
-                priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
-                project_id: cut.project_id.clone(),
-                project_key: project.key.clone(),
-                suite: suite.clone(),
-                revision: Some(cut.head.clone()),
-                subject_job_id: cut.job_id.clone(),
-                placement: None,
-                retry: false,
-                requester_ref: format!("cut-open:{}", cut.execution_id),
-                requester_job_id: None,
-                cadence: None,
-                selection: cairn_fleet::check_declaration::RequestedSelection::Full,
-                paced_origin: false,
-            },
+    if let Err(why) = file_contribution_checks(
+        orch,
+        &cut.project_id,
+        &project.key,
+        &cut.job_id,
+        &cut.execution_id,
+        &cut.head,
+        &policy,
+    )
+    .await
+    {
+        return unavailable(format!("{why}; nothing was pushed."));
+    }
+    if let Some(onto) = cut
+        .stack
+        .as_ref()
+        .filter(|onto| matches!(onto.evidence, crate::models::StackEvidence::ChecksClaimed))
+    {
+        use crate::operator_requests::upstream_contribution::dependency;
+        let snapshot = execution_cut(db, &cut.execution_id)
+            .await?
+            .ok_or("this execution no longer carries its cut")?;
+        let alone = dependency::alone_commit(
+            &store,
+            &cut.upstream_tip,
+            dependency::landings(&snapshot),
+            &cut.execution_id,
         )
-        .await
+        .await?;
+        for (suite, _) in alone
+            .as_ref()
+            .map(|_| dependency::contribution_suites(&policy))
+            .unwrap_or_default()
         {
-            return unavailable(format!(
-                "Could not file {suite}: {why}; nothing was pushed."
-            ));
+            if let Err(why) = file_check_request(
+                orch,
+                CheckRequestSpec {
+                    consumer: CheckConsumer::Requested,
+                    priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
+                    project_id: cut.project_id.clone(),
+                    project_key: project.key.clone(),
+                    suite: suite.clone(),
+                    revision: alone.clone(),
+                    subject_job_id: cut.job_id.clone(),
+                    placement: None,
+                    retry: false,
+                    requester_ref: format!("cut-alone:{}", cut.execution_id),
+                    requester_job_id: None,
+                    cadence: None,
+                    selection: cairn_fleet::check_declaration::RequestedSelection::Full,
+                    paced_origin: false,
+                },
+            )
+            .await
+            {
+                return unavailable(format!(
+                    "Could not file {suite} on this cut without {}, which shows whether the cut \
+                     needs it: {why}; nothing was pushed.",
+                    onto.display()
+                ));
+            }
         }
     }
     let filed = match crate::operator_requests::file_frozen(
@@ -1051,6 +1152,50 @@ pub async fn file_open(
     Ok(OpenFiling::Filed {
         request: filed.request.uri,
     })
+}
+
+pub async fn file_contribution_checks(
+    orch: &Orchestrator,
+    project_id: &str,
+    project_key: &str,
+    job_id: &str,
+    execution_id: &str,
+    head: &str,
+    policy: &cairn_config::project_settings::ContributionSettings,
+) -> Result<(), String> {
+    use crate::execution::checks::{
+        requests::{file_check_request, CheckRequestSpec},
+        CheckConsumer,
+    };
+    for check in &policy.checks {
+        let suite = format!(
+            "{}{}",
+            cairn_config::project_settings::CONTRIBUTION_CHECK_PREFIX,
+            check.name
+        );
+        file_check_request(
+            orch,
+            CheckRequestSpec {
+                consumer: CheckConsumer::Requested,
+                priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
+                project_id: project_id.to_string(),
+                project_key: project_key.to_string(),
+                suite: suite.clone(),
+                revision: Some(head.to_string()),
+                subject_job_id: job_id.to_string(),
+                placement: None,
+                retry: false,
+                requester_ref: format!("cut-open:{execution_id}"),
+                requester_job_id: None,
+                cadence: None,
+                selection: cairn_fleet::check_declaration::RequestedSelection::Full,
+                paced_origin: false,
+            },
+        )
+        .await
+        .map_err(|why| format!("Could not file {suite}: {why}"))?;
+    }
+    Ok(())
 }
 
 pub async fn rearm_contribution_step(
@@ -1257,7 +1402,8 @@ pub async fn publish_step(
         branch.to_string(),
         cut.upstream_branch.clone(),
     );
-    let read_cut = cut.clone();
+    let stack = super::stack::stacked_unsettled(db, &execution_id).await?;
+    let (read_cut, read_stack) = (cut.clone(), stack.clone());
     let (upstream_tip, head, provenance) = tokio::task::spawn_blocking(move || {
         let upstream_tip = cairn_core_base::jj::remote_bookmark_target(
             &read_store,
@@ -1276,8 +1422,14 @@ pub async fn publish_step(
                 ))
             }
         };
-        let provenance = verify_fork_provenance(&read_store, &read_cut, &upstream_tip, &head)
-            .map_err(|refusal| refusal.to_string())?;
+        let provenance = verify_fork_provenance(
+            &read_store,
+            &read_cut,
+            &upstream_tip,
+            read_stack.as_ref(),
+            &head,
+        )
+        .map_err(|refusal| refusal.to_string())?;
         Ok::<_, String>((upstream_tip, head, provenance))
     })
     .await
@@ -1292,6 +1444,7 @@ pub async fn publish_step(
         upstream_repository,
         upstream_branch: cut.upstream_branch,
         upstream_tip,
+        stack,
         provenance,
         title: title.to_string(),
         body: body.map(str::to_string),
@@ -1351,6 +1504,7 @@ mod tests {
         UpstreamCut {
             upstream_branch: "main".into(),
             sources: sources.iter().map(|(c, n)| source(c, *n)).collect(),
+            onto: None,
         }
     }
 
@@ -1526,6 +1680,66 @@ mod tests {
         assert_eq!(fork_branch_name(Some("bg/"), 3, ""), "bg/3");
         let long = fork_branch_name(None, 1, &"word ".repeat(30));
         assert!(long.len() <= "cairn/1-".len() + 40, "{long}");
+    }
+
+    #[test]
+    fn a_stacked_branch_verifies_from_its_dependency_head() {
+        use cairn_core_base::jj::tests::{git, git_stdout, init_project};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        init_project(dir);
+        let commit = |file: &str, message: &str| {
+            std::fs::write(dir.join(file), format!("{file}\n")).unwrap();
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "-q", "-m", message]);
+            git_stdout(dir, &["rev-parse", "HEAD"])
+        };
+        let upstream = git_stdout(dir, &["rev-parse", "HEAD"]);
+        let trailer = format!("Port B\n\n{FORK_COMMIT_TRAILER}: {B} cairn/2\n");
+        let dependency = commit(
+            "a.rs",
+            &format!("Port A\n\n{FORK_COMMIT_TRAILER}: {A} cairn/1\n"),
+        );
+        let head = commit("b.rs", &trailer);
+        git(dir, &["checkout", "-q", "-b", "elsewhere", &upstream]);
+        let unstacked = commit("b.rs", &trailer);
+        let store = StoreGit::at(dir.join(".git"));
+        let mut stacked = cut(&[(B, 2)]);
+        let onto = StackBase {
+            contribution_id: "contribution-a".into(),
+            upstream_full_name: "up/repo".into(),
+            pr_number: 7,
+            head_ref: "cairn/1-a".into(),
+            head: dependency.clone(),
+            evidence: crate::models::StackEvidence::ChecksClaimed,
+        };
+        stacked.onto = Some(onto.clone());
+
+        let mapping = verify_in(&store, &stacked, &upstream, Some(&onto), &head).unwrap();
+        assert_eq!(mapping.len(), 1);
+        assert_eq!(mapping[0].commit, head);
+        assert_eq!(mapping[0].sources, vec![source(B, 2)]);
+
+        let found = problems(verify_in(&store, &stacked, &upstream, None, &head));
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("not one of this cut's landings")),
+            "{found:?}"
+        );
+
+        let found = problems(verify_in(
+            &store,
+            &stacked,
+            &upstream,
+            Some(&onto),
+            &unstacked,
+        ));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("does not build on up/repo#7's head"),
+            "{found:?}"
+        );
     }
 
     #[test]

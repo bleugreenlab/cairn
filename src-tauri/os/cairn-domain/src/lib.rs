@@ -139,9 +139,9 @@ pub use snapshot::{
     merge_agent_patch, AgentSnapshot, ContributionTarget, DelegatedOutputContract,
     DelegatedOwnershipScope, DelegatedSessionMode, DelegatedSessionStrategy, DelegatedStatus,
     DelegatedWorkPacket, DelegationOrigin, ExecutionSnapshot, ForkSource, PinnedSkillPackage,
-    RecipeSnapshot, SkillPrompt, SkillSnapshot, SnapshotOverrides, TaskSkillSelection,
-    TriggerContext, UpstreamCut, DECLARATIVE_GRAPH_EDIT_REFUSAL, SKILL_PROMPT_KEY,
-    SKILL_PROMPT_SHA256_KEY,
+    RecipeSnapshot, SkillPrompt, SkillSnapshot, SnapshotOverrides, StackBase, StackEvidence,
+    TaskSkillSelection, TriggerContext, UpstreamCut, DECLARATIVE_GRAPH_EDIT_REFUSAL,
+    SKILL_PROMPT_KEY, SKILL_PROMPT_SHA256_KEY,
 };
 
 pub use launch_deltas::{LaunchCustomization, LaunchDeltas};

@@ -177,6 +177,138 @@ pub fn newest_fields(supplies: &[FieldSupply]) -> BTreeMap<String, CurrentField>
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackChoiceRow {
+    pub request_id: String,
+    pub execution_id: String,
+    pub choice: cairn_common::requests::StackChoice,
+    pub chosen_facts_version: i64,
+    pub chosen_at_ms: i64,
+    pub replay_released: bool,
+}
+
+fn stack_choice_row(r: &crate::turso::Row) -> DbResult<StackChoiceRow> {
+    Ok(StackChoiceRow {
+        request_id: r.text(0)?,
+        execution_id: r.text(1)?,
+        choice: cairn_common::requests::StackChoice::parse(&r.text(2)?).map_err(error)?,
+        chosen_facts_version: r.i64(3)?,
+        chosen_at_ms: r.i64(4)?,
+        replay_released: r.opt_i64(5)?.is_some(),
+    })
+}
+
+const STACK_CHOICE_COLUMNS: &str = "request_id,execution_id,choice,chosen_facts_version,\
+     chosen_at_ms,replay_released_at_ms";
+
+const STACK_CHOICE_LIVE: &str = "SELECT request_id,execution_id,choice,chosen_facts_version,\
+     chosen_at_ms,replay_released_at_ms
+       FROM upstream_contribution_stack_choices
+      WHERE request_id=?1 AND cleared_at_ms IS NULL";
+
+pub async fn waiting_stack_choices(db: &LocalDb) -> DbResult<Vec<StackChoiceRow>> {
+    db.query_all(
+        format!(
+            "SELECT {STACK_CHOICE_COLUMNS} FROM upstream_contribution_stack_choices
+              WHERE choice='wait' AND cleared_at_ms IS NULL ORDER BY chosen_at_ms"
+        ),
+        (),
+        stack_choice_row,
+    )
+    .await
+}
+
+pub async fn stack_settled(db: &LocalDb, execution_id: &str) -> DbResult<bool> {
+    Ok(db
+        .query_opt(
+            "SELECT 1 FROM upstream_contribution_stack_choices
+              WHERE execution_id=?1 AND choice='wait' AND cleared_at_ms IS NOT NULL LIMIT 1",
+            (execution_id.to_string(),),
+            |r| r.i64(0),
+        )
+        .await?
+        .is_some())
+}
+
+pub async fn stack_replay_released(db: &LocalDb, execution_id: &str) -> DbResult<bool> {
+    Ok(db
+        .query_opt(
+            "SELECT 1 FROM upstream_contribution_stack_choices
+              WHERE execution_id=?1 AND choice='wait' AND cleared_at_ms IS NULL
+                AND replay_released_at_ms IS NOT NULL LIMIT 1",
+            (execution_id.to_string(),),
+            |r| r.i64(0),
+        )
+        .await?
+        .is_some())
+}
+
+pub async fn release_stack_replay(db: &LocalDb, request_id: &str, at_ms: i64) -> DbResult<()> {
+    db.execute(
+        "UPDATE upstream_contribution_stack_choices SET replay_released_at_ms=?2
+          WHERE request_id=?1 AND cleared_at_ms IS NULL AND replay_released_at_ms IS NULL",
+        params![request_id.to_string(), at_ms],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn stack_choice(db: &LocalDb, request_id: &str) -> DbResult<Option<StackChoiceRow>> {
+    db.query_opt(
+        STACK_CHOICE_LIVE,
+        (request_id.to_string(),),
+        stack_choice_row,
+    )
+    .await
+}
+
+pub(crate) async fn stack_choice_conn(
+    conn: &TrackedConnection,
+    request_id: &str,
+) -> DbResult<Option<StackChoiceRow>> {
+    let mut rows = conn
+        .query(STACK_CHOICE_LIVE, params![request_id.to_string()])
+        .await?;
+    match rows.next().await? {
+        Some(row) => stack_choice_row(&row).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn record_stack_choice_conn(
+    conn: &TrackedConnection,
+    row: &StackChoiceRow,
+) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO upstream_contribution_stack_choices
+           (request_id,execution_id,choice,chosen_facts_version,chosen_at_ms,cleared_at_ms)
+         VALUES(?1,?2,?3,?4,?5,NULL)
+         ON CONFLICT(request_id) DO UPDATE SET choice=excluded.choice,
+           chosen_facts_version=excluded.chosen_facts_version,
+           chosen_at_ms=excluded.chosen_at_ms, cleared_at_ms=NULL,
+           replay_released_at_ms=NULL",
+        params![
+            row.request_id.clone(),
+            row.execution_id.clone(),
+            row.choice.as_str(),
+            row.chosen_facts_version,
+            row.chosen_at_ms
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn clear_stack_choice(db: &LocalDb, request_id: &str, at_ms: i64) -> DbResult<()> {
+    db.execute(
+        "UPDATE upstream_contribution_stack_choices SET cleared_at_ms=?2
+          WHERE request_id=?1 AND cleared_at_ms IS NULL",
+        params![request_id.to_string(), at_ms],
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkPush {
     pub request_id: String,
     pub execution_id: String,

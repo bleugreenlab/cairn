@@ -644,6 +644,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "upstream_contribution_fork_pushes",
             "upstream_contribution_settlements",
             "upstream_contribution_sources",
+            "upstream_contribution_stack_choices",
             "upstream_contributions",
             "upstream_ledger_coverage",
             "upstream_ledger_cursors",

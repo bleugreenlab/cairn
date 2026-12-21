@@ -56,6 +56,13 @@ fn target(filing: &ContributionFiling) -> Result<&OpenTarget, String> {
 }
 
 pub(crate) fn refuse_unready(open: &UpstreamContributionOpen) -> Result<(), String> {
+    if let Some(why) = open
+        .stack
+        .as_ref()
+        .and_then(|stack| super::dependency::refusal(stack, &open.upstream_full_name))
+    {
+        return Err(why);
+    }
     if let Some((name, _)) = open
         .contribution_check_observations
         .iter()
@@ -153,6 +160,7 @@ struct Card {
     open: UpstreamContributionOpen,
     body: String,
     document: Value,
+    filer_notices: Vec<(String, String, String)>,
 }
 
 pub(super) async fn settings(
@@ -387,15 +395,22 @@ async fn read_card(
             short(&base_sha)
         ));
     }
-    let (store, read_cut, read_base, read_head) = (
+    let stack =
+        crate::upstream_contributions::stack::stacked_unsettled(&db, &filing.execution_id).await?;
+    let (store, read_cut, read_base, read_head, read_stack) = (
         repo.store.clone(),
         cut.clone(),
         base_sha.clone(),
         head.clone(),
+        stack.clone(),
     );
     let provenance = blocking("provenance read", move || {
         crate::upstream_contributions::cut::verify_fork_provenance(
-            &store, &read_cut, &read_base, &read_head,
+            &store,
+            &read_cut,
+            &read_base,
+            read_stack.as_ref(),
+            &read_head,
         )
         .map_err(|refusal| refusal.to_string())
     })
@@ -516,6 +531,42 @@ async fn read_card(
             "observation": observation.map(|(_, number, _)| format!("cairn://p/{}/check-observations/{number}", repo.key)),
         }));
     }
+    let dependency = match &stack {
+        Some(onto) => Some(
+            super::dependency::read(
+                orch,
+                super::dependency::Inputs {
+                    db: &db,
+                    project_id: &filing.project_id,
+                    request_id: canonical_id.as_deref(),
+                    execution_id: &filing.execution_id,
+                    cut: &cut,
+                    onto,
+                    head: &head,
+                    store: &repo.store,
+                    cut_upstream_tip: &target.cut_upstream_tip,
+                    suites: &super::dependency::contribution_suites(&policy),
+                    governing: &governing,
+                },
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let filer_notices = match (&request, &dependency) {
+        (Some(request), Some(dependency)) => dependency
+            .filer_notice(&request.uri)
+            .map(|(key, content)| {
+                request
+                    .requesters
+                    .iter()
+                    .filter(|c| c.active && !c.run_id.is_empty())
+                    .map(|c| (c.run_id.clone(), key.clone(), content.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
     let fields = super::prose::fields(&policy);
     let disclosure = super::prose::disclosure(&policy);
     let written = super::prose::written(orch, request_id).await?;
@@ -528,6 +579,13 @@ async fn read_card(
         .map(|d| (d.title.clone(), d.body.clone(), d.contribution_id.clone()))
         .unwrap_or_default();
     let rendered = render::render(&body, &author, &fields, &values, disclosure.as_ref())?;
+    let rendered = match dependency
+        .as_ref()
+        .and_then(|d| super::dependency::depends_on_line(&d.binding, &repo.upstream))
+    {
+        Some(line) => render::lead(rendered, line),
+        None => rendered,
+    };
     let template = match (policy.body.source, policy.body.path.as_deref()) {
         (cairn_config::project_settings::ContributionBodySource::Freeform, _) | (_, None) => None,
         (_, Some(path)) => {
@@ -561,6 +619,7 @@ async fn read_card(
             body_sha256: rendered.body_sha256.clone(),
             segments: rendered.segments.clone(),
         },
+        stack: dependency.as_ref().map(|d| d.binding.clone()),
     };
     let sections =
         super::prose::sections_document(orch, &rendered.sections, &written.supplies).await;
@@ -600,6 +659,7 @@ async fn read_card(
         },
         "checks": checks,
         "declaredChecks": declared_checks,
+        "dependency": dependency.as_ref().map(super::dependency::Dependency::document),
         "compliance": compliance,
         "account": {"login": account.login, "id": account.id},
         "title": title,
@@ -616,6 +676,7 @@ async fn read_card(
         open,
         body: rendered.body,
         document,
+        filer_notices,
     })
 }
 
@@ -625,6 +686,11 @@ pub(crate) async fn facts(
     filing: &ContributionFiling,
 ) -> Result<ActorFacts, String> {
     let card = read_card(orch, request_id, filing).await?;
+    for (run_id, key, content) in &card.filer_notices {
+        if let Err(error) = super::super::delivery::notify_filer(orch, run_id, key, content).await {
+            log::warn!("open {key}: dependency notice not delivered: {error}");
+        }
+    }
     Ok(ActorFacts {
         document: card.document,
         running_version: None,
@@ -661,6 +727,11 @@ fn still_stands(
     refuse_unready(now)?;
     if now.contribution_check_observations != accepted.contribution_check_observations {
         return Err(format!("contribution check evidence changed; {again}"));
+    }
+    if now.stack != accepted.stack {
+        return Err(format!(
+            "the contribution this cut stacks on, or the choice to stack on it, changed; {again}"
+        ));
     }
     if now.fork_ref_before != accepted.fork_ref_before {
         return Err(format!(
@@ -1124,12 +1195,51 @@ pub(crate) async fn recover_interrupted(orch: &Orchestrator) -> Result<(), Strin
     first_error.map_or(Ok(()), Err)
 }
 
+async fn release_cut_alone_ref(orch: &Orchestrator, request_id: &str) {
+    use cairn_common::requests::RequestState;
+    let Ok(Some(request)) =
+        cairn_db::storage::requests::get_request(&orch.db.local, request_id).await
+    else {
+        return;
+    };
+    if !matches!(
+        request.state,
+        RequestState::Done
+            | RequestState::Declined
+            | RequestState::Withdrawn
+            | RequestState::Failed
+    ) {
+        return;
+    }
+    let Ok(filing) = stored::decode(request.target.as_deref()) else {
+        return;
+    };
+    if filing.act != ContributionAct::Open {
+        return;
+    }
+    let released = async {
+        let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &filing.project_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let store = super::store_for(orch, &db, &filing.project_id).await?;
+        super::dependency::release_alone_ref(&store, &filing.execution_id).await
+    }
+    .await;
+    if let Err(error) = released {
+        log::warn!(
+            "cut-alone ref of {} not released: {error}",
+            filing.execution_id
+        );
+    }
+}
+
 pub(crate) async fn request_settled(
     orch: &Orchestrator,
     request_id: &str,
     outcome: cairn_db::storage::requests::SettlementOutcome,
 ) -> Result<(), String> {
     use cairn_db::storage::requests::SettlementOutcome;
+    release_cut_alone_ref(orch, request_id).await;
     if matches!(outcome, SettlementOutcome::Done) {
         return Ok(());
     }
@@ -1241,7 +1351,91 @@ mod tests {
                     author: None,
                 }],
             },
+            stack: None,
         }
+    }
+
+    #[test]
+    fn a_dependent_card_is_ready_only_stacked_on_a_dependency_that_stands() {
+        use cairn_common::requests::{
+            DependencyEvidence as Evidence, DependencyStanding as Standing, StackBinding,
+            StackChoice as Choice,
+        };
+        let mut open = accepted();
+        open.authorship.segments[0].author = Some(SegmentAuthor::Supply {
+            event_id: "s".into(),
+        });
+        open.stack = Some(StackBinding {
+            depends_on: 12,
+            dependency_head: "e".repeat(40),
+            review_last: 2,
+            choice: Some(Choice::Stack),
+            evidence: Evidence::Conflict,
+            standing: Standing::Open,
+        });
+        assert!(refuse_unready(&open).is_ok());
+        type Case = (&'static str, fn(&mut StackBinding), Option<&'static str>);
+        let cases: Vec<Case> = vec![
+            ("no choice", |s| s.choice = None, Some("choose to stack")),
+            (
+                "parked",
+                |s| s.choice = Some(Choice::Wait),
+                Some("waits for"),
+            ),
+            (
+                "pending",
+                |s| s.evidence = Evidence::Pending,
+                Some("have not reported"),
+            ),
+            (
+                "refuted",
+                |s| s.evidence = Evidence::Refuted,
+                Some("does not depend"),
+            ),
+            ("verified", |s| s.evidence = Evidence::Verified, None),
+            (
+                "moved",
+                |s| {
+                    s.standing = Standing::Moved {
+                        head: "f".repeat(40),
+                    }
+                },
+                Some("head moved"),
+            ),
+            (
+                "merged",
+                |s| s.standing = Standing::Merged,
+                Some("has merged"),
+            ),
+            (
+                "closed",
+                |s| s.standing = Standing::Closed,
+                Some("without merging"),
+            ),
+        ];
+        for (case, mutate, refused) in cases {
+            let mut changed = open.clone();
+            mutate(changed.stack.as_mut().unwrap());
+            match (refuse_unready(&changed), refused) {
+                (Ok(()), None) => {}
+                (Err(why), Some(expected)) => {
+                    assert!(why.contains(expected), "{case}: {why}");
+                    assert!(why.contains("jundot/omlx#12"), "{case}: {why}");
+                }
+                (ready, _) => panic!("{case}: {ready:?}"),
+            }
+        }
+
+        let checkout = std::path::Path::new(".");
+        assert!(still_stands(&open, &open.clone(), checkout).is_ok());
+        let mut longer = open.clone();
+        longer.stack.as_mut().unwrap().review_last = 3;
+        assert!(still_stands(&open, &longer, checkout)
+            .unwrap_err()
+            .contains("stacks on"));
+        let mut independent = open.clone();
+        independent.stack = None;
+        assert!(still_stands(&open, &independent, checkout).is_err());
     }
 
     #[tokio::test]

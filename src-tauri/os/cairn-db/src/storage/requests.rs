@@ -2060,6 +2060,9 @@ fn validate_open_acceptance(a: &RequestAcceptance) -> DbResult<()> {
         || o.fork_ref_before
             .as_deref()
             .is_some_and(|sha| !commit_hex(sha))
+        || o.stack
+            .as_ref()
+            .is_some_and(|stack| !stack.stacks() || !commit_hex(&stack.dependency_head))
         || o.title_sha256 != sha256_hex(&o.title)
         || !hex64(&o.authorship.body_sha256)
         || !segments_named
@@ -2189,6 +2192,117 @@ pub async fn supply_contribution_fields(
         })
     })
     .await
+}
+
+#[derive(Debug, Clone)]
+pub struct ContributionStackChoice {
+    pub request_id: String,
+    pub execution_id: String,
+    pub revision: i64,
+    pub facts_version: i64,
+    pub operator: PrincipalRef,
+    pub appearance: AppearanceSnapshot,
+    pub choice: cairn_common::requests::StackChoice,
+    pub now: i64,
+}
+
+pub async fn choose_contribution_stacking(
+    db: &LocalDb,
+    chosen: &ContributionStackChoice,
+) -> DbResult<OperatorRequest> {
+    operator(&chosen.operator, &chosen.appearance)?;
+    if chosen.appearance.evidence().transport != AppearanceTransport::AuthenticatedDesktop {
+        return Err(error(
+            "whether a cut stacks is chosen only by the human operator on the desktop card",
+        ));
+    }
+    let chosen = chosen.clone();
+    db.exclusive(move |conn| {
+        let chosen = chosen.clone();
+        Box::pin(async move {
+            let r = get_conn(conn, &chosen.request_id)
+                .await?
+                .ok_or_else(|| error("request not found"))?;
+            if r.state != RequestState::Open
+                || r.revision != chosen.revision
+                || r.kind != RequestKind::UpstreamContribution
+            {
+                return Err(error("stale or non-open request card revision"));
+            }
+            let facts = r
+                .facts
+                .as_ref()
+                .filter(|f| f.version == chosen.facts_version);
+            let Some(facts) = facts else {
+                return Err(error("stale displayed facts"));
+            };
+            let offered = serde_json::from_value::<cairn_common::requests::ActorFacts>(
+                facts.document.clone(),
+            )
+            .ok()
+            .and_then(|facts| facts.upstream_contribution_open)
+            .and_then(|open| open.stack)
+            .is_some_and(|stack| stack.offers_choice());
+            if !offered {
+                return Err(error(
+                    "this card offers no choice to stack: its cut depends on no open contribution",
+                ));
+            }
+            let canonical = r
+                .member_request_ids
+                .first()
+                .cloned()
+                .ok_or_else(|| error("the card has no member request"))?;
+            super::upstream_contribution_open::record_stack_choice_conn(
+                conn,
+                &super::upstream_contribution_open::StackChoiceRow {
+                    request_id: canonical,
+                    execution_id: chosen.execution_id.clone(),
+                    choice: chosen.choice,
+                    chosen_facts_version: chosen.facts_version,
+                    chosen_at_ms: chosen.now * 1000,
+                    replay_released: false,
+                },
+            )
+            .await?;
+            for m in &r.member_request_ids {
+                conn.execute(
+                    "UPDATE requests SET revision=revision+1,updated_at=?2 WHERE id=?1",
+                    params![m.clone(), chosen.now],
+                )
+                .await?;
+            }
+            conn.execute(
+                "UPDATE request_cohorts SET revision=revision+1,updated_at=?2 WHERE id=?1",
+                params![r.cohort_id.clone(), chosen.now],
+            )
+            .await?;
+            changed_many(conn, &r.member_request_ids, Told::Nobody, chosen.now).await?;
+            get_conn(conn, &chosen.request_id)
+                .await?
+                .ok_or_else(|| error("request missing"))
+        })
+    })
+    .await
+}
+
+async fn check_stacking(
+    conn: &TrackedConnection,
+    request_id: &str,
+    stack: Option<&cairn_common::requests::StackBinding>,
+) -> DbResult<()> {
+    let Some(stack) = stack else {
+        return Ok(());
+    };
+    let chosen = super::upstream_contribution_open::stack_choice_conn(conn, request_id)
+        .await?
+        .map(|row| row.choice);
+    if chosen != Some(cairn_common::requests::StackChoice::Stack) || !stack.stacks() {
+        return Err(error(
+            "the card stacks on another contribution only once the operator chose to stack it; choose again and accept the card",
+        ));
+    }
+    Ok(())
 }
 
 fn contribution_act_shaped(c: &cairn_common::requests::UpstreamContributionAct) -> bool {
@@ -3019,6 +3133,7 @@ async fn accept_conn_with_claim(
     }
     if let Some(open) = &a.upstream_contribution_open {
         check_authorship(conn, first, &open.authorship).await?;
+        check_stacking(conn, first, open.stack.as_ref()).await?;
     }
     if let Some(body) = a
         .upstream_contribution

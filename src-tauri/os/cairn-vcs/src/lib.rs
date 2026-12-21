@@ -881,6 +881,45 @@ pub fn import_local_bookmark_ref(
     })
 }
 
+pub fn import_detached_commit(
+    repository_path: &Path,
+    commit: &str,
+    description: &str,
+) -> Result<(), String> {
+    let id = CommitId::try_from_hex(commit)
+        .filter(|_| !commit.is_empty())
+        .ok_or_else(|| format!("`{commit}` is not a hexadecimal commit ID"))?;
+    futures::executor::block_on(async {
+        let repo = load_repo_at_head(repository_path)
+            .await
+            .map_err(|error| error.to_string())?;
+        if repo
+            .index()
+            .has_id(&id)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(());
+        }
+        jj_lib::git::get_git_backend(repo.store())
+            .map_err(|error| error.to_string())?
+            .import_head_commits([&id])
+            .map_err(|error| format!("import {} into the store: {error}", id.hex()))?;
+        let commit = repo
+            .store()
+            .get_commit(&id)
+            .map_err(|error| format!("read {}: {error}", id.hex()))?;
+        let mut tx = repo.start_transaction();
+        tx.repo_mut()
+            .add_head(&commit)
+            .await
+            .map_err(|error| format!("index {}: {error}", id.hex()))?;
+        tx.commit(description.to_string())
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("record {}: {error}", id.hex()))
+    })
+}
+
 pub fn move_local_bookmark(
     repository_path: &Path,
     branch: &str,

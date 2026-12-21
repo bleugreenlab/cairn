@@ -246,6 +246,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Writing a pull-request field: authorship the card's Touch ID acceptance later binds",
     ),
     fixed(
+        "choose_contribution_stacking",
+        OperatorCredential,
+        Evidence::Any,
+        "Choosing whether a cut stacks on another contribution: a choice the card's Touch ID acceptance later binds",
+    ),
+    fixed(
         "secret_store_issue_recovery_code",
         LocalUserVerification,
         Evidence::Any,

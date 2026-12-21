@@ -283,6 +283,7 @@ pub(crate) fn act_digest(
                 check_observations,
                 contribution_check_observations,
                 authorship,
+                stack,
             } = open;
             encoder.field("contribution_act", "open");
             encoder.field("upstream_full_name", upstream_full_name);
@@ -318,6 +319,12 @@ pub(crate) fn act_digest(
                 .map(|segment| serde_json::to_string(segment).unwrap_or_default())
                 .collect();
             encoder.sequence("body_segments", &segments);
+            if let Some(stack) = stack {
+                encoder.field(
+                    "stack",
+                    &serde_json::to_string(stack).expect("serializable stack binding"),
+                );
+            }
         }
         if let Some(act) = contribution {
             let UpstreamContributionAct {
@@ -557,6 +564,7 @@ mod tests {
                     ),
                 ],
             },
+            stack: None,
         }
     }
 
@@ -600,9 +608,19 @@ mod tests {
             },
             |o| o.authorship.segments[0].author = None,
             |o| o.authorship.segments.pop().map(drop).unwrap_or(()),
+            |o| {
+                o.stack = Some(cairn_common::requests::StackBinding {
+                    depends_on: 12,
+                    dependency_head: "f".repeat(40),
+                    review_last: 2,
+                    choice: Some(cairn_common::requests::StackChoice::Stack),
+                    evidence: cairn_common::requests::DependencyEvidence::Conflict,
+                    standing: cairn_common::requests::DependencyStanding::Open,
+                })
+            },
         ];
         let UpstreamContributionOpen { .. } = base.clone();
-        assert_eq!(mutations.len(), 21);
+        assert_eq!(mutations.len(), 22);
         for mutate in mutations {
             let mut changed = base.clone();
             mutate(&mut changed);

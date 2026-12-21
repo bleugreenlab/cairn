@@ -188,6 +188,7 @@ pub(super) async fn dispatch(
                                     orch,
                                     project,
                                     named,
+                                    spec.cut_onto.as_ref(),
                                     spec.branch_target,
                                     spec.continuity.as_ref(),
                                     spec.contribution.is_some(),
@@ -1262,6 +1263,24 @@ fn parse_create_execution_spec(
                 cairn_core::upstream_contributions::cut::CutSourceRef::parse_list(value).map_err(
                     |error| {
                         build_failure(index, item, format!("payload.execution.cutFrom {error}"))
+                    },
+                )?,
+            ),
+        },
+        cut_onto: match obj.get("cutOnto") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(_) if obj.get("cutFrom").is_none_or(serde_json::Value::is_null) => {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "payload.execution.cutOnto stacks a cut on a contribution, so it needs \
+                     `cutFrom`. Nothing was filed.",
+                ))
+            }
+            Some(value) => Some(
+                cairn_core::upstream_contributions::stack::CutOntoRef::parse(value).map_err(
+                    |error| {
+                        build_failure(index, item, format!("payload.execution.cutOnto {error}"))
                     },
                 )?,
             ),

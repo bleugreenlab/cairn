@@ -1580,6 +1580,30 @@ where
     if let crate::execution::continuity::Continuation::Adopt { adopted, .. } = &continuation {
         refuse_fenced_coordinate(orch, store, &adopted.branch)?;
     }
+    let stacked = match &upstream_base {
+        Some(_)
+            if behavior.mints_branch
+                && !behavior.inherits_branch
+                && job.branch.is_none()
+                && continuation.adopt_head().is_none() =>
+        {
+            run_db_borrowed(crate::upstream_contributions::stack::job_anchor(
+                &journal, &job.id,
+            ))?
+        }
+        _ => None,
+    };
+    if let Some(stack) = &stacked {
+        if cairn_core_base::jj::revset_commit(jj, store, &stack.head).is_none() {
+            return Err(format!(
+                "This cut is stacked on {}'s head {}, which is not in the store. Nothing was \
+                 minted.",
+                stack.display(),
+                stack.head.get(..12).unwrap_or(&stack.head)
+            )
+            .into());
+        }
+    }
 
     let contribution_branch = match &continuation {
         crate::execution::continuity::Continuation::Contribution { adopted } => {
@@ -1602,7 +1626,9 @@ where
             existing_branch: contribution_branch.as_deref().or(job.branch.as_deref()),
             recorded_base: job.base_commit.as_deref(),
             base_ref,
-            adopt_head: continuation.adopt_head(),
+            adopt_head: continuation
+                .adopt_head()
+                .or(stacked.as_ref().map(|stack| stack.head.as_str())),
         },
         jj,
         store,
@@ -1626,6 +1652,10 @@ where
     if let Some(branch) = branch.as_deref() {
         refuse_fenced_coordinate(orch, store, branch)?;
     }
+    let base_commit = match stacked {
+        Some(stack) => Some(stack.head),
+        None => base_commit,
+    };
     if let (
         crate::execution::continuity::Continuation::Contribution { adopted },
         Some(branch),

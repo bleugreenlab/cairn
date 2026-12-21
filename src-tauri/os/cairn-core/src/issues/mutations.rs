@@ -21,6 +21,7 @@ pub struct CreateExecutionSpec {
     pub after: Vec<crate::routes::TriggerClause>,
     pub contribution: Option<crate::upstream_contributions::filing::ContributionFiling>,
     pub cut: Option<Vec<crate::upstream_contributions::cut::CutSourceRef>>,
+    pub cut_onto: Option<crate::upstream_contributions::stack::CutOntoRef>,
 }
 
 impl CreateExecutionSpec {
@@ -426,6 +427,7 @@ pub async fn create_issue_in_project_with(
                     orch,
                     &ctx.project_key,
                     named,
+                    spec.cut_onto.as_ref(),
                     spec.branch_target,
                     spec.continuity.as_ref(),
                     spec.contribution.is_some(),

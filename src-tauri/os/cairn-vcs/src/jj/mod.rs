@@ -76,7 +76,7 @@ pub use retire::{
     retire_bookmark_expecting, LocalBranchState, Retirement,
 };
 pub use seal::*;
-pub use store_git::StoreGit;
+pub use store_git::{MergeTree, StoreGit};
 pub use three_way::*;
 pub use workspace::*;
 pub use worktree::*;

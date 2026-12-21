@@ -763,6 +763,7 @@ fn open_acceptance<W: Walk>(
         check_observations,
         contribution_check_observations,
         authorship,
+        stack,
     } = shown;
     let key = |name: &str| format!("upstream_contribution_open.{name}");
     let target = FactField::ContributionTarget;
@@ -837,6 +838,7 @@ fn open_acceptance<W: Walk>(
         contribution_check_observations,
         &current.contribution_check_observations,
     );
+    w.typed(evidence, &key("stack"), stack, &current.stack);
 }
 
 fn contribution_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
@@ -852,6 +854,7 @@ fn contribution_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
             "upstream" => FactField::ContributionUpstream,
             "notes" | "credential" | "grandfathered" => FactField::ContributionNotice,
             "review" => FactField::ContributionReview,
+            "dependency" => FactField::ContributionEvidence,
             "refs" | "forkRef" | "upstreamMoved" => FactField::ContributionUpstream,
             "diff" | "provenance" => FactField::ContributionCommits,
             "declaredChecks" | "compliance" | "account" | "requestedBy" | "replyTo"

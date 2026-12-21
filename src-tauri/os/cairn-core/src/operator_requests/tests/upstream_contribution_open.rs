@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use cairn_common::requests::{OperatorRequest, RequestState, SegmentAuthor, SegmentPart};
 
@@ -122,6 +122,7 @@ async fn cut_with_config(config: &str) -> Option<Open> {
     let cut = UpstreamCut {
         upstream_branch: "main".into(),
         sources: vec![source.clone()],
+        onto: None,
     };
     use crate::models::{ExecutionSettings, RecipeDefinition};
 
@@ -241,21 +242,35 @@ async fn approve(fx: &Open, head: &str) {
 }
 
 async fn file_open(fx: &Open) -> OpenFiling {
-    let store = fx.fork.store.clone();
-    let (cut_read, head) = (fx.cut.clone(), fx.head.clone());
-    let (upstream_tip, provenance) = std::thread::scope(|scope| {
+    file_open_on(fx, None).await
+}
+
+fn upstream_tip(fx: &Open) -> String {
+    std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                let tip = cairn_core_base::jj::remote_bookmark_target(
-                    &store,
+                cairn_core_base::jj::remote_bookmark_target(
+                    &fx.fork.store,
                     cairn_core_base::jj::READ_ONLY_REMOTE,
                     "main",
                 )
                 .unwrap()
-                .unwrap();
-                let provenance =
-                    cut::verify_fork_provenance(&store, &cut_read, &tip, &head).unwrap();
-                (tip, provenance)
+                .unwrap()
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+async fn file_open_on(fx: &Open, stack: Option<crate::models::StackBase>) -> OpenFiling {
+    let store = fx.fork.store.clone();
+    let (cut_read, head) = (fx.cut.clone(), fx.head.clone());
+    let upstream_tip = upstream_tip(fx);
+    let provenance = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                cut::verify_fork_provenance(&store, &cut_read, &upstream_tip, stack.as_ref(), &head)
+                    .unwrap()
             })
             .join()
             .unwrap()
@@ -273,6 +288,7 @@ async fn file_open(fx: &Open) -> OpenFiling {
             upstream_repository: fx.fork.upstream.clone(),
             upstream_branch: "main".into(),
             upstream_tip,
+            stack,
             provenance,
             title: TITLE.into(),
             body: Some("Ports the prefill cache.\n\n## TL;DR\nthe agent's summary\n".into()),
@@ -324,6 +340,27 @@ async fn supply(
                     text: text.into(),
                 },
             ],
+        },
+        principal,
+        appearance,
+    )
+    .await
+}
+
+async fn choose(
+    fx: &Open,
+    card: &OperatorRequest,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    choice: cairn_common::requests::StackChoice,
+) -> Result<OperatorRequest, String> {
+    crate::operator_requests::upstream_contribution::supply::choose_stacking(
+        &fx.orch,
+        crate::operator_requests::upstream_contribution::supply::StackingInput {
+            request_id: card.id.clone(),
+            revision: card.revision,
+            facts_version: card.facts.as_ref().unwrap().version,
+            choice,
         },
         principal,
         appearance,
@@ -511,6 +548,20 @@ async fn an_approved_cut_opens_exactly_the_pull_request_the_card_showed() {
     );
 
     let (operator, appearance) = device_owner(now_ms());
+    assert_eq!(open.stack, None, "an independent cut binds no dependency");
+    let refused = choose(
+        &fx,
+        &shown,
+        &operator,
+        &appearance,
+        cairn_common::requests::StackChoice::Stack,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.contains("depends on another open contribution"),
+        "{refused}"
+    );
     supply(&fx, &shown, &operator, &appearance, "Faster prefill.")
         .await
         .unwrap();
@@ -614,6 +665,154 @@ async fn an_approved_cut_opens_exactly_the_pull_request_the_card_showed() {
         crate::execution::contribution_branch::refuse_replay(&fx.orch.db.local, "job", BRANCH)
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_dependent_cut_is_accepted_only_once_the_operator_stacks_it() {
+    use crate::models::{StackBase, StackEvidence};
+    use cairn_common::requests::{
+        DependencyEvidence, DependencyStanding, StackBinding, StackChoice,
+    };
+    let Some(fx) = approved_cut().await else {
+        return;
+    };
+    approve(&fx, &fx.head).await;
+    let tip = upstream_tip(&fx);
+    sql(
+        &fx.orch,
+        &format!(
+            "INSERT INTO upstream_contributions(id,project_id,upstream_full_name,pr_number,
+               head_repository,head_ref,base_ref,provenance,state,state_observed_at_ms,
+               last_known_head_sha,created_at_ms)
+             VALUES('dependency','project','{up}',5,'bleugreen/omlx','cairn/5-base','main',
+               'opened','open',1,'{tip}',1)",
+            up = fx.fork.upstream
+        ),
+    )
+    .await;
+    let onto = StackBase {
+        contribution_id: "dependency".into(),
+        upstream_full_name: fx.fork.upstream.clone(),
+        pr_number: 5,
+        head_ref: "cairn/5-base".into(),
+        head: tip.clone(),
+        evidence: StackEvidence::Conflict {
+            at: fx.cut.sources[0].commit.clone(),
+            paths: vec!["prefill.rs".into()],
+        },
+    };
+    fx.orch
+        .db
+        .local
+        .execute(
+            "UPDATE executions SET snapshot=json_set(snapshot,'$.cut.onto',json(?1))
+              WHERE id='execution'",
+            (serde_json::to_string(&onto).unwrap(),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::upstream_contributions::stack::stacked_unsettled(&fx.orch.db.local, "execution")
+            .await
+            .unwrap(),
+        Some(onto.clone())
+    );
+    let filed = file_open_on(&fx, Some(onto)).await;
+    assert!(matches!(filed, OpenFiling::Filed { .. }), "{filed:?}");
+
+    let shown = card(&fx).await;
+    let named = format!("{}#5", fx.fork.upstream);
+    assert_eq!(
+        open_facts(&shown).stack,
+        Some(StackBinding {
+            depends_on: 5,
+            dependency_head: tip.clone(),
+            review_last: 1,
+            choice: None,
+            evidence: DependencyEvidence::Conflict,
+            standing: DependencyStanding::Open,
+        })
+    );
+    let document = |card: &OperatorRequest| {
+        card.facts.as_ref().unwrap().document["document"]["dependency"].clone()
+    };
+    let fact = document(&shown);
+    assert_eq!(fact["offers"], true, "{fact}");
+    assert_eq!(fact["commitsToReview"], 1, "{fact}");
+    assert_eq!(fact["evidence"]["paths"][0], "prefill.rs", "{fact}");
+
+    let (operator, appearance) = device_owner(now_ms());
+    supply(&fx, &shown, &operator, &appearance, "Faster prefill.")
+        .await
+        .unwrap();
+    let written = card(&fx).await;
+    let refused = accept_as(&fx.orch, &written, device_owner(now_ms()))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("choose to stack"), "{refused}");
+
+    let agent = PrincipalRef::Agent {
+        node: "cairn://p/project/1/1/builder".into(),
+        run_id: Some("run".into()),
+    };
+    let refused = choose(&fx, &written, &agent, &appearance, StackChoice::Stack)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("chosen only on the card") || refused.contains("Operator"),
+        "{refused}"
+    );
+    let refused = choose(&fx, &shown, &operator, &appearance, StackChoice::Stack)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("changed since it was shown"), "{refused}");
+
+    let parked = choose(&fx, &written, &operator, &appearance, StackChoice::Wait)
+        .await
+        .unwrap();
+    assert_eq!(
+        open_facts(&parked).stack.unwrap().choice,
+        Some(StackChoice::Wait)
+    );
+    let refused = accept_as(&fx.orch, &parked, device_owner(now_ms()))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("waits for"), "{refused}");
+
+    let stacked = choose(&fx, &parked, &operator, &appearance, StackChoice::Stack)
+        .await
+        .unwrap();
+    let open = open_facts(&stacked);
+    assert_eq!(
+        open.stack.as_ref().unwrap().choice,
+        Some(StackChoice::Stack)
+    );
+    assert_eq!(open.authorship.segments[0].part, SegmentPart::DependsOn);
+    let body = stacked.facts.as_ref().unwrap().document["document"]["finalBody"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        body.starts_with(&format!("Depends on {named}; review the last commit.\n\n")),
+        "{body}"
+    );
+    assert_eq!(
+        crate::upstream_contributions::render::sha256_hex(&body),
+        open.authorship.body_sha256
+    );
+    let accepted = accept_as(&fx.orch, &stacked, device_owner(now_ms()))
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.attempts[0]
+            .acceptance
+            .upstream_contribution_open
+            .as_ref()
+            .and_then(|open| open.stack.clone())
+            .map(|stack| stack.depends_on),
+        Some(5)
     );
 }
 
@@ -1183,4 +1382,448 @@ async fn a_reused_branch_cairn_did_not_push_is_never_fast_forwarded() {
 }
 
 #[allow(dead_code)]
-fn unused(_: &Path) {}
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<(String, String)>>);
+
+impl Recorder {
+    fn calls(&self) -> Vec<(String, String)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl crate::operator_requests::upstream_contribution::parked::Replay for Recorder {
+    async fn replay(
+        &self,
+        _orch: &Orchestrator,
+        _db: &cairn_core_base::storage::LocalDb,
+        job_id: &str,
+        branch: &str,
+    ) -> Result<String, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((job_id.to_string(), branch.to_string()));
+        Ok("replayed".to_string())
+    }
+}
+
+async fn waiting_card(fx: &Open) -> (OperatorRequest, String) {
+    use crate::models::{StackBase, StackEvidence};
+    use cairn_common::requests::StackChoice;
+    approve(fx, &fx.head).await;
+    let tip = upstream_tip(fx);
+    sql(
+        &fx.orch,
+        &format!(
+            "INSERT INTO upstream_contributions(id,project_id,upstream_full_name,pr_number,
+               head_repository,head_ref,base_ref,provenance,state,state_observed_at_ms,
+               last_known_head_sha,created_at_ms)
+             VALUES('dependency','project','{up}',5,'bleugreen/omlx','cairn/5-base','main',
+               'opened','open',1,'{tip}',1)",
+            up = fx.fork.upstream
+        ),
+    )
+    .await;
+    let onto = StackBase {
+        contribution_id: "dependency".into(),
+        upstream_full_name: fx.fork.upstream.clone(),
+        pr_number: 5,
+        head_ref: "cairn/5-base".into(),
+        head: tip.clone(),
+        evidence: StackEvidence::Conflict {
+            at: fx.cut.sources[0].commit.clone(),
+            paths: vec!["prefill.rs".into()],
+        },
+    };
+    fx.orch
+        .db
+        .local
+        .execute(
+            "UPDATE executions SET snapshot=json_set(snapshot,'$.cut.onto',json(?1))
+              WHERE id='execution'",
+            (serde_json::to_string(&onto).unwrap(),),
+        )
+        .await
+        .unwrap();
+    let filed = file_open_on(fx, Some(onto)).await;
+    assert!(matches!(filed, OpenFiling::Filed { .. }), "{filed:?}");
+    let shown = card(fx).await;
+    let (operator, appearance) = device_owner(now_ms());
+    supply(fx, &shown, &operator, &appearance, "Faster prefill.")
+        .await
+        .unwrap();
+    let written = card(fx).await;
+    let parked = choose(fx, &written, &operator, &appearance, StackChoice::Wait)
+        .await
+        .unwrap();
+    (parked, tip)
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_parked_card_is_replayed_once_its_dependency_merges_and_shown_again_after_it_lands() {
+    use crate::operator_requests::upstream_contribution::parked;
+    use cairn_common::requests::StackChoice;
+    use cairn_db::storage::upstream_contribution_open as records;
+    let Some(fx) = approved_cut().await else {
+        return;
+    };
+    let (parked_card, tip) = waiting_card(&fx).await;
+    let replays = Recorder::default();
+    let db = &fx.orch.db.local;
+
+    parked::reconcile(&fx.orch, &replays, None).await;
+    assert!(
+        replays.calls().is_empty(),
+        "an open dependency parks the card"
+    );
+
+    let landing = fx.cut.sources[0].commit.clone();
+    sql(
+        &fx.orch,
+        &format!(
+            "UPDATE upstream_contributions SET state='merged', merged_sha='{landing}'
+              WHERE id='dependency'"
+        ),
+    )
+    .await;
+    parked::reconcile(&fx.orch, &replays, None).await;
+    assert!(
+        replays.calls().is_empty(),
+        "a merge upstream has not fetched yet is waited for"
+    );
+    assert!(
+        crate::execution::contribution_branch::refuse_replay(db, "job", BRANCH)
+            .await
+            .is_err()
+    );
+
+    sql(
+        &fx.orch,
+        &format!("UPDATE upstream_contributions SET merged_sha='{tip}' WHERE id='dependency'"),
+    )
+    .await;
+    let carried = fx.head.clone();
+    sql(
+        &fx.orch,
+        &format!(
+            "UPDATE executions SET snapshot=json_set(snapshot,'$.cut.onto.head','{carried}')
+              WHERE id='execution'"
+        ),
+    )
+    .await;
+    parked::reconcile(&fx.orch, &replays, Some("another-dependency")).await;
+    assert!(
+        replays.calls().is_empty(),
+        "another dependency's merge is not this card's"
+    );
+    parked::reconcile(&fx.orch, &replays, Some("dependency")).await;
+    assert_eq!(
+        replays.calls(),
+        vec![("job".to_string(), BRANCH.to_string())]
+    );
+    assert!(
+        crate::execution::contribution_branch::refuse_replay(db, "job", BRANCH)
+            .await
+            .is_ok(),
+        "the merged dependency releases the stacked branch to replay"
+    );
+    let parked_still = card(&fx).await;
+    assert_eq!(
+        open_facts(&parked_still).stack.unwrap().choice,
+        Some(StackChoice::Wait)
+    );
+    assert_eq!(records::waiting_stack_choices(db).await.unwrap().len(), 1);
+
+    sql(
+        &fx.orch,
+        &format!(
+            "UPDATE executions SET snapshot=json_set(snapshot,'$.cut.onto.head','{landing}')
+              WHERE id='execution'"
+        ),
+    )
+    .await;
+    let before = parked_still.facts.as_ref().unwrap().version;
+    parked::reconcile(&fx.orch, &replays, None).await;
+    assert_eq!(
+        replays.calls().len(),
+        1,
+        "a landed replay is not requested again"
+    );
+    assert!(records::waiting_stack_choices(db).await.unwrap().is_empty());
+    assert!(records::stack_settled(db, "execution").await.unwrap());
+    assert_eq!(
+        crate::upstream_contributions::stack::stacked_unsettled(db, "execution")
+            .await
+            .unwrap(),
+        None
+    );
+    let shown = card(&fx).await;
+    assert_eq!(shown.id, parked_card.id);
+    assert!(open_facts(&shown).stack.is_none());
+    let after = shown.facts.as_ref().unwrap().version;
+    assert!(after > before, "{before} -> {after}");
+
+    parked::reconcile(&fx.orch, &replays, None).await;
+    assert_eq!(card(&fx).await.facts.as_ref().unwrap().version, after);
+    assert_eq!(replays.calls().len(), 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn any_replay_of_a_released_stacked_branch_skips_the_dependencys_commits() {
+    use cairn_db::storage::upstream_contribution_open as records;
+    let Some(fx) = approved_cut().await else {
+        return;
+    };
+    let (parked_card, _) = waiting_card(&fx).await;
+    let dependency_head = fx.head.clone();
+    sql(
+        &fx.orch,
+        &format!(
+            "UPDATE executions SET snapshot=json_set(snapshot,'$.cut.onto.head','{dependency_head}')
+              WHERE id='execution'"
+        ),
+    )
+    .await;
+    commit_on_branch(&fx, "more.rs");
+    records::release_stack_replay(&fx.orch.db.local, &parked_card.id, now_ms())
+        .await
+        .unwrap();
+
+    let moved = move_upstream(&fx, "unrelated.rs");
+    replay_branch(&fx).await.unwrap();
+
+    assert_eq!(
+        commits_over(&fx, &moved),
+        "1",
+        "only the cut's own commit is replayed onto upstream"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_replay_after_the_floored_one_landed_needs_no_floor() {
+    use cairn_db::storage::upstream_contribution_open as records;
+    let Some(fx) = approved_cut().await else {
+        return;
+    };
+    let (parked_card, _) = waiting_card(&fx).await;
+    let dependency_head = fx.head.clone();
+    sql(
+        &fx.orch,
+        &format!(
+            "UPDATE executions SET snapshot=json_set(snapshot,'$.cut.onto.head','{dependency_head}')
+              WHERE id='execution'"
+        ),
+    )
+    .await;
+    commit_on_branch(&fx, "more.rs");
+    records::release_stack_replay(&fx.orch.db.local, &parked_card.id, now_ms())
+        .await
+        .unwrap();
+
+    let first = move_upstream(&fx, "unrelated.rs");
+    replay_branch(&fx).await.unwrap();
+    assert_eq!(commits_over(&fx, &first), "1");
+
+    let second = move_upstream(&fx, "unrelated-again.rs");
+    replay_branch(&fx).await.unwrap();
+    assert_eq!(
+        commits_over(&fx, &second),
+        "1",
+        "a branch that no longer carries the dependency is replayed whole"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_merge_catch_up_mode_refuses_the_floored_replay_and_names_its_remedy() {
+    use cairn_db::storage::upstream_contribution_open as records;
+    let Some(fx) = approved_cut().await else {
+        return;
+    };
+    let (parked_card, _) = waiting_card(&fx).await;
+    let dependency_head = fx.head.clone();
+    sql(
+        &fx.orch,
+        &format!(
+            "UPDATE executions SET snapshot=json_set(snapshot,'$.cut.onto.head','{dependency_head}')
+              WHERE id='execution'"
+        ),
+    )
+    .await;
+    commit_on_branch(&fx, "more.rs");
+    records::release_stack_replay(&fx.orch.db.local, &parked_card.id, now_ms())
+        .await
+        .unwrap();
+    crate::orchestrator::catch_up::set(
+        &fx.orch.db.local,
+        crate::orchestrator::catch_up::SetCatchUpMode {
+            project_id: "project",
+            store: &fx.fork.store,
+            bookmark: BRANCH,
+            job_id: "job",
+            actor: "operator",
+            review_paths: &[],
+            reviewed_through: &dependency_head,
+        },
+    )
+    .await
+    .unwrap();
+
+    move_upstream(&fx, "unrelated.rs");
+    let refused = replay_branch(&fx).await.unwrap_err();
+    assert!(refused.contains("end the merge catch-up mode"), "{refused}");
+}
+
+fn move_upstream(fx: &Open, file: &str) -> String {
+    let checkout = &fx.fork.checkout;
+    std::fs::write(checkout.join(file), "pub fn unrelated() {}\n").unwrap();
+    cairn_core_base::jj::tests::git(checkout, &["add", "-A"]);
+    cairn_core_base::jj::tests::git(checkout, &["commit", "-q", "-m", "unrelated"]);
+    cairn_core_base::jj::tests::git(checkout, &["push", "-q", "upstream", "main"]);
+    let moved = git_stdout(checkout, &["rev-parse", "HEAD"]);
+    let (jj, store) = (fx.fork.jj.clone(), fx.fork.store.clone());
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                cairn_core_base::jj::import_remote_bookmark(&jj, &store, "upstream", "main")
+                    .unwrap();
+            })
+            .join()
+            .unwrap()
+    });
+    moved
+}
+
+async fn replay_branch(fx: &Open) -> Result<(), String> {
+    crate::orchestrator::base_advance::request_branch_replay(
+        &fx.orch,
+        &fx.orch.db.local,
+        "job",
+        BRANCH,
+        None,
+        false,
+        None,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+fn commits_over(fx: &Open, base: &str) -> String {
+    let replayed =
+        cairn_core_base::jj::bookmark_commit(&fx.fork.jj, &fx.fork.store, BRANCH).unwrap();
+    cairn_vcs::jj::StoreGit::of(&fx.fork.store)
+        .unwrap()
+        .output(&["rev-list", "--count", &format!("{base}..{replayed}")])
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_closed_dependency_leaves_a_parked_card_with_nothing_to_offer() {
+    use crate::operator_requests::upstream_contribution::parked;
+    use cairn_common::requests::DependencyStanding;
+    let Some(fx) = approved_cut().await else {
+        return;
+    };
+    let (_, _) = waiting_card(&fx).await;
+    let replays = Recorder::default();
+    sql(
+        &fx.orch,
+        "UPDATE upstream_contributions SET state='closed' WHERE id='dependency'",
+    )
+    .await;
+    parked::reconcile(&fx.orch, &replays, None).await;
+    let shown = card(&fx).await;
+    let stack = open_facts(&shown)
+        .stack
+        .expect("the dependency is still named");
+    assert_eq!(stack.standing, DependencyStanding::Closed);
+    assert!(!stack.offers_choice());
+    let refused = accept_as(&fx.orch, &shown, device_owner(now_ms()))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("closed without merging"), "{refused}");
+    let version = shown.facts.as_ref().unwrap().version;
+    parked::reconcile(&fx.orch, &replays, None).await;
+    assert_eq!(card(&fx).await.facts.as_ref().unwrap().version, version);
+    assert!(replays.calls().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_checks_claimed_cuts_alone_commit_is_anchored_until_its_request_ends() {
+    use crate::models::{StackBase, StackEvidence};
+    let Some(fx) = approved_cut().await else {
+        return;
+    };
+    approve(&fx, &fx.head).await;
+    let tip = upstream_tip(&fx);
+    let onto = StackBase {
+        contribution_id: "dependency".into(),
+        upstream_full_name: fx.fork.upstream.clone(),
+        pr_number: 5,
+        head_ref: "cairn/5-base".into(),
+        head: tip,
+        evidence: StackEvidence::ChecksClaimed,
+    };
+    let filed = file_open_on(&fx, Some(onto)).await;
+    assert!(matches!(filed, OpenFiling::Filed { .. }), "{filed:?}");
+    let anchored = || {
+        cairn_vcs::jj::StoreGit::of(&fx.fork.store)
+            .unwrap()
+            .output(&["rev-parse", "--verify", "refs/cairn/cut-alone/execution"])
+    };
+    assert!(anchored().is_ok(), "the commit its checks run on has a ref");
+    let alone = anchored().unwrap().trim().to_string();
+    let indexed = std::thread::scope(|scope| {
+        scope
+            .spawn(|| cairn_vcs::operation_indexing(&fx.fork.store, &[alone.as_str()]))
+            .join()
+            .unwrap()
+    });
+    assert!(
+        indexed.is_ok(),
+        "check planning pins an operation that indexes the alone commit: {indexed:?}"
+    );
+    let op_heads = || {
+        let mut heads = std::fs::read_dir(fx.fork.store.join(".jj/repo/op_heads/heads"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        heads.sort();
+        heads
+    };
+    let before = op_heads();
+    cairn_vcs::import_detached_commit(&fx.fork.store, &alone, "index again").unwrap();
+    assert_eq!(
+        op_heads(),
+        before,
+        "re-indexing an indexed commit writes nothing"
+    );
+    let shown = card(&fx).await;
+    let (operator, appearance) = device_owner(now_ms());
+    decline(
+        &fx.orch,
+        &shown.id,
+        shown.revision,
+        "not now",
+        &operator,
+        &appearance,
+    )
+    .await
+    .unwrap();
+    crate::operator_requests::upstream_contribution::open::request_settled(
+        &fx.orch,
+        &shown.id,
+        cairn_db::storage::requests::SettlementOutcome::Declined,
+    )
+    .await
+    .unwrap();
+    assert!(anchored().is_err(), "a resolved request releases the ref");
+}

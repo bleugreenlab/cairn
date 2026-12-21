@@ -49,6 +49,7 @@ pub fn spawn_poller(orch: &Orchestrator) {
                     }
                 }
             }
+            crate::operator_requests::upstream_contribution::parked::reconcile_parked(&orch).await;
         }
     });
     let scans = orch.clone();
@@ -119,6 +120,10 @@ pub(crate) async fn poll_row(
     report("settle", refresh::settle_observation(orch, db, &row).await);
     if row.state == store::ContributionState::Merged && row.merged_sha.is_some() {
         report("mark sources", ledger::mark_by_record(db, &row).await);
+        crate::operator_requests::upstream_contribution::parked::reconcile_dependents(
+            orch, &row.id,
+        )
+        .await;
     }
     report("deliver activity", activity::deliver(orch, db, &row).await);
     if row.state.is_settled() {

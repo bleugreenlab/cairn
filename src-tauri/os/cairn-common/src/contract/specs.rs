@@ -302,6 +302,11 @@ pub(crate) const EXECUTION_CUT_FROM: KeySpec = KeySpec::new(
     KeyType::Array(&KeyType::Any),
     "fork issues of this project whose landings on the fork's default branch this execution ports onto upstream's default branch, e.g. {cutFrom:[\"cairn/8601\",\"#8605\"]}: each `<project>/<number>`, `#<number>` or `<number>`, once. Cairn resolves each to its one merged landing and refuses, filing nothing, unless the project follows its upstream, the landing is in the fork's history and not yet upstream's, and the recipe builds and ends in a PR. The branch starts at upstream's tip (`<branch>@upstream`, read-only); every commit names the landings it carries in a `Cairn-Fork-Commit: <landing commit> <project>/<number>` trailer, which the PR step verifies. The PR step files a contribution request instead of a fork PR and pushes nothing. Not with `contribution`, `branch: base` or a continuity coordinate",
 );
+pub(crate) const EXECUTION_CUT_ONTO: KeySpec = KeySpec::new(
+    "cutOnto",
+    KeyType::Str,
+    "with `cutFrom` only: the open contribution this cut builds on, by its upstream pull request, e.g. {cutOnto:\"#5781\"}: `#N` or `owner/name#N`. Cairn stacks a cut by itself when its landings do not apply on upstream's tip alone and an open contribution's head makes them apply; name one when the landings apply alone but the contribution checks fail without it. Cairn refuses, filing nothing, unless the contribution is this project's, open or draft, carries only fork landings that precede the cut's and that upstream lacks, and the cut's landings apply on its head. The branch then starts at that head and its PR step verifies only the commits on top of it",
+);
 pub(crate) const EXECUTION_DELIVER: KeySpec = KeySpec::new(
     "deliver",
     KeyType::Any,
@@ -336,7 +341,7 @@ pub(crate) const EXECUTION_SKILLS: KeySpec = KeySpec::new(
 pub(crate) const EXECUTION: KeySpec = KeySpec::new(
     "execution",
     KeyType::Object,
-    "true | {recipe?, deliver?, plan?, review?, team?, models?, skills?, branch?, continuity?, contribution?, cutFrom?, overrides?, after?} — omit to create only the issue. Use true to start the configured default recipe, or supply an object to name a recipe or declare execution settings. A supplied field replaces its preset default; explicit auto asks policy instead. Without a recipe, declarative fields compile a standalone execution rather than selecting the default recipe. Legacy DAG overrides and declarative fields cannot be combined. Use after to hold the execution until every gate is satisfied. The execution read shows both requested and effective settings.",
+    "true | {recipe?, deliver?, plan?, review?, team?, models?, skills?, branch?, continuity?, contribution?, cutFrom?, cutOnto?, overrides?, after?} — omit to create only the issue. Use true to start the configured default recipe, or supply an object to name a recipe or declare execution settings. A supplied field replaces its preset default; explicit auto asks policy instead. Without a recipe, declarative fields compile a standalone execution rather than selecting the default recipe. Legacy DAG overrides and declarative fields cannot be combined. Use after to hold the execution until every gate is satisfied. The execution read shows both requested and effective settings.",
 )
 .with_nested(
     &[
@@ -352,6 +357,7 @@ pub(crate) const EXECUTION: KeySpec = KeySpec::new(
         EXECUTION_CONTINUITY,
         EXECUTION_CONTRIBUTION,
         EXECUTION_CUT_FROM,
+        EXECUTION_CUT_ONTO,
         LAUNCH_OVERRIDES,
         AFTER_GATES,
     ],

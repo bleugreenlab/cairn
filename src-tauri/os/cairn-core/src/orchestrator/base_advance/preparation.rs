@@ -2836,6 +2836,33 @@ impl Context<'_> {
         #[cfg(test)]
         tests::observe_replay(&self.store, tests::ReplayAdmissionObservation::Dependents);
         let snapshot = snapshot.with_dependent_bookmarks(self.dependents().await?);
+        let replay_floor =
+            crate::upstream_contributions::stack::replay_floor(self.db, &relationship.owner_job_id)
+                .await
+                .map_err(PreparationRefusal::Repository)?;
+        let replay_floor = match replay_floor {
+            Some(floor) => cairn_vcs::jj::StoreGit::of(&self.store)
+                .and_then(|git| git.is_ancestor(&floor, &coordinate.head))
+                .map_err(PreparationRefusal::Repository)?
+                .then_some(floor),
+            None => None,
+        };
+        let snapshot = match replay_floor {
+            Some(floor) if merge_mode => {
+                return Err(PreparationRefusal::Unresolved {
+                    coordinate: branch.to_string(),
+                    reason: format!(
+                        "`{branch}` is stacked on a merged dependency whose commits a replay \
+                         must skip (from {floor}), and a merge catch-up cannot skip them; end \
+                         the merge catch-up mode on `{branch}` so it can be replayed onto upstream"
+                    ),
+                })
+            }
+            Some(floor) => snapshot
+                .with_replay_floor(&floor)
+                .map_err(|error| PreparationRefusal::Repository(error.to_string()))?,
+            None => snapshot,
+        };
         let (guard, snapshot, inherited) = match self.inherited_drops(guard, snapshot).await? {
             Inherited::Claims(guard, snapshot, claims) => (guard, *snapshot, claims),
             Inherited::TimedOut => {

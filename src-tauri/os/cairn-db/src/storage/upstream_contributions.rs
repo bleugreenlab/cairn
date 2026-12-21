@@ -144,6 +144,25 @@ pub async fn find_by_pr(
 }
 
 /// The contribution an issue stewards, if it stewards one.
+pub async fn stackable(
+    db: &LocalDb,
+    project_id: &str,
+    upstream_full_name: &str,
+) -> DbResult<Vec<ContributionRow>> {
+    db.query_all(
+        format!(
+            "SELECT {COLUMNS} FROM upstream_contributions \
+             WHERE project_id=?1 AND upstream_full_name=?2 COLLATE NOCASE \
+               AND state IN ('draft','open') AND pr_number IS NOT NULL \
+               AND last_known_head_sha IS NOT NULL AND last_known_head_sha != '' \
+             ORDER BY created_at_ms, id"
+        ),
+        (project_id.to_string(), upstream_full_name.to_string()),
+        row,
+    )
+    .await
+}
+
 pub async fn for_issue(db: &LocalDb, issue_id: &str) -> DbResult<Option<ContributionRow>> {
     db.query_opt(
         format!(

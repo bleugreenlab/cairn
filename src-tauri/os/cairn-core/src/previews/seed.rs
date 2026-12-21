@@ -145,6 +145,7 @@ const COPY: &[&str] = &[
     "upstream_contribution_drafts",
     "upstream_contribution_field_supplies",
     "upstream_contribution_fork_pushes",
+    "upstream_contribution_stack_choices",
     "vibe_axes",
     "workspaces",
 ];

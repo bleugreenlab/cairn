@@ -907,6 +907,89 @@ pub struct UpstreamContributionOpen {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub contribution_check_observations: std::collections::BTreeMap<String, Option<String>>,
     pub authorship: ContributionAuthorship,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<StackBinding>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackChoice {
+    Stack,
+    Wait,
+}
+
+impl StackChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stack => "stack",
+            Self::Wait => "wait",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "stack" => Ok(Self::Stack),
+            "wait" => Ok(Self::Wait),
+            other => Err(format!(
+                "`{other}` is not a stacking choice; the choices are stack and wait"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyEvidence {
+    Conflict,
+    Pending,
+    Verified,
+    Refuted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DependencyStanding {
+    Open,
+    Moved { head: String },
+    Merged,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StackBinding {
+    pub depends_on: i64,
+    pub dependency_head: String,
+    pub review_last: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<StackChoice>,
+    pub evidence: DependencyEvidence,
+    pub standing: DependencyStanding,
+}
+
+impl StackBinding {
+    pub fn offers_choice(&self) -> bool {
+        self.standing == DependencyStanding::Open
+            && matches!(
+                self.evidence,
+                DependencyEvidence::Conflict
+                    | DependencyEvidence::Pending
+                    | DependencyEvidence::Verified
+            )
+    }
+
+    pub fn stacks(&self) -> bool {
+        self.offers_choice()
+            && self.evidence != DependencyEvidence::Pending
+            && self.choice == Some(StackChoice::Stack)
+            && self.depends_on > 0
+            && self.review_last > 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -937,6 +1020,7 @@ pub enum SegmentPart {
     AgentPart,
     Disclosure,
     InReplyTo,
+    DependsOn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -4,12 +4,108 @@ pub struct StoreGit {
     git_dir: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeTree {
+    Clean { tree: String },
+    Conflicted { paths: Vec<String> },
+}
+
 impl StoreGit {
     pub fn of(store: &Path) -> Result<Self, String> {
-        Ok(Self {
-            git_dir: super::store_git_dir(store)
-                .ok_or_else(|| format!("resolve the backing repository of {}", store.display()))?,
-        })
+        Ok(Self::at(super::store_git_dir(store).ok_or_else(|| {
+            format!("resolve the backing repository of {}", store.display())
+        })?))
+    }
+
+    pub fn at(git_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            git_dir: git_dir.into(),
+        }
+    }
+
+    pub fn merge_tree(&self, base: &str, ours: &str, theirs: &str) -> Result<MergeTree, String> {
+        let merge_base = format!("--merge-base={base}");
+        let args = [
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            merge_base.as_str(),
+            ours,
+            theirs,
+        ];
+        let output = self
+            .command(&args)
+            .output()
+            .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut fields = stdout
+            .split('\0')
+            .map(|field| field.trim_matches('\n'))
+            .filter(|field| !field.is_empty());
+        match output.status.code() {
+            Some(0) => Ok(MergeTree::Clean {
+                tree: fields
+                    .next()
+                    .ok_or_else(|| format!("git {} wrote no tree", args.join(" ")))?
+                    .to_string(),
+            }),
+            Some(1) => {
+                fields.next();
+                let mut paths: Vec<String> = Vec::new();
+                for path in fields {
+                    if !paths.iter().any(|seen| seen == path) {
+                        paths.push(path.to_string());
+                    }
+                }
+                Ok(MergeTree::Conflicted { paths })
+            }
+            _ => Err(format!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+        }
+    }
+
+    pub fn commit_tree(
+        &self,
+        tree: &str,
+        parent: &str,
+        message: &str,
+        date: &str,
+    ) -> Result<String, String> {
+        // WHY: the store's repository may carry no identity of its own, and a
+        // signing config would prompt for a key on a commit nothing publishes.
+        // The fixed identity and caller's date make the same inputs name the
+        // same commit, so a probe commit can be rebuilt instead of recorded.
+        let args = [
+            "-c",
+            "user.name=Cairn",
+            "-c",
+            "user.email=cairn@localhost",
+            "commit-tree",
+            "--no-gpg-sign",
+            tree,
+            "-p",
+            parent,
+            "-m",
+            message,
+        ];
+        let output = self
+            .command(&args)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .map_err(|error| format!("git commit-tree: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "git commit-tree: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
     fn command(&self, args: &[&str]) -> std::process::Command {

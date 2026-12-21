@@ -397,6 +397,7 @@ upstream_contribution_field_supplies id:0o request_id:0o produced_revision:0o op
 upstream_contribution_fork_pushes request_id:0o execution_id:0o origin_repository:0o head_branch:0o commit_sha:0o intended_at_ms:0o pushed_at_ms:0o released_at_ms:0o create_attempt_id:0o
 upstream_contribution_settlements id:0o contribution_id:0o round_execution_id:0o issue_id:0o status:0o state:0o merged_sha:0o settled_at:0o observed_at_ms:0o holder:0o applied_at_ms:0o filer_told_at_ms:0o created_at_ms:0o
 upstream_contribution_sources contribution_id:0o fork_commit:0o issue_id:0o referenced_state:0o
+upstream_contribution_stack_choices request_id:0o execution_id:0o choice:0o chosen_facts_version:0o chosen_at_ms:0o replay_released_at_ms:0o cleared_at_ms:0o
 upstream_contributions id:0o project_id:0o upstream_full_name:0o pr_number:0o head_repository:0o head_ref:0o base_ref:0o base_sha_at_open:0o provenance:0o opened_by_request_id:0o opened_acceptance_id:0o imported_head_sha:0o imported_verified_at_ms:0o filing_issue_id:0o steward_execution_id:0o claim_issue_id:0o claim_execution_id:0o claimed_at_ms:0o state:0o state_observed_at_ms:0o merged_sha:0o last_known_head_sha:0o last_update_request_id:0o settled_at:0o created_at_ms:0o activity_since_ms:0o final_activity_due_at_ms:0o
 upstream_ledger_coverage project_id:0o compared:0o
 upstream_ledger_cursors project_id:0o upstream_branch:0o scanned_through:0o scanned_at_ms:0o

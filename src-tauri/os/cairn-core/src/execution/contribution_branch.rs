@@ -232,6 +232,20 @@ pub async fn refuse_replay(db: &LocalDb, owner_job_id: &str, branch: &str) -> Re
     let Some(execution_id) = job_execution(db, owner_job_id).await? else {
         return Ok(());
     };
+    if let Some(stack) =
+        crate::upstream_contributions::stack::stacked_unsettled(db, &execution_id).await?
+    {
+        if !crate::upstream_contributions::stack::replay_released(db, &execution_id).await? {
+            return Err(format!(
+                "`{branch}` is stacked on {}'s head {} and is not replayed while {} is unmerged: \
+                 a replay onto upstream's tip would drop the commits it builds on. Add commits on \
+                 top of it instead",
+                stack.display(),
+                stack.head.get(..12).unwrap_or(&stack.head),
+                stack.display()
+            ));
+        }
+    }
     let published =
         cairn_db::storage::upstream_contribution_open::unreleased_fork_push(db, &execution_id)
             .await

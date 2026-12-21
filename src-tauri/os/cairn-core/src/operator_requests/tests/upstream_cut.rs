@@ -124,7 +124,16 @@ fn named(numbers: &[&str]) -> Vec<CutSourceRef> {
 }
 
 async fn resolve(fx: &Cut, numbers: &[&str]) -> Result<cut::ResolvedCut, String> {
-    cut::resolve(&fx.orch, "project", &named(numbers), None, None, false).await
+    cut::resolve(
+        &fx.orch,
+        "project",
+        &named(numbers),
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
 }
 
 fn commit(fx: &Cut, file: &str, message: &str) -> String {
@@ -474,6 +483,126 @@ async fn filing_a_cut_refuses_what_it_cannot_carry() {
     for refusal in [no_landing, missing, other, gone, upstreamed, off] {
         assert!(refusal.ends_with("Nothing was filed."), "{refusal}");
     }
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_cut_that_needs_an_open_contribution_stacks_on_its_head() {
+    let Some(fx) = forked().await else {
+        return;
+    };
+    let upstream_tip = git_stdout(&fx.checkout, &["rev-parse", "upstream/main"]);
+    let land = |content: &str, message: &str| {
+        std::fs::write(fx.checkout.join("shared.rs"), content).unwrap();
+        git(&fx.checkout, &["add", "-A"]);
+        git(&fx.checkout, &["commit", "-q", "-m", message]);
+        git_stdout(&fx.checkout, &["rev-parse", "HEAD"])
+    };
+    let dependency = land("a\n", "shared a (#3)");
+    let dependent = land("b\n", "shared b (#4)");
+    git(
+        &fx.checkout,
+        &["checkout", "-q", "-b", "port", &upstream_tip],
+    );
+    let port = land("a\n", "port shared a");
+    git(&fx.checkout, &["checkout", "-q", "main"]);
+    fx.orch
+        .db
+        .local
+        .execute_script(format!(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('dep','project',3,'Shared a','active',1,1),
+                     ('dependent','project',4,'Shared b','active',1,1);
+             INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch,
+               target_branch, status, opened_at, updated_at, merged_at, merged_commit)
+             VALUES ('mr-3', 'source-job-3', 'project', 'dep', 'A', 'agent/a', 'main',
+                     'merged', 3, 3, 3, '{dependency}'),
+                    ('mr-4', 'source-job-4', 'project', 'dependent', 'B', 'agent/b', 'main',
+                     'merged', 4, 4, 4, '{dependent}');"
+        ))
+        .await
+        .unwrap();
+    import_upstream(&fx);
+
+    let refused = resolve(&fx, &["#4"]).await.unwrap_err();
+    for expected in [
+        "project/4's landing",
+        "conflicts in shared.rs",
+        "project/3 (",
+        "Nothing was filed.",
+    ] {
+        assert!(refused.contains(expected), "{expected}: {refused}");
+    }
+
+    fx.orch
+        .db
+        .local
+        .execute_script(format!(
+            "INSERT INTO upstream_contributions (id, project_id, upstream_full_name, pr_number,
+               head_repository, head_ref, base_ref, provenance, state, state_observed_at_ms,
+               last_known_head_sha, created_at_ms)
+             VALUES ('c-unrelated', 'project', 'up/fork', 10, 'me/fork', 'cairn/2-feature',
+                     'main', 'opened', 'open', 1, '{unrelated}', 1),
+                    ('c-dep', 'project', 'up/fork', 11, 'me/fork', 'cairn/3-shared-a',
+                     'main', 'opened', 'open', 1, '{port}', 2);
+             INSERT INTO upstream_contribution_sources (contribution_id, fork_commit)
+             VALUES ('c-unrelated', '{unrelated}'), ('c-dep', '{dependency}');",
+            unrelated = fx.landings[0],
+        ))
+        .await
+        .unwrap();
+    let onto = resolve(&fx, &["#4"]).await.unwrap().cut.onto.unwrap();
+    assert_eq!(
+        (
+            onto.contribution_id.as_str(),
+            onto.pr_number,
+            onto.head.as_str()
+        ),
+        ("c-dep", 11, port.as_str())
+    );
+    assert_eq!(
+        onto.evidence,
+        crate::models::StackEvidence::Conflict {
+            at: dependent.clone(),
+            paths: vec!["shared.rs".into()]
+        }
+    );
+    assert!(resolve(&fx, &["#2"]).await.unwrap().cut.onto.is_none());
+
+    let proposed = crate::upstream_contributions::stack::CutOntoRef {
+        repository: None,
+        number: 11,
+    };
+    let explicit = |numbers: &'static [&'static str]| {
+        let (orch, proposed) = (&fx.orch, &proposed);
+        async move {
+            cut::resolve(
+                orch,
+                "project",
+                &named(numbers),
+                Some(proposed),
+                None,
+                None,
+                false,
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        explicit(&["#4"])
+            .await
+            .unwrap()
+            .cut
+            .onto
+            .unwrap()
+            .contribution_id,
+        "c-dep"
+    );
+    let later = explicit(&["#2"]).await.unwrap_err();
+    assert!(
+        later.contains("precede this cut's first landing"),
+        "{later}"
+    );
 }
 
 #[tokio::test]

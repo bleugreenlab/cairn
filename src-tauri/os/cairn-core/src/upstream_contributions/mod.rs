@@ -19,6 +19,7 @@ pub mod ledger;
 pub mod poll;
 pub mod refresh;
 pub mod render;
+pub mod stack;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 

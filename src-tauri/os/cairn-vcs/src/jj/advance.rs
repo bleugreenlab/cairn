@@ -89,12 +89,18 @@ pub struct BranchAdvanceSnapshot {
     coordinate: AdvanceCoordinate,
     base_ref: BaseRef,
     dependent_bookmarks: Option<HashSet<String>>,
+    replay_floor: Option<CommitId>,
     cost: Option<ReplayCostProbe>,
     regenerable: Option<RegenerablePaths>,
     _lease: super::object_lease::ObjectLease,
 }
 
 impl BranchAdvanceSnapshot {
+    pub fn with_replay_floor(mut self, floor: &str) -> Result<Self, AdvanceComputeError> {
+        self.replay_floor = Some(parsed_evidence(self.repo.as_ref(), floor)?);
+        Ok(self)
+    }
+
     pub fn with_regenerable_paths(mut self, paths: RegenerablePaths) -> Self {
         self.regenerable = Some(paths);
         self
@@ -391,6 +397,7 @@ fn capture_replay_typed(
             BaseRef::Symbol
         },
         dependent_bookmarks: None,
+        replay_floor: None,
         cost: None,
         regenerable: None,
         _lease: lease,
@@ -3583,7 +3590,22 @@ async fn compute_candidate(
             .index()
             .checked_is_ancestor(ours.id(), base.id())
             .map_err(compute_error)?;
-    let commits = branch_commits(repo.as_ref(), ours.id(), base.id(), deadline, None).await?;
+    let floor = match &snapshot.replay_floor {
+        Some(floor) => {
+            if !repo
+                .index()
+                .checked_is_ancestor(floor, ours.id())
+                .map_err(compute_error)?
+            {
+                return Err(compute_error(
+                    "the replay floor is not an ancestor of the branch head",
+                ));
+            }
+            floor.clone()
+        }
+        None => base.id().clone(),
+    };
+    let commits = branch_commits(repo.as_ref(), ours.id(), &floor, deadline, None).await?;
     let flagged_in_history = commits
         .iter()
         .filter(|commit| commit.has_conflict())
@@ -3596,7 +3618,7 @@ async fn compute_candidate(
         replay_boundaries(snapshot, &commits, &ours, &base, deadline).await?;
     let proven_base_versions: HashSet<_> = mapping.keys().cloned().collect();
     let mut dropped_ids = HashSet::new();
-    let range = format!("({}..{})", base.id().hex(), ours.id().hex());
+    let range = format!("({}..{})", floor.hex(), ours.id().hex());
     let rewrite_scope = if needs_rebase {
         range.clone()
     } else {
@@ -6734,6 +6756,119 @@ mod tests {
         fn snapshot(&self) -> BranchAdvanceSnapshot {
             capture_branch_advance(&self.store, "feature", "main").unwrap()
         }
+    }
+
+    struct StackedFixture {
+        _home: TempDir,
+        project: TempDir,
+        jj: JjEnv,
+        store: PathBuf,
+        dependency_head: String,
+    }
+
+    impl StackedFixture {
+        fn new(merge_style: &[&str]) -> Option<Self> {
+            let bin = jj_bin()?;
+            let home = TempDir::new().unwrap();
+            let project = TempDir::new().unwrap();
+            let dir = project.path();
+            init_project(dir);
+            std::fs::write(dir.join("common.txt"), "original\n").unwrap();
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "-qm", "common ancestor"]);
+            git(dir, &["checkout", "-qb", "feature"]);
+            for (path, message) in [("d1.txt", "dependency one"), ("d2.txt", "dependency two")] {
+                std::fs::write(dir.join(path), "dependency\n").unwrap();
+                git(dir, &["add", "-A"]);
+                git(dir, &["commit", "-qm", message]);
+            }
+            let dependency_head = git_stdout(dir, &["rev-parse", "HEAD"]);
+            git(dir, &["branch", "dependency"]);
+            for (path, message) in [("s1.txt", "own one"), ("s2.txt", "own two")] {
+                std::fs::write(dir.join(path), "own\n").unwrap();
+                git(dir, &["add", "-A"]);
+                git(dir, &["commit", "-qm", message]);
+            }
+            git(dir, &["checkout", "-q", "main"]);
+            let mut merge = vec!["merge"];
+            merge.extend_from_slice(merge_style);
+            merge.push("dependency");
+            git(dir, &merge);
+            if merge_style.contains(&"--squash") {
+                git(dir, &["commit", "-qm", "squash of the dependency"]);
+            }
+            std::fs::write(dir.join("later.txt"), "later\n").unwrap();
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "-qm", "later upstream work"]);
+            let jj = JjEnv::resolve(&bin, home.path());
+            let store = home.path().join("store");
+            ensure_project_store(&jj, &store, dir).unwrap();
+            Some(Self {
+                _home: home,
+                project,
+                jj,
+                store,
+                dependency_head,
+            })
+        }
+
+        fn replayed_own_commits(&self) -> Vec<String> {
+            let snapshot = capture_branch_advance(&self.store, "feature", "main")
+                .unwrap()
+                .with_replay_floor(&self.dependency_head)
+                .unwrap();
+            let base = snapshot.coordinate.base.clone();
+            let candidate =
+                compute_branch_advance(&self.jj, snapshot, None, Duration::from_secs(60))
+                    .unwrap_or_else(|error| panic!("{error:?}"));
+            let mut subjects = Vec::new();
+            let mut next = candidate.head.clone();
+            while next.id().hex() != base {
+                subjects.push(next.description().trim().to_string());
+                let parent = next.parent_ids().first().unwrap().clone();
+                next = candidate.head.store().get_commit(&parent).unwrap();
+            }
+            for path in ["s1.txt", "s2.txt", "d1.txt", "d2.txt", "later.txt"] {
+                let show = std::process::Command::new("git")
+                    .current_dir(self.project.path())
+                    .args([
+                        "cat-file",
+                        "-e",
+                        &format!("{}:{path}", candidate.head.id().hex()),
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(show.success(), "{path} is in the replayed tree");
+            }
+            subjects
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn a_stacked_replay_from_the_dependency_head_carries_only_the_cuts_commits_over_a_squash_merge()
+    {
+        let Some(fixture) = StackedFixture::new(&["--squash"]) else {
+            return;
+        };
+        assert_eq!(
+            fixture.replayed_own_commits(),
+            vec!["own two".to_string(), "own one".to_string()]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn a_stacked_replay_from_the_dependency_head_carries_only_the_cuts_commits_over_a_merge_commit()
+    {
+        let Some(fixture) = StackedFixture::new(&["--no-ff", "-q", "-m", "merge the dependency"])
+        else {
+            return;
+        };
+        assert_eq!(
+            fixture.replayed_own_commits(),
+            vec!["own two".to_string(), "own one".to_string()]
+        );
     }
 
     #[test]

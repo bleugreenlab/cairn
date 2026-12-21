@@ -1,5 +1,7 @@
 use cairn_common::identity::{AppearanceSnapshot, AppearanceTransport, PrincipalRef};
-use cairn_common::requests::{ContributionAct, OperatorRequest, RequestKind, RequestState};
+use cairn_common::requests::{
+    ActorFacts, ContributionAct, OperatorRequest, RequestKind, RequestState, StackChoice,
+};
 use cairn_db::storage::upstream_contribution_open::SuppliedField;
 use serde::Deserialize;
 
@@ -7,6 +9,9 @@ use crate::orchestrator::Orchestrator;
 use crate::security::Sanitizer;
 
 pub const CARD_ONLY: &str = "operator-written fields are set only on the card in the desktop app";
+
+pub const STACK_CARD_ONLY: &str =
+    "whether a cut stacks on another contribution is chosen only on the card in the desktop app";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -25,9 +30,26 @@ pub struct SupplyInput {
     pub fields: Vec<FieldInput>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StackingInput {
+    pub request_id: String,
+    pub revision: i64,
+    pub facts_version: i64,
+    pub choice: StackChoice,
+}
+
 fn refuse_supplier(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
+) -> Result<(), String> {
+    refuse_operator(principal, appearance, CARD_ONLY)
+}
+
+fn refuse_operator(
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    card_only: &str,
 ) -> Result<(), String> {
     crate::operator_requests::validate_operator(principal, appearance)?;
     let desktop = appearance.evidence().transport == AppearanceTransport::AuthenticatedDesktop;
@@ -38,9 +60,71 @@ fn refuse_supplier(
         PrincipalRef::Human { .. } | PrincipalRef::Machine { .. }
     );
     if !operator || !desktop || !verified || !appearance.delegation().is_empty() {
-        return Err(format!("{CARD_ONLY}; nothing was saved"));
+        return Err(format!("{card_only}; nothing was saved"));
     }
     Ok(())
+}
+
+pub async fn choose_stacking(
+    orch: &Orchestrator,
+    input: StackingInput,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<OperatorRequest, String> {
+    refuse_operator(principal, appearance, STACK_CARD_ONLY)?;
+    let request = cairn_db::storage::requests::get_request(&orch.db.local, &input.request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("request {} does not exist", input.request_id))?;
+    const UNSTACKABLE: &str =
+        "only an open card whose cut depends on another open contribution takes a choice to \
+         stack; nothing was saved";
+    if request.kind != RequestKind::UpstreamContribution || request.state != RequestState::Open {
+        return Err(UNSTACKABLE.into());
+    }
+    let filing = crate::models::contribution_filing::decode(request.target.as_deref())?;
+    if filing.act != ContributionAct::Open {
+        return Err(UNSTACKABLE.into());
+    }
+    if request.revision != input.revision
+        || request.facts.as_ref().map(|facts| facts.version) != Some(input.facts_version)
+    {
+        return Err(
+            "This card changed since it was shown; nothing was saved. Review it and choose again"
+                .into(),
+        );
+    }
+    let offered = request
+        .facts
+        .as_ref()
+        .and_then(|facts| serde_json::from_value::<ActorFacts>(facts.document.clone()).ok())
+        .and_then(|facts| facts.upstream_contribution_open)
+        .and_then(|open| open.stack)
+        .is_some_and(|stack| stack.offers_choice());
+    if !offered {
+        return Err(UNSTACKABLE.into());
+    }
+    cairn_db::storage::requests::choose_contribution_stacking(
+        &orch.db.local,
+        &cairn_db::storage::requests::ContributionStackChoice {
+            request_id: input.request_id.clone(),
+            execution_id: filing.execution_id.clone(),
+            revision: input.revision,
+            facts_version: input.facts_version,
+            operator: principal.clone(),
+            appearance: appearance.clone(),
+            choice: input.choice,
+            now: chrono::Utc::now().timestamp(),
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    super::super::delivery::kick();
+    super::super::refresh_facts(orch, &input.request_id).await?;
+    cairn_db::storage::requests::get_request(&orch.db.local, &input.request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "the request disappeared".to_string())
 }
 
 fn human_fields(

@@ -695,6 +695,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("upstream_contribution_drafts", IDENTITY),
     keep("upstream_contribution_field_supplies", IDENTITY),
     keep("upstream_contribution_fork_pushes", IDENTITY),
+    keep("upstream_contribution_stack_choices", IDENTITY),
     owned("fork_landing_upstreams", "projects"),
     owned("upstream_ledger_cursors", "projects"),
     owned("upstream_ledger_coverage", "projects"),

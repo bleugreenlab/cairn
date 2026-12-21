@@ -78,6 +78,7 @@ struct FilingKeys<'a> {
     continuity: Option<cairn_core::models::Continuity>,
     contribution: Option<cairn_core::upstream_contributions::filing::ContributionRef>,
     cut: Option<Vec<cairn_core::upstream_contributions::cut::CutSourceRef>>,
+    cut_onto: Option<cairn_core::upstream_contributions::stack::CutOntoRef>,
     overrides: Option<cairn_core::models::LaunchDeltas>,
     after: Vec<cairn_core::routes::TriggerClause>,
     intent: cairn_core::internal::execution::recipe::LaunchIntent,
@@ -144,6 +145,21 @@ fn parse_filing_keys<'a>(
                 .map_err(|error| build_failure(index, item, format!("payload.cutFrom {error}")))?,
         ),
     };
+    let cut_onto = match payload.and_then(|p| p.get("cutOnto")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) if cut.is_none() => {
+            return Err(build_failure(
+                index,
+                item,
+                "payload.cutOnto stacks a cut on a contribution, so it needs `cutFrom`. Nothing \
+                 was filed.",
+            ))
+        }
+        Some(value) => Some(
+            cairn_core::upstream_contributions::stack::CutOntoRef::parse(value)
+                .map_err(|error| build_failure(index, item, format!("payload.cutOnto {error}")))?,
+        ),
+    };
     let overrides = parse_launch_overrides(index, item, payload)?;
     let after = parse_after_clauses(
         index,
@@ -182,6 +198,7 @@ fn parse_filing_keys<'a>(
         continuity,
         contribution,
         cut,
+        cut_onto,
         overrides,
         after,
         intent,
@@ -207,6 +224,7 @@ pub(super) async fn dispatch(
                 continuity,
                 contribution,
                 cut,
+                cut_onto,
                 overrides,
                 mut after,
                 intent,
@@ -319,6 +337,7 @@ pub(super) async fn dispatch(
                             continuity: Some(original.continuity),
                             contribution: None,
                             cut: None,
+                            cut_onto: None,
                         },
                     ),
                     original.parent,
@@ -405,6 +424,7 @@ pub(super) async fn dispatch(
                             orch,
                             project,
                             named,
+                            cut_onto.as_ref(),
                             branch_target,
                             continuity.as_ref(),
                             explicit_contribution,

@@ -295,6 +295,32 @@ impl ContributionTarget {
 pub struct UpstreamCut {
     pub upstream_branch: String,
     pub sources: Vec<ForkSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onto: Option<StackBase>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StackBase {
+    pub contribution_id: String,
+    pub upstream_full_name: String,
+    pub pr_number: i64,
+    pub head_ref: String,
+    pub head: String,
+    pub evidence: StackEvidence,
+}
+
+impl StackBase {
+    pub fn display(&self) -> String {
+        format!("{}#{}", self.upstream_full_name, self.pr_number)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StackEvidence {
+    Conflict { at: String, paths: Vec<String> },
+    ChecksClaimed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

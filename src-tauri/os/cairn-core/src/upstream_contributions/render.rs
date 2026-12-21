@@ -428,6 +428,28 @@ pub fn render(
     })
 }
 
+pub fn lead(mut rendered: Rendered, line: String) -> Rendered {
+    rendered.body = format!("{line}\n\n{}", rendered.body);
+    rendered.body_sha256 = sha256_hex(&rendered.body);
+    rendered.segments.insert(
+        0,
+        BodySegment {
+            part: SegmentPart::DependsOn,
+            sha256: sha256_hex(&line),
+            author: None,
+        },
+    );
+    rendered.sections.insert(
+        0,
+        Section {
+            part: SegmentPart::DependsOn,
+            text: line,
+            author: None,
+        },
+    );
+    rendered
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Compliance {

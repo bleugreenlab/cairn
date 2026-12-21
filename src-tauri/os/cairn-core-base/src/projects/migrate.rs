@@ -426,6 +426,7 @@ const SWEEP_EXCLUDED: &[(&str, &str)] = &[
     ("upstream_contribution_fork_pushes", "install-local evidence of what an operator-accepted `open` act put on the fork, kept with the request it served"),
     ("upstream_contribution_drafts", "install-local: the agent draft an `open`, `update` or `comment` request rendered, keyed by request only and kept with the request, which is not deleted with a project"),
     ("upstream_contribution_field_supplies", "install-local operator authorization evidence (field text, principal, appearance, verification) that an `open`, `update` or `comment` acceptance names as authors; kept with the request, which is not deleted with a project"),
+    ("upstream_contribution_stack_choices", "install-local: the operator's stack or wait choice an `open` acceptance binds, keyed by request only and kept with the request, which is not deleted with a project"),
     ("outbound_calls", "install-local egress evidence retained independently of the originating run and expired by retention"),
     ("session_skyline_watermarks", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),
     ("skyline_vibe_mutations", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),
