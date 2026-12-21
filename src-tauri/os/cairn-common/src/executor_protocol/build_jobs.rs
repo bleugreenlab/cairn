@@ -24,8 +24,8 @@ pub enum ShellJobs {
     /// command shares the machine like any compile.
     AtMost(u32),
     /// A control whose count the parse cannot bound: a missing, zero or
-    /// non-literal value, a scope it does not follow (`export`, `env`, a
-    /// wrapper other than `nice`), or quoting, expansion, grouping,
+    /// non-literal value, a scope it does not follow (`export`, `env` with options,
+    /// an unknown wrapper), or quoting, expansion, grouping,
     /// redirection or concurrency (`|`, `&`) beside it.
     Unbounded,
 }
@@ -100,6 +100,17 @@ fn command_bound(words: &[&str]) -> Option<Option<u32>> {
             return None;
         }
         at += 1;
+    }
+    if words.get(at) == Some(&"env") {
+        at += 1;
+        while let Some((name, value)) = words.get(at).and_then(|word| assignment(word)) {
+            if name == "CARGO_BUILD_JOBS" {
+                widest = widest.max(Some(literal_jobs(value)?));
+            } else if words[at].contains("CARGO_BUILD_JOBS") {
+                return None;
+            }
+            at += 1;
+        }
     }
     let rest = &words[at..];
     let Some(program) = cargo_after_wrapper(rest) else {
@@ -333,6 +344,8 @@ mod tests {
         assert!(shares("cargo build -j 4", 8));
         for (text, jobs) in [
             ("cargo build -j4", 4),
+            ("env CARGO_BUILD_JOBS=4 cargo build", 4),
+            ("env cargo test -j2", 2),
             ("cargo build --jobs 3", 3),
             ("cargo build --jobs=2 -p x", 2),
             ("nice cargo build -j 5", 5),
@@ -388,9 +401,9 @@ mod tests {
             "cargo build -j `nproc`",
             "export CARGO_BUILD_JOBS=4; cargo build",
             "CARGO_BUILD_JOBS=4; cargo build",
-            "env CARGO_BUILD_JOBS=4 cargo build",
+            "env -i CARGO_BUILD_JOBS=4 cargo build",
             "CARGO_BUILD_JOBS=4 make release && cargo build",
-            "env cargo test -j2",
+            "env -- cargo test -j2",
             "time cargo build -j 2",
             "xargs cargo build -j 2",
             "nice -j2 cargo build",

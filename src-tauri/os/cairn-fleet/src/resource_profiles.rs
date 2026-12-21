@@ -974,7 +974,7 @@ pub async fn resolve_process_demand(
     if demand.is_none() && class.compiles_rust() {
         if let Some(project_id) = project_id {
             demand = memory_lookup(
-                load_class_prior(db, project_id, context, PriorScope::Heavy).await,
+                load_class_prior(db.clone(), project_id, context, PriorScope::Heavy).await,
                 "class_prior",
                 &mut unreadable_memory,
             );
@@ -1009,12 +1009,25 @@ pub async fn resolve_process_demand(
     // measurement. A configured suite's figures are the suite's own, and
     // always apply.
     let own = suite.filter(|_| !class_suite);
+    let identity_phase =
+        match identity.filter(|_| class_suite && class == CellCommandClass::CargoTest) {
+            Some(identity) => memory_lookup(
+                load_suite_evidence(db, &test_phase_key(identity), context).await,
+                "identity_test_phase",
+                &mut unreadable_memory,
+            )
+            .and_then(|evidence| evidence.test_phase),
+            None => None,
+        };
     ProcessEvidence {
         unreadable_memory,
         demand,
         unattributed,
         unmeasured_compile,
-        test_phase: own.as_ref().and_then(|suite| suite.test_phase),
+        test_phase: own
+            .as_ref()
+            .and_then(|suite| suite.test_phase)
+            .or(identity_phase),
         slot_tree: own.and_then(|suite| suite.slot_tree),
     }
 }
@@ -1164,6 +1177,10 @@ async fn load_identity_process_peak(
     .map_err(|error| error.to_string());
     lookup.keep(&read);
     read
+}
+
+pub(crate) fn test_phase_key(identity: &CommandResourceIdentity) -> String {
+    format!("test-phase:{}:{}", identity.version, identity.key)
 }
 
 async fn load_suite_evidence(
@@ -3177,6 +3194,26 @@ pub async fn observe_completed(
     if kind == CompletionKind::SelectedNothing {
         return;
     }
+    if class == CellCommandClass::CargoTest
+        && identity.suite.is_none()
+        && kind == CompletionKind::Succeeded
+    {
+        if let Some(phase) = metadata.test_phase {
+            let _ = record_suite_evidence(
+                db.clone(),
+                &test_phase_key(identity),
+                context,
+                metadata.finished_at_unix_ms,
+                None,
+                KillsSeen::Neither,
+                None,
+                Some(phase),
+                None,
+                PeakSource::of(metadata, class, kind, source),
+            )
+            .await;
+        }
+    }
     let Some(quality) = metadata.measurement_quality.as_ref() else {
         return;
     };
@@ -4543,6 +4580,83 @@ mod process_peak_tests {
         assert_eq!(higher.reservation.measured_peak_bytes, Some(80 * GIB));
     }
 
+    #[tokio::test]
+    async fn ad_hoc_test_tail_does_not_price_other_commands() {
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db("ad-hoc-test-tail.db").await);
+        let here = context("fedora:fedora");
+        let class = CellCommandClass::CargoTest;
+        let narrow = narrow_class_suite_key("cairn", class);
+        let command = ad_hoc_identity("cairn", "bun run test:rust -p cairn-common", class).unwrap();
+        let other = ad_hoc_identity("cairn", "bun run test:rust -p cairn-config", class).unwrap();
+        let meta = CellExecutionMeta {
+            test_phase: Some(TestPhaseMeasurement {
+                entered_at_unix_ms: 1,
+                peak_bytes: GIB,
+                concurrent_tests: 1,
+            }),
+            ..completed(6 * GIB, 2)
+        };
+        observe_completed(
+            db.clone(),
+            Some(&command),
+            class,
+            &here,
+            &meta,
+            CompletionKind::Succeeded,
+            CompletedSource::default(),
+        )
+        .await;
+        for (identity, executor, expected) in [
+            (&command, here, Some(GIB)),
+            (&command, context("bbs:bbs"), None),
+            (&other, context("fedora:fedora"), None),
+        ] {
+            let evidence = resolve_process_demand(
+                db.clone(),
+                Some(identity),
+                Some(&narrow),
+                class,
+                None,
+                &executor,
+            )
+            .await;
+            use cairn_common::executor_protocol::{lane_memory_charge, LanePhase};
+
+            let mut resolved = resolve_reservation(
+                db.clone(),
+                Some(identity),
+                &executor,
+                ResourceReservation {
+                    memory_bytes: 6 * GIB,
+                    ..ResourceReservation::default()
+                },
+                None,
+                DurationContext {
+                    class,
+                    warmth: ExecutionWarmth::Cold,
+                    now_unix_ms: meta.finished_at_unix_ms,
+                },
+            )
+            .await;
+            resolved.process_evidence = evidence;
+            resolved.charge_measured_peak(None, 2);
+            let reservation = resolved.reservation;
+            assert_eq!(
+                reservation.test_phase.map(|phase| phase.peak_bytes),
+                expected
+            );
+            let whole = reservation.memory_charge_bytes();
+            let charge = |phase| lane_memory_charge(&reservation, phase, None).0;
+            assert_eq!(charge(None), whole);
+            let tail = charge(Some(LanePhase::Test {
+                since_unix_ms: 1,
+                tests: 1,
+            }));
+            assert_eq!(tail < whole, expected.is_some());
+            assert_eq!(charge(Some(LanePhase::Compile)), whole);
+        }
+    }
+
     /// A completion teaches its identity and its suite the largest single
     /// process, which only rises: a warm run after the cold compile does not
     /// lower it.
@@ -5002,6 +5116,19 @@ mod process_peak_tests {
         // Not proved narrow: cairn-core's figure.
         assert_eq!(
             resolve("cargo test -p cairn-core", heavy_suite.clone())
+                .await
+                .0,
+            30 * GIB
+        );
+
+        for command in [
+            "cd src-tauri && cargo test -p cairn-common",
+            "CARGO_BUILD_JOBS=4 bun run test:rust -p cairn-config -E 'test(foo)'",
+        ] {
+            assert_eq!(resolve(command, narrow_suite.clone()).await.0, 5 * GIB);
+        }
+        assert_eq!(
+            resolve("cargo test --workspace", heavy_suite.clone())
                 .await
                 .0,
             30 * GIB

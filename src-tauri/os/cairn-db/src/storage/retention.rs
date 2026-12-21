@@ -726,10 +726,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     )
     .budget(192),
     evict("command_resource_profiles", Eviction::AdHocCommandProfiles),
-    keep(
-        "suite_memory_evidence",
-        "bounded by suite and machine-context cardinality; one high-water row each",
-    ),
+    evict("suite_memory_evidence", Eviction::AdHocCommandProfiles),
     keep(
         "memory_kill_events",
         "causal memory-kill audit history, retained independently of resettable aggregates; unpruned, one row per recorded kill observation, so growth is bounded by how often the kernel kills Cairn's work",
@@ -1190,9 +1187,11 @@ impl Eviction {
             Eviction::SettledQueueEntries => {
                 &["execution_queue", "execution_queue_closed_incarnations"]
             }
-            Eviction::AdHocCommandProfiles => {
-                &["command_resource_profiles", "command_duration_profiles"]
-            }
+            Eviction::AdHocCommandProfiles => &[
+                "command_resource_profiles",
+                "command_duration_profiles",
+                "suite_memory_evidence",
+            ],
             Eviction::ResolvedNotifications => &["operator_notifications"],
             Eviction::OldMetricReadings => &["metric_readings"],
             Eviction::OldMetricAlertEvents => &["metric_alert_events"],
@@ -2372,11 +2371,26 @@ async fn select_ad_hoc_profiles(db: &LocalDb, now: i64) -> DbResult<Selection> {
         0 => Vec::new(),
         room => walk(AD_HOC_DURATION_WALK, room).await?,
     };
-    let done = resource.len() + duration.len() < PAGE_ROWS;
+    let tails = match PAGE_ROWS - resource.len() - duration.len() {
+        0 => Vec::new(),
+        room => {
+            db.query_all(
+                "SELECT rowid FROM suite_memory_evidence
+                 WHERE suite_key >= 'test-phase:' AND suite_key < 'test-phase;'
+                   AND updated_at_unix_ms < ?1
+                 ORDER BY suite_key LIMIT ?2",
+                (cutoff_ms, room as i64),
+                |row| row.i64(0),
+            )
+            .await?
+        }
+    };
+    let done = resource.len() + duration.len() + tails.len() < PAGE_ROWS;
     let mut deletes = Vec::new();
     for (table, rowids) in [
         ("command_resource_profiles", resource),
         ("command_duration_profiles", duration),
+        ("suite_memory_evidence", tails),
     ] {
         if !rowids.is_empty() {
             deletes.push((table, rowids));

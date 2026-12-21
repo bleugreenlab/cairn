@@ -1620,9 +1620,30 @@ async fn only_aged_ad_hoc_command_profiles_are_evicted() {
         .await
         .unwrap();
     }
+    for (key, updated) in [
+        ("test-phase:1:ad-hoc:old", old_ms),
+        ("test-phase:1:ad-hoc:fresh", fresh_ms),
+        ("project/configured-suite", old_ms),
+    ] {
+        db.execute(
+            "INSERT INTO suite_memory_evidence (suite_key, executor_class, os, arch, updated_at_unix_ms)
+             VALUES (?1, 'device:executor', 'linux', 'x86_64', ?2)",
+            (key.to_string(), updated),
+        )
+        .await
+        .unwrap();
+    }
     assert!(AD_HOC_COMMAND_KEY_PREFIX.ends_with(':'));
     let report = run(&db, UNBOUNDED, &[Eviction::AdHocCommandProfiles]).await;
-    assert_eq!(report.rules[0].rows, 2, "{report}");
+    assert_eq!(report.rules[0].rows, 3, "{report}");
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT suite_key FROM suite_memory_evidence ORDER BY suite_key"
+        )
+        .await,
+        ["project/configured-suite", "test-phase:1:ad-hoc:fresh"]
+    );
     for sql in [
         "SELECT command_identity FROM command_resource_profiles ORDER BY command_identity",
         "SELECT command_identity FROM command_duration_profiles ORDER BY command_identity",

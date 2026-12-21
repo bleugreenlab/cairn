@@ -102,14 +102,30 @@ enum Selection {
 ///
 /// `None` for anything else: a line that is not one literal command (a second
 /// command after `&&`, `;` or a pipe, a substitution, a variable, an
-/// environment assignment in front), no package or workspace selection,
+/// environment assignment other than a literal build-jobs count), no package or workspace selection,
 /// `--exclude`, a release or other profile, a toolchain override, a manifest
 /// that is not the workspace's, a package spec that is not a plain name, or
 /// any flag this does not know to leave the build's crates alone. Everything
 /// after a bare `--` belongs to the test binary (or clippy's lints) and is not
 /// read.
 fn selection(command: &str) -> Option<Selection> {
-    let argv = cairn_common::shell_words::literal_argv(command.trim())?;
+    let command = command.trim();
+    let workspace_command = command.strip_prefix("cd src-tauri &&");
+    let command = workspace_command.unwrap_or(command).trim_start();
+    let command = match command.strip_prefix("CARGO_BUILD_JOBS=") {
+        Some(assignment) => {
+            let (count, rest) = assignment.split_once([' ', '\t'])?;
+            if !count.bytes().all(|byte| byte.is_ascii_digit()) || count.parse::<u32>().ok()? == 0 {
+                return None;
+            }
+            rest.trim_start()
+        }
+        None => command,
+    };
+    let argv = cairn_common::shell_words::literal_argv(command)?;
+    if workspace_command.is_some() && argv.first()?.as_str() != "cargo" {
+        return None;
+    }
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     let build = words.starts_with(&["cargo", "build"]);
     let flags: &[&str] = match words.as_slice() {
@@ -282,6 +298,11 @@ mod tests {
                 &["cairn-config"][..],
             ),
             ("cargo test -p cairn-common", &["cairn-common"]),
+            ("cd src-tauri && cargo test -p a", &["a"]),
+            (
+                "CARGO_BUILD_JOBS=4 bun run test:rust -p a -E 'test(foo)'",
+                &["a"],
+            ),
             (
                 " cargo  test -p cairn-common --lib -- a::b --exact",
                 &["cairn-common"],
@@ -338,7 +359,9 @@ mod tests {
             "cargo test -p a -- x && cargo test -p cairn-core",
             "cargo test -p a; cargo test -p cairn-core",
             "cargo test -p a | tail",
-            "cd src-tauri && cargo test -p a",
+            "cd elsewhere && cargo test -p a",
+            "cd src-tauri && cargo test -p a && cargo test --workspace",
+            "CARGO_BUILD_JOBS=$JOBS cargo test -p a",
             "CARGO_TARGET_DIR=/tmp/t cargo test -p a",
             "cargo test -p $CRATE",
             "bun run test:rust",

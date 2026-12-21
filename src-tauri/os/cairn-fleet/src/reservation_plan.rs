@@ -185,7 +185,11 @@ impl ReservationPlan {
                     .iter()
                     .filter_map(|item| item.identity.as_ref()),
             )
-            .map(profile_reads::identity_scope)
+            .flat_map(|identity| {
+                std::iter::once(profile_reads::identity_scope(identity)).chain(
+                    profile_reads::suite_scopes(&resource_profiles::test_phase_key(identity)),
+                )
+            })
             .collect();
         for key in suite
             .iter()

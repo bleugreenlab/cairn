@@ -12669,6 +12669,12 @@ pub struct LearnedResourceEstimate {
 /// executor and words that refusal with the existing selector-mismatch reason.
 /// The decision is the runner's alone; an older executor is simply offered
 /// less, through the same offer and refusal messages.
+///
+/// Ad hoc test-tail observations populate the existing reservation test-phase
+/// field. Older executors already consume that evidence and keep the compile
+/// charge until they observe the test phase. An older executor may still
+/// serialize a literal jobs count behind `env`; it enforces the conservative
+/// hold locally rather than granting unpriced parallelism.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 214;
 
 #[cfg(test)]
