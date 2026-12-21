@@ -1454,7 +1454,11 @@ impl Dispatcher {
             .room
             .as_ref()
             .is_none_or(|held| held.capacity != announced.capacity);
-        if let Some(previous) = &mut machine.room {
+        if let Some(previous) = machine
+            .room
+            .as_mut()
+            .filter(|_| announced.room.cell_room.is_some())
+        {
             announced.pending_cells = std::mem::take(&mut previous.pending_cells);
             announced.recharge();
         }
@@ -3208,7 +3212,13 @@ impl Dispatcher {
             if let Some(share) = share {
                 announced.offered.insert(entry_id.to_string(), share);
             }
-            if let Some(project_id) = &need.provisions {
+            // WHY: a peer whose room carries no cell room never names its claims
+            // in a frame, so a debit taken on it would outlive every claim.
+            if let Some(project_id) = need
+                .provisions
+                .as_ref()
+                .filter(|_| announced.room.cell_room.is_some())
+            {
                 let debit = if let Some(pool) = announced.left.warm_cell_index(need) {
                     let pool = &announced.left.cell_room.as_ref().unwrap().warm[pool];
                     CellDebit::Warm {
@@ -3355,15 +3365,25 @@ impl Dispatcher {
                 continue;
             };
             let mut live = announced.clone();
-            live.offered.retain(|entry_id, _| {
-                let out = self.entries.get(entry_id).is_some_and(|entry| {
+            let out_here = |entry_id: &EntryId| {
+                self.entries.get(entry_id).is_some_and(|entry| {
                     entry.standing
                         == Standing::Assigned {
                             executor_id: executor_id.clone(),
                             generation: machine.generation,
                         }
-                });
+                })
+            };
+            live.offered.retain(|entry_id, _| {
+                let out = out_here(entry_id);
                 if !out {
+                    stranded.push((entry_id.clone(), executor_id.clone()));
+                }
+                out
+            });
+            live.pending_cells.retain(|entry_id, _| {
+                let out = out_here(entry_id);
+                if !out && !stranded.contains(&(entry_id.clone(), executor_id.clone())) {
                     stranded.push((entry_id.clone(), executor_id.clone()));
                 }
                 out
@@ -3664,8 +3684,18 @@ mod tests {
         }
     }
 
+    /// `room`, as a peer that announces its cell room does.
+    fn with_cell_room(mut figures: AnnouncedRoom, claims: &[&str]) -> AnnouncedRoom {
+        figures.cell_room = Some(cairn_common::executor_protocol::CellAdmissionRoom {
+            warm: Vec::new(),
+            claims: claims.iter().map(|claim| (*claim).to_string()).collect(),
+        });
+        figures
+    }
+
     #[test]
     fn provisioning_offers_hold_project_room_until_the_executor_posts_it() {
+        let room = |cores, memory_gib| with_cell_room(room(cores, memory_gib), &[]);
         let mut d = Dispatcher::default();
         d.attach("machine", 1);
         d.set_room("machine", 1, 1, room(8, 8), 0, &mut yes());
@@ -3692,6 +3722,62 @@ mod tests {
         assert!(update.assigned.is_empty());
         let released = d.set_room("machine", 1, 4, room(8, 8), 7, &mut yes());
         assert_eq!(assigned_to(&released), [("e1", "machine")]);
+    }
+
+    #[test]
+    fn a_claim_leaves_no_project_hold_that_no_frame_will_clear() {
+        let mut cold = need(1, 1);
+        cold.provisions = Some("p".into());
+
+        let mut d = Dispatcher::default();
+        d.attach("machine", 1);
+        d.set_room("machine", 1, 1, room(8, 8), 0, &mut yes());
+        let first = d.enqueue(waiting(0, &["machine"], &cold), 1, &mut yes());
+        assert_eq!(assigned_to(&first), [("e0", "machine")]);
+        d.claimed("e0", "machine", 2, &mut yes());
+        let second = d.enqueue(waiting(1, &["machine"], &cold), 3, &mut yes());
+        assert_eq!(assigned_to(&second), [("e1", "machine")]);
+        assert!(d.stranded(4).is_empty());
+
+        let mut d = Dispatcher::default();
+        d.attach("machine", 1);
+        d.set_room(
+            "machine",
+            1,
+            1,
+            with_cell_room(room(8, 8), &[]),
+            0,
+            &mut yes(),
+        );
+        let first = d.enqueue(waiting(0, &["machine"], &cold), 1, &mut yes());
+        assert_eq!(assigned_to(&first), [("e0", "machine")]);
+        assert!(d
+            .enqueue(waiting(1, &["machine"], &cold), 2, &mut yes())
+            .assigned
+            .is_empty());
+        let named = d.set_room(
+            "machine",
+            1,
+            2,
+            with_cell_room(room(8, 8), &["e0"]),
+            3,
+            &mut yes(),
+        );
+        assert_eq!(assigned_to(&named), [("e1", "machine")]);
+        d.claimed("e0", "machine", 4, &mut yes());
+        d.claimed("e1", "machine", 5, &mut yes());
+        let third = d.enqueue(waiting(2, &["machine"], &cold), 6, &mut yes());
+        assert!(third.assigned.is_empty());
+        let settled = d.set_room(
+            "machine",
+            1,
+            3,
+            with_cell_room(room(8, 8), &[]),
+            7,
+            &mut yes(),
+        );
+        assert_eq!(assigned_to(&settled), [("e2", "machine")]);
+        assert!(d.stranded(8).is_empty());
     }
 
     #[test]

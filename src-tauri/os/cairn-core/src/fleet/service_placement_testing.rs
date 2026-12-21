@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 pub(crate) mod tests {
     use super::*;
     use cairn_common::executor_protocol::{
-        DeclineReason, ExecutorMessage, OfferSummary, ResidencyRuntimeConfig, LOCAL_EXECUTOR_NAME,
+        ExecutorMessage, ResidencyRuntimeConfig, LOCAL_EXECUTOR_NAME,
     };
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
@@ -495,8 +495,10 @@ pub(crate) mod tests {
                 match message {
                     ExecutorMessage::Offer { entry_id, summary } => {
                         let pool = pool.clone();
-                        let answer = offload(move || answer_offer(&pool, entry_id, &summary)).await;
-                        fleet.handle_executor_message(EXECUTOR_ID, attached, answer);
+                        let answer = offload(move || pool.answer_offer(entry_id, &summary)).await;
+                        for frame in answer.frames() {
+                            fleet.handle_executor_message(EXECUTOR_ID, attached, frame);
+                        }
                     }
                     ExecutorMessage::Lost { entry_id } => {
                         let pool = pool.clone();
@@ -541,29 +543,5 @@ pub(crate) mod tests {
             }
         });
         attached
-    }
-    /// Answer an offer in the executor link handler's order: claim, then bind
-    /// the request identity. A refused claim has bound nothing, and a claim
-    /// whose identity is already live here gives its capacity back without
-    /// touching the binding, which belongs to whatever already holds it.
-    pub fn answer_offer(
-        pool: &ExecutorPool,
-        entry_id: String,
-        summary: &OfferSummary,
-    ) -> ExecutorMessage {
-        match pool.try_claim(&entry_id, summary) {
-            Ok(()) if pool.bind_request_identity(&summary.request_id) => {
-                ExecutorMessage::Claim { entry_id }
-            }
-            Ok(()) => {
-                pool.release_claim(&entry_id);
-                cairn_exec::AdmissionRefusal::new(
-                    DeclineReason::Constraint,
-                    Some("this machine already holds that request identity".into()),
-                )
-                .into_decline(entry_id)
-            }
-            Err(refusal) => refusal.into_decline(entry_id),
-        }
     }
 }

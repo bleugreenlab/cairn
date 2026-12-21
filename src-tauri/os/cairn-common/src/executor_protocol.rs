@@ -12461,6 +12461,12 @@ pub struct LearnedResourceEstimate {
 /// retains its legacy attribution semantics. An older runner rejects the new
 /// samples as unsupported and never treats incomplete samples as deductions.
 /// Update runners before activating service-cgroup evidence across grouped executors.
+///
+/// An executor now sends a Room frame before every Claim rather than before
+/// cell-affecting ones only, and the runner debits cells only on a machine
+/// whose room carries cell room. An older executor sends no cell room and is
+/// debited nothing, as before v214; a v214 executor that announces only before
+/// cell-affecting claims leaves a debit until its next frame, as it did.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 214;
 
 #[cfg(test)]

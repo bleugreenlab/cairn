@@ -15,9 +15,9 @@ use axum::routing::post;
 use axum::{Json, Router};
 
 use cairn_common::executor_protocol::{
-    CpuPressure, DeclineReason, ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity,
-    ExecutorMessage, MachineMemory, ObjectChannelCredential, OfferSummary, RelayAuthorization,
-    RelayIdentity, ResidencyRuntimeConfig, EXECUTOR_HEARTBEAT_INTERVAL_MS,
+    CpuPressure, ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity, ExecutorMessage,
+    MachineMemory, ObjectChannelCredential, RelayAuthorization, RelayIdentity,
+    ResidencyRuntimeConfig, EXECUTOR_HEARTBEAT_INTERVAL_MS,
 };
 use cairn_common::wire_vocabulary::{Measurement, MeasurementGap, ResidentRelayId};
 use cairn_core::internal::callback::dispatch_types::DispatchOutput;
@@ -368,33 +368,6 @@ fn publish_warm_roots(
     tracker.publish_change(&Arc::new(pool.warm_roots()), |revision, change| {
         deliver(ExecutorMessage::WarmRootsChanged { revision, change })
     });
-}
-
-/// Answer an offer in the production link handler's order: claim first, then
-/// bind the request identity. A decline therefore never leaves an identity
-/// bound, and a claim whose identity is already live on this machine gives its
-/// capacity back rather than keeping a ticket nothing will grant. Binding
-/// failure is not answered by releasing the identity, because the live binding
-/// belongs to whatever already holds it.
-pub fn answer_offer(
-    pool: &ExecutorPool,
-    entry_id: String,
-    summary: &OfferSummary,
-) -> ExecutorMessage {
-    match pool.try_claim(&entry_id, summary) {
-        Ok(()) if pool.bind_request_identity(&summary.request_id) => {
-            ExecutorMessage::Claim { entry_id }
-        }
-        Ok(()) => {
-            pool.release_claim(&entry_id);
-            cairn_exec::AdmissionRefusal::new(
-                DeclineReason::Constraint,
-                Some("this machine already holds that request identity".into()),
-            )
-            .into_decline(entry_id)
-        }
-        Err(refusal) => refusal.into_decline(entry_id),
-    }
 }
 
 /// A claim the runner reports lost was never granted, so nothing is running:
@@ -1360,8 +1333,10 @@ fn attach_executor(
                 // rather than a dispatch that skips it.
                 ExecutorMessage::Offer { entry_id, summary } => {
                     let pool = executor_pool.clone();
-                    let answer = offload(move || answer_offer(&pool, entry_id, &summary)).await;
-                    core_pool.handle_executor_message(executor_id, current(), answer);
+                    let answer = offload(move || pool.answer_offer(entry_id, &summary)).await;
+                    for frame in answer.frames() {
+                        core_pool.handle_executor_message(executor_id, current(), frame);
+                    }
                 }
                 ExecutorMessage::Lost { entry_id } => {
                     let pool = executor_pool.clone();

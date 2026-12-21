@@ -1,8 +1,9 @@
 //! The harness executor answers offers with the production lifecycle.
 //!
-//! `common::answer_offer` and `common::forget_lost_claim` stand in for the
-//! executor's link handler in every integration test, so what they get wrong
-//! every executor-backed suite inherits. The property that matters is that a
+//! `Fleet::answer_offer` is the executor's link handler for offers, and
+//! `common::forget_lost_claim` stands in for its lost-claim arm in every
+//! integration test, so what they get wrong every executor-backed suite
+//! inherits. The property that matters is that a
 //! request identity is bound only by a claim that stands: a decline must not
 //! bind it, and a lost claim must release it, or the next offer for the same
 //! request is declined as already held for the life of the process.
@@ -42,6 +43,10 @@ fn offer(request_id: &str, project_id: &str) -> OfferSummary {
     }
 }
 
+fn answer(pool: &ExecutorPool, entry_id: &str, summary: &OfferSummary) -> ExecutorMessage {
+    pool.answer_offer(entry_id.into(), summary).answer
+}
+
 fn pool() -> (tempfile::TempDir, ExecutorPool) {
     let temp = tempfile::tempdir().unwrap();
     let pool = ExecutorPool::new(ExecutorRuntime::new(temp.path().join("home")));
@@ -55,13 +60,13 @@ fn a_decline_leaves_no_identity_bound_and_the_reoffer_claims_after_capacity_retu
     let (_temp, pool) = pool();
     let occupying = offer("first", "project");
     assert!(matches!(
-        common::answer_offer(&pool, "entry-1".into(), &occupying),
+        answer(&pool, "entry-1".into(), &occupying),
         ExecutorMessage::Claim { .. }
     ));
     // The project is provisioning behind the first claim, so the second
     // request is declined from admission, not from identity.
     let contended = offer("second", "project");
-    match common::answer_offer(&pool, "entry-2".into(), &contended) {
+    match answer(&pool, "entry-2".into(), &contended) {
         ExecutorMessage::Decline { reason, .. } => {
             assert_eq!(reason, DeclineReason::ProjectProvisioning)
         }
@@ -76,7 +81,7 @@ fn a_decline_leaves_no_identity_bound_and_the_reoffer_claims_after_capacity_retu
     common::forget_lost_claim(&pool, "entry-1");
     assert!(
         matches!(
-            common::answer_offer(&pool, "entry-2b".into(), &contended),
+            answer(&pool, "entry-2b".into(), &contended),
             ExecutorMessage::Claim { .. }
         ),
         "the reoffer after capacity returned must claim"
@@ -90,13 +95,13 @@ fn a_lost_claim_releases_its_identity_and_the_reoffer_claims() {
     let (_temp, pool) = pool();
     let summary = offer("request", "project");
     assert!(matches!(
-        common::answer_offer(&pool, "entry-1".into(), &summary),
+        answer(&pool, "entry-1".into(), &summary),
         ExecutorMessage::Claim { .. }
     ));
     common::forget_lost_claim(&pool, "entry-1");
     assert!(
         matches!(
-            common::answer_offer(&pool, "entry-2".into(), &summary),
+            answer(&pool, "entry-2".into(), &summary),
             ExecutorMessage::Claim { .. }
         ),
         "a request whose earlier claim was lost must be claimable again"
@@ -110,7 +115,7 @@ fn a_duplicate_identity_declines_for_constraint_and_keeps_the_live_binding() {
     let (_temp, pool) = pool();
     assert!(pool.bind_request_identity("held"));
     let summary = offer("held", "project");
-    match common::answer_offer(&pool, "entry-1".into(), &summary) {
+    match answer(&pool, "entry-1".into(), &summary) {
         ExecutorMessage::Decline { reason, .. } => assert_eq!(reason, DeclineReason::Constraint),
         other => panic!("expected a constraint decline, got {other:?}"),
     }
@@ -121,7 +126,7 @@ fn a_duplicate_identity_declines_for_constraint_and_keeps_the_live_binding() {
     // The capacity the duplicate claimed is back: another project's offer is
     // not blocked by a provisioning marker the duplicate left behind.
     assert!(matches!(
-        common::answer_offer(&pool, "entry-2".into(), &offer("other", "project")),
+        answer(&pool, "entry-2".into(), &offer("other", "project")),
         ExecutorMessage::Claim { .. }
     ));
 }
