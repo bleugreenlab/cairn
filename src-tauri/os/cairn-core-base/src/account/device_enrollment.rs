@@ -847,7 +847,7 @@ pub async fn revoke_with_outcome(
 mod tests {
     use super::*;
     use crate::account::executor_host::HostFacts;
-    use remote_client::KeyBacking;
+    use cairn_common::identity::KeyBacking;
 
     async fn db() -> LocalDb {
         let dir = tempfile::tempdir().unwrap().keep();

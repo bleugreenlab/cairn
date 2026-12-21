@@ -334,6 +334,7 @@ fn project_appearance(text: &str, scrub: &ExportScrub) -> rusqlite::types::Value
                 "strength": v.strength(),
                 "verified_at": v.verified_at(),
                 "algorithms": v.algorithms(),
+                "key_backing": v.key_backing(),
             },
             "at": value.at,
             "sequence": value.sequence,

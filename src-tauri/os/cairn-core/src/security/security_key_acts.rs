@@ -41,6 +41,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
+use cairn_common::identity::KeyBacking;
 use cairn_common::identity::{
     AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef, PrincipalRef,
     ProofAlgorithm, SecretActPurpose, SignedCoverage, SignedDigest, VerificationMethod,
@@ -48,7 +49,6 @@ use cairn_common::identity::{
 };
 use cairn_common::mac_key;
 use cairn_common::security_key::{ActAssertion, ActChallenge, KeyAlgorithm};
-use cairn_core_base::account::device_enrollment::remote_client::KeyBacking;
 use cairn_core_base::account::executor_host::HostFacts;
 use cairn_db::storage::mac_keys;
 use cairn_db::storage::security_key_ceremonies::{

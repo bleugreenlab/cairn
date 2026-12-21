@@ -561,16 +561,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let verification = VerificationRecord::new(
-            VerificationMethod::EnrolledDeviceCredential,
-            VerificationStatus::Verified,
-            Some("cairn-remote-gui".into()),
-            Some("remote-test".into()),
-            Some("1".into()),
-            Some(CredentialRef::new("remote-client:remote-test").unwrap()),
-            VerificationStrength::new("device_holder_proof").unwrap(),
+        let verification = VerificationRecord::enrolled_device_credential(
+            "remote-test".into(),
+            "1".into(),
+            CredentialRef::new("remote-client:remote-test").unwrap(),
+            KeyBackingEvidence::new(KeyBacking::OsBacked, KeyBacking::OsBacked),
             1,
-            vec![ProofAlgorithm::P256EcdsaSha256],
         )
         .unwrap();
         let appearance = AppearanceSnapshot::new(

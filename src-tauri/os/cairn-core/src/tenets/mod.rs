@@ -86,20 +86,16 @@ pub mod testing {
     #[cfg(test)]
     pub(crate) fn remote_appearance(principal: PrincipalRef) -> AppearanceSnapshot {
         use cairn_common::identity::{
-            Address, AppearanceEvidence, AppearanceTransport, CredentialRef, ProofAlgorithm,
-            VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
+            Address, AppearanceEvidence, AppearanceTransport, CredentialRef, KeyBacking,
+            KeyBackingEvidence, VerificationRecord,
         };
 
-        let verification = VerificationRecord::new(
-            VerificationMethod::EnrolledDeviceCredential,
-            VerificationStatus::Verified,
-            Some("cairn-remote-gui".into()),
-            Some("test-enrollment".into()),
-            Some("2".into()),
-            Some(CredentialRef::new("remote-client:test-enrollment").unwrap()),
-            VerificationStrength::new("device_holder_proof").unwrap(),
+        let verification = VerificationRecord::enrolled_device_credential(
+            "test-enrollment".into(),
+            "2".into(),
+            CredentialRef::new("remote-client:test-enrollment").unwrap(),
+            KeyBackingEvidence::new(KeyBacking::OsBacked, KeyBacking::OsBacked),
             10,
-            vec![ProofAlgorithm::P256EcdsaSha256],
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

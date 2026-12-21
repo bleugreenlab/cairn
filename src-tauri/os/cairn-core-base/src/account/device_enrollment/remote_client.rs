@@ -3,47 +3,23 @@ use crate::account::executor_host::{
     executor_host_evidence, ExecutorHostEvidence, HostFacts, ProbeIndicators,
 };
 use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_common::identity::KeyBacking;
 use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
 
 const FILE_KEY_LIFETIME_SECONDS: i64 = 3 * 24 * 60 * 60;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KeyBacking {
-    #[default]
-    OsBacked,
-    PrivateFile,
+const fn permits(permitted: KeyBacking, asserted: KeyBacking) -> bool {
+    matches!(
+        (permitted, asserted),
+        (_, KeyBacking::OsBacked) | (KeyBacking::PrivateFile, KeyBacking::PrivateFile)
+    )
 }
 
-impl KeyBacking {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OsBacked => "os_backed",
-            Self::PrivateFile => "private_file",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "os_backed" => Some(Self::OsBacked),
-            "private_file" => Some(Self::PrivateFile),
-            _ => None,
-        }
-    }
-
-    pub const fn admits(self, asserted: Self) -> bool {
-        matches!(
-            (self, asserted),
-            (_, Self::OsBacked) | (Self::PrivateFile, Self::PrivateFile)
-        )
-    }
-
-    const fn lifetime_seconds(self) -> i64 {
-        match self {
-            Self::OsBacked => CREDENTIAL_LIFETIME_SECONDS,
-            Self::PrivateFile => FILE_KEY_LIFETIME_SECONDS,
-        }
+const fn lifetime_seconds(backing: KeyBacking) -> i64 {
+    match backing {
+        KeyBacking::OsBacked => CREDENTIAL_LIFETIME_SECONDS,
+        KeyBacking::PrivateFile => FILE_KEY_LIFETIME_SECONDS,
     }
 }
 
@@ -113,7 +89,7 @@ pub async fn redeem_verified_grant(
                 };
                 let host = HostFacts::from_stored(row.opt_text(1)?, row.opt_text(2)?);
                 drop(rows);
-                if !permitted.admits(asserted) {
+                if !permits(permitted, asserted) {
                     return Ok(Redemption::BackingBelowPermitted);
                 }
                 if permitted == KeyBacking::PrivateFile {
@@ -139,7 +115,7 @@ pub async fn redeem_verified_grant(
                         id.clone(),
                         credential_hash,
                         now,
-                        now + permitted.lifetime_seconds(),
+                        now + lifetime_seconds(permitted),
                         key,
                         asserted.as_str(),
                         grant.clone()
@@ -319,7 +295,7 @@ pub async fn stage_rotation(
                         return Ok(StagedRotation::Revoked(evidence));
                     }
                 }
-                let lifetime = permitted.lifetime_seconds();
+                let lifetime = lifetime_seconds(permitted);
                 if expires_at > now + lifetime / 2 {
                     return Ok(StagedRotation::NotDue);
                 }

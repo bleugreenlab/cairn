@@ -554,8 +554,7 @@ async fn a_reopened_gate_keeps_its_review_actions_after_pr_open() {
 async fn remote_plan_decisions_pin_confirmation_and_store_the_enrolled_appearance() {
     use cairn_common::identity::{
         Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
-        PrincipalRef, ProofAlgorithm, VerificationMethod, VerificationRecord, VerificationStatus,
-        VerificationStrength,
+        KeyBacking, KeyBackingEvidence, PrincipalRef, VerificationRecord,
     };
     use cairn_core::internal::execution::{
         checkpoints::{confirm_gated_artifact_as, ConfirmTarget, Confirmer},
@@ -573,16 +572,12 @@ async fn remote_plan_decisions_pin_confirmation_and_store_the_enrolled_appearanc
     let principal = PrincipalRef::Machine {
         device_id: "desktop-device".into(),
     };
-    let verification = VerificationRecord::new(
-        VerificationMethod::EnrolledDeviceCredential,
-        VerificationStatus::Verified,
-        Some("cairn-remote-gui".into()),
-        Some(enrollment_id.into()),
-        Some("1".into()),
-        Some(CredentialRef::new(format!("remote-client:{enrollment_id}")).unwrap()),
-        VerificationStrength::new("device_holder_proof").unwrap(),
+    let verification = VerificationRecord::enrolled_device_credential(
+        enrollment_id.into(),
+        "1".into(),
+        CredentialRef::new(format!("remote-client:{enrollment_id}")).unwrap(),
+        KeyBackingEvidence::new(KeyBacking::OsBacked, KeyBacking::OsBacked),
         at,
-        vec![ProofAlgorithm::P256EcdsaSha256],
     )
     .unwrap();
     let evidence = AppearanceEvidence::new(

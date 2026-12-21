@@ -35,6 +35,8 @@ pub enum IdentityValidationError {
     InvalidProofAlgorithms,
     #[error("verification signed digest is malformed or inconsistent with its method or status")]
     InvalidSignedDigest,
+    #[error("verification key backing is inconsistent with its method or status")]
+    InvalidKeyBacking,
     #[error("delegation exceeds {MAX_DELEGATION_HOPS} hops")]
     DelegationTooDeep,
     #[error("delegation chain is discontinuous")]
@@ -483,6 +485,72 @@ pub const MAC_KEY_STRENGTH: &str = "mac_secure_enclave_user_presence";
 pub const MAC_KEY_CREDENTIAL_REF_PREFIX: &str = "mac-key:";
 
 const MAC_KEY_RECORD_PREFIX: &str = "mk";
+
+pub const REMOTE_CLIENT_ISSUER: &str = "cairn-remote-gui";
+
+pub const DEVICE_HOLDER_PROOF_STRENGTH: &str = "device_holder_proof";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyBacking {
+    #[default]
+    OsBacked,
+    PrivateFile,
+}
+
+impl KeyBacking {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OsBacked => "os_backed",
+            Self::PrivateFile => "private_file",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "os_backed" => Some(Self::OsBacked),
+            "private_file" => Some(Self::PrivateFile),
+            _ => None,
+        }
+    }
+}
+
+// WHY: Evidence about the credential, never authority. `permitted` is what the
+// operator's signed enrollment allowed; `asserted` is the device's own claim,
+// which the runner cannot verify. Admission reads the enrollment rows in
+// cairn-core-base's remote_client at redeem and rotation, never this record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyBackingEvidence {
+    permitted: KeyBacking,
+    asserted: KeyBacking,
+}
+
+impl KeyBackingEvidence {
+    pub const fn new(permitted: KeyBacking, asserted: KeyBacking) -> Self {
+        Self {
+            permitted,
+            asserted,
+        }
+    }
+    pub const fn permitted(self) -> KeyBacking {
+        self.permitted
+    }
+    pub const fn asserted(self) -> KeyBacking {
+        self.asserted
+    }
+
+    fn from_packed_strength(strength: &str) -> Option<Self> {
+        let rest = strength
+            .strip_prefix(DEVICE_HOLDER_PROOF_STRENGTH)?
+            .strip_prefix("; key_backing permitted=")?;
+        let (permitted, asserted) = rest.split_once(" asserted=")?;
+        Some(Self::new(
+            KeyBacking::parse(permitted)?,
+            KeyBacking::parse(asserted)?,
+        ))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1073,6 +1141,8 @@ pub struct VerificationRecord {
     /// approval, and absent everywhere else. Omitted when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signed: Option<SignedDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_backing: Option<KeyBackingEvidence>,
 }
 #[derive(Deserialize)]
 struct VerificationRecordWire {
@@ -1088,6 +1158,8 @@ struct VerificationRecordWire {
     algorithms: Vec<ProofAlgorithm>,
     #[serde(default)]
     signed: Option<SignedDigest>,
+    #[serde(default)]
+    key_backing: Option<KeyBackingEvidence>,
 }
 
 /// Whether a decoded record may be a legacy one: a signature-backed record
@@ -1174,6 +1246,25 @@ fn validate_signed(
     }
 }
 
+fn validate_key_backing(
+    method: VerificationMethod,
+    status: VerificationStatus,
+    key_backing: Option<&KeyBackingEvidence>,
+    rule: AlgorithmsRule,
+) -> Result<(), IdentityValidationError> {
+    let valid = match (status, method) {
+        (VerificationStatus::Verified, VerificationMethod::EnrolledDeviceCredential) => {
+            key_backing.is_some() || rule == AlgorithmsRule::Decoded
+        }
+        _ => key_backing.is_none(),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(IdentityValidationError::InvalidKeyBacking)
+    }
+}
+
 fn validate_algorithms(
     method: VerificationMethod,
     status: VerificationStatus,
@@ -1229,6 +1320,30 @@ impl VerificationRecord {
             verified_at,
             algorithms,
             None,
+            None,
+            AlgorithmsRule::Written,
+        )
+    }
+
+    pub fn enrolled_device_credential(
+        enrollment_id: String,
+        generation: String,
+        credential_ref: CredentialRef,
+        key_backing: KeyBackingEvidence,
+        verified_at: i64,
+    ) -> Result<Self, IdentityValidationError> {
+        Self::validated(
+            VerificationMethod::EnrolledDeviceCredential,
+            VerificationStatus::Verified,
+            Some(REMOTE_CLIENT_ISSUER.to_string()),
+            Some(enrollment_id),
+            Some(generation),
+            Some(credential_ref),
+            VerificationStrength::new(DEVICE_HOLDER_PROOF_STRENGTH)?,
+            verified_at,
+            vec![ProofAlgorithm::P256EcdsaSha256],
+            None,
+            Some(key_backing),
             AlgorithmsRule::Written,
         )
     }
@@ -1255,6 +1370,7 @@ impl VerificationRecord {
             verified_at,
             vec![algorithm],
             Some(signed),
+            None,
             AlgorithmsRule::Written,
         )
     }
@@ -1279,6 +1395,7 @@ impl VerificationRecord {
             verified_at,
             vec![ProofAlgorithm::MlDsa65P256],
             Some(signed),
+            None,
             AlgorithmsRule::Written,
         )
     }
@@ -1320,6 +1437,7 @@ impl VerificationRecord {
         verified_at: i64,
         algorithms: Vec<ProofAlgorithm>,
         signed: Option<SignedDigest>,
+        key_backing: Option<KeyBackingEvidence>,
         rule: AlgorithmsRule,
     ) -> Result<Self, IdentityValidationError> {
         for (v, field) in [
@@ -1367,7 +1485,7 @@ impl VerificationRecord {
                         && credential_ref.is_none()
                 }
                 VerificationMethod::EnrolledDeviceCredential => {
-                    issuer.as_deref() == Some("cairn-remote-gui")
+                    issuer.as_deref() == Some(REMOTE_CLIENT_ISSUER)
                         && subject.is_some()
                         && session.is_some()
                         && credential_ref.is_some()
@@ -1409,6 +1527,7 @@ impl VerificationRecord {
         }
         validate_algorithms(method, status, &algorithms, rule)?;
         validate_signed(method, status, signed.as_ref())?;
+        validate_key_backing(method, status, key_backing.as_ref(), rule)?;
         Ok(Self {
             method,
             status,
@@ -1420,6 +1539,7 @@ impl VerificationRecord {
             verified_at,
             algorithms,
             signed,
+            key_backing,
         })
     }
     pub fn method(&self) -> VerificationMethod {
@@ -1474,6 +1594,9 @@ impl VerificationRecord {
     pub fn signed(&self) -> Option<&SignedDigest> {
         self.signed.as_ref()
     }
+    pub fn key_backing(&self) -> Option<KeyBackingEvidence> {
+        self.key_backing
+    }
     /// What the signature behind this record binds the acceptance to.
     /// Exhaustive over methods, so a new method has no answer until one is
     /// written. A signing method answers by its method, whatever its status,
@@ -1500,6 +1623,18 @@ impl VerificationRecord {
 impl TryFrom<VerificationRecordWire> for VerificationRecord {
     type Error = IdentityValidationError;
     fn try_from(v: VerificationRecordWire) -> Result<Self, Self::Error> {
+        let packed = (v.key_backing.is_none()
+            && v.status == VerificationStatus::Verified
+            && v.method == VerificationMethod::EnrolledDeviceCredential)
+            .then(|| KeyBackingEvidence::from_packed_strength(v.strength.as_str()))
+            .flatten();
+        let (strength, key_backing) = match packed {
+            Some(backing) => (
+                VerificationStrength::new(DEVICE_HOLDER_PROOF_STRENGTH)?,
+                Some(backing),
+            ),
+            None => (v.strength, v.key_backing),
+        };
         Self::validated(
             v.method,
             v.status,
@@ -1507,10 +1642,11 @@ impl TryFrom<VerificationRecordWire> for VerificationRecord {
             v.subject,
             v.session,
             v.credential_ref,
-            v.strength,
+            strength,
             v.verified_at,
             v.algorithms,
             v.signed,
+            key_backing,
             AlgorithmsRule::Decoded,
         )
     }
@@ -2741,6 +2877,120 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_value::<AppearanceEvidence>(json!({"transport":"local_invoke","address":{"kind":"none"},"verification":{"method":"channel_allowlist","status":"verified","issuer":null,"subject":null,"session":null,"credential_ref":null,"strength":"allowlisted","verified_at":1},"at":-1,"sequence":null})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod key_backing_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn record(backing: KeyBackingEvidence) -> VerificationRecord {
+        VerificationRecord::enrolled_device_credential(
+            "remote-1".into(),
+            "7".into(),
+            CredentialRef::new("remote-client:remote-1").unwrap(),
+            backing,
+            10,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn both_backings_round_trip_as_typed_evidence_beside_a_plain_strength() {
+        use KeyBacking::{OsBacked, PrivateFile};
+        for (permitted, asserted) in [
+            (OsBacked, OsBacked),
+            (PrivateFile, PrivateFile),
+            (PrivateFile, OsBacked),
+        ] {
+            let written = record(KeyBackingEvidence::new(permitted, asserted));
+            let value = serde_json::to_value(&written).unwrap();
+            assert_eq!(value["strength"], DEVICE_HOLDER_PROOF_STRENGTH);
+            assert_eq!(
+                value["key_backing"],
+                json!({"permitted": permitted.as_str(), "asserted": asserted.as_str()})
+            );
+            let decoded: VerificationRecord = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, written);
+            assert_eq!(decoded.key_backing().unwrap().permitted(), permitted);
+            assert_eq!(decoded.key_backing().unwrap().asserted(), asserted);
+        }
+    }
+
+    #[test]
+    fn a_written_enrolled_device_record_must_state_its_backing_and_no_other_may() {
+        let enrolled = |strength: &str| {
+            VerificationRecord::new(
+                VerificationMethod::EnrolledDeviceCredential,
+                VerificationStatus::Verified,
+                Some(REMOTE_CLIENT_ISSUER.into()),
+                Some("remote-1".into()),
+                Some("7".into()),
+                Some(CredentialRef::new("remote-client:remote-1").unwrap()),
+                VerificationStrength::new(strength).unwrap(),
+                10,
+                vec![ProofAlgorithm::P256EcdsaSha256],
+            )
+        };
+        assert_eq!(
+            enrolled(DEVICE_HOLDER_PROOF_STRENGTH).unwrap_err(),
+            IdentityValidationError::InvalidKeyBacking
+        );
+        let mut other = serde_json::to_value(
+            VerificationRecord::new(
+                VerificationMethod::NodeSession,
+                VerificationStatus::Verified,
+                None,
+                None,
+                Some("s".into()),
+                None,
+                VerificationStrength::new("node_session").unwrap(),
+                1,
+                Vec::new(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        other["key_backing"] = json!({"permitted": "os_backed", "asserted": "os_backed"});
+        assert!(serde_json::from_value::<VerificationRecord>(other).is_err());
+    }
+
+    #[test]
+    fn a_stored_packed_strength_decodes_to_typed_backing_and_round_trips() {
+        let mut stored = serde_json::to_value(record(KeyBackingEvidence::new(
+            KeyBacking::OsBacked,
+            KeyBacking::OsBacked,
+        )))
+        .unwrap();
+        stored.as_object_mut().unwrap().remove("key_backing");
+        stored["strength"] =
+            json!("device_holder_proof; key_backing permitted=private_file asserted=os_backed");
+        let decoded: VerificationRecord = serde_json::from_value(stored).unwrap();
+        assert_eq!(decoded.strength().as_str(), DEVICE_HOLDER_PROOF_STRENGTH);
+        assert_eq!(
+            decoded.key_backing(),
+            Some(KeyBackingEvidence::new(
+                KeyBacking::PrivateFile,
+                KeyBacking::OsBacked
+            ))
+        );
+        let again: VerificationRecord =
+            serde_json::from_str(&serde_json::to_string(&decoded).unwrap()).unwrap();
+        assert_eq!(again, decoded);
+    }
+
+    #[test]
+    fn a_stored_enrolled_device_record_without_backing_still_decodes() {
+        let mut stored = serde_json::to_value(record(KeyBackingEvidence::new(
+            KeyBacking::OsBacked,
+            KeyBacking::OsBacked,
+        )))
+        .unwrap();
+        stored.as_object_mut().unwrap().remove("key_backing");
+        let decoded: VerificationRecord = serde_json::from_value(stored).unwrap();
+        assert_eq!(decoded.key_backing(), None);
+        assert_eq!(decoded.strength().as_str(), DEVICE_HOLDER_PROOF_STRENGTH);
     }
 }
 
