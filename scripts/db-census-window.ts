@@ -1,9 +1,4 @@
 #!/usr/bin/env bun
-/**
- * Owns a single bounded, approximate in-place census. See docs/database.md.
- * The independent watchdog uses only the run's private journal, never glob
- * deletion or stale-lease reclamation. A stale lease requires human diagnosis.
- */
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { rm, rmdir } from "node:fs/promises";
 import { loadavg, platform, tmpdir } from "node:os";
@@ -20,17 +15,14 @@ const FILES = ["cairn.db", "cairn.db-log", "cairn.db-wal"] as const;
 const PREFIX = "checkpoint_lifecycle ";
 const TEST = "channels::router::tests::review_load_timing_on_a_database_clone";
 const PROJECTION_TEST = "jobs::queries::tests::projection_cost_on_a_database_clone";
-/** The prebuilt `cairn_core` measurement test each such kind admits, and nothing else. */
 const CORE_TESTS: Record<string, string> = {
   "issue-projection": PROJECTION_TEST,
-  // Blended search ranked on the clone's turn vectors (cairn/9033): reads only.
   "search-eval": "search::eval::live_ranking_report",
 };
 type Event = { version: number; event: string; owner_id: string; unix_ms: number; phase: string; pass_id: string | null; started_unix_ms: number | null; elapsed_ms: number; log_bytes: number; outcome: string; in_engine: boolean };
 type Pass = { id: string; startedUtc: string; durationMs: number; logBytes: number; outcome: string; overlappingStart: boolean; lastMono: number };
 function requireThat(ok: unknown, reason: string): asserts ok { if (!ok) throw new Error(reason); }
 
-/** The full pass cost is charged even when a pass began before capture. */
 export class CheckpointMonitor {
   owner?: string;
   lastMono = -Infinity;
@@ -54,7 +46,7 @@ export class CheckpointMonitor {
     requireThat(e.event !== "stopped", "checkpoint monitor stopped");
     if (e.pass_id !== null && Number(e.started_unix_ms) > this.windowEndUtc && !this.active && !this.engineInFlight) {
       this.lastMono = this.now(); this.lastUtc = e.unix_ms; this.owner = e.owner_id;
-      return; // A later pass does not overlap the clone lifetime.
+      return;
     }
     if (this.engineInFlight && !e.in_engine) this.engineClearUtc = new Date(e.unix_ms).toISOString();
     this.engineInFlight = e.in_engine;
@@ -102,7 +94,6 @@ export class CheckpointMonitor {
   }
 }
 
-/** A bounded tail followed by loss-detecting incremental reads, not repeated log scans. */
 export class LifecycleTail {
   private fd: number;
   private offset: number;
@@ -116,7 +107,6 @@ export class LifecycleTail {
     this.offset = Math.max(0, s.size - 65536);
     const initial = this.readBytes(s.size);
     const lines = initial.split("\n").slice(s.size > 65536 ? 1 : 0);
-    // Only the newest complete lifecycle sample establishes attachment.
     const samples = lines.slice(0, -1).filter(l => l.includes(PREFIX));
     requireThat(samples.length > 0, "no lifecycle heartbeat in log tail");
     this.parse(samples.at(-1)!);
@@ -136,7 +126,6 @@ export class LifecycleTail {
     return b.toString("utf8");
   }
   private parse(line: string, historical = false) {
-    // Production tracing uses a JSONL envelope; fixtures may use raw text.
     const message = line.trimStart().startsWith("{")
       ? (JSON.parse(line) as { fields?: { message?: unknown } }).fields?.message
       : line;
@@ -173,7 +162,7 @@ function validClusters(clusters?: CpuClusters): clusters is CpuClusters {
     && cpuCount(clusters.efficiencyLogicalCpus) && cpuCount(clusters.performanceLogicalCpus);
 }
 
-// Keep policy in sync with cairn-core's pressure::load_admission; both use the shared cases.
+// WHY: mirrors cairn-core's pressure::load_admission; both are tested against the shared cases.
 export function cpuAdmission({ utilization, clusters, cpuHold, memoryHold, unsupported }: CpuPolicyInput) {
   if (cpuHold) return "cpu_hold";
   if (memoryHold) return "memory_hold";
@@ -247,8 +236,6 @@ export function cpuBetween(before: Snapshot, after: Snapshot, windowMs: number):
   } };
 }
 
-// Spawn the read-only helper independently of the safety/heartbeat loop. A
-// failed read breaks the consecutive baseline; stale evidence is not reused.
 export function cpuSampler(helper: string) {
   const stop = new AbortController();
   let previous: { at: number; snapshot: Snapshot } | undefined;
@@ -301,9 +288,6 @@ export function cpuSampler(helper: string) {
 }
 
 export type Kind = "review-load" | "issue-projection" | "execution-placement" | "census" | "retention-archive" | "preview-seed" | "search-eval";
-/** A CPU spike can spoil a timing measurement, but only slows a preview copy
- * or a ranking evaluation, whose tables depend on the data and not the clock.
- * Free space and write headroom are checked throughout for every kind. */
 export const CPU_GATE: Record<Kind, "admission" | "throughout"> = {
   "review-load": "throughout",
   "issue-projection": "throughout",
@@ -349,13 +333,11 @@ function releaseLease(path: string, token: string) {
 }
 function inside(path: string, root: string) { return path === root || path.startsWith(root + sep); }
 
-/** Resolve existing ancestors as well as a not-yet-created output suffix. */
 function canonicalDestination(path: string): string {
   const absolute = resolve(path);
   try { return realpathSync(absolute); }
   catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    // A dangling symlink is not a missing directory we may safely create.
     try { lstatSync(absolute); throw new Error("dangling output symlink"); }
     catch (s) { if ((s as NodeJS.ErrnoException).code !== "ENOENT") throw s; }
     const parent = dirname(absolute);
@@ -376,7 +358,6 @@ export function validateConsumer(c: Config) {
     const binary = realpathSync(a[0]);
     const s = lstatSync(a[0]);
     requireThat(s.isFile() && !s.isSymbolicLink() && (s.mode & 0o111) !== 0 && !inside(binary, c.root) && !inside(binary, c.source), `${c.kind} binary must be executable and outside clone root and source`);
-    // macOS capture admits a native 64-bit Mach-O, never a renamed shell script.
     const fd = openSync(binary, "r");
     try {
       const magic = Buffer.alloc(4);
@@ -396,7 +377,6 @@ export function validateConsumer(c: Config) {
     const output = canonicalDestination(a[5]);
     const forbidden = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", tmpdir(), ...[process.env.XDG_CACHE_HOME, process.env.CAIRN_TOOL_CACHE].filter((path): path is string => Boolean(path)), c.root, c.source, process.cwd(), resolve(dirname(MODULE_PATH), "..")];
     requireThat(!forbidden.some(root => inside(output, canonicalDestination(root))) && !output.split(sep).includes(".cache"), "execution-placement output must be outside temporary roots, cache, repository, clone root and source");
-    // Use the checked canonical path rather than re-traversing an alias at launch.
     a[5] = output;
   } else if (c.kind === "census") {
     const a = c.command;
@@ -410,10 +390,6 @@ export function validateConsumer(c: Config) {
     requireThat(flags.has("--bin") && isAbsolute(flags.get("--bin")!) && existsSync(flags.get("--bin")!), "prebuilt census binary required");
     requireThat(flags.has("--out") && isAbsolute(flags.get("--out")!) && !inside(resolve(flags.get("--out")!), c.root) && !inside(resolve(flags.get("--out")!), c.source), "census output must be outside clone root and source");
   } else if (c.kind === "retention-archive") {
-    // retention_clone archive {clone} <archive> <now> <seconds> <report>: the
-    // packed-history rehearsal. It reads the live archive through a read-only
-    // store (no tmp/ sweep, every put refused) and writes only the clone and
-    // its report. The seconds bound its passes inside the window's deadline.
     const a = c.command;
     requireThat(a.length === 7 && isAbsolute(a[0]) && basename(a[0]) === "retention_clone" && existsSync(a[0]) && a[1] === "archive" && a[2] === "{clone}", "retention-archive requires the prebuilt retention_clone archive {clone} ARCHIVE NOW SECONDS REPORT");
     requireThat(isAbsolute(a[3]) && existsSync(join(a[3], "CAIRN-ARCHIVE")) && !inside(resolve(a[3]), c.root), "retention-archive requires an existing archive outside the clone root");
@@ -421,14 +397,9 @@ export function validateConsumer(c: Config) {
     requireThat(/^[0-9]+$/.test(a[5]) && Number(a[5]) >= 1 && Number(a[5]) <= RETENTION_ARCHIVE_MAX_S, `retention-archive seconds must be 1 to ${RETENTION_ARCHIVE_MAX_S}`);
     requireThat(isAbsolute(a[6]) && !inside(resolve(a[6]), c.root) && !inside(resolve(a[6]), c.source) && !inside(resolve(a[6]), resolve(a[3])), "retention-archive report must be outside the clone root, source and archive");
   } else if (c.kind === "migration") {
-    // retention_clone migration-clone {clone} NAME: one named pending migration,
-    // timed as at boot with the log's growth. It writes only the clone.
     const a = c.command;
     requireThat(a.length === 4 && isAbsolute(a[0]) && basename(a[0]) === "retention_clone" && existsSync(a[0]) && a[1] === "migration-clone" && a[2] === "{clone}" && /^[A-Za-z0-9_]+$/.test(a[3]), "migration requires the prebuilt retention_clone migration-clone {clone} NAME");
   } else if (c.kind === "preview-seed") {
-    // cairn-orch preview-seed --source {clone} --out SEED: a branch preview's
-    // sanitized seed (docs/previews.md), copied by main's own runner binary.
-    // It writes only the new seed directory, never the clone root or source.
     const a = c.command;
     requireThat(a.length === 6 && isAbsolute(a[0]) && basename(a[0]) === "cairn-orch" && existsSync(a[0]) && a[1] === "preview-seed" && a[2] === "--source" && a[3] === "{clone}" && a[4] === "--out", "preview-seed requires the prebuilt cairn-orch preview-seed --source {clone} --out SEED");
     const out = resolve(a[5]);
@@ -436,9 +407,6 @@ export function validateConsumer(c: Config) {
   } else throw new Error("--kind must be review-load, issue-projection, search-eval, execution-placement, census, retention-archive, migration or preview-seed");
 }
 
-/** The longest packed-history rehearsal: the window's 900 s, less its 60 s
- * reserve, the clone capture, opening and folding a production-sized clone,
- * and the final fold. */
 export const RETENTION_ARCHIVE_MAX_S = 540;
 
 export type Journal = { deleted?: boolean; watchdogMs: number; token: string; parent: number; lease: string; clone: string; report: string; heartbeat: number; started: number; startedUtc: string; groups: number[]; armed: boolean; done: boolean };
@@ -451,11 +419,10 @@ function atomicJson(path: string, data: unknown) {
 function alive(pid: number) { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== "ESRCH"; } }
 type Kill = (pid: number, signal: NodeJS.Signals | 0) => void;
 const systemKill: Kill = (pid, signal) => { process.kill(pid, signal); };
-// Darwin answers EPERM, not ESRCH, while every remaining member of a group has
-// exited but is not yet reaped: such a group can run nothing. A group none of
-// whose members this user may signal is not one this run started.
+// WHY: Darwin answers EPERM, not ESRCH, while every remaining member of a group has exited but is
+// not yet reaped, so such a group can run nothing. A group none of whose members this user may
+// signal is not one this run started.
 const GROUP_GONE = new Set(["ESRCH", "EPERM"]);
-/** Signals a process group; false when nothing in it can still run. */
 export function signalGroup(pid: number, signal: NodeJS.Signals | 0, kill: Kill = systemKill) {
   try { kill(-pid, signal); return true; }
   catch (e) { if (GROUP_GONE.has((e as NodeJS.ErrnoException).code ?? "")) return false; throw e; }
@@ -475,10 +442,9 @@ async function deleteOwned(j: Journal) {
   requireThat(owned(j.lease, j.token), "lease not owned; refusing cleanup");
   if (existsSync(j.clone)) {
     requireThat(!lstatSync(j.clone).isSymbolicLink() && dirname(j.clone) === dirname(j.lease) && basename(j.clone) === "cairn-snapshot-" + j.token, "unsafe clone path");
-    // Clone directory identity is captured in the private lease before any work.
     if (!existsSync(join(j.lease, "clone-identity"))) {
-      // A crash between mkdir and identity publication can only leave an empty
-      // directory. Never recursively delete an unverified directory.
+      // WHY: a crash between mkdir and identity publication can leave only an empty directory, and
+      // an unverified directory is never deleted recursively.
       await rmdir(j.clone);
       requireThat(!existsSync(j.clone), "empty clone deletion not verified");
       return;
@@ -493,22 +459,21 @@ async function deleteOwned(j: Journal) {
 
 export type WatchdogDependencies = { now?: () => number; sleep?: (ms: number) => Promise<void>; alive?: (pid: number) => boolean; killOwner?: (pid: number) => void; stopGroups?: (groups: number[]) => Promise<void> };
 
-/** A detached process: no IPC or parent event loop is needed for cleanup. */
 export async function watchdog(journalPath: string, fixture: WatchdogDependencies = {}) {
   const pause = fixture.sleep ?? sleep;
   const isAlive = fixture.alive ?? alive;
   const stop = fixture.stopGroups ?? stopGroups;
   let j = JSON.parse(readFileSync(journalPath, "utf8")) as Journal;
-  // performance.now has a process-relative origin; journal heartbeat uses epoch
-  // monotonic time (hrtime), not wall time, for cross-process supervision.
+  // WHY: performance.now has a process-relative origin, so cross-process heartbeats use the
+  // monotonic hrtime clock rather than wall time.
   const mono = fixture.now ?? (() => Number(process.hrtime.bigint() / 1_000_000n));
   writeFileSync(join(j.lease, "watchdog-ready"), String(process.pid), { flag: "wx" });
-  // Startup may lag the owner: even an initially final journal must release
-  // its lease through the same finalization path.
   while (true) {
     await pause(100);
     try { j = JSON.parse(readFileSync(journalPath, "utf8")) as Journal; }
-    catch { /* Keep the last ownership record; a damaged journal fails closed. */ }
+    catch {
+      // WHY: a damaged journal fails closed, keeping the last ownership record.
+    }
     if (j.done) {
       try {
         releaseLease(j.lease, j.token);
@@ -524,13 +489,10 @@ export async function watchdog(journalPath: string, fixture: WatchdogDependencie
       let error: string | undefined;
       const previous = existsSync(j.report) ? JSON.parse(readFileSync(j.report, "utf8")) as Evidence : {};
       try {
-        // Stop the owner first: it must not resume and create work after cleanup.
         if (isAlive(j.parent)) (fixture.killOwner ?? (pid => process.kill(pid, "SIGKILL")))(j.parent);
         let reapError: unknown;
         try { await stop(j.groups); } catch (e) { reapError = e; }
         await deleteOwned(j);
-        // Keep the failed lease and independent reaper alive after unlink, not
-        // the expensive clone. No stale ownership is reclaimed automatically.
         while (reapError) {
           atomicJson(j.report, { ...previous, status: "cleanup-failed", abortReason: "watchdog descendant reaping", error: String(reapError), cleanupVerified: true, descendantsStopped: false, lease: j.lease, clone: j.clone });
           await pause(1000);
@@ -551,7 +513,7 @@ export async function watchdog(journalPath: string, fixture: WatchdogDependencie
       if (error) {
         atomicJson(j.report, { ...previous, status: "cleanup-failed", abortReason: "watchdog", error, lease: j.lease, clone: j.clone });
         await pause(1000);
-        continue; // Retain supervision and retry owned unlink/reaping.
+        continue;
       }
       return;
     }
@@ -559,7 +521,6 @@ export async function watchdog(journalPath: string, fixture: WatchdogDependencie
 }
 
 async function worker(go: string, command: string[]) {
-  // The owner durably journals this process group before allowing execution.
   const waitUntil = performance.now() + LIMITS.heartbeatMs;
   const lease = dirname(go);
   const owner = JSON.parse(readFileSync(join(lease, "journal.json"), "utf8")) as Journal;
@@ -572,8 +533,6 @@ async function worker(go: string, command: string[]) {
   const child = spawn(command[0], command.slice(1), { stdio: "inherit", env: process.env });
   const result: Evidence = { pid: child.pid, startedUtc: new Date().toISOString(), state: "running" };
   atomicJson(go + ".result", result);
-  // The group receives TERM together. Stay alive to reap and record the actual
-  // consumer exit; if escalation kills us, the journal remains unresolved.
   const stopping = () => {};
   process.on("SIGTERM", stopping); process.on("SIGINT", stopping);
   const code = await new Promise<number>((resolve) => {
@@ -584,7 +543,6 @@ async function worker(go: string, command: string[]) {
   process.exitCode = code;
 }
 
-/** Test-only dependencies are never accepted by the command-line parser. */
 export type FixtureDependencies = { now?: () => number; spawn?: typeof spawn; groupAlive?: (pid: number) => boolean; platform?: () => string; sample?: () => Sample; validateConsumer?: (c: Config) => void; windowMs?: number; reserveMs?: number; watchdogMs?: number; root?: string; beforeDelete?: () => void; deleteClone?: (remove: () => Promise<void>) => Promise<void>; stopGroups?: (groups: number[]) => Promise<void> };
 export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
   const windowMs = fixture.windowMs ?? LIMITS.windowMs;
@@ -609,7 +567,9 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
     let previousOwner: unknown = "unreadable or unsafe; inspect ownership before recovery";
     try {
       if (lstatSync(lease).isDirectory() && !lstatSync(lease).isSymbolicLink() && statSync(join(lease, "journal.json")).size <= 65536) previousOwner = JSON.parse(readFileSync(join(lease, "journal.json"), "utf8"));
-    } catch { /* Denial is evidence, never permission to reclaim a stale lease. */ }
+    } catch {
+      // WHY: denial is evidence, never permission to reclaim a stale lease.
+    }
     atomicJson(c.report, { status: "refused", cloneCreated: false, abortReason: "census lease unavailable; diagnose ownership, never delete another run's lease", error: String(e), lease, previousOwner });
     throw e;
   }
@@ -651,7 +611,7 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
     launches.push({ record, result: go + ".result" });
     report.processes = launches.map(l => l.record);
     if (consumer) report.consumerTerminal = record;
-    // Attach listeners before opening the gate; a fast process can exit at once.
+    // WHY: listeners attach before the gate opens because a fast process can exit at once.
     const done = new Promise<number>((resolve, reject) => { child.once("error", reject); child.once("exit", (code, signal) => { Object.assign(record, { workerExitCode: code, workerSignal: signal, workerEndUtc: new Date().toISOString(), state: "worker-reaped" }); resolve(code ?? 1); }); });
     j.groups.push(child.pid); save();
     writeFileSync(go, "go", { flag: "wx", mode: 0o600 });
@@ -660,7 +620,6 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
       void done.finally(() => clearInterval(interval)).catch(() => {});
     })]);
     throwIfFailed();
-    // A command leader exiting does not mean its descendants exited.
     if (isGroupAlive(child.pid)) { await (fixture.stopGroups ?? stopGroups)([child.pid]); throw new Error("consumer left descendants"); }
     j.groups = j.groups.filter(g => g !== child.pid); save();
     return result;
@@ -677,7 +636,6 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
       await sleep(10);
     }
     if (sampler) {
-      // Watchdog startup and counter priming each have their own time bound.
       save();
       await sampler.start();
     }
@@ -690,7 +648,6 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
     report.sourceLogicalBytes = sizes;
     tail = new LifecycleTail(c.log, monitor);
     report.gates = { passed: true, utc: new Date().toISOString(), device: statSync(c.root).dev, lifecycleOwner: monitor.owner };
-    // Prove strict clone support and write/delete permissions using tiny data.
     const fixture = join(lease, "fixture");
     writeFileSync(fixture, "fixture");
     requireThat(await launch([c.helper, fixture, fixture + ".clone"]) === 0, "strict clonefile preflight failed");
@@ -706,7 +663,6 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
     sample();
     cpuAdmitted = true;
     mkdirSync(clone, { mode: 0o700 });
-    // Arming sets cloneStartUtc before its own sample; this marks the clone as made.
     report.cloneCreatedUtc = new Date().toISOString();
     const identity = lstatSync(clone);
     atomicJson(join(lease, "clone-identity"), { dev: identity.dev, ino: identity.ino });
@@ -743,17 +699,16 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
   finally {
     if (timer) clearInterval(timer);
     try {
-      // Keep watchdog heartbeats alive while stopping/reaping and deleting.
       timer = setInterval(() => {
         try { if (tail) tail.poll(); if (!j.deleted) sample(); }
         catch (e) { abort(e); }
-        try { save(); } catch { /* watchdog owns recovery */ }
+        try { save(); } catch {
+          // WHY: the watchdog owns recovery.
+        }
       }, 100);
       let reapFailure: unknown;
       try { await (fixture.stopGroups ?? stopGroups)(j.groups); }
       catch (e) { reapFailure = e; abort(e); report.reapError = String(e); }
-      // Unlinking does not require successful reaping. Never pin a clone merely
-      // because a descendant is uninterruptible or a signal failed.
 
       for (const l of launches) {
         if (existsSync(l.result)) l.record.consumer = JSON.parse(readFileSync(l.result, "utf8"));
@@ -782,8 +737,8 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
       if (tail) {
         try { tail.poll(); } catch (e) { abort(e); }
         const followUntil = performance.now() + LIMITS.passMs + LIMITS.heartbeatMs;
-        // Deletion cannot cancel a production fold. Observe its real completion
-        // without retaining the clone; loss or expiry remains an honest abort.
+        // WHY: deletion cannot cancel a production fold, so its real completion is observed without
+        // retaining the clone.
         while ((monitor.active || monitor.engineInFlight) && performance.now() < followUntil) {
           if (performance.now() - monitor.lastMono > LIMITS.heartbeatMs) break;
           await sleep(100);
@@ -810,7 +765,7 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
       abort(e); report.status = "cleanup-failed"; report.abortReason = failure?.message;
       delete report.abortCode;
       atomicJson(c.report, report);
-      // Do not disarm the independent watchdog after failed cleanup.
+      // WHY: the independent watchdog stays armed after a failed cleanup.
     } finally {
       if (timer) clearInterval(timer);
       sampler?.stop();
