@@ -70,6 +70,12 @@ pub(crate) fn index_pack(pack_path: &Path, bounds: IndexBounds) -> Result<Indexe
         .with_alloc_limit_bytes(Some(
             usize::try_from(bounds.max_inflated_bytes).unwrap_or(usize::MAX),
         ));
+    if pack.version() != gix_pack::data::Version::V2 {
+        return Err(invalid(format!(
+            "pack header: only version 2 packs are accepted, not {:?}",
+            pack.version()
+        )));
+    }
     let declared = u64::from(pack.num_objects());
     if declared > bounds.max_objects {
         return Err(IndexError::TooManyObjects { actual: declared });
@@ -632,6 +638,17 @@ mod tests {
             index_bytes(&miscounted, UNBOUNDED),
             Err(IndexError::Invalid(_))
         ));
+
+        let mut version_three = finish_pack(0, &[]);
+        version_three.truncate(12);
+        version_three[7] = 3;
+        let mut hasher = gix_hash::hasher(HASH_KIND);
+        hasher.update(&version_three);
+        version_three.extend_from_slice(hasher.try_finalize().unwrap().as_bytes());
+        assert_eq!(
+            index_bytes(&version_three, UNBOUNDED).unwrap_err(),
+            IndexError::Invalid("pack header: only version 2 packs are accepted, not V3".into())
+        );
     }
 
     #[test]

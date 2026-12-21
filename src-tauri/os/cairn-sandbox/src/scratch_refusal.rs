@@ -1,5 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
+use crate::operator_credential::lexically_normalize;
 use crate::write_refusal::{absolute_paths_in, resolve_through_existing_ancestor};
 
 pub fn is_scratch_root_write(path: &Path) -> bool {
@@ -16,7 +17,7 @@ pub fn scratch_root_containing(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
-    lexically_normal(path)
+    lexically_normalize(path)
         .ancestors()
         .find(|ancestor| {
             ancestor.file_name() == Some(std::ffi::OsStr::new(SCRATCH_DIR))
@@ -54,25 +55,11 @@ fn is_under_root(path: &Path, root: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    let path = lexically_normal(path);
-    let root = lexically_normal(root);
+    let path = lexically_normalize(path);
+    let root = lexically_normalize(root);
     path.starts_with(&root)
         || resolve_through_existing_ancestor(&path)
             .starts_with(resolve_through_existing_ancestor(&root))
-}
-
-pub(crate) fn lexically_normal(path: &Path) -> PathBuf {
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normal.pop();
-            }
-            other => normal.push(other.as_os_str()),
-        }
-    }
-    normal
 }
 
 pub fn reported_scratch_root_write(line: &str) -> Option<PathBuf> {

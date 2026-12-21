@@ -105,8 +105,9 @@ pub fn unframe_pack(bytes: &[u8]) -> Result<ExecutionPack, String> {
 
 fn unframe_legacy_pack(bytes: &[u8]) -> Result<ExecutionPack, String> {
     let take = |offset: usize| -> Result<usize, String> {
-        let raw: [u8; 8] = bytes
-            .get(offset..offset + 8)
+        let raw: [u8; 8] = offset
+            .checked_add(8)
+            .and_then(|end| bytes.get(offset..end))
             .ok_or("truncated legacy pack frame")?
             .try_into()
             .unwrap();
@@ -1526,6 +1527,11 @@ mod tests {
         assert_eq!(
             unframe_pack(&legacy).unwrap(),
             (b"pack".to_vec(), b"idx".to_vec())
+        );
+        let hostile = (u64::MAX - 8).to_le_bytes();
+        assert_eq!(
+            unframe_pack(&hostile).unwrap_err(),
+            "truncated legacy pack frame"
         );
     }
 

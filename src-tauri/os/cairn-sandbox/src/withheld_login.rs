@@ -83,7 +83,11 @@ impl SandboxPolicy {
     }
 }
 
-fn reached_by(policy: &SandboxPolicy, home: &Path, path: &Path) -> Option<&'static SignedInTool> {
+pub(crate) fn reached_by(
+    policy: &SandboxPolicy,
+    home: &Path,
+    path: &Path,
+) -> Option<&'static SignedInTool> {
     let spellings = spellings(path);
     policy
         .withheld_login_paths(home)

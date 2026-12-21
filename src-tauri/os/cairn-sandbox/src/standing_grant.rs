@@ -19,13 +19,19 @@ impl SandboxPolicy {
                 .iter()
                 .any(|provider| provider == tool.provider)
         };
-        for read in &widening.home_reads {
-            let path = home.join(read);
-            if let Some(tool) = self.withheld_login_reached_by(&path) {
+        let reads: Vec<PathBuf> = widening
+            .home_reads
+            .iter()
+            .map(|read| home.join(read))
+            .collect();
+        for path in &reads {
+            if let Some(tool) = crate::withheld_login::reached_by(self, home, path) {
                 if !lifted(tool) {
                     return Err(crate::withheld_login_refusal(tool));
                 }
             }
+        }
+        for path in reads {
             self.deny_read.retain(|denied| !denied.starts_with(&path));
             if !self.readable_extra.contains(&path) {
                 self.readable_extra.push(path);
@@ -278,6 +284,31 @@ mod tests {
         assert_eq!(policy.readable_extra, vec![home.join(".ssh")]);
         assert_eq!(policy.writable_extra, writable);
         assert!(!policy.withheld_logins.is_empty());
+    }
+
+    #[test]
+    fn a_refused_widening_leaves_the_policy_as_it_was() {
+        let home = Path::new("/Users/tester");
+        let before = SandboxPolicy::for_run(
+            Path::new("/work/wt"),
+            &[],
+            vec![home.join(".ssh"), home.join(".aws")],
+        );
+        for reads in [
+            &[".ssh", ".config/gh"][..],
+            &[".config"],
+            &[".git-credentials"],
+        ] {
+            let mut after = before.clone();
+            let refused = after
+                .apply_grant_widening(&widening(reads, &[]), home)
+                .unwrap_err();
+            assert!(
+                refused.contains(crate::withheld_login::WITHHELD_LOGIN_MARK),
+                "{reads:?}: {refused}"
+            );
+            assert_eq!(format!("{after:?}"), format!("{before:?}"), "{reads:?}");
+        }
     }
 
     #[test]

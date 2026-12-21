@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::scratch_refusal::lexically_normal;
+use crate::operator_credential::lexically_normalize;
 use crate::write_refusal::{
     absolute_paths_in, inside_a_writable_scope, is_stack_frame, refused_by_the_fence,
     resolve_through_existing_ancestor,
@@ -20,7 +20,7 @@ pub fn is_host_temp_path(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    let normal = lexically_normal(path);
+    let normal = lexically_normalize(path);
     let resolved = resolve_through_existing_ancestor(&normal);
     HOST_TEMP_ROOTS
         .iter()

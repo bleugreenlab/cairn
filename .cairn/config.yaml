@@ -1931,6 +1931,8 @@ extraInputs:
   - src-tauri/os/cairn-merge-queue-core/**
   - src-tauri/os/cairn-common/**
   - src-tauri/os/cairn-uri/**
+  - src-tauri/os/cairn-sandbox/**
+  - src-tauri/os/cairn-codec/**
   ts:scripts:
   - src-tauri/os/cairn-inference/engine-pins.json
   # Publication conflict grace and the Rust actor share one heartbeat interval.

@@ -1,8 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use cairn_common::executor_protocol::{CrossingAccess, CrossingRerun};
 
-use crate::operator_credential::OperatorCredentialFloor;
+use crate::operator_credential::{lexically_normalize, OperatorCredentialFloor};
 use crate::scratch_refusal::{is_cairn_home_name, is_user_home};
 use crate::write_refusal::resolve_through_existing_ancestor;
 use crate::{paths_overlap, NetworkScope, ReadScope, SandboxPolicy};
@@ -61,6 +61,14 @@ impl SandboxPolicy {
         if !path.is_absolute() {
             return Err(format!(
                 "The sandbox reported {shown}, which is not an absolute path, so there is no bounded grant to approve."
+            ));
+        }
+        if path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(format!(
+                "The sandbox reported {shown}, which climbs with `..`, so it names no single place and there is no bounded grant to approve."
             ));
         }
         if let Some(tool) = self.withheld_login_holding(path) {
@@ -151,7 +159,8 @@ pub fn cairn_state_reached_by(path: &Path) -> Option<PathBuf> {
         return Some(root);
     }
     let resolved = resolve_through_existing_ancestor(path);
-    for candidate in [path, resolved.as_path()] {
+    let normal = lexically_normalize(path);
+    for candidate in [path, resolved.as_path(), normal.as_path()] {
         if let Some(home) = floor
             .every_home()
             .into_iter()
@@ -297,6 +306,31 @@ mod tests {
                     ),
                     other => panic!("{} {operation}: {other:?}", reached.display()),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_spelling_that_climbs_is_never_a_bounded_grant() {
+        let home = crate::home_dir().expect("a test runs with a home");
+        let state = home.join("nonexistent-xyz/../.cairn/settings.yaml");
+        assert!(cairn_state_reached_by(&state).is_some());
+        for climbing in [
+            state,
+            home.join("zz/../.config/gh/hosts.yml"),
+            PathBuf::from("/home/u/x/../.cairn/s"),
+            PathBuf::from("/work/wt/.."),
+            PathBuf::from("/opt/spec/a/../b"),
+        ] {
+            for access in [CrossingAccess::Read, CrossingAccess::Write] {
+                let reason = ordinary(Path::new("/work/wt"))
+                    .grant_crossing(&climbing, access)
+                    .expect_err("a path that climbs names no single place");
+                assert!(
+                    reason.contains("climbs") || reason.contains("own state"),
+                    "{}: {reason}",
+                    climbing.display()
+                );
             }
         }
     }
