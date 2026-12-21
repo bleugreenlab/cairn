@@ -12695,6 +12695,10 @@ pub struct LearnedResourceEstimate {
 /// Worker rank operations reuse deployment commands but do not probe HTTP;
 /// older peers cannot execute them and are not sent dedicated deployments.
 /// Older executors: gated by [`PeerFeature::PairedInferenceWitness`].
+///
+/// The colocated runner names the resource-profile module by its own crate path
+/// rather than through the fleet module's re-import. Nothing it sends changes, so
+/// an older executor sees the same messages.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 216;
 
 #[cfg(test)]

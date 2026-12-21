@@ -14,10 +14,7 @@ pub(crate) fn denied_command_refusal(command: &str) -> Option<String> {
                 Step::GitWrite(write) if !subshell_left_worktree.contains(&true) => {
                     return Some(write.refusal());
                 }
-                Step::MayLeaveWorktree => match subshell_left_worktree.last_mut() {
-                    Some(left) => *left = true,
-                    None => return None,
-                },
+                Step::MayLeaveWorktree => *subshell_left_worktree.last_mut()? = true,
                 Step::Unreadable => return None,
                 Step::GitWrite(_) | Step::Other => {}
             },

@@ -60,13 +60,13 @@ fn a_decline_leaves_no_identity_bound_and_the_reoffer_claims_after_capacity_retu
     let (_temp, pool) = pool();
     let occupying = offer("first", "project");
     assert!(matches!(
-        answer(&pool, "entry-1".into(), &occupying),
+        answer(&pool, "entry-1", &occupying),
         ExecutorMessage::Claim { .. }
     ));
     // The project is provisioning behind the first claim, so the second
     // request is declined from admission, not from identity.
     let contended = offer("second", "project");
-    match answer(&pool, "entry-2".into(), &contended) {
+    match answer(&pool, "entry-2", &contended) {
         ExecutorMessage::Decline { reason, .. } => {
             assert_eq!(reason, DeclineReason::ProjectProvisioning)
         }
@@ -81,7 +81,7 @@ fn a_decline_leaves_no_identity_bound_and_the_reoffer_claims_after_capacity_retu
     common::forget_lost_claim(&pool, "entry-1");
     assert!(
         matches!(
-            answer(&pool, "entry-2b".into(), &contended),
+            answer(&pool, "entry-2b", &contended),
             ExecutorMessage::Claim { .. }
         ),
         "the reoffer after capacity returned must claim"
@@ -95,13 +95,13 @@ fn a_lost_claim_releases_its_identity_and_the_reoffer_claims() {
     let (_temp, pool) = pool();
     let summary = offer("request", "project");
     assert!(matches!(
-        answer(&pool, "entry-1".into(), &summary),
+        answer(&pool, "entry-1", &summary),
         ExecutorMessage::Claim { .. }
     ));
     common::forget_lost_claim(&pool, "entry-1");
     assert!(
         matches!(
-            answer(&pool, "entry-2".into(), &summary),
+            answer(&pool, "entry-2", &summary),
             ExecutorMessage::Claim { .. }
         ),
         "a request whose earlier claim was lost must be claimable again"
@@ -115,7 +115,7 @@ fn a_duplicate_identity_declines_for_constraint_and_keeps_the_live_binding() {
     let (_temp, pool) = pool();
     assert!(pool.bind_request_identity("held"));
     let summary = offer("held", "project");
-    match answer(&pool, "entry-1".into(), &summary) {
+    match answer(&pool, "entry-1", &summary) {
         ExecutorMessage::Decline { reason, .. } => assert_eq!(reason, DeclineReason::Constraint),
         other => panic!("expected a constraint decline, got {other:?}"),
     }
@@ -126,7 +126,7 @@ fn a_duplicate_identity_declines_for_constraint_and_keeps_the_live_binding() {
     // The capacity the duplicate claimed is back: another project's offer is
     // not blocked by a provisioning marker the duplicate left behind.
     assert!(matches!(
-        answer(&pool, "entry-2".into(), &offer("other", "project")),
+        answer(&pool, "entry-2", &offer("other", "project")),
         ExecutorMessage::Claim { .. }
     ));
 }

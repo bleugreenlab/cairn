@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::{McpCallbackRequest, Orchestrator, RunSpec};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn register(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,

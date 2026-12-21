@@ -4,8 +4,6 @@ use super::listener::{
     ExecutorDisconnectOrigin, LinkRemediation, LinkStallBounds, LinkStallCause,
     StalledLinkAbandonment,
 };
-#[cfg(target_os = "macos")]
-use super::resource_profiles;
 use super::selection::pipe_health_assessment;
 use super::{link_clock, Fleet, LeaderSettlement, RequestIdentity};
 #[cfg(target_os = "macos")]
@@ -23,6 +21,8 @@ use cairn_fleet::connection::SelectedExecutor;
 #[cfg(target_os = "macos")]
 use cairn_fleet::execution_lifetime::PendingTreeAdoptionResult;
 use cairn_fleet::execution_lifetime::{CellAccount, CellPlacement};
+#[cfg(target_os = "macos")]
+use cairn_fleet::resource_profiles;
 use cairn_fleet::rollout_evidence::TELEMETRY_STALL_BOUNCE_SPACING_MS;
 use cairn_fleet::unix_time_ms;
 use std::sync::Arc;

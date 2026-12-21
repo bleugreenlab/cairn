@@ -985,7 +985,7 @@ pub fn operator_stop_run(
 #[derive(Debug, Clone)]
 pub enum StopOrigin {
     StopButton,
-    RemoteClient(cairn_db::remote_lifecycle::RemoteActor),
+    RemoteClient(Box<cairn_db::remote_lifecycle::RemoteActor>),
     Cairn,
 }
 
@@ -1006,7 +1006,7 @@ pub fn operator_stop_job(
     let operator_stop = origin.is_operator();
     if job_exists(orch, job_id)? {
         let remote = match origin {
-            StopOrigin::RemoteClient(actor) => Some(actor),
+            StopOrigin::RemoteClient(actor) => Some(*actor),
             _ => None,
         };
         crate::execution::jobs::record_goal_intent_attributed(
