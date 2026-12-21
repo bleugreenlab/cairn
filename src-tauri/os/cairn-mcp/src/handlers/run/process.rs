@@ -167,6 +167,7 @@ async fn run_decide(
 pub(crate) async fn run_one(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
+    sent_payload: &serde_json::Value,
     cwd: &str,
     tool_use_id: &str,
     run_context: Option<&RunContext>,
@@ -323,6 +324,7 @@ pub(crate) async fn run_one(
             run_mcp_call(
                 orch,
                 request,
+                sent_payload,
                 run_context,
                 batch_request_id,
                 cwd,
@@ -348,6 +350,7 @@ pub(crate) async fn run_one(
 async fn run_mcp_call(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
+    sent_payload: &serde_json::Value,
     run_context: Option<&RunContext>,
     batch_request_id: Option<&str>,
     cwd: &str,
@@ -453,6 +456,7 @@ async fn run_mcp_call(
             suspend_mcp_call(
                 orch,
                 request,
+                sent_payload,
                 run_context,
                 batch_request_id,
                 header,
@@ -697,6 +701,7 @@ fn append_link_affordance(mut body: String, links: &[McpResourceDef], server: &s
 async fn suspend_mcp_call(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
+    sent_payload: &serde_json::Value,
     run_context: Option<&RunContext>,
     batch_request_id: Option<&str>,
     header: String,
@@ -727,7 +732,7 @@ async fn suspend_mcp_call(
     state.notes = cairn_core::internal::runs::batches::detached::call_notes(batch_request_id);
     let suspended = match batch_row(&db, batch_request_id).await {
         Some(outer) => take_over_batch_call(orch, &db, &outer, state).await,
-        None => match suspend_fresh(orch, request, ctx, &db, state.clone()).await {
+        None => match suspend_fresh(orch, request, sent_payload, ctx, &db, state.clone()).await {
             Ok(()) => Ok(()),
             Err(error) => match batch_row(&db, batch_request_id).await {
                 Some(outer) => take_over_batch_call(orch, &db, &outer, state).await,
@@ -834,33 +839,17 @@ async fn take_over_batch_call(
 async fn suspend_fresh(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
+    sent_payload: &serde_json::Value,
     ctx: &RunContext,
     db: &cairn_core_base::storage::LocalDb,
     state: cairn_core::internal::runs::mcp_continuation::McpContinuationState,
 ) -> Result<(), String> {
     use cairn_core::internal::runs::durable_suspend::{self, Condition, Record};
-    use cairn_core::internal::runs::tool_use_correlation::Claim;
     let Some(turn_id) = durable_suspend::suspending_turn_id(orch, db, &ctx.run_id).await else {
         return Err("MCP continuation requires an active turn".into());
     };
-    let tool_use_id = match request.tool_use_id.clone() {
-        Some(id) => id,
-        None => match super::claim_batch_tool_use_id(db, &ctx.run_id, &turn_id, &request.payload)
-            .await
-        {
-            Claim::One(id) => id,
-            Claim::None => {
-                return Err(
-                    "Could not correlate MCP continuation with its original run call".into(),
-                )
-            }
-            Claim::Ambiguous(_) => {
-                return Err(
-                    "MCP continuation matched several original run calls ambiguously".into(),
-                )
-            }
-        },
-    };
+    let tool_use_id =
+        continuation_tool_use_id(db, &ctx.run_id, &turn_id, request, sent_payload).await?;
     let Ok(Some(session_id)) = durable_suspend::run_session(db, &ctx.run_id).await else {
         return Err("MCP continuation requires an active session".into());
     };
@@ -879,6 +868,28 @@ async fn suspend_fresh(
     durable_suspend::suspend(orch, db, &record)
         .await
         .map(|_| ())
+}
+
+async fn continuation_tool_use_id(
+    db: &cairn_core_base::storage::LocalDb,
+    run_id: &str,
+    turn_id: &str,
+    request: &McpCallbackRequest,
+    sent_payload: &serde_json::Value,
+) -> Result<String, String> {
+    use cairn_core::internal::runs::tool_use_correlation::Claim;
+    if let Some(id) = request.tool_use_id.clone() {
+        return Ok(id);
+    }
+    match super::claim_batch_tool_use_id(db, run_id, turn_id, sent_payload).await {
+        Claim::One(id) => Ok(id),
+        Claim::None => {
+            Err("Could not correlate MCP continuation with its original run call".into())
+        }
+        Claim::Ambiguous(_) => {
+            Err("MCP continuation matched several original run calls ambiguously".into())
+        }
+    }
 }
 
 async fn run_repl_send(
@@ -977,6 +988,44 @@ pub(super) fn append_exit_code(body: &mut String, code: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_continuation_claims_the_call_it_was_sent_as_not_its_expansion() {
+        let orch = cairn_core::internal::runs::batches::testing::env().await;
+        let db = &orch.db.local;
+        let sent = serde_json::json!({
+            "commands": [{"target": "cairn:~/tools/lookup", "payload": {"args_json": {"q": "x"}}}]
+        });
+        let expanded = serde_json::json!({
+            "commands": [{"target": "cairn://mcp/deepwiki/ask", "description": "lookup"}]
+        });
+        let data =
+            serde_json::json!({"toolUses": [{"name": "run", "id": "call_1", "input": sent}]});
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+             VALUES('assistant','run-1','session-1','pred-turn',1,1,'assistant',?1,1)",
+            (data.to_string(),),
+        )
+        .await
+        .unwrap();
+        let request = McpCallbackRequest {
+            run_id: Some("run-1".into()),
+            tool: "run".into(),
+            payload: expanded.clone(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            continuation_tool_use_id(db, "run-1", "pred-turn", &request, &sent).await,
+            Ok("call_1".into())
+        );
+        assert!(
+            continuation_tool_use_id(db, "run-1", "pred-turn", &request, &expanded)
+                .await
+                .is_err(),
+            "the expansion is not what the transcript recorded"
+        );
+    }
 
     #[test]
     fn only_items_whose_checkpoint_went_unanswered_are_recorded_from_the_result() {

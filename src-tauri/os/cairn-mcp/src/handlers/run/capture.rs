@@ -12,6 +12,7 @@ pub(super) async fn register(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     request: &McpCallbackRequest,
+    sent_payload: &serde_json::Value,
     context: &RunContext,
     receipt: &str,
     resolved: &[(String, Result<RunSpec, String>)],
@@ -59,7 +60,7 @@ pub(super) async fn register(
     let receipt_id = receipt.to_owned();
     let claimed_id = tool_use_id.map(str::to_owned);
     let inferred_input = inferred_tool_use
-        .then(|| super::batch_identity(&request.payload))
+        .then(|| super::batch_identity(sent_payload))
         .flatten();
     let result = db
         .exclusive(move |conn| {
@@ -286,6 +287,110 @@ mod tests {
     use serde_json::{json, Value};
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_inferred_call_binds_its_output_by_the_payload_it_was_sent_with() {
+        cairn_common::scratch::testing::pin_private_root();
+        let shell = |command: &str| {
+            (
+                command.to_string(),
+                Ok(RunSpec::Shell {
+                    command: command.into(),
+                    timeout: None,
+                    args: Vec::new(),
+                    admission: None,
+                }),
+            )
+        };
+        let cases = [
+            (
+                "re-run",
+                json!({"from": "cairn:~/batches/5", "patch": [{"old_string": "check", "new_string": "test"}]}),
+                json!({"commands": [{"command": "cargo test"}, {"command": "bun test"}]}),
+                vec![shell("cargo test"), shell("bun test")],
+            ),
+            (
+                "scoped tool",
+                json!({"commands": [{"target": "cairn:~/tools/greet", "payload": {"args_json": {"name": "ada"}}}]}),
+                json!({"commands": [{"target": "cairn:~/tools/greet", "description": "greet — says hello"}]}),
+                vec![shell("echo hello ada")],
+            ),
+        ];
+        for (case, mut sent, mut expanded, resolved) in cases {
+            let (orch, emitted) = testing::env_capturing().await;
+            let db = &orch.db.local;
+            let ctx = cairn_core_base::run_context::lookup_run_by_id(db, "run-1")
+                .await
+                .unwrap();
+            let data =
+                json!({"toolUses": [{"name": "mcp__cairn__run", "id": "call_1", "input": sent}]});
+            db.execute(
+                "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+                 VALUES('assistant','run-1','session-1','pred-turn',1,1,'assistant',?1,1)",
+                (data.to_string(),),
+            )
+            .await
+            .unwrap();
+            stamp_callback_origin(&mut sent, MODEL_FACING_ORIGIN);
+            stamp_callback_origin(&mut expanded, MODEL_FACING_ORIGIN);
+            let request = McpCallbackRequest {
+                run_id: Some("run-1".into()),
+                tool_use_id: Some("call_1".into()),
+                tool: "run".into(),
+                payload: expanded,
+                ..Default::default()
+            };
+            ledger::Ledger::default()
+                .open(&orch, &request, "run-x", false, 0, Default::default())
+                .await;
+
+            let owners = register(&orch, db, &request, &sent, &ctx, "run-x", &resolved, true).await;
+
+            let binding: BTreeMap<String, String> = serde_json::from_str(
+                &db.query_one(
+                    "SELECT output_uris_json FROM run_batch_requests WHERE request_id = 'run-x'",
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let complete = db
+                .query_one(
+                    "SELECT output_binding_complete FROM run_batch_requests WHERE request_id = 'run-x'",
+                    (),
+                    |row| row.opt_i64(0),
+                )
+                .await
+                .unwrap();
+            let stored: Value = serde_json::from_str(
+                &db.query_one(
+                    "SELECT data FROM events WHERE id = 'assistant'",
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(binding.len(), resolved.len(), "{case}");
+            assert_eq!(complete, Some(1), "{case}");
+            for (index, owner) in owners.iter().enumerate() {
+                let uri = owner.as_ref().unwrap().uri();
+                assert_eq!(binding[&index.to_string()], uri, "{case}");
+                assert_eq!(
+                    stored["toolUses"][0]["outputUris"][index.to_string()],
+                    uri,
+                    "{case}"
+                );
+            }
+            let announced = emitted.events_named("execution-output-binding");
+            assert_eq!(announced.len(), 1, "{case}");
+            assert_eq!(announced[0]["toolUseId"], "call_1", "{case}");
+            finish_pending(&orch, &owners).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn both_invocations_have_their_own_live_item_address_before_dispatch() {
         use cairn_core_base::execution_outputs::{
             accept_batch_attempt, append_batch, finish_batch, read_owner, CaptureEnd,
@@ -342,7 +447,17 @@ mod tests {
         ambiguous
             .open(&orch, &a, "run-unmatched", false, 0, Default::default())
             .await;
-        let unbound = register(&orch, db, &a, &ctx, "run-unmatched", &resolved, true).await;
+        let unbound = register(
+            &orch,
+            db,
+            &a,
+            &a.payload,
+            &ctx,
+            "run-unmatched",
+            &resolved,
+            true,
+        )
+        .await;
         assert!(unbound[0].is_some(), "ambiguity must not suppress capture");
         finish_pending(&orch, &unbound).await;
 
@@ -351,7 +466,17 @@ mod tests {
         let sdk = ledger::Ledger::default();
         sdk.open(&orch, &sdk_request, "run-sdk", false, 0, Default::default())
             .await;
-        let sdk_owners = register(&orch, db, &sdk_request, &ctx, "run-sdk", &resolved, false).await;
+        let sdk_owners = register(
+            &orch,
+            db,
+            &sdk_request,
+            &sdk_request.payload,
+            &ctx,
+            "run-sdk",
+            &resolved,
+            false,
+        )
+        .await;
         assert!(sdk_owners[0].is_some());
         finish_pending(&orch, &sdk_owners).await;
 
@@ -368,8 +493,8 @@ mod tests {
         assert_eq!(binding_outcomes, vec![None, Some(0)]);
 
         let (first, second) = tokio::join!(
-            register(&orch, db, &a, &ctx, "run-a", &resolved, false),
-            register(&orch, db, &b, &ctx, "run-b", &resolved, false),
+            register(&orch, db, &a, &a.payload, &ctx, "run-a", &resolved, false),
+            register(&orch, db, &b, &b.payload, &ctx, "run-b", &resolved, false),
         );
         let stored: Value = serde_json::from_str(
             &db.query_one(

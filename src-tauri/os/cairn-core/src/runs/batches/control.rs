@@ -436,10 +436,12 @@ impl BatchControl {
         self.expanded.get().unwrap_or(call)
     }
 
-    /// The payload of the call as it was sent: its re-run call when it was
-    /// one, else `payload`, whichever request (the call's or the batch's own)
-    /// it was read from.
-    pub fn sent<'a>(&'a self, payload: &'a serde_json::Value) -> &'a serde_json::Value {
+    // WHY: a re-run or scoped-tool batch executes an expanded payload, but the transcript records
+    // the call as sent, so anything matching a batch to its tool call must compare this one.
+    pub fn correlation_payload<'a>(
+        &'a self,
+        payload: &'a serde_json::Value,
+    ) -> &'a serde_json::Value {
         self.call.get().unwrap_or(payload)
     }
 

@@ -143,12 +143,42 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         Evidence::Signature,
         "Cancelling a forced removal must not be forgeable",
     ),
+    fixed(
+        "remote_client_enroll",
+        LocalUserVerification,
+        Evidence::Signature,
+        "Enrolling a remote device creates lasting operator-level authority, so it needs a runner-verified signature from this Mac's key or a security key, never a timestamp",
+    ),
+    fixed(
+        "remote_client_list",
+        OperatorCredential,
+        Evidence::Any,
+        "Lists enrolled remote devices without changing them",
+    ),
+    fixed(
+        "remote_client_revoke",
+        OperatorCredential,
+        Evidence::Any,
+        "Revoking a remote device only removes authority; it cannot change which keys verify future acts",
+    ),
     OperatorFloor {
         command: "accept_operator_request",
         rule: FloorRule::PerRequestKind,
         evidence: Evidence::Any,
         reason: "Releases the privileged act frozen on a request card",
     },
+    fixed(
+        "confirm_accounts_settings_change",
+        OperatorCredential,
+        Evidence::Any,
+        "Confirms an Accounts settings draft with its new keys; acceptance enforces the request kind's own floor",
+    ),
+    fixed(
+        "pending_accounts_sign_in",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads which account sign-ins an Accounts settings draft still awaits",
+    ),
     fixed(
         "revise_operator_request",
         OperatorCredential,
@@ -1082,6 +1112,7 @@ pub fn local_verification_refusal(command: &str) -> String {
         "mac_key_remove" => "Removing this Mac's key",
         "mac_key_request_forced_removal" => "Requesting removal of this Mac's key",
         "mac_key_cancel_forced_removal" => "Cancelling the removal of this Mac's key",
+        "remote_client_enroll" => "Enrolling a remote device",
         "secret_store_issue_recovery_code" | "secret_store_issue_recovery_code_key_prepare" => {
             "Issuing a secret-store recovery code"
         }

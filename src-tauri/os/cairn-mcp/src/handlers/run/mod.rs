@@ -3206,6 +3206,7 @@ async fn prepare_and_run_batch(
                         orch,
                         db,
                         request,
+                        control.correlation_payload(&request.payload),
                         ctx,
                         &control.request_id,
                         &resolved,
@@ -3285,6 +3286,7 @@ async fn prepare_and_run_batch(
 
     let item_count = resolved.len();
     let batch = HostBatch {
+        sent_payload: control.correlation_payload(&request.payload).clone(),
         request: request.clone(),
         cwd: cwd.clone(),
         tool_use_id: tool_use_id.clone(),
@@ -3327,6 +3329,7 @@ async fn prepare_and_run_batch(
 
 pub struct HostBatch {
     request: McpCallbackRequest,
+    sent_payload: serde_json::Value,
     cwd: String,
     tool_use_id: String,
     run_context: Option<cairn_core_base::run_context::RunContext>,
@@ -3380,6 +3383,7 @@ async fn run_host_items(
 ) -> Vec<ItemOutcome> {
     let HostBatch {
         request,
+        sent_payload,
         cwd,
         tool_use_id,
         run_context,
@@ -3401,6 +3405,7 @@ async fn run_host_items(
                 run_one(
                     orch,
                     &request,
+                    &sent_payload,
                     &cwd,
                     &stream_id,
                     run_context.as_ref(),
@@ -3436,6 +3441,7 @@ async fn run_host_items(
         let stream_id = run_item_stream_id(&tool_use_id, index);
         let run_context = run_context.clone();
         let request = request.clone();
+        let sent_payload = sent_payload.clone();
         let interrupt = interrupt.cloned();
         let batch_request_id = batch_request_id.map(str::to_owned);
         handles.push(AbortOnDrop(cairn_common::task::spawn(async move {
@@ -3445,6 +3451,7 @@ async fn run_host_items(
             let outcome = run_one(
                 &orch,
                 &request,
+                &sent_payload,
                 &cwd,
                 &stream_id,
                 run_context.as_ref(),
@@ -5056,7 +5063,7 @@ async fn establish_durable_record(
             &db,
             &ctx.run_id,
             &turn_id,
-            control.sent(&request.payload),
+            control.correlation_payload(&request.payload),
         )
         .await
         {
@@ -5095,7 +5102,7 @@ async fn establish_durable_record(
             commits: control.commits,
             label: batch_label(control.runs(&request.payload)),
             host: facts.host,
-            identity: batch_identity(control.sent(&request.payload))
+            identity: batch_identity(control.correlation_payload(&request.payload))
                 .map(|identity| identity.to_string()),
             verdict_only: facts.verdict_only,
             settlement: control.persisted_for_record(&orch.fleet).map(Box::new),
@@ -5306,7 +5313,7 @@ pub async fn record_detached(
         job_id: ctx.job_id.clone(),
         run_id: ctx.run_id.clone(),
         label: batch_label(control.runs(&request.payload)),
-        identity: batch_identity(control.sent(&request.payload))
+        identity: batch_identity(control.correlation_payload(&request.payload))
             .map(|identity| identity.to_string()),
         commits: control.commits,
         holds_branch: control.holds_branch(),
@@ -8145,6 +8152,7 @@ pub mod host_batch_testing {
             item_count: 0,
         };
         let batch = HostBatch {
+            sent_payload: request.payload.clone(),
             request: request.clone(),
             cwd: request.cwd.clone(),
             tool_use_id: "tool-1".into(),
@@ -9124,6 +9132,7 @@ pub(crate) mod host_batch_tests {
         assert_eq!(response_item_bound(Some(u32::MAX)).limit, ceiling);
 
         let host = |spec: RunSpec| HostBatch {
+            sent_payload: json!({}),
             request: McpCallbackRequest {
                 answer_bound_ms: None,
                 thread_id: None,
@@ -9177,6 +9186,7 @@ pub(crate) mod host_batch_tests {
     fn a_host_batch_goes_to_the_background_when_asked_or_when_an_mcp_call_declared_no_bound() {
         let host = |specs: Vec<RunSpec>| {
             HostBatch {
+                sent_payload: json!({}),
                 request: McpCallbackRequest {
                     answer_bound_ms: None,
                     thread_id: None,
