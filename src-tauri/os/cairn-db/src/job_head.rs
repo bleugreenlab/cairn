@@ -332,7 +332,7 @@ mod tests {
     #[tokio::test]
     async fn a_predecessor_cycle_is_still_an_error() {
         let db = migrated_test_db("job-head-cycle").await;
-        db.execute_script(&format!(
+        db.execute_script(format!(
             "{SEED}
              INSERT INTO turns(id, session_id, job_id, sequence, state, end_reason, created_at, updated_at)
                VALUES ('a','s','job',1,'cancelled','launch_refused',1,1);
