@@ -1385,7 +1385,6 @@ impl Fleet {
         device_id: &str,
         scratch_id: &str,
     ) -> Result<Vec<String>, String> {
-        use cairn_common::executor_protocol::PeerFeature;
         let (generation, sender) = {
             let connections = self.lock_connections();
             let entry = connections
@@ -1395,12 +1394,6 @@ impl Fleet {
                 return Err(
                     "the executor changed devices; resolve its identity and file again".into(),
                 );
-            }
-            if !entry
-                .peer_protocol
-                .supports(PeerFeature::ExactScratchContention)
-            {
-                return Err("update the executor before filing again".into());
             }
             (entry.generation, entry.sender.clone())
         };

@@ -906,6 +906,7 @@ pub struct PlacementScope<'a> {
     /// ([`CellRequest::required_peer_features`]); an older executor that
     /// lacks one is waited out rather than offered the work.
     pub required_peer_features: &'a [PeerFeature],
+    pub uses_project_caches: bool,
     /// Whether the work spawns under a fence profile
     /// ([`CellRequest::fenced_spawn`]); a machine that reported it cannot
     /// fence is never offered it.
@@ -940,6 +941,7 @@ impl<'a> PlacementScope<'a> {
             pipe_floor: pipe_floor_work(request),
             publication: request.publication,
             required_peer_features: &request.required_peer_features,
+            uses_project_caches: request.project_caches.is_some(),
             fenced_spawn: request.fenced_spawn,
             caller_jobs: request_jobs(request),
         }
@@ -987,6 +989,11 @@ pub fn peer_protocol_rejection(
         .required_peer_features
         .iter()
         .copied()
+        .chain(
+            scope
+                .uses_project_caches
+                .then_some(PeerFeature::ProjectCaches),
+        )
         .find(|feature| !peer.supports(*feature))
         .map(|feature| PlacementRejectionReason::PeerProtocol {
             speaks: peer.version(),
@@ -1247,7 +1254,12 @@ pub fn structural_candidate_rejection(
         })
     } else {
         // WHY: A pin cannot bypass the protocol capability check.
-        peer_protocol_rejection(facts.peer, scope)
+        peer_protocol_rejection(facts.peer, scope).or_else(|| {
+            (scope.uses_project_caches && !facts.capabilities.os.eq_ignore_ascii_case("macos"))
+                .then(|| PlacementRejectionReason::FenceUnavailable {
+                    reason: "the platform cannot keep canonical project cache roots private".into(),
+                })
+        })
     }
 }
 

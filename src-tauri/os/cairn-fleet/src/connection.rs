@@ -701,6 +701,27 @@ pub fn candidate_rejection_with_isolation(
     isolation: Option<&crate::publishers::EffectivePublishIsolation>,
 ) -> Option<PlacementRejectionReason> {
     let pinned_here = scope.pinned_executor_id == Some(entry.identity.executor_id.as_str());
+    if scope.uses_project_caches
+        && entry
+            .snapshot
+            .cells
+            .iter()
+            .flat_map(|cell| cell.occupancy.processes.values())
+            .any(|process| {
+                matches!(
+                    process.kind,
+                    cairn_common::executor_protocol::ResidentProcessKind::DevInstance { .. }
+                ) && matches!(
+                    process.status,
+                    cairn_common::executor_protocol::ResidentProcessStatus::Starting
+                        | cairn_common::executor_protocol::ResidentProcessStatus::Running { .. }
+                )
+            })
+    {
+        return Some(PlacementRejectionReason::FenceUnavailable {
+            reason: "a live dev instance prevents executor-private cache storage".into(),
+        });
+    }
     if scope.work_class == PlacementWorkClass::DevInstances
         && scope.mobility == cairn_common::executor_protocol::PlacementMobility::SpillEligible
     {

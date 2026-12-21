@@ -85,6 +85,7 @@ fn manual_check_wire(
         )
     };
     let request = PlannedCheckBatchRequest {
+        project_caches: None,
         producer: crate::execution::checks::CheckProducer::new(
             crate::execution::checks::CheckConsumer::Write,
             "job",

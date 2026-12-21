@@ -43,7 +43,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 24] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 25] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -241,6 +241,14 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 24] = [
         gated_at: "cairn://p/cairn/9890",
         retired_by: "cairn://p/cairn/9964",
         minimum_raised_to: 208,
+    },
+    RetiredPeerFeature {
+        name: "ExactScratchContention",
+        since: 209,
+        retired_in: PeerFeature::ProjectCaches.since(),
+        gated_at: "cairn://p/cairn/9983",
+        retired_by: "cairn://p/cairn/10139",
+        minimum_raised_to: 209,
     },
 ];
 
@@ -875,6 +883,14 @@ mod tests {
                     "cairn://p/cairn/9964",
                     208
                 ),
+                (
+                    "ExactScratchContention",
+                    209,
+                    PeerFeature::ProjectCaches.since(),
+                    "cairn://p/cairn/9983",
+                    "cairn://p/cairn/10139",
+                    209
+                ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
@@ -951,6 +967,7 @@ mod tests {
                     "KernelFloor": {"arrivals": 0, "seeded_occupants": 0},
                     "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},
                     "LocalWeightReuse": {"arrivals": 0, "seeded_occupants": 0},
+                    "MergeQueueLanes": {"arrivals": 0, "seeded_occupants": 0},
                     "ObjectPlaneMirror": {"arrivals": 0, "seeded_occupants": 0},
                     "OperatorActStop": {"arrivals": 0, "seeded_occupants": 0},
                     "OperatorLoginShell": {"arrivals": 0, "seeded_occupants": 0},
@@ -963,6 +980,7 @@ mod tests {
                     "MergeQueueLanes": {"arrivals": 0, "seeded_occupants": 1},
                     "IdleMemoryFallback": {"arrivals": 0, "seeded_occupants": 0},
                     "ExecutorPrivateRoots": {"arrivals": 0, "seeded_occupants": 0},
+                    "ExactScratchContention": {"arrivals": 0, "seeded_occupants": 0},
                     "StatedAdmission": {"arrivals": 0, "seeded_occupants": 0},
                     "WholeMemoryCharge": {"arrivals": 0, "seeded_occupants": 0},
                     "WithheldLogins": {"arrivals": 0, "seeded_occupants": 0}},

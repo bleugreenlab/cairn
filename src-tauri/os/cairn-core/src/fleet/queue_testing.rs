@@ -72,6 +72,7 @@ impl super::Fleet {
             resident_executor_id: None,
             home_affinity: None,
             publication: None,
+            project_caches: None,
             required_peer_features: Vec::new(),
             fenced_spawn: false,
         };
@@ -157,6 +158,7 @@ impl super::Fleet {
                         resident_executor_id: None,
                         home_affinity: None,
                         publication: None,
+                        project_caches: None,
                         required_peer_features: Vec::new(),
                         fenced_spawn: false,
                     },

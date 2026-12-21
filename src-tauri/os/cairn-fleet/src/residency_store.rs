@@ -806,6 +806,7 @@ pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> Cel
         resident_executor_id: None,
         home_affinity: None,
         publication: None,
+        project_caches: None,
         required_peer_features: acquisition
             .dev_home_actor
             .as_ref()

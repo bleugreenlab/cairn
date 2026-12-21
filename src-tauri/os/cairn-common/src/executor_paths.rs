@@ -631,6 +631,22 @@ impl ExecutorPaths {
         self.build_root.join(PACK_SCRATCH_DIR)
     }
 
+    pub fn project_caches(&self) -> PathBuf {
+        self.build_root.join("project-caches")
+    }
+
+    pub fn project_cache_ownership(&self) -> PathBuf {
+        self.build_root.join("project-cache-projections")
+    }
+
+    pub fn project_cache_readonly(&self) -> PathBuf {
+        self.build_root.join("project-cache-ro")
+    }
+
+    pub fn project_cache_population(&self) -> PathBuf {
+        self.build_root.join("project-cache-population")
+    }
+
     pub fn dependency_catalog(&self) -> PathBuf {
         self.build_root.join(DEPENDENCY_CATALOG_DIR)
     }

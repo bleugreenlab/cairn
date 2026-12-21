@@ -573,18 +573,20 @@ mod tests {
         let wt = tempdir().unwrap();
         let outside = tempdir().unwrap();
         let escape = outside.path().join("escape.txt");
-        let policy = SandboxPolicy {
-            worktree: wt.path().to_path_buf(),
-            writable_extra: vec![],
-            deny_read: vec![],
-            writable_regex: vec![],
-            worktree_writable: true,
-            socket_resolvable: vec![],
-            control_sockets: Vec::new(),
-            readable_extra: vec![],
-            violation_tag: cairn_sandbox::ViolationTag::fresh(),
-            reach: Default::default(),
-            withheld_logins: cairn_sandbox::withheld_from_fenced_runs(),
+        let policy = {
+            let mut policy = SandboxPolicy::for_run(std::path::Path::new("/"), &[], Vec::new());
+            policy.worktree = wt.path().to_path_buf();
+            policy.writable_extra = vec![];
+            policy.deny_read = vec![];
+            policy.writable_regex = vec![];
+            policy.worktree_writable = true;
+            policy.socket_resolvable = vec![];
+            policy.control_sockets = Vec::new();
+            policy.readable_extra = vec![];
+            policy.violation_tag = cairn_sandbox::ViolationTag::fresh();
+            policy.reach = Default::default();
+            policy.withheld_logins = cairn_sandbox::withheld_from_fenced_runs();
+            policy
         };
         let cfg = SpawnConfig::new("/bin/bash")
             .args(["-c".to_string(), format!("echo x > {}", escape.display())])
@@ -605,18 +607,20 @@ mod tests {
                 .collect()
         };
 
-        let policy = SandboxPolicy {
-            worktree: std::path::PathBuf::from("/work/wt"),
-            writable_extra: vec![],
-            deny_read: vec![],
-            writable_regex: vec![],
-            worktree_writable: true,
-            socket_resolvable: vec![],
-            control_sockets: Vec::new(),
-            readable_extra: vec![],
-            violation_tag: cairn_sandbox::ViolationTag::fresh(),
-            reach: Default::default(),
-            withheld_logins: cairn_sandbox::withheld_from_fenced_runs(),
+        let policy = {
+            let mut policy = SandboxPolicy::for_run(std::path::Path::new("/"), &[], Vec::new());
+            policy.worktree = std::path::PathBuf::from("/work/wt");
+            policy.writable_extra = vec![];
+            policy.deny_read = vec![];
+            policy.writable_regex = vec![];
+            policy.worktree_writable = true;
+            policy.socket_resolvable = vec![];
+            policy.control_sockets = Vec::new();
+            policy.readable_extra = vec![];
+            policy.violation_tag = cairn_sandbox::ViolationTag::fresh();
+            policy.reach = Default::default();
+            policy.withheld_logins = cairn_sandbox::withheld_from_fenced_runs();
+            policy
         };
         let cfg = SpawnConfig::new("echo")
             .env("SCCACHE_SERVER_PORT", "4226")

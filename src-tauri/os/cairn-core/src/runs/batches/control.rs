@@ -1124,6 +1124,26 @@ impl BatchControl {
                         "The run's branch coordinate changed before grant; nothing ran.".into(),
                     ));
                 }
+                if bound.commit_id != request.base_commit {
+                    let run_id = persisted
+                        .request
+                        .run_id
+                        .as_deref()
+                        .ok_or_else(|| Permanent("missing cache run identity".into()))?;
+                    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+                        .await
+                        .map_err(|error| Permanent(error.to_string()))?;
+                    let run = cairn_core_base::run_context::lookup_run_by_id(&db, run_id)
+                        .await
+                        .map_err(Permanent)?;
+                    let caches = branch::resolve_bound_project_caches(orch, &bound, &run)
+                        .await
+                        .map_err(Permanent)?;
+                    if request.project_caches.is_none() && caches.is_some() {
+                        return Err(Permanent("project caches appeared after placement; retry the batch with the new checkout".into()));
+                    }
+                    request.project_caches = caches;
+                }
                 persisted.resolution = Some(PersistedResolution {
                     project_id: bound.project_id.clone(),
                     repository_path: bound.repository_path.clone(),
@@ -1135,6 +1155,7 @@ impl BatchControl {
                 });
                 if let Some(routed) = persisted.routed_request.as_mut() {
                     routed.base_commit = bound.commit_id.clone();
+                    routed.project_caches = request.project_caches.clone();
                 }
                 Some(bound)
             }

@@ -233,6 +233,7 @@ pub(crate) fn build_check_batch_wire(
                 },
             ),
             publication: batch.publication,
+            project_caches: batch.project_caches.clone(),
             required_peer_features: Vec::new(),
             fenced_spawn: false,
         });
@@ -348,6 +349,7 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
         resident_executor_id: None,
         home_affinity: None,
         publication: None,
+        project_caches: None,
         required_peer_features: Vec::new(),
         fenced_spawn: false,
     })

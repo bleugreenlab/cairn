@@ -3438,7 +3438,7 @@ async fn check_request_drive_futures_stay_small() {
     assert_state(
         "file_requested",
         FILE_REQUESTED_STATE,
-        &file_requested(&orch, spec("unit", None), "unit".to_string()),
+        &file_requested(&orch, spec("unit", None), "unit".to_string(), None),
     );
     let progress: super::super::manual::ManualCheckProgress = Arc::new(|_| {});
     assert_state(
@@ -3459,4 +3459,121 @@ async fn check_request_drive_futures_stay_small() {
             progress,
         ),
     );
+}
+
+#[tokio::test]
+async fn requested_cache_provenance_survives_exact_commit_redrive() {
+    use cairn_common::executor_protocol::ProjectCacheScope;
+    use cairn_common::identity::PrincipalRef;
+    use cairn_core_base::jj::testing::git;
+    use cairn_core_base::jj::tests::jj_bin;
+
+    let Some(bin) = jj_bin() else { return };
+    let fixture = branch_fixture_with(&bin, |repo| {
+        declare_suites(repo, "linux", "macos");
+        let path = repo.join(".cairn/config.yaml");
+        let mut yaml = std::fs::read_to_string(&path).unwrap();
+        yaml.push_str("caches:\n  deps:\n    mode: cow\n    path: deps\n    key: [shared.rs]\n    populate: mkdir deps\n");
+        std::fs::write(path, yaml).unwrap();
+        git(repo, &["commit", "-qam", "declare cache"]);
+    }, "").await;
+    let orch = &fixture.orch;
+    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, Some("main"))
+        .await
+        .unwrap();
+    let ManualCheckRevision::Captured(captured) = revision else {
+        panic!("expected an exact base capture");
+    };
+    let db = &orch.db.local;
+    assert!(
+        super::super::manual::capture_integration_baseline(orch, db, "p", &fixture.main)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let lanes = sealed(&[("unit@candidate-linux", "unit", Some("candidate-linux"))]);
+    let wires = super::merge_queue::merge_queue_lane_wires(
+        orch,
+        "p",
+        &fixture.main,
+        MergeQueueIsolation::Shared,
+        &lanes,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(wires[0].request.project_caches.is_none());
+    if cfg!(target_os = "linux") {
+        let _linux = orch
+            .fleet
+            .attach_reported_remote_for_test("candidate-linux", "p");
+        assert_eq!(
+            merge_queue_pool_ready(
+                orch,
+                "p",
+                &fixture.main,
+                MergeQueueIsolation::Shared,
+                &lanes
+            )
+            .await
+            .unwrap(),
+            super::merge_queue::MergeQueueReadiness::Ready
+        );
+    }
+    let filing = spec("unit", Some("main"));
+    let legacy = accept(db, &filing, "unit", &coordinate).await.unwrap();
+    let provenance = RequestCacheProvenance {
+        caller: crate::runs::branch::RequestedCacheCaller::Operator {
+            device_id: "filing-device".into(),
+        },
+        filing_capture: Some(super::super::manual::CheckCapture::of(&captured)),
+    };
+    let authenticated = accept_row(
+        db,
+        &filing,
+        "unit",
+        &coordinate,
+        None,
+        None,
+        false,
+        None,
+        Some(&provenance),
+    )
+    .await
+    .unwrap();
+    assert_ne!(legacy.id, authenticated.id);
+
+    for (accepted, authenticated) in [(legacy, false), (authenticated, true)] {
+        let stored = row(orch, &accepted.id).await;
+        let raw = revision_for_redrive(orch, &stored, SUBJECT_JOB)
+            .await
+            .unwrap();
+        let result = super::super::manual::resolve_manual_check_contract_snapshot(
+            orch,
+            SUBJECT_JOB,
+            "unit",
+            raw,
+            None,
+            Some(accepted.number),
+            RequestedSelection::Related,
+        )
+        .await;
+        if authenticated {
+            let contract = result.unwrap();
+            let descriptor = contract.project_caches.unwrap();
+            assert_eq!(descriptor.revision, fixture.main);
+            assert_eq!(
+                descriptor.principal,
+                PrincipalRef::Machine {
+                    device_id: "filing-device".into()
+                }
+            );
+            assert_eq!(descriptor.caches[0].producer, ProjectCacheScope::Base);
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("authenticated check caller"));
+        }
+    }
 }

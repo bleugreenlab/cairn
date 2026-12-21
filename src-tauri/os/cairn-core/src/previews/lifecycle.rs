@@ -2796,6 +2796,7 @@ fn batch_request(spec: &BatchSpec<'_>, now: u64, request_id: &str) -> CellReques
         },
         base_commit: spec.commit.to_string(),
         publication: None,
+        project_caches: None,
         required_peer_features: Vec::new(),
         fenced_spawn: false,
         command_class: CellCommandClass::classify(&spec.script),

@@ -226,7 +226,7 @@ async fn file(
             selection: payload.selection,
             paced_origin,
         };
-        match requests::file_check_request(orch, spec).await {
+        match requests::file_authenticated_check_request(orch, spec, request).await {
             Ok(request) => filed.push(request),
             Err(error) => refused.push(format!("{suite}: {error}")),
         }

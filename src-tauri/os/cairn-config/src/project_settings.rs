@@ -368,6 +368,89 @@ fn nonportable_contribution_component(component: &str) -> bool {
             })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectCacheMode {
+    Cow,
+    Ro,
+    Rw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCacheDeclaration {
+    pub mode: ProjectCacheMode,
+    pub key: Vec<String>,
+    pub populate: Option<String>,
+    pub path: Option<String>,
+    pub env: Option<String>,
+}
+
+pub type ProjectCaches = BTreeMap<String, ProjectCacheDeclaration>;
+
+pub fn validate_project_caches(caches: &ProjectCaches) -> Result<(), String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut envs = std::collections::BTreeSet::new();
+    for (name, cache) in caches {
+        let reason = |message: &str| format!("caches.{name}: {message}");
+        if cache.mode == ProjectCacheMode::Rw {
+            return Err(reason(
+                "Shared writable caches are not yet supported; use mode: cow or mode: ro.",
+            ));
+        }
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !names.insert(name.to_ascii_lowercase())
+        {
+            return Err(reason("cache names must be unique and contain only ASCII letters, digits, hyphens or underscores"));
+        }
+        if cache.key.is_empty()
+            || cache
+                .key
+                .iter()
+                .any(|path| !cairn_common::executor_protocol::valid_project_cache_path(path))
+        {
+            return Err(reason(
+                "key must list non-reserved, repository-relative files",
+            ));
+        }
+        if cache
+            .populate
+            .as_ref()
+            .is_some_and(|command| command.trim().is_empty() || command.contains('\0'))
+        {
+            return Err(reason("populate must be a nonblank command"));
+        }
+        match (cache.mode, cache.path.as_deref(), cache.env.as_deref()) {
+            (ProjectCacheMode::Cow, Some(path), None) if cairn_common::executor_protocol::valid_project_cache_path(path) => {
+                let path = path.to_ascii_lowercase();
+                if paths.iter().any(|other| other == &path
+                    || path.strip_prefix(other.as_str()).is_some_and(|tail| tail.starts_with('/'))
+                    || other.strip_prefix(path.as_str()).is_some_and(|tail| tail.starts_with('/')))
+                {
+                    return Err(reason("cache projection paths must not overlap"));
+                }
+                paths.push(path);
+            }
+            (ProjectCacheMode::Cow, _, _) => return Err(reason("mode: cow requires a non-reserved repository-relative path and no env")),
+            (ProjectCacheMode::Ro, None, Some(env)) => {
+                let upper = env.to_ascii_uppercase();
+                if !cairn_common::executor_protocol::valid_project_cache_env(env)
+                    || !envs.insert(upper)
+                {
+                    return Err(reason("env must be a unique identifier that does not override an executor variable"));
+                }
+            }
+            (ProjectCacheMode::Ro, _, _) => return Err(reason("mode: ro requires env rather than a repo-relative path so the executor can enforce read-only access")),
+            (ProjectCacheMode::Rw, _, _) => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSettingsFile {
@@ -375,6 +458,8 @@ pub struct ProjectSettingsFile {
     pub search: Option<crate::settings::SearchSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_commands: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caches: ProjectCaches,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_commands: Option<Vec<TerminalCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1147,6 +1232,8 @@ struct LegacyProjectSettingsFile {
     #[serde(default)]
     setup_commands: Option<Vec<String>>,
     #[serde(default)]
+    caches: ProjectCaches,
+    #[serde(default)]
     copy_files: Option<Vec<String>>,
     #[serde(default)]
     terminal_commands: Option<Vec<LegacyTerminalCommand>>,
@@ -1403,6 +1490,93 @@ fn parse_project_settings_bytes(
     ))
 }
 
+pub fn resolve_project_cache_declarations(
+    base: &ProjectCaches,
+    checkout: &ProjectCaches,
+    branch_id: &str,
+    ancestor_branch_ids: &[String],
+    authenticated_base_checkout: bool,
+) -> Result<Vec<cairn_common::executor_protocol::ResolvedProjectCache>, String> {
+    use cairn_common::executor_protocol::{
+        ProjectCacheExposure, ProjectCacheScope, ResolvedProjectCache,
+    };
+
+    validate_project_caches(base)?;
+    validate_project_caches(checkout)?;
+    if checkout.is_empty() {
+        return Ok(Vec::new());
+    }
+    if branch_id.is_empty() || ancestor_branch_ids.iter().any(String::is_empty) {
+        return Err("project caches require authenticated branch identity".into());
+    }
+    if authenticated_base_checkout && base != checkout {
+        return Err("authenticated base checkout has different cache declarations".into());
+    }
+    let branch = ProjectCacheScope::Branch {
+        id: branch_id.into(),
+    };
+    let mut seen = std::collections::BTreeSet::from([branch_id]);
+    let mut branch_lookup = vec![branch.clone()];
+    for id in ancestor_branch_ids {
+        if seen.insert(id.as_str()) {
+            branch_lookup.push(ProjectCacheScope::Branch { id: id.clone() });
+        }
+    }
+
+    checkout
+        .iter()
+        .map(|(name, declaration)| {
+            let exposure = match (declaration.mode, &declaration.path, &declaration.env) {
+                (ProjectCacheMode::Cow, Some(path), None) => {
+                    ProjectCacheExposure::Cow { path: path.clone() }
+                }
+                (ProjectCacheMode::Ro, None, Some(env)) => {
+                    ProjectCacheExposure::Ro { env: env.clone() }
+                }
+                _ => return Err(format!("caches.{name}: invalid cache exposure")),
+            };
+            let (producer, lookup) = if authenticated_base_checkout {
+                (ProjectCacheScope::Base, vec![ProjectCacheScope::Base])
+            } else {
+                let mut lookup = branch_lookup.clone();
+                if base.get(name) == Some(declaration) {
+                    lookup.push(ProjectCacheScope::Base);
+                }
+                (branch.clone(), lookup)
+            };
+            Ok(ResolvedProjectCache {
+                name: name.clone(),
+                exposure,
+                key: declaration.key.clone(),
+                populate: declaration.populate.clone(),
+                producer,
+                lookup,
+            })
+        })
+        .collect()
+}
+
+pub fn load_project_caches_at(
+    checkout: &Path,
+    commit: &str,
+    reader: &dyn crate::project_source::TreeReader,
+) -> Result<ProjectCaches, String> {
+    let source = ProjectConfigSource::InTree { checkout };
+    let resolved = crate::project_source::resolve(
+        &source,
+        crate::project_source::Revision::At { commit, reader },
+    )
+    .map_err(|error| error.to_string())?;
+    resolved.bytes.map_or_else(
+        || Ok(ProjectCaches::new()),
+        |bytes| {
+            parse_project_settings_bytes(&source_config_path(&source), &bytes)
+                .map(|(settings, _)| settings.caches)
+                .map_err(|error| error.to_string())
+        },
+    )
+}
+
 pub fn parse_project_settings(content: &str) -> Result<(ProjectSettingsFile, bool), String> {
     let parsed = parse_project_settings_under(content, &CheckVocabulary::this_build())?;
     note_unsupported_checks(&parsed.0.unsupported_checks);
@@ -1469,6 +1643,7 @@ fn parse_project_settings_under(
     let mut settings = ProjectSettingsFile {
         search: legacy.search,
         setup_commands: legacy.setup_commands,
+        caches: legacy.caches,
         terminal_commands: legacy.terminal_commands.map(|cmds| {
             cmds.into_iter()
                 .map(|c| TerminalCommand {
@@ -1507,6 +1682,7 @@ fn parse_project_settings_under(
         merge_queue: legacy.merge_queue,
     };
 
+    validate_project_caches(&settings.caches)?;
     if let Some(previews) = &settings.previews {
         previews.required.validate()?;
     }
@@ -2540,6 +2716,129 @@ pub fn create_default_project_config(project_path: &Path) -> Result<(), String> 
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn pinned_project_caches_do_not_read_live_config() {
+        struct Reader;
+
+        impl crate::project_source::TreeReader for Reader {
+            fn file_at(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+                assert_eq!(path, ".cairn/config.yaml");
+                match commit {
+                    "pinned" => Ok(Some(b"caches:\n  packages: {mode: cow, path: .lake/packages, key: [lake-manifest.json, lean-toolchain]}\n".to_vec())),
+                    "missing" => Ok(None),
+                    _ => Err("unexpected commit".into()),
+                }
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let path = crate::project_source::live_config_path(temp.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "caches: {live: {mode: rw}}").unwrap();
+        let caches = load_project_caches_at(temp.path(), "pinned", &Reader).unwrap();
+        assert_eq!(
+            caches["packages"].key,
+            ["lake-manifest.json", "lean-toolchain"]
+        );
+        assert!(load_project_caches_at(temp.path(), "missing", &Reader)
+            .unwrap()
+            .is_empty());
+        assert!(load_project_caches_at(temp.path(), "unknown", &Reader).is_err());
+    }
+
+    #[test]
+    fn project_cache_resolution_uses_only_verified_scopes() {
+        use cairn_common::executor_protocol::ProjectCacheScope;
+
+        let declarations = |path: &str| {
+            parse_project_settings(&format!(
+                "caches: {{packages: {{mode: cow, path: {path}, key: [lock]}}}}"
+            ))
+            .unwrap()
+            .0
+            .caches
+        };
+        let base = declarations(".lake/packages");
+        let changed = declarations(".lake/other");
+        let scope = |id: &str| ProjectCacheScope::Branch { id: id.into() };
+        let resolve = |checkout: &ProjectCaches, id, ancestry: &[String], on_base| {
+            resolve_project_cache_declarations(&base, checkout, id, ancestry, on_base)
+        };
+        let inherited = resolve(&base, "child", &["parent".into()], false).unwrap();
+        assert_eq!(inherited[0].producer, scope("child"));
+        assert_eq!(
+            inherited[0].lookup,
+            [scope("child"), scope("parent"), ProjectCacheScope::Base]
+        );
+        let sibling = resolve(&changed, "sibling", &[], false).unwrap();
+        assert_eq!(sibling[0].lookup, [scope("sibling")]);
+        let changed_child = resolve(&changed, "child", &["parent".into()], false).unwrap();
+        assert_eq!(changed_child[0].lookup, [scope("child"), scope("parent")]);
+        let base_dispatch = resolve(&base, "base", &[], true).unwrap();
+        assert_eq!(base_dispatch[0].producer, ProjectCacheScope::Base);
+        assert_eq!(base_dispatch[0].lookup, [ProjectCacheScope::Base]);
+        assert!(resolve(&changed, "base", &[], true).is_err());
+    }
+
+    #[test]
+    fn project_cache_parser_rejects_unsupported_exposures() {
+        let (settings, _) = parse_project_settings(
+            "caches: {toolchain: {mode: ro, env: ELAN_HOME, key: [lean-toolchain]}}",
+        )
+        .unwrap();
+        assert_eq!(
+            settings.caches["toolchain"].env.as_deref(),
+            Some("ELAN_HOME")
+        );
+
+        for (declaration, reason) in [
+            (
+                "{mode: cow, path: packages/AUX.log, key: [lock]}",
+                "repository-relative path",
+            ),
+            (
+                "{mode: cow, path: GIT~1/hooks, key: [lock]}",
+                "repository-relative path",
+            ),
+            (
+                "{mode: cow, path: .jj/repo, key: [lock]}",
+                "repository-relative path",
+            ),
+            (
+                "{mode: rw, key: [lock]}",
+                "Shared writable caches are not yet supported; use mode: cow or mode: ro.",
+            ),
+            (
+                "{mode: ro, path: .lake/packages, key: [lock]}",
+                "requires env",
+            ),
+            (
+                "{mode: ro, env: XDG_CACHE_HOME, key: [lock]}",
+                "executor variable",
+            ),
+            (
+                "{mode: cow, path: /var/cache, key: [lock]}",
+                "repository-relative path",
+            ),
+            (
+                "{mode: cow, path: ~/.elan, key: [lock]}",
+                "repository-relative path",
+            ),
+            (
+                "{mode: cow, path: .lake, key: [../lock]}",
+                "repository-relative files",
+            ),
+            (
+                "{mode: cow, path: .git/hooks, key: [lock]}",
+                "repository-relative path",
+            ),
+        ] {
+            let err =
+                parse_project_settings(&format!("caches: {{test: {declaration}}}")).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
 
     fn live_repo_config() -> Option<String> {
         // WHY: the public mirror carries no .cairn/, so live-config tests skip there.

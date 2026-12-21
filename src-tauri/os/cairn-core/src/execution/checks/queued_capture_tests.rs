@@ -254,6 +254,13 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
         assert_eq!(capture.head_after, captured);
         assert_eq!(capture.base_branch.as_deref(), Some("main"));
         assert_eq!(capture.base_commit.as_deref(), Some(base.as_str()));
+        assert!(matches!(
+            capture.authenticated_authority.as_ref(),
+            Some(crate::runs::branch::RevisionAuthority::Managed { .. })
+        ));
+        let restored: crate::execution::checks::CheckCapture =
+            serde_json::from_value(serde_json::to_value(&capture).unwrap()).unwrap();
+        assert_eq!(restored, capture);
         assert!(result.observation_ref.is_some(), "the verdict was recorded");
 
         let (input_hash, tree) = (result.input_hash.clone(), captured_tree.clone());

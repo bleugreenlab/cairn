@@ -229,6 +229,7 @@ mod tests {
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),

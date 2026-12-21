@@ -276,6 +276,7 @@ pub(crate) struct Tip {
     repository: PathBuf,
     commit: String,
     governing_revision: ConfigRevision,
+    cache_capture: Option<crate::execution::checks::CheckCapture>,
 }
 
 impl Tip {
@@ -292,6 +293,7 @@ impl Tip {
             repository: &self.repository,
             commit: &self.commit,
             governing_revision: &self.governing_revision,
+            cache_capture: self.cache_capture.as_ref(),
             trigger,
             independent,
         }
@@ -1515,6 +1517,7 @@ async fn adoption_tip(
             repository,
             commit: claim.commit_sha.clone(),
             governing_revision,
+            cache_capture: None,
         },
         lane,
     ))
@@ -2045,6 +2048,7 @@ struct PassContext<'a> {
     repository: &'a Path,
     commit: &'a str,
     governing_revision: &'a ConfigRevision,
+    cache_capture: Option<&'a crate::execution::checks::CheckCapture>,
     trigger: Trigger,
     /// See [`Reason::independent`].
     independent: bool,
@@ -2104,16 +2108,16 @@ fn nothing_to_attest(checkout_declares: bool, repository: &Path) -> bool {
 /// lanes, an unresolvable head fails the pass at ERROR on the first pass since
 /// the store last resolved and at DEBUG after, and a store that resolves again
 /// says so once.
-async fn pass_head<F, Fut, E>(
+async fn pass_head<F, Fut, T, E>(
     slots: &std::sync::Mutex<CadenceSlots>,
     project_id: &str,
     default_branch: &str,
     checkout_declares: bool,
     resolve: F,
-) -> Result<Option<String>, PassFailure>
+) -> Result<Option<T>, PassFailure>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<String, E>>,
+    Fut: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
 {
     match resolve().await {
@@ -2242,17 +2246,28 @@ async fn run_pass(
     }
     // Refresh above is the guarded writer. Capturing an existing coordinate
     // below must neither create a missing store nor reconcile a split log.
-    let Some(commit) = pass_head(
+    let Some(captured) = pass_head(
         &orch.main_cadence,
         project_id,
         default_branch,
         checkout_declares,
-        || crate::runs::branch::read_default_base(orch, &repository, default_branch),
+        || {
+            crate::runs::branch::capture_default_check_revision(
+                orch,
+                project_id,
+                &repo_root,
+                &repository,
+                default_branch,
+            )
+        },
     )
     .await?
     else {
         return Ok(());
     };
+    let cache_capture =
+        (!context.is_workspace()).then(|| crate::execution::checks::CheckCapture::of(&captured));
+    let commit = captured.commit_id;
     let governing_revision =
         workspace_revision.unwrap_or_else(|| ConfigRevision::InTreeCommit(commit.clone()));
     // A bad Workspace revision must not suppress a later fix at unchanged code.
@@ -2316,6 +2331,7 @@ async fn run_pass(
         repository,
         commit,
         governing_revision,
+        cache_capture,
     };
     // Each lane runs on its own slot, so the arm ends here: a lane still
     // running from an earlier tip takes this one as its queued successor and
@@ -2809,9 +2825,9 @@ async fn resolve_lane_contract(
             lane.platform
         )
     })?;
-    crate::execution::checks::resolve_check_contract_at_revision(
+    let mut contract = crate::execution::checks::resolve_check_contract_at_revision(
         orch,
-        db,
+        db.clone(),
         CheckRunTarget {
             job_id: cadence_owner(context.project_id),
             project_id: context.project_id.to_string(),
@@ -2827,7 +2843,20 @@ async fn resolve_lane_contract(
         // Main's row is the whole suite: the baseline every branch reads against.
         cairn_fleet::check_declaration::RequestedSelection::Full,
     )
-    .await
+    .await?;
+    let cache_scope = format!(
+        "cadence:{}:{}:{}",
+        context.project_id, lane.check, lane.platform
+    );
+    crate::execution::checks::attach_integration_cache_capture(
+        orch,
+        &db,
+        &mut contract,
+        &cache_scope,
+        context.cache_capture.cloned(),
+    )
+    .await?;
+    Ok(contract)
 }
 
 /// When a main-cadence lane stops yielding freed room to other waiting work
@@ -9133,6 +9162,7 @@ mod tests {
             repository: PathBuf::from("/tmp/store"),
             commit: commit.into(),
             governing_revision: ConfigRevision::InTreeCommit(commit.into()),
+            cache_capture: None,
         }
     }
 

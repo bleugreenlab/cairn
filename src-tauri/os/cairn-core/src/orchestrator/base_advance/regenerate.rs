@@ -2052,6 +2052,7 @@ async fn prepare_lease(
         )
     };
     Ok(PlannedCheckBatchRequest {
+        project_caches: None,
         producer: crate::execution::checks::CheckProducer::new(
             crate::execution::checks::CheckConsumer::Requested,
             lease.requester,

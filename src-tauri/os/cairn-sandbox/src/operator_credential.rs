@@ -46,6 +46,15 @@ impl OperatorCredentialFloor {
         .with_private_roots(crate::held_executor_private_roots().iter().cloned())
     }
 
+    pub(crate) fn for_project_cache_population(root: &Path) -> Self {
+        let mut floor = Self::for_this_machine();
+        let staging_paths = crate::executor_private::spellings([root.to_path_buf()]);
+        floor
+            .private_roots
+            .retain(|path| !staging_paths.contains(path));
+        floor
+    }
+
     pub fn with_private_root(self, root: impl AsRef<Path>) -> Self {
         self.with_private_roots([root.as_ref().to_path_buf()])
     }
@@ -97,6 +106,7 @@ impl OperatorCredentialFloor {
         &self,
         output: &str,
         cwd: Option<&Path>,
+        granted: &[PathBuf],
     ) -> Option<PathBuf> {
         output
             .lines()
@@ -106,7 +116,20 @@ impl OperatorCredentialFloor {
                 Some(cwd) if Path::new(token).is_relative() => cwd.join(token),
                 _ => PathBuf::from(token),
             })
-            .find(|path| self.names_private_root(path))
+            .find(|path| self.names_private_root_outside(path, granted))
+    }
+
+    fn names_private_root_outside(&self, path: &Path, granted: &[PathBuf]) -> bool {
+        self.names_private_root(path)
+            && ![resolve(path), lexically_normalize(path)]
+                .iter()
+                .any(|candidate| {
+                    granted.iter().any(|projection| {
+                        candidate
+                            .ancestors()
+                            .any(|ancestor| same_path(ancestor, projection))
+                    })
+                })
     }
 
     pub fn discovered(os_home: Option<PathBuf>, homes: impl IntoIterator<Item = PathBuf>) -> Self {
@@ -354,6 +377,21 @@ impl OperatorCredentialFloor {
 
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn private_root_sbpl_rules(&self) -> String {
+        self.private_root_sbpl_rules_for_projections(&[])
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn sbpl_rules_for_projections(&self, projections: &[PathBuf]) -> String {
+        if projections.is_empty() {
+            return self.sbpl_rules();
+        }
+        let mut rules = self.credential_sbpl_rules();
+        rules.push_str(&self.private_root_sbpl_rules_for_projections(projections));
+        rules
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn private_root_sbpl_rules_for_projections(&self, projections: &[PathBuf]) -> String {
         if self.private_roots.is_empty() {
             return String::new();
         }
@@ -389,10 +427,49 @@ impl OperatorCredentialFloor {
         } else {
             format!("(deny file-write-unlink {})\n", ancestors.join(" "))
         };
-        format!(
-            ";; executor private roots: not a fence rule, never granted\n(deny file-read* file-write* {})\n{unlink}",
-            roots.join(" ")
-        )
+        let read_rules = self
+            .private_roots
+            .iter()
+            .map(|root| {
+                let base = format!(
+                    "(subpath \"{}\")",
+                    crate::escape_sbpl(&root.to_string_lossy())
+                );
+                if root.file_name() != Some(std::ffi::OsStr::new("project-cache-ro")) {
+                    return base;
+                }
+                let except: Vec<_> = projections
+                    .iter()
+                    .filter(|projection| is_managed_readonly_projection(root, projection))
+                    .map(|projection| {
+                        format!(
+                            "(require-not (subpath \"{}\"))",
+                            crate::escape_sbpl(&projection.to_string_lossy())
+                        )
+                    })
+                    .collect();
+                if except.is_empty() {
+                    base
+                } else {
+                    format!("(require-all {base} {})", except.join(" "))
+                }
+            })
+            .collect::<Vec<_>>();
+        if read_rules
+            .iter()
+            .any(|rule| rule.starts_with("(require-all "))
+        {
+            format!(
+                ";; executor private roots: managed projections have no write exception\n(deny file-read* {})\n(deny file-write* {})\n{unlink}",
+                read_rules.join(" "),
+                roots.join(" ")
+            )
+        } else {
+            format!(
+                ";; executor private roots: not a fence rule, never granted\n(deny file-read* file-write* {})\n{unlink}",
+                roots.join(" ")
+            )
+        }
     }
 
     #[cfg(any(test, target_os = "macos"))]
@@ -521,6 +598,28 @@ fn credential_label(file: &str) -> &'static str {
     }
 }
 
+fn is_managed_readonly_projection(root: &Path, projection: &Path) -> bool {
+    if root.file_name() != Some(std::ffi::OsStr::new("project-cache-ro")) {
+        return false;
+    }
+    let Ok(relative) = projection.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = relative.iter();
+    parts
+        .next()
+        .and_then(|id| id.to_str())
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        && parts.next() == Some(std::ffi::OsStr::new("payload"))
+        && parts.next().is_none()
+}
+
+#[derive(Debug, Clone)]
+pub struct BranchCodeProjections {
+    paths: Vec<PathBuf>,
+    writable: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacosProfile {
     pub carries_credential_floor: bool,
@@ -534,6 +633,7 @@ pub struct MacosProfile {
 pub enum Confinement {
     Unconfined,
     CredentialFloor,
+    BranchCodeWithProjections(BranchCodeProjections),
     Fenced(SandboxPolicy),
     SandboxHost,
     OperatorAct,
@@ -561,30 +661,87 @@ impl Confinement {
         }
     }
 
+    pub fn for_branch_code_with_projections(
+        projections: impl IntoIterator<Item = impl AsRef<Path>>,
+        writable: Vec<PathBuf>,
+    ) -> std::io::Result<Self> {
+        Self::for_branch_code_with_projections_on(
+            &OperatorCredentialFloor::for_this_machine(),
+            projections,
+            writable,
+        )
+    }
+
+    fn for_branch_code_with_projections_on(
+        floor: &OperatorCredentialFloor,
+        projections: impl IntoIterator<Item = impl AsRef<Path>>,
+        writable: Vec<PathBuf>,
+    ) -> std::io::Result<Self> {
+        if !cfg!(target_os = "macos") || crate::current_process_is_confined() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "BranchCode projections require an executor that can apply Seatbelt",
+            ));
+        }
+        let paths = projections
+            .into_iter()
+            .map(|path| path.as_ref().canonicalize())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        if !paths.iter().all(|path| {
+            floor
+                .private_roots()
+                .iter()
+                .any(|root| is_managed_readonly_projection(root, path))
+        }) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "BranchCode projection is not an executor-private read-only cache payload",
+            ));
+        }
+        crate::validate_readonly_projections(&paths, &writable)?;
+        Ok(Self::BranchCodeWithProjections(BranchCodeProjections {
+            paths,
+            writable,
+        }))
+    }
+
+    pub fn granted_projections(&self) -> &[PathBuf] {
+        match self {
+            Self::BranchCodeWithProjections(projections) => &projections.paths,
+            _ => &[],
+        }
+    }
+
     pub fn policy(&self) -> Option<&SandboxPolicy> {
         match self {
             Self::Fenced(policy) => Some(policy),
-            Self::Unconfined | Self::CredentialFloor | Self::SandboxHost | Self::OperatorAct => {
-                None
-            }
+            Self::Unconfined
+            | Self::CredentialFloor
+            | Self::BranchCodeWithProjections(_)
+            | Self::SandboxHost
+            | Self::OperatorAct => None,
         }
     }
 
     pub fn policy_mut(&mut self) -> Option<&mut SandboxPolicy> {
         match self {
             Self::Fenced(policy) => Some(policy),
-            Self::Unconfined | Self::CredentialFloor | Self::SandboxHost | Self::OperatorAct => {
-                None
-            }
+            Self::Unconfined
+            | Self::CredentialFloor
+            | Self::BranchCodeWithProjections(_)
+            | Self::SandboxHost
+            | Self::OperatorAct => None,
         }
     }
 
     pub fn storage_roots(&self) -> Vec<PathBuf> {
         match self {
             Self::Fenced(policy) => policy.writable_paths(),
-            Self::Unconfined | Self::CredentialFloor | Self::SandboxHost | Self::OperatorAct => {
-                crate::host_temp_roots()
-            }
+            Self::Unconfined
+            | Self::CredentialFloor
+            | Self::BranchCodeWithProjections(_)
+            | Self::SandboxHost
+            | Self::OperatorAct => crate::host_temp_roots(),
         }
     }
 
@@ -593,7 +750,10 @@ impl Confinement {
     }
 
     pub fn carries_credential_floor(&self) -> bool {
-        matches!(self, Self::CredentialFloor | Self::Fenced(_))
+        matches!(
+            self,
+            Self::CredentialFloor | Self::BranchCodeWithProjections(_) | Self::Fenced(_)
+        )
     }
 
     pub fn macos_profile(&self) -> Option<MacosProfile> {
@@ -609,9 +769,10 @@ impl Confinement {
                     carries_credential_floor: false,
                 }),
                 Self::SandboxHost | Self::OperatorAct => None,
-                Self::CredentialFloor => floor_has_rules().then_some(MacosProfile {
-                    carries_credential_floor: true,
-                }),
+                Self::CredentialFloor | Self::BranchCodeWithProjections(_) => floor_has_rules()
+                    .then_some(MacosProfile {
+                        carries_credential_floor: true,
+                    }),
                 Self::Fenced(_) => Some(MacosProfile {
                     carries_credential_floor: floor_has_rules(),
                 }),
@@ -644,7 +805,10 @@ impl Confinement {
         match self {
             Self::SandboxHost | Self::OperatorAct => (program.to_string(), args.to_vec()),
             Self::Unconfined => private_root_wrap_argv(floor, program, args),
-            Self::CredentialFloor => credential_floor_wrap_argv(floor, program, args),
+            Self::CredentialFloor => credential_floor_wrap_argv(floor, program, args, &[]),
+            Self::BranchCodeWithProjections(projections) => {
+                credential_floor_wrap_argv(floor, program, args, &projections.paths)
+            }
             Self::Fenced(policy) => crate::wrap_argv_on(floor, program, args, policy),
         }
     }
@@ -664,6 +828,9 @@ impl Confinement {
                 #[cfg(target_os = "linux")]
                 crate::linux::seccomp::add_kernel_floor(command);
                 Ok(())
+            }
+            Self::BranchCodeWithProjections(projections) => {
+                crate::validate_readonly_projections(&projections.paths, &projections.writable)
             }
             Self::Fenced(policy) => crate::install_pre_exec(command, policy),
             Self::SandboxHost => {
@@ -687,10 +854,24 @@ fn credential_floor_wrap_argv(
     floor: &OperatorCredentialFloor,
     program: &str,
     args: &[String],
+    projections: &[PathBuf],
 ) -> (String, Vec<String>) {
     #[cfg(target_os = "macos")]
     {
-        let rules = floor.sbpl_rules();
+        let mut rules = String::new();
+        for projection in projections {
+            rules.push_str(&format!(
+                "(allow file-read* (subpath \"{}\"))\n",
+                crate::escape_sbpl(&projection.to_string_lossy())
+            ));
+        }
+        rules.push_str(&floor.sbpl_rules_for_projections(projections));
+        for projection in projections {
+            rules.push_str(&format!(
+                "(deny file-write* (subpath \"{}\"))\n",
+                crate::escape_sbpl(&projection.to_string_lossy())
+            ));
+        }
         if !rules.is_empty() {
             return crate::macos::wrap_argv_with_profile(
                 program,
@@ -699,7 +880,7 @@ fn credential_floor_wrap_argv(
             );
         }
     }
-    let _ = floor;
+    let _ = (floor, projections);
     (program.to_string(), args.to_vec())
 }
 
@@ -756,12 +937,14 @@ pub fn private_root_denial(
     output: &str,
     cwd: Option<&Path>,
     logged: Option<&crate::SandboxDenial>,
+    granted: &[PathBuf],
 ) -> Option<PathBuf> {
     private_root_denial_on(
         &OperatorCredentialFloor::for_this_machine(),
         output,
         cwd,
         logged,
+        granted,
     )
 }
 
@@ -770,16 +953,17 @@ fn private_root_denial_on(
     output: &str,
     cwd: Option<&Path>,
     logged: Option<&crate::SandboxDenial>,
+    granted: &[PathBuf],
 ) -> Option<PathBuf> {
     if let Some(crate::SandboxDenial::Path { path, .. }) = logged {
-        if floor.names_private_root(path) {
+        if floor.names_private_root_outside(path, granted) {
             return Some(path.clone());
         }
     }
     if !crate::has_denial_signature(output) {
         return None;
     }
-    floor.private_root_named_by_denial(output, cwd)
+    floor.private_root_named_by_denial(output, cwd, granted)
 }
 
 pub fn detect_credential_floor_denial(output: &str, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -920,6 +1104,110 @@ mod tests {
 
     fn floor_at(os_home: &Path) -> OperatorCredentialFloor {
         OperatorCredentialFloor::new(Some(os_home.to_path_buf()), [])
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn branch_code_readonly_projection_keeps_the_floor() {
+        if crate::skip_without_nested_sandbox("branch_code_readonly_projection_keeps_the_floor") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("project-cache-ro");
+        let own = root.join(uuid::Uuid::new_v4().to_string()).join("payload");
+        let sibling = root.join(uuid::Uuid::new_v4().to_string()).join("payload");
+        let canonical = base.join("project-caches");
+        let checkout = base.join("checkout");
+        let home = base.join("cairn-home");
+        for dir in [&own, &sibling, &canonical, &checkout, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&own, &sibling, &canonical] {
+            std::fs::write(dir.join("result"), b"cache").unwrap();
+        }
+        let credential = home.join(OPERATOR_SECRET_FILE);
+        std::fs::write(&credential, b"credential").unwrap();
+        let floor = OperatorCredentialFloor::new(None, [home])
+            .with_private_root(&root)
+            .with_private_root(&canonical);
+        let make =
+            |writable| Confinement::for_branch_code_with_projections_on(&floor, [&own], writable);
+        assert_eq!(
+            make(vec![root.clone()]).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let confinement = make(vec![checkout.clone()]).unwrap();
+        assert!(confinement.carries_credential_floor());
+        assert!(!confinement.is_fenced());
+
+        let script = r#"
+            test "$(/bin/cat "$PROJECT_CACHE/result")" = cache &&
+            ! /bin/ls "$PROJECTION_PARENT" &&
+            ! /bin/ls "$PROJECTION_ROOT" &&
+            ! /bin/cat "$SIBLING/result" &&
+            ! /bin/cat "$CANONICAL/result" &&
+            ! /bin/cat "$CREDENTIAL" &&
+            ! (echo changed > "$PROJECT_CACHE/result") &&
+            (if /bin/ln "$PROJECT_CACHE/result" linked; then
+                ! (echo changed > linked)
+            fi) &&
+            printf private > result
+        "#;
+        let (program, args) =
+            confinement.wrap_argv_on(&floor, "/bin/sh", &["-c".into(), script.into()]);
+        assert_eq!(program, "/usr/bin/sandbox-exec");
+        assert!(args[1].ends_with(&format!(
+            "(deny file-write* (subpath \"{}\"))\n",
+            own.display()
+        )));
+        let mut command = std::process::Command::new(program);
+        command
+            .args(args)
+            .current_dir(&checkout)
+            .env("PROJECT_CACHE", &own)
+            .env("PROJECTION_PARENT", own.parent().unwrap())
+            .env("PROJECTION_ROOT", &root)
+            .env("SIBLING", &sibling)
+            .env("CANONICAL", &canonical)
+            .env("CREDENTIAL", &credential);
+        confinement.install_pre_exec(&mut command).unwrap();
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for dir in [&own, &sibling, &canonical] {
+            assert_eq!(std::fs::read(dir.join("result")).unwrap(), b"cache");
+        }
+        assert_eq!(std::fs::read(checkout.join("result")).unwrap(), b"private");
+    }
+
+    #[test]
+    fn private_projection_subtree_has_only_its_own_read_exception() {
+        let root = PathBuf::from("/fixture/project-cache-ro");
+        let canonical = PathBuf::from("/fixture/project-caches");
+        let projection = root.join("bcdc7e07-9be2-41ce-99c5-ae42ec178048/payload");
+        let floor = OperatorCredentialFloor::discovered(None, std::iter::empty::<PathBuf>())
+            .with_private_root(&root)
+            .with_private_root(&canonical);
+        let rules = floor.sbpl_rules_for_projections(&[
+            projection.clone(),
+            root.clone(),
+            canonical.join("bcdc7e07-9be2-41ce-99c5-ae42ec178048/payload"),
+        ]);
+        let exception = format!("(require-not (subpath \"{}\"))", projection.display());
+        assert_eq!(rules.matches("(require-not ").count(), 1, "{rules}");
+        assert!(rules.contains(&exception), "{rules}");
+        assert!(
+            rules
+                .lines()
+                .any(|line| line.starts_with("(deny file-write* ")
+                    && line.contains("/fixture/project-cache-ro")),
+            "{rules}"
+        );
     }
 
     #[test]
@@ -1371,11 +1659,38 @@ mod tests {
         let floor = OperatorCredentialFloor::new(None, []).with_private_root(&root);
         let settings = root.join("run/test.omlx/settings.json");
         let output = format!("cat: {}: Operation not permitted", settings.display());
-        assert!(private_root_denial_on(&floor, &output, None, None).is_some());
+        assert!(private_root_denial_on(&floor, &output, None, None, &[]).is_some());
         assert!(credential_denial_on(&floor, &output, None, None).is_none());
-        assert!(
-            private_root_denial_on(&floor, "cat: /etc/x: Operation not permitted", None, None)
-                .is_none()
+        assert!(private_root_denial_on(
+            &floor,
+            "cat: /etc/x: Operation not permitted",
+            None,
+            None,
+            &[]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_denial_inside_the_granted_projection_is_ordinary() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project-cache-ro");
+        let own = root.join("own/payload");
+        let sibling = root.join("sibling/payload");
+        let floor = OperatorCredentialFloor::new(None, []).with_private_root(&root);
+        let denied = |path: &Path| {
+            format!(
+                "sh: {}: Operation not permitted",
+                path.join("result").display()
+            )
+        };
+        let granted = [own.clone()];
+        assert!(private_root_denial_on(&floor, &denied(&own), None, None, &granted).is_none());
+        assert!(private_root_denial_on(&floor, &denied(&own), None, None, &[]).is_some());
+        let both = format!("{}\n{}", denied(&own), denied(&sibling));
+        assert_eq!(
+            private_root_denial_on(&floor, &both, None, None, &granted),
+            Some(sibling.join("result"))
         );
     }
 

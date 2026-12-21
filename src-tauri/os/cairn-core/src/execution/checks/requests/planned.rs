@@ -27,6 +27,8 @@ impl WriteLanePhase {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
     project_id: String,
     project_key: String,
     repository: String,
@@ -110,6 +112,7 @@ impl Snapshot {
             .collect();
         let payload = TransportPayload::encode(&transport);
         let snapshot = Self {
+            project_caches: None,
             project_id: request.project_id.clone(),
             project_key: request
                 .owner
@@ -195,8 +198,10 @@ impl Snapshot {
         let selector = request.item.executor.clone();
         let platforms = request.item.verdict_platforms.clone();
         let avoid = request.item.avoid_executor_ids.clone();
+        let mut batch = request.into_batch(self.phase.mutation_policy());
+        batch.project_caches = self.project_caches.clone();
         super::super::build_check_batch_wire(
-            &request.into_batch(self.phase.mutation_policy()),
+            &batch,
             identity.0.clone(),
             identity.1.clone(),
             selector,
@@ -596,19 +601,11 @@ pub(crate) async fn file_planned_check_request(
     key: &str,
     request: PlannedCheckRequest,
     phase: WriteLanePhase,
+    bound: &crate::runs::branch::BranchResolution,
 ) -> Result<PlannedCheckBatchOutcome, String> {
     let project_id = request.project_id.clone();
-    let filed = cairn_platform::stack::off_frame(|| {
-        file_check_request(
-            orch,
-            CheckRequestInput::Planned {
-                key: key.to_string(),
-                request: Box::new(request),
-                phase,
-            },
-        )
-    })
-    .await?;
+    let filed =
+        file_with_cache_authority(orch, key.to_string(), request, phase, Some(bound)).await?;
     let db = request_db(orch, &project_id).await?;
     let mut settled = subscribe_settlements();
     loop {
@@ -631,9 +628,40 @@ pub(super) async fn file(
     request: PlannedCheckRequest,
     phase: WriteLanePhase,
 ) -> Result<FiledRequest, String> {
-    let (snapshot, payload) = Snapshot::capture(&request, phase)?;
+    file_with_cache_authority(orch, key, request, phase, None).await
+}
+
+async fn file_with_cache_authority(
+    orch: &Orchestrator,
+    key: String,
+    request: PlannedCheckRequest,
+    phase: WriteLanePhase,
+    bound: Option<&crate::runs::branch::BranchResolution>,
+) -> Result<FiledRequest, String> {
+    cairn_platform::stack::off_frame(|| file_inner(orch, key, request, phase, bound)).await
+}
+
+async fn file_inner(
+    orch: &Orchestrator,
+    key: String,
+    request: PlannedCheckRequest,
+    phase: WriteLanePhase,
+    bound: Option<&crate::runs::branch::BranchResolution>,
+) -> Result<FiledRequest, String> {
+    let (mut snapshot, payload) = Snapshot::capture(&request, phase)?;
     let id = filing_id(&snapshot.project_id, &key);
     let db = request_db(orch, &snapshot.project_id).await?;
+    if let Some(filed) = context(&db, &id).await? {
+        snapshot.project_caches = filed.write_lane.project_caches;
+    } else if let (Some(bound), Some(run)) = (bound, request.run_context.as_ref()) {
+        if bound.project_id != request.project_id || bound.commit_id != request.sealed_commit {
+            return Err("write cache authority does not match its sealed lane".into());
+        }
+        snapshot.project_caches = cairn_platform::stack::off_frame(|| {
+            crate::runs::branch::resolve_bound_project_caches(orch, bound, run)
+        })
+        .await?;
+    }
     let recording = snapshot.item.recording_plan.as_ref().unwrap();
     let spec = CheckRequestSpec {
         consumer: CheckConsumer::Write,
@@ -866,9 +894,11 @@ async fn drive_inner(
     let row = load_request_by_id(&db, id)
         .await?
         .ok_or("write request vanished")?;
-    let mut c = context(&db, id)
-        .await?
-        .ok_or("write request has no snapshot")?;
+    let mut c = Box::new(
+        context(&db, id)
+            .await?
+            .ok_or("write request has no snapshot")?,
+    );
     c.write_lane.rebind(&row);
     if let Some(recording) = &mut c.final_recording {
         recording.job_id = row
@@ -1068,7 +1098,14 @@ async fn drive_inner(
                     request_id: Some(id.to_string()),
                 };
                 cairn_platform::stack::off_frame(|| {
-                    submit_with_progress(orch, db.clone(), id, request.clone(), c.write_lane.phase)
+                    submit_with_progress(
+                        orch,
+                        db.clone(),
+                        id,
+                        request.clone(),
+                        c.write_lane.phase,
+                        c.write_lane.project_caches.clone(),
+                    )
                 })
                 .await?
             }
@@ -1454,7 +1491,13 @@ async fn submit_with_progress(
     id: &str,
     mut request: PlannedCheckRequest,
     phase: WriteLanePhase,
+    project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
 ) -> Result<PlannedCheckBatchOutcome, String> {
+    if project_caches.as_ref().is_some_and(|dispatch| {
+        dispatch.project_id != request.project_id || dispatch.revision != request.sealed_commit
+    }) {
+        return Err("write cache dispatch does not match its durable lane".into());
+    }
     let (progress, writer) = progress_writer(orch, db, id.to_string());
     let recording = request
         .item
@@ -1469,10 +1512,9 @@ async fn submit_with_progress(
     });
     report_progress(&mut board, progress);
     request.status_board = Some(board);
-    let result = match phase {
-        WriteLanePhase::Verifier => super::super::submit_planned_check(orch, request).await,
-        _ => super::super::submit_planned_fix(orch, request).await,
-    };
+    let mut batch = request.into_batch(phase.mutation_policy());
+    batch.project_caches = project_caches;
+    let result = super::super::planning::submit_admitted_check_batch(orch, batch).await;
     let _ = writer.await;
     result
 }
@@ -1533,6 +1575,7 @@ pub(crate) async fn install_granted_write_for_test(
         avoid_executor_ids: Vec::new(),
     };
     let snapshot = Snapshot {
+        project_caches: None,
         project_id: claim.project_id.clone(),
         project_key: "PA".into(),
         repository: "/fixture".into(),

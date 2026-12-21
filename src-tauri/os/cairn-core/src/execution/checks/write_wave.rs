@@ -1617,6 +1617,7 @@ pub(super) async fn drive_write_wave(
     {
         Ok((repository, store_dir)) => Some(Arc::new(WriteWaveRequests {
             run_context: run_context.clone(),
+            cache_authority: logical.clone(),
             repository,
             store_dir,
             checks: checks.clone(),
@@ -1674,6 +1675,7 @@ pub(super) async fn drive_write_wave(
                 crate::runs::batches::checks::check_stream_id(tool_use_id, index),
             );
             let phase_key = format!("{wave_id}:{index}:fixer");
+            let cache_authority = requests.cache_authority_at(&commit);
             let FixerOutcome {
                 result,
                 delta,
@@ -1686,6 +1688,7 @@ pub(super) async fn drive_write_wave(
                         &phase_key,
                         request,
                         requests::WriteLanePhase::Fixer,
+                        &cache_authority,
                     )
                 })
                 .await,
@@ -1937,6 +1940,7 @@ pub(super) async fn drive_write_wave(
                 crate::runs::batches::checks::check_stream_id(tool_use_id, index),
             );
             let phase_key = format!("{wave_id}:{index}:convergence");
+            let cache_authority = requests.cache_authority_at(at.commit);
             async move {
                 (
                     index,
@@ -1948,6 +1952,7 @@ pub(super) async fn drive_write_wave(
                                 &phase_key,
                                 request,
                                 requests::WriteLanePhase::Convergence,
+                                &cache_authority,
                             )
                         })
                         .await,
@@ -2112,12 +2117,14 @@ pub(super) async fn drive_write_wave(
                 );
                 let phase = if is_retry { "retry" } else { "verifier" };
                 let phase_key = format!("{wave_id}:{index}:{phase}");
+                let cache_authority = requests.cache_authority_at(&commit);
                 off_frame(|| {
                     requests::file_planned_check_request(
                         &orch,
                         &phase_key,
                         request,
                         requests::WriteLanePhase::Verifier,
+                        &cache_authority,
                     )
                 })
                 .await
@@ -2220,6 +2227,7 @@ pub(super) async fn drive_write_wave(
 }
 
 pub(super) struct WriteWaveRequests {
+    pub(super) cache_authority: crate::runs::branch::BranchResolution,
     pub(super) run_context: RunContext,
     pub(super) repository: String,
     pub(super) store_dir: PathBuf,
@@ -2242,6 +2250,12 @@ pub(super) struct LaneAt<'a> {
 }
 
 impl WriteWaveRequests {
+    fn cache_authority_at(&self, published_commit: &str) -> crate::runs::branch::BranchResolution {
+        let mut authority = self.cache_authority.clone();
+        authority.commit_id = published_commit.to_owned();
+        authority
+    }
+
     pub(super) fn request(
         &self,
         index: usize,

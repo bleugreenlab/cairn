@@ -63,7 +63,12 @@ pub(super) async fn record_candidates(
 }
 
 fn legacy_filing_sha(row: &CheckRequestRow, key: Option<String>, priority: &str) -> Option<String> {
-    let parts = serde_json::from_str::<Vec<serde_json::Value>>(&key?).ok()?;
+    let key = key?;
+    let parts =
+        match serde_json::from_str::<(String, crate::runs::branch::RequestedCacheCaller)>(&key) {
+            Ok((filing_key, _)) => serde_json::from_str(&filing_key).ok()?,
+            Err(_) => serde_json::from_str::<Vec<serde_json::Value>>(&key).ok()?,
+        };
     let wire_priority = match priority {
         "review_check" => "reviewCheck",
         "write_check" => "writeCheck",

@@ -1488,6 +1488,13 @@ async fn write_check_submission_futures_stay_small() {
     assert_state(
         "planned::submit_with_progress",
         SUBMIT_STATE,
-        &submit_with_progress(&orch, db, "size-only", request(), WriteLanePhase::Verifier),
+        &submit_with_progress(
+            &orch,
+            db,
+            "size-only",
+            request(),
+            WriteLanePhase::Verifier,
+            None,
+        ),
     );
 }

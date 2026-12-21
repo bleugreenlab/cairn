@@ -24,7 +24,7 @@ pub use approved_crossing::{
     bounded_rerun, cairn_state_reached_by, crossing_access, NO_PATH_RECOVERED, NO_POLICY_TO_WIDEN,
 };
 pub use executor_private::{
-    activate_inference, held_executor_private_roots, hold_executor_private_roots,
+    activate_private_storage, held_executor_private_roots, hold_executor_private_roots,
     native_dev_host_eligible, EXECUTOR_PRIVATE_REFUSAL, SANDBOX_HOST_REFUSED,
 };
 pub use here::{
@@ -79,6 +79,7 @@ pub struct SandboxPolicy {
     pub writable_extra: Vec<PathBuf>,
     pub deny_read: Vec<PathBuf>,
     pub readable_extra: Vec<PathBuf>,
+    readonly_projections: Vec<PathBuf>,
     pub writable_regex: Vec<String>,
     pub worktree_writable: bool,
     pub socket_resolvable: Vec<PathBuf>,
@@ -246,7 +247,93 @@ pub fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
+fn resolve_grant_path(path: &Path) -> std::io::Result<PathBuf> {
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "writable grant must be an absolute normalized path",
+        ));
+    }
+    let mut existing = path;
+    while !existing.exists() {
+        existing = existing.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot resolve writable grant",
+            )
+        })?;
+    }
+    Ok(existing
+        .canonicalize()?
+        .join(path.strip_prefix(existing).map_err(std::io::Error::other)?))
+}
+
+fn validate_readonly_projections(
+    projections: &[PathBuf],
+    writable: &[PathBuf],
+) -> std::io::Result<()> {
+    for projection in projections {
+        if !projection.is_dir() || projection.canonicalize()? != *projection {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "projection path changed",
+            ));
+        }
+        for root in writable {
+            let resolved = resolve_grant_path(root)?;
+            if projection.starts_with(&resolved) || resolved.starts_with(projection) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "writable grant overlaps read-only projection",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl SandboxPolicy {
+    pub fn grant_readonly_projection(&mut self, path: &Path) -> std::io::Result<()> {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "read-only projections are unsupported on this platform",
+            ));
+        }
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "projection must be an existing absolute directory",
+            ));
+        }
+        let path = path.canonicalize()?;
+        if !self.readonly_projections.contains(&path) {
+            self.readonly_projections.push(path);
+        }
+        Ok(())
+    }
+
+    fn validate_readonly_projections(&self) -> std::io::Result<()> {
+        if self.readonly_projections.is_empty() {
+            return Ok(());
+        }
+        if !cfg!(any(target_os = "macos", target_os = "linux")) || !self.writable_regex.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "read-only projections cannot coexist with this platform or patterned write grants",
+            ));
+        }
+        let mut writable = self.writable_paths();
+        writable.push(PathBuf::from("/dev"));
+        validate_readonly_projections(&self.readonly_projections, &writable)
+    }
     pub fn for_run(worktree: &Path, granted: &[String], deny_read: Vec<PathBuf>) -> Self {
         let granted_paths: Vec<PathBuf> = granted
             .iter()
@@ -266,6 +353,7 @@ impl SandboxPolicy {
             socket_resolvable: Vec::new(),
             control_sockets: Vec::new(),
             readable_extra: Vec::new(),
+            readonly_projections: Vec::new(),
             violation_tag: ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -297,10 +385,65 @@ impl SandboxPolicy {
             socket_resolvable: Vec::new(),
             control_sockets: Vec::new(),
             readable_extra: Vec::new(),
+            readonly_projections: Vec::new(),
             violation_tag: ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
         }
+    }
+
+    fn for_project_cache_population(
+        checkout: &Path,
+        output: &Path,
+        scratch: &Path,
+    ) -> Result<Self, String> {
+        if let Some(reason) = fence_unavailable() {
+            return Err(reason);
+        }
+        let canonical = |path: &Path| {
+            path.canonicalize()
+                .map_err(|error| format!("resolve cache population directory: {error}"))
+        };
+        let checkout = canonical(checkout)?;
+        let output = canonical(output)?;
+        let scratch = canonical(scratch)?;
+        if checkout.starts_with(&output)
+            || paths_overlap(&checkout, &scratch)
+            || paths_overlap(&output, &scratch)
+        {
+            return Err("cache population requires isolated output and scratch roots".into());
+        }
+
+        let mut roots = system_read_roots();
+        roots.extend(shell_read_roots());
+        roots.extend(
+            [
+                "/etc/resolv.conf",
+                "/etc/hosts",
+                "/etc/nsswitch.conf",
+                "/etc/ssl/certs",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
+        roots.push(checkout.clone());
+        Ok(Self {
+            worktree: checkout,
+            writable_extra: vec![output, scratch],
+            deny_read: Vec::new(),
+            readable_extra: Vec::new(),
+            readonly_projections: Vec::new(),
+            writable_regex: Vec::new(),
+            worktree_writable: false,
+            socket_resolvable: Vec::new(),
+            control_sockets: Vec::new(),
+            violation_tag: ViolationTag::fresh(),
+            reach: PolicyReach {
+                reads: ReadScope::Allowlist { roots },
+                network: NetworkScope::Ambient,
+            },
+            withheld_logins: withheld_from_fenced_runs(),
+        })
     }
 
     pub fn for_service(
@@ -320,6 +463,7 @@ impl SandboxPolicy {
             socket_resolvable: Vec::new(),
             control_sockets: Vec::new(),
             readable_extra: Vec::new(),
+            readonly_projections: Vec::new(),
             violation_tag: ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -343,6 +487,7 @@ impl SandboxPolicy {
             socket_resolvable: Vec::new(),
             control_sockets: Vec::new(),
             readable_extra: Vec::new(),
+            readonly_projections: Vec::new(),
             violation_tag: ViolationTag::fresh(),
             reach: PolicyReach {
                 reads: ReadScope::Allowlist { roots },
@@ -568,6 +713,44 @@ pub fn fence_unavailable_error(reason: &str) -> std::io::Error {
     )
 }
 
+pub fn wrap_project_cache_population(
+    program: &str,
+    args: &[String],
+    storage: &Path,
+    checkout: &Path,
+    output: &Path,
+    scratch: &Path,
+) -> Result<(String, Vec<String>, SandboxPolicy), String> {
+    if !cfg!(target_os = "macos")
+        || current_process_is_confined()
+        || storage.file_name() != Some(std::ffi::OsStr::new("project-cache-population"))
+        || !held_executor_private_roots()
+            .iter()
+            .any(|root| root == storage)
+    {
+        return Err("project cache population requires a protected executor staging root".into());
+    }
+    let staging = storage.canonicalize().map_err(|error| error.to_string())?;
+    let policy = SandboxPolicy::for_project_cache_population(checkout, output, scratch)?;
+    let cell = policy
+        .worktree
+        .parent()
+        .ok_or("invalid project cache population checkout")?;
+    if cell.parent() != Some(staging.as_path())
+        || !policy
+            .writable_extra
+            .iter()
+            .all(|dir| dir.starts_with(cell) && dir != cell)
+    {
+        return Err(
+            "project cache population directories do not belong to one staging cell".into(),
+        );
+    }
+    let floor = OperatorCredentialFloor::for_project_cache_population(storage);
+    let (program, args) = wrap_argv_on(&floor, program, args, &policy);
+    Ok((program, args, policy))
+}
+
 pub fn wrap_argv(program: &str, args: &[String], policy: &SandboxPolicy) -> (String, Vec<String>) {
     wrap_argv_on(
         &OperatorCredentialFloor::for_this_machine(),
@@ -598,6 +781,7 @@ pub fn install_pre_exec(
     cmd: &mut std::process::Command,
     policy: &SandboxPolicy,
 ) -> std::io::Result<()> {
+    policy.validate_readonly_projections()?;
     for name in policy.withheld_logins.iter().flat_map(|tool| tool.env) {
         cmd.env_remove(name);
     }
@@ -1200,6 +1384,71 @@ mod tests {
             );
         }
         assert!(std::panic::catch_unwind(|| sudoers_command(&["log".to_string()])).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn managed_projection_refuses_late_writable_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("checkout");
+        let projection = root.path().join("projection");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&projection).unwrap();
+        let mut policy = SandboxPolicy::for_run(&checkout, &[], vec![]);
+        policy.writable_extra.clear();
+        policy.grant_readonly_projection(&projection).unwrap();
+        assert!(policy.validate_readonly_projections().is_ok());
+        policy.writable_extra.push(root.path().to_path_buf());
+        let mut command = std::process::Command::new("/bin/true");
+        assert!(install_pre_exec(&mut command, &policy).is_err());
+        policy.writable_extra.clear();
+        policy.writable_extra.push(projection.join("future"));
+        assert!(policy.validate_readonly_projections().is_err());
+        policy.writable_extra.clear();
+        policy.writable_regex.push(".*".into());
+        assert!(policy.validate_readonly_projections().is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn managed_projection_is_readable_but_not_writable_live() {
+        #[cfg(target_os = "macos")]
+        if skip_without_nested_sandbox("managed_projection_is_readable_but_not_writable_live") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("checkout");
+        let projection = root.path().join("projection");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&projection).unwrap();
+        std::fs::write(projection.join("data"), "original").unwrap();
+        let mut policy = SandboxPolicy::for_run(&checkout, &[], vec![]);
+        policy.writable_extra.clear();
+        #[cfg(target_os = "macos")]
+        {
+            let mut roots = system_read_roots();
+            roots.extend(shell_read_roots());
+            policy.reach.reads = ReadScope::Allowlist { roots };
+        }
+        policy.grant_readonly_projection(&projection).unwrap();
+        let script = "test \"$(/bin/cat \"$PROJECTION/data\")\" = original && test \"$XDG_CACHE_HOME\" = isolated && ! (echo changed > \"$PROJECTION/data\")";
+        let (program, args) = wrap_argv("/bin/sh", &["-c".into(), script.into()], &policy);
+        let mut command = std::process::Command::new(program);
+        command
+            .args(args)
+            .env("PROJECTION", &projection)
+            .env("XDG_CACHE_HOME", "isolated");
+        install_pre_exec(&mut command, &policy).unwrap();
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(projection.join("data")).unwrap(),
+            "original"
+        );
     }
 
     #[test]

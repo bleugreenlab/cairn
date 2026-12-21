@@ -53,6 +53,16 @@ fn declared_commands(context: &ProjectSourceContext) -> Vec<DeclaredCommands> {
     let mut declared = vec![
         ("setupCommands", config.setup_commands.unwrap_or_default()),
         (
+            "caches",
+            named(
+                config
+                    .caches
+                    .into_iter()
+                    .filter_map(|(name, cache)| cache.populate.map(|command| (name, command)))
+                    .collect(),
+            ),
+        ),
+        (
             "checks",
             named(
                 config

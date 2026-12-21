@@ -191,7 +191,11 @@ fn install_pre_exec_given(
     let (writable, resolvable) = rule_paths(policy);
     let readable = match &policy.reach.reads {
         ReadScope::Broad => None,
-        ReadScope::Allowlist { roots } => Some(roots.clone()),
+        ReadScope::Allowlist { roots } => {
+            let mut roots = roots.clone();
+            roots.extend(policy.readonly_projections.iter().cloned());
+            Some(roots)
+        }
         ReadScope::Withholding { .. } => unreachable!("refused above"),
     };
     let relay = match &policy.reach.network {
@@ -451,6 +455,7 @@ mod tests {
             socket_resolvable: Vec::new(),
             control_sockets: Vec::new(),
             readable_extra: Vec::new(),
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -528,6 +533,7 @@ mod tests {
             socket_resolvable: Vec::new(),
             control_sockets: Vec::new(),
             readable_extra: Vec::new(),
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),

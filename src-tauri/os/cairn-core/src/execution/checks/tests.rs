@@ -1048,6 +1048,7 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
     let board = CheckStatusBoard::new(&plans, wave_status_notify(|_, _| {}, progress));
     let temp = TempDir::new().unwrap();
     let request = PlannedCheckBatchRequest {
+        project_caches: None,
         producer: crate::execution::checks::CheckProducer::new(
             crate::execution::checks::CheckConsumer::Write,
             "job",
@@ -4120,6 +4121,15 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
     let split = split_write_wave(&keyed, &checks, &[0, 1], here, "local");
     assert_eq!(split.verifiers, vec![0, 1]);
     let requests = WriteWaveRequests {
+        cache_authority: crate::runs::branch::BranchResolution {
+            project_id: "project".into(),
+            repository_path: "/store".into(),
+            object_repository_path: "/repo".into(),
+            rev: "agent/p".into(),
+            commit_id: "head".into(),
+            default_commit_id: "base".into(),
+            default_branch: "main".into(),
+        },
         run_context: RunContext {
             run_id: "run".into(),
             job_id: "job".into(),

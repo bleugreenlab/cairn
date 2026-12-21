@@ -20,6 +20,442 @@ pub struct BranchResolution {
     pub default_branch: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum RequestedCacheCaller {
+    IntegrationBaseline,
+    Operator {
+        device_id: String,
+    },
+    Agent {
+        principal: cairn_common::identity::PrincipalRef,
+        project_id: String,
+        job_id: String,
+        issue_id: Option<String>,
+        run_id: String,
+    },
+}
+
+impl RequestedCacheCaller {
+    pub(crate) async fn authenticate(
+        orch: &Orchestrator,
+        request: &McpCallbackRequest,
+    ) -> Result<Self, String> {
+        if request.is_desktop_operator() {
+            return Ok(Self::Operator {
+                device_id: orch.anon_device_manager.device_id().to_string(),
+            });
+        }
+        if request.speaks_for_no_run() {
+            return Err("check cache caller is not authenticated".into());
+        }
+        let agent = run_context::authenticated_agent(&orch.db, request).await?;
+        let (run, _) = run_context::lookup_run_routed(&orch.db, request).await?;
+        if agent.run_id != run.run_id || agent.job_id != run.job_id {
+            return Err("check cache caller does not match the authenticated run".into());
+        }
+        Ok(Self::Agent {
+            principal: cairn_common::identity::PrincipalRef::Agent {
+                node: agent.home,
+                run_id: Some(agent.run_id),
+            },
+            project_id: run.project_id,
+            job_id: run.job_id,
+            issue_id: run.issue_id,
+            run_id: run.run_id,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CacheProducer<'a> {
+    Agent(&'a RunContext),
+    Requested {
+        request_id: &'a str,
+        caller: Option<&'a RequestedCacheCaller>,
+    },
+    AutomaticCheck {
+        attempt_id: &'a str,
+        issue: Option<&'a str>,
+    },
+}
+
+impl<'a> CacheProducer<'a> {
+    fn run(self) -> Option<&'a RunContext> {
+        match self {
+            Self::Agent(run) => Some(run),
+            Self::AutomaticCheck { .. } | Self::Requested { .. } => None,
+        }
+    }
+
+    fn scope_id(self) -> &'a str {
+        match self {
+            Self::Agent(run) => &run.run_id,
+            Self::Requested { request_id, .. } => request_id,
+            Self::AutomaticCheck { attempt_id, .. } => attempt_id,
+        }
+    }
+
+    fn issue(self) -> Option<&'a str> {
+        match self {
+            Self::Agent(run) => run.issue_id.as_deref(),
+            Self::Requested {
+                caller: Some(RequestedCacheCaller::Agent { issue_id, .. }),
+                ..
+            } => issue_id.as_deref(),
+            Self::Requested { .. } => None,
+            Self::AutomaticCheck { issue, .. } => issue,
+        }
+    }
+}
+
+pub async fn resolve_bound_project_caches(
+    orch: &Orchestrator,
+    bound: &BranchResolution,
+    run: &RunContext,
+) -> Result<Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>, String> {
+    resolve_project_caches(orch, bound, CacheProducer::Agent(run), None, None).await
+}
+
+pub async fn resolve_captured_project_caches(
+    orch: &Orchestrator,
+    captured: &CapturedRevision,
+    run: &RunContext,
+) -> Result<Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>, String> {
+    resolve_captured_caches(orch, captured, CacheProducer::Agent(run)).await
+}
+
+pub(crate) async fn resolve_automatic_check_project_caches(
+    orch: &Orchestrator,
+    captured: &CapturedRevision,
+    attempt_id: &str,
+    issue: Option<&str>,
+) -> Result<Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>, String> {
+    resolve_captured_caches(
+        orch,
+        captured,
+        CacheProducer::AutomaticCheck { attempt_id, issue },
+    )
+    .await
+}
+
+pub(crate) async fn resolve_requested_check_project_caches(
+    orch: &Orchestrator,
+    db: &cairn_core_base::storage::LocalDb,
+    project_id: &str,
+    repository: &Path,
+    commit: &str,
+    request_id: &str,
+    capture: Option<&crate::execution::checks::CheckCapture>,
+    caller: Option<&RequestedCacheCaller>,
+) -> Result<Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>, String> {
+    let capture = capture.filter(|capture| capture.head_after == commit);
+    let authority = capture.and_then(|capture| capture.authenticated_authority.as_ref());
+    let project = project_context_by_id_in_db(db, &orch.config_dir, project_id).await?;
+    let default_branch = project.default_branch;
+    if matches!(caller, Some(RequestedCacheCaller::IntegrationBaseline))
+        && !matches!(authority, Some(RevisionAuthority::Exact {
+            kind: ExactRevisionKind::IntegrationBaseline,
+            rev,
+        }) if rev == &default_branch)
+    {
+        return Err("integration cache capture does not match the sealed default branch".into());
+    }
+    let pinned_base = match authority {
+        Some(RevisionAuthority::Exact {
+            kind: ExactRevisionKind::IntegrationBaseline,
+            ..
+        }) => Some(commit),
+        Some(RevisionAuthority::Managed { .. }) => capture
+            .filter(|capture| capture.base_branch.as_deref() == Some(default_branch.as_str()))
+            .and_then(|capture| capture.base_commit.as_deref()),
+        _ => None,
+    };
+    let bound = BranchResolution {
+        project_id: project_id.into(),
+        repository_path: cairn_core_base::jj::project_store_dir(&orch.config_dir, repository),
+        object_repository_path: repository.to_path_buf(),
+        rev: authority.map_or(commit, RevisionAuthority::rev).into(),
+        commit_id: commit.into(),
+        default_commit_id: String::new(),
+        default_branch,
+    };
+    resolve_project_caches(
+        orch,
+        &bound,
+        CacheProducer::Requested { request_id, caller },
+        authority,
+        pinned_base,
+    )
+    .await
+}
+
+async fn resolve_captured_caches(
+    orch: &Orchestrator,
+    captured: &CapturedRevision,
+    producer: CacheProducer<'_>,
+) -> Result<Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>, String> {
+    let bound = BranchResolution {
+        project_id: captured.revision.project_id.clone(),
+        repository_path: captured.store.clone(),
+        object_repository_path: captured.revision.project_path.clone(),
+        rev: captured.rev().into(),
+        commit_id: captured.commit_id.clone(),
+        default_commit_id: String::new(),
+        default_branch: captured.revision.default_branch.clone(),
+    };
+    let pinned_base = match &captured.revision.authority {
+        RevisionAuthority::Exact {
+            kind: ExactRevisionKind::IntegrationBaseline,
+            ..
+        } => Some(captured.commit_id.as_str()),
+        _ => captured
+            .prepared
+            .as_ref()
+            .filter(|prepared| prepared.base_branch == captured.revision.default_branch)
+            .map(|prepared| prepared.base_commit.as_str()),
+    };
+    resolve_project_caches(
+        orch,
+        &bound,
+        producer,
+        Some(&captured.revision.authority),
+        pinned_base,
+    )
+    .await
+}
+
+async fn resolve_project_caches(
+    orch: &Orchestrator,
+    bound: &BranchResolution,
+    producer: CacheProducer<'_>,
+    authority: Option<&RevisionAuthority>,
+    pinned_base: Option<&str>,
+) -> Result<Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>, String> {
+    use cairn_common::executor_protocol::ProjectCacheDispatch;
+    use cairn_config::project_settings::{
+        load_project_caches_at, resolve_project_cache_declarations,
+    };
+
+    let run = producer.run();
+    if run.is_some_and(|run| run.project_id != bound.project_id) {
+        return Err("cache dispatch project does not match the authenticated run".into());
+    }
+    let db = cairn_core_base::routing::routing_db_for_id(
+        &orch.db,
+        run.map_or(bound.project_id.as_str(), |run| run.run_id.as_str()),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        &bound.project_id,
+    )
+    .await?;
+    if context.is_workspace() {
+        return Ok(None);
+    }
+    let checkout = bound.object_repository_path.clone();
+    let commit = bound.commit_id.clone();
+    let (base, current, default_commit) = {
+        let store = bound.repository_path.clone();
+        let default_branch = bound.default_branch.clone();
+        let reader = crate::config::tree_readers::ObjectRepoTree {
+            repo: checkout.clone(),
+        };
+        let current = load_project_caches_at(&checkout, &commit, &reader)?;
+        if current.is_empty() {
+            return Ok(None);
+        }
+        if let CacheProducer::Requested { caller, .. } = producer {
+            verify_requested_cache_caller(&db, &bound.project_id, caller, authority).await?;
+        }
+        if !crate::config::library::trust::is_trusted(&checkout) {
+            return Err("project cache population requires trusted InTree configuration".into());
+        }
+        let default_commit = match pinned_base {
+            Some(commit) => commit.to_owned(),
+            None => cairn_vcs::resolve_coordinate(&store, &default_branch)
+                .await
+                .map_err(|error| error.to_string())?,
+        };
+        let base = load_project_caches_at(&checkout, &default_commit, &reader)?;
+        (base, current, default_commit)
+    };
+    let job_id = match authority {
+        None => run.map(|run| run.job_id.clone()),
+        Some(RevisionAuthority::Managed { owner_job_id, .. }) => owner_job_id.clone(),
+        Some(RevisionAuthority::Exact { .. }) => None,
+    };
+    let (branch_id, ancestors, authenticated_base) = if let Some(job_id) = job_id {
+        let project_id = bound.project_id.clone();
+        let lineage = db
+            .read(move |conn| {
+                let job_id = job_id.clone();
+                let project_id = project_id.clone();
+                Box::pin(async move {
+                    let mut rows = conn
+                    .query(
+                        "WITH RECURSIVE lineage(id, branch, base_branch, parent_job_id, issue_id, depth) AS (
+                   SELECT id, branch, base_branch, parent_job_id, issue_id, 0 FROM jobs
+                     WHERE id = ?1 AND project_id = ?2
+                   UNION ALL
+                   SELECT p.id, p.branch, p.base_branch, p.parent_job_id, p.issue_id, depth + 1
+                     FROM lineage l
+                     LEFT JOIN issues i ON i.id = l.issue_id AND i.project_id = ?2
+                     JOIN jobs p ON p.id = COALESCE(l.parent_job_id, i.parent_job_id)
+                     WHERE p.project_id = ?2 AND p.branch = l.base_branch AND l.depth < 64
+                       AND (l.parent_job_id IS NOT NULL OR p.issue_id = i.parent_issue_id)
+                 ) SELECT id, branch, base_branch FROM lineage ORDER BY depth",
+                        params![job_id, project_id],
+                    )
+                    .await?;
+                    let mut lineage = Vec::new();
+                    while let Some(row) = rows.next().await? {
+                        lineage.push((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?));
+                    }
+                    Ok::<_, cairn_core_base::storage::DbError>(lineage)
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let (job, branch, selected_base) = lineage
+            .first()
+            .ok_or("missing authenticated cache branch record")?;
+        let effective =
+            resolve_job_rev(branch.clone(), selected_base.clone(), &bound.default_branch);
+        if bound.rev != effective {
+            return Err("cache dispatch does not match the run's recorded checkout".into());
+        }
+        let authenticated_base =
+            branch.is_none() && bound.rev == bound.default_branch && commit == default_commit;
+        let branch_id = format!("{job}:{effective}");
+        let ancestors = lineage
+            .iter()
+            .skip(1)
+            .filter_map(|(job, branch, _)| branch.as_ref().map(|branch| format!("{job}:{branch}")))
+            .collect::<Vec<_>>();
+        (branch_id, ancestors, authenticated_base)
+    } else {
+        let base_capture = matches!(
+            authority,
+            Some(RevisionAuthority::Exact {
+                kind: ExactRevisionKind::IntegrationBaseline,
+                ..
+            })
+        ) && bound.rev == bound.default_branch
+            && commit == default_commit;
+        (
+            format!("exact:{}:{commit}", producer.scope_id()),
+            Vec::new(),
+            base_capture,
+        )
+    };
+    let caches = resolve_project_cache_declarations(
+        &base,
+        &current,
+        &branch_id,
+        &ancestors,
+        authenticated_base,
+    )?;
+    let principal = match producer {
+        CacheProducer::Requested {
+            caller: Some(RequestedCacheCaller::Agent { principal, .. }),
+            ..
+        } => principal.clone(),
+        CacheProducer::Requested {
+            caller: Some(RequestedCacheCaller::Operator { device_id }),
+            ..
+        } => cairn_common::identity::PrincipalRef::Machine {
+            device_id: device_id.clone(),
+        },
+        CacheProducer::Requested { caller: None, .. } => {
+            return Err("project caches require an authenticated check caller".into());
+        }
+        _ => match run {
+            Some(run) => {
+                let agent = run_context::authenticated_agent_for_run(&orch.db, &run.run_id).await?;
+                if agent.job_id != run.job_id {
+                    return Err(
+                        "cache producer principal does not own the authenticated run".into(),
+                    );
+                }
+                cairn_common::identity::PrincipalRef::Agent {
+                    node: agent.home,
+                    run_id: Some(agent.run_id),
+                }
+            }
+            None => cairn_common::identity::PrincipalRef::Machine {
+                device_id: orch.anon_device_manager.device_id().to_string(),
+            },
+        },
+    };
+    Ok(Some(Box::new(ProjectCacheDispatch {
+        project_id: bound.project_id.clone(),
+        revision: commit,
+        branch_id,
+        principal,
+        issue: producer.issue().map(str::to_owned),
+        run: match producer {
+            CacheProducer::Requested {
+                caller: Some(RequestedCacheCaller::Agent { run_id, .. }),
+                ..
+            } => Some(run_id.clone()),
+            _ => run.map(|run| run.run_id.clone()),
+        },
+        caches,
+    })))
+}
+
+async fn verify_requested_cache_caller(
+    db: &cairn_core_base::storage::LocalDb,
+    project_id: &str,
+    caller: Option<&RequestedCacheCaller>,
+    authority: Option<&RevisionAuthority>,
+) -> Result<(), String> {
+    let caller = caller
+        .ok_or("project caches require an authenticated check caller; file a new check request")?;
+    let authority = authority.ok_or(
+        "project caches require an authenticated revision capture; file a new check request",
+    )?;
+    if matches!(
+        authority,
+        RevisionAuthority::Managed {
+            owner_job_id: None,
+            ..
+        }
+    ) {
+        return Err("project caches require a verified owner for a managed check revision".into());
+    }
+    if let RequestedCacheCaller::Agent {
+        project_id: caller_project,
+        job_id,
+        ..
+    } = caller
+    {
+        if caller_project != project_id {
+            return Err(
+                "cache dispatch project does not match the authenticated check caller".into(),
+            );
+        }
+        if let RevisionAuthority::Managed {
+            owner_job_id: Some(owner),
+            ..
+        } = authority
+        {
+            if job_id != owner
+                && !crate::orchestrator::base_advance::shares_live_branch(db, owner, job_id).await?
+            {
+                return Err(
+                    "the authenticated check caller does not share the captured cache branch"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn resolve_store_lock(
     orch: &crate::orchestrator::Orchestrator,
     request: &cairn_common::protocol::CallbackRequest,
@@ -303,6 +739,31 @@ pub(crate) async fn read_default_base(
     .map_err(|error| error.to_string())?
 }
 
+pub(crate) async fn capture_default_check_revision(
+    orch: &Orchestrator,
+    project_id: &str,
+    project_path: &Path,
+    store: &Path,
+    default_branch: &str,
+) -> Result<CapturedRevision, String> {
+    let commit_id = read_default_base(orch, store, default_branch).await?;
+    Ok(CapturedRevision {
+        revision: TypedRevision {
+            project_id: project_id.into(),
+            project_path: project_path.to_path_buf(),
+            default_branch: default_branch.into(),
+            requested: default_branch.into(),
+            authority: RevisionAuthority::Exact {
+                rev: default_branch.into(),
+                kind: ExactRevisionKind::IntegrationBaseline,
+            },
+        },
+        store: store.to_path_buf(),
+        commit_id,
+        prepared: None,
+    })
+}
+
 async fn resolve_default_for_read(
     orch: &Orchestrator,
     repository_path: &Path,
@@ -321,7 +782,7 @@ async fn resolve_default_for_read(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RevisionAuthority {
     Managed {
         branch: String,
@@ -333,7 +794,7 @@ pub(crate) enum RevisionAuthority {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ExactRevisionKind {
     IntegrationBaseline,
     Commit,
@@ -1350,11 +1811,11 @@ impl std::fmt::Display for BranchRefResolutionError {
 }
 
 #[derive(Debug, Clone)]
-struct ProjectBranchContext {
+pub(crate) struct ProjectBranchContext {
     project_id: String,
     label: String,
-    project_path: Option<PathBuf>,
-    default_branch: String,
+    pub(crate) project_path: Option<PathBuf>,
+    pub(crate) default_branch: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1645,7 +2106,7 @@ async fn project_context_by_id(
     project_context_by_id_in_db(&orch.db.local, &orch.config_dir, project_id).await
 }
 
-async fn project_context_by_id_in_db(
+pub(crate) async fn project_context_by_id_in_db(
     db: &cairn_core_base::storage::LocalDb,
     home: &Path,
     project_id: &str,

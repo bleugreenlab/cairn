@@ -633,6 +633,29 @@ pub async fn file_check_request(
             return off_frame(|| planned::file(orch, key, *request, phase)).await;
         }
     };
+    off_frame(|| file_requested_with_caller(orch, spec, None)).await
+}
+
+pub async fn file_authenticated_check_request(
+    orch: &Orchestrator,
+    spec: CheckRequestSpec,
+    request: &crate::callback::types::McpCallbackRequest,
+) -> Result<FiledRequest, String> {
+    let caller = crate::runs::branch::RequestedCacheCaller::authenticate(orch, request).await?;
+    off_frame(|| file_requested_with_caller(orch, spec, Some(Box::new(caller)))).await
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct RequestCacheProvenance {
+    pub(super) caller: crate::runs::branch::RequestedCacheCaller,
+    pub(super) filing_capture: Option<super::manual::CheckCapture>,
+}
+
+async fn file_requested_with_caller(
+    orch: &Orchestrator,
+    spec: CheckRequestSpec,
+    caller: Option<Box<crate::runs::branch::RequestedCacheCaller>>,
+) -> Result<FiledRequest, String> {
     let suite = spec.suite.trim().to_string();
     if suite.is_empty() {
         return Err("configured suite name must not be empty".into());
@@ -642,17 +665,18 @@ pub async fn file_check_request(
         let orch = orch.clone();
         return cairn_common::task::to_completion(off_frame(move || async move {
             let _guard = supersession::filing_guard(&spec).await;
-            off_frame(|| file_requested(&orch, spec, suite)).await
+            off_frame(|| file_requested(&orch, spec, suite, caller)).await
         }))
         .await;
     }
-    off_frame(|| file_requested(orch, spec, suite)).await
+    off_frame(|| file_requested(orch, spec, suite, caller)).await
 }
 
 async fn file_requested(
     orch: &Orchestrator,
     spec: CheckRequestSpec,
     suite: String,
+    caller: Option<Box<crate::runs::branch::RequestedCacheCaller>>,
 ) -> Result<FiledRequest, String> {
     let (revision, coordinate) =
         off_frame(|| accepted_revision(orch, &spec.subject_job_id, spec.revision.as_deref()))
@@ -680,7 +704,16 @@ async fn file_requested(
         }
         _ => false,
     };
-    let accepted = off_frame(|| {
+    let accepted = off_frame(|| async {
+        let provenance = caller.map(|caller| RequestCacheProvenance {
+            caller: *caller,
+            filing_capture: match &revision {
+                ManualCheckRevision::Captured(captured) => {
+                    Some(super::manual::CheckCapture::of(captured))
+                }
+                _ => None,
+            },
+        });
         accept_row(
             &db,
             &spec,
@@ -690,7 +723,9 @@ async fn file_requested(
             None,
             filed_at_own_head,
             None,
+            provenance.as_ref(),
         )
+        .await
     })
     .await?;
     let uri = request_uri(&spec.project_key, accepted.number);
@@ -1034,7 +1069,7 @@ pub async fn accept(
     suite: &str,
     coordinate: &Coordinate,
 ) -> Result<Accepted, String> {
-    accept_row(db, spec, suite, coordinate, None, None, false, None).await
+    accept_row(db, spec, suite, coordinate, None, None, false, None, None).await
 }
 
 async fn accept_with_context(
@@ -1045,7 +1080,10 @@ async fn accept_with_context(
     stable_id: Option<&str>,
     context: Option<(&str, &cairn_db::storage::check_transports::TransportPayload)>,
 ) -> Result<Accepted, String> {
-    accept_row(db, spec, suite, coordinate, stable_id, context, false, None).await
+    accept_row(
+        db, spec, suite, coordinate, stable_id, context, false, None, None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1058,6 +1096,7 @@ async fn accept_row(
     context: Option<(&str, &cairn_db::storage::check_transports::TransportPayload)>,
     filed_at_own_head: bool,
     merge_queue: Option<&MergeQueueRowLane>,
+    provenance: Option<&RequestCacheProvenance>,
 ) -> Result<Accepted, String> {
     let (context, transport) = match context {
         Some((context, transport)) => (Some(context), Some(transport.clone())),
@@ -1068,9 +1107,19 @@ async fn accept_row(
             return accepted(db, id.to_string(), true).await;
         }
     }
+    let provenance_json = provenance
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let key = stable_id
         .map(|id| format!("planned:{id}"))
-        .unwrap_or_else(|| open_key(spec, suite, coordinate));
+        .unwrap_or_else(|| {
+            let key = open_key(spec, suite, coordinate);
+            match provenance {
+                Some(provenance) => serde_json::json!([key, provenance.caller]).to_string(),
+                None => key,
+            }
+        });
     let selector_json = spec.placement.as_ref().map(stored_placement);
     let pinned = spec
         .placement
@@ -1121,6 +1170,7 @@ async fn accept_row(
             merge_queue.map(|lane| lane.lane.clone()),
             merge_queue.map(|lane| i64::from(lane.recovery)),
             merge_queue.map(|lane| lane.isolation.as_str()),
+            provenance_json.clone(),
         ]
         .into_iter()
         .collect::<Result<_, _>>()
@@ -1145,9 +1195,9 @@ async fn accept_row(
                                 consumer,requester_ref,requester_job_id,priority,state,commit_sha,pinned_executor,
                                 open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection,filing_sha,
                                 filed_at_own_head,paced_origin,merge_queue_batch_id,merge_queue_lane,merge_queue_recovery,
-                                merge_queue_isolation)
+                                merge_queue_isolation, cache_provenance_json)
                              VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20,?21,?22,
-                                ?23,?24,?25,?26)
+                                ?23,?24,?25,?26,?27)
                              ON CONFLICT DO NOTHING",
                             values,
                         )

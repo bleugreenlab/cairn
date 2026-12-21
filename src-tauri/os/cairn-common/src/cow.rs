@@ -325,6 +325,44 @@ pub fn clone_tree_until(
     })
 }
 
+pub fn copy_tree_until(
+    src: &Path,
+    dst: &Path,
+    options: &CloneOptions,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<CloneReport, CloneError> {
+    use std::io::{Read, Write};
+
+    let copy_file = |from: &Path, to: &Path| {
+        let mut input = fs::File::open(from)?;
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            if stopped()
+                || options
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "tree copy stopped",
+                ));
+            }
+            let n = input.read(&mut buffer)?;
+            if n == 0 {
+                return Ok(());
+            }
+            output.write_all(&buffer[..n])?;
+        }
+    };
+    clone_tree_staged(src, dst, options, |src, staging, options| {
+        walk_clone(src, staging, options, &copy_file, stopped).map(Some)
+    })
+}
+
 /// Clone one regular file by copy-on-write, strictly: `clonefile(2)` on
 /// macOS, a reflink (FICLONE, ReFS block cloning) elsewhere, and never a byte
 /// copy. `dst` must not exist. The clone carries the source's bytes as they
@@ -507,15 +545,20 @@ fn walk_clone(
             io::ErrorKind::InvalidInput.into(),
         ));
     }
-    let entries = collect_entries(src, &options.exclude)?;
+    let check = |cloned| {
+        if deadline_passed() {
+            Err(CloneError::DeadlineExceeded { cloned })
+        } else if stopped() {
+            Err(CloneError::Stopped { cloned })
+        } else {
+            Ok(())
+        }
+    };
+    let entries = collect_entries(src, &options.exclude, &|| check(0))?;
+    check(0)?;
     fs::create_dir(root).map_err(|e| CloneError::io("create clone root", e))?;
     for entry in &entries {
-        if deadline_passed() {
-            return Err(CloneError::DeadlineExceeded { cloned: 0 });
-        }
-        if stopped() {
-            return Err(CloneError::Stopped { cloned: 0 });
-        }
+        check(0)?;
         let to = root.join(&entry.relative);
         match &entry.kind {
             EntryKind::Dir => fs::create_dir(&to),
@@ -549,15 +592,8 @@ fn walk_clone(
                     let Some(entry) = files.get(index) else {
                         return;
                     };
-                    if deadline_passed() {
-                        return fail(CloneError::DeadlineExceeded {
-                            cloned: cloned.load(Ordering::SeqCst),
-                        });
-                    }
-                    if stopped() {
-                        return fail(CloneError::Stopped {
-                            cloned: cloned.load(Ordering::SeqCst),
-                        });
+                    if let Err(error) = check(cloned.load(Ordering::Relaxed)) {
+                        return fail(error);
                     }
                     let from = src.join(&entry.relative);
                     let to = root.join(&entry.relative);
@@ -580,7 +616,9 @@ fn walk_clone(
 
     // Directory metadata last and deepest first: creating entries moves a
     // directory's mtime, and a read-only directory admits no new entries.
+    let cloned = cloned.into_inner();
     for entry in entries.iter().rev() {
+        check(cloned)?;
         let to = root.join(&entry.relative);
         let result = match entry.kind {
             EntryKind::Dir => copy_metadata(&to, &entry.metadata, false),
@@ -589,6 +627,7 @@ fn walk_clone(
         };
         result.map_err(|e| CloneError::io(format!("stamp {}", entry.relative.display()), e))?;
     }
+    check(cloned)?;
     copy_metadata(root, &root_metadata, false)
         .map_err(|e| CloneError::io("stamp clone root", e))?;
     Ok(entries.len() as u64)
@@ -597,14 +636,20 @@ fn walk_clone(
 /// Every entry beneath `src` (not following symlinks), parents before
 /// children. Sockets and FIFOs are skipped: a clone cannot carry them.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn collect_entries(src: &Path, exclude: &[PathBuf]) -> Result<Vec<WalkEntry>, CloneError> {
+fn collect_entries(
+    src: &Path,
+    exclude: &[PathBuf],
+    check: &dyn Fn() -> Result<(), CloneError>,
+) -> Result<Vec<WalkEntry>, CloneError> {
     let mut entries = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative_dir) = pending.pop() {
+        check()?;
         let dir = src.join(&relative_dir);
         let read =
             fs::read_dir(&dir).map_err(|e| CloneError::io(format!("read {}", dir.display()), e))?;
         for item in read {
+            check()?;
             let item = item.map_err(|e| CloneError::io(format!("read {}", dir.display()), e))?;
             let relative = relative_dir.join(item.file_name());
             if exclude.iter().any(|excluded| excluded == &relative) {
@@ -981,14 +1026,27 @@ fn platform_exclusive_bytes(_path: &Path, _strict: bool) -> io::Result<Option<u6
 /// Two equal fingerprints taken around a clone prove no writer touched the
 /// tree in between: any write moves ctime, including a metadata-only one.
 pub fn tree_fingerprint(root: &Path, exclude: &[PathBuf]) -> io::Result<String> {
+    tree_fingerprint_until(root, exclude, &|| Ok(()))
+}
+
+pub fn tree_fingerprint_until(
+    root: &Path,
+    exclude: &[PathBuf],
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<String> {
     let mut digest = Sha256::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative_dir) = pending.pop() {
+        check()?;
         let mut items = fs::read_dir(root.join(&relative_dir))?
-            .map(|item| item.map(|item| item.file_name()))
+            .map(|item| {
+                check()?;
+                item.map(|item| item.file_name())
+            })
             .collect::<io::Result<Vec<_>>>()?;
         items.sort();
         for name in items {
+            check()?;
             let relative = relative_dir.join(&name);
             if exclude.iter().any(|excluded| excluded == &relative) {
                 continue;
@@ -1033,6 +1091,25 @@ fn metadata_times_ns(metadata: &fs::Metadata) -> (i128, i128) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_interrupts_during_directory_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        for n in 0..16 {
+            fs::write(temp.path().join(n.to_string()), b"x").unwrap();
+        }
+        let calls = std::cell::Cell::new(0);
+        let result = tree_fingerprint_until(temp.path(), &[], &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 5 {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "stop"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls.get(), 5);
+    }
 
     #[test]
     fn strict_exclusive_measurement_never_substitutes_allocation() {

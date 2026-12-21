@@ -871,6 +871,7 @@ async fn the_entry_point_promotes_a_real_batch_row_and_records_a_filtered_one_on
         repository: &repository,
         commit: &landed,
         governing_revision: &revision,
+        cache_capture: None,
         trigger: Trigger::Merge,
         independent: false,
     };

@@ -12555,7 +12555,9 @@ pub struct LearnedResourceEstimate {
 /// outcome and probes the live holder registry before an approval is filed.
 /// Older executors cannot answer the probe and would report contention as a
 /// temporary sync failure, so scratch-bearing exact filings wait for an update.
-/// Older executors: gated by [`PeerFeature::ExactScratchContention`].
+/// Older executors: raises the minimum to this version, because project caches
+/// would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// Version 210 (cairn/9882) lets a decision name a post-context adapter by
 /// a thread bucket URI. The runner authorizes the caller, validates the
@@ -12732,7 +12734,10 @@ pub struct LearnedResourceEstimate {
 /// ancestor cgroup that holds them. The service bounds it reports keep their
 /// fields and meaning; an older executor in such a subgroup reports none, as
 /// it always has, which a runner already reads as an unbounded executor.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 216;
+///
+/// Version 217 (cairn/10139) adds immutable project cache descriptors to cell requests and aggregate project cache storage accounting. Absent accounting fields default to zero.
+/// Older executors: gated by [`PeerFeature::ProjectCaches`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 217;
 
 #[cfg(test)]
 #[test]
@@ -12867,7 +12872,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    ExactScratchContention,
     AdapterStaging,
     ItemFiles,
     NativeDevHomeClaim,
@@ -12875,11 +12879,11 @@ pub enum PeerFeature {
     WarmCellRoom,
     WindowsPublisherCorroboration,
     PairedInferenceWitness,
+    ProjectCaches,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::ExactScratchContention,
         Self::AdapterStaging,
         Self::ItemFiles,
         Self::NativeDevHomeClaim,
@@ -12887,6 +12891,7 @@ impl PeerFeature {
         Self::WarmCellRoom,
         Self::WindowsPublisherCorroboration,
         Self::PairedInferenceWitness,
+        Self::ProjectCaches,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12897,7 +12902,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::ExactScratchContention => "ExactScratchContention",
             Self::AdapterStaging => "AdapterStaging",
             Self::ItemFiles => "ItemFiles",
             Self::NativeDevHomeClaim => "NativeDevHomeClaim",
@@ -12905,13 +12909,13 @@ impl PeerFeature {
             Self::WarmCellRoom => "WarmCellRoom",
             Self::WindowsPublisherCorroboration => "WindowsPublisherCorroboration",
             Self::PairedInferenceWitness => "PairedInferenceWitness",
+            Self::ProjectCaches => "ProjectCaches",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::ExactScratchContention => "exact scratch contention checks",
             Self::AdapterStaging => "bucket adapter staging",
             Self::ItemFiles => "per-item input files",
             Self::NativeDevHomeClaim => "executor-side native dev home claims",
@@ -12919,6 +12923,7 @@ impl PeerFeature {
             Self::WarmCellRoom => "warm-cell admission room",
             Self::WindowsPublisherCorroboration => "Windows publisher isolation corroboration",
             Self::PairedInferenceWitness => "paired Linux inference witness operations",
+            Self::ProjectCaches => "immutable project caches",
         }
     }
 }
@@ -13043,23 +13048,23 @@ mod peer_protocol_tests {
     }
 
     #[test]
-    fn peer_wire_boundary_admits_v208_and_decodes_frames() {
+    fn peer_wire_boundary_admits_v209_and_decodes_frames() {
         let hello = captured_frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v208/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v209/hello.json"
         ));
         let claim = captured_frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v208/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v209/claim_report.json"
         ));
         let result = captured_frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v208/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v209/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v208 Hello decodes as a Hello");
+            panic!("a v209 Hello decodes as a Hello");
         };
-        assert_eq!(protocol_version, 208);
+        assert_eq!(protocol_version, 209);
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         let peer = PeerProtocol::accept(protocol_version).unwrap();
         assert_eq!(peer.version(), protocol_version);
@@ -13078,14 +13083,14 @@ mod peer_protocol_tests {
         assert!(PeerProtocol::CURRENT.supports(PeerFeature::WindowsPublisherCorroboration));
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v208"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v209"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v208 batch Result decodes as a completed outcome");
+            panic!("a v209 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -13134,6 +13139,21 @@ mod peer_protocol_tests {
             panic!("a v207 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, 207);
+        assert!(PeerProtocol::accept(protocol_version).is_none());
+    }
+
+    #[test]
+    fn peer_wire_boundary_rejects_retired_v208_hello() {
+        let hello = captured_frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v208/hello.json"
+        ));
+        let ExecutorMessage::Hello {
+            protocol_version, ..
+        } = decode_executor_message(&hello).unwrap()
+        else {
+            panic!("a v208 Hello decodes as a Hello");
+        };
+        assert_eq!(protocol_version, 208);
         assert!(PeerProtocol::accept(protocol_version).is_none());
     }
 
@@ -16229,6 +16249,180 @@ pub struct WorkspaceCheckConfig {
     pub runner_inputs: String,
 }
 
+pub fn valid_project_cache_env(env: &str) -> bool {
+    let mut bytes = env.bytes();
+    let upper = env.to_ascii_uppercase();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !["CAIRN_", "XDG_", "GIT_", "DYLD_", "LD_"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+        && !matches!(
+            upper.as_str(),
+            "PATH"
+                | "HOME"
+                | "USER"
+                | "LOGNAME"
+                | "SHELL"
+                | "PWD"
+                | "OLDPWD"
+                | "TMP"
+                | "TEMP"
+                | "TMPDIR"
+                | "SYSTEMROOT"
+                | "COMSPEC"
+                | "BASH_ENV"
+                | "ENV"
+                | "CLANG_MODULE_CACHE_PATH"
+        )
+}
+
+pub fn valid_project_cache_path(path: &str) -> bool {
+    !path.starts_with('~')
+        && path.split('/').all(|part| {
+            let folded = part.to_ascii_lowercase();
+            let stem = folded.split('.').next().unwrap_or_default();
+            let is_device = matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+                || ["com", "lpt"].iter().any(|family| {
+                    stem.strip_prefix(family).is_some_and(|suffix| {
+                        matches!(
+                            suffix,
+                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                        )
+                    })
+                });
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.ends_with(['.', ' '])
+                && !matches!(folded.as_str(), ".git" | ".jj" | ".cairn")
+                && !folded.starts_with("git~")
+                && !is_device
+                && !part.chars().any(|c| {
+                    c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '<' | '>' | '|' | '"')
+                })
+        })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ProjectCacheExposure {
+    Cow { path: String },
+    Ro { env: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ProjectCacheScope {
+    Base,
+    Branch { id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolvedProjectCache {
+    pub name: String,
+    pub exposure: ProjectCacheExposure,
+    pub key: Vec<String>,
+    pub populate: Option<String>,
+    pub producer: ProjectCacheScope,
+    pub lookup: Vec<ProjectCacheScope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectCacheDispatch {
+    pub project_id: String,
+    pub revision: String,
+    pub branch_id: String,
+    pub principal: crate::identity::PrincipalRef,
+    pub issue: Option<String>,
+    pub run: Option<String>,
+    pub caches: Vec<ResolvedProjectCache>,
+}
+
+impl ProjectCacheDispatch {
+    pub fn validate_request(&self, request: &CellRequest) -> Result<(), String> {
+        if self.project_id != request.project_id
+            || self.revision != request.base_commit
+            || !matches!(self.revision.len(), 40 | 64)
+            || !self.revision.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.branch_id.is_empty()
+            || self.caches.is_empty()
+            || matches!(request.repository, RepositoryLocator::ScratchOnly { .. })
+        {
+            return Err(
+                "project cache descriptor does not match the dispatched project and revision"
+                    .into(),
+            );
+        }
+
+        let mut names = std::collections::BTreeSet::new();
+        let mut paths: Vec<String> = Vec::new();
+        let mut envs = std::collections::BTreeSet::new();
+        for cache in &self.caches {
+            if cache.key.is_empty() || cache.key.iter().any(|path| !valid_project_cache_path(path))
+            {
+                return Err("project cache descriptor has invalid key paths".into());
+            }
+            match &cache.exposure {
+                ProjectCacheExposure::Cow { path } if valid_project_cache_path(path) => {
+                    let path = path.to_ascii_lowercase();
+                    if paths.iter().any(|other| {
+                        path == *other
+                            || path
+                                .strip_prefix(other.as_str())
+                                .is_some_and(|tail| tail.starts_with('/'))
+                            || other
+                                .strip_prefix(path.as_str())
+                                .is_some_and(|tail| tail.starts_with('/'))
+                    }) {
+                        return Err("project cache descriptor has overlapping projections".into());
+                    }
+                    paths.push(path);
+                }
+                ProjectCacheExposure::Ro { env }
+                    if valid_project_cache_env(env)
+                        && !request
+                            .env
+                            .iter()
+                            .any(|(existing, _)| existing.eq_ignore_ascii_case(env))
+                        && envs.insert(env.to_ascii_uppercase()) => {}
+                _ => return Err("project cache descriptor has invalid projection exposure".into()),
+            }
+            if cache.name.is_empty() || !names.insert(cache.name.to_ascii_lowercase()) {
+                return Err(
+                    "project cache descriptor has an invalid or duplicate cache name".into(),
+                );
+            }
+            match &cache.producer {
+                ProjectCacheScope::Base if cache.lookup == [ProjectCacheScope::Base] => {}
+                ProjectCacheScope::Branch { id }
+                    if id == &self.branch_id && cache.lookup.first() == Some(&cache.producer) =>
+                {
+                    let mut branches = std::collections::BTreeSet::new();
+                    for (position, scope) in cache.lookup.iter().enumerate() {
+                        match scope {
+                            ProjectCacheScope::Base if position + 1 == cache.lookup.len() => {}
+                            ProjectCacheScope::Branch { id }
+                                if !id.is_empty() && branches.insert(id) => {}
+                            _ => {
+                                return Err(
+                                    "project cache descriptor has invalid lookup scopes".into()
+                                )
+                            }
+                        }
+                    }
+                }
+                _ => return Err("project cache descriptor has invalid producer scope".into()),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellRequest {
@@ -16237,6 +16431,8 @@ pub struct CellRequest {
     pub project_id: String,
     pub repository: RepositoryLocator,
     pub base_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_caches: Option<Box<ProjectCacheDispatch>>,
     /// The process a single-command request runs. For a request that carries a
     /// [`ProcessBatch`], a display label only (the items' headers, which may be
     /// an agent's descriptions): what runs, and what the dependency catalog is
@@ -26031,6 +26227,9 @@ pub struct DiskCategoryAccounting {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ExternalCacheBreakdown {
+    pub project_generations_bytes: u64,
+    pub project_staging_bytes: u64,
+    pub project_projection_bytes: u64,
     /// Published dependency-catalog partitions: generations, their pointers
     /// and claims. The managed-cache rung reclaims these least recently used
     /// first.
@@ -26059,7 +26258,10 @@ impl ExternalCacheBreakdown {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.catalog_generations_bytes
+        self.project_generations_bytes
+            .saturating_add(self.project_staging_bytes)
+            .saturating_add(self.project_projection_bytes)
+            .saturating_add(self.catalog_generations_bytes)
             .saturating_add(self.catalog_staging_bytes)
             .saturating_add(self.dev_targets_bytes)
             .saturating_add(self.owner_retained_bytes())
@@ -32990,13 +33192,6 @@ impl ProcessBatch {
         if self.items.iter().any(|item| !item.files.is_empty()) {
             features.push(PeerFeature::ItemFiles);
         }
-        if self
-            .node_scratch
-            .as_ref()
-            .is_some_and(|grant| grant.require_exact_head)
-        {
-            features.push(PeerFeature::ExactScratchContention);
-        }
         features
     }
 
@@ -38275,6 +38470,7 @@ mod tests {
             resident_executor_id: None,
             home_affinity: None,
             publication: None,
+            project_caches: None,
             required_peer_features: Vec::new(),
             fenced_spawn: false,
         }

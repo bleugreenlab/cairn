@@ -51,12 +51,15 @@ pub(crate) struct CheckContractSnapshot {
     pub(super) related: Option<RelatedSelection>,
     pub(super) timeout_ms: u64,
     pub(super) capture: Option<CheckCapture>,
+    pub(crate) project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckCapture {
     pub authority: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authenticated_authority: Option<crate::runs::branch::RevisionAuthority>,
     pub revision: String,
     pub head_before: Option<String>,
     pub head_after: String,
@@ -82,6 +85,7 @@ impl CheckCapture {
                 "exact"
             }
             .to_string(),
+            authenticated_authority: Some(captured.revision.authority.clone()),
             revision: captured.rev().to_string(),
             head_before: prepared.map(|prepared| prepared.head_before.clone()),
             head_after: captured.commit_id.clone(),
@@ -365,6 +369,74 @@ pub(super) async fn capture_managed_for_check(
         .map_err(ManualCheckError::Capture)
 }
 
+pub(crate) async fn capture_integration_baseline(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    expected_commit: &str,
+) -> Result<Option<CheckCapture>, String> {
+    use crate::runs::branch::{capture_default_check_revision, project_context_by_id_in_db};
+    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        db,
+        &orch.config_dir,
+        project_id,
+    )
+    .await?;
+    if context.is_workspace() {
+        return Ok(None);
+    }
+    let project = project_context_by_id_in_db(db, &orch.config_dir, project_id).await?;
+    let Some(repository) = project.project_path else {
+        return Ok(None);
+    };
+    let reader = crate::config::tree_readers::ObjectRepoTree {
+        repo: repository.clone(),
+    };
+    if cairn_config::project_settings::load_project_caches_at(
+        &repository,
+        expected_commit,
+        &reader,
+    )?
+    .is_empty()
+    {
+        return Ok(None);
+    }
+    let branch = project.default_branch;
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository);
+    let captured =
+        capture_default_check_revision(orch, project_id, &repository, &store, &branch).await?;
+    if captured.commit_id != expected_commit {
+        log::info!("project caches omitted for {project_id}@{expected_commit}: the checked commit is not the captured default-branch tip");
+        return Ok(None);
+    }
+    Ok(Some(CheckCapture::of(&captured)))
+}
+
+pub(crate) async fn attach_integration_cache_capture(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    snapshot: &mut CheckContractSnapshot,
+    attempt_id: &str,
+    capture: Option<CheckCapture>,
+) -> Result<(), String> {
+    let Some(capture) = capture else {
+        return Ok(());
+    };
+    snapshot.project_caches = crate::runs::branch::resolve_requested_check_project_caches(
+        orch,
+        db,
+        &snapshot.context.project_id,
+        Path::new(&snapshot.repository_path),
+        &snapshot.context.commit_sha,
+        attempt_id,
+        Some(&capture),
+        Some(&crate::runs::branch::RequestedCacheCaller::IntegrationBaseline),
+    )
+    .await?;
+    snapshot.capture = Some(capture);
+    Ok(())
+}
+
 pub(super) async fn manual_check_store(
     orch: &Orchestrator,
     project_path: &Path,
@@ -404,22 +476,32 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
         repository_path,
         ..
     } = row;
-    let recorded_context = if let Some(number) = request_number {
-        let context = db
-            .query_opt_text(
-                "SELECT context_json FROM check_requests WHERE project_id=?1 AND number=?2",
-                cairn_db::turso::params![project_id.as_str(), number as i64],
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        context
-            .map(|json| {
-                serde_json::from_str::<ManualCheckRecoveryContext>(&json)
-                    .map_err(|error| format!("unreadable sealed manual check context: {error}"))
-            })
-            .transpose()?
+    let (request_id, recorded_context, provenance) = if let Some(number) = request_number {
+        let record = db.query_opt(
+            "SELECT id, context_json, cache_provenance_json FROM check_requests WHERE project_id=?1 AND number=?2",
+            cairn_db::turso::params![project_id.as_str(), number as i64],
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        ).await.map_err(|error| error.to_string())?;
+        match record {
+            Some((id, context, provenance)) => (
+                id,
+                context
+                    .map(|json| serde_json::from_str::<ManualCheckRecoveryContext>(&json))
+                    .transpose()
+                    .map_err(|error| format!("unreadable sealed manual check context: {error}"))?,
+                provenance
+                    .map(|json| {
+                        serde_json::from_str::<super::requests::RequestCacheProvenance>(&json)
+                    })
+                    .transpose()
+                    .map_err(|error| {
+                        format!("unreadable authenticated check provenance: {error}")
+                    })?,
+            ),
+            None => (String::new(), None, None),
+        }
     } else {
-        None
+        (String::new(), None, None)
     };
     let recorded_revision = recorded_context.as_ref().map(|context| {
         context
@@ -430,7 +512,7 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     let mut snapshot = off_frame(|| {
         resolve_check_contract_at_revision(
             orch,
-            db,
+            db.clone(),
             CheckRunTarget {
                 job_id,
                 project_id,
@@ -449,7 +531,25 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     .await?;
     snapshot.capture = recorded_context
         .map(|context| context.capture)
-        .unwrap_or(coordinate.capture);
+        .unwrap_or_else(|| {
+            provenance
+                .as_ref()
+                .and_then(|provenance| provenance.filing_capture.clone())
+                .or(coordinate.capture)
+        });
+    snapshot.project_caches = off_frame(|| {
+        crate::runs::branch::resolve_requested_check_project_caches(
+            orch,
+            &db,
+            &snapshot.context.project_id,
+            Path::new(&snapshot.repository_path),
+            &snapshot.context.commit_sha,
+            &request_id,
+            snapshot.capture.as_ref(),
+            provenance.as_ref().map(|provenance| &provenance.caller),
+        )
+    })
+    .await?;
     Ok(snapshot)
 }
 
@@ -823,6 +923,7 @@ pub(super) async fn resolve_revision_contract(
         related,
         timeout_ms: timeout_ms.into(),
         capture: None,
+        project_caches: None,
     })
 }
 
@@ -1856,6 +1957,7 @@ pub(super) struct ContractSubmission {
     priority: CellPriority,
     pub(super) item: PlannedCheckBatchItem,
     seat: cairn_fleet::seat::CheckSeat,
+    project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
 }
 
 impl ContractSubmission {
@@ -1864,8 +1966,8 @@ impl ContractSubmission {
         command: String,
         stream_id: String,
         status_board: Option<CheckStatusBoard>,
-    ) -> PlannedCheckRequest {
-        PlannedCheckRequest {
+    ) -> PlannedCheckBatchRequest {
+        let mut batch = PlannedCheckRequest {
             producer: self.producer,
             project_id: self.project_id.clone(),
             repository: self.repository,
@@ -1893,6 +1995,9 @@ impl ContractSubmission {
             seat: self.seat,
             publication: None,
         }
+        .into_batch(MutationPolicy::PureVerdict);
+        batch.project_caches = self.project_caches;
+        batch
     }
 }
 
@@ -1967,6 +2072,11 @@ pub(super) async fn contract_submission(
     );
     item.explicit_executor_name = explicit_executor_name;
     item.sealed_workspace_check = contract.sealed_workspace_check.clone();
+    if contract.project_caches.is_some()
+        && crate::execution::impact_slice::runner_globs(&item).is_some()
+    {
+        return Err("project caches cannot be projected into a heterogeneous runner check".into());
+    }
     Ok(ContractSubmission {
         producer: producer.identity.clone(),
         project_id: context.project_id.clone(),
@@ -1982,6 +2092,7 @@ pub(super) async fn contract_submission(
         priority,
         item,
         seat: producer.seat.clone(),
+        project_caches: contract.project_caches.clone(),
     })
 }
 
@@ -1998,7 +2109,7 @@ pub(super) async fn contract_verdict_wire(
             None,
         );
     super::planning::planned_batch_wire(
-        &request.into_batch(MutationPolicy::PureVerdict),
+        &request,
         format!("readiness:{}", uuid::Uuid::new_v4()),
         "readiness".into(),
     )
@@ -2110,7 +2221,7 @@ pub(crate) async fn execute_check_contract(
             let attempts = submitted_attempts.clone();
             async move {
                 require_snapshot_command(&snapshot_command, &command)?;
-                let mut batch_outcome = submit_planned_check(
+                let mut batch_outcome = super::planning::submit_admitted_check_batch(
                     &orch,
                     submission.request(command, stream_id, Some(status_board)),
                 )
@@ -2409,6 +2520,7 @@ impl CheckContractSnapshot {
             related: None,
             timeout_ms: 1000,
             capture: None,
+            project_caches: None,
         }
     }
 }

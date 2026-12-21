@@ -3076,6 +3076,33 @@ async fn prepare_and_run_batch(
                     cairn_core::internal::authorization::fence::RunFenceResolution::Resolved(_, fence)
                         if cairn_core_base::services::sandbox::sandbox_applies(fence)
                 );
+            let caches = if let Some(run) = run_context.as_ref().filter(|_| !page_call) {
+                if let Some(captured) = branch_target
+                    .as_ref()
+                    .filter(|capture| capture.commit_id == base_commit)
+                {
+                    cairn_core::internal::runs::branch::resolve_captured_project_caches(
+                        orch, captured, run,
+                    )
+                    .await
+                } else if let Some(bound) = logical_resolution
+                    .as_ref()
+                    .filter(|bound| bound.commit_id == base_commit)
+                {
+                    cairn_core::internal::runs::branch::resolve_bound_project_caches(
+                        orch, bound, run,
+                    )
+                    .await
+                } else {
+                    Ok(None)
+                }
+            } else {
+                Ok(None)
+            };
+            let project_caches = match caches {
+                Ok(caches) => caches,
+                Err(error) => return run_envelope(error, Vec::new()),
+            };
             let mut template = CellRequest {
                 request_id: control.request_id.clone(),
                 attempt_id: String::new(),
@@ -3158,6 +3185,7 @@ async fn prepare_and_run_batch(
                 resident_executor_id: None,
                 home_affinity: None,
                 publication: None,
+                project_caches,
                 required_peer_features: Vec::new(),
                 fenced_spawn,
             };

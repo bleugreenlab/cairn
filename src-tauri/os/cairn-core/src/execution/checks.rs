@@ -38,7 +38,7 @@
 //! admission, so an all-hit cadence acquires no cell.
 //!
 //! Checks declared `fixes: true` run FIRST, chained in plan order: each is a
-//! change-returning request ([`submit_planned_fix`]) on the commit the previous
+//! change-returning request on the commit the previous
 //! fixer's fold landed, so it sees every rewrite before it. A fixer's delta is
 //! published as a commit of its own before the next fixer runs, and the wave
 //! re-keys onto that commit (`rekey_wave_onto_fix`).
@@ -147,19 +147,19 @@ use failure::{
 #[cfg(test)]
 #[cfg(not(test))]
 pub(crate) use manual::ManualCaptureEvidence;
+pub(crate) use manual::{
+    attach_integration_cache_capture, classify_manual_check_revision, execute_adopted_check_item,
+    execute_check_contract, immutable_read_jj, record_unowned_adoption, recordable_without_adopter,
+    recover_manual_check_result, resolve_check_contract_at_commit,
+    resolve_check_contract_at_revision, run_manual_configured_check_with_progress,
+    CheckContractSnapshot, CheckRunProducer, CheckRunTarget, ManualCheckError, ManualCheckRequest,
+    ManualCheckRequestRow, ManualCheckRevision, ManualSeat, NO_VERDICT_SUPPRESSED,
+};
 #[cfg(test)]
 use manual::{
     base_relative_transport, base_relative_transport_for, load_manual_run_row,
     manual_check_batch_item, manual_check_no_verdict, manual_configured_check_result,
     manual_progress_update, require_snapshot_command, resolve_base_relative_change,
-};
-pub(crate) use manual::{
-    classify_manual_check_revision, execute_adopted_check_item, execute_check_contract,
-    immutable_read_jj, record_unowned_adoption, recordable_without_adopter,
-    recover_manual_check_result, resolve_check_contract_at_commit,
-    resolve_check_contract_at_revision, run_manual_configured_check_with_progress,
-    CheckContractSnapshot, CheckRunProducer, CheckRunTarget, ManualCheckError, ManualCheckRequest,
-    ManualCheckRequestRow, ManualCheckRevision, ManualSeat, NO_VERDICT_SUPPRESSED,
 };
 pub use manual::{
     manual_check_cache_context, CheckCapture, CheckMachine, ManualCheckCacheContext,
@@ -179,7 +179,6 @@ pub(crate) use planning::review_placement_occupancy;
 pub(crate) use planning::run_planned_checks_selected;
 pub(crate) use planning::run_planned_checks_with_board;
 pub(crate) use planning::submit_planned_check;
-pub(crate) use planning::submit_planned_fix;
 pub(crate) use planning::submit_regeneration_lease;
 pub(crate) use planning::submit_turn_end_check_with_compile_gate;
 pub(crate) use planning::unknown_executor_name_warning;
@@ -1349,7 +1348,7 @@ pub(crate) const OBSERVATION_WRITE_FAILED: &str = "the observation write failed:
 /// suite's verdict lands when its own request settles rather than with a
 /// slower sibling's. Callers that want several verdicts submit several
 /// requests concurrently. [`submit_planned_check`] asks for a verdict;
-/// [`submit_planned_fix`] runs a declared fixer whose changes come back.
+/// a write lane can ask for a fixer whose changes come back.
 #[derive(Clone)]
 pub struct PlannedCheckRequest {
     pub producer: CheckProducer,
@@ -1375,6 +1374,7 @@ pub struct PlannedCheckRequest {
 impl PlannedCheckRequest {
     pub(crate) fn into_batch(self, mutation_policy: MutationPolicy) -> PlannedCheckBatchRequest {
         PlannedCheckBatchRequest {
+            project_caches: None,
             producer: self.producer,
             project_id: self.project_id,
             repository: self.repository,
@@ -1404,6 +1404,7 @@ impl PlannedCheckRequest {
 /// back. No check caller composes two suites into one of these.
 #[derive(Clone)]
 pub(crate) struct PlannedCheckBatchRequest {
+    pub project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
     pub producer: CheckProducer,
     pub project_id: String,
     pub repository: String,

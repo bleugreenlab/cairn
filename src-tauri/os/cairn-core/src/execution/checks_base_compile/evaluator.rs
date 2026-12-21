@@ -984,7 +984,12 @@ note: function defined here
 
         let held = tokio::time::timeout(
             bounded,
-            submit_turn_end_check_with_compile_gate(&orch, request("rust-tests", host), &gate),
+            submit_turn_end_check_with_compile_gate(
+                &orch,
+                request("rust-tests", host),
+                &gate,
+                None,
+            ),
         )
         .await
         .expect("a held lane returns without waiting on the fleet")
@@ -1024,6 +1029,7 @@ note: function defined here
                 &orch,
                 request("frontend-tests", elsewhere),
                 &gate,
+                None,
             ),
         )
         .await

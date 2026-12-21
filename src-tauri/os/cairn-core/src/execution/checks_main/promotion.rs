@@ -474,6 +474,7 @@ pub(crate) async fn main_lane_seal_at(
         repository: &repository,
         commit,
         governing_revision: &governing_revision,
+        cache_capture: None,
         trigger: Trigger::Merge,
         independent: false,
     };

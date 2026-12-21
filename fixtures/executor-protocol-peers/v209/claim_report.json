@@ -1,0 +1,7 @@
+{
+  "description": "Derived from v208: v209 exact scratch contention adds a probe frame and a pre-spawn outcome, not required fields on these frames.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v209"
+  }
+}

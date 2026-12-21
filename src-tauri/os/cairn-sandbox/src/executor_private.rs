@@ -12,23 +12,23 @@ pub const EXECUTOR_PRIVATE_REFUSAL: &str = concat!(
     "or the served inference API instead."
 );
 
-pub const SANDBOX_HOST_REFUSED: &str = "this machine serves inference (or has since this executor started), and a dev instance must run without a Seatbelt profile to confine its own cells, which would also let it read the inference keys; run the dev instance on a machine that serves no inference";
+pub const SANDBOX_HOST_REFUSED: &str = "this executor uses private inference or project cache storage, or activated it since startup; a dev instance runs without a Seatbelt profile and could read that storage. Use an executor eligible to host native dev instances";
 
 static HELD: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
-static INFERENCE_ACTIVATED: std::sync::atomic::AtomicBool =
+static PRIVATE_STORAGE_ACTIVATED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 // WHY: a deployment marks this before it looks for live dev instances, and a dev instance's
 // resident is recorded Starting before it checks this, so of two racing sides one always sees the
 // other.
-pub fn activate_inference() {
-    INFERENCE_ACTIVATED.store(true, std::sync::atomic::Ordering::SeqCst);
+pub fn activate_private_storage() {
+    PRIVATE_STORAGE_ACTIVATED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn sandbox_host_eligible(roots: &[PathBuf]) -> bool {
-    !INFERENCE_ACTIVATED.load(std::sync::atomic::Ordering::SeqCst) && !holds_content(roots)
+    !PRIVATE_STORAGE_ACTIVATED.load(std::sync::atomic::Ordering::SeqCst) && !holds_content(roots)
 }
 
 pub fn native_dev_host_eligible() -> Option<bool> {

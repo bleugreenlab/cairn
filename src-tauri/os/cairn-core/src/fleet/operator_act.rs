@@ -35,6 +35,7 @@ fn operator_act_request(act: &OperatorAct) -> CellRequest {
         base_commit: act.base_commit().to_string(),
         publication: None,
         // Set from the batch by `operator_act_submission`.
+        project_caches: None,
         required_peer_features: Vec::new(),
         fenced_spawn: false,
         command_class: CellCommandClass::classify(&frozen.command),

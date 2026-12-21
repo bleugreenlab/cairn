@@ -591,7 +591,7 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
     let jj = cairn_core_base::jj::environment(&q.orch.jj_binary_path, &q.orch.config_dir);
     cairn_core_base::jj::ensure_store_initialized(&jj, &store, &q.repo).unwrap();
     let frozen = &q.attempt.acceptance.fenced_command.as_ref().unwrap().act;
-    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    use cairn_common::executor_protocol::PeerProtocol;
     let filing = || {
         let mut filing = input(
             RequestKind::FencedCommand,
@@ -627,12 +627,6 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
         .await
         .unwrap_err();
     assert!(wrong_device.contains("changed devices"), "{wrong_device}");
-    let old_peer = PeerProtocol::accept(PeerFeature::ExactScratchContention.since() - 1).unwrap();
-    q.orch
-        .fleet
-        .set_test_filing_floor(&frozen.executor_id, old_peer);
-    let unsupported = file(&q.orch, &callback, filing()).await.unwrap_err();
-    assert!(unsupported.contains("update the executor"), "{unsupported}");
     q.orch
         .fleet
         .set_test_filing_floor(&frozen.executor_id, PeerProtocol::CURRENT);

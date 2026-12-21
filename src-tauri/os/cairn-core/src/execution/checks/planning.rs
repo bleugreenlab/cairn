@@ -657,6 +657,7 @@ pub(crate) async fn plan_infra_scopes(
                 pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
                 publication: None,
                 required_peer_features: &[],
+                uses_project_caches: false,
                 fenced_spawn: false,
                 caller_jobs: [None, None],
             };
@@ -741,6 +742,7 @@ pub(crate) fn review_placement_occupancy(
             pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
             publication: None,
             required_peer_features: &[],
+            uses_project_caches: false,
             fenced_spawn: false,
             caller_jobs: [None, None],
         })
@@ -949,6 +951,7 @@ impl CheckPatience {
                 pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
                 publication: None,
                 required_peer_features: &[],
+                uses_project_caches: batch.project_caches.is_some(),
                 fenced_spawn: false,
                 caller_jobs: [None, None],
             },
@@ -1000,10 +1003,13 @@ pub(crate) async fn submit_turn_end_check_with_compile_gate(
     orch: &Orchestrator,
     request: PlannedCheckRequest,
     gate: &crate::execution::checks_base_compile::ReviewCompileGate,
+    project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
 ) -> Result<Option<CheckOutcome>, String> {
     debug_assert_eq!(request.producer.consumer, CheckConsumer::TurnEnd);
     if unknown_executor_name_warning(&orch.fleet, request.item.executor.as_ref()).is_some() {
-        submit_planned_check(orch, request).await?;
+        let mut batch = request.into_batch(MutationPolicy::PureVerdict);
+        batch.project_caches = project_caches;
+        submit_admitted_check_batch(orch, batch).await?;
         return Ok(None);
     }
     let name = &request.item.name;
@@ -1040,15 +1046,10 @@ pub(crate) async fn submit_turn_end_check_with_compile_gate(
             return Ok(Some(CheckOutcome::base_compile_held(name.clone(), line)));
         }
     }
-    submit_planned_check(orch, request).await?;
+    let mut batch = request.into_batch(MutationPolicy::PureVerdict);
+    batch.project_caches = project_caches;
+    submit_admitted_check_batch(orch, batch).await?;
     Ok(None)
-}
-
-pub(crate) async fn submit_planned_fix(
-    orch: &Orchestrator,
-    request: PlannedCheckRequest,
-) -> Result<PlannedCheckBatchOutcome, String> {
-    submit_admitted_check_batch(orch, request.into_batch(MutationPolicy::AllowDelta)).await
 }
 
 pub(crate) async fn submit_regeneration_lease(

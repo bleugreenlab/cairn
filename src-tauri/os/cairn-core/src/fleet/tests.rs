@@ -2794,6 +2794,25 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     assert!(place(&connections, &agent).unwrap().selected.is_some());
 }
 
+#[test]
+fn cache_descriptor_requires_a_cache_capable_peer() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let request = targeted_request("linux");
+    let previous = PeerProtocol::accept(PeerFeature::ProjectCaches.since() - 1).unwrap();
+    let scope = PlacementScope::of(&request);
+    assert!(cairn_fleet::eligibility::peer_protocol_rejection(previous, scope).is_none());
+    let cache_scope = PlacementScope {
+        uses_project_caches: true,
+        ..scope
+    };
+    let refusal = cairn_fleet::eligibility::peer_protocol_rejection(previous, cache_scope).unwrap();
+    assert!(refusal.describe().contains("immutable project caches"));
+    assert!(
+        cairn_fleet::eligibility::peer_protocol_rejection(PeerProtocol::CURRENT, cache_scope)
+            .is_none()
+    );
+}
+
 /// An operator act's request requires no peer feature for its login-shell
 /// environment: the minimum supported executor protocol (v190) carries it, so
 /// every attached executor runs the act as the operator approved it.
@@ -6480,6 +6499,7 @@ fn provenance_request() -> CellRequest {
         resident_executor_id: None,
         home_affinity: None,
         publication: None,
+        project_caches: None,
         required_peer_features: Vec::new(),
         fenced_spawn: false,
     }
@@ -7744,6 +7764,7 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
         resident_executor_id: None,
         home_affinity: None,
         publication: None,
+        project_caches: None,
         required_peer_features: Vec::new(),
         fenced_spawn: false,
     };
@@ -7829,6 +7850,7 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
         resident_executor_id: None,
         home_affinity: None,
         publication: None,
+        project_caches: None,
         required_peer_features: Vec::new(),
         fenced_spawn: false,
     };
@@ -8498,6 +8520,7 @@ async fn absent_executor_fails_fast_with_typed_unavailable() {
         resident_executor_id: None,
         home_affinity: None,
         publication: None,
+        project_caches: None,
         required_peer_features: Vec::new(),
         fenced_spawn: false,
     };
@@ -12632,6 +12655,60 @@ fn a_pin_by_name_onto_an_excluding_role_is_refused_naming_role_and_class() {
 }
 
 #[test]
+fn project_cache_placement_excludes_only_live_native_dev_hosts() {
+    use cairn_common::executor_protocol::{
+        ResidentProcess, ResidentProcessKind, ResidentProcessStatus,
+    };
+
+    let (_, mut entry) = fleet_entry("mac", "macos", 0, &[]);
+    let request = spillable_request();
+    let ordinary = PlacementScope::of(&request);
+    let cached = PlacementScope {
+        uses_project_caches: true,
+        ..PlacementScope::of(&request)
+    };
+    let caches_blocked = |entry: &ExecutorConnectionState, scope| {
+        candidate_rejection(entry, scope, NOW).is_some_and(|reason| {
+            reason
+                .describe()
+                .contains("a live dev instance prevents executor-private cache storage")
+        })
+    };
+    for (status, expected) in [
+        (ResidentProcessStatus::Starting, true),
+        (
+            ResidentProcessStatus::Running {
+                started_at_unix_ms: NOW,
+                process_group_id: None,
+                ownership: None,
+            },
+            true,
+        ),
+        (ResidentProcessStatus::Stopped, false),
+    ] {
+        let mut cell = materialization_read_cell("dev", "builder");
+        cell.occupancy.processes.insert(
+            "dev".into(),
+            ResidentProcess {
+                recorded_descendants: Vec::new(),
+                generation: 1,
+                kind: ResidentProcessKind::DevInstance {
+                    source_terminal_session_id: None,
+                },
+                spec: None,
+                status,
+                reservation: None,
+                live_usage: None,
+                charge: None,
+            },
+        );
+        Arc::make_mut(&mut entry.snapshot).cells = vec![cell];
+        assert_eq!(caches_blocked(&entry, cached), expected);
+        assert!(!caches_blocked(&entry, ordinary));
+    }
+}
+
+#[test]
 fn native_dev_selection_requires_live_eligibility_and_private_root_evidence() {
     let (_, mut entry) = fleet_entry("mac", "macos", 0, &[]);
     let mut request = spillable_request();
@@ -14468,6 +14545,7 @@ fn forecast_scope<'a>(
         pipe_floor: PipeFloorWork::Process,
         publication: None,
         required_peer_features: &[],
+        uses_project_caches: false,
         fenced_spawn: false,
         caller_jobs: [None, None],
     }
@@ -17738,6 +17816,7 @@ pub(super) fn targeted_request(os: &str) -> CellRequest {
         resident_executor_id: None,
         home_affinity: None,
         publication: None,
+        project_caches: None,
         required_peer_features: Vec::new(),
         fenced_spawn: false,
     }

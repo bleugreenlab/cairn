@@ -214,6 +214,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
         related: None,
         timeout_ms: 1000,
         capture: None,
+        project_caches: None,
     }
 }
 

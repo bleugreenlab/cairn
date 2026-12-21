@@ -13,7 +13,13 @@ fn projection(snapshot: &WorkspaceSnapshot) -> Result<serde_yaml::Value, String>
         .as_mapping()
         .ok_or("project config must be a mapping")?;
     let mut selected = serde_yaml::Mapping::new();
-    for key in ["checks", "setupCommands", "requires", "extraInputs"] {
+    for key in [
+        "checks",
+        "setupCommands",
+        "requires",
+        "extraInputs",
+        "caches",
+    ] {
         let key = serde_yaml::Value::String(key.into());
         if let Some(value) = root.get(&key) {
             selected.insert(key, value.clone());
@@ -185,6 +191,7 @@ pub(super) async fn settle(
         default_branch: project.default_branch.as_deref().unwrap_or("main"),
         commit: &target.code,
         governing_revision: &revision,
+        cache_capture: None,
         trigger: super::Trigger::ConfigChanged,
         independent: false,
     };
@@ -356,6 +363,7 @@ mod tests {
             default_branch: "main",
             commit: code,
             governing_revision: revision,
+            cache_capture: None,
             trigger,
             independent: false,
         };
@@ -382,6 +390,7 @@ mod tests {
             default_branch: "main",
             commit: code,
             governing_revision: revision,
+            cache_capture: None,
             trigger: super::super::Trigger::ConfigChanged,
             independent: false,
         }
@@ -1336,6 +1345,7 @@ mod tests {
                     repository: &canonical_repository,
                     commit: code.as_str(),
                     governing_revision: &revision,
+                    cache_capture: None,
                     trigger,
                     independent: false,
                 };
@@ -1423,6 +1433,7 @@ mod tests {
             default_branch: "main",
             commit: code.as_str(),
             governing_revision: &revision,
+            cache_capture: None,
             trigger: Trigger::ConfigChanged,
             independent: false,
         };

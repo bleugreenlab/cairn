@@ -2811,6 +2811,7 @@ async fn run_turn_end_checks_inner(
                 &coords,
                 &sealed_commit,
                 &target_head,
+                capture.clone(),
                 lanes,
             ));
         }
@@ -3384,6 +3385,14 @@ async fn run_turn_end_checks_inner(
             short_id(job_id)
         );
     } else {
+        let issue_id = issue_id_for_job(&owning, job_id).await;
+        let project_caches = crate::runs::branch::resolve_automatic_check_project_caches(
+            orch,
+            &capture,
+            attempt_id,
+            issue_id.as_deref(),
+        )
+        .await?;
         let requests: Vec<_> = submit
             .iter()
             .map(|&index| {
@@ -3518,9 +3527,10 @@ async fn run_turn_end_checks_inner(
                         let index = request.item.index;
                         let gate = &compile_gate;
                         let recorder = &recorder;
+                        let project_caches = project_caches.clone();
                         async move {
                             if let Some(held) = crate::execution::checks::submit_turn_end_check_with_compile_gate(
-                                orch, request, gate,
+                                orch, request, gate, project_caches,
                             ).await? {
                                 recorder.board.transition(index, "unverified", Some(held.output_tail.clone()));
                                 recorder.outcomes.lock().unwrap().insert(index, held);
@@ -3804,8 +3814,10 @@ struct PinBumpLaneScope {
     repository_path: String,
     head: String,
     target_head: String,
+    capture: crate::runs::branch::CapturedRevision,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_pin_bump_lanes(
     orch: &Orchestrator,
     db: std::sync::Arc<LocalDb>,
@@ -3813,6 +3825,7 @@ fn launch_pin_bump_lanes(
     coords: &JobCoords,
     head: &str,
     target_head: &str,
+    capture: crate::runs::branch::CapturedRevision,
     lanes: Vec<PinBumpLane>,
 ) -> PinBumpLanesTask {
     log::info!(
@@ -3831,6 +3844,7 @@ fn launch_pin_bump_lanes(
         repository_path: coords.repository_path.clone(),
         head: head.to_string(),
         target_head: target_head.to_string(),
+        capture,
     };
     let orch = orch.clone();
     PinBumpLanesTask(cairn_common::task::spawn(async move {
@@ -3873,7 +3887,7 @@ async fn run_pin_bump_lane(
         },
         cairn_common::executor_protocol::CheckSelectorSource::Explicit,
     )?;
-    let contract = resolve_check_contract_at_commit(
+    let mut contract = resolve_check_contract_at_commit(
         orch,
         db.clone(),
         CheckRunTarget {
@@ -3888,6 +3902,18 @@ async fn run_pin_bump_lane(
         &lane.check,
         Some(&placement),
         cairn_fleet::check_declaration::RequestedSelection::Full,
+    )
+    .await?;
+    let cache_scope = format!(
+        "turn-checks:{}:pin-bump:{}:{}",
+        scope.job_id, lane.check, lane.platform
+    );
+    let issue = issue_id_for_job(&db, &scope.job_id).await;
+    contract.project_caches = crate::runs::branch::resolve_automatic_check_project_caches(
+        orch,
+        &scope.capture,
+        &cache_scope,
+        issue.as_deref(),
     )
     .await?;
     let result = execute_check_contract(

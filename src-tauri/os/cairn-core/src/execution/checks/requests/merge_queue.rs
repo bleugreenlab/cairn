@@ -417,6 +417,7 @@ pub async fn submit_merge_queue_batch(
             None,
             false,
             Some(&facts),
+            None,
         )
         .await?;
         if accepted.id != id {
@@ -503,6 +504,13 @@ pub async fn file_merge_queue_exact_base(
             selection: lane.selection,
             paced_origin: false,
         };
+        let capture =
+            super::super::manual::capture_integration_baseline(orch, &db, project_id, base_sha)
+                .await?;
+        let provenance = capture.map(|capture| RequestCacheProvenance {
+            caller: crate::runs::branch::RequestedCacheCaller::IntegrationBaseline,
+            filing_capture: Some(capture),
+        });
         let accepted = accept_row(
             &db,
             &spec,
@@ -512,6 +520,7 @@ pub async fn file_merge_queue_exact_base(
             None,
             false,
             Some(&facts),
+            provenance.as_ref(),
         )
         .await?;
         if accepted.id != id {
@@ -768,13 +777,35 @@ pub(super) async fn drive(orch: &Orchestrator, db: Arc<LocalDb>, id: &str) {
         false,
     )
     .await;
-    let contract = match contract {
+    let mut contract = match contract {
         Ok(contract) => contract,
         Err(error) => {
             settle(orch, &db, &row, failed(error)).await;
             return;
         }
     };
+    if lane.batch_id.starts_with(EXACT_BASE_BATCH_PREFIX) {
+        let dispatch = async {
+            let provenance = db.query_opt_text(
+                "SELECT cache_provenance_json FROM check_requests WHERE id=?1 AND cache_provenance_json IS NOT NULL",
+                (id.to_string(),),
+            ).await.map_err(|error| error.to_string())?;
+            let capture = provenance
+                .map(|json| serde_json::from_str::<RequestCacheProvenance>(&json))
+                .transpose().map_err(|error| error.to_string())?
+                .and_then(|provenance| match provenance.caller {
+                    crate::runs::branch::RequestedCacheCaller::IntegrationBaseline => provenance.filing_capture,
+                    _ => None,
+                });
+            super::super::manual::attach_integration_cache_capture(
+                orch, &db, &mut contract, id, capture,
+            ).await
+        }.await;
+        if let Err(error) = dispatch {
+            settle(orch, &db, &row, failed(error)).await;
+            return;
+        }
+    }
     if let Err(error) =
         crate::execution::checks::manual::record_request_resolution(&db, id, &contract, None).await
     {
@@ -1054,6 +1085,7 @@ mod tests {
                 recovery: false,
                 isolation: MergeQueueIsolation::Batch,
             }),
+            None,
         )
         .await
         .unwrap();

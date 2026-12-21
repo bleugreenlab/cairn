@@ -9137,6 +9137,7 @@ mod capture_provenance_tests {
             unsupported: BTreeMap::new(),
             capture: Some(CheckCapture {
                 authority: "managed".into(),
+                authenticated_authority: None,
                 revision: "managed-branch".into(),
                 head_before: Some("before-preparation".into()),
                 head_after: "judged-original-head".into(),

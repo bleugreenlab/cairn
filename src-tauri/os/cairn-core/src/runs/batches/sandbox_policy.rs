@@ -537,18 +537,21 @@ mod tests {
         std::fs::create_dir_all(&store_repo).unwrap();
         std::fs::write(jj_dir.join("repo"), "../../store/.jj/repo\n").unwrap();
 
-        let mut policy = sandbox::SandboxPolicy {
-            worktree: worktree.clone(),
-            writable_extra: vec![],
-            deny_read: vec![],
-            writable_regex: vec![],
-            worktree_writable: true,
-            socket_resolvable: vec![],
-            control_sockets: Vec::new(),
-            readable_extra: vec![],
-            violation_tag: sandbox::ViolationTag::fresh(),
-            reach: Default::default(),
-            withheld_logins: sandbox::withheld_from_fenced_runs(),
+        let mut policy = {
+            let mut policy =
+                sandbox::SandboxPolicy::for_run(std::path::Path::new("/"), &[], Vec::new());
+            policy.worktree = worktree.clone();
+            policy.writable_extra = vec![];
+            policy.deny_read = vec![];
+            policy.writable_regex = vec![];
+            policy.worktree_writable = true;
+            policy.socket_resolvable = vec![];
+            policy.control_sockets = Vec::new();
+            policy.readable_extra = vec![];
+            policy.violation_tag = sandbox::ViolationTag::fresh();
+            policy.reach = Default::default();
+            policy.withheld_logins = sandbox::withheld_from_fenced_runs();
+            policy
         };
         apply_safe_jj_workspace_refresh_status_carveout(
             &mut policy,
@@ -572,18 +575,21 @@ mod tests {
         std::fs::create_dir_all(&store_repo).unwrap();
         std::fs::write(jj_dir.join("repo"), "../../store/.jj/repo\n").unwrap();
 
-        let mut policy = sandbox::SandboxPolicy {
-            worktree: worktree.clone(),
-            writable_extra: vec![],
-            deny_read: vec![],
-            writable_regex: vec![],
-            worktree_writable: true,
-            socket_resolvable: vec![],
-            control_sockets: Vec::new(),
-            readable_extra: vec![],
-            violation_tag: sandbox::ViolationTag::fresh(),
-            reach: Default::default(),
-            withheld_logins: sandbox::withheld_from_fenced_runs(),
+        let mut policy = {
+            let mut policy =
+                sandbox::SandboxPolicy::for_run(std::path::Path::new("/"), &[], Vec::new());
+            policy.worktree = worktree.clone();
+            policy.writable_extra = vec![];
+            policy.deny_read = vec![];
+            policy.writable_regex = vec![];
+            policy.worktree_writable = true;
+            policy.socket_resolvable = vec![];
+            policy.control_sockets = Vec::new();
+            policy.readable_extra = vec![];
+            policy.violation_tag = sandbox::ViolationTag::fresh();
+            policy.reach = Default::default();
+            policy.withheld_logins = sandbox::withheld_from_fenced_runs();
+            policy
         };
         apply_safe_jj_workspace_refresh_status_carveout(
             &mut policy,

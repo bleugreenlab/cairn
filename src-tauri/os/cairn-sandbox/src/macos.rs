@@ -180,6 +180,7 @@ fn sbpl_profile_with_metal_leaf(
             }
 
             let mut readable: Vec<PathBuf> = policy.readable_paths();
+            readable.extend(policy.readonly_projections.iter().cloned());
             readable.push(PathBuf::from("/dev"));
             let read_allow_rules = join_rules(
                 &subpath_rules(&readable),
@@ -195,6 +196,7 @@ fn sbpl_profile_with_metal_leaf(
             out.push_str("(allow file-read-metadata)\n");
             out.push_str("(allow file-read* (literal \"/\"))\n");
             let mut readable: Vec<PathBuf> = roots.clone();
+            readable.extend(policy.readonly_projections.iter().cloned());
             readable.extend(policy.writable_paths());
             readable.push(PathBuf::from("/dev"));
             out.push_str(&format!(
@@ -234,6 +236,7 @@ fn sbpl_profile_with_metal_leaf(
             }
             out.push_str("(allow file-read-metadata)\n");
             let mut readable: Vec<PathBuf> = carved.clone();
+            readable.extend(policy.readonly_projections.iter().cloned());
             readable.extend(policy.writable_paths());
             // WHY: bun reads its working directory's ancestors, so each directory down to an opened path stays listable by name.
             let ancestors = withheld_ancestors(&readable, listable);
@@ -303,7 +306,7 @@ fn sbpl_profile_with_metal_leaf(
     }
 
     // WHY: Seatbelt applies the last matching rule, so the floor must follow every allow or a grant can reopen it.
-    out.push_str(&floor.sbpl_rules());
+    out.push_str(&floor.sbpl_rules_for_projections(&policy.readonly_projections));
 
     out
 }
@@ -1142,6 +1145,7 @@ fn recover_a_canary_denial(stream: &ViolationStream) -> ViolationRecoveryOutcome
         socket_resolvable: Vec::new(),
         control_sockets: Vec::new(),
         readable_extra: Vec::new(),
+        readonly_projections: Vec::new(),
         violation_tag: crate::ViolationTag::fresh(),
         reach: Default::default(),
         withheld_logins: crate::withheld_from_fenced_runs(),
@@ -1905,6 +1909,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -2236,6 +2241,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -2401,6 +2407,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -2453,6 +2460,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -2497,6 +2505,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -2636,6 +2645,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -3072,6 +3082,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -3633,6 +3644,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),
@@ -3749,6 +3761,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             socket_resolvable: vec![],
             control_sockets: Vec::new(),
             readable_extra: vec![],
+            readonly_projections: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
             withheld_logins: crate::withheld_from_fenced_runs(),

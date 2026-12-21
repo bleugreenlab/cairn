@@ -101,6 +101,7 @@ impl SandboxPolicy {
             writable_extra: rest.to_vec(),
             deny_read: Vec::new(),
             readable_extra: Vec::new(),
+            readonly_projections: Vec::new(),
             writable_regex: Vec::new(),
             worktree_writable: true,
             socket_resolvable: Vec::new(),
