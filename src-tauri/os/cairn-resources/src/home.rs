@@ -200,7 +200,12 @@ async fn home_candidates(
         )
         .await?;
     let mut candidates = Vec::new();
+    let mut turns = Vec::new();
     while let Some(r) = rows.next().await? {
+        turns.push(match (r.opt_text(9)?, r.opt_text(10)?, r.opt_i64(11)?) {
+            (Some(job), Some(session), Some(sequence)) => Some((job, session, sequence)),
+            _ => None,
+        });
         candidates.push(HomeCandidate {
             entry: HomeEntry {
                 at: r.i64(0)?,
@@ -213,9 +218,24 @@ async fn home_candidates(
             },
             event: r
                 .opt_text(7)?
-                .map(|_| HotRow::from_row_at(&r, 9))
+                .map(|_| HotRow::from_row_at(&r, 12))
                 .transpose()?,
         });
+    }
+    drop(rows);
+    let mut numbers: HashMap<String, cairn_db::storage::address_lookup::JobTurnNumbers> =
+        HashMap::new();
+    for (candidate, turn) in candidates.iter_mut().zip(turns) {
+        let Some((job, session, sequence)) = turn else {
+            continue;
+        };
+        if !numbers.contains_key(&job) {
+            let loaded = cairn_db::storage::address_lookup::job_turn_numbers(conn, &job).await?;
+            numbers.insert(job.clone(), loaded);
+        }
+        if let Some(number) = numbers[&job].number(&session, sequence) {
+            candidate.entry.source = format!("{}/turn/{number}", candidate.entry.source);
+        }
     }
     Ok(candidates)
 }
@@ -243,14 +263,15 @@ WITH thread_jobs AS (
  JOIN jobs j ON j.thread_id=t.id AND j.parent_job_id IS NULL AND j.uri_segment='thread'
  WHERE t.project_id=?1
 ), thread_runs AS (
- SELECT r.id run_id,tj.thread_name thread_name FROM thread_jobs tj
+ SELECT r.id run_id,tj.thread_name thread_name,tj.job_id job_id FROM thread_jobs tj
  JOIN runs r ON r.job_id=tj.job_id
 ), home_entries AS (
  SELECT * FROM (
   SELECT pick.at at,pick.id id,'say' kind,'cairn://p/'||?2||'/'||tr.thread_name author,NULL target,
-  'cairn://p/'||?2||'/'||tr.thread_name||'/chat/turn/'||pick.seq source,pick.run_id run_id,pick.event_rowid event_rowid
+  'cairn://p/'||?2||'/'||tr.thread_name||'/chat' source,pick.run_id run_id,pick.event_rowid event_rowid,
+  tr.job_id job_id,pick.session_id session_id,pick.seq seq
   FROM (
-   SELECT e.created_at at,e.id id,e.run_id run_id,tu.sequence seq,e.rowid event_rowid
+   SELECT e.created_at at,e.id id,e.run_id run_id,tu.session_id session_id,tu.sequence seq,e.rowid event_rowid
    FROM thread_runs tr
    CROSS JOIN events e INDEXED BY idx_events_home_prose ON e.run_id=tr.run_id AND e.event_type='assistant'
    JOIN turns tu ON tu.id=e.turn_id
@@ -264,9 +285,10 @@ WITH thread_jobs AS (
  UNION ALL
  SELECT * FROM (
   SELECT pick.at,pick.id,'say','operator',NULL,
-  'cairn://p/'||?2||'/'||tr.thread_name||'/chat/turn/'||pick.seq,pick.run_id,pick.event_rowid
+  'cairn://p/'||?2||'/'||tr.thread_name||'/chat',pick.run_id,pick.event_rowid,
+  tr.job_id,pick.session_id,pick.seq
   FROM (
-   SELECT e.created_at at,e.id id,e.run_id run_id,tu.sequence seq,e.rowid event_rowid
+   SELECT e.created_at at,e.id id,e.run_id run_id,tu.session_id session_id,tu.sequence seq,e.rowid event_rowid
    FROM thread_runs tr
    CROSS JOIN events e INDEXED BY idx_events_home_prose ON e.run_id=tr.run_id AND e.event_type='user'
    JOIN turns tu ON tu.id=e.turn_id AND tu.start_reason IN ('initial','follow_up')
@@ -282,7 +304,7 @@ WITH thread_jobs AS (
  SELECT * FROM (
   SELECT pick.at,pick.id,'message',m.sender_name,
   pick.recipient_thread,
-  CASE WHEN sender.thread_name IS NOT NULL THEN 'cairn://p/'||?2||'/'||sender.thread_name||'/messages' ELSE pick.recipient_thread||'/messages' END,NULL,NULL
+  CASE WHEN sender.thread_name IS NOT NULL THEN 'cairn://p/'||?2||'/'||sender.thread_name||'/messages' ELSE pick.recipient_thread||'/messages' END,NULL,NULL,NULL,NULL,NULL
   FROM (
    SELECT m.created_at at,m.id id,
    (SELECT 'cairn://p/'||?2||'/'||tj.thread_name FROM message_recipients mr
@@ -302,7 +324,7 @@ WITH thread_jobs AS (
  )
  UNION ALL
  SELECT * FROM (
-  SELECT pick.at,pick.id,'message',m.sender_name,'cairn://p/'||?2||'/'||t.name,'cairn://p/'||?2||'/'||t.name||'/messages',NULL,NULL
+  SELECT pick.at,pick.id,'message',m.sender_name,'cairn://p/'||?2||'/'||t.name,'cairn://p/'||?2||'/'||t.name||'/messages',NULL,NULL,NULL,NULL,NULL
   FROM (
    SELECT m.created_at at,m.id id FROM messages m
    JOIN threads t ON t.id=m.channel_id AND t.project_id=?1
@@ -316,7 +338,7 @@ WITH thread_jobs AS (
  )
  UNION ALL
  SELECT * FROM (
-  SELECT pick.at,pick.id,'message',m.sender_name,NULL,'cairn://p/'||?2||'/messages',NULL,NULL
+  SELECT pick.at,pick.id,'message',m.sender_name,NULL,'cairn://p/'||?2||'/messages',NULL,NULL,NULL,NULL,NULL
   FROM (
    SELECT m.created_at at,m.id id FROM messages m INDEXED BY idx_messages_channel
    WHERE m.channel_type='project' AND m.channel_id=?1 AND trim(m.content)!=''
@@ -330,7 +352,7 @@ WITH thread_jobs AS (
  SELECT * FROM home_entries ORDER BY at DESC,id DESC LIMIT ?5
 )
 SELECT pick.at,pick.id,pick.kind,pick.author,pick.target,m.content,pick.source,
-       pick.run_id,pick.event_rowid,{hot_columns}
+       pick.run_id,pick.event_rowid,pick.job_id,pick.session_id,pick.seq,{hot_columns}
 FROM selected_keys pick
 LEFT JOIN events e ON e.rowid=pick.event_rowid
 LEFT JOIN messages m ON pick.event_rowid IS NULL AND m.id=pick.id
@@ -450,7 +472,7 @@ mod tests {
         let payload = query_project_home(&db, "p", "proj", 20, None)
             .await
             .unwrap();
-        assert_eq!(db.read_statement_count() - statements, 1);
+        assert_eq!(db.read_statement_count() - statements, 2);
         assert_eq!(db.read_checkout_count() - checkouts, 1);
 
         assert_eq!(
@@ -520,8 +542,8 @@ mod tests {
                 );
                 assert_eq!(
                     db.read_statement_count() - statements,
-                    1,
-                    "catalogued={catalogued}, candidates={limit}: one candidate-and-body statement",
+                    2,
+                    "catalogued={catalogued}, candidates={limit}: one candidate-and-body statement and one turn numbering for the thread",
                 );
                 assert_eq!(
                     db.read_checkout_count() - checkouts,
@@ -537,7 +559,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(rendered.contains("entry 511"));
-            assert_eq!(db.read_statement_count() - statements, 2);
+            assert_eq!(db.read_statement_count() - statements, 3);
             assert_eq!(db.read_checkout_count() - checkouts, 1);
 
             let statements = db.read_statement_count();
@@ -725,11 +747,46 @@ mod tests {
         );
         assert_eq!(
             db.read_statement_count() - statements,
-            2,
-            "one candidate/body statement and one batched source lookup; no hot row seeks"
+            3,
+            "one candidate/body statement, one turn numbering for the thread and one batched source lookup; no hot row seeks"
         );
         assert_eq!(db.read_checkout_count() - checkouts, 2);
         assert_eq!(db.live_connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn thread_turn_sources_use_the_job_wide_turn_number() {
+        let db = migrated_test_db("home-multi-session-thread").await;
+        db.execute_script(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES ('p','default','Project','proj','/tmp/proj',1,1);
+             INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES ('t','p','general',1,1);
+             INSERT INTO jobs(id,project_id,thread_id,status,uri_segment,created_at,updated_at) VALUES ('j','p','t','idle','thread',1,1);
+             INSERT INTO runs(id,job_id,session_id,status,run_seq,created_at,updated_at)
+               VALUES ('r1','j','s1','exited',1,1,1),('r2','j','s2','exited',2,5,5);
+             INSERT INTO turns(id,session_id,run_id,sequence,start_reason,created_at,updated_at)
+               VALUES ('a1','s1','r1',1,'initial',1,1),('a2','s1','r1',2,'follow_up',2,2),
+                      ('b1','s2','r2',1,'follow_up',5,5);
+             INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at,turn_id)
+               VALUES ('early','r1',1,2,'assistant','{\"content\":\"first session\"}',2,'a2'),
+                      ('late','r2',1,5,'assistant','{\"content\":\"second session\"}',5,'b1');",
+        )
+        .await
+        .unwrap();
+        let page = query_project_home(&db, "p", "proj", 20, None)
+            .await
+            .unwrap();
+        let sources: Vec<(&str, &str)> = page
+            .entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.source.as_str()))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                ("late", "cairn://p/proj/general/chat/turn/3"),
+                ("early", "cairn://p/proj/general/chat/turn/2"),
+            ]
+        );
     }
 
     struct HomeQuarantine(std::path::PathBuf);

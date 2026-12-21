@@ -16,8 +16,9 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use super::common::{job_status_icon, read_resource};
 use super::transcript::DigestCoordinate;
 use super::transcript::{
-    format_transcript_digest_with, group_turn_blocks, load_job_events_ordered, prefix_rows_before,
-    source_rows_through_end, DigestMeta, EventItemBoundary, EventRow, TurnBlock,
+    format_transcript_digest_with, group_turn_blocks, load_job_events_ordered, number_turn_blocks,
+    prefix_rows_before, source_rows_through_end, DigestMeta, EventItemBoundary, EventRow,
+    TurnBlock,
 };
 use cairn_core::transcripts::history::{load_job_history_reporting, HistoryMode};
 use cairn_db::storage::message_replacements::HistoryReplacement;
@@ -110,23 +111,27 @@ pub(crate) async fn compose_thread_seed_with_policy(
     }
 
     let job = job_id.to_owned();
-    let (coordinates, source_session_id, thread_id) = read_resource(db, move |conn| {
-        Box::pin(async move {
-            let job_id = job.as_str();
-            let coordinates = node_coordinates(conn, job_id).await.ok_or_else(|| {
-                "Cannot compose a thread seed: the node has no addressable coordinates.".to_string()
-            })?;
-            let source_session_id = current_session_id(conn, job_id).await.ok_or_else(|| {
-                "Cannot compose a thread seed: the job has no current session.".to_string()
-            })?;
-            Ok((
-                coordinates,
-                source_session_id,
-                job_thread_id(conn, job_id).await,
-            ))
+    let (coordinates, source_session_id, thread_id, turn_numbers) =
+        read_resource(db, move |conn| {
+            Box::pin(async move {
+                let job_id = job.as_str();
+                let coordinates = node_coordinates(conn, job_id).await.ok_or_else(|| {
+                    "Cannot compose a thread seed: the node has no addressable coordinates."
+                        .to_string()
+                })?;
+                let source_session_id =
+                    current_session_id(conn, job_id).await.ok_or_else(|| {
+                        "Cannot compose a thread seed: the job has no current session.".to_string()
+                    })?;
+                Ok((
+                    coordinates,
+                    source_session_id,
+                    job_thread_id(conn, job_id).await,
+                    job_turn_numbers(conn, job_id).await,
+                ))
+            })
         })
-    })
-    .await?;
+        .await?;
     let children = load_children(db, thread_id.as_deref(), observer)
         .await
         .map_err(|error| format!("Failed to resolve this thread's children: {error}"))?;
@@ -146,7 +151,8 @@ pub(crate) async fn compose_thread_seed_with_policy(
     );
     let chat_uri = format!("{}/chat", coordinates.base_uri);
 
-    let blocks = group_turn_blocks(&events);
+    let mut blocks = group_turn_blocks(&events);
+    number_turn_blocks(&mut blocks, &turn_numbers);
     let audit_ids = audit_order_if_needed(db, job_id, &replacements).await?;
     let reuse = CacheReuse {
         ids: &ids,
@@ -531,7 +537,7 @@ pub(crate) async fn compose_replacement_thread_seed(
         cut_at,
     } = load_replacement_prefix(db, job_id, cut).await?;
     let active_blocks = group_turn_blocks(&active);
-    let prefix_blocks = group_turn_blocks(&prefix);
+    let mut prefix_blocks = group_turn_blocks(&prefix);
     let complete_blocks =
         prefix_blocks.len() - usize::from(cut_inside_last && !prefix_blocks.is_empty());
     let audit_ids = audit_order_if_needed(db, job_id, &replacements).await?;
@@ -544,16 +550,21 @@ pub(crate) async fn compose_replacement_thread_seed(
     let eras = reusable_eras(db, job_id, &reuse, complete_blocks).await?;
 
     let job = job_id.to_owned();
-    let (coordinates, thread_id) = read_resource(db, move |conn| {
+    let (coordinates, thread_id, turn_numbers) = read_resource(db, move |conn| {
         Box::pin(async move {
             let coordinates = node_coordinates(conn, &job).await.ok_or_else(|| {
                 "Cannot compose a replacement seed: the node has no addressable coordinates."
                     .to_string()
             })?;
-            Ok((coordinates, job_thread_id(conn, &job).await))
+            Ok((
+                coordinates,
+                job_thread_id(conn, &job).await,
+                job_turn_numbers(conn, &job).await,
+            ))
         })
     })
     .await?;
+    number_turn_blocks(&mut prefix_blocks, &turn_numbers);
     let mut children = load_children(db, thread_id.as_deref(), observer)
         .await
         .map_err(|error| format!("Failed to resolve this thread's children: {error}"))?;
@@ -595,7 +606,7 @@ pub(crate) async fn compose_replacement_node_seed(
     let ReplacementPrefix { prefix, cut_at, .. } =
         load_replacement_prefix(db, &job.id, cut).await?;
     let job_id = job.id.clone();
-    let (coordinates, artifacts) = read_resource(db, move |conn| {
+    let (coordinates, artifacts, turn_numbers) = read_resource(db, move |conn| {
         Box::pin(async move {
             let coordinates = node_coordinates(conn, &job_id).await.ok_or_else(|| {
                 "Cannot compose a replacement seed: the node has no addressable coordinates."
@@ -604,7 +615,11 @@ pub(crate) async fn compose_replacement_node_seed(
             let artifacts = artifact_names(conn, &job_id, Some(cut_at))
                 .await
                 .map_err(|error| format!("Failed to list this node's artifacts: {error}"))?;
-            Ok((coordinates, artifacts))
+            Ok((
+                coordinates,
+                artifacts,
+                job_turn_numbers(conn, &job_id).await,
+            ))
         })
     })
     .await?;
@@ -616,7 +631,8 @@ pub(crate) async fn compose_replacement_node_seed(
     };
     let home = coordinates.base_uri.clone();
     let documents = render_working_documents(Some(&coordinates), &home, &artifacts);
-    let blocks = group_turn_blocks(&prefix);
+    let mut blocks = group_turn_blocks(&prefix);
+    number_turn_blocks(&mut blocks, &turn_numbers);
     let body = if conversation_is_empty(&prefix) {
         format!("{documents}{REPLACEMENT_EMPTY_PREFIX_NOTICE}")
     } else {
@@ -1073,11 +1089,9 @@ fn render_gap_markers(selected: &[usize], total: usize, chat_uri: &str) -> Strin
 }
 
 fn omitted_range_marker(start: usize, end: usize, chat_uri: &str) -> String {
-    format!(
-        "_Turns {}–{end} omitted → `{chat_uri}?offset={start}&limit={}`._\n\n",
-        start + 1,
-        end - start
-    )
+    let count = end - start;
+    let noun = if count == 1 { "turn" } else { "turns" };
+    format!("_{count} {noun} omitted → `{chat_uri}?offset={start}&limit={count}`._\n\n")
 }
 
 fn recent_section_tokens(
@@ -1109,9 +1123,8 @@ fn render_blocks(
     let labels: std::collections::HashMap<String, i32> = selected
         .iter()
         .filter_map(|index| {
-            blocks[*index]
-                .turn_id
-                .map(|turn_id| (turn_id.to_string(), *index as i32 + 1))
+            let block = &blocks[*index];
+            Some((block.turn_id?.to_string(), block.number?))
         })
         .collect();
     format_transcript_digest_with(
@@ -1453,10 +1466,7 @@ fn cut_newest_turn(
 ) -> String {
     let mut head = String::from("## Recent\n\n");
     head.push_str(&render_gap_markers(&[index], blocks.len(), chat_uri));
-    let marker = format!(
-        "\n_Turn {} continues → `{chat_uri}?offset={index}&limit=1`._\n\n",
-        index + 1
-    );
+    let marker = format!("\n_This turn continues → `{chat_uri}?offset={index}&limit=1`._\n\n");
     let rendered = render_blocks(blocks, &[index], chat_uri, meta);
 
     // WHY: a cut prefix does not tokenize as the same text does mid-document,
@@ -2352,6 +2362,15 @@ impl NodeCoordinates {
             },
         }
     }
+}
+
+async fn job_turn_numbers(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+) -> std::collections::HashMap<String, i32> {
+    cairn_db::storage::address_lookup::job_turn_number_map(conn, job_id)
+        .await
+        .unwrap_or_default()
 }
 
 async fn node_coordinates(
@@ -3284,13 +3303,17 @@ pub(crate) async fn compose_node_seed(
     }
 
     let job_id = job.id.clone();
-    let (coordinates, artifacts) = read_resource(db, move |conn| {
+    let (coordinates, artifacts, turn_numbers) = read_resource(db, move |conn| {
         Box::pin(async move {
             let coordinates = node_coordinates(conn, &job_id).await;
             let artifacts = artifact_names(conn, &job_id, None)
                 .await
                 .map_err(|error| format!("Failed to list this node's artifacts: {error}"))?;
-            Ok((coordinates, artifacts))
+            Ok((
+                coordinates,
+                artifacts,
+                job_turn_numbers(conn, &job_id).await,
+            ))
         })
     })
     .await?;
@@ -3321,7 +3344,8 @@ pub(crate) async fn compose_node_seed(
     };
     let chat_uri = format!("{home}/chat");
     let documents = render_working_documents(coordinates.as_ref(), &home, &artifacts);
-    let blocks = group_turn_blocks(&events);
+    let mut blocks = group_turn_blocks(&events);
+    number_turn_blocks(&mut blocks, &turn_numbers);
     Ok(Some(compose_node_body(
         budget_tokens,
         &documents,
@@ -3589,6 +3613,7 @@ mod tests {
             .iter()
             .map(|row| TurnBlock {
                 turn_id: None,
+                number: None,
                 events: vec![row],
             })
             .collect();

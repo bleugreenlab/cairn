@@ -1273,7 +1273,14 @@ fn format_transcript_digest(
 
 pub(super) struct TurnBlock<'a> {
     pub turn_id: Option<&'a str>,
+    pub number: Option<i32>,
     pub events: Vec<&'a EventRow>,
+}
+
+pub(super) fn number_turn_blocks(blocks: &mut [TurnBlock<'_>], numbers: &HashMap<String, i32>) {
+    for block in blocks {
+        block.number = block.turn_id.and_then(|id| numbers.get(id).copied());
+    }
 }
 
 pub(super) fn group_turn_blocks(events: &[EventRow]) -> Vec<TurnBlock<'_>> {
@@ -1284,11 +1291,13 @@ pub(super) fn group_turn_blocks(events: &[EventRow]) -> Vec<TurnBlock<'_>> {
         match blocks.last_mut() {
             Some(block) if outside_a_turn && block.turn_id.is_some() => blocks.push(TurnBlock {
                 turn_id: None,
+                number: None,
                 events: vec![event],
             }),
             Some(block) if key.is_none() || block.turn_id == key => block.events.push(event),
             _ => blocks.push(TurnBlock {
                 turn_id: key,
+                number: None,
                 events: vec![event],
             }),
         }
@@ -1732,51 +1741,29 @@ fn content_of(data: &serde_json::Value) -> &str {
 
 pub(super) enum ChatTurnTarget {
     NoSession,
-    Ambiguous,
     Missing,
     Turn(String),
 }
 
-const TASK_RUN_SESSIONS: &str =
-    "SELECT DISTINCT session_id FROM runs WHERE job_id = ?1 AND session_id IS NOT NULL LIMIT 2";
-
 pub(super) async fn chat_turn_target(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
-    turn_seq: i32,
-    task: bool,
+    turn_number: i32,
 ) -> Result<ChatTurnTarget, String> {
-    if turn_seq < 1 {
+    if turn_number < 1 {
         return Ok(ChatTurnTarget::Missing);
     }
-    let session = if task {
-        let mut sessions = conn
-            .query(TASK_RUN_SESSIONS, (job_id,))
-            .await
-            .map_err(|e| e.to_string())?;
-        let first = match sessions.next().await.map_err(|e| e.to_string())? {
-            Some(row) => row.opt_text(0).map_err(|e| e.to_string())?,
-            None => None,
-        };
-        if first.is_some() && sessions.next().await.map_err(|e| e.to_string())?.is_some() {
-            return Ok(ChatTurnTarget::Ambiguous);
-        }
-        first
-    } else {
-        cairn_db::storage::address_lookup::RUN_BY_SEQ
-            .fetch_one(conn, (job_id, 1i64))
-            .await
-            .map_err(|e| e.to_string())?
-            .map(|row| row.opt_text(1))
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .flatten()
-    };
-    let Some(session) = session else {
+    let numbers = cairn_db::storage::address_lookup::job_turn_numbers(conn, job_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if numbers == Default::default() {
         return Ok(ChatTurnTarget::NoSession);
+    }
+    let Some((session, sequence)) = numbers.locate(i64::from(turn_number)) else {
+        return Ok(ChatTurnTarget::Missing);
     };
     let turn = cairn_db::storage::address_lookup::TURN_BY_SEQUENCE
-        .fetch_one(conn, (session.as_str(), i64::from(turn_seq)))
+        .fetch_one(conn, (session, sequence))
         .await
         .map_err(|e| e.to_string())?;
     Ok(match turn {
@@ -1790,18 +1777,14 @@ pub(crate) async fn navigation_passage_event_id(
     job_id: &str,
     turn: Option<i32>,
     event: Option<(i32, i32)>,
-    task: bool,
 ) -> Result<Option<String>, String> {
     let job_id = job_id.to_string();
     super::common::read_resource(db, move |conn| {
         let job_id = job_id.clone();
         Box::pin(async move {
             let mut rows = if let Some(turn) = turn {
-                let target = chat_turn_target(conn, &job_id, turn, task).await?;
-                let turn_id = match target {
-                    ChatTurnTarget::Turn(id) => id,
-                    ChatTurnTarget::Ambiguous => return Err("Task turn URI spans multiple sessions".into()),
-                    _ => return Ok(None),
+                let ChatTurnTarget::Turn(turn_id) = chat_turn_target(conn, &job_id, turn).await? else {
+                    return Ok(None);
                 };
                 conn.query("SELECT id FROM events WHERE turn_id = ?1 ORDER BY sequence ASC, id ASC LIMIT 1",
                     (turn_id,)).await.map_err(|e| e.to_string())?
@@ -2315,7 +2298,10 @@ mod tests {
                 cairn_db::storage::address_lookup::RUN_BY_SEQ.sql,
                 vec!["job".into(), 255i64.into()],
             ),
-            (TASK_RUN_SESSIONS, vec!["job".into()]),
+            (
+                cairn_db::storage::address_lookup::JOB_SESSION_SPANS,
+                vec!["job".into()],
+            ),
         ] {
             let plan = cairn_core_base::storage::query_plan(&db, sql, binds).await;
             assert!(
@@ -2327,56 +2313,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_turn_target_preserves_session_semantics_and_tracks_every_statement() {
+    async fn chat_turn_target_numbers_turns_across_sessions_and_tracks_every_statement() {
         use cairn_core_base::storage::history_pack::testing::seed_fixture_execution;
         let db = cairn_core_base::storage::migrated_test_db("chat-turn-target-tracked").await;
         seed_fixture_execution(&db, "chat-turn-target-tracked").await;
 
-        async fn check(
-            db: &LocalDb,
-            job: &str,
-            ordinal: i32,
-            task: bool,
-            expected: &str,
-            queries: usize,
-        ) {
+        async fn check(db: &LocalDb, job: &str, number: i32, expected: &str, queries: usize) {
             let statements = db.statement_count();
             let checkouts = db.read_checkout_count();
             let job = job.to_owned();
             let target = super::super::common::read_resource(db, move |conn| {
-                Box::pin(async move { chat_turn_target(conn, &job, ordinal, task).await })
+                Box::pin(async move { chat_turn_target(conn, &job, number).await })
             })
             .await
             .unwrap();
             let actual = match target {
                 ChatTurnTarget::NoSession => "no-session".to_string(),
-                ChatTurnTarget::Ambiguous => "ambiguous".to_string(),
                 ChatTurnTarget::Missing => "missing".to_string(),
                 ChatTurnTarget::Turn(id) => id,
             };
-            assert_eq!(actual, expected);
-            assert_eq!(db.statement_count() - statements, queries);
+            assert_eq!(actual, expected, "turn {number}");
+            assert_eq!(db.statement_count() - statements, queries, "turn {number}");
             assert_eq!(db.read_checkout_count() - checkouts, 1);
         }
 
-        check(&db, "job-1", 0, true, "missing", 0).await;
-        check(&db, "absent-job", 1, true, "no-session", 1).await;
-        check(&db, "job-1", 1, true, "ambiguous", 1).await;
-        check(&db, "job-1", 1, false, "turn-1", 2).await;
-        check(&db, "job-1", 2, false, "missing", 2).await;
+        check(&db, "job-1", 0, "missing", 0).await;
+        check(&db, "absent-job", 1, "no-session", 1).await;
+        check(&db, "job-1", 1, "turn-1", 2).await;
+        check(&db, "job-1", 2, "turn-2", 2).await;
+        check(&db, "job-1", 3, "missing", 1).await;
 
         db.execute("UPDATE runs SET session_id='sess-1' WHERE id='run-2'", ())
             .await
             .unwrap();
-        check(&db, "job-1", 1, true, "turn-1", 2).await;
-        db.execute("UPDATE runs SET session_id=NULL WHERE id='run-2'", ())
-            .await
-            .unwrap();
-        check(&db, "job-1", 1, true, "turn-1", 2).await;
+        check(&db, "job-1", 1, "turn-1", 2).await;
+        check(&db, "job-1", 2, "missing", 1).await;
         db.execute("UPDATE runs SET session_id=NULL WHERE id='run-1'", ())
             .await
             .unwrap();
-        check(&db, "job-1", 1, true, "no-session", 1).await;
+        check(&db, "job-1", 1, "turn-1", 2).await;
+        db.execute("UPDATE runs SET session_id=NULL WHERE id='run-2'", ())
+            .await
+            .unwrap();
+        check(&db, "job-1", 1, "no-session", 1).await;
 
         let plan = cairn_core_base::storage::query_plan(
             &db,

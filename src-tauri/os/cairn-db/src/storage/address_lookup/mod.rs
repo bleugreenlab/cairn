@@ -1,5 +1,6 @@
 mod kinds;
 mod steps;
+mod turn_numbers;
 
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,9 @@ use super::DbResult;
 
 pub use kinds::lookup;
 pub use steps::*;
+pub use turn_numbers::{
+    job_turn_number_map, job_turn_numbers, JobTurnNumbers, JOB_SESSION_SPANS, JOB_TURNS,
+};
 
 pub const EDGE_STEPS: &[&KeyStep] = &[
     &ARTIFACT_LATEST_FOR_JOB,

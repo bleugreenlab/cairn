@@ -55,7 +55,7 @@ pub fn lookup(kind: K) -> Lookup {
         K::IssueComment => rec!(PROJECT_BY_KEY, ISSUE_BY_NUMBER, COMMENT_BY_SEQ),
         K::Node => rec!(PROJECT_BY_KEY, ISSUE_BY_NUMBER, EXECUTION_BY_SEQ, NODE_JOB_BY_SEGMENT),
         K::Task => task_then!(),
-        K::NodeChatTurn => node_then!(RUN_BY_SEQ, TURN_BY_SEQUENCE),
+        K::NodeChatTurn => node_then!(TURN_BY_SEQUENCE),
         K::NodeChatEvent => node_then!(RUN_BY_SEQ, EVENT_BY_RUN_SEQUENCE),
         K::TaskChatTurn => task_then!(TURN_BY_SEQUENCE),
         K::TaskChatEvent => task_then!(RUN_BY_SEQ, EVENT_BY_RUN_SEQUENCE),

@@ -867,8 +867,8 @@ one row per stored version. Transcript hits are merged:
 - Within a group they split on **turn distance**: turns close together are one
   stretch, and a wide gap starts a new one. Two discussions in the same node stay
   two places.
-- A turn is numbered only in its job's first session, and a thread rotates
-  sessions, so most thread chat is unnumbered. Unnumbered hits of one
+- Search numbers a turn only in its job's first session, and a thread rotates
+  sessions, so most thread chat hits are unnumbered. Unnumbered hits of one
   conversation split on **time** instead: hits more than ten minutes apart start
   a new stretch. Several stretches of one thread can appear, each with its own
   date; without the split, months of a thread ranked as one place holding
@@ -1236,11 +1236,11 @@ guessed:
   segment: `.../{node}/task/{task}/chat/turn/{n}`.
 - A thread's work has no issue and no execution; it is addressed by the thread's
   name at the zero node coordinate: `cairn://p/CAIRN/general/chat/turn/3`.
-- A turn is only appended when it resolves. `chat/turn/{n}` is keyed to the job's
-  FIRST session, so a hit in a rotated successor session degrades to the
-  conversation URI rather than linking at a turn that would not open. This is the
-  same rule the transcript digest follows when it omits drill-down links for
-  rotated sessions.
+- A turn is appended only for a hit in the job's first session, where the
+  stored sequence equals the job-wide turn number. Turn addresses continue
+  across later sessions (`chat/turn/N` in `uri-scheme.md`), but search computes
+  turn numbers only for the first session, at index and read time alike, so a
+  hit in a later session links the conversation URI.
 
 Those coordinates are resolved in bulk rather than per row. A page of hits costs
 a fixed number of queries — one per kind of referent (project keys, issue
@@ -1317,8 +1317,7 @@ before Tantivy's result limit, then enriches hits against the database.
 `resolve_navigation_passage({uri, projectId?})` resolves supported canonical
 node/task/thread `chat/turn/N` and `chat/run/event` addresses to an event ID
 without loading event bodies. Turn selection is shared with resource reads:
-node turns refer to the primary run session; a task spanning multiple sessions
-has an ambiguous turn address and is refused. Run/event addresses retain their
+node and task turn numbers are job-wide across sessions. Run/event addresses retain their
 exact run ordinal and stored event sequence. Missing coordinates return null;
 unsupported addresses and ambiguous project keys return an explanation.
 Supplying `projectId` disambiguates matching project keys.

@@ -112,7 +112,7 @@ pub async fn resolve_navigation_passage(
     let Some(job) = job else {
         return Ok(None);
     };
-    crate::navigation_passage_event_id(db, &job, turn, event, task.is_some())
+    crate::navigation_passage_event_id(db, &job, turn, event)
         .await
         .map(|id| id.map(|event_id| NavigationPassage { event_id }))
 }
@@ -206,14 +206,33 @@ mod tests {
         .await
         .unwrap()
         .is_none());
+        assert_eq!(
+            resolve_navigation_passage(&dbs, "cairn://p/alpha/914/1/builder/chat/turn/2", None)
+                .await
+                .unwrap()
+                .unwrap()
+                .event_id,
+            "event-second-session"
+        );
         dbs.local.execute_script(
             "INSERT INTO runs(id, job_id, issue_id, project_id, session_id, created_at, updated_at)
-             VALUES ('rt2', 'task', 'old', 'p', 'st2', 2, 2);"
+             VALUES ('rt2', 'task', 'old', 'p', 'st2', 2, 2);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+             VALUES ('tt2', 'st2', 'rt2', 'task', 1, 'complete', 'initial', 2, 2);
+             INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at, turn_id)
+             VALUES ('event-task-resumed', 'rt2', 'st2', 1, 2, 'assistant', '{}', 2, 'tt2');"
         ).await.unwrap();
-        assert!(resolve_navigation_passage(&dbs, task_turn, None)
-            .await
-            .unwrap_err()
-            .contains("multiple sessions"));
+        for (number, event) in [(1, "event-task"), (2, "event-task-resumed")] {
+            let uri = format!("cairn://p/alpha/914/1/builder/task/survey/chat/turn/{number}");
+            assert_eq!(
+                resolve_navigation_passage(&dbs, &uri, None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .event_id,
+                event
+            );
+        }
         assert_eq!(
             resolve_navigation_passage(
                 &dbs,
