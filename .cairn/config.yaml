@@ -538,6 +538,10 @@ checks:
     - src-tauri/os/cairn-db/src/storage/migrations.rs
     - src-tauri/os/cairn-db/src/storage/migration_files.rs
     - src-tauri/os/cairn-db/src/storage/retention.rs
+    - src-tauri/os/cairn-core/src/previews/seed.rs
+    - src-tauri/os/cairn-core/src/search/catalog.rs
+    - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
+    - docs/search.md
     - scripts/check-migrations.ts
     - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
@@ -1958,6 +1962,11 @@ extraInputs:
   - src-tauri/os/cairn-db/src/storage/migration_files.rs
   - src-tauri/os/cairn-db/src/storage/migrations.rs
   - src-tauri/os/cairn-db/src/storage/retention.rs
+  - src-tauri/os/cairn-core/src/previews/seed.rs
+  - src-tauri/os/cairn-core/src/search/catalog.rs
+  - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
+  - docs/search.md
+  - src-tauri/turso_migrations/**
   - src-tauri/os/cairn-uri-wasm/Cargo.toml
   - src-tauri/.config/nextest.toml
   ts:cairn:
