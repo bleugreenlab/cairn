@@ -948,6 +948,27 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "execution",
         Singleton("the listener certificate"),
     ),
+    dir(
+        "external-gui-tls",
+        "cairn-transport listener_identity::ensure_gui_identity, one identity per \
+         CAIRN_EXTERNAL_GUI_TLS_GENERATION",
+        "identity",
+        Singleton(
+            "the remote GUI listener's TLS private key and certificate: machine-bound secret \
+             material, never copied into an export, backup, preview seed or migration bundle; \
+             a lost identity is regenerated and enrolled clients re-pin through enrollment",
+        ),
+    ),
+    dir(
+        "external-gui",
+        "the remote GUI bundle publisher; cairn-transport external_gui serves its \
+         bundle-manifest.json",
+        "ui",
+        Replaced {
+            enforcer: "each published remote GUI bundle replaces its manifest; machine-local \
+                       and regenerable, never exported, backed up, seeded or migrated",
+        },
+    ),
     file(
         "executor_id",
         "cairn-exec",

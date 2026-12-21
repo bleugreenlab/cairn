@@ -399,6 +399,7 @@ mod tests {
             "src-tauri/src/commands/storage_settings.rs",
             "src-tauri/os/cairn-cmd/src/invoke_client.rs",
             "src-tauri/src/commands/served_api.rs",
+            "src-tauri/src/commands/remote_clients.rs",
             "src-tauri/src/commands/workspace_export.rs",
             "src-tauri/cairn-transport/src/routes/dev_instances.rs",
             "src-tauri/cairn-orch/tests/transport.rs",
