@@ -1,6 +1,3 @@
-//! Telegram provider using Bot API long polling. Runtime admission and routing
-//! remain with the caller; this module only owns transport and update mapping.
-
 use super::{
     ChannelCapabilities, ChannelHealth, ChannelProvider, InboundEvent, OutboundAsk,
     OutboundMessage, ResolvedQuestionMessage, SentIds,
@@ -114,9 +111,6 @@ pub struct TelegramProvider {
     last_error: Mutex<Option<String>>,
 }
 
-/// teloxide's own client settings, on the process's shared TLS config.
-/// `Bot::new` would build a fresh reqwest client, and with it reload the
-/// platform root store, inside whichever task constructs the provider.
 fn telegram_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
@@ -149,7 +143,6 @@ impl TelegramProvider {
         })
     }
 
-    /// Starts long polling. Aborting the returned task stops the provider.
     pub fn start(self: &Arc<Self>) -> tokio::task::JoinHandle<Result<(), String>> {
         let provider = Arc::clone(self);
         cairn_common::task::spawn(async move { provider.run().await })
@@ -305,9 +298,6 @@ impl ChannelProvider for TelegramProvider {
             native_reply: true,
         }
     }
-    /// The header shares Telegram's budget and Markdown changes the visible
-    /// length, so the overflow is measured through the same renderer `send`
-    /// uses.
     fn notify_overflow(&self, context_header: &str, body: &str) -> usize {
         notify_overflow(context_header, body)
     }
@@ -340,7 +330,6 @@ impl ChannelProvider for TelegramProvider {
                     },
                 )
                 .reply_markup(rendered.keyboard.clone());
-            // A deleted original still sends, as a plain message.
             let request = match reply_to {
                 Some(id) => {
                     request.reply_parameters(ReplyParameters::new(id).allow_sending_without_reply())
@@ -685,8 +674,6 @@ where
     }
 }
 
-/// Telegram's per-message limit, counted in rendered (visible) characters.
-/// Telegram's message limit, in characters.
 pub const TELEGRAM_TEXT_LIMIT: usize = 4096;
 
 fn compose_text(header: &str, body: String) -> String {
@@ -697,8 +684,6 @@ fn compose_text(header: &str, body: String) -> String {
     }
 }
 
-/// Visible characters past the limit once the header and body are rendered
-/// together -- exactly what [`render_ask`] would drop.
 fn notify_overflow(header: &str, body: &str) -> usize {
     render_telegram_text(&compose_text(header, body.to_string()), usize::MAX)
         .plain
@@ -833,8 +818,6 @@ fn parse_chat(value: &str) -> Result<ChatId, String> {
         .map(ChatId)
         .map_err(|_| format!("invalid Telegram chat id: {value}"))
 }
-/// A group, supergroup or channel by its title; a private chat by the other
-/// party's name. Never the username, which is an address rather than a name.
 fn chat_title(info: &ChatFullInfo) -> Option<String> {
     if info.is_private() {
         let name = [info.first_name(), info.last_name()]
@@ -877,9 +860,6 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// The overflow admission relies on must be exactly what the renderer drops:
-    /// the header and its separator spend the shared budget, and Markdown is
-    /// counted as it renders, not as it is typed.
     #[test]
     fn notify_overflow_is_what_the_renderer_cuts() {
         let header = "[Cairn · cairn/general]";
@@ -903,9 +883,12 @@ mod tests {
             "the renderer drops exactly the reported overflow"
         );
 
-        // Emphasis markers are not visible, so they spend nothing.
         let emphasized = format!("**{}**", "y".repeat(TELEGRAM_TEXT_LIMIT - spent));
-        assert_eq!(notify_overflow(header, &emphasized), 0);
+        assert_eq!(
+            notify_overflow(header, &emphasized),
+            0,
+            "emphasis markers are not visible, so they spend nothing"
+        );
         assert_eq!(notify_overflow("", &"z".repeat(TELEGRAM_TEXT_LIMIT)), 0);
     }
 
@@ -1068,8 +1051,6 @@ mod tests {
         }
     }
 
-    /// A reply names its original in `reply_parameters`, allowed to send
-    /// without it; a reply into another chat is refused before any request.
     #[tokio::test]
     async fn a_reply_sends_reply_parameters_for_its_original() {
         let sent = r#"{"ok":true,"result":{"message_id":16,"date":1,"chat":{"id":42,"type":"private"},"text":"hi"}}"#;
@@ -1096,8 +1077,6 @@ mod tests {
         assert!(provider.send(&message("7:15")).await.is_err());
     }
 
-    /// A group is named by its title and a private chat by the other party's
-    /// name, never by a username; any other chat is refused before a request.
     #[tokio::test]
     async fn a_chat_title_is_its_title_or_the_other_partys_name() {
         const GIFTS: &str = r#""accepted_gift_types":{"unlimited_gifts":false,"limited_gifts":false,"unique_gifts":false,"premium_subscription":false}"#;
@@ -1374,14 +1353,13 @@ mod tests {
             commands.len(),
             super::super::commands::CHANNEL_COMMANDS.len()
         );
-        // The menu a phone shows is republished from the registry on every
-        // start, so retired commands leave it at the next provider start.
         assert_eq!(
             commands
                 .iter()
                 .map(|command| command.command.as_str())
                 .collect::<Vec<_>>(),
-            ["help"]
+            ["help"],
+            "the menu is republished from the registry on every start, so a retired command leaves it at the next start"
         );
         for (telegram, canonical) in commands
             .iter()

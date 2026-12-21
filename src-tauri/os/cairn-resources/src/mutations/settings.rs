@@ -5,7 +5,6 @@ use cairn_common::contract::mutation_spec;
 use cairn_core::config::build_services::BuildServiceConfig;
 use cairn_core::config::keybinds::KeySequence;
 use cairn_core::config::settings;
-use cairn_core::credentials::{ApiProvider, ProviderAuth};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::served_api;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -95,8 +94,8 @@ pub(crate) fn direct_document_section(section: cairn_uri::SettingsSection) -> bo
 const CONTROL_KEYS: &[&str] = &["expectedRevision"];
 
 pub(crate) const SECTION_KEYS: &[&str] = &[
-    "gitIdentities",
     "accounts",
+    "gitIdentities",
     "keybinds",
     "buildServices",
     "inference",
@@ -106,8 +105,10 @@ pub(crate) const SECTION_KEYS: &[&str] = &[
 
 pub(super) fn whole_document_draft_section(key: &str) -> Option<cairn_uri::SettingsSection> {
     cairn_uri::SettingsSection::parse(key).filter(|section| {
-        *section == cairn_uri::SettingsSection::Storage
-            || cairn_common::requests::document_settings_draft(*section)
+        matches!(
+            section,
+            cairn_uri::SettingsSection::Storage | cairn_uri::SettingsSection::Accounts
+        ) || cairn_common::requests::document_settings_draft(*section)
     })
 }
 
@@ -296,32 +297,6 @@ fn string_array(value: &Value, key: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn parse_provider(value: &str) -> Result<ApiProvider, String> {
-    serde_json::from_value(Value::String(value.to_string())).map_err(|_| {
-        format!(
-            "unknown provider '{value}'; expected anthropic|openai|google|openrouter|opencode|ollama|github"
-        )
-    })
-}
-
-fn parse_auth(auth_type: &str, auth_value: Option<String>) -> Result<ProviderAuth, String> {
-    match auth_type {
-        "api_key" => Ok(ProviderAuth::ApiKey {
-            value: auth_value.ok_or("authValue is required for authType=api_key")?,
-        }),
-        "oauth_token" => Ok(ProviderAuth::OAuthToken {
-            value: auth_value.ok_or("authValue is required for authType=oauth_token")?,
-        }),
-        "base_url" => ProviderAuth::base_url(
-            &auth_value.ok_or("authValue is required for authType=base_url")?,
-        ),
-        "claude_profile" => Ok(ProviderAuth::ClaudeProfile { oauth: None }),
-        other => Err(format!(
-            "unknown authType '{other}'; expected api_key|oauth_token|base_url|claude_profile (OAuth browser add stays UI-only)"
-        )),
-    }
-}
-
 fn parse_inference(section: &Value) -> Result<cairn_config::inference::InferenceSettings, String> {
     if section.get("bginf").is_some() {
         return Err(
@@ -478,42 +453,6 @@ fn write_settings_sections(
                 count += 1;
             }
             summary.push(format!("git identities ({count} op(s))"));
-        }
-
-        if let Some(section) = obj.get("accounts") {
-            let mut count = 0;
-            for item in array(section, "add")? {
-                let provider = parse_provider(&require_str(item, "provider")?)?;
-                let label = require_str(item, "label")?;
-                let auth_type = require_str(item, "authType")?;
-                let auth = parse_auth(&auth_type, opt_str(item, "authValue"))?;
-                if !dry_run {
-                    orch.add_account(provider, label, auth, None)?;
-                }
-                count += 1;
-            }
-            for item in array(section, "update")? {
-                let id = require_str(item, "id")?;
-                if !dry_run {
-                    orch.update_account(&id, opt_str(item, "label"))?;
-                }
-                count += 1;
-            }
-            for id in string_array(section, "remove")? {
-                if !dry_run {
-                    orch.remove_account(&id)?;
-                }
-                count += 1;
-            }
-            if let Some(order) = section.get("order").filter(|v| !v.is_null()) {
-                let provider = parse_provider(&require_str(order, "provider")?)?;
-                let ids = string_array(order, "ids")?;
-                if !dry_run {
-                    orch.reorder_accounts(provider, &ids)?;
-                }
-                count += 1;
-            }
-            summary.push(format!("accounts ({count} op(s))"));
         }
 
         if let Some(section) = obj.get("keybinds") {
@@ -762,28 +701,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_ollama_provider_and_normalizes_base_url() {
-        let auth = parse_auth(
-            "base_url",
-            Some("  http://localhost:11434///  ".to_string()),
-        )
-        .unwrap();
-        assert!(matches!(
-            auth,
-            ProviderAuth::BaseUrl { url } if url == "http://localhost:11434"
-        ));
-    }
-
-    #[test]
-    fn base_url_requires_valid_http_or_https_url() {
-        for value in ["localhost:11434", "ftp://localhost:11434", "://bad"] {
-            parse_auth("base_url", Some(value.to_string())).unwrap_err();
-        }
-        assert!(parse_auth("base_url", Some("https://ollama.example.test/".to_string())).is_ok());
-        assert!(parse_auth("base_url", None).is_err());
-    }
-
-    #[test]
     fn the_inference_section_parses_validates_and_clears() {
         let parsed = parse_inference(&serde_json::json!({
             "profiles": {"dsv4f-tp2": {"verbs": ["session"]}}
@@ -860,10 +777,6 @@ mod tests {
             outcomes.remove(0).unwrap_err()
         };
         for (payload, says) in [
-            (
-                serde_json::json!({"accounts": {"add": [{"provider": "nope", "label": "x", "authType": "api_key"}]}}),
-                "unknown provider 'nope'",
-            ),
             (
                 serde_json::json!({"inference": {"bginf": {"url": "http://x"}}}),
                 "retired with bginf",

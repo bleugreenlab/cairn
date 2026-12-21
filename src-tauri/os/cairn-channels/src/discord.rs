@@ -1,5 +1,3 @@
-//! Discord provider using a local Serenity gateway client.
-
 use super::{
     ChannelCapabilities, ChannelHealth, ChannelProvider, InboundEvent, OutboundAsk,
     OutboundMessage, PostedCard, ResolvedQuestionMessage, SentIds, StateCardMessage,
@@ -24,10 +22,6 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// Serenity's HTTP client on the process's shared TLS config. Its default
-/// builds a fresh reqwest client, and with it reloads the platform root store,
-/// inside whichever task constructs it. (The gateway socket is serenity's own
-/// tungstenite dial with compiled-in roots, which asks the OS nothing.)
 fn discord_http(token: &str) -> Http {
     HttpBuilder::new(token)
         .client(cairn_tls::client().clone())
@@ -272,10 +266,6 @@ impl DiscordApi for DiscordProvider {
     }
 }
 
-/// The complete side-effect boundary used by Discord surface reconciliation.
-///
-/// Keeping IDs and lifecycle inputs provider-neutral makes every transition
-/// testable without a gateway connection and keeps Serenity out of durable state.
 #[async_trait]
 pub trait DiscordApi: Send + Sync {
     async fn inspect_guild_permissions(
@@ -324,7 +314,6 @@ pub trait DiscordApi: Send + Sync {
     async fn lock_thread(&self, channel_id: u64) -> Result<(), String>;
 }
 
-/// Wake an archived thread before sending, while respecting a locked thread.
 pub async fn ensure_channel_sendable(api: &dyn DiscordApi, channel_id: u64) -> Result<(), String> {
     let remote = api.inspect_channel(channel_id).await?;
     if remote.locked {
@@ -336,8 +325,6 @@ pub async fn ensure_channel_sendable(api: &dyn DiscordApi, channel_id: u64) -> R
     Ok(())
 }
 
-/// Graceful gateway shutdown, kept separate from the task so the caller can
-/// select on task completion and request shutdown before awaiting it.
 pub struct DiscordGatewayShutdown {
     shard_manager: Arc<ShardManager>,
 }
@@ -442,10 +429,6 @@ impl DiscordProvider {
     }
 }
 
-/// The channel a conversation names, accepted only in its canonical
-/// `discord:<guild>/<channel>` form and only inside the configured guild. Every
-/// Discord send and edit resolves its target through this; a bare channel id is
-/// refused, so callers hand the provider the canonical address.
 pub fn discord_channel_in_guild(conversation: &str, guild: u64) -> Result<u64, String> {
     let address = conversation
         .parse::<super::address::ConversationAddress>()
@@ -663,12 +646,11 @@ fn render_state_card(state: &super::state_card::AgentCardState) -> String {
         AgentPhase::Stopped => "Stopped",
     };
     let mut lines = vec![format!("**{}** · {phase}", state.agent_name)];
-    // An ended job keeps its authored in-progress todo; it is not happening now.
-    let live = matches!(
+    let job_not_ended = matches!(
         state.phase,
         AgentPhase::Running | AgentPhase::WaitingForUser
     );
-    if let (true, Some(active)) = (live, state.active_todo.as_deref()) {
+    if let (true, Some(active)) = (job_not_ended, state.active_todo.as_deref()) {
         lines.push(format!("**Now:** {active}"));
     }
     if state.todos.total > 0 {
@@ -738,8 +720,6 @@ struct RenderedAsk {
     components: Vec<CreateActionRow>,
 }
 
-/// The create-message body for a rendered ask, as a native reply to `reply_to`
-/// when one is given. A deleted original still sends, as a plain message.
 fn create_message(
     rendered: RenderedAsk,
     channel: ChannelId,
@@ -1260,8 +1240,6 @@ mod tests {
         assert!(rendered.chars().count() <= 2000);
     }
 
-    /// A reply carries Discord's message reference, set not to fail when the
-    /// original is gone; a plain send carries none.
     #[test]
     fn a_reply_references_its_original_in_the_create_message_body() {
         let notify = OutboundAsk::Notify { text: "hi".into() };

@@ -138,27 +138,28 @@ impl Orchestrator {
         label: Option<String>,
         auth: Option<ProviderAuth>,
     ) -> Result<AccountInfo, String> {
-        let mut store = self.get_credential_store().ok_or("No identity store")?;
-        let account = store
-            .accounts
-            .iter_mut()
-            .find(|account| account.id == id && account.api_provider == ApiProvider::Custom)
-            .ok_or_else(|| format!("Custom provider not found: {id}"))?;
-        if let Some(label) = label {
-            let label = label.trim().to_string();
-            if label.is_empty() {
-                return Err("give this provider a name".to_string());
+        let info = self.edit_account_store(|store| {
+            let account = store
+                .accounts
+                .iter_mut()
+                .find(|account| account.id == id && account.api_provider == ApiProvider::Custom)
+                .ok_or_else(|| format!("Custom provider not found: {id}"))?;
+            if let Some(label) = label {
+                let label = label.trim().to_string();
+                if label.is_empty() {
+                    return Err("give this provider a name".to_string());
+                }
+                account.label = label;
             }
-            account.label = label;
-        }
-        if let Some(auth) = auth {
-            if !matches!(auth, ProviderAuth::CustomEndpoint { .. }) {
-                return Err("a custom provider needs an endpoint".to_string());
+            if let Some(auth) = auth {
+                if !matches!(auth, ProviderAuth::CustomEndpoint { .. }) {
+                    return Err("a custom provider needs an endpoint".to_string());
+                }
+                account.auth = auth;
             }
-            account.auth = auth;
-        }
-        let info = AccountInfo::from(&*account);
-        self.save_credential_store(store)?;
+            let info = AccountInfo::from(&*account);
+            Ok(info)
+        })?;
         self.emit_config_changed();
         self.spawn_model_catalog_refresh();
         Ok(info)

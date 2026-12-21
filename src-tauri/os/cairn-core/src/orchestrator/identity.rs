@@ -162,11 +162,7 @@ impl Orchestrator {
         self.credential_store.get()
     }
 
-    /// Save the full identity store to disk and update in-memory state.
-    ///
-    /// Discovery must never run inline here: this is reached from async invoke
-    /// tasks, and the discovery clients own tokio runtimes that panic when
-    /// dropped inside one.
+    #[cfg(test)]
     pub(crate) fn save_credential_store(&self, store: CredentialStore) -> Result<(), String> {
         self.credential_store.save(store)
     }
@@ -384,6 +380,52 @@ impl Orchestrator {
         })
     }
 
+    pub(crate) fn edit_account_store<T>(
+        &self,
+        edit: impl FnOnce(&mut CredentialStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.edit_identity_store(edit)
+    }
+
+    pub(crate) fn edit_accounts_after<T>(
+        &self,
+        prepare: impl FnOnce() -> Result<(), String>,
+        edit: impl FnOnce(&mut CredentialStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.edit_identity_store_after(prepare, edit)
+    }
+
+    fn edit_identity_store<T, E: From<String>>(
+        &self,
+        edit: impl FnOnce(&mut CredentialStore) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.edit_identity_store_after(|| Ok(()), edit)
+    }
+
+    fn edit_identity_store_after<T, E: From<String>>(
+        &self,
+        prepare: impl FnOnce() -> Result<(), E>,
+        edit: impl FnOnce(&mut CredentialStore) -> Result<T, E>,
+    ) -> Result<T, E> {
+        // WHY: Managed profile release updates the credential store itself, so it must
+        // run before the store lock while competing account edits stay excluded.
+        let _edit = self
+            .account_edits
+            .lock()
+            .map_err(|_| "Account edit lock poisoned".to_string())?;
+        prepare()?;
+        self.credential_store.update_or(
+            || {
+                Some(
+                    cairn_core_base::identity::local::credential_store_from_git_config(
+                        &self.config_dir,
+                    ),
+                )
+            },
+            edit,
+        )
+    }
+
     /// Add a new account to the store.
     pub fn add_account(
         &self,
@@ -392,20 +434,18 @@ impl Orchestrator {
         auth: ProviderAuth,
         project_id: Option<String>,
     ) -> Result<AccountInfo, String> {
-        let mut store = self.get_credential_store().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
-        });
         if api_provider == ApiProvider::Agy || matches!(auth, ProviderAuth::AgyProfile) {
             return Err("Use Antigravity sign-in to register a local profile".into());
         }
-        let info = store.add_account(
-            api_provider,
-            label,
-            auth,
-            project_id,
-            chrono::Utc::now().timestamp(),
-        );
-        self.save_credential_store(store)?;
+        let info = self.edit_account_store(|store| {
+            Ok(store.add_account(
+                api_provider,
+                label,
+                auth,
+                project_id,
+                chrono::Utc::now().timestamp(),
+            ))
+        })?;
         self.reconcile_subscription_periods();
 
         self.emit_config_changed();
@@ -433,18 +473,16 @@ impl Orchestrator {
         project_id: Option<String>,
         target: &cairn_models::subscription::SignInTarget,
     ) -> Result<AccountInfo, cairn_models::subscription::SignInRecordError> {
-        let mut store = self.get_credential_store().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
-        });
-        let info = cairn_models::subscription::store_codex_sign_in(
-            &mut store,
-            label,
-            auth_json,
-            project_id,
-            target,
-            chrono::Utc::now().timestamp(),
-        )?;
-        self.save_credential_store(store)?;
+        let info = self.edit_identity_store(|store| {
+            cairn_models::subscription::store_codex_sign_in(
+                store,
+                label,
+                auth_json,
+                project_id,
+                target,
+                chrono::Utc::now().timestamp(),
+            )
+        })?;
         self.reconcile_subscription_periods();
         self.emit_config_changed();
         self.spawn_model_catalog_refresh();
@@ -870,7 +908,17 @@ impl Orchestrator {
 
     /// Update an existing account's label.
     pub fn update_account(&self, id: &str, label: Option<String>) -> Result<AccountInfo, String> {
-        let mut store = self.get_credential_store().ok_or("No identity store")?;
+        let info = self.edit_account_store(|store| Self::set_account_label(store, id, label))?;
+        self.reconcile_subscription_periods();
+        self.emit_config_changed();
+        Ok(info)
+    }
+
+    pub(crate) fn set_account_label(
+        store: &mut CredentialStore,
+        id: &str,
+        label: Option<String>,
+    ) -> Result<AccountInfo, String> {
         let account = store
             .accounts
             .iter_mut()
@@ -879,11 +927,7 @@ impl Orchestrator {
         if let Some(label) = label {
             account.label = label;
         }
-        let info = AccountInfo::from(&*account);
-        self.save_credential_store(store)?;
-        self.reconcile_subscription_periods();
-        self.emit_config_changed();
-        Ok(info)
+        Ok(AccountInfo::from(&*account))
     }
 
     /// Record which of its candidate plans an ambiguous subscription account
@@ -909,6 +953,15 @@ impl Orchestrator {
     /// says so in that job's provenance (`AccountPolicy` in
     /// `orchestrator::session`).
     pub fn remove_account(&self, id: &str) -> Result<(), String> {
+        self.edit_accounts_after(
+            || self.release_account_profile(id),
+            |store| store.remove_account(id).map(drop),
+        )?;
+        self.account_changes_committed(&[id.to_owned()]);
+        Ok(())
+    }
+
+    pub(crate) fn release_account_profile(&self, id: &str) -> Result<(), String> {
         let account = self
             .get_credential_store()
             .ok_or("No identity store")?
@@ -919,25 +972,20 @@ impl Orchestrator {
         if matches!(account.auth, ProviderAuth::AgyProfile) {
             return Err("Use isolated home cleanup to remove an Antigravity profile".into());
         }
-        // Released before the store lock is taken: releasing reads the store
-        // itself, and a managed home is signed out before its row goes.
         if matches!(account.auth, ProviderAuth::ClaudeProfile { .. }) {
             self.subscriptions.release_claude_home(self, id)?;
         }
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("No identity store")?;
-        store.remove_account(id)?;
-        self.credential_store.persist_locked(store)?;
-        self.provider_usage_snapshots.remove("claude", Some(id));
-        self.provider_usage_snapshots.remove("codex", Some(id));
-        drop(guard);
+        Ok(())
+    }
+
+    pub(crate) fn account_changes_committed(&self, removed: &[String]) {
+        for id in removed {
+            self.provider_usage_snapshots.remove("claude", Some(id));
+            self.provider_usage_snapshots.remove("codex", Some(id));
+        }
         self.reconcile_subscription_periods();
         self.emit_config_changed();
         self.spawn_model_catalog_refresh();
-        Ok(())
     }
 
     /// Reorder accounts within a provider.
@@ -946,21 +994,28 @@ impl Orchestrator {
         api_provider: ApiProvider,
         ordered_ids: &[String],
     ) -> Result<(), String> {
-        let mut store = self.get_credential_store().ok_or("No identity store")?;
+        self.edit_account_store(|store| {
+            Self::set_account_order(store, api_provider, ordered_ids);
+            Ok(())
+        })?;
+        self.emit_config_changed();
+        Ok(())
+    }
 
+    pub(crate) fn set_account_order(
+        store: &mut CredentialStore,
+        api_provider: ApiProvider,
+        ordered_ids: &[String],
+    ) {
         for (idx, id) in ordered_ids.iter().enumerate() {
             if let Some(account) = store
                 .accounts
                 .iter_mut()
-                .find(|a| a.id == *id && a.api_provider == api_provider)
+                .find(|account| account.id == *id && account.api_provider == api_provider)
             {
                 account.sort_order = idx as i32;
             }
         }
-
-        self.save_credential_store(store)?;
-        self.emit_config_changed();
-        Ok(())
     }
 
     // === Retired logins ===
@@ -974,12 +1029,10 @@ impl Orchestrator {
 
     /// Acknowledge the retired logins, so settings stops reporting them.
     pub fn dismiss_retired_logins(&self) -> Result<(), String> {
-        let mut store = self.get_credential_store().ok_or("No identity store")?;
-        if store.retired_logins.is_empty() {
-            return Ok(());
-        }
-        store.retired_logins.clear();
-        self.save_credential_store(store)?;
+        self.edit_account_store(|store| {
+            store.retired_logins.clear();
+            Ok(())
+        })?;
         self.emit_config_changed();
         Ok(())
     }
@@ -1000,28 +1053,26 @@ impl Orchestrator {
         name: String,
         email: String,
     ) -> Result<GitIdentity, String> {
-        let mut store = self.get_credential_store().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
-        });
+        let result = self.edit_account_store(|store| {
+            let max_sort = store
+                .git_identities
+                .iter()
+                .map(|g| g.sort_order)
+                .max()
+                .unwrap_or(-1);
 
-        let max_sort = store
-            .git_identities
-            .iter()
-            .map(|g| g.sort_order)
-            .max()
-            .unwrap_or(-1);
+            let identity = GitIdentity {
+                id: format!("gi_{}", uuid::Uuid::new_v4()),
+                label,
+                name,
+                email,
+                sort_order: max_sort + 1,
+            };
 
-        let identity = GitIdentity {
-            id: format!("gi_{}", uuid::Uuid::new_v4()),
-            label,
-            name,
-            email,
-            sort_order: max_sort + 1,
-        };
-
-        let result = identity.clone();
-        store.git_identities.push(identity);
-        self.save_credential_store(store)?;
+            let result = identity.clone();
+            store.git_identities.push(identity);
+            Ok(result)
+        })?;
         self.emit_config_changed();
         Ok(result)
     }
@@ -1034,57 +1085,55 @@ impl Orchestrator {
         name: Option<String>,
         email: Option<String>,
     ) -> Result<GitIdentity, String> {
-        let mut store = self.get_credential_store().ok_or("No identity store")?;
+        let result = self.edit_account_store(|store| {
+            let gi = store
+                .git_identities
+                .iter_mut()
+                .find(|g| g.id == id)
+                .ok_or_else(|| format!("Git identity not found: {}", id))?;
 
-        let gi = store
-            .git_identities
-            .iter_mut()
-            .find(|g| g.id == id)
-            .ok_or_else(|| format!("Git identity not found: {}", id))?;
+            if let Some(l) = label {
+                gi.label = l;
+            }
+            if let Some(n) = name {
+                gi.name = n;
+            }
+            if let Some(e) = email {
+                gi.email = e;
+            }
 
-        if let Some(l) = label {
-            gi.label = l;
-        }
-        if let Some(n) = name {
-            gi.name = n;
-        }
-        if let Some(e) = email {
-            gi.email = e;
-        }
-
-        let result = gi.clone();
-        self.save_credential_store(store)?;
+            let result = gi.clone();
+            Ok(result)
+        })?;
         self.emit_config_changed();
         Ok(result)
     }
 
     /// Remove a git identity.
     pub fn remove_git_identity(&self, id: &str) -> Result<(), String> {
-        let mut store = self.get_credential_store().ok_or("No identity store")?;
+        self.edit_account_store(|store| {
+            let initial_len = store.git_identities.len();
+            store.git_identities.retain(|g| g.id != id);
 
-        let initial_len = store.git_identities.len();
-        store.git_identities.retain(|g| g.id != id);
-
-        if store.git_identities.len() == initial_len {
-            return Err(format!("Git identity not found: {}", id));
-        }
-
-        self.save_credential_store(store)?;
+            if store.git_identities.len() == initial_len {
+                return Err(format!("Git identity not found: {}", id));
+            }
+            Ok(())
+        })?;
         self.emit_config_changed();
         Ok(())
     }
 
     /// Reorder git identities.
     pub fn reorder_git_identities(&self, ordered_ids: &[String]) -> Result<(), String> {
-        let mut store = self.get_credential_store().ok_or("No identity store")?;
-
-        for (idx, id) in ordered_ids.iter().enumerate() {
-            if let Some(gi) = store.git_identities.iter_mut().find(|g| g.id == *id) {
-                gi.sort_order = idx as i32;
+        self.edit_account_store(|store| {
+            for (idx, id) in ordered_ids.iter().enumerate() {
+                if let Some(gi) = store.git_identities.iter_mut().find(|g| g.id == *id) {
+                    gi.sort_order = idx as i32;
+                }
             }
-        }
-
-        self.save_credential_store(store)?;
+            Ok(())
+        })?;
         self.emit_config_changed();
         Ok(())
     }
@@ -1103,20 +1152,19 @@ impl Orchestrator {
         project_id: &str,
         overrides: Option<AccountOverrides>,
     ) -> Result<(), String> {
-        let mut store = self.get_credential_store().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
-        });
-
-        match overrides {
-            Some(o) => {
-                store.project_overrides.insert(project_id.to_string(), o);
+        self.edit_account_store(|store| {
+            match overrides {
+                Some(overrides) => {
+                    store
+                        .project_overrides
+                        .insert(project_id.to_string(), overrides);
+                }
+                None => {
+                    store.project_overrides.remove(project_id);
+                }
             }
-            None => {
-                store.project_overrides.remove(project_id);
-            }
-        }
-
-        self.save_credential_store(store)?;
+            Ok(())
+        })?;
         self.emit_config_changed();
         Ok(())
     }
@@ -1128,6 +1176,14 @@ impl Orchestrator {
             "config-changed",
             serde_json::json!({"entity_type": "identity"}),
         );
+        let orch = self.clone();
+        self.spawn_detached(async move {
+            if let Err(error) =
+                crate::operator_requests::settings_change::close_stale_account_drafts(&orch).await
+            {
+                tracing::warn!(%error, "Could not close stale Accounts drafts");
+            }
+        });
     }
 }
 

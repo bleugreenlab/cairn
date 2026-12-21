@@ -230,7 +230,6 @@ pub const fn conversation_capabilities(provider: ConversationProvider) -> Conver
     }
 }
 
-/// Canonicalizes an iMessage handle for allowlist comparison.
 pub fn normalize_imessage_handle(handle: &str) -> String {
     let trimmed = handle.trim();
     if trimmed.contains('@') {

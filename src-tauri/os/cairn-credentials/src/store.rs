@@ -275,17 +275,19 @@ pub fn save_credential_store(config_dir: &Path, store: &CredentialStore) -> Resu
     write_credential_store(config_dir, store)
 }
 
-pub fn update_credential_store<T>(
+pub fn update_credential_store<T, E: From<String>>(
     config_dir: &Path,
     fallback: Option<CredentialStore>,
-    mutate: impl FnOnce(&mut CredentialStore) -> Result<T, String>,
-) -> Result<(T, CredentialStore), String> {
-    let lease = store_lease(config_dir);
-    let mut store = read_credential_store(config_dir, lease.is_some())?
+    mutate: impl FnOnce(&mut CredentialStore) -> Result<T, E>,
+) -> Result<(T, CredentialStore), E> {
+    let lease = store_lease(config_dir)
+        .ok_or_else(|| "Could not lock the credential store for update".to_string())?;
+    let mut store = read_credential_store(config_dir, true)?
         .or(fallback)
         .ok_or_else(|| "No credential store to update".to_string())?;
     let outcome = mutate(&mut store)?;
     write_credential_store(config_dir, &store)?;
+    drop(lease);
     Ok((outcome, store))
 }
 
@@ -320,18 +322,22 @@ fn write_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<
         std::process::id(),
         STAGE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     ));
-    std::fs::write(&staged, content)
-        .map_err(|e| format!("Failed to write credential file: {}", e))?;
-
-    // WHY: Unix only (Windows has no mode bits); set before the rename so the store
-    // is never reachable under its name with wider permissions.
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(format!("Failed to set permissions: {}", e));
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&staged)
+        .map_err(|e| format!("Failed to open credential staging file: {e}"))?;
+    use std::io::Write as _;
+    let written = file.write_all(content.as_bytes());
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("Failed to write credential file: {e}"));
     }
 
     if let Err(e) = std::fs::rename(&staged, &path) {
@@ -1661,7 +1667,7 @@ codexAuth:
         for index in 0..8 {
             let path = dir.path().to_path_buf();
             threads.push(std::thread::spawn(move || {
-                update_credential_store(&path, None, |store| {
+                update_credential_store(&path, None, |store| -> Result<(), String> {
                     store
                         .project_overrides
                         .insert(format!("project-{index}"), AccountOverrides::default());

@@ -903,6 +903,8 @@ impl OrchestratorBuilder {
                 credential_store.clone(),
             ),
             credential_store,
+            account_edits: Arc::default(),
+            pending_account_sign_ins: Arc::default(),
             subscriptions: self.subscriptions,
             agy_profiles: Arc::default(),
             models_runtime,
@@ -1759,6 +1761,9 @@ pub struct Orchestrator {
     /// Multi-account identity store. None = anonymous/legacy mode.
     /// Populated from local identity store (desktop) or JWT claims (server).
     credential_store: CredentialStoreHandle,
+    account_edits: Arc<std::sync::Mutex<()>>,
+    pub(crate) pending_account_sign_ins:
+        crate::operator_requests::settings_change::PendingAccountsSignIns,
     /// Keeps live Claude processes on their account's current credential,
     /// reading `credential_store`. See `claude_credentials.rs`.
     claude_feeds: cairn_models::claude::feeds::ClaudeCredentialFeeds,
@@ -4366,6 +4371,14 @@ impl Orchestrator {
     /// only; runs after the stale-run sweep has settled predecessor runs.
     pub async fn log_unconfirmed_launch_sessions_on_startup(&self) {
         crate::sessions::log_unconfirmed_launch_sessions_on_startup(self).await;
+    }
+
+    pub async fn recover_inline_account_attempts_on_startup(&self) {
+        if let Err(error) =
+            crate::operator_requests::settings_change::recover_inline_account_attempts(self).await
+        {
+            tracing::warn!(%error, "Could not settle interrupted Accounts confirmations");
+        }
     }
 
     /// Terminalize turn-end check attempts whose ephemeral runtime ownership was

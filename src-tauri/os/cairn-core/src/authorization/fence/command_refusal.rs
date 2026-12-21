@@ -1,73 +1,23 @@
-//! Instructive refusals for command-scoped sandbox crossings.
-//!
-//! A command the kernel blocked without naming a path has nothing bounded to
-//! approve, so it gets a refusal, and that refusal is generic. One family of
-//! commands can be told something better: git's staging records and refs live
-//! outside a build slot's working directory, so a `git mv` or
-//! `git checkout -- <path>` is always blocked there, and it is never needed,
-//! because a batch's commit is derived from the working tree and the branch
-//! belongs to Cairn. Every such command has an ordinary in-sandbox equivalent,
-//! so the fence answers with that equivalent.
-//!
-//! The recognizer is deliberately narrow and fails safe. It reads the agent's
-//! command (through a whole-line launcher, see below), splits it into the
-//! simple commands the shell would run ([`simple_commands`]), notes
-//! which of them run inside a `( ... )` subshell, and looks for an explicit git
-//! subcommand. What matters is that a recognized git step runs against the
-//! working directory's repository, so two shapes are read rather than given up
-//! on: a command substitution (`$(...)`, backticks, `$((...))`) is an opaque
-//! word, because it runs in a subshell and cannot change the directory or
-//! environment of anything after it, and a `cd` inside parentheses only
-//! disqualifies the steps before the matching `)`. A git step inside a
-//! substitution is not a step of the command and is never recognized.
-//!
-//! Anything it cannot read with confidence -- process substitution, a heredoc,
-//! a substitution or `case` where a program name belongs, a `git` global
-//! option, a redirected `GIT_*` variable, a `cd`, `eval` or `source` that may
-//! leave the working directory, a launcher inside a chain or given positional
-//! arguments (`sh -c 'git mv "$1" b' _ a`) -- yields no refusal, and the
-//! crossing falls through to the ordinary fence policy exactly as before. A
-//! missed recognition costs what the prompt always cost; a wrong one would
-//! refuse work that could have been approved.
-//!
-//! A launcher that is the whole line with one literal script
-//! (`sh -c 'git mv a b'`) is read through to that script
-//! ([`command_for_classification`]), because the script is
-//! exactly what the named shell runs.
-//!
-//! A git writer later in a chain (`... && git mv a b`) is still recognized. The
-//! step is blocked wherever it appears, so naming it is true regardless of what
-//! else the command does.
-//!
-//! A git call an inline interpreter (`uv run -`, `bun -e`) or a script makes is
-//! not in the command text at all. For those, the denied path itself is read:
-//! [`recovered_git_write_refusal`] takes the path the sandbox recorded, and
-//! [`reported_git_write_refusal`] the denial line the item's own output carries
-//! when no path was recovered. Either answers with one generic refusal when the
-//! path is a write to git's staging records or refs ([`is_git_internal_write`]).
-
 use cairn_common::shell_words::{
     command_for_classification, is_reserved_prefix, simple_commands, Piece, Word,
 };
 
-/// The refusal for a blocked command whose blocked step has an ordinary route
-/// inside the sandbox, or `None` to leave the crossing to the fence policy.
 pub(crate) fn denied_command_refusal(command: &str) -> Option<String> {
-    // For each enclosing subshell, innermost last: whether a step inside it
-    // may have left the working directory.
-    let mut subshells: Vec<bool> = Vec::new();
+    let mut subshell_left_worktree: Vec<bool> = Vec::new();
     for piece in simple_commands(&command_for_classification(command))? {
         match piece {
-            Piece::Open => subshells.push(false),
+            Piece::Open => subshell_left_worktree.push(false),
             Piece::Close => {
-                subshells.pop();
+                subshell_left_worktree.pop();
             }
             Piece::Command(words) => match classify(&words) {
-                Step::GitWrite(write) if !subshells.contains(&true) => {
+                Step::GitWrite(write) if !subshell_left_worktree.contains(&true) => {
                     return Some(write.refusal());
                 }
-                // At top level a step that may leave ends recognition.
-                Step::MayLeaveWorktree => *subshells.last_mut()? = true,
+                Step::MayLeaveWorktree => match subshell_left_worktree.last_mut() {
+                    Some(left) => *left = true,
+                    None => return None,
+                },
                 Step::Unreadable => return None,
                 Step::GitWrite(_) | Step::Other => {}
             },
@@ -76,44 +26,18 @@ pub(crate) fn denied_command_refusal(command: &str) -> Option<String> {
     None
 }
 
-/// The refusal for a denial whose path was not recovered but whose output
-/// reports a write to git's staging records or refs, or `None`.
-///
-/// This is the route for a git call the command text cannot show: one made
-/// from an inline interpreter or a script. `reported` is the item's own denial
-/// line, which the agent's code wrote, so it is trusted only in the narrowing
-/// direction. It can only choose this refusal over the generic one, and nothing
-/// read from it is echoed back or reaches what a grant would be scoped by.
 pub(crate) fn reported_git_write_refusal(reported: &str) -> Option<String> {
     reported_paths(reported)
         .any(is_git_internal_write)
         .then(|| git_internal_write_text(REPORTED_OPENING))
 }
 
-/// The refusal for a denial the sandbox recorded on `path`, when that path is
-/// a write to git's staging records or refs, or `None`.
-///
-/// The path comes from the sandbox's own violation record, so unlike a
-/// reported line it is not the agent's text. It matters here because the
-/// crossing it would otherwise raise is path-scoped: an allow would add `path`
-/// to the sandbox's writable set and let the item write git's index or refs
-/// directly.
 pub(crate) fn recovered_git_write_refusal(path: &std::path::Path) -> Option<String> {
     path.to_str()
         .is_some_and(is_git_internal_write)
         .then(|| git_internal_write_text(RECORDED_OPENING))
 }
 
-/// Whether `path` is a file git writes to change its staging records or refs:
-/// inside a git directory (a component ending in `.git`), a linked worktree's
-/// own index, `HEAD`, `FETCH_HEAD` and refs under `worktrees/<name>/`, or the
-/// repository's shared refs, reflogs, `FETCH_HEAD` and `packed-refs`.
-///
-/// Matched by structure, not by substring, so a file merely named
-/// `index.lock`, or one under a directory that only mentions `.git`, is not
-/// one, and only an absolute path counts, as git always names these files.
-/// The repository's top-level `index.lock` is left out on purpose: it is the
-/// main checkout's index, which no build slot's git writes.
 pub(crate) fn is_git_internal_write(path: &str) -> bool {
     let drive = path.as_bytes();
     let absolute = path.starts_with('/')
@@ -140,8 +64,6 @@ pub(crate) fn is_git_internal_write(path: &str) -> bool {
     })
 }
 
-/// A ref or reflog file: `refs/...` or `logs/...`, kept both by the repository
-/// and by each worktree.
 fn is_ref_record(record: &[&str]) -> bool {
     matches!(record, ["refs" | "logs", rest @ ..] if !rest.is_empty() && rest.iter().all(|part| is_name(part)))
 }
@@ -150,9 +72,6 @@ fn is_name(part: &str) -> bool {
     !part.is_empty() && part != "." && part != ".."
 }
 
-/// The candidate paths a denial line names: each quoted span, and each
-/// whitespace-separated word stripped of the punctuation that error formats put
-/// around a path (`open /x: permission denied`, `Unable to create '/x'`).
 fn reported_paths(line: &str) -> impl Iterator<Item = &str> {
     let quoted = ['\'', '"']
         .into_iter()
@@ -163,11 +82,8 @@ fn reported_paths(line: &str) -> impl Iterator<Item = &str> {
     quoted.chain(bare)
 }
 
-/// How a refusal read from the item's output says where its path came from.
 const REPORTED_OPENING: &str = "This item's own output reports that the sandbox denied a write to git's staging records or refs. That report is unverified, since the item wrote it; the usual cause is a git call made from an inline interpreter or a script, where the command text does not show it.";
 
-/// How a refusal read from the sandbox's own record says where its path came
-/// from.
 const RECORDED_OPENING: &str = "The sandbox recorded that it denied this item a write to git's staging records or refs. The command text does not show a git call, so the usual cause is one made from an inline interpreter or a script.";
 
 fn git_internal_write_text(opening: &str) -> String {
@@ -176,12 +92,9 @@ fn git_internal_write_text(opening: &str) -> String {
     )
 }
 
-/// What a git subcommand writes outside the working directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Writes {
-    /// The staging area (and, for `commit`, history built from it).
     Index,
-    /// Branches, or history fetched into the repository.
     Refs,
 }
 
@@ -189,14 +102,11 @@ enum Writes {
 struct GitWrite {
     subcommand: &'static str,
     writes: Writes,
-    /// The in-sandbox way to get what the step was for.
     route: &'static str,
 }
 
-/// Why approving a blocked write to the staging records would not help.
 const COMMIT_IS_DERIVED: &str = "approving it would not help: when a batch carries a `commit_msg`, Cairn commits your working tree exactly as it stands and ignores anything staged or committed by hand.";
 
-/// Why a blocked write to refs needs nothing done by hand.
 const CAIRN_OWNS_THE_BRANCH: &str = "Cairn owns your branch: it brings an advanced base into your work itself and tells you when it does, so there is nothing to fetch, merge, or rebase by hand.";
 
 const MV_ROUTE: &str = "Move files with plain `mv` instead; git recognizes a rename from the file's content when the change is committed.";
@@ -207,9 +117,6 @@ const RESTORE_ROUTE: &str = "To put a file back the way a revision has it, write
 
 const BRANCH_ROUTE: &str = "To look at another branch without changing anything, `read` `file:<path>?branch=<name>`. If an advance of your base left conflicts, open `cairn:~/rebase`, commit the merged files, and then request the replay there, because only the replay moves your branch onto the base. The git-workflow skill (cairn://skills/git-workflow) covers both.";
 
-/// Every recognized writer. Explicit on purpose: a subcommand earns a place
-/// here only once it is known to be blocked in a build slot and to have a
-/// route that works there.
 const GIT_WRITES: &[GitWrite] = &[
     GitWrite {
         subcommand: "add",
@@ -294,20 +201,15 @@ const GIT_WRITES: &[GitWrite] = &[
 ];
 
 impl GitWrite {
-    /// The table entry for `git <subcommand> <args>`, when that invocation
-    /// writes. Some subcommands have read-only or route-less forms, which are
-    /// left to the fence.
     fn recognize(subcommand: &str, args: &[Word]) -> Option<GitWrite> {
         let entry = GIT_WRITES
             .iter()
             .find(|entry| entry.subcommand == subcommand)?;
         let has = |flag: &str| args.iter().any(|arg| arg.text == flag);
         let writes = match subcommand {
-            // Plain `git apply` writes only the working tree and is never blocked.
             "apply" => has("--index") || has("--cached") || has("-3") || has("--3way"),
-            // Untracking a file while keeping it has no working-tree equivalent.
+            // WHY: untracking a file while keeping it has no working-tree route.
             "rm" => !has("--cached"),
-            // `git checkout` alone only reports.
             "checkout" => !args.is_empty(),
             "stash" => !matches!(
                 args.first().map(|arg| arg.text.as_str()),
@@ -335,20 +237,14 @@ impl GitWrite {
     }
 }
 
-/// What one top-level simple command means for recognition.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
     GitWrite(GitWrite),
-    /// Later steps may run against a different repository, so nothing after
-    /// this point can be attributed to the working directory's git.
     MayLeaveWorktree,
-    /// The program itself cannot be read from the text (a substitution or a
-    /// `case` where the program name belongs), so neither can anything after.
     Unreadable,
     Other,
 }
 
-/// The words after any leading options (`time -p`, `command -p`).
 fn skip_options(words: &[Word]) -> &[Word] {
     let options = words
         .iter()
@@ -383,13 +279,11 @@ fn classify(words: &[Word]) -> Step {
             return Step::Unreadable;
         }
         return match program.text.as_str() {
-            // Both run the command that follows in the current shell.
             "builtin" | "command" => {
                 rest = skip_options(args);
                 continue;
             }
-            // A `case` pattern's `)` is not a subshell, so the splitter's
-            // scopes are wrong from here on.
+            // WHY: the shared splitter reads a `case` pattern's `)` as closing a subshell.
             "case" if program.plain => Step::Unreadable,
             "cd" | "pushd" => match args {
                 [dir] if !dir.substituted && stays_inside(&dir.text) => Step::Other,
@@ -399,8 +293,6 @@ fn classify(words: &[Word]) -> Step {
             "export" if args.iter().any(|arg| arg.text.starts_with("GIT_")) => {
                 Step::MayLeaveWorktree
             }
-            // A global option (`-C <dir>`, `--git-dir`, `-c`) can point git
-            // elsewhere, so only `git <subcommand>` itself is read.
             "git" => match args.split_first() {
                 Some((subcommand, args)) => {
                     GitWrite::recognize(&subcommand.text, args).map_or(Step::Other, Step::GitWrite)
@@ -412,7 +304,6 @@ fn classify(words: &[Word]) -> Step {
     }
 }
 
-/// The variable a leading `NAME=value` word assigns, if it is one.
 fn assignment_name(word: &str) -> Option<&str> {
     let (name, _) = word.split_once('=')?;
     let mut chars = name.chars();
@@ -422,8 +313,6 @@ fn assignment_name(word: &str) -> Option<&str> {
     .then_some(name)
 }
 
-/// Whether a `cd` target is a plain relative path that cannot climb out of
-/// the directory the command started in.
 fn stays_inside(dir: &str) -> bool {
     !dir.is_empty()
         && !dir.starts_with(['/', '~', '-'])
@@ -445,8 +334,6 @@ mod tests {
         })
     }
 
-    /// Commands agents actually ran that were blocked and prompted an
-    /// operator, taken from stored `shell_command_escape` permission rows.
     #[test]
     fn recorded_specimens_are_recognized() {
         for (command, subcommand) in [
@@ -468,11 +355,9 @@ mod tests {
                 "set -e; P=$TMPDIR/resolve3.patch; git apply --binary $P; git add -A; git write-tree; git reset -q",
                 "add",
             ),
-            // The executor relays a native-shell command with a leading space.
             (" git rm -q crates/tm-oracle/tests/face_down.rs && git status --short | head", "rm"),
             ("git commit -qm wip", "commit"),
             ("git stash", "stash"),
-            // A whole-line launcher runs its one literal script.
             ("sh -c 'git mv a b'", "mv"),
             ("bash -c \"git add .\"", "add"),
             (" bash -lc 'cd docs && git rm -q old.md'", "rm"),
@@ -504,67 +389,46 @@ mod tests {
         }
     }
 
-    /// The fail-safe half: shapes the recognizer cannot read with confidence
-    /// keep today's behavior.
     #[test]
     fn unreadable_shapes_fall_through() {
         for command in [
-            // A launcher that is not the whole line, or whose script the
-            // outer shell or its arguments change: the git step is a quoted
-            // argument, not a command.
             "sh -c 'git mv \"$1\" b' _ a",
             "bash -c 'git add .' && true",
             "bash -c \"git add $X\"",
-            // An alias or wrapper is a different program.
             "g mv a b",
-            // Substitution and heredocs execute text the splitter cannot see.
             "echo $(git add .)",
             "echo `git add .`",
             "python3 - <<'EOF'\ngit add .\nEOF",
             "diff <(git show HEAD:a) a",
-            // Global options and GIT_* variables can point git elsewhere.
             "git -C $TMPDIR/scratch add .",
             "GIT_INDEX_FILE=$TMPDIR/index git add .",
             "export GIT_DIR=$TMPDIR/repo.git; git add .",
-            // A cd that may leave the working directory.
             // host-default-branch: a command string the fence classifies, never run.
             "cd $TMPDIR/scratch && git init -q && git add . && git commit -qm x",
             "cd /tmp/repo && git mv a b",
             "cd ../.. && git add .",
             "cd ~ && git add .",
             "cd && git add .",
-            // Quoted text that merely mentions git.
             "sed -i 's/git mv a b/x/' notes.md",
-            // Unbalanced quoting.
             "git add 'unterminated",
-            // A comment.
             "ls # git add .",
-            // A substitution where the program name belongs could be anything.
             "$(echo git) add .",
             "`which git` add .",
-            // A cd into a substitution's output may go anywhere.
             "cd $(mktemp -d) && git add .",
             "cd `mktemp -d` && git add .",
             "git add $(foo",
-            // A cd that may leave, inside a subshell, covers its own steps.
             "(cd /tmp/repo && git add .)",
             "(cd /tmp/repo; (git add .))",
-            // Braces group in the current shell, so their cd persists.
             "{ cd /tmp/repo; }; git add .",
-            // Reserved words and prefixes do not hide a cd.
             "if true; then cd /tmp/repo; fi; git add .",
             "time -p cd /tmp/repo; git add .",
             "builtin cd /tmp/repo; git add .",
-            // Running other text in this shell may change anything.
             "source env.sh; git add .",
-            // A case pattern's parenthesis is not a subshell.
             "case $x in a) git add .;; esac",
-            // Parentheses that do not open a command.
             "A=(git add .)",
             "f () { git add .; }",
             "git add .)",
             "(git add .",
-            // Heredocs and process substitution stay unread, even nested.
             "echo $(cat <<EOF\nx\nEOF\n); git add .",
             "echo $(diff <(ls) a); git add .",
         ] {
@@ -572,8 +436,6 @@ mod tests {
         }
     }
 
-    /// Substitutions and subshells run apart from the steps after them, so
-    /// they do not hide a writer that follows.
     #[test]
     fn substitutions_and_subshells_do_not_hide_a_writer() {
         for (command, subcommand) in [
@@ -602,13 +464,10 @@ mod tests {
             refused_for("cd ui/src && git mv table.ts games.ts && sed -i 's#a#b#' store.ts"),
             Some("mv")
         );
-        // Redirections are not separators.
         assert_eq!(refused_for("git add x 2>&1 | tail -3"), Some("add"));
         assert_eq!(refused_for("(cd docs && git rm -q old.md)"), Some("rm"));
     }
 
-    /// A posts/518 specimen: an inline `uv run -` script's git, denied its
-    /// linked worktree's index lock on a Linux executor.
     const SPECIMEN: &str = "fatal: Unable to create '/home/dev/.cairn-exec/managed-objects/e2e056b6025ecec5f1bbfb1d6fc1026e8a3b75fa93873322d535a125c6742df7/repository.git/worktrees/slot-6/index.lock': Permission denied";
 
     #[test]
@@ -620,27 +479,20 @@ mod tests {
             "/home/dev/.cairn-exec/managed-objects/k/repository.git/packed-refs.lock",
             "/Users/dev/projects/app/.git/logs/refs/heads/main",
             "C:\\cairn\\repository.git\\worktrees\\slot-2\\index.lock",
-            // cairn/9294's specimen: a fetch from a build slot's worktree.
             "/Users/mitch/projects/cairn/.git/worktrees/slot-669/FETCH_HEAD",
             "/home/dev/repository.git/FETCH_HEAD",
         ] {
             assert!(is_git_internal_write(path), "{path}");
         }
         for path in [
-            // A file merely named like a git lock.
             "/home/dev/project/build/index.lock",
-            // A path that only mentions `.git`.
             "/home/dev/project.git.bak/worktrees/x/index.lock",
             "/home/dev/repository.git/objects/ab/cdef",
-            // The main checkout's own index is not a slot's.
             "/home/dev/project/.git/index.lock",
-            // No worktree name, or no ref under `refs/`.
             "/home/dev/repository.git/worktrees/index.lock",
             "/home/dev/repository.git/refs",
             "/home/dev/repository.git/refs/../../etc/passwd",
-            // Git names these files absolutely.
             "repository.git/worktrees/slot-6/index.lock",
-            // A file merely named `FETCH_HEAD`.
             "/x/FETCH_HEAD",
         ] {
             assert!(!is_git_internal_write(path), "{path}");

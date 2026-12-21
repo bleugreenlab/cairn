@@ -54,8 +54,10 @@ pub fn settings_patch_draft<'a>(
     use cairn_uri::SettingsSection;
     match resource {
         CairnResource::SettingsSection { section }
-            if *section == SettingsSection::Storage
-                || crate::requests::document_settings_draft(*section) =>
+            if matches!(
+                section,
+                SettingsSection::Storage | SettingsSection::Accounts
+            ) || crate::requests::document_settings_draft(*section) =>
         {
             Some((*section, payload))
         }

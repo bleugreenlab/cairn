@@ -45,6 +45,12 @@ pub async fn prepare_request_key_verification(
     acts::desktop_template(template)?;
     let scope = scope(orch)?;
     let request = require_request(orch, id).await?;
+    if request.kind == RequestKind::SettingsChange
+        && super::settings_change::draft(request.target.as_deref())?.section
+            == cairn_uri::SettingsSection::Accounts
+    {
+        return Err("Accounts drafts require dedicated desktop confirmation".into());
+    }
     if request.kind == RequestKind::SecretSlot {
         return Err(
             "A secret_slot card is answered by storing the secret on the card, not by accepting it"

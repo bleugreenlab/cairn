@@ -55,11 +55,11 @@ impl CredentialStoreHandle {
     }
 
     pub fn save(&self, mut store: CredentialStore) -> Result<(), String> {
+        let mut guard = self.lock().map_err(|_| "Identity store lock poisoned")?;
         store::save_credential_store(&self.config_dir, &store)?;
         store.config_dir = self.config_dir.clone();
-        if let Ok(mut guard) = self.cached.lock() {
-            *guard = Some(store);
-        }
+        *guard = Some(store);
+        drop(guard);
         self.changed();
         Ok(())
     }
@@ -68,29 +68,41 @@ impl CredentialStoreHandle {
         &self,
         mutate: impl FnOnce(&mut CredentialStore) -> Result<T, String>,
     ) -> Result<T, String> {
-        let (outcome, mut store) =
-            store::update_credential_store(&self.config_dir, self.get(), mutate)?;
+        self.update_or(|| None, mutate)
+    }
+
+    pub fn update_or<T, E: From<String>>(
+        &self,
+        fallback: impl FnOnce() -> Option<CredentialStore>,
+        mutate: impl FnOnce(&mut CredentialStore) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut guard = self
+            .lock()
+            .map_err(|_| "Identity store lock poisoned".to_string())?;
+        let (outcome, mut store) = store::update_credential_store(
+            &self.config_dir,
+            guard.clone().or_else(fallback),
+            mutate,
+        )?;
         store.config_dir = self.config_dir.clone();
-        if let Ok(mut guard) = self.cached.lock() {
-            *guard = Some(store);
-        }
+        *guard = Some(store);
+        drop(guard);
         self.changed();
         Ok(outcome)
     }
 
     pub fn durable(&self) -> Option<CredentialStore> {
+        let mut guard = self.lock().ok()?;
         match store::load_credential_store(&self.config_dir) {
             Ok(Some(mut store)) => {
                 store.config_dir = self.config_dir.clone();
-                if let Ok(mut guard) = self.cached.lock() {
-                    *guard = Some(store.clone());
-                }
+                *guard = Some(store.clone());
                 Some(store)
             }
-            Ok(None) => self.get(),
+            Ok(None) => guard.clone(),
             Err(e) => {
                 log::warn!("Failed to re-read credentials.yaml; using this process's copy: {e}");
-                self.get()
+                guard.clone()
             }
         }
     }

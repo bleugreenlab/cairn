@@ -1646,6 +1646,48 @@ pub async fn stale_settings_drafts(
     .await
 }
 
+pub async fn stale_account_draft(
+    db: &LocalDb,
+    request_id: &str,
+    revision: i64,
+    now: i64,
+) -> DbResult<()> {
+    let request_id = request_id.to_owned();
+    db.exclusive(move |conn| {
+        let request_id = request_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT r.id, r.cohort_id, c.id FROM requests r
+                 JOIN request_requesters c ON c.request_id=r.id
+                 WHERE r.id=?1 AND r.revision=?2 AND r.kind='settings_change' AND r.state='open'
+                   AND r.target_identity='cairn://settings/accounts' AND c.active=1",
+                    params![request_id, revision],
+                )
+                .await?;
+            let mut stale = Vec::new();
+            while let Some(row) = rows.next().await? {
+                stale.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            }
+            drop(rows);
+            close_settings_drafts(
+                conn,
+                stale,
+                RequestWithdrawal {
+                    withdrawer_home: None,
+                    withdrawer_uri: "cairn://settings/accounts".into(),
+                    reason: Some("Provider accounts changed".into()),
+                    at: now,
+                },
+                "stale",
+                now,
+            )
+            .await
+        })
+    })
+    .await
+}
+
 async fn close_settings_drafts(
     conn: &TrackedConnection,
     drafts: Vec<(String, String, String)>,
@@ -2880,7 +2922,40 @@ async fn supply_conn(
         .await?
         .ok_or_else(|| error("supplied request missing"))
 }
+pub async fn accept_inline_settings_request(
+    db: &LocalDb,
+    acceptance: &RequestAcceptance,
+    claim: &str,
+) -> DbResult<RequestAttempt> {
+    validate_acceptance(acceptance)?;
+    refuse_unsettled_key_verification(&acceptance.appearance)?;
+    if acceptance.kind != RequestKind::SettingsChange
+        || acceptance.chained_from.is_some()
+        || !nonblank(claim)
+    {
+        return Err(error(
+            "Only a direct settings acceptance can be claimed inline",
+        ));
+    }
+    let acceptance = acceptance.clone();
+    let claim = claim.to_owned();
+    db.exclusive(move |conn| {
+        let acceptance = acceptance.clone();
+        let claim = claim.clone();
+        Box::pin(async move { accept_conn_with_claim(conn, &acceptance, Some(&claim)).await })
+    })
+    .await
+}
+
 async fn accept_conn(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResult<RequestAttempt> {
+    accept_conn_with_claim(conn, a, None).await
+}
+
+async fn accept_conn_with_claim(
+    conn: &TrackedConnection,
+    a: &RequestAcceptance,
+    inline_claim: Option<&str>,
+) -> DbResult<RequestAttempt> {
     let first = a
         .request_ids
         .first()
@@ -2934,15 +3009,35 @@ async fn accept_conn(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResul
         params![a.cohort_id.clone(), a.accepted_at],
     )
     .await?;
-    enqueue(
-        conn,
-        first,
-        "dispatch",
-        None,
-        json!({"attempt_id":a.attempt_id,"authorization_event_id":event}),
-        a.accepted_at,
-    )
-    .await?;
+    if let Some(claim) = inline_claim {
+        conn.execute(
+            "UPDATE request_attempts SET state='acting',claim_id=?2 WHERE id=?1",
+            params![a.attempt_id.clone(), claim],
+        )
+        .await?;
+        conn.execute(
+            "UPDATE request_cohorts SET state='acting' WHERE id=?1",
+            params![a.cohort_id.clone()],
+        )
+        .await?;
+        for member in &a.request_ids {
+            conn.execute(
+                "UPDATE requests SET state='acting' WHERE id=?1",
+                params![member.clone()],
+            )
+            .await?;
+        }
+    } else {
+        enqueue(
+            conn,
+            first,
+            "dispatch",
+            None,
+            json!({"attempt_id":a.attempt_id,"authorization_event_id":event}),
+            a.accepted_at,
+        )
+        .await?;
+    }
     changed_many(conn, &a.request_ids, Told::Nobody, a.accepted_at).await?;
     attempt_conn(conn, &event)
         .await?

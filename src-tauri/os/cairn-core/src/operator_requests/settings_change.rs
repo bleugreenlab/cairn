@@ -46,6 +46,97 @@ pub(crate) async fn close_stale_document_drafts(orch: &Orchestrator) -> Result<(
     Ok(())
 }
 
+pub(crate) async fn close_stale_account_drafts(orch: &Orchestrator) -> Result<(), String> {
+    use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
+    use cairn_db::storage::requests as store;
+
+    let open = store::list_requests(
+        &orch.db.local,
+        crate::authorization::WORKSPACE_ID,
+        &RequestFilter {
+            kind: Some(RequestKind::SettingsChange),
+            status: Some(RequestState::Open),
+            ..RequestFilter::default()
+        },
+        None,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let rows = account_draft_rows(orch);
+    for request in open {
+        if request.target_identity != "cairn://settings/accounts" {
+            continue;
+        }
+        let frozen = draft(request.target.as_deref())?;
+        let proposal = AccountsDraft::parse(frozen.value)?;
+        if !matches!(proposal.changes(&rows), Ok((digest, _)) if digest == frozen.from_digest) {
+            store::stale_account_draft(&orch.db.local, &request.id, request.revision, super::now())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    super::delivery::kick();
+    Ok(())
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDraftRow {
+    pub id: String,
+    pub label: String,
+    pub api_provider: crate::credentials::ApiProvider,
+    pub auth_type: String,
+}
+
+pub fn account_draft_rows(orch: &Orchestrator) -> Vec<AccountDraftRow> {
+    orch.get_credential_store()
+        .as_ref()
+        .map(account_draft_rows_from_store)
+        .unwrap_or_default()
+}
+
+fn account_draft_rows_from_store(
+    store: &crate::credentials::CredentialStore,
+) -> Vec<AccountDraftRow> {
+    let mut accounts: Vec<_> = store
+        .accounts
+        .iter()
+        .filter(|account| account.project_id.is_none())
+        .collect();
+    accounts.sort_by_key(|account| account.sort_order);
+    accounts
+        .into_iter()
+        .map(|account| AccountDraftRow {
+            id: account.id.clone(),
+            label: account.label.clone(),
+            api_provider: account.api_provider,
+            auth_type: crate::credentials::AccountInfo::from(account).auth_type,
+        })
+        .collect()
+}
+
+pub fn accounts_from_digest<'a>(
+    rows: &[AccountDraftRow],
+    providers: impl IntoIterator<Item = &'a crate::credentials::ApiProvider>,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let projection = providers
+        .into_iter()
+        .map(|provider| {
+            let ordered_rows = rows
+                .iter()
+                .filter(|row| row.api_provider == *provider)
+                .map(|row| (&row.id, &row.label))
+                .collect::<Vec<_>>();
+            serde_json::to_string(provider).map(|key| (key, ordered_rows))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>, _>>()
+        .map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(&projection).map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
 pub fn approval_host() -> Option<String> {
     hostname::get()
         .ok()?
@@ -230,11 +321,562 @@ impl DocumentProposal {
     }
 }
 
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct AccountsDraft {
+    add: Vec<AccountAdd>,
+    update: Vec<AccountUpdate>,
+    remove: Vec<String>,
+    order: Option<AccountOrder>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AccountAdd {
+    api_provider: crate::credentials::ApiProvider,
+    label: String,
+    auth: AccountAddAuth,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AccountAddAuth {
+    ApiKey,
+    SignIn,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct AccountUpdate {
+    id: String,
+    label: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct AccountOrder {
+    provider: crate::credentials::ApiProvider,
+    ids: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountKeyInput {
+    pub add_index: usize,
+    #[serde(deserialize_with = "deserialize_account_key")]
+    pub key: zeroize::Zeroizing<String>,
+}
+
+fn deserialize_account_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<zeroize::Zeroizing<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(deserializer).map(zeroize::Zeroizing::new)
+}
+
+pub fn bind_account_keys(
+    facts: &SettingsChangeFacts,
+    keys: Vec<AccountKeyInput>,
+) -> Result<std::collections::BTreeMap<usize, zeroize::Zeroizing<String>>, String> {
+    if facts.section != SettingsSection::Accounts {
+        return Err("Account keys can only be supplied for an Accounts draft".into());
+    }
+    let draft = AccountsDraft::parse(facts.value.clone())?;
+    let invalid = || "Supply exactly one nonempty key for each API-key addition".to_string();
+    let mut bound = std::collections::BTreeMap::new();
+    for input in keys {
+        if input.key.trim().is_empty()
+            || !draft
+                .add
+                .get(input.add_index)
+                .is_some_and(|add| matches!(add.auth, AccountAddAuth::ApiKey))
+            || bound.insert(input.add_index, input.key).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    if bound.len()
+        != draft
+            .add
+            .iter()
+            .filter(|add| matches!(add.auth, AccountAddAuth::ApiKey))
+            .count()
+    {
+        return Err(invalid());
+    }
+    Ok(bound)
+}
+
+impl AccountsDraft {
+    fn parse(value: Value) -> Result<Self, String> {
+        refuse_accounts_auth_value(&value)?;
+        let draft: Self = serde_json::from_value(value).map_err(|_| "Invalid Accounts draft")?;
+        if draft
+            .add
+            .iter()
+            .map(|add| &add.label)
+            .chain(draft.update.iter().map(|update| &update.label))
+            .any(|label| label.trim().is_empty() || label.chars().any(char::is_control))
+        {
+            return Err("Account labels must be nonempty and contain no control characters".into());
+        }
+        Ok(draft)
+    }
+
+    fn floor(&self) -> cairn_common::identity::VerificationLevel {
+        use cairn_common::identity::VerificationLevel::OperatorCredential;
+        use cairn_common::operator_floor::floor_for;
+
+        let mut floor = OperatorCredential;
+        let mut include = |command, args: Value| {
+            floor = floor.max(floor_for(command, &args).unwrap_or(OperatorCredential));
+        };
+        for add in &self.add {
+            match add.auth {
+                AccountAddAuth::ApiKey => include(
+                    "add_account",
+                    json!({"apiProvider": add.api_provider, "label": add.label, "authType": "api_key"}),
+                ),
+                AccountAddAuth::SignIn => include(
+                    "connect_provider_oauth",
+                    json!({"apiProvider": add.api_provider}),
+                ),
+            }
+        }
+        for update in &self.update {
+            include(
+                "update_account",
+                json!({"id": update.id, "label": update.label}),
+            );
+        }
+        for id in &self.remove {
+            include("remove_account", json!({"id": id}));
+        }
+        if let Some(order) = &self.order {
+            include(
+                "reorder_accounts",
+                json!({"apiProvider": order.provider, "orderedIds": order.ids}),
+            );
+        }
+        floor
+    }
+
+    fn changes(
+        &self,
+        rows: &[AccountDraftRow],
+    ) -> Result<(String, Vec<cairn_common::requests::SettingsValueChange>), String> {
+        use std::collections::{HashMap, HashSet};
+
+        let by_id: HashMap<_, _> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
+        let mut touched = HashSet::new();
+        let mut edited = HashSet::new();
+        let mut diff = Vec::new();
+        for add in &self.add {
+            use crate::credentials::ApiProvider;
+            let supported = match add.auth {
+                AccountAddAuth::ApiKey => matches!(
+                    add.api_provider,
+                    ApiProvider::Anthropic
+                        | ApiProvider::OpenAI
+                        | ApiProvider::Google
+                        | ApiProvider::OpenRouter
+                        | ApiProvider::OpenCode
+                        | ApiProvider::TypeSafe
+                ),
+                AccountAddAuth::SignIn => {
+                    matches!(
+                        add.api_provider,
+                        ApiProvider::Anthropic | ApiProvider::OpenAI
+                    )
+                }
+            };
+            if !supported {
+                return Err(
+                    "This provider does not support the requested account authentication".into(),
+                );
+            }
+            touched.insert(add.api_provider);
+            document_diff(
+                vec!["add".into(), (diff.len() + 1).to_string()],
+                None,
+                Some(&json!(add)),
+                &mut diff,
+            );
+        }
+        for update in &self.update {
+            let row = by_id.get(update.id.as_str()).ok_or("Unknown account ID")?;
+            if !edited.insert(update.id.as_str()) {
+                return Err("An account cannot be updated or removed more than once".into());
+            }
+            touched.insert(row.api_provider);
+            document_diff(
+                vec!["label".into(), row.id.clone()],
+                Some(&json!(row.label)),
+                Some(&json!(update.label)),
+                &mut diff,
+            );
+        }
+        for id in &self.remove {
+            let row = by_id.get(id.as_str()).ok_or("Unknown account ID")?;
+            if !edited.insert(id.as_str()) {
+                return Err("An account cannot be updated or removed more than once".into());
+            }
+            touched.insert(row.api_provider);
+            document_diff(
+                vec!["remove".into(), row.id.clone()],
+                Some(&json!(row)),
+                None,
+                &mut diff,
+            );
+        }
+        if let Some(order) = &self.order {
+            let before: Vec<_> = rows
+                .iter()
+                .filter(|row| row.api_provider == order.provider && !self.remove.contains(&row.id))
+                .map(|row| row.id.as_str())
+                .collect();
+            let after: HashSet<_> = order.ids.iter().map(String::as_str).collect();
+            if after.len() != order.ids.len()
+                || after != before.iter().copied().collect()
+                || self
+                    .add
+                    .iter()
+                    .any(|add| add.api_provider == order.provider)
+            {
+                return Err("Order must contain each remaining account for its provider once, with no new accounts for that provider".into());
+            }
+            touched.insert(order.provider);
+            document_diff(
+                vec!["order".into()],
+                Some(&json!(before)),
+                Some(&json!(order.ids)),
+                &mut diff,
+            );
+        }
+        if diff.is_empty() {
+            return Err("Accounts draft has no changes".into());
+        }
+        Ok((accounts_from_digest(rows, &touched)?, diff))
+    }
+}
+
+pub(crate) async fn recover_inline_account_attempts(orch: &Orchestrator) -> Result<(), String> {
+    use cairn_common::requests::{RequestKind, RequestState};
+    use cairn_db::storage::requests as store;
+
+    let attempts = store::unresolved_claims(&orch.db.local, RequestKind::SettingsChange)
+        .await
+        .map_err(|error| error.to_string())?;
+    for attempt in attempts {
+        if attempt.state != RequestState::Acting
+            || !draft(attempt.acceptance.target.as_deref())
+                .is_ok_and(|facts| facts.section == SettingsSection::Accounts)
+        {
+            continue;
+        }
+        let adapter = orch.operator_requests.consumer("settings_change")?;
+        let context = super::recover_claimed_request(
+            orch,
+            &attempt.authorization_event_id,
+            &attempt.acceptance,
+            adapter,
+        )
+        .await?;
+        context
+            .report(
+                orch,
+                &format!("settings_change:{}", attempt.id),
+                ConsumerReport {
+                    outcome: RequestAttemptOutcome::Inconclusive,
+                    document: json!({
+                        "error": "Account confirmation was interrupted. Check Accounts before trying again.",
+                    }),
+                    settled: true,
+                    built_commit: None,
+                },
+            )
+            .await?;
+    }
+    super::delivery::kick();
+    Ok(())
+}
+
+pub(super) async fn dispatch_account_edits(
+    orch: &Orchestrator,
+    context: &AcceptedRequestContext,
+    facts: &SettingsChangeFacts,
+    keys: std::collections::BTreeMap<usize, zeroize::Zeroizing<String>>,
+) -> Result<(), String> {
+    let mut signed_in = std::collections::BTreeMap::new();
+    let result = async {
+        context.recheck_claim(orch).await?;
+        validate_facts(orch, facts).await?;
+        let draft = AccountsDraft::parse(facts.value.clone())?;
+        for (index, add) in draft.add.iter().enumerate() {
+            if matches!(add.auth, AccountAddAuth::SignIn) {
+                let id = sign_in_account(orch, context, add).await?;
+                signed_in.insert(index, id);
+            }
+        }
+        context.recheck_claim(orch).await?;
+        apply_account_edits(orch, facts, keys, &signed_in)
+    }
+    .await;
+    if result.is_err() {
+        for id in signed_in.values() {
+            if let Err(error) = orch.remove_account(id) {
+                tracing::warn!(%error, "Could not discard account from unsettled settings sign-in");
+            }
+        }
+    }
+    let (outcome, document) = match &result {
+        Ok(()) => (RequestAttemptOutcome::Done, json!({"applied": true})),
+        Err(error) => (RequestAttemptOutcome::Failed, json!({"error": error})),
+    };
+    context
+        .report(
+            orch,
+            &format!("settings_change:{}", context.acceptance().attempt_id),
+            ConsumerReport {
+                outcome,
+                document,
+                settled: true,
+                built_commit: None,
+            },
+        )
+        .await?;
+    super::delivery::kick();
+    result
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAccountsSignIn {
+    api_provider: crate::credentials::ApiProvider,
+    login_id: String,
+    manual_url: Option<String>,
+}
+
+pub(crate) type PendingAccountsSignIns =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, PendingAccountsSignIn>>>;
+
+struct PublishedAccountSignIn {
+    pending: PendingAccountsSignIns,
+    request_ids: Vec<String>,
+}
+
+impl Drop for PublishedAccountSignIn {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            for id in &self.request_ids {
+                pending.remove(id);
+            }
+        }
+    }
+}
+
+pub fn pending_accounts_sign_in(
+    orch: &Orchestrator,
+    request_id: &str,
+) -> Result<Option<PendingAccountsSignIn>, String> {
+    Ok(orch
+        .pending_account_sign_ins
+        .lock()
+        .map_err(|_| "Could not read the active Accounts sign-in")?
+        .get(request_id)
+        .cloned())
+}
+
+async fn sign_in_account(
+    orch: &Orchestrator,
+    context: &AcceptedRequestContext,
+    add: &AccountAdd,
+) -> Result<String, String> {
+    use crate::credentials::{ApiProvider, RoutedProvider};
+    use crate::orchestrator::account_events::{request_sign_in_settlement, SignInInitiator};
+    use cairn_models::subscription::{SignInStart, SignInTarget};
+
+    let provider = match add.api_provider {
+        ApiProvider::Anthropic => RoutedProvider::Claude,
+        ApiProvider::OpenAI => RoutedProvider::Codex,
+        _ => return Err("This provider does not support account sign-in".into()),
+    };
+    let acceptance = context.acceptance();
+    let initiator = SignInInitiator::attributed(
+        acceptance.operator.clone(),
+        acceptance.appearance.clone(),
+        Some(context.event_id().into()),
+    )?;
+    let reference = uuid::Uuid::new_v4().to_string();
+    let started = orch
+        .start_provider_sign_in_with_ref(
+            reference.clone(),
+            provider,
+            SignInTarget::New,
+            None,
+            initiator,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let pending = match started {
+        SignInStart::Connected { account } if account.api_provider == add.api_provider => {
+            return Ok(account.id);
+        }
+        SignInStart::Pending {
+            sign_in_ref,
+            open_url,
+            ..
+        } if sign_in_ref == reference => PendingAccountsSignIn {
+            api_provider: add.api_provider,
+            login_id: sign_in_ref,
+            manual_url: open_url,
+        },
+        _ => return Err("Provider sign-in did not match the reviewed addition".into()),
+    };
+    let _publication = PublishedAccountSignIn {
+        pending: orch.pending_account_sign_ins.clone(),
+        request_ids: acceptance.request_ids.clone(),
+    };
+    {
+        let mut current = orch
+            .pending_account_sign_ins
+            .lock()
+            .map_err(|_| "Could not expose the active Accounts sign-in")?;
+        for id in &acceptance.request_ids {
+            current.insert(id.clone(), pending.clone());
+        }
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(240);
+    loop {
+        if let Some(result) =
+            request_sign_in_settlement(&orch.db.local, &reference, context.event_id(), provider)
+                .await?
+        {
+            return result;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            orch.subscriptions().cancel_sign_in(orch, &reference);
+            return Err("Provider sign-in timed out".into());
+        }
+        if let Err(error) = context.recheck_claim(orch).await {
+            orch.subscriptions().cancel_sign_in(orch, &reference);
+            return Err(error);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+fn apply_account_edits(
+    orch: &Orchestrator,
+    facts: &SettingsChangeFacts,
+    mut keys: std::collections::BTreeMap<usize, zeroize::Zeroizing<String>>,
+    signed_in: &std::collections::BTreeMap<usize, String>,
+) -> Result<(), String> {
+    use crate::credentials::ProviderAuth;
+
+    let draft = AccountsDraft::parse(facts.value.clone())?;
+    let validate = |store: &crate::credentials::CredentialStore| -> Result<(), String> {
+        let mut baseline = account_draft_rows_from_store(store);
+        baseline.retain(|row| !signed_in.values().any(|id| *id == row.id));
+        let (digest, diff) = draft.changes(&baseline)?;
+        if digest != facts.from_digest || diff != facts.diff {
+            return Err("Provider accounts changed; review a fresh draft".into());
+        }
+        Ok(())
+    };
+    orch.edit_accounts_after(
+        || {
+            if !draft.remove.is_empty() {
+                let store = orch.get_credential_store().ok_or("No identity store")?;
+                validate(&store)?;
+                for id in &draft.remove {
+                    orch.release_account_profile(id)?;
+                }
+            }
+            Ok(())
+        },
+        |store| {
+            validate(store)?;
+            for (index, add) in draft.add.iter().enumerate() {
+                if matches!(add.auth, AccountAddAuth::SignIn) {
+                    let id = signed_in
+                        .get(&index)
+                        .ok_or("Missing provider sign-in result")?;
+                    if !store.accounts.iter().any(|account| {
+                        account.id == *id
+                            && account.api_provider == add.api_provider
+                            && account.project_id.is_none()
+                    }) {
+                        return Err(
+                            "The signed-in account no longer matches the reviewed addition".into(),
+                        );
+                    }
+                    Orchestrator::set_account_label(store, id, Some(add.label.clone()))?;
+                    continue;
+                }
+                let mut key = keys.remove(&index).ok_or("Missing account key")?;
+                store.add_account(
+                    add.api_provider,
+                    add.label.clone(),
+                    ProviderAuth::ApiKey {
+                        value: std::mem::take(&mut *key),
+                    },
+                    None,
+                    chrono::Utc::now().timestamp(),
+                );
+            }
+            for update in &draft.update {
+                Orchestrator::set_account_label(store, &update.id, Some(update.label.clone()))?;
+            }
+            for id in &draft.remove {
+                store.remove_account(id)?;
+            }
+            if let Some(order) = &draft.order {
+                Orchestrator::set_account_order(store, order.provider, &order.ids);
+            }
+            Ok(())
+        },
+    )?;
+    orch.account_changes_committed(&draft.remove);
+    Ok(())
+}
+
+#[derive(Clone)]
 struct DraftRevision {
     proposer: cairn_common::identity::PrincipalRef,
     rationale: Option<String>,
     edited_by_operator: bool,
     number: i64,
+}
+
+fn account_proposed_facts(
+    rows: &[AccountDraftRow],
+    value: Value,
+    from_digest: Option<&str>,
+    revision: DraftRevision,
+) -> Result<SettingsChangeFacts, String> {
+    let DraftRevision {
+        proposer,
+        rationale,
+        edited_by_operator,
+        number: revision,
+    } = revision;
+    let proposal = AccountsDraft::parse(value)?;
+    let (digest, diff) = proposal.changes(rows)?;
+    if from_digest.is_some_and(|expected| expected != digest) {
+        return Err("Provider accounts changed; read Accounts and propose again".into());
+    }
+    Ok(SettingsChangeFacts {
+        section: SettingsSection::Accounts,
+        value: serde_json::to_value(&proposal).map_err(|error| error.to_string())?,
+        summary: format!("{} changes to provider accounts", diff.len()),
+        diff,
+        from_digest: digest,
+        rationale,
+        proposer,
+        edited_by_operator,
+        floor: proposal.floor(),
+        revision,
+    })
 }
 
 async fn proposed_facts(
@@ -244,6 +886,9 @@ async fn proposed_facts(
     from_digest: Option<&str>,
     revision: DraftRevision,
 ) -> Result<SettingsChangeFacts, String> {
+    if section == SettingsSection::Accounts {
+        return account_proposed_facts(&account_draft_rows(orch), value, from_digest, revision);
+    }
     let DraftRevision {
         proposer,
         rationale,
@@ -301,6 +946,29 @@ pub async fn apply_with_grant(
     Ok(true)
 }
 
+pub fn accounts_patch_baseline(orch: &Orchestrator, value: Value) -> Result<String, String> {
+    AccountsDraft::parse(value)?
+        .changes(&account_draft_rows(orch))
+        .map(|(digest, _)| digest)
+}
+
+pub fn refuse_accounts_auth_value(payload: &Value) -> Result<(), String> {
+    fn contains_auth_value(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => {
+                fields.contains_key("authValue") || fields.values().any(contains_auth_value)
+            }
+            Value::Array(values) => values.iter().any(contains_auth_value),
+            _ => false,
+        }
+    }
+
+    if contains_auth_value(payload) {
+        return Err("The operator enters the key on the card; omit authValue.".into());
+    }
+    Ok(())
+}
+
 fn filing_payload(payload: &Value) -> Result<(Value, Option<String>, bool), String> {
     let object = payload
         .as_object()
@@ -349,6 +1017,9 @@ pub async fn propose_against(
     use cairn_common::requests::{RequestContribution, RequestKind, RequestRequirements};
     use cairn_db::storage::requests as store;
 
+    if section == SettingsSection::Accounts {
+        refuse_accounts_auth_value(payload)?;
+    }
     let (value, rationale, wait) = filing_payload(payload)?;
     let origin = super::origin(orch, request).await?;
     let facts = proposed_facts(
@@ -425,6 +1096,9 @@ pub async fn revise(
         return Err("The open settings draft changed; read it again".into());
     }
     let prior = draft(current.target.as_deref())?;
+    if prior.section == SettingsSection::Accounts {
+        refuse_accounts_auth_value(&value)?;
+    }
     let destination_id = |draft: &serde_json::Value| {
         draft
             .pointer("/destination/id")
@@ -436,19 +1110,31 @@ pub async fn revise(
     {
         return Err("A revised Backups draft must keep the same destination".into());
     }
-    let facts = proposed_facts(
-        orch,
-        prior.section,
-        value,
-        Some(&prior.from_digest),
-        DraftRevision {
-            proposer: prior.proposer,
-            rationale: prior.rationale,
-            edited_by_operator: true,
-            number: prior.revision + 1,
-        },
-    )
-    .await?;
+    let revision_info = DraftRevision {
+        proposer: prior.proposer.clone(),
+        rationale: prior.rationale.clone(),
+        edited_by_operator: true,
+        number: prior.revision + 1,
+    };
+    let facts = if prior.section == SettingsSection::Accounts {
+        let rows = account_draft_rows(orch);
+        account_proposed_facts(
+            &rows,
+            prior.value,
+            Some(&prior.from_digest),
+            revision_info.clone(),
+        )?;
+        account_proposed_facts(&rows, value, None, revision_info)?
+    } else {
+        proposed_facts(
+            orch,
+            prior.section,
+            value,
+            Some(&prior.from_digest),
+            revision_info,
+        )
+        .await?
+    };
     let target = serde_json::to_string(&facts).map_err(|error| error.to_string())?;
     store::revise_settings_draft(&orch.db.local, &current.id, revision, target, super::now())
         .await
@@ -501,10 +1187,15 @@ pub(super) fn require_desktop(
 pub(super) fn target_floor(
     target: Option<&str>,
 ) -> Result<cairn_common::identity::VerificationLevel, String> {
-    Ok(draft(target)?.floor)
+    let facts = draft(target)?;
+    if facts.section == SettingsSection::Accounts {
+        let current = AccountsDraft::parse(facts.value)?.floor();
+        return Ok(facts.floor.max(current));
+    }
+    Ok(facts.floor)
 }
 
-fn draft(target: Option<&str>) -> Result<SettingsChangeFacts, String> {
+pub(super) fn draft(target: Option<&str>) -> Result<SettingsChangeFacts, String> {
     serde_json::from_str(target.ok_or("The request has no settings draft")?)
         .map_err(|error| format!("Invalid settings draft: {error}"))
 }
@@ -552,6 +1243,9 @@ impl RequestConsumer for SettingsChangeConsumer {
     ) -> Result<(), String> {
         require_desktop(&acceptance.appearance)?;
         let draft = draft(acceptance.target.as_deref())?;
+        if draft.section == SettingsSection::Accounts {
+            return Err("Accounts drafts require dedicated desktop confirmation".into());
+        }
         validate_facts(orch, &draft).await?;
         super::meets_verification_floor(acceptance.kind, draft.floor, &acceptance.appearance, None)
     }
@@ -634,5 +1328,129 @@ impl RequestConsumer for SettingsChangeConsumer {
                 },
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod accounts_tests {
+    use super::*;
+
+    #[test]
+    fn account_drafts_inherit_each_settings_act_floor() {
+        use cairn_common::identity::VerificationLevel::OperatorCredential;
+        use cairn_common::operator_floor::floor_for;
+
+        for (command, draft, settings_args) in [
+            (
+                "add_account",
+                json!({"add":[{"apiProvider":"openrouter","label":"Work","auth":"api_key"}]}),
+                json!({"apiProvider":"openrouter","label":"Work","authType":"api_key"}),
+            ),
+            (
+                "connect_provider_oauth",
+                json!({"add":[{"apiProvider":"openai","label":"Work","auth":"sign_in"}]}),
+                json!({"apiProvider":"openai"}),
+            ),
+            (
+                "update_account",
+                json!({"update":[{"id":"account","label":"New"}]}),
+                json!({"id":"account","label":"New"}),
+            ),
+            (
+                "remove_account",
+                json!({"remove":["account"]}),
+                json!({"id":"account"}),
+            ),
+            (
+                "reorder_accounts",
+                json!({"order":{"provider":"openrouter","ids":["account"]}}),
+                json!({"apiProvider":"openrouter","orderedIds":["account"]}),
+            ),
+        ] {
+            let settings_floor = floor_for(command, &settings_args).unwrap_or(OperatorCredential);
+            assert_eq!(AccountsDraft::parse(draft).unwrap().floor(), settings_floor);
+            assert_eq!(
+                settings_floor, OperatorCredential,
+                "{command} needs a metadata-only Accounts proof ceremony at its new floor",
+            );
+        }
+    }
+
+    #[test]
+    fn account_draft_baseline_includes_only_touched_providers() {
+        use crate::credentials::ApiProvider;
+
+        let proposal = AccountsDraft::parse(json!({
+            "add": [{"apiProvider": "openrouter", "label": "Routing", "auth": "api_key"}],
+        }))
+        .unwrap();
+        let empty = proposal.changes(&[]).unwrap().0;
+        let mut row = AccountDraftRow {
+            id: "existing".into(),
+            label: "Personal".into(),
+            api_provider: ApiProvider::Anthropic,
+            auth_type: "api_key".into(),
+        };
+        assert_eq!(proposal.changes(&[row.clone()]).unwrap().0, empty);
+        row.api_provider = ApiProvider::OpenRouter;
+        let occupied = proposal.changes(&[row.clone()]).unwrap().0;
+        assert_ne!(occupied, empty);
+        row.label = "Work".into();
+        assert_ne!(proposal.changes(&[row]).unwrap().0, occupied);
+
+        let error = AccountsDraft::parse(json!({
+            "add": [{
+                "apiProvider": "openrouter",
+                "label": "Routing",
+                "auth": "api_key",
+                "authValue": "synthetic-sentinel",
+            }]
+        }))
+        .err()
+        .expect("agent-supplied credentials must be refused");
+        assert!(error.contains("omit authValue"));
+        assert!(!error.contains("synthetic-sentinel"));
+    }
+
+    #[test]
+    fn confirmation_keys_match_only_api_key_additions() {
+        let value = json!({
+            "add": [
+                {"apiProvider": "anthropic", "label": "Work", "auth": "sign_in"},
+                {"apiProvider": "openrouter", "label": "Routing", "auth": "api_key"}
+            ]
+        });
+        let facts = SettingsChangeFacts {
+            section: SettingsSection::Accounts,
+            value,
+            summary: "Add accounts".into(),
+            diff: vec![],
+            from_digest: "baseline".into(),
+            rationale: None,
+            proposer: cairn_common::identity::PrincipalRef::Human {
+                issuer: "test".into(),
+                subject: "operator".into(),
+                organization: None,
+            },
+            floor: cairn_common::identity::VerificationLevel::OperatorCredential,
+            revision: 1,
+            edited_by_operator: false,
+        };
+        let input = |add_index, key: &str| AccountKeyInput {
+            add_index,
+            key: zeroize::Zeroizing::new(key.into()),
+        };
+        let valid = bind_account_keys(&facts, vec![input(1, "synthetic")]).unwrap();
+        assert_eq!(valid.get(&1).map(|key| key.as_str()), Some("synthetic"));
+        for invalid in [
+            vec![],
+            vec![input(0, "synthetic")],
+            vec![input(1, " ")],
+            vec![input(1, "synthetic"), input(1, "synthetic")],
+            vec![input(1, "synthetic"), input(2, "synthetic")],
+        ] {
+            let error = bind_account_keys(&facts, invalid).unwrap_err();
+            assert!(!error.contains("synthetic"));
+        }
     }
 }

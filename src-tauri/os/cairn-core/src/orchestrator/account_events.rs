@@ -262,6 +262,41 @@ pub(crate) async fn history_for_account(
     .collect()
 }
 
+pub(crate) async fn request_sign_in_settlement(
+    db: &LocalDb,
+    sign_in_ref: &str,
+    authorization_event_id: &str,
+    provider: RoutedProvider,
+) -> Result<Option<Result<String, String>>, String> {
+    let events = db
+        .query_all(
+            "SELECT settled.kind, settled.account_id
+             FROM account_credential_events started
+             JOIN account_credential_events settled ON settled.sign_in_ref = started.sign_in_ref
+             WHERE started.sign_in_ref = ?1 AND started.authorization_event_id = ?2
+               AND started.provider = ?3 AND settled.provider = ?3
+               AND started.kind = 'sign_in_started' AND settled.kind <> 'sign_in_started'",
+            (
+                sign_in_ref.to_owned(),
+                authorization_event_id.to_owned(),
+                provider.backend().to_owned(),
+            ),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .map_err(|_| "Could not read the provider sign-in result")?;
+    Ok(events
+        .into_iter()
+        .next()
+        .map(|(kind, id)| match (CredentialEventKind::parse(&kind), id) {
+            (Some(CredentialEventKind::Completed), Some(id)) => Ok(id),
+            (Some(CredentialEventKind::Cancelled), _) => {
+                Err("Provider sign-in was cancelled".into())
+            }
+            _ => Err("Provider sign-in did not complete".into()),
+        }))
+}
+
 impl Orchestrator {
     /// Start signing a subscription account in: the one entry every door uses.
     ///
@@ -276,7 +311,24 @@ impl Orchestrator {
         project_id: Option<String>,
         initiator: SignInInitiator,
     ) -> Result<SignInStart, SignInError> {
-        let sign_in_ref = uuid::Uuid::new_v4().to_string();
+        self.start_provider_sign_in_with_ref(
+            uuid::Uuid::new_v4().to_string(),
+            provider,
+            target,
+            project_id,
+            initiator,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_provider_sign_in_with_ref(
+        &self,
+        sign_in_ref: String,
+        provider: RoutedProvider,
+        target: SignInTarget,
+        project_id: Option<String>,
+        initiator: SignInInitiator,
+    ) -> Result<SignInStart, SignInError> {
         if provider == RoutedProvider::Agy {
             return self
                 .start_agy_sign_in(sign_in_ref, target, project_id, initiator)
@@ -383,6 +435,38 @@ mod tests {
             .await
             .is_err());
         assert_eq!(count(&db).await, 1);
+        assert_eq!(
+            request_sign_in_settlement(&db, "ref-1", "authz-1", RoutedProvider::Claude)
+                .await
+                .unwrap(),
+            None,
+        );
+        let completed = SignInOutcome::Completed {
+            account_id: "acc_1".into(),
+            email: None,
+            plan: None,
+        };
+        append_settled(&db, "ref-1", RoutedProvider::Claude, &completed, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            request_sign_in_settlement(&db, "ref-1", "authz-1", RoutedProvider::Claude)
+                .await
+                .unwrap(),
+            Some(Ok("acc_1".into())),
+        );
+        for (reference, event, provider) in [
+            ("ref-other", "authz-1", RoutedProvider::Claude),
+            ("ref-1", "authz-other", RoutedProvider::Claude),
+            ("ref-1", "authz-1", RoutedProvider::Codex),
+        ] {
+            assert_eq!(
+                request_sign_in_settlement(&db, reference, event, provider)
+                    .await
+                    .unwrap(),
+                None,
+            );
+        }
     }
 
     #[tokio::test]

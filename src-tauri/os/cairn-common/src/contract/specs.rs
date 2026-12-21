@@ -1184,7 +1184,7 @@ pub(crate) const SETTINGS_GIT_IDENTITIES: KeySpec = KeySpec::new(
 pub(crate) const SETTINGS_ACCOUNTS: KeySpec = KeySpec::new(
     "accounts",
     KeyType::Object,
-    "{add[{provider,label,authType,authValue?}], update[{id,label}], remove[ids], order{provider,ids}} (api_key|oauth_token|base_url only; Claude sign-in stays UI-only)",
+    "{add[{apiProvider,label,auth}], update[{id,label}], remove[ids], order{provider,ids}}; auth is api_key or sign_in. Files an operator confirmation draft; omit authValue.",
 );
 pub(crate) const SETTINGS_KEYBINDS: KeySpec = KeySpec::new(
     "keybinds",

@@ -1581,11 +1581,61 @@ pub(crate) async fn accept_with(
     appearance: &AppearanceSnapshot,
     key: Option<&store::KeyProofSettlement>,
 ) -> Result<AcceptOutcome, String> {
+    accept_inner(
+        orch,
+        id,
+        revision,
+        facts_version,
+        principal,
+        appearance,
+        key,
+        None,
+    )
+    .await
+}
+
+pub async fn confirm_accounts_settings_change(
+    orch: &Orchestrator,
+    id: &str,
+    revision: i64,
+    facts_version: i64,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    keys: Vec<settings_change::AccountKeyInput>,
+) -> Result<AcceptOutcome, String> {
+    settings_change::require_desktop(appearance)?;
+    accept_inner(
+        orch,
+        id,
+        revision,
+        facts_version,
+        principal,
+        appearance,
+        None,
+        Some(keys),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_inner(
+    orch: &Orchestrator,
+    id: &str,
+    revision: i64,
+    facts_version: i64,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    key: Option<&store::KeyProofSettlement>,
+    mut account_keys: Option<Vec<settings_change::AccountKeyInput>>,
+) -> Result<AcceptOutcome, String> {
     use cairn_common::requests::materiality::{
         compare, needs_reask, summary, Class, Current, Shown,
     };
     let request = require_request(orch, id).await?;
     validate_operator(principal, appearance)?;
+    if account_keys.is_some() && request.kind != RequestKind::SettingsChange {
+        return Err("Account confirmation requires an Accounts settings draft".into());
+    }
     if request.kind == RequestKind::SettingsChange {
         settings_change::require_desktop(appearance)?;
         if request.state == RequestState::Withdrawn
@@ -1764,6 +1814,43 @@ pub(crate) async fn accept_with(
                  this acceptance"
                     .into(),
             ));
+        }
+        if let Some(keys) = account_keys.take() {
+            let reviewed: SettingsChangeFacts = serde_json::from_value(shown.document.clone())
+                .map_err(|_| "The displayed settings draft is invalid")?;
+            let frozen = settings_change::draft(envelope.target.as_deref())?;
+            if reviewed != frozen
+                || shown.document != facts.document
+                || facts_version != current_version
+                || revision != envelope.revision
+            {
+                return changed(orch, &request, vec![], FACTS_REPLACED.into()).await;
+            }
+            let keys = settings_change::bind_account_keys(&frozen, keys)?;
+            let runner = orch.clone();
+            // WHY: The database may commit the claim after the desktop disconnects.
+            // The one-shot effect and its report must share that claim's lifetime.
+            cairn_common::task::spawn(async move {
+                let claim_id = uuid::Uuid::new_v4().to_string();
+                let attempt =
+                    store::accept_inline_settings_request(&runner.db.local, &envelope, &claim_id)
+                        .await
+                        .map_err(|error| refused(&runner, &request, error.to_string()))?;
+                let context = AcceptedRequestContext {
+                    event_id: attempt.authorization_event_id,
+                    claim_id,
+                    acceptance: envelope,
+                    adapter,
+                };
+                settings_change::dispatch_account_edits(&runner, &context, &frozen, keys).await
+            })
+            .await
+            .map_err(|_| {
+                "Accounts confirmation was interrupted. Check Accounts before retrying."
+            })??;
+            return Ok(AcceptOutcome::Accepted {
+                request: require_request(orch, id).await?,
+            });
         }
         check_snapshot(orch, &request, facts, &envelope, adapter.as_ref())
             .await

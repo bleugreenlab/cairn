@@ -13,6 +13,23 @@ pub(super) async fn dispatch(
     dry_run: bool,
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<(String, Option<serde_json::Value>)>> {
+    if let Some(payload) = item
+        .payload
+        .as_ref()
+        .filter(|_| item.mode == ChangeMode::Patch)
+    {
+        let accounts = match resource {
+            CairnResource::Settings => payload.get("accounts"),
+            CairnResource::SettingsSection {
+                section: cairn_uri::SettingsSection::Accounts,
+            } => Some(payload),
+            _ => None,
+        };
+        if let Some(accounts) = accounts {
+            cairn_core::operator_requests::settings_change::refuse_accounts_auth_value(accounts)
+                .map_err(|error| build_failure(index, item, error))?;
+        }
+    }
     let mut data = None;
     let draft = item
         .payload
@@ -92,8 +109,9 @@ pub(super) async fn dispatch(
                 ));
             }
             let why = match section {
-                cairn_uri::SettingsSection::Accounts => "Provider account drafts are a separate follow-up to cairn://p/cairn/9718; use the existing accounts settings write",
-                cairn_uri::SettingsSection::Github => "GitHub connection drafts are a separate follow-up to cairn://p/cairn/9718",
+                cairn_uri::SettingsSection::Github => {
+                    "GitHub connection drafts are a separate follow-up to cairn://p/cairn/9718"
+                }
                 _ => "This settings section does not accept drafts",
             };
             return Err(build_failure(index, item, why));
@@ -111,7 +129,7 @@ async fn workspace_document(
 ) -> Result<(String, Vec<String>), String> {
     use super::super::settings::{expected_revision, whole_document_draft_section};
     use cairn_core::operator_requests::settings_change::{
-        apply_with_grant, document_snapshot, propose_against,
+        accounts_patch_baseline, apply_with_grant, document_snapshot, propose_against,
     };
     use cairn_uri::SettingsSection;
 
@@ -132,6 +150,8 @@ async fn workspace_document(
                         cairn_config::storage::load_saved_storage(&orch.config_dir)
                             .digest()
                             .to_owned()
+                    } else if section == SettingsSection::Accounts {
+                        accounts_patch_baseline(orch, remaining[section.as_str()].clone())?
                     } else {
                         document_snapshot(orch, section)?.1
                     };

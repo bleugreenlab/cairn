@@ -1,5 +1,3 @@
-//! Canonical channel slash-command vocabulary shared by routing and providers.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelCommandSpec {
     pub name: &'static str,
@@ -7,8 +5,6 @@ pub struct ChannelCommandSpec {
     pub takes_argument: bool,
 }
 
-/// Every command a channel answers. Providers that publish a command menu
-/// (Telegram's `setMyCommands`, on every provider start) publish exactly this.
 pub const CHANNEL_COMMANDS: &[ChannelCommandSpec] = &[ChannelCommandSpec {
     name: "help",
     description: "Show where your messages go",

@@ -1,5 +1,3 @@
-//! Snapshot data rendered by channel providers; derived from application state by the caller.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

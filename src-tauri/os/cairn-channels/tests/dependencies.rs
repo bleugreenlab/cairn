@@ -1,4 +1,3 @@
-//! Provider adapters and their tests must build without the application runtime.
 #[path = "../../cairn-models/tests/support/workspace_metadata.rs"]
 mod workspace_metadata;
 
@@ -55,11 +54,9 @@ fn provider_and_test_graph_do_not_depend_on_runtime() {
                     name,
                     "cairn-core" | "cairn-db" | "cairn-transport" | "cairn-checkenv" | "turso"
                 ),
-                "{root} must not reach runtime dependency {name}"
+                "{root} must not reach runtime dependency {name}: provider adapters and their tests build without the application runtime (normal and build edges are followed from every crate, dev edges only from {root})"
             );
             for dependency in nodes[id]["deps"].as_array().unwrap() {
-                // Include normal/build edges everywhere and dev edges at the
-                // root. Dependency crates' tests are not part of this build.
                 if dependency["dep_kinds"]
                     .as_array()
                     .unwrap()

@@ -1,8 +1,3 @@
-//! Human-facing channel transport, message contracts, and provider formatting.
-//!
-//! Providers translate messages and events at the network boundary. The caller
-//! owns routing, admission, persistence, presence policy, and restart decisions.
-
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -31,16 +26,12 @@ pub struct PostedCard {
     pub provider_guid: String,
 }
 
-/// Why an outbound message exists. Direct operator responses remain conversation;
-/// standing subscriptions are Cairn-initiated pushes and obey presence policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OutboundInitiator {
     OperatorInbound,
     OperatorSubscription,
     CairnPush,
-    /// An agent speaking in a conversation it was granted. Not operator
-    /// attention, so it is sent regardless of the operator's presence.
     Agent,
 }
 
@@ -78,8 +69,6 @@ pub struct ChannelCapabilities {
     pub open_options: bool,
     pub edit_in_place: bool,
     pub max_text_len: Option<usize>,
-    /// Whether a send can reply natively to an earlier message
-    /// ([`OutboundMessage::reply_to`]); without it a reply goes out plainly.
     #[serde(default)]
     pub native_reply: bool,
 }
@@ -116,9 +105,6 @@ pub struct OutboundMessage {
     pub initiated_by: OutboundInitiator,
     pub ask: OutboundAsk,
     pub context_header: String,
-    /// The provider message id (as [`SentIds::primary_guid`] or an inbound
-    /// event's `message_guid` carries it) this send replies to natively. A
-    /// provider without [`ChannelCapabilities::native_reply`] ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
 }
@@ -152,8 +138,6 @@ pub enum InboundEvent {
         bound_guid: String,
         sender: String,
         text: String,
-        /// The message's own provider id, scoped as [`SentIds::primary_guid`]
-        /// is; what a later reply to it references.
         #[serde(default)]
         message_guid: Option<String>,
     },
@@ -164,7 +148,6 @@ pub enum InboundEvent {
         #[serde(default)]
         message_guid: Option<String>,
     },
-    /// Recording-only input from a sender rejected at the provider boundary.
     Rejected {
         conversation: String,
         sender: String,
@@ -207,38 +190,20 @@ pub trait ChannelProvider: Send + Sync {
     fn liveness(&self) -> ChannelLiveness {
         ChannelLiveness::default()
     }
-    /// How many characters this provider would cut when delivering `body` as a
-    /// notification under `context_header`; zero means it arrives whole.
-    /// Providers truncate rather than split, so a caller that must not lose text
-    /// refuses any nonzero answer.
-    ///
-    /// The default budgets the body alone against `max_text_len`, which is right
-    /// for a renderer that sacrifices the header to keep the body. A provider
-    /// whose header shares the budget, or whose rendering changes the visible
-    /// length, overrides this with its real renderer.
     fn notify_overflow(&self, _context_header: &str, body: &str) -> usize {
         self.capabilities()
             .max_text_len
             .map_or(0, |limit| body.chars().count().saturating_sub(limit))
     }
-    /// Headless fallback for a provider running on the same console as the
-    /// runner. Remotely placed providers must use the default Away result:
-    /// service placement is never evidence of operator presence.
     async fn operator_presence(&self) -> OperatorPresence {
         OperatorPresence::Away
     }
-    /// The name the provider itself gives `conversation` (a group's title, the
-    /// other party's name in a private chat), or `None` when it gives none.
-    /// Never an address: a username or handle is not a name.
     async fn conversation_title(&self, _conversation: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
     async fn cleanup_question(&self, _message: &ResolvedQuestionMessage) -> Result<(), String> {
         Ok(())
     }
-    /// The read receipts the transport holds for messages this provider sent,
-    /// as `(guid, read_at)` with `read_at` in epoch milliseconds. A guid with
-    /// no receipt is simply absent; a provider with no receipts returns none.
     async fn read_receipts(&self, _guids: &[String]) -> Result<Vec<(String, i64)>, String> {
         Ok(Vec::new())
     }
@@ -268,7 +233,6 @@ pub trait ChannelProvider: Send + Sync {
     }
 }
 
-/// Renders the provider-independent plain-text floor for an outbound ask.
 pub fn render_text_floor(ask: &OutboundAsk) -> String {
     match ask {
         OutboundAsk::Question { text, options, .. } => {

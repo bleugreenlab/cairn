@@ -1,5 +1,25 @@
 use cairn_core::internal::orchestrator::Orchestrator;
 
+async fn open_settings_drafts(orch: &Orchestrator, address: &str) -> Result<Vec<String>, String> {
+    use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
+
+    let open = cairn_core::operator_requests::list(
+        orch,
+        RequestFilter {
+            status: Some(RequestState::Open),
+            kind: Some(RequestKind::SettingsChange),
+            ..RequestFilter::default()
+        },
+        None,
+    )
+    .await?;
+    Ok(open
+        .into_iter()
+        .filter(|request| request.target_identity == address)
+        .map(|request| request.uri)
+        .collect())
+}
+
 pub(super) async fn read_section(
     orch: &Orchestrator,
     section: cairn_uri::SettingsSection,
@@ -10,23 +30,7 @@ pub(super) async fn read_section(
             let saved = cairn_core::config::storage::load_saved_storage(&orch.config_dir);
             let digest = saved.digest().to_owned();
             let settings = saved.settings?;
-            use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
-
-            let open = cairn_core::operator_requests::list(
-                orch,
-                RequestFilter {
-                    status: Some(RequestState::Open),
-                    kind: Some(RequestKind::SettingsChange),
-                    ..RequestFilter::default()
-                },
-                None,
-            )
-            .await?;
-            let open_drafts: Vec<_> = open
-                .into_iter()
-                .filter(|request| request.target_identity == "cairn://settings/storage")
-                .map(|request| request.uri)
-                .collect();
+            let open_drafts = open_settings_drafts(orch, "cairn://settings/storage").await?;
             let value = cairn_config::storage::backup_wire_value(&settings.backup());
             if json {
                 let backend = orch
@@ -58,24 +62,21 @@ pub(super) async fn read_section(
             ))
         }
         cairn_uri::SettingsSection::Accounts => {
-            let accounts: Vec<_> = orch
-                .list_accounts(None)
-                .into_iter()
-                .map(|account| {
-                    serde_json::json!({
-                        "id": account.id,
-                        "label": account.label,
-                        "provider": account.api_provider,
-                        "authType": account.auth_type,
-                    })
-                })
-                .collect();
-            section_snapshot(
-                "Provider accounts",
-                &serde_json::json!(accounts),
-                true,
-                json,
-            )
+            let rows = cairn_core::operator_requests::settings_change::account_draft_rows(orch);
+            let open_drafts = open_settings_drafts(orch, "cairn://settings/accounts").await?;
+            if json {
+                return serde_json::to_string_pretty(&serde_json::json!({
+                    "value": rows,
+                    "requiresOperator": true,
+                    "openDrafts": open_drafts,
+                }))
+                .map_err(|error| error.to_string());
+            }
+            let value = serde_json::to_string_pretty(&rows).map_err(|error| error.to_string())?;
+            let drafts = open_drafts.join("\n");
+            Ok(format!(
+                "# Provider accounts\n\n```json\n{value}\n```\n\n{drafts}"
+            ))
         }
         cairn_uri::SettingsSection::Github => {
             let status =
@@ -642,12 +643,17 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{section}: {error}"));
             let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert!(snapshot.get("value").is_some(), "{section}");
-            let digest = snapshot["digest"].as_str().expect("section digest");
-            assert_eq!(digest.len(), 64, "{section}");
             assert!(
                 cairn_core::authorization::policy::settings_section_is_classified(section.as_str()),
                 "{section}"
             );
+            if section == cairn_uri::SettingsSection::Accounts {
+                assert!(snapshot["value"].is_array());
+                assert!(snapshot.get("digest").is_none());
+                continue;
+            }
+            let digest = snapshot["digest"].as_str().expect("section digest");
+            assert_eq!(digest.len(), 64, "{section}");
             if section == cairn_uri::SettingsSection::Storage {
                 let backup = cairn_core::storage_settings::BackupProposal::load(
                     &orch,
