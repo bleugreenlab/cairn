@@ -97,9 +97,13 @@ esac
 }
 
 async fn approved_cut() -> Option<Open> {
+    cut_with_config(CONFIG).await
+}
+
+async fn cut_with_config(config: &str) -> Option<Open> {
     let orch = fixture().await;
     let fork =
-        crate::upstream_contributions::testing::fork_with_config(&orch, "project", Some(CONFIG))
+        crate::upstream_contributions::testing::fork_with_config(&orch, "project", Some(config))
             .await?;
     let github = serve_github(&fork);
     sql(
@@ -345,6 +349,103 @@ async fn contributions(fx: &Open) -> i64 {
         })
         .await
         .unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn contribution_checks_are_filed_only_for_a_trusted_cut_at_its_head() {
+    use crate::config::library::{trust, ProjectTrust};
+    use cairn_core_base::storage::RowExt;
+
+    let config = format!(
+        "{CONFIG}  checks:\n    - {{name: lint, command: 'true'}}\n    - {{name: tests, command: 'true'}}\n"
+    );
+    let Some(fx) = cut_with_config(&config).await else {
+        return;
+    };
+    approve(&fx, &fx.head).await;
+    trust::set(&fx.fork.checkout, "project", ProjectTrust::Untrusted);
+    let untrusted = file_open(&fx).await;
+    assert!(matches!(untrusted, OpenFiling::Unavailable { reason } if reason.contains("trust")));
+    let rows = || {
+        fx.orch.db.local.query_all(
+            "SELECT suite, revision_spec, cadence FROM check_requests
+              WHERE project_id='project' ORDER BY suite",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+        )
+    };
+    assert!(rows().await.unwrap().is_empty());
+
+    trust::set(&fx.fork.checkout, "project", ProjectTrust::Trusted);
+    let filed = file_open(&fx).await;
+    trust::remove(&fx.fork.checkout);
+    assert!(matches!(filed, OpenFiling::Filed { .. }), "{filed:?}");
+    assert_eq!(
+        rows().await.unwrap(),
+        [
+            ("contribution:lint".into(), fx.head.clone(), None),
+            ("contribution:tests".into(), fx.head.clone(), None),
+        ]
+    );
+    let initial = card(&fx).await;
+    let shown = open_facts(&initial);
+    assert_eq!(
+        shown.contribution_check_observations,
+        [("lint".into(), None), ("tests".into(), None)].into()
+    );
+
+    use crate::operator_requests::upstream_contribution::open::{
+        contribution_input_hash, policy_snapshot, refuse_unready,
+    };
+    let db = &fx.orch.db.local;
+    let (_, governing) = policy_snapshot(&fx.orch, db, "project", &fx.fork.store, None)
+        .await
+        .unwrap();
+    db.execute(
+        "UPDATE check_requests SET state='recorded' WHERE project_id='project'",
+        (),
+    )
+    .await
+    .unwrap();
+    for (id, suite, verdict, time) in [
+        ("lint-green", "contribution:lint", "passed", 1_i64),
+        ("tests-red", "contribution:tests", "failed", 2),
+        ("tests-green", "contribution:tests", "passed", 3),
+    ] {
+        let hash = contribution_input_hash(&fx.head, suite, "true", &governing);
+        db.execute(
+            "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+                environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
+                ran_at,duration_ms,cadence,output_tail,public_handle,check_semantics_id)
+             VALUES(?1,'project',?2,'tree',?3,?4,'env',0,?5,1,1,1,1,?6,1,'manual','',?1,?7)",
+            cairn_db::turso::params![
+                id, fx.head.as_str(), suite, hash.as_str(), verdict, now_ms() + 60_000 + time,
+                cairn_checkenv::check_semantics_identity()
+            ],
+        )
+        .await
+        .unwrap();
+        let refreshed = crate::operator_requests::refresh(&fx.orch, &initial.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut open = open_facts(&refreshed);
+        open.authorship.segments.iter_mut().for_each(|segment| {
+            if matches!(segment.part, SegmentPart::Field { .. }) {
+                segment.author = Some(SegmentAuthor::Supply {
+                    event_id: "fixture".into(),
+                });
+            }
+        });
+        let ready = refuse_unready(&open);
+        assert_eq!(
+            ready.is_ok(),
+            id == "tests-green",
+            "{ready:?}: {:?}",
+            refreshed.facts
+        );
+    }
 }
 
 #[tokio::test]

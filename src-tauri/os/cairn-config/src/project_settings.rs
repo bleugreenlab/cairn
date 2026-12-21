@@ -330,6 +330,11 @@ impl ContributionSettings {
             if name.is_empty() {
                 return Err(format!("checks[{index}].name must not be blank"));
             }
+            if name != check.name {
+                return Err(format!(
+                    "checks[{index}].name must not have surrounding whitespace"
+                ));
+            }
             if !check_names.insert(name) {
                 return Err(format!("checks[{index}].name duplicates `{name}`"));
             }
@@ -1441,6 +1446,11 @@ fn parse_project_settings_under(
             let refused = |error: &dyn std::fmt::Display| {
                 format!("Failed to parse project config file: checks.{name}: {error}")
             };
+            if name.starts_with(CONTRIBUTION_CHECK_PREFIX) {
+                return Err(refused(
+                    &"the contribution: prefix is reserved for contribution checks",
+                ));
+            }
             match read_declared_check(entry, vocabulary) {
                 Ok(DeclaredCheck::Supported(check)) => {
                     validate_check_cadence(&check).map_err(|error| refused(&error))?;
@@ -1531,6 +1541,8 @@ fn parse_project_settings_under(
 
     Ok((settings, needs_migration))
 }
+
+pub const CONTRIBUTION_CHECK_PREFIX: &str = "contribution:";
 
 const MAIN_ONLY_UNRUN: &str = "`when: main` needs a `mainCadence` block: no branch wave \
      runs a main-only check, so without one nothing would ever run it";
@@ -2726,6 +2738,26 @@ contribution:
                 parse_project_settings(&format!("contribution:\n  {block}")).unwrap_err();
             assert!(error.contains(&format!("contribution.{path}")), "{error}");
         }
+    }
+
+    #[test]
+    fn contribution_suites_are_outside_the_cadence_contract() {
+        let (file, _) = parse_project_settings(
+            "checks: { ordinary: { command: 'true' } }\ncontribution: { checks: [{ name: lint, command: 'true' }] }",
+        )
+        .unwrap();
+        let contract = checks_contract_from(file).unwrap();
+        assert_eq!(contract.checks.len(), 1);
+        assert!(contract.checks.contains_key("ordinary"));
+        let refused =
+            parse_project_settings("checks: { 'contribution:lint': { command: 'true' } }")
+                .unwrap_err();
+        assert!(refused.contains("prefix is reserved"), "{refused}");
+        let refused = parse_project_settings(
+            "contribution: { checks: [{ name: ' lint ', command: 'true' }] }",
+        )
+        .unwrap_err();
+        assert!(refused.contains("surrounding whitespace"), "{refused}");
     }
 
     #[test]

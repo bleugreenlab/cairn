@@ -20,8 +20,6 @@ use cairn_core_base::storage::LocalDb;
 pub(crate) const CREDENTIAL: &str =
     "operator git credential via checkout config, remote origin; gh login for the pull request";
 
-const NOT_RUN: &str = "not run by Cairn";
-
 pub(crate) fn frozen(
     acceptance: &RequestAcceptance,
 ) -> Result<(ContributionFiling, &UpstreamContributionOpen), String> {
@@ -58,6 +56,15 @@ fn target(filing: &ContributionFiling) -> Result<&OpenTarget, String> {
 }
 
 pub(crate) fn refuse_unready(open: &UpstreamContributionOpen) -> Result<(), String> {
+    if let Some((name, _)) = open
+        .contribution_check_observations
+        .iter()
+        .find(|(_, id)| id.is_none())
+    {
+        return Err(format!(
+            "Contribution check `{name}` has not passed at this cut head; nothing was accepted"
+        ));
+    }
     if open.title.trim().is_empty() {
         return Err("The pull request has no title yet; nothing was accepted".into());
     }
@@ -185,15 +192,38 @@ pub(crate) async fn policy(
     project_id: &str,
     store: &std::path::Path,
 ) -> Result<Option<cairn_config::project_settings::ContributionSettings>, String> {
-    let config = std::sync::Arc::new(
-        crate::config::project_source_context::ProjectSourceContext::load_in(
-            db,
-            &orch.config_dir,
-            project_id,
-        )
+    policy_snapshot(orch, db, project_id, store, None)
         .await
+        .map(|(policy, _)| policy)
+}
+
+pub(crate) async fn policy_snapshot(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    store: &std::path::Path,
+    revision: Option<&cairn_config::project_source::ConfigRevision>,
+) -> Result<
+    (
+        Option<cairn_config::project_settings::ContributionSettings>,
+        cairn_config::project_source::ConfigRevision,
+    ),
+    String,
+> {
+    use crate::config::project_source_context::ProjectSourceContext;
+    let config = std::sync::Arc::new(
+        match revision {
+            Some(revision) => {
+                ProjectSourceContext::load_at_revision(db, &orch.config_dir, project_id, revision)
+                    .await
+            }
+            None => ProjectSourceContext::load_in(db, &orch.config_dir, project_id).await,
+        }
         .map_err(|error| format!("the project's config could not be read: {error}"))?,
     );
+    let sealed_tip = revision
+        .and_then(|revision| revision.in_tree_commit())
+        .map(str::to_owned);
     let fork = crate::orchestrator::base_advance::load_project_default_branch(
         db,
         &orch.config_dir,
@@ -204,20 +234,18 @@ pub(crate) async fn policy(
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = store.to_path_buf();
     blocking("contribution settings read", move || {
-        let tip = match cairn_vcs::local_bookmark_targets(&store, &fork)?.as_slice() {
-            [tip] => tip.clone(),
-            _ => {
-                return Err(format!(
-                    "the fork's `{fork}` is absent or conflicted in the store"
-                ))
-            }
+        let tip = match sealed_tip {
+            Some(tip) => tip,
+            None => match cairn_vcs::local_bookmark_targets(&store, &fork)?.as_slice() {
+                [tip] => tip.clone(),
+                _ => {
+                    return Err(format!(
+                        "the fork's `{fork}` is absent or conflicted in the store"
+                    ));
+                }
+            },
         };
-        Ok(crate::orchestrator::landing::contribution_settings_at(
-            &config.source(),
-            &jj,
-            &store,
-            &tip,
-        ))
+        crate::orchestrator::landing::contribution_settings_at(&config.source(), &jj, &store, &tip)
     })
     .await
 }
@@ -248,8 +276,69 @@ async fn observations_at(db: &LocalDb, project_id: &str, head: &str) -> Vec<Stri
     ids
 }
 
+pub(crate) fn contribution_input_hash(
+    head: &str,
+    suite: &str,
+    command: &str,
+    revision: &cairn_config::project_source::ConfigRevision,
+) -> String {
+    use cairn_config::project_source::ConfigRevision;
+    let source = match revision {
+        ConfigRevision::WorkspaceCommit { .. } => "workspace",
+        ConfigRevision::InTreeCommit(_) | ConfigRevision::InTreeCheckout => "in_tree",
+    };
+    sha256_json(&(head, suite, command, source))
+}
+
+pub(crate) async fn requested_check(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    name: &str,
+    revision: Option<&cairn_config::project_source::ConfigRevision>,
+) -> Result<(String, cairn_config::project_source::ConfigRevision), String> {
+    let project = cairn_core_base::projects::crud::get_db(db, project_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("the contribution check project no longer exists")?;
+    let checkout = std::path::Path::new(&project.repo_path);
+    if !crate::config::library::trust::is_trusted(checkout) {
+        return Err("trust the project before running contribution checks".into());
+    }
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, checkout);
+    let (policy, governing) = policy_snapshot(orch, db, project_id, &store, revision).await?;
+    let check = policy
+        .into_iter()
+        .flat_map(|policy| policy.checks)
+        .find(|check| check.name == name)
+        .ok_or_else(|| format!("contribution check {name:?} was not found"))?;
+    Ok((check.command, governing))
+}
+
 fn sha256_json<T: serde::Serialize>(value: &T) -> String {
     render::sha256_hex(&serde_json::to_string(value).unwrap_or_default())
+}
+
+async fn contribution_observation(
+    db: &LocalDb,
+    project_id: &str,
+    suite: &str,
+    head: &str,
+    hash: &str,
+) -> Result<Option<(String, i64, bool)>, String> {
+    db
+            .query_opt(
+                "SELECT CAST(id AS TEXT), number, CASE WHEN complete = 1 AND failure_kind IS NULL AND verdict = 'passed' THEN 1 ELSE 0 END
+                 FROM check_result_observations WHERE project_id = ?1 AND check_name = ?2 AND commit_sha = ?3 AND input_hash = ?4 AND check_semantics_id = ?5
+                 ORDER BY ran_at DESC, number DESC LIMIT 1",
+                cairn_db::turso::params![project_id, suite, head, hash, cairn_checkenv::check_semantics_identity()],
+                |row| {
+                    use cairn_core_base::storage::RowExt;
+                    Ok((row.text(0)?, row.i64(1)?, row.i64(2)? == 1))
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())
 }
 
 async fn read_card(
@@ -409,9 +498,46 @@ async fn read_card(
     let checks = super::update::checks_at(&db, &filing.project_id, &head).await;
     let check_observations = observations_at(&db, &filing.project_id, &head).await;
 
-    let policy = settings(orch, &db, filing, &repo)
-        .await?
-        .unwrap_or_default();
+    let (policy, governing) =
+        policy_snapshot(orch, &db, &filing.project_id, &repo.store, None).await?;
+    let policy = policy.unwrap_or_default();
+    let mut contribution_check_observations = BTreeMap::new();
+    let mut declared_checks = Vec::new();
+    for check in &policy.checks {
+        let suite = format!(
+            "{}{}",
+            cairn_config::project_settings::CONTRIBUTION_CHECK_PREFIX,
+            check.name
+        );
+        let hash = contribution_input_hash(&head, &suite, &check.command, &governing);
+        let observation =
+            contribution_observation(&db, &filing.project_id, &suite, &head, &hash).await?;
+        contribution_check_observations.insert(
+            check.name.clone(),
+            observation
+                .as_ref()
+                .filter(|(_, _, passed)| *passed)
+                .map(|(id, _, _)| id.clone()),
+        );
+        let pending = db.query_opt(
+            "SELECT 1 FROM check_requests WHERE project_id = ?1 AND suite = ?2
+             AND (commit_sha = ?3 OR revision_spec = ?3) AND state IN ('accepted','queued','granted','running') LIMIT 1",
+            (filing.project_id.clone(), suite, head.clone()),
+            |_| Ok(()),
+        ).await.map_err(|error| error.to_string())?.is_some();
+        let status = match (&observation, pending) {
+            (Some((_, _, true)), _) => "passed",
+            (_, true) => "pending",
+            (Some(_), false) => "failed",
+            (None, false) => "missing",
+        };
+        declared_checks.push(json!({
+            "name": check.name,
+            "command": check.command,
+            "status": status,
+            "observation": observation.map(|(_, number, _)| format!("cairn://p/{}/check-observations/{number}", repo.key)),
+        }));
+    }
     let fields: Vec<render::Field> = policy
         .human_fields
         .iter()
@@ -497,6 +623,7 @@ async fn read_card(
         github_login: account.login.clone(),
         review_verdict_uri: approval.verdict_uri.clone(),
         check_observations,
+        contribution_check_observations,
         authorship: ContributionAuthorship {
             body_sha256: rendered.body_sha256.clone(),
             segments: rendered.segments.clone(),
@@ -589,11 +716,7 @@ async fn read_card(
             "reviewerNode": approval.reviewer_node,
         },
         "checks": checks,
-        "declaredChecks": policy.checks.iter().map(|check| json!({
-            "name": check.name,
-            "command": check.command,
-            "status": NOT_RUN,
-        })).collect::<Vec<_>>(),
+        "declaredChecks": declared_checks,
         "compliance": compliance,
         "account": {"login": account.login, "id": account.id},
         "title": title,
@@ -651,6 +774,10 @@ fn still_stands(
             short(&accepted.head_sha),
             short(&now.head_sha)
         ));
+    }
+    refuse_unready(now)?;
+    if now.contribution_check_observations != accepted.contribution_check_observations {
+        return Err(format!("contribution check evidence changed; {again}"));
     }
     if now.fork_ref_before != accepted.fork_ref_before {
         return Err(format!(
@@ -1222,6 +1349,7 @@ mod tests {
             github_login: "bleugreen".into(),
             review_verdict_uri: "cairn://p/omlx/3/1/reviewer/verdict".into(),
             check_observations: vec![],
+            contribution_check_observations: Default::default(),
             authorship: ContributionAuthorship {
                 body_sha256: "1".repeat(64),
                 segments: vec![BodySegment {
@@ -1234,6 +1362,107 @@ mod tests {
                 }],
             },
         }
+    }
+
+    #[tokio::test]
+    async fn same_tree_and_changed_command_do_not_reuse_contribution_observations() {
+        let db = cairn_core_base::storage::migrated_test_db("contribution-observations.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+                VALUES('p','w','P','proj','/unused',1,1);",
+        )
+        .await
+        .unwrap();
+        let suite = "contribution:lint";
+        let revision = cairn_config::project_source::ConfigRevision::WorkspaceCommit {
+            project_id: "p".into(),
+            sha: "config".into(),
+        };
+        let key =
+            |head: &str, command: &str| contribution_input_hash(head, suite, command, &revision);
+        let original = key("head", "lint");
+        let unrelated_edit = cairn_config::project_source::ConfigRevision::WorkspaceCommit {
+            project_id: "p".into(),
+            sha: "another-config".into(),
+        };
+        assert_eq!(
+            original,
+            contribution_input_hash("head", suite, "lint", &unrelated_edit)
+        );
+        let amended = key("amend", "lint");
+        let changed = key("head", "lint --all");
+        for (id, head, hash, verdict, time) in [
+            ("z-red", "head", &original, "failed", 1_i64),
+            ("a-green", "head", &original, "passed", 2),
+            ("amend-green", "amend", &amended, "passed", 3),
+        ] {
+            db.execute(
+                "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+                    environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
+                    ran_at,duration_ms,cadence,output_tail,public_handle,check_semantics_id)
+                 VALUES(?1,'p',?2,'same-tree',?3,?4,'env',0,?5,1,1,1,1,?6,1,'manual','',?1,?7)",
+                cairn_db::turso::params![
+                    id, head, suite, hash.as_str(), verdict, time,
+                    cairn_checkenv::check_semantics_identity()
+                ],
+            )
+            .await
+            .unwrap();
+            let (found, _, passed) = contribution_observation(&db, "p", suite, head, hash)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(found, id);
+            assert_eq!(passed, verdict == "passed");
+            assert!(contribution_observation(&db, "p", suite, "head", &changed)
+                .await
+                .unwrap()
+                .is_none());
+            if head == "head" {
+                assert!(contribution_observation(&db, "p", suite, "amend", &amended)
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn open_requires_every_contribution_check_and_binds_the_cut_head() {
+        let mut open = accepted();
+        open.authorship.segments[0].author = Some(SegmentAuthor::Supply {
+            event_id: "s".into(),
+        });
+        open.contribution_check_observations =
+            [("lint".into(), None), ("test".into(), None)].into();
+        assert!(refuse_unready(&open).unwrap_err().contains("lint"));
+        open.contribution_check_observations
+            .insert("lint".into(), Some("lint-observation".into()));
+        assert!(refuse_unready(&open).unwrap_err().contains("test"));
+        open.contribution_check_observations
+            .insert("test".into(), Some("test-observation".into()));
+        assert!(refuse_unready(&open).is_ok());
+
+        let mut moved = open.clone();
+        moved.head_sha = "d".repeat(40);
+        assert_eq!(moved.head_tree, open.head_tree);
+        assert!(still_stands(&open, &moved, std::path::Path::new("."))
+            .unwrap_err()
+            .contains("cut branch moved"));
+
+        let revision = cairn_config::project_source::ConfigRevision::WorkspaceCommit {
+            project_id: "project".into(),
+            sha: "a".repeat(40),
+        };
+        let key = |head: &str, command: &str| {
+            contribution_input_hash(head, "contribution:lint", command, &revision)
+        };
+        assert_ne!(key(&open.head_sha, "lint"), key(&moved.head_sha, "lint"));
+        assert_ne!(
+            key(&open.head_sha, "lint"),
+            key(&open.head_sha, "lint --all")
+        );
     }
 
     #[test]

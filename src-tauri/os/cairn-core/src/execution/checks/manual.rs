@@ -581,43 +581,102 @@ pub(super) async fn resolve_revision_contract(
         attribution_commit,
     } = target;
     let repository = PathBuf::from(&repository_path);
-    let sealed = match revision {
-        Some(revision) => {
-            load_checks_contract_at_revision(
-                &db,
-                &orch.config_dir,
-                &project_id,
-                &repository,
-                &commit,
-                revision,
-            )
-            .await
-        }
-        None => {
-            load_checks_contract_at_commit_detailed(
-                &db,
-                &orch.config_dir,
-                &project_id,
-                &repository,
-                &commit,
-            )
-            .await
-        }
-    }
-    .map_err(|error| error.manual_diagnostic(&commit))?;
-    let sealed_workspace_check = sealed.workspace_check_config();
-    let CommitChecksContract {
-        contract:
-            ChecksContract {
-                checks,
-                extra_inputs,
-                unsupported,
-                budgets: _,
-            },
+    let contribution =
+        check_name.strip_prefix(cairn_config::project_settings::CONTRIBUTION_CHECK_PREFIX);
+    let (
+        checks,
+        extra_inputs,
+        unsupported,
         governing_revision,
         workspace_policy,
-        ..
-    } = sealed;
+        sealed_workspace_check,
+    ) = if let Some(name) = contribution {
+        let (command, governing) =
+            crate::operator_requests::upstream_contribution::open::requested_check(
+                orch,
+                &db,
+                &project_id,
+                name,
+                revision,
+            )
+            .await?;
+        let check = serde_json::from_value::<CheckCommand>(serde_json::json!({
+            "command": command,
+        }))
+        .map_err(|error| error.to_string())?;
+        let extra = HashMap::new();
+        let (policy, seal) = if let ConfigRevision::WorkspaceCommit { project_id, sha } = &governing
+        {
+            let context =
+                crate::config::project_source_context::ProjectSourceContext::load_at_revision(
+                    &db,
+                    &orch.config_dir,
+                    project_id,
+                    &governing,
+                )
+                .await?;
+            let policy =
+                crate::config::project_settings::load_execution_project_policy(&context.source())?;
+            let seal = workspace_check_config(project_id, sha, &policy, &extra);
+            (Some(policy), Some(seal))
+        } else {
+            (None, None)
+        };
+        (
+            HashMap::from([(check_name.to_string(), check)]),
+            extra,
+            Default::default(),
+            governing,
+            policy,
+            seal,
+        )
+    } else {
+        let sealed = match revision {
+            Some(revision) => {
+                load_checks_contract_at_revision(
+                    &db,
+                    &orch.config_dir,
+                    &project_id,
+                    &repository,
+                    &commit,
+                    revision,
+                )
+                .await
+            }
+            None => {
+                load_checks_contract_at_commit_detailed(
+                    &db,
+                    &orch.config_dir,
+                    &project_id,
+                    &repository,
+                    &commit,
+                )
+                .await
+            }
+        }
+        .map_err(|error| error.manual_diagnostic(&commit))?;
+        let sealed_workspace_check = sealed.workspace_check_config();
+        let CommitChecksContract {
+            contract:
+                ChecksContract {
+                    checks,
+                    extra_inputs,
+                    unsupported,
+                    budgets: _,
+                },
+            governing_revision,
+            workspace_policy,
+            ..
+        } = sealed;
+        (
+            checks,
+            extra_inputs,
+            unsupported,
+            governing_revision,
+            workspace_policy,
+            sealed_workspace_check,
+        )
+    };
     let check = checks
         .get(check_name)
         .ok_or_else(|| match unsupported.get(check_name) {
@@ -706,6 +765,16 @@ pub(super) async fn resolve_revision_contract(
             )
         }
         None => input_hash,
+    };
+    let input_hash = if contribution.is_some() {
+        crate::operator_requests::upstream_contribution::open::contribution_input_hash(
+            &commit,
+            check_name,
+            &check.command,
+            &governing_revision,
+        )
+    } else {
+        input_hash
     };
     let related = (plan.scope == CheckScope::Partial).then(|| RelatedSelection {
         files: crate::execution::selection::matched_change_paths(
@@ -1552,7 +1621,20 @@ pub(crate) async fn execute_adopted_check_item(
     recording
         .governing_revision
         .validate_for_project(&claim.project_id)?;
-    if matches!(
+    if let Some(name) = recording
+        .plan
+        .name
+        .strip_prefix(cairn_config::project_settings::CONTRIBUTION_CHECK_PREFIX)
+    {
+        crate::operator_requests::upstream_contribution::open::requested_check(
+            orch,
+            &db,
+            &claim.project_id,
+            name,
+            Some(&recording.governing_revision),
+        )
+        .await?;
+    } else if matches!(
         recording.governing_revision,
         ConfigRevision::WorkspaceCommit { .. }
     ) {

@@ -281,6 +281,7 @@ pub(crate) fn act_digest(
                 github_login: _,
                 review_verdict_uri,
                 check_observations,
+                contribution_check_observations,
                 authorship,
             } = open;
             encoder.field("contribution_act", "open");
@@ -301,6 +302,15 @@ pub(crate) fn act_digest(
             encoder.field("github_account_id", &github_account_id.to_string());
             encoder.field("review_verdict_uri", review_verdict_uri);
             encoder.sequence("check_observations", check_observations);
+            if !contribution_check_observations.is_empty() {
+                let observations: Vec<_> = contribution_check_observations
+                    .iter()
+                    .map(|entry| {
+                        serde_json::to_string(&entry).expect("serializable check evidence")
+                    })
+                    .collect();
+                encoder.sequence("contribution_check_observations", &observations);
+            }
             encoder.field("body_sha256", &authorship.body_sha256);
             let segments: Vec<String> = authorship
                 .segments
@@ -453,6 +463,7 @@ mod tests {
             github_login: "bleugreen".into(),
             review_verdict_uri: "cairn://p/omlx/3/1/reviewer/verdict".into(),
             check_observations: vec!["7".into()],
+            contribution_check_observations: [("lint".into(), Some("9".into()))].into(),
             authorship: cairn_common::requests::ContributionAuthorship {
                 body_sha256: "3".repeat(64),
                 segments: vec![
@@ -496,6 +507,10 @@ mod tests {
             |o| o.github_account_id = 43,
             |o| o.review_verdict_uri = "cairn://p/omlx/3/1/reviewer/verdict?v=2".into(),
             |o| o.check_observations.push("8".into()),
+            |o| {
+                o.contribution_check_observations
+                    .insert("lint".into(), Some("10".into()));
+            },
             |o| o.authorship.body_sha256 = "5".repeat(64),
             |o| o.authorship.segments[1].sha256 = "6".repeat(64),
             |o| {
@@ -512,7 +527,7 @@ mod tests {
             |o| o.authorship.segments.pop().map(drop).unwrap_or(()),
         ];
         let UpstreamContributionOpen { .. } = base.clone();
-        assert_eq!(mutations.len(), 20);
+        assert_eq!(mutations.len(), 21);
         for mutate in mutations {
             let mut changed = base.clone();
             mutate(&mut changed);

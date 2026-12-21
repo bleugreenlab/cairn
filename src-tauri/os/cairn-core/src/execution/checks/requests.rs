@@ -730,6 +730,34 @@ async fn validate_filing_placement(
     }) {
         return Err(format!("Nothing was filed: {refusal}"));
     }
+    if let Some(name) =
+        suite.strip_prefix(cairn_config::project_settings::CONTRIBUTION_CHECK_PREFIX)
+    {
+        if !matches!(revision, ManualCheckRevision::Captured(_)) {
+            return Err("contribution checks require an exact commit SHA".into());
+        }
+        let (command, _) = crate::operator_requests::upstream_contribution::open::requested_check(
+            orch,
+            db,
+            &spec.project_id,
+            name,
+            None,
+        )
+        .await?;
+        if let Some(pin) = spec.placement.as_ref() {
+            let check = serde_json::from_value::<super::CheckCommand>(serde_json::json!({
+                "command": command,
+            }))
+            .map_err(|error| error.to_string())?;
+            crate::execution::check_placement::validate_requested_placement(
+                &HashMap::from([(suite.to_string(), check)]),
+                suite,
+                pin,
+                |name| orch.fleet.executor_os_named(name),
+            )?;
+        }
+        return Ok(());
+    }
     let Some(pin) = spec
         .placement
         .as_ref()

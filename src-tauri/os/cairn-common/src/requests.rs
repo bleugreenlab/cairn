@@ -857,6 +857,8 @@ pub struct UpstreamContributionOpen {
     pub github_login: String,
     pub review_verdict_uri: String,
     pub check_observations: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub contribution_check_observations: std::collections::BTreeMap<String, Option<String>>,
     pub authorship: ContributionAuthorship,
 }
 

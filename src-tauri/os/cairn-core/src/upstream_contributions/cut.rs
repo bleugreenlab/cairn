@@ -900,8 +900,7 @@ pub async fn file_open(
         &cut.project_id,
         &store,
     )
-    .await
-    .unwrap_or_default()
+    .await?
     .unwrap_or_default();
     let head_branch = fork_branch_name(
         policy.commits.branch_prefix.as_deref(),
@@ -971,6 +970,42 @@ pub async fn file_open(
         requirements: Default::default(),
     };
     let encoded = stored::encode(&filing)?;
+    use crate::execution::checks::{
+        requests::{file_check_request, CheckRequestSpec},
+        CheckConsumer,
+    };
+    for check in &policy.checks {
+        let suite = format!(
+            "{}{}",
+            cairn_config::project_settings::CONTRIBUTION_CHECK_PREFIX,
+            check.name
+        );
+        if let Err(why) = file_check_request(
+            orch,
+            CheckRequestSpec {
+                consumer: CheckConsumer::Requested,
+                priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
+                project_id: cut.project_id.clone(),
+                project_key: project.key.clone(),
+                suite: suite.clone(),
+                revision: Some(cut.head.clone()),
+                subject_job_id: cut.job_id.clone(),
+                placement: None,
+                retry: false,
+                requester_ref: format!("cut-open:{}", cut.execution_id),
+                requester_job_id: None,
+                cadence: None,
+                selection: cairn_fleet::check_declaration::RequestedSelection::Full,
+                paced_origin: false,
+            },
+        )
+        .await
+        {
+            return unavailable(format!(
+                "Could not file {suite}: {why}; nothing was pushed."
+            ));
+        }
+    }
     let filed = match crate::operator_requests::file_frozen(
         orch,
         crate::operator_requests::Filer::Run(&filer),

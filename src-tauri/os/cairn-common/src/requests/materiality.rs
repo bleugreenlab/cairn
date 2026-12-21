@@ -726,6 +726,7 @@ fn open_acceptance<W: Walk>(
         github_login,
         review_verdict_uri,
         check_observations,
+        contribution_check_observations,
         authorship,
     } = shown;
     let key = |name: &str| format!("upstream_contribution_open.{name}");
@@ -794,6 +795,12 @@ fn open_acceptance<W: Walk>(
         &key("checkObservations"),
         check_observations,
         &current.check_observations,
+    );
+    w.typed(
+        evidence,
+        &key("contributionCheckObservations"),
+        contribution_check_observations,
+        &current.contribution_check_observations,
     );
 }
 
