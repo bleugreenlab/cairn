@@ -53,8 +53,15 @@ pub struct DetachedBatch {
     pub waiting_on: Option<String>,
     pub late_report: Option<LateReport>,
     pub published_ms: Option<i64>,
+    pub notice_undeliverable: Option<UndeliverableNotice>,
     pub number: Option<u64>,
     pub owner_home: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndeliverableNotice {
+    pub at_ms: i64,
+    pub reason: String,
 }
 
 impl DetachedBatch {
@@ -77,7 +84,7 @@ pub struct LateReport {
 
 const COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report";
 
-const SELECT_COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report,(SELECT r.number FROM run_batch_requests r WHERE r.request_id=run_batch_detached.request_id),published_ms";
+const SELECT_COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report,(SELECT r.number FROM run_batch_requests r WHERE r.request_id=run_batch_detached.request_id),published_ms,notice_undeliverable_ms,notice_undeliverable_reason";
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
     let published_ms = row.opt_i64(20)?;
@@ -111,6 +118,10 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
             .and_then(|json| serde_json::from_str(&json).ok()),
         number: row.opt_i64(19)?.and_then(|n| u64::try_from(n).ok()),
         published_ms,
+        notice_undeliverable: match (row.opt_i64(21)?, row.opt_text(22)?) {
+            (Some(at_ms), Some(reason)) => Some(UndeliverableNotice { at_ms, reason }),
+            _ => None,
+        },
         owner_home: None,
     })
 }
@@ -1447,13 +1458,25 @@ pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
                     }
                 };
                 if let Ok(Some(batch)) = finished {
-                    wake_job(orch, &batch.job_id, &batch.request_id).await;
+                    deliver_notices(orch, &db, &batch.job_id, &batch.request_id).await;
                     settled += 1;
                 }
             }
         }
-        for job_id in jobs_with_waiting_notices(&db).await {
-            wake_job(orch, &job_id, "a waiting result notice").await;
+        use crate::orchestrator::wakes::{
+            SOURCE_KIND_DURABLE_WAIT, SOURCE_KIND_RUN_BATCH, SOURCE_KIND_WRITE_OUTCOME,
+        };
+        let mut nudged = std::collections::HashSet::new();
+        for job_id in jobs_with_waiting_notices(&db, &[SOURCE_KIND_RUN_BATCH]).await {
+            if deliver_notices(orch, &db, &job_id, "a waiting result notice").await {
+                nudged.insert(job_id);
+            }
+        }
+        let others = [SOURCE_KIND_DURABLE_WAIT, SOURCE_KIND_WRITE_OUTCOME];
+        for job_id in jobs_with_waiting_notices(&db, &others).await {
+            if !nudged.contains(&job_id) {
+                wake_job(orch, &job_id, "a waiting result notice").await;
+            }
         }
     }
     settled
@@ -1477,20 +1500,17 @@ async fn never_queued(orch: &Orchestrator, request_id: &str) -> bool {
     }
 }
 
-async fn jobs_with_waiting_notices(db: &LocalDb) -> Vec<String> {
-    use crate::orchestrator::wakes::{
-        SOURCE_KIND_DURABLE_WAIT, SOURCE_KIND_RUN_BATCH, SOURCE_KIND_WRITE_OUTCOME,
-    };
+async fn jobs_with_waiting_notices(db: &LocalDb, source_kinds: &[&str]) -> Vec<String> {
     let cutoff =
         chrono::Utc::now().timestamp() - crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS;
+    let kinds = source_kinds
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(",");
     db.query_all(
-        "SELECT DISTINCT job_id FROM suppressed_wakes WHERE source_kind IN (?2, ?3, ?4) AND delivered_at IS NULL AND created_at > ?1",
-        params![
-            cutoff,
-            SOURCE_KIND_RUN_BATCH,
-            SOURCE_KIND_DURABLE_WAIT,
-            SOURCE_KIND_WRITE_OUTCOME
-        ],
+        format!("SELECT DISTINCT job_id FROM suppressed_wakes WHERE source_kind IN ({kinds}) AND delivered_at IS NULL AND created_at > ?1"),
+        params![cutoff],
         |row| row.text(0),
     )
     .await
@@ -2029,7 +2049,7 @@ pub(crate) async fn cancel_unheld(
 ) -> Result<Option<DetachedBatch>, String> {
     let ended = mark_lost(orch, db, request_id, &cancel_evidence(by, cancel_clock())).await?;
     if let Some(batch) = ended.as_ref() {
-        wake_job(orch, &batch.job_id, request_id).await;
+        deliver_notices(orch, db, &batch.job_id, request_id).await;
     }
     Ok(ended)
 }
@@ -2108,18 +2128,30 @@ pub(crate) async fn report_late(
         .map_err(|error| format!("record the late report of run batch {request_id}: {error}"))?;
     match recorded {
         Some(batch) => {
-            wake_job(orch, &batch.job_id, request_id).await;
+            deliver_notices(orch, db, &batch.job_id, request_id).await;
             Ok(true)
         }
         None => Ok(false),
     }
 }
 
-pub async fn wake_job(orch: &Orchestrator, job_id: &str, what: &str) {
+fn emit_notice_change(orch: &Orchestrator) {
     let _ = orch.services.emitter.emit(
         "db-change",
         serde_json::json!({"table": "suppressed_wakes", "action": "insert"}),
     );
+}
+
+pub async fn wake_job(orch: &Orchestrator, job_id: &str, what: &str) {
+    emit_notice_change(orch);
+    let _ = nudge(orch, job_id, what).await;
+}
+
+async fn nudge(
+    orch: &Orchestrator,
+    job_id: &str,
+    what: &str,
+) -> Option<crate::messages::delivery::NudgeOutcome> {
     let (owned, job) = (orch.clone(), job_id.to_string());
     let nudged = tokio::task::spawn_blocking(move || {
         crate::messages::delivery::nudge_job_for_urgency(
@@ -2129,12 +2161,134 @@ pub async fn wake_job(orch: &Orchestrator, job_id: &str, what: &str) {
         )
     })
     .await;
+    #[cfg(test)]
+    tests::note_nudge(job_id, nudged.as_ref().ok().and_then(|o| o.as_ref().ok()));
     let short = &job_id[..job_id.len().min(8)];
     match nudged {
-        Ok(Ok(outcome)) => log::debug!("woke job {short} for {what}: {outcome:?}"),
-        Ok(Err(error)) => log::warn!("could not wake job {short} for {what}: {error}"),
-        Err(error) => log::warn!("waking job {short} for {what} failed: {error}"),
+        Ok(Ok(outcome)) => {
+            log::debug!("woke job {short} for {what}: {outcome:?}");
+            Some(outcome)
+        }
+        Ok(Err(error)) => {
+            log::warn!("could not wake job {short} for {what}: {error}");
+            None
+        }
+        Err(error) => {
+            log::warn!("waking job {short} for {what} failed: {error}");
+            None
+        }
     }
+}
+
+async fn deliver_notices(orch: &Orchestrator, db: &LocalDb, job_id: &str, what: &str) -> bool {
+    use crate::messages::delivery::{delivery_refusal, NudgeOutcome};
+    emit_notice_change(orch);
+    let short = &job_id[..job_id.len().min(8)];
+    let (nudged, refusal) = match delivery_refusal(db, job_id).await {
+        Ok(Some(refusal)) => (false, refusal),
+        Ok(None) => match nudge(orch, job_id, what).await {
+            Some(NudgeOutcome::Refused(refusal)) => (true, refusal),
+            _ => return true,
+        },
+        Err(error) => {
+            log::warn!(
+                "could not read whether job {short} can take its run batch notices: {error}"
+            );
+            return false;
+        }
+    };
+    match settle_undeliverable(db, job_id, refusal.describe()).await {
+        Ok(batches) if batches.is_empty() => log::debug!(
+            "job {short}'s run batch notices stay queued: {}",
+            refusal.describe()
+        ),
+        Ok(batches) => {
+            emit_notice_change(orch);
+            for request_id in &batches {
+                log::info!(
+                    "job {short} can take no more turns because {}; the notice for run batch {request_id} is settled undeliverable and its result stays at {}",
+                    refusal.describe(),
+                    handle_for(orch, request_id).await
+                );
+            }
+        }
+        Err(error) => {
+            log::warn!("could not settle job {short}'s undeliverable run batch notices: {error}")
+        }
+    }
+    nudged
+}
+
+async fn job_has_ended(c: &cairn_db::storage::TrackedConnection, job_id: &str) -> DbResult<bool> {
+    let mut rows = c
+        .query(
+            concat!(
+                "SELECT j.status IN ('complete','failed','cancelled') OR COALESCE(i.status IN (",
+                cairn_db::resolved_issue_statuses_sql!(),
+                "),0) FROM jobs j LEFT JOIN issues i ON i.id=j.issue_id WHERE j.id=?1"
+            ),
+            params![job_id],
+        )
+        .await?;
+    let ended = match rows.next().await? {
+        Some(row) => row.i64(0)? != 0,
+        None => return Ok(false),
+    };
+    drop(rows);
+    Ok(ended
+        || crate::execution::canonical::fence_for_job_conn(c, job_id)
+            .await?
+            .is_superseded())
+}
+
+async fn settle_undeliverable(
+    db: &LocalDb,
+    job_id: &str,
+    reason: &str,
+) -> Result<Vec<String>, String> {
+    let (job, reason) = (job_id.to_string(), reason.to_string());
+    db.write(|c| {
+        let (job, reason) = (job.clone(), reason.clone());
+        Box::pin(async move {
+            if !job_has_ended(c, &job).await? {
+                return Ok(Vec::new());
+            }
+            let mut rows = c
+                .query(
+                    "SELECT id,source_ref FROM suppressed_wakes WHERE job_id=?1 AND source_kind=?2 AND delivered_at IS NULL",
+                    params![job, crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH],
+                )
+                .await?;
+            let mut notices = Vec::new();
+            while let Some(row) = rows.next().await? {
+                notices.push((row.text(0)?, row.opt_text(1)?));
+            }
+            drop(rows);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut batches = Vec::new();
+            for (notice_id, request_id) in notices {
+                c.execute(
+                    "UPDATE suppressed_wakes SET delivered_at=?2,updated_at=?2 WHERE id=?1 AND delivered_at IS NULL",
+                    params![notice_id, now_ms / 1000],
+                )
+                .await?;
+                let Some(request_id) = request_id else {
+                    continue;
+                };
+                c.execute(
+                    "UPDATE run_batch_detached SET notice_undeliverable_ms=?2,notice_undeliverable_reason=?3 WHERE request_id=?1 AND notice_undeliverable_ms IS NULL",
+                    params![request_id.clone(), now_ms, reason.clone()],
+                )
+                .await?;
+                if !batches.contains(&request_id) {
+                    batches.push(request_id);
+                }
+            }
+            Ok(batches)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub async fn settle_after_park(
@@ -2152,7 +2306,7 @@ pub async fn settle_after_park(
     };
     match end(orch, db, request_id, settled, true).await {
         Ok(Some(batch)) if batch.notified_ms.is_some() => {
-            wake_job(orch, &batch.job_id, &batch.request_id).await;
+            deliver_notices(orch, db, &batch.job_id, &batch.request_id).await;
         }
         Ok(_) => {}
         Err(error) => log::warn!("could not settle parked run batch authority: {error}"),
@@ -2174,7 +2328,7 @@ pub async fn settle_and_deliver(
     };
     match end(orch, db, request_id, settled, true).await {
         Ok(Some(batch)) => {
-            wake_job(orch, &batch.job_id, &batch.request_id).await;
+            deliver_notices(orch, db, &batch.job_id, &batch.request_id).await;
             true
         }
         Ok(None) => false,
@@ -2276,6 +2430,7 @@ pub mod testing {
             waiting_on: None,
             late_report: None,
             published_ms: None,
+            notice_undeliverable: None,
             number: None,
             owner_home: None,
         }
@@ -2526,6 +2681,231 @@ mod tests {
             .map(|notice| notice.render())
             .collect()
     }
+
+    type Nudges = Vec<Option<crate::messages::delivery::NudgeOutcome>>;
+
+    static NUDGES: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Nudges>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    pub(super) fn note_nudge(
+        job_id: &str,
+        outcome: Option<&crate::messages::delivery::NudgeOutcome>,
+    ) {
+        NUDGES
+            .lock()
+            .unwrap()
+            .entry(job_id.to_string())
+            .or_default()
+            .push(outcome.cloned());
+    }
+
+    fn nudges(job_id: &str) -> Nudges {
+        NUDGES
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn waiting(db: &LocalDb, job_id: &str) -> Vec<String> {
+        db.query_all(
+            "SELECT source_kind FROM suppressed_wakes WHERE job_id=?1 AND delivered_at IS NULL ORDER BY id",
+            params![job_id.to_string()],
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn leave_waiting(db: &LocalDb, job_id: &str, request_id: &str) {
+        let batch = DetachedBatch {
+            job_id: job_id.into(),
+            ..running(request_id)
+        };
+        insert(db, &batch).await.unwrap();
+        let settled = Finish::Settled {
+            verdict: "succeeded",
+            output: "kept output",
+            commit_id: None,
+        };
+        finish(db, request_id, settled, true)
+            .await
+            .unwrap()
+            .expect("it was running");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_jobs_notices_are_settled_once_and_never_wake_it() {
+        let orch = orch_with_job().await;
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
+               VALUES('i-merged','p',2,'M','merged','active','none',1,1);
+             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, lifecycle)
+               VALUES('e-old','r','i','p','running',1,1,'superseded');
+             INSERT INTO jobs(id, project_id, issue_id, execution_id, status, current_session_id, created_at, updated_at)
+               VALUES('ended-complete','p','i',NULL,'complete','s-complete',1,1),
+                     ('ended-cancelled','p','i',NULL,'cancelled',NULL,1,1),
+                     ('ended-merged','p','i-merged',NULL,'running','s-merged',1,1),
+                     ('ended-superseded','p','i','e-old','running',NULL,1,1);
+             INSERT INTO sessions(id, job_id, backend, status, terminal_reason, sequence, created_at, updated_at)
+               VALUES('s-complete','ended-complete','claude','closed','node_removed',1,1,1),
+                     ('s-merged','ended-merged','claude','closed','issue_merged',1,1,1);",
+        )
+        .await
+        .unwrap();
+        let jobs = [
+            ("ended-complete", "its session is closed"),
+            ("ended-cancelled", "it is cancelled"),
+            ("ended-merged", "its session is closed"),
+            ("ended-superseded", "its execution was superseded"),
+        ];
+        for (job, _) in jobs {
+            leave_waiting(&db, job, &format!("req-{job}")).await;
+        }
+        db.write(|c| {
+            Box::pin(async move {
+                queue_notice_as(
+                    c,
+                    &late_notice_id("req-ended-complete"),
+                    "ended-complete",
+                    "req-ended-complete",
+                    "a late result",
+                    chrono::Utc::now().timestamp(),
+                    None,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(waiting(&db, "ended-complete").await.len(), 2);
+
+        sweep_unreported(&orch).await;
+        let mut settled = Vec::new();
+        for (job, reason) in jobs {
+            let row = load(&db, &format!("req-{job}")).await.unwrap().unwrap();
+            let notice = row.notice_undeliverable.expect(job);
+            assert_eq!(notice.reason, reason, "{job}");
+            settled.push(notice);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        for _ in 0..3 {
+            sweep_unreported(&orch).await;
+        }
+        for ((job, _), first) in jobs.into_iter().zip(settled) {
+            let row = load(&db, &format!("req-{job}")).await.unwrap().unwrap();
+            assert_eq!(row.notice_undeliverable, Some(first), "{job}");
+            assert_eq!(row.state, DetachedState::Settled, "{job}");
+            assert_eq!(row.output.as_deref(), Some("kept output"), "{job}");
+            assert!(waiting(&db, job).await.is_empty(), "{job}");
+            assert_eq!(nudges(job), vec![], "{job}");
+        }
+
+        insert(
+            &db,
+            &DetachedBatch {
+                job_id: "ended-complete".into(),
+                ..running("req-fresh")
+            },
+        )
+        .await
+        .unwrap();
+        assert!(settle_and_deliver(&orch, &db, "req-fresh", "succeeded", "fresh").await);
+        let fresh = load(&db, "req-fresh").await.unwrap().unwrap();
+        assert!(fresh.notice_undeliverable.is_some());
+        assert_eq!(nudges("ended-complete"), vec![]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_live_jobs_notice_waits_out_a_closed_session_and_a_hold() {
+        use crate::messages::delivery::NudgeOutcome;
+        let orch = orch_with_job().await;
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "INSERT INTO jobs(id, project_id, issue_id, node_name, uri_segment, status, current_session_id, created_at, updated_at)
+               VALUES('live-rotating','p','i','rotating','rotating','running','s-old',1,1),
+                     ('live-held','p','i','held','held','pending','s-held',1,1);
+             INSERT INTO sessions(id, job_id, backend, status, terminal_reason, sequence, created_at, updated_at)
+               VALUES('s-old','live-rotating','claude','closed','node_removed',1,1,1),
+                     ('s-held','live-held','codex','open',NULL,1,1,1);
+             INSERT INTO provider_limit_holds(id, job_id, backend, boundary_source, kind, subject, created_at, updated_at)
+               VALUES('hold','live-held','codex','unknown','launch','its codex model',1,1);",
+        )
+        .await
+        .unwrap();
+        leave_waiting(&db, "live-rotating", "req-rotating").await;
+        leave_waiting(&db, "live-held", "req-held").await;
+        for _ in 0..2 {
+            sweep_unreported(&orch).await;
+        }
+        assert_eq!(nudges("live-rotating"), vec![]);
+        let held = nudges("live-held");
+        assert_eq!(held.len(), 2);
+        assert!(
+            held.iter()
+                .all(|outcome| matches!(outcome, Some(NudgeOutcome::Held(_)))),
+            "{held:?}"
+        );
+        assert_eq!(waiting(&db, "live-rotating").await, vec!["run_batch"]);
+        assert_eq!(waiting(&db, "live-held").await, vec!["run_batch"]);
+
+        db.execute_script(
+            "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES('s-new','live-rotating','claude','open',2,2,2);
+             UPDATE jobs SET current_session_id='s-new' WHERE id='live-rotating';
+             UPDATE provider_limit_holds SET state='resolved', resolved_at=2 WHERE id='hold';",
+        )
+        .await
+        .unwrap();
+        sweep_unreported(&orch).await;
+        assert_eq!(nudges("live-rotating").len(), 1);
+        let lifted = nudges("live-held");
+        assert_eq!(lifted.len(), 3);
+        assert!(
+            !matches!(lifted[2], Some(NudgeOutcome::Held(_))),
+            "{lifted:?}"
+        );
+        for request_id in ["req-rotating", "req-held"] {
+            let row = load(&db, request_id).await.unwrap().unwrap();
+            assert_eq!(row.notice_undeliverable, None, "{request_id}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settling_a_run_batch_notice_leaves_a_durable_wait_notice_queued() {
+        let orch = orch_with_job().await;
+        let db = orch.db.local.clone();
+        db.execute(
+            "INSERT INTO jobs(id, project_id, issue_id, status, created_at, updated_at) VALUES('mixed','p','i','cancelled',1,1)",
+            (),
+        )
+        .await
+        .unwrap();
+        leave_waiting(&db, "mixed", "req-mixed").await;
+        db.write(|c| {
+            Box::pin(async move {
+                crate::messages::side_channel::queue_owed_notice(
+                    c,
+                    "wait-notice",
+                    "mixed",
+                    crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
+                    "wait-1",
+                    "a wait's result",
+                    chrono::Utc::now().timestamp(),
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+        sweep_unreported(&orch).await;
+        assert_eq!(waiting(&db, "mixed").await, vec!["durable_wait"]);
+        assert_eq!(nudges("mixed").len(), 1);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn finishing_a_batch_queues_its_notice_in_the_same_write() {
         let orch = orch_with_job().await;

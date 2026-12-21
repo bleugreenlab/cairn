@@ -628,6 +628,7 @@ struct DetachedRow {
     commit: String,
     snapshot: Option<String>,
     late_report: Option<String>,
+    notice_undeliverable: Option<String>,
 }
 
 impl From<detached::DetachedBatch> for DetachedRow {
@@ -645,6 +646,13 @@ impl From<detached::DetachedBatch> for DetachedRow {
                 .late_report
                 .as_ref()
                 .map(|late| detached::late_notice_sentence(&row, late)),
+            notice_undeliverable: row.notice_undeliverable.as_ref().map(|notice| {
+                format!(
+                    "no turn received its notice, which was settled undeliverable at {} because the job can take no more turns ({})",
+                    clock(notice.at_ms),
+                    notice.reason
+                )
+            }),
             job_id: row.job_id,
             run_id: row.run_id,
             label: row.label,
@@ -2356,6 +2364,9 @@ fn render(lifecycle: &RequestLifecycle) -> String {
         } else {
             format!("- Detached because: {}", row.reason)
         });
+        if let Some(undeliverable) = &row.notice_undeliverable {
+            lines.push(format!("- Notice: {undeliverable}."));
+        }
         match row.state.as_str() {
             "parked" | "running" => {
                 lines.push(batch_commit_sentence(

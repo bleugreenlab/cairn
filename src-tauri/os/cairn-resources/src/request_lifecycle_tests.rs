@@ -229,6 +229,22 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
                 "{batch_page}"
             );
             assert!(batch_page.contains("commit abcdef123456"), "{batch_page}");
+            assert!(!batch_page.contains("no turn received"), "{batch_page}");
+            db.execute(
+                "UPDATE run_batch_detached SET notice_undeliverable_ms=2000, notice_undeliverable_reason='its session is closed' WHERE request_id=?1",
+                (REQUEST,),
+            )
+            .await
+            .unwrap();
+            let undelivered = read_request(&orch, "prj", REQUEST, false).await.unwrap();
+            assert!(
+                undelivered.contains("- Notice: no turn received its notice, which was settled undeliverable at 1970-01-01 00:00:02Z because the job can take no more turns (its session is closed)."),
+                "{undelivered}"
+            );
+            assert!(
+                undelivered.contains("## Output\n\nbatch output"),
+                "{undelivered}"
+            );
         }
     }
     db.execute_script(

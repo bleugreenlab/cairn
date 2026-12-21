@@ -5372,6 +5372,7 @@ pub async fn record_detached(
         settlement: control.persisted_for_record(&orch.fleet),
         late_report: None,
         published_ms: None,
+        notice_undeliverable: None,
         number: control.ledger.number(),
         owner_home: control.owner().and_then(|owner| owner.home),
     };
