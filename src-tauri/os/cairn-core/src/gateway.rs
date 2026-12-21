@@ -1,21 +1,3 @@
-//! External MCP gateway trait.
-//!
-//! Cairn is an MCP *client/gateway*: a spawned agent reaches configured
-//! external servers (Playwright, Linear, ...) through the `cairn://mcp/...` URI
-//! family without those servers being injected into the agent's own MCP config.
-//!
-//! Core stays rmcp-free. The trait is defined here; the concrete rmcp client
-//! implementation lives in the host crates (Tauri app, cairn-server) and is set
-//! on the `Orchestrator` after construction, mirroring `EffectExecutor`.
-//!
-//! ## Connection model
-//!
-//! Implementations pool connections keyed by `(session_key, server)`. The
-//! `session_key` is the run's job id, so two concurrent agents each get their
-//! own server process (isolation — e.g. separate Playwright browsers).
-//! Connections are spawned lazily on first use, kept warm across calls within a
-//! session, and torn down via `close_session` when the job completes.
-
 use async_trait::async_trait;
 use cairn_common::read::ImageBlock;
 use cairn_fleet::project_services::machine::{McpToolDef, PlacedFacade};
@@ -26,28 +8,14 @@ use crate::security::BrokeredMcpConfig;
 
 pub(crate) mod untrusted;
 
-/// How long a gateway operation waits when its caller names no bound: a
-/// connect, a listing, or a resource read.
-///
-/// A `run` MCP-tool item always names its bound (its declared `timeout`, or the
-/// run-item ceiling, past whose window its call goes to the background), so
-/// this never ends one.
 pub const DEFAULT_MCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The longest progress message held. Longer than what is shown so that the
-/// credential scrub sees a credential whole before the display cut can split it.
+// WHY: held longer than shown so the credential scrub sees a credential whole before
+// the display cut can split it.
 const MAX_PROGRESS_MESSAGE_CHARS: usize = 1024;
 
-/// The longest progress message shown anywhere. A progress line is a glance at
-/// a running call, not a channel for content.
 const MAX_PROGRESS_LINE_CHARS: usize = 200;
 
-/// The latest `notifications/progress` a server sent for one in-flight
-/// `tools/call`.
-///
-/// Display only: it never enters the tool result, and it changes no timeout or
-/// error flag. Every field is server-authored, so the only way to build one is
-/// [`McpProgress::from_server`], which bounds it for display.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpProgress {
     progress: f64,
@@ -56,10 +24,6 @@ pub struct McpProgress {
 }
 
 impl McpProgress {
-    /// Adapt a server's progress for display: a number that is not finite or
-    /// is negative is dropped, and the message has every control or
-    /// bidirectional-format character replaced by a space, its whitespace
-    /// collapsed, and its length capped.
     pub fn from_server(progress: f64, total: Option<f64>, message: Option<&str>) -> Self {
         let shown = |value: f64| (value.is_finite() && value >= 0.0).then_some(value);
         let message = message
@@ -79,22 +43,14 @@ impl McpProgress {
         }
     }
 
-    /// The whole held message, as bounded by [`Self::from_server`]: for a layer
-    /// that rewrites it, not for display ([`Self::line`] is).
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
     }
 
-    /// Replace the message, re-bounding it. For a layer that rewrites it (the
-    /// credential scrub), so a rewrite cannot reintroduce what was stripped.
     pub fn with_message(self, message: Option<&str>) -> Self {
         Self::from_server(self.progress, self.total, message)
     }
 
-    /// One line for a person: `message (3/10)`, `message`, `3/10`, or `None`
-    /// when the server said nothing but a bare count with no total, which
-    /// says nothing a running clock does not. The message is cut to the
-    /// display length.
     pub fn line(&self) -> Option<String> {
         let fraction = self
             .total
@@ -112,15 +68,11 @@ impl McpProgress {
     }
 }
 
-/// A character a progress line must not carry: a control character (which can
-/// break a line or drive a terminal) or a bidirectional-format character (which
-/// can make the line read as something it is not).
 fn is_unshowable(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// `text` cut to `max` characters, marked with an ellipsis when cut.
 fn capped(text: String, max: usize) -> String {
     if text.chars().count() <= max {
         return text;
@@ -130,7 +82,6 @@ fn capped(text: String, max: usize) -> String {
     kept
 }
 
-/// A progress number as a person writes it: `3`, not `3.0`; `2.5` stays.
 fn count(value: f64) -> String {
     if value.fract() == 0.0 && value < 1e15 {
         format!("{}", value as u64)
@@ -139,26 +90,8 @@ fn count(value: f64) -> String {
     }
 }
 
-/// Where a gateway hands each progress report for one call as it arrives. The
-/// caller keeps only the latest.
 pub type McpProgressSink = Arc<dyn Fn(McpProgress) + Send + Sync>;
 
-/// The result of a proxied external MCP `tools/call`.
-///
-/// `text` is the flattened textual content. `images` carries any image content
-/// blocks the server returned, preserved rather than flattened to a placeholder
-/// so they can reach the agent as real image content blocks — mirroring the read
-/// path's text/image split (`cairn_common::read`). Each one is anchored in `text`
-/// where the server put it (`ImageBlock::at`), or unanchored when nothing
-/// followed it.
-///
-/// `links` carries the resources the server named by *reference* — MCP
-/// `resource_link` content blocks. A reference stays a reference: its bytes are
-/// never inlined, nothing fetches it while the result is rendered or forwarded,
-/// and the metadata the server supplied rides along so the agent can judge
-/// whether retrieving it (an explicit later `read`) is worth it. The same
-/// reference is also rendered into `text` at the position it occupied, so text,
-/// link, and image blocks all keep their relative order.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpToolCallResult {
     pub text: String,
@@ -168,8 +101,6 @@ pub struct McpToolCallResult {
 }
 
 impl McpToolCallResult {
-    /// A text-only result: what a producer with nothing to carry alongside the
-    /// text returns.
     pub fn from_text(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -178,9 +109,8 @@ impl McpToolCallResult {
     }
 }
 
-/// One protocol round of an external MCP tool call. Intermediate outcomes are
-/// deliberately serializable: core persists them before yielding the agent turn,
-/// then a later host can reconnect and continue without retaining an rmcp value.
+// WHY: intermediate outcomes are serializable because core persists them before
+// yielding the agent turn, and a later host continues without an rmcp value.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum McpCallOutcome {
@@ -196,7 +126,6 @@ pub enum McpCallOutcome {
     },
 }
 
-/// Durable result of polling an MCP task.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum McpTaskOutcome {
@@ -207,28 +136,15 @@ pub enum McpTaskOutcome {
     Cancelled,
 }
 
-/// A complete `tools/list` catalog and its server-provided cache hints.
 #[derive(Debug, Clone, Default)]
 pub struct McpToolCatalog {
-    /// Negotiated by the connection that produced this catalog. Absence is
-    /// unknown, never an invitation to fabricate a protocol binding.
+    // WHY: absence means unknown; never fabricate a protocol binding.
     pub protocol_version: Option<String>,
     pub tools: Vec<McpToolDef>,
     pub ttl_ms: Option<u64>,
     pub cache_scope: Option<String>,
 }
 
-/// A resource an external MCP server named rather than inlined.
-///
-/// One mirror of MCP's `Resource` shape serves both places a server names one:
-/// a `resources/list` entry, and a `resource_link` content block inside a tool
-/// result. They are the same schema and the same thing — an address plus what
-/// the server is willing to say about it — so they get one type rather than two
-/// that drift.
-///
-/// Every field is untrusted server text that ends up in a transcript, so bounds
-/// are applied once at the adapter that builds one ([`McpResourceDef::bounded`])
-/// rather than at each place that renders one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpResourceDef {
     pub uri: String,
@@ -240,31 +156,15 @@ pub struct McpResourceDef {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
-    /// Size in bytes of the resource's raw content, as *declared* by the server.
-    /// Declared, never measured: nothing on this path reads the payload.
+    // WHY: declared by the server, never measured: nothing on this path reads the payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// Set when the server's URI exceeded [`MAX_RESOURCE_URI_CHARS`], leaving
-    /// `uri` holding a prefix kept only so the reference can be recognized in a
-    /// transcript. Such a reference names something without addressing it: a
-    /// prefix is not a shorter address, it is a different one, and asking a
-    /// server for it would ask for something it never named. Nothing may present
-    /// the `uri` of such a reference as a retrieval address — see
-    /// [`McpResourceDef::is_retrievable`].
+    // WHY: a truncated URI is a different address, so nothing may present it as a
+    // retrieval address (see is_retrievable).
     #[serde(default, skip_serializing_if = "is_false")]
     pub uri_truncated: bool,
 }
 
-/// Bounds on the untrusted text one resource reference may carry into a
-/// transcript. A reference is a fixed-cost object: nothing about it may scale
-/// with the payload it names, and a `data:` URI is exactly how an unbounded one
-/// would arrive.
-///
-/// The URI bound is set far above any real address on purpose. A presigned or
-/// bearer-capability URL can be long, and shortening one destroys it, so the
-/// bound is not a display limit — it is the line past which a string has stopped
-/// being an address and started being a payload wearing a `data:` prefix.
-/// Crossing it withdraws the address rather than shortening it.
 const MAX_RESOURCE_URI_CHARS: usize = 8192;
 const MAX_RESOURCE_LABEL_CHARS: usize = 256;
 const MAX_RESOURCE_DESCRIPTION_CHARS: usize = 1024;
@@ -293,15 +193,10 @@ fn push_field(out: &mut String, label: &str, value: Option<&str>) {
 }
 
 impl McpResourceDef {
-    /// Whether this reference can be handed back to a server as an address.
-    /// A reference whose URI was too long to carry cannot be: retrieving it
-    /// would ask for a string the server never named.
     pub fn is_retrievable(&self) -> bool {
         !self.uri_truncated
     }
 
-    /// Clamp every untrusted field to its bound. Called where a server's
-    /// `Resource` is adapted, so nothing downstream has to re-check.
     pub fn bounded(mut self) -> Self {
         if self.uri.chars().count() > MAX_RESOURCE_URI_CHARS {
             clamp(&mut self.uri, MAX_RESOURCE_URI_CHARS);
@@ -314,14 +209,8 @@ impl McpResourceDef {
         self
     }
 
-    /// One agent-facing block for a resource a tool returned by reference: the
-    /// address, and every metadatum the server supplied. Bounded by
-    /// construction — no field here scales with the size of the payload the link
-    /// names — and free of I/O: a reference is forwarded, never resolved.
     pub fn render_link(&self) -> String {
         let mut out = if self.uri_truncated {
-            // Say plainly that what follows is not an address, so neither the
-            // agent nor a later renderer treats the prefix as one.
             format!(
                 "[linked resource — address too long to carry, not retrievable] {}",
                 self.uri
@@ -340,47 +229,27 @@ impl McpResourceDef {
     }
 }
 
-/// What the gateway can say about the pooled connection one session holds to one
-/// server.
-///
-/// It is shown on that server's `cairn://mcp/<server>` read, so an agent whose
-/// calls start failing can see whether the server is gone, how it ended, and
-/// whether its next call will reconnect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpConnectionStatus {
     pub state: McpConnectionState,
-    /// How the most recent server process (or remote transport) behind this
-    /// pool entry ended, if one has.
     pub last_exit: Option<McpProcessExit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpConnectionState {
-    /// Nothing is pooled; the next call opens a connection.
     NotConnected,
-    /// A live connection is pooled and the next call is sent on it.
     Connected,
-    /// A connection is pooled but its transport has closed; the next call
-    /// replaces it before sending anything.
     Closed,
 }
 
-/// How a stdio server process, or the transport to a remote server, ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpProcessExit {
-    /// What happened, in words: "exited with code 3", "killed by signal 9
-    /// (SIGKILL)", "still running (pid 4242) with its connection closed".
     pub status: String,
-    /// When it happened, in epoch milliseconds, when known.
     pub at_ms: Option<u64>,
-    /// The last lines the process wrote to stderr, oldest first. Untrusted
-    /// server output, already bounded by the gateway.
     pub stderr_tail: Vec<String>,
 }
 
 impl McpProcessExit {
-    /// One line for an error message or a log: the status, then the last
-    /// `stderr_lines` lines of stderr.
     pub fn summary(&self, stderr_lines: usize) -> String {
         let tail = &self.stderr_tail[self.stderr_tail.len().saturating_sub(stderr_lines)..];
         if tail.is_empty() {
@@ -391,23 +260,10 @@ impl McpProcessExit {
     }
 }
 
-/// Host-implemented bridge to external MCP servers.
-///
-/// All methods take a `session_key` (the run's job id) so connections are
-/// pooled and isolated per agent session; the gateway connects lazily on first
-/// use.
-///
-/// `config` arrives as a [`BrokeredMcpConfig`] rather than an
-/// `McpServerConfig` because an expanded configuration carries resolved
-/// credentials in `env`, `headers`, `url`, and `args`. The brokered carrier has
-/// no `Debug`, no `serde`, and no `Clone`, so a gateway implementation can
-/// connect with it but cannot log it, persist it, or hold it in a struct that
-/// later gets serialized. Reach the fields with
-/// [`BrokeredMcpConfig::resolved`] at the point of connecting, and no earlier.
+// WHY: reach the brokered config's resolved credentials only at the point of connecting.
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait McpGateway: Send + Sync {
-    /// List tools through a machine-scoped placed facade.
     async fn list_placed_tools(
         &self,
         _facade: Arc<dyn PlacedFacade>,
@@ -415,9 +271,6 @@ pub trait McpGateway: Send + Sync {
         Err("this host cannot reach placed MCP facades".to_string())
     }
 
-    /// Execute one tool-call round through a machine-scoped placed facade.
-    /// `progress` receives the server's progress reports, as for
-    /// [`Self::call_tool_once`].
     async fn call_placed_tool_once(
         &self,
         _facade: Arc<dyn PlacedFacade>,
@@ -429,10 +282,8 @@ pub trait McpGateway: Send + Sync {
         Err("this host cannot reach placed MCP facades".to_string())
     }
 
-    /// Tear down the pooled connection for one placed machine.
     async fn close_placed(&self, _key: &str) {}
 
-    /// List the tools advertised by `server`.
     async fn list_tools(
         &self,
         session_key: &str,
@@ -440,12 +291,6 @@ pub trait McpGateway: Send + Sync {
         config: &BrokeredMcpConfig,
     ) -> Result<McpToolCatalog, String>;
 
-    /// List tools over a connection opened for this call alone and closed after.
-    ///
-    /// A catalog is only cacheable if it was fetched with the credentials its
-    /// witness describes. A pooled connection may have been opened with
-    /// credentials expanded long before, so discovery never reuses one, cached
-    /// or not. The default refuses; a host without it cannot serve discovery.
     async fn list_tools_fresh(
         &self,
         server: &str,
@@ -455,15 +300,11 @@ pub trait McpGateway: Send + Sync {
         Err("this host cannot open an unpooled MCP connection".to_string())
     }
 
-    /// Protocol versions this host can negotiate on a [`Self::list_tools_fresh`]
-    /// connection. A cached catalog verifies only if the protocol it was fetched
-    /// under is still one of these. Empty, the default, means this host neither
-    /// records nor reuses catalogs; discovery is still unpooled.
+    // WHY: empty means this host neither records nor reuses catalogs.
     fn catalog_capture_protocols(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// List the resources advertised by `server` (empty if unsupported).
     async fn list_resources(
         &self,
         session_key: &str,
@@ -471,7 +312,6 @@ pub trait McpGateway: Send + Sync {
         config: &BrokeredMcpConfig,
     ) -> Result<Vec<McpResourceDef>, String>;
 
-    /// Proxy a `resources/read` for an external resource `uri`.
     async fn read_resource(
         &self,
         session_key: &str,
@@ -480,12 +320,7 @@ pub trait McpGateway: Send + Sync {
         uri: &str,
     ) -> Result<String, String>;
 
-    /// Execute exactly one `tools/call` protocol round. The caller, rather than
-    /// the transport, owns MRTR's persisted round bound and task lifecycle.
-    ///
-    /// The request carries a `progressToken`, and each `notifications/progress`
-    /// the server sends for it goes to `progress` while the round is in
-    /// flight. Progress is never part of the outcome.
+    // WHY: the caller, not the transport, owns the persisted round bound and task lifecycle.
     async fn call_tool_once(
         &self,
         session_key: &str,
@@ -508,7 +343,6 @@ pub trait McpGateway: Send + Sync {
             .map(McpCallOutcome::Complete)
     }
 
-    /// Compatibility convenience for callers that only accept a final result.
     async fn call_tool(
         &self,
         session_key: &str,
@@ -566,25 +400,17 @@ pub trait McpGateway: Send + Sync {
         ))
     }
 
-    /// The state of `session_key`'s pooled connection to `server`. `None` means
-    /// this host cannot observe its connections, which is different from
-    /// having none.
+    // WHY: None means this host cannot observe its connections, which differs from having none.
     fn connection_status(&self, session_key: &str, server: &str) -> Option<McpConnectionStatus> {
         let _ = (session_key, server);
         None
     }
 
-    /// Drop `session_key`'s pooled connection to `server` so its next call
-    /// reconnects. This is for a server that is alive but wedged, which the
-    /// repair-before-dispatch check cannot see because its transport is still
-    /// open. A call in flight on the dropped connection fails rather than being
-    /// re-sent. Returns whether a connection was pooled.
     async fn restart_connection(&self, session_key: &str, server: &str) -> Result<bool, String> {
         let _ = (session_key, server);
         Err("this host cannot restart MCP connections".to_string())
     }
 
-    /// Tear down all pooled connections for a finished session.
     async fn close_session(&self, session_key: &str);
 }
 
@@ -592,8 +418,6 @@ pub trait McpGateway: Send + Sync {
 mod tests {
     use super::*;
 
-    /// A continuation persisted before images had places (an `agent_waits`
-    /// row written by an older host) still decodes, its images trailing.
     #[test]
     fn a_persisted_outcome_without_image_anchors_still_decodes() {
         let row = r#"{"kind":"complete","text":"AX tree","images":[{"mime_type":"image/png","data":"b64"}]}"#;
@@ -615,17 +439,12 @@ mod tests {
         assert_eq!(round_trip.images[0].at, Some(0));
     }
 
-    /// Supplementary source guard: aliases and refactors can bypass a textual
-    /// scan. Behavioral prompt tests hold the trust boundary; this guard makes
-    /// introducing a direct remote-catalog provider channel an explicit change.
     #[test]
     fn remote_catalog_tool_definitions_do_not_enter_provider_crates() {
         let os = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("cairn-core belongs to the os workspace");
         let mut files = 0;
-        // Every crate that shapes provider requests. A rename fails this test
-        // on the missing directory rather than silently scanning nothing.
         for name in [
             "cairn-models",
             "cairn-models-types",
@@ -717,8 +536,6 @@ mod tests {
 
     #[test]
     fn every_untrusted_field_of_a_reference_is_bounded() {
-        // The pathological shape: a `data:` URI that is the payload, and a
-        // description used as a byte channel.
         let flood = "A".repeat(100_000);
         let bounded = McpResourceDef {
             uri: format!("data:application/pdf;base64,{flood}"),
@@ -736,9 +553,6 @@ mod tests {
             bounded.uri.chars().count(),
             MAX_RESOURCE_URI_CHARS + marker.chars().count()
         );
-        // A prefix is a different address, not a shorter one, so the reference
-        // reports itself unretrievable rather than offering a URI that would
-        // ask the server for something it never named.
         assert!(bounded.uri_truncated);
         assert!(!bounded.is_retrievable());
         assert_eq!(
@@ -752,8 +566,6 @@ mod tests {
         assert!(bounded.title.as_deref().unwrap().ends_with(marker));
         assert!(bounded.mime_type.as_deref().unwrap().ends_with(marker));
 
-        // A reference that already fits is left exactly as the server sent it —
-        // including a long-but-real bearer URL, which shortening would destroy.
         assert_eq!(report_link().bounded(), report_link());
         let presigned = McpResourceDef {
             uri: format!("https://bucket.example/o?sig={}", "a".repeat(4_000)),

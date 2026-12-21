@@ -1,8 +1,3 @@
-//! Frontend notifications for application writes.
-//!
-//! `Notifier` publishes typed `db-change` payloads from `cairn-db` through the
-//! application's shared [`EventEmitter`].
-
 use crate::models;
 use cairn_core_base::services::EventEmitter;
 pub use cairn_db::changes::*;
@@ -18,8 +13,6 @@ impl Notifier {
     pub(crate) fn new(emitter: Arc<dyn EventEmitter>) -> Self {
         Self { emitter }
     }
-
-    // --- Entity change notifications (frontend emit) ---
 
     pub fn project(&self, _p: &models::Project) {
         self.emit_change("projects");
@@ -38,8 +31,6 @@ impl Notifier {
     }
 
     pub fn job(&self, j: &models::Job) {
-        // Route through the scoped builder so the precise job-list invalidation
-        // carries the full id set (see [`job_db_change`]).
         let _ = self.emitter.emit("db-change", job_db_change(j, "update"));
     }
 
@@ -47,20 +38,16 @@ impl Notifier {
         let _ = self.emitter.emit("db-change", run_db_change(r, "update"));
     }
 
-    /// Announce an artifact write, scoped to the job that owns it. `db` is the
-    /// database the artifact was written to.
     pub async fn artifact(&self, db: &cairn_core_base::storage::LocalDb, a: &models::Artifact) {
         let change = artifact_db_change_for_id(db, &a.id, "update").await;
         let _ = self.emitter.emit("db-change", change);
-        // Every artifact write announces itself here, so this is the one place
-        // a confirmation can tell held executions their evidence moved.
+        // WHY: every artifact write announces itself here, so this is the one place a confirmation
+        // can tell held executions their evidence moved.
         if a.confirmed {
             crate::execution::gates::sweep::notify_gate_evidence_changed();
         }
     }
 
-    /// Announce that `artifact_id`, a version under `job_id`, was deleted. The
-    /// row is gone, so the scope is read from its job.
     pub(crate) async fn artifact_deleted(
         &self,
         db: &cairn_core_base::storage::LocalDb,
@@ -78,16 +65,9 @@ impl Notifier {
         self.emit_change("comments");
     }
 
-    // --- Generic ---
-
-    /// Emit an unscoped `db-change` event for a table no sidebar projection
-    /// reads. A projection input must go through its scoped builder instead
-    /// (`projection_input_emits_go_through_scoped_builders` enforces it).
     pub fn emit_change(&self, table: &str) {
         let _ = self.emitter.emit("db-change", json!({"table": table}));
     }
-
-    // --- Streaming (fire-and-forget, no emit) ---
 
     pub fn stream_delta(&self, _run_id: &str, _event_id: &str, _tokens: &str) {}
 }
@@ -142,8 +122,6 @@ mod tests {
             json!({"name": "roadmap", "child": null})
         );
 
-        // A child keeps its leaf when its parent is renamed, and its address
-        // still moves: the home says so where the leaf name cannot.
         let child_before = models::Thread {
             parent_thread_id: Some("parent".into()),
             parent_name: Some("roadmap".into()),
@@ -202,8 +180,6 @@ mod tests {
         }
     }
 
-    // ── Notifier tests ──
-
     #[test]
     fn notifier_issue_emits() {
         let (notifier, emitter) = test_notifier();
@@ -214,8 +190,6 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["table"], "issues");
     }
-
-    // ── Scoped payload builder tests ──
 
     #[test]
     fn notifier_emit_change_emits() {
@@ -250,8 +224,6 @@ mod tests {
         assert_eq!(payload["parentJobId"], "parent-1");
         assert_eq!(payload["parentToolUseId"], "tool-1");
         assert_eq!(payload["projectId"], "project-1");
-        // The model is the committed row, so its status rides along for the
-        // notification center to place the frame by.
         assert_eq!(payload["status"], job.status.to_string());
     }
 
@@ -277,8 +249,8 @@ mod tests {
         let payload = event_db_change("run-1", Some("session-1"), "insert");
         assert_eq!(payload["table"], "events");
         assert_eq!(payload["action"], "insert");
-        // The events resolver scopes the chat transcript by sessionId; both
-        // casings must be present so parseScopeIds resolves the precise key.
+        // WHY: the frontend events resolver scopes the transcript by sessionId, and parseScopeIds
+        // needs both casings to resolve the precise key.
         assert_eq!(payload["runId"], "run-1");
         assert_eq!(payload["run_id"], "run-1");
         assert_eq!(payload["sessionId"], "session-1");
@@ -298,19 +270,12 @@ mod tests {
         assert_eq!(payload["issue_id"], "issue-1");
         assert_eq!(payload["jobId"], "job-1");
         assert_eq!(payload["job_id"], "job-1");
-        // An issue-owned event names no thread, so a thread-scoped surface is
-        // never invalidated by an issue execution's traffic.
         assert!(payload["threadId"].is_null());
         assert!(payload["thread_id"].is_null());
-        // The point of the whole change: a live surface can filter this frame
-        // by project without a follow-up query.
         assert_eq!(payload["projectId"], "project-1");
         assert_eq!(payload["project_id"], "project-1");
     }
 
-    /// The thread-owned mirror of the issue-owned case above: a thread session's
-    /// event names its thread and no issue, so `parseScopeIds` can route the
-    /// frame to the thread pane's skyline key on either casing.
     #[test]
     fn event_db_change_scoped_carries_the_owning_thread() {
         let scope = EventRunScope {
@@ -328,18 +293,12 @@ mod tests {
         assert_eq!(payload["projectId"], "project-1");
     }
 
-    // ── Projection-input scoping, enforced at the source ──
-
-    /// Unscoped emits on a projection input that are genuine multi-row sweeps:
-    /// each can have moved any project, so invalidating every project's
-    /// snapshot is the honest answer. `(path under src-tauri, table, why)`.
     const UNSCOPED_SWEEPS: &[(&str, &str, &str)] = &[(
         "os/cairn-resources/src/mutations/labels.rs",
         "issues",
         "deleting a workspace label changes issues in any project",
     )];
 
-    /// The files that ARE the scoped builders.
     const BUILDER_FILES: &[&str] = &["os/cairn-db/src/changes.rs", "os/cairn-core/src/notify.rs"];
 
     fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -359,12 +318,8 @@ mod tests {
         }
     }
 
-    /// What the lexer is inside of where one line ends and the next begins.
-    /// Strings span lines (SQL, raw strings), so this has to carry over.
     #[derive(Default)]
     struct LexState {
-        /// `Some(hashes)` inside a raw string, `Some(usize::MAX)` inside a
-        /// plain one.
         string: Option<usize>,
         block_comments: usize,
     }
@@ -381,8 +336,6 @@ mod tests {
         c.is_alphanumeric() || c == '_'
     }
 
-    /// `{` minus `}` on one line, outside strings, char literals and comments,
-    /// advancing `state` past the line.
     fn brace_delta(state: &mut LexState, line: &str) -> i64 {
         let chars: Vec<char> = line.chars().collect();
         let at = |i: usize| chars.get(i).copied();
@@ -442,8 +395,6 @@ mod tests {
                         i += 1 + hashes;
                     }
                 }
-                // A char literal (`'x'`, `'\n'`, `'"'`); anything else after a
-                // quote is a lifetime.
                 '\'' if at(i + 1) == Some('\\') => {
                     i += 2;
                     while i < chars.len() && chars[i] != '\'' {
@@ -460,9 +411,6 @@ mod tests {
         delta
     }
 
-    /// Line-numbered production lines: every `#[cfg(test)]` item (a test module
-    /// above all) is dropped, so a test may build any frame it likes. So is a
-    /// `#[cfg(all(test, ...))]` item, which is compiled only under test too.
     fn production_lines(source: &str) -> Vec<(usize, &str)> {
         let mut kept = Vec::new();
         let mut state = LexState::default();
@@ -502,13 +450,10 @@ mod tests {
         kept
     }
 
-    /// Every string literal on a line, in order.
     fn string_literals(line: &str) -> Vec<&str> {
         line.split('"').skip(1).step_by(2).collect()
     }
 
-    /// The tables a line emits a `db-change` for by name rather than through a
-    /// builder.
     fn named_tables(line: &str, lookahead: &[(usize, &str)]) -> Vec<String> {
         let mut tables = Vec::new();
         let mut rest = line;
@@ -531,7 +476,6 @@ mod tests {
                 }
             }
         }
-        // `for table in ["jobs", "executions"] { emit("db-change", json!({"table": table})) }`
         if line.contains("for table in [")
             && lookahead.iter().any(|(_, next)| next.contains("db-change"))
         {

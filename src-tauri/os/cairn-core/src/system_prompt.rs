@@ -1,38 +1,16 @@
-//! Shared Cairn system prompt content.
-//!
-//! The base system prompt is bundled into the binary and shared across
-//! backends (Claude, Codex, future engines). Keep all global guardrails and
-//! instructions in `system_prompt.md` so every backend runs with identical
-//! containment.
-
-/// Cairn's base system prompt (compiled into the binary).
-///
-/// Shared across backends as the first system-prompt segment, so every backend
-/// receives the same global harness contract.
 const CAIRN_SYSTEM_PROMPT: &str = include_str!("agent_process/system_prompt.md");
 
-/// Sentinel line at the end of `system_prompt.md` where the authoring sections
-/// are substituted in. The trailing newline is part of the marker so either
-/// substitution reproduces the surrounding bytes precisely: the authoring
-/// snippet opens with its own blank line and ends in exactly one newline, and
-/// the reading variant drops the line outright.
+// WHY: the marker includes its trailing newline because the authoring snippet opens with its own
+// blank line and ends in one newline while the reading variant drops the line outright, so both
+// substitutions reproduce the surrounding bytes.
 const AUTHORING_MARKER: &str = "<!--TIER:AUTHORING-->\n";
 
-/// The sections only a role that changes files needs: the version-control
-/// contract and where to place what it learns.
 const AUTHORING_SECTIONS: &str = include_str!("agent_process/authoring.md");
 
-/// Which variant of the shared Cairn segment a session receives.
-///
-/// Each variant is byte-stable, so each content-addresses and prompt-caches on
-/// its own, and the reading variant is a strict prefix of the authoring one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PromptProfile {
-    /// A role that changes files and commits: the full harness contract.
     #[default]
     Authoring,
-    /// A role whose agent definition declares `readOnly`: it reads and reports,
-    /// so it is told nothing about commits, checks, or where to file findings.
     Reading,
 }
 
@@ -56,11 +34,6 @@ fn format_keys(specs: &[KeySpec]) -> String {
         .join(", ")
 }
 
-/// Render the resource-mutation reference for the system prompt directly from
-/// the `RESOURCE_CONTRACTS` table, so the agent-facing payload schema never
-/// drifts from the dispatcher's gate. Each mutable resource lists its modes,
-/// required (typed) and optional payload keys, and — where the payload nests
-/// (arrays/objects) — a copy-paste example.
 fn resource_mutation_reference() -> String {
     let mut out = String::from(
         "## Resource Mutations\n\n\
@@ -87,8 +60,6 @@ fn resource_mutation_reference() -> String {
             }
             out.push_str(&line);
             out.push('\n');
-            // Arrays/objects are where agents guess the shape wrong; show the
-            // example for those (tasks, questions, todos, ...).
             let nests = spec
                 .required
                 .iter()
@@ -103,8 +74,6 @@ fn resource_mutation_reference() -> String {
     out
 }
 
-/// The resources `run` invokes rather than `write` mutates, each with the
-/// named arguments its `payload.args_json` takes.
 fn resource_run_reference() -> String {
     let mut out = String::from(
         "\n## Run Targets\n\n\
@@ -129,12 +98,6 @@ fn resource_run_reference() -> String {
     out
 }
 
-/// Grammar and cross-cutting mechanics the per-resource table can't express:
-/// the URI component glossary, the `cairn:~` vs canonical distinction, and the
-/// `write` mechanics (commit_msg, preview/apply, terminals, blocking
-/// tasks/questions). Served only by `cairn://help`, on demand: no part of this
-/// page, the read catalog, or the mutation matrix is injected into a session's
-/// system prompt, which points at `cairn://help` instead.
 const HELP_GRAMMAR: &str = r#"# Cairn Resource Reference
 
 Cairn resources are addressed by `cairn://` URIs and reached through three verbs:
@@ -210,9 +173,6 @@ spans resources rather than belonging to any single one:
   contract says which payloads wait.
 "#;
 
-/// Render the read-side catalog from the contract table: every resource's URI
-/// template, name, description, and its read-query projections (`?key=values`).
-/// This is the read surface the mutation reference never showed.
 fn resource_read_catalog() -> String {
     let mut out = String::from(
         "## Read catalog\n\n\
@@ -231,9 +191,6 @@ fn resource_read_catalog() -> String {
     out
 }
 
-/// The full self-describing help page: grammar + mechanics, the read catalog,
-/// and the mutation matrix. Served by `cairn://help` as the complete on-demand
-/// resource reference.
 pub fn cairn_help() -> String {
     format!(
         "{}\n{}\n{}",
@@ -243,10 +200,6 @@ pub fn cairn_help() -> String {
     )
 }
 
-/// The Cairn system prompt: the verb model, an address glossary, and, for an
-/// authoring role, the version-control contract and the placing ladder. Flag
-/// and payload grammar lives in the MCP tool descriptions and the complete
-/// resource reference in `cairn://help`; neither is repeated here.
 pub(crate) fn cairn_system_prompt(profile: PromptProfile) -> String {
     let sections = match profile {
         PromptProfile::Authoring => AUTHORING_SECTIONS,
@@ -255,13 +208,6 @@ pub(crate) fn cairn_system_prompt(profile: PromptProfile) -> String {
     CAIRN_SYSTEM_PROMPT.replace(AUTHORING_MARKER, sections)
 }
 
-/// Substrate vocabulary that must never reach agent-facing text.
-///
-/// The normalcy invariant (`docs/execution-fabric.md`) is that an agent behaving
-/// as if its working directory is an ordinary repository checkout must never be
-/// wrong. These words are correct internally and wrong in anything an agent
-/// reads, because each one names a mechanism the agent cannot act on. Shared by
-/// the prompt and orientation-block guards.
 #[cfg(test)]
 pub(crate) const SUBSTRATE_VOCABULARY: &[&str] = &[
     "cell",
@@ -281,8 +227,6 @@ pub(crate) const SUBSTRATE_VOCABULARY: &[&str] = &[
     "residencies",
 ];
 
-/// Whole-word, case-insensitive containment. Substring matching would flag
-/// "please" for `lease` and "excellent" for `cell`.
 #[cfg(test)]
 pub(crate) fn contains_substrate_word(haystack: &str, word: &str) -> bool {
     let haystack = haystack.to_lowercase();
@@ -293,10 +237,9 @@ pub(crate) fn contains_substrate_word(haystack: &str, word: &str) -> bool {
     })
 }
 
-/// Assert a piece of agent-facing text carries no substrate vocabulary.
 #[cfg(test)]
 pub(crate) fn assert_no_substrate_vocabulary(label: &str, text: &str) {
-    // This skill address names the JavaScript tool form, not an executor cell.
+    // WHY: this skill address names the JavaScript tool form, not an executor cell.
     let prose = text.replace("(cairn://skills/js-cells)", "");
     for word in SUBSTRATE_VOCABULARY {
         assert!(
@@ -316,9 +259,6 @@ mod tests {
         assert!(!authoring.contains("<!--"));
         assert_eq!(authoring.matches("## Version Control").count(), 1);
         assert_eq!(authoring.matches("## Placing What You Learn").count(), 1);
-        // Each rule has one home in the shared segment. The check-request
-        // recipe lives in Project checks and the artifact rule in the
-        // Output artifact section, so neither appears here.
         for (phrase, count) in [
             ("must carry a `commit_msg`", 1),
             ("Relative `file:` targets", 1),
@@ -352,11 +292,6 @@ mod tests {
         assert!(prompt.contains("Never write the operator a list of shell commands"));
     }
 
-    /// The verb model tells every agent that appending `content` sends a
-    /// message at each address kind it names. The write gate routes only what
-    /// the resource contracts declare, so each named kind must declare that
-    /// append; dropping one from a contract silently turns the instruction into
-    /// a refusal.
     #[test]
     fn every_address_the_message_instruction_names_accepts_a_content_append() {
         use cairn_common::contract::ChangeMode;
@@ -396,8 +331,6 @@ mod tests {
         ] {
             assert!(!reading.contains(section), "{section}");
         }
-        // Byte-identical up to where the authoring sections begin, so the two
-        // variants share their cached prefix.
         assert!(authoring.starts_with(&reading));
         assert!(reading.ends_with("you hit.\n"), "one trailing newline");
         assert_no_substrate_vocabulary("reading system prompt", &reading);

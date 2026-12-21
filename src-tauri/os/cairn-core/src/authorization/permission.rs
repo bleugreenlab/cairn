@@ -1,13 +1,3 @@
-//! Permission request handling for the worktree fence and Codex prompts.
-//!
-//! A pending request is stored in `permission_requests`, an event is emitted for
-//! the frontend, and the run waits (blocking) for the user to approve or deny via
-//! the Orchestrator's `permission_responses` broadcast channel. The worktree
-//! fence routes its crossings through [`await_permission_decision`]; an allow
-//! re-executes the originating verb with the grant in place. Codex tool prompts
-//! resolve through the same store/respond machinery via
-//! [`resolve_permission_request`].
-
 pub(crate) mod answer_authorization;
 pub use crate::authorization::containment_grants;
 
@@ -39,42 +29,21 @@ use crate::runs::host_wait_successor::{
     start_inline_host_wait_successor, HostWaitAnswer, HostWaitKind, HostWaitSuccessor,
 };
 
-/// The two refusals below are terminal until an operator acts, so they are
-/// minted in the vocabulary the ask ledger's retry machinery reads
-/// ([`crate::channels::ledger::OPERATOR_PENDING_REFUSAL`]). A refusal that says
-/// what kind of failure it is spares every caller from deciding by re-reading
-/// prose — which is how a sweep came to retry a settled decision forever
-/// (CAIRN-4364).
 use crate::channels::ledger::OPERATOR_PENDING_REFUSAL;
 
-/// Outcome of [`await_permission_decision`].
 pub(crate) enum PermissionWait {
-    /// Answered within the inline budget; carries the response JSON verbatim
-    /// (Claude/Codex permission schema for tool prompts, `{behavior}` for a
-    /// fence crossing). The successor turn has been started.
     Decided(String),
-    /// Inline budget expired or the channel closed; the run was durably
-    /// suspended (no auto-deny). Resume continues from the real answer.
     Suspended,
-    /// The prompt could not be persisted, so no answerable request exists. This
-    /// fails the operation closed without pretending that a human denied it.
     Unavailable(String),
-    /// The handoff that would have carried the answer closed before the inline
-    /// budget, so the request was withdrawn: nothing was parked, and a later
-    /// answer replays nothing.
     Withdrawn(WithdrawalCause),
 }
 
-/// Seams for tests that must place a withdrawal at an exact point in an
-/// answer's path.
 pub(crate) mod test_hooks {
     #[cfg(test)]
     thread_local! {
         static EARLY_WITHDRAWN_READ_MISSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    /// Make the resolver's first read behave as though it ran before the
-    /// withdrawal committed, so the record transaction is what catches it.
     #[cfg(test)]
     pub(crate) fn miss_early_withdrawn_read(miss: bool) {
         EARLY_WITHDRAWN_READ_MISSES.with(|cell| cell.set(miss));
@@ -138,14 +107,6 @@ impl From<String> for InlinePermissionAnswer {
     }
 }
 
-/// Live inline waiters that own their answer's delivery, keyed by what the
-/// resolver can name: a fenced batch's exact request id, or an authority
-/// card's tool call ([`call_waiter_key`]), which a superseding card keeps.
-///
-/// Delivery and the waiter's departure are one handoff under the lock: a
-/// resolver whose [`PermissionWaiters::deliver`] succeeds has handed the
-/// answer to the waiter, and one whose delivery fails knows the waiter has
-/// relinquished and owns the durable resume itself.
 #[derive(Default)]
 pub(crate) struct PermissionWaiters(
     std::sync::Mutex<
@@ -153,9 +114,6 @@ pub(crate) struct PermissionWaiters(
     >,
 );
 
-/// The key an authority card's live waiter registers under: its tool call.
-/// `None` for a call with no tool-use id, which keeps waiting on the
-/// broadcast alone.
 fn call_waiter_key(run_id: &str, tool_use_id: &str) -> Option<String> {
     (!tool_use_id.is_empty()).then(|| format!("call\u{0}{run_id}\u{0}{tool_use_id}"))
 }
@@ -177,8 +135,8 @@ impl PermissionWaiters {
     }
 
     fn deliver(&self, id: &str, answer: InlinePermissionAnswer) -> bool {
-        // Send inside the critical section: a budget expiry that loses the
-        // removal race must see the answer in its receiver before returning.
+        // WHY: send inside the critical section: a budget expiry that loses the removal race must
+        // already see the answer in its receiver.
         self.0
             .lock()
             .unwrap()
@@ -206,22 +164,6 @@ impl Drop for PermissionWaiter<'_> {
     }
 }
 
-/// Shared suspend primitive for permission requests — the legacy tool prompt and
-/// the worktree fence both route through here.
-///
-/// Inserts a `permission_requests` row stamped with the owning `job_id` and a
-/// stable per-node `uri_segment` (`perm-N`), yields the current turn, emits the
-/// frontend events + attention fact, then waits a short inline budget on the
-/// `permission_responses` broadcast. On a fast answer it starts the successor
-/// turn and returns [`PermissionWait::Decided`] with the response JSON verbatim.
-/// On expiry or channel close it durably suspends the run (no auto-deny) and
-/// returns [`PermissionWait::Suspended`]; the answer arrives later via the UI or
-/// the `permissions` resource and a successor turn resumes the run.
-///
-/// A [`Handoff::Watched`] wait whose handoff closes first is withdrawn instead
-/// ([`PermissionWait::Withdrawn`]), and is never parked: the suspend marker
-/// would have nowhere to go, and parking would interrupt a turn that was told
-/// something else.
 pub(crate) async fn await_permission_decision(
     orch: &Orchestrator,
     run_id: &str,
@@ -230,8 +172,6 @@ pub(crate) async fn await_permission_decision(
     tool_input: &serde_json::Value,
     mut handoff: Handoff,
 ) -> PermissionWait {
-    // A service run has no turn to yield and nobody to answer: a prompt one
-    // would raise is refused at once (fail closed), and its call fails with it.
     if let Some(service) = orch.project_services.runs.get(run_id) {
         let refusal = format!(
             "service `{}` cannot raise a permission prompt for `{tool_name}`: a service call has \
@@ -244,25 +184,15 @@ pub(crate) async fn await_permission_decision(
         crate::project_services::note_refusal(orch, &service, tool_name, &refusal).await;
         return PermissionWait::Unavailable(refusal);
     }
-    // A JavaScript cell's child call is answered to its cell, never to a
-    // resumed turn, so its wait is withdrawn rather than parked; one with no
-    // room left files no card that nobody could answer in time.
     let inline_child = crate::callback::delivery::serving_inline_child();
     if inline_child && crate::callback::delivery::inline_wait_budget(handoff.budget()).is_zero() {
         return PermissionWait::Withdrawn(WithdrawalCause::InlineDeadline);
     }
     let services = &orch.services;
-    // Intrinsic prefixing (CAIRN-2210): a team run's permission_request is FK'd to
-    // a replica-resident run, so its id must carry the run's team prefix or the
-    // response path's routing_db_for_id would fail-close. Inherit the run's scope.
+    // WHY: a team run's request row is FK'd to a replica-resident run, so its id carries the run's
+    // team prefix or response routing fails closed.
     let request_id = ids::mint_child(run_id);
     let now = chrono::Utc::now().timestamp() as i32;
-    // Capture the live turn from the process. During the warm-reuse race window
-    // this can be None even though the job's turn is already DB-visible
-    // (CAIRN-2123); the closure below falls back to jobs.current_turn_id for a
-    // job-owned request so the stored row never carries turn_id = NULL when the
-    // turn is recoverable. The resume-time fallback in record_permission_response
-    // is the load-bearing recovery; this is defensive at capture time.
     let process_turn_id = orch.process_state.get_current_turn_id(run_id);
     let tool_input_json = serde_json::to_string(tool_input).unwrap_or_default();
     let batch_crossing = parse_crossing_detail(&tool_input_json)
@@ -270,10 +200,6 @@ pub(crate) async fn await_permission_decision(
         .is_some_and(CrossingDetail::is_batch);
     let mut batch_wait =
         batch_crossing.then(|| orch.permission_waiters.register(request_id.clone()));
-    // An authority card can be superseded by a fresh card for the same call
-    // while this waits, so its waiter registers under the call: the answer to
-    // whichever card owns the call is handed to it, or, once it has
-    // relinquished, resumed durably by the resolver.
     let mut call_wait = (!batch_crossing
         && super::authority_prompt::parse_authority_detail(&tool_input_json).is_some())
     .then(|| call_waiter_key(run_id, tool_use_id))
@@ -291,7 +217,6 @@ pub(crate) async fn await_permission_decision(
             let tool_input_json = tool_input_json.clone();
             let process_turn_id = process_turn_id.clone();
             Box::pin(async move {
-                // Owning node job for this run; None when the run has no job.
                 let job_id = {
                     let mut rows = conn
                         .query(
@@ -305,11 +230,8 @@ pub(crate) async fn await_permission_decision(
                     }
                 };
 
-                // CAIRN-2123: prefer the live process turn; when it is absent
-                // (the warm-reuse `Busy`-without-turn window) fall back to the
-                // job's persisted turn so a job-owned request never stores
-                // turn_id = NULL while the turn is recoverable. Project-chat runs
-                // (no owning job) legitimately have no turn and keep None.
+                // WHY: in the warm-reuse window the live process can lack a turn the job has
+                // already persisted; a job-owned request must never store a NULL turn.
                 let current_turn_id = match process_turn_id {
                     Some(turn_id) => Some(turn_id),
                     None => match job_id.as_deref() {
@@ -329,8 +251,6 @@ pub(crate) async fn await_permission_decision(
                     },
                 };
 
-                // Stable per-node ordinal: count this node's existing requests.
-                // Only assigned when the request is owned by a job (addressable).
                 let uri_segment = if job_id.is_some() {
                     let mut count_rows = conn
                         .query(
@@ -380,9 +300,8 @@ pub(crate) async fn await_permission_decision(
                 )
                 .await?;
 
-                // The permission row is now the durable owner of this exact tool
-                // call. Retire an outer run-batch wait in the same transaction so
-                // no serialization order can leave two continuation owners.
+                // WHY: retiring the outer run-batch wait in this transaction leaves the call one
+                // continuation owner under any serialization order.
                 match crate::runs::durable_suspend::relinquish_to_inner_wait(
                     conn,
                     &run_id,
@@ -457,7 +376,6 @@ pub(crate) async fn await_permission_decision(
         }
     };
 
-    // The handoff may have closed while the row was being stored.
     if let (None, Some(cause)) = (&batch_wait, handoff.observed()) {
         return withdraw_inline_wait(
             orch,
@@ -481,17 +399,14 @@ pub(crate) async fn await_permission_decision(
         }),
     };
 
-    // Mark process as awaiting host (NOT GC-safe while holding continuation)
+    // WHY: AwaitingHost is not GC-safe while the process holds the continuation.
     if let Some(ref turn_id) = current_turn_id {
         orch.process_state.yield_for_host(run_id, turn_id);
     }
-    // The suspension below parks only this exact yielded turn, never whatever
-    // the process serves when the budget expires.
     let turn_owner = current_turn_id
         .as_deref()
         .and_then(|turn_id| orch.process_state.capture_turn_owner(run_id, turn_id));
 
-    // Emit event for frontend
     let _ = services.emitter.emit(
         "permission-request",
         serde_json::json!({
@@ -525,7 +440,6 @@ pub(crate) async fn await_permission_decision(
     .await;
 
     let mut rx = orch.permission_responses.subscribe();
-    // Parks before the host could answer the call at its own deadline.
     let budget = tokio::time::sleep(crate::callback::delivery::inline_wait_budget(
         handoff.budget(),
     ));
@@ -535,11 +449,7 @@ pub(crate) async fn await_permission_decision(
         Budget,
         Closed(WithdrawalCause),
     }
-    // The request this wait answers. A drifted card is superseded by a fresh
-    // card for the same call ([`REPLACED_BY_KEY`]); the wait follows it, so the
-    // replacement's answer reaches the one consumer of this call.
     let mut waiting_on = request_id.clone();
-    // An answer that is already here wins over everything else.
     let woke = {
         let waiting_on = &mut waiting_on;
         let answer = async {
@@ -568,9 +478,6 @@ pub(crate) async fn await_permission_decision(
                 };
                 match message {
                     Ok((id, response)) if id == *waiting_on => match replaced_by(&response) {
-                        // The replacement answers the same call, so its answer
-                        // arrives through the call's registration; only the
-                        // card a park would name moves.
                         Some(replacement) => *waiting_on = replacement,
                         None => return Ok(response.into()),
                     },
@@ -588,9 +495,8 @@ pub(crate) async fn await_permission_decision(
             _ = &mut budget => Woke::Budget,
         }
     };
-    // Leave the registration before deciding to park or withdraw: an answer
-    // delivered first is taken here, and one recorded afterwards finds no
-    // waiter, so its resolver resumes the run durably.
+    // WHY: leave the registration before deciding to park or withdraw: an earlier delivery is taken
+    // here, and a later one finds no waiter, so its resolver resumes the run durably.
     let woke = match woke {
         Woke::Budget | Woke::Closed(_) | Woke::Answer(Err(_)) => match batch_wait
             .as_mut()
@@ -602,8 +508,8 @@ pub(crate) async fn await_permission_decision(
         },
         woke => woke,
     };
-    // Closure never suspends. Re-read it on every path that would, so a
-    // handoff that closed in the same instant as the budget is not parked.
+    // WHY: a handoff can close in the same instant as the budget, so closure is re-read on every
+    // path that would park.
     let woke = match woke {
         Woke::Answer(Err(_)) | Woke::Budget => match handoff.observed() {
             Some(cause) => Woke::Closed(cause.into()),
@@ -611,8 +517,6 @@ pub(crate) async fn await_permission_decision(
         },
         woke => woke,
     };
-    // Nor does a JavaScript cell's child call: its cell is the only party
-    // waiting, and a resumed turn would deliver the answer to the outer call.
     let woke = match woke {
         Woke::Answer(Err(_)) | Woke::Budget if inline_child => {
             Woke::Closed(WithdrawalCause::InlineDeadline)
@@ -620,8 +524,6 @@ pub(crate) async fn await_permission_decision(
         woke => woke,
     };
     cell_withdrawal.armed = None;
-    // About to park: name the card that owns this call now, which a
-    // supersession the wait never heard about may have moved.
     if matches!(woke, Woke::Answer(Err(_)) | Woke::Budget) {
         waiting_on = card_owning_call(&orch.db.local, waiting_on).await;
     }
@@ -642,8 +544,6 @@ pub(crate) async fn await_permission_decision(
             response,
             session_grant,
         })) => {
-            // The answer recorded its pending successor before sending the reply; the inline waiter is the one owner
-            // that starts it, because this process continues the provider turn.
             if let Some(ref pred_turn_id) = current_turn_id {
                 if let Err(error) = start_inline_host_wait_successor(
                     orch,
@@ -702,9 +602,6 @@ pub(crate) async fn await_permission_decision(
             PermissionWait::Suspended
         }
         Woke::Budget => {
-            // Inline budget expired: durably suspend (no auto-deny). The request
-            // stays pending and is answerable whenever via the UI or the
-            // `permissions` resource; a successor turn resumes the run.
             crate::orchestrator::lifecycle::suspend_run_for_durable_wait_after_handoff(
                 orch,
                 run_id,
@@ -733,8 +630,6 @@ pub async fn await_permission_for_test(
     }
 }
 
-/// [`await_permission_for_test`] with the decided answer's response JSON, so a
-/// test can tell which answer reached which wait.
 #[cfg(feature = "test-utils")]
 pub async fn await_permission_answer_for_test(
     orch: &Orchestrator,
@@ -760,8 +655,6 @@ pub async fn await_permission_answer_for_test(
     }
 }
 
-/// File the card for a move of another thread's entry. There is no own slot
-/// to hold meanwhile, so nothing is reordered and the card commits alone.
 pub async fn file_foreign_queue_move_ask(
     orch: &Orchestrator,
     detail: &super::authority_prompt::AuthorityPromptDetail,
@@ -782,9 +675,6 @@ pub async fn file_foreign_queue_move_ask(
     Ok(())
 }
 
-/// Tell the thread whose entry another thread moved, once the operator's
-/// approval is applied: one passive line at its session's next boundary. A
-/// failure to tell is logged and never undoes the move.
 pub async fn tell_queue_move_owner(
     orch: &Orchestrator,
     owner_thread_id: &str,
@@ -826,7 +716,6 @@ pub async fn tell_queue_move_owner(
     }
 }
 
-/// The card that must commit together with its own-slot fallback.
 #[derive(Clone)]
 pub(crate) struct QueueMoveAsk {
     run_id: String,
@@ -941,8 +830,6 @@ impl QueueMoveAsk {
     }
 }
 
-/// The answer a stored permission response carries, in the words the agent is
-/// told: `allow`, `deny`, or `answered` for a shape that names neither.
 fn answer_word(response_json: &str) -> &'static str {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(response_json) else {
         return "answered";
@@ -957,8 +844,6 @@ fn answer_word(response_json: &str) -> &'static str {
     }
 }
 
-/// The act a prompt asked about, as its card summarized it: an authority
-/// request's or a fence crossing's system-rendered summary, else the tool.
 fn prompt_subject(tool_name: &str, tool_input: &serde_json::Value) -> String {
     tool_input
         .get("summary")
@@ -968,10 +853,6 @@ fn prompt_subject(tool_name: &str, tool_input: &serde_json::Value) -> String {
         .unwrap_or_else(|| format!("`{tool_name}`"))
 }
 
-/// What the job is told when an answer arrived for a call that could no longer
-/// take it. An authority `once` allow minted a grant bound to the exact act and
-/// this run, which an identical reissue from this run spends without asking; a
-/// fence `once` allow held only for the gone call, so a reissue asks again.
 fn unperformed_answer_notice(subject: &str, answer: &str) -> String {
     let next = match answer {
         "deny" => "Do not reissue it unless the reason it was refused has changed.",
@@ -986,10 +867,6 @@ fn unperformed_answer_notice(subject: &str, answer: &str) -> String {
     )
 }
 
-/// Deliver [`unperformed_answer_notice`] to the job that asked, once (it is
-/// queued under the permission request's id, so a second delivery of the same
-/// answer adds nothing), and say whether it was: the sentence that ends the
-/// lost call's reply.
 pub(crate) async fn tell_job_of_unperformed_answer(
     orch: &Orchestrator,
     run_id: &str,
@@ -1034,10 +911,6 @@ async fn notify_unperformed_answer(
     .map_err(|error| format!("queueing the notice failed: {error}"))
 }
 
-/// Withdraws a JavaScript cell's child permission request whose wait was
-/// dropped before it settled: the cell was cancelled or ran out of time. Left
-/// pending, the request would outlive the only party waiting on it, and a late
-/// answer would resume the run with the child's result as the outer call's.
 struct InlineChildWithdrawal {
     armed: Option<(Orchestrator, String, String, String, Option<String>)>,
 }
@@ -1067,7 +940,6 @@ impl Drop for InlineChildWithdrawal {
     }
 }
 
-/// Withdraw the request an inline wait raised, and say so to its caller.
 async fn withdraw_inline_wait(
     orch: &Orchestrator,
     run_id: &str,
@@ -1101,16 +973,12 @@ async fn withdraw_inline_wait(
                 && (matches!(record.status.as_str(), "allowed" | "denied")
                     || matches!(outcome, Ok(Withdrawal::Withdrawn { .. })))
             {
-                // The durable owner delivers the answer/withdrawal, not this
-                // closing callback. Send only the batch control marker.
                 return PermissionWait::Suspended;
             }
         }
     }
     match outcome {
         Ok(Withdrawal::Withdrawn { .. }) => PermissionWait::Withdrawn(cause),
-        // An answer landed in the same instant. Its own resume carries it, as
-        // for any answer that arrives after its inline waiter has gone.
         Ok(Withdrawal::NotPending) => PermissionWait::Unavailable(format!(
             "permission {request_id} was answered as its handoff closed ({})",
             cause.sentence()
@@ -1124,9 +992,6 @@ async fn withdraw_inline_wait(
     }
 }
 
-/// Emit the attention fact for a pending permission request so the `watch`
-/// long-poll learns it without a follow-up read. Best-effort: a
-/// missing run context simply wakes the issue.
 async fn emit_permission_attention(
     orch: &Orchestrator,
     run_id: &str,
@@ -1154,13 +1019,6 @@ async fn emit_permission_attention(
         ctx.issue_number,
         ctx.job_name.as_deref(),
     ) {
-        // Point the fact at the answerable permission segment
-        // (`.../permissions/perm-N`) when we know it, so a handler (coordinator,
-        // user, or programmatic driver) can go straight to the decision patch
-        // with no enumeration read of the collection. It hangs beneath the
-        // asking job's own home, so a sub-agent task's (at any depth) resolves
-        // under its task path (issue #143). Fall back to the node URI only when
-        // the job has no home yet.
         let home = cairn_core_base::jobs::queries::home_uri_for_job(&orch.db.local, &ctx.job_id)
             .await
             .ok()
@@ -1180,11 +1038,6 @@ async fn emit_permission_attention(
         if let Ok(issue_ctx) =
             crate::orchestrator::attention::read_issue_for_attention(&orch.db.local, issue_id).await
         {
-            // Push the permission to the issue's watchers (CAIRN-1887): a `wake`
-            // + `event` push keyed `permission:{issue}`, ref'd to the permission
-            // row, excluding the requesting node (self-suspended on its own
-            // permission). The typed emit below drives `cairn watch`; the
-            // operator's notification center derives its entry from the row.
             let issue_uri = issue_ctx.issue_uri();
             match crate::orchestrator::attention_delivery::push_to_issue_watchers(
                 &orch.db.local,
@@ -1197,9 +1050,6 @@ async fn emit_permission_attention(
             )
             .await
             {
-                // CAIRN-1889: actively resume each idle watcher of the permission
-                // via the shared resume-ladder primitive (idle -> resume; busy or
-                // self-suspended -> no-op).
                 Ok(recipients) => {
                     orch.notifier.emit_change("attention_pushes");
                     for recipient in &recipients {
@@ -1252,76 +1102,28 @@ pub fn deny_response(message: &str) -> String {
     .to_string()
 }
 
-// ============================================================================
-// Permission resolution (canonical core)
-//
-// Moved out of the Tauri command so the cairn-core resource dispatcher can
-// resolve a permission without calling up into Tauri. Both the Tauri
-// `respond_to_permission` command and the `permissions` resource patch are thin
-// callers of `resolve_permission_request`.
-// ============================================================================
-
-/// The decision a user (or a `permissions` resource patch) made on a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionDecision {
     Allow,
     Deny,
 }
 
-/// Whether a **containment** allow applies once or for the rest of the session.
-///
-/// This is the fence's concept: a `Session` answer inserts a concrete host path
-/// into an in-process grant set for as long as the app runs. It is NOT
-/// [`cairn_common::authorization::AuthorityLifetime`], which is a journaled,
-/// revocable binding of a named authority scope that survives a restart. The
-/// two travel together on [`PermissionAnswer`] and must not be substituted for
-/// each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionScope {
     Once,
     Session,
 }
 
-/// An answering surface that carries **no** authority-minting capability.
-///
-/// Every one of these is reachable without an operator: an agent can patch a
-/// node's `permissions` resource, a channel reply arrives from whoever is in
-/// the chat, and a remote intent is synced from another client. They are all
-/// legal ways to *deny* or *cancel* any prompt, and legal ways to allow a
-/// containment crossing, but none of them can approve an authority boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerSurface {
-    /// A `write` to a node's `permissions` resource — reachable by an agent.
     ResourcePatch,
-    /// A reply in an external chat channel.
     ChannelReply,
-    /// A remote intent synced from another client.
     RemoteIntent,
-    /// An authenticated user whose role is below owner/admin, answering through
-    /// the invoke surface.
-    ///
-    /// They are a real, identified person and may answer anything a prompt
-    /// actually asks: deny or cancel any of them, allow a containment crossing.
-    /// What they do not carry is the capability to *mint authority*, so an
-    /// authority allow is refused by the resolver like any other non-operator
-    /// answer. Representing the role shortfall as a surface rather than as an
-    /// error is what keeps it from leaking into containment: the check lives
-    /// where authority is issued, not across the whole prompt surface.
     NonOperatorInvoke,
-    /// An unauthenticated call to the local invoke surface: a runner with no
-    /// JWT key, reached without the desktop operator credential.
-    ///
-    /// This is not an identity and must never be described as one. Anything on
-    /// the machine that can open a loopback socket arrives here, including an
-    /// agent, which holds the runner URL in its own environment. It answers
-    /// containment prompts because local tooling and scripts legitimately do,
-    /// and it is journaled as itself so an audit can tell it apart from an
-    /// operator answer.
     LocalInvoke,
 }
 
 impl AnswerSurface {
-    /// Stable issuer tag, recorded on anything this surface produces.
     pub fn as_str(self) -> &'static str {
         match self {
             AnswerSurface::ResourcePatch => "resource_patch",
@@ -1332,10 +1134,6 @@ impl AnswerSurface {
         }
     }
 
-    /// Reconstruct a non-authoritative answering surface from durable
-    /// appearance provenance. Authenticated transports are deliberately not
-    /// recoverable from their label alone: recreating an operator answer
-    /// requires the original verified [`OperatorApproval`].
     pub fn from_transport(transport: AppearanceTransport) -> Result<Self, String> {
         match transport {
             AppearanceTransport::ResourcePatch => Ok(Self::ResourcePatch),
@@ -1376,30 +1174,9 @@ impl From<AnswerSurface> for AppearanceTransport {
     }
 }
 
-/// How far an answer's claim to be the operator has actually been checked.
-///
-/// Closed on purpose, and the two variants are **not** equivalent. Adding one is
-/// a deliberate security review, not a string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatorTransport {
-    /// A JWT-authenticated operator with an owner or admin role. The identity
-    /// is a verified authentication result about a person.
     AuthenticatedOperator,
-    /// The native desktop shell of this install, proven by the desktop operator
-    /// credential (`~/.cairn/operator_auth_secret`).
-    ///
-    /// This is a verified fact about a *process*, not about a person: it says
-    /// the answer came through the desktop app rather than from anything else
-    /// that can reach loopback. On a default install with no JWT key that is
-    /// exactly the distinction that was missing, and the identity it carries is
-    /// this machine's device id, which is what the rest of the system already
-    /// attributes local work to.
-    ///
-    /// What backs it is that the credential never enters an agent's
-    /// environment, is refused to agent reads and writes by
-    /// `authorization::protected`, and is denied to the executor sandbox. Those
-    /// are the properties that make this variant mean anything; see
-    /// `docs/authorization.md` for what they do and do not establish.
     AuthenticatedDesktop,
 }
 
@@ -1429,23 +1206,6 @@ impl From<OperatorTransport> for AppearanceTransport {
     }
 }
 
-/// Proof that an answer came from an **authenticated operator** over a trusted
-/// transport. Holding one is the capability to mint an authority grant.
-///
-/// The fields are private and the only way to build one is
-/// [`OperatorApproval::authenticated`], which takes an identity the caller
-/// resolved from its own authentication context plus a closed transport tag.
-/// Nothing an agent authors reaches it: not an `answered_by` string, not an
-/// approver field in a payload, not the requesting agent's identity, not the
-/// prompt's own contents. That is the point — "only an operator may expand
-/// workspace authority" has to be a property of the type that crosses the
-/// resolver boundary, not a string comparison somewhere inside it.
-///
-/// This is not a cryptographic capability, and in-process Rust cannot make it
-/// one: any code in the workspace could call the constructor. What it does
-/// guarantee is that doing so is a deliberate, greppable, reviewable act by a
-/// caller that must first name an operator identity and a transport — where the
-/// previous shape let any caller flip a `&'static str` field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorApproval {
     actor: PrincipalRef,
@@ -1475,72 +1235,37 @@ impl OperatorApproval {
     }
 }
 
-/// Who answered a permission request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Answerer {
-    /// An authenticated operator. The only answerer that can mint authority.
     Operator(Box<OperatorApproval>),
-    /// A non-operator surface. Only a verified ancestor may answer; allowing
-    /// additionally requires its effective grants and never mints authority.
     Surface(AnswerSurface),
 }
 
-/// The issuer tag recorded for an operator answer.
 pub const OPERATOR_PROMPT_ISSUER: &str = "operator_prompt";
 
-/// What was answered on a permission request, and by whom.
-///
-/// One request row can be a fence crossing, a legacy tool prompt, or an
-/// authority request, so the answer carries both lifetime concepts and the
-/// resolver applies whichever the stored request actually is. Keeping them as
-/// separate fields — rather than one overloaded enum — is what stops a
-/// containment answer from being read as an authority grant.
-///
-/// The answerer is private and set at construction. Attribution is therefore
-/// derived from the capability the caller actually held, never from a field a
-/// caller could set to whatever it wanted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionAnswer {
     pub decision: PermissionDecision,
-    /// Containment reuse, for a fence crossing or legacy tool prompt.
     pub scope: PermissionScope,
-    /// Authority grant lifetime, for an authority request. `None` falls back to
-    /// a single use, which is the narrowest reading of an unspecified answer.
     pub lifetime: Option<AuthorityLifetimeKind>,
-    /// Optional absolute expiry (unix seconds) for the minted grant.
     pub expires_at: Option<i64>,
     answerer: Answerer,
     authenticated_appearance: Option<(PrincipalRef, AppearanceSnapshot)>,
-    /// Compatibility representation for admitted channel/resource principals.
-    /// Structured as provider/namespace/id so it can be wrapped as
-    /// `PrincipalRef::External` without a data migration.
     provenance_actor: Option<String>,
     provenance_provider: Option<String>,
     provenance_conversation: Option<String>,
     provenance_resolution_id: Option<String>,
-    /// Also turn off the requesting agent's containment fence, in the same
-    /// transaction that records this answer. Only [`PermissionAnswer::allow_all`]
-    /// sets it, and that constructor requires the operator capability.
     allow_all: bool,
-    /// A deny's reason or workaround, delivered to the requesting agent with
-    /// the refusal. The ledger stores who answered and what, not this text, so
-    /// it rides only on the answer its own caller executes.
     note: Option<String>,
 }
 
 impl PermissionAnswer {
-    /// An operator's "Allow all": allow this crossing and turn off the
-    /// requesting agent's containment fence for the rest of the run. The fence
-    /// write rides in the transaction that records the answer, so it lands if
-    /// and only if the answer is accepted; a request withdrawn first changes
-    /// nothing (see [`plan_allow_all`]).
     pub fn allow_all(approval: OperatorApproval) -> Self {
         let mut answer = Self::from_operator(PermissionDecision::Allow, approval);
         answer.allow_all = true;
         answer
     }
 
-    /// An answer from an authenticated operator.
     pub fn from_operator(decision: PermissionDecision, approval: OperatorApproval) -> Self {
         Self {
             decision,
@@ -1558,7 +1283,6 @@ impl PermissionAnswer {
         }
     }
 
-    /// An answer from a surface that holds no operator capability.
     pub fn from_surface(decision: PermissionDecision, surface: AnswerSurface) -> Self {
         Self {
             decision,
@@ -1581,8 +1305,6 @@ impl PermissionAnswer {
         self
     }
 
-    /// Attach a deny's reason or workaround. Only a deny delivers it; the
-    /// `permissions` resource refuses one on an allow.
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
         self
@@ -1657,13 +1379,11 @@ impl PermissionAnswer {
         Ok(self)
     }
 
-    /// Set the **containment** reuse scope (fence crossing / legacy tool prompt).
     pub fn with_containment_scope(mut self, scope: PermissionScope) -> Self {
         self.scope = scope;
         self
     }
 
-    /// Set the **authority** grant lifetime an allow would mint.
     pub fn with_lifetime(mut self, lifetime: Option<AuthorityLifetimeKind>) -> Self {
         self.lifetime = lifetime;
         self
@@ -1674,8 +1394,6 @@ impl PermissionAnswer {
         self
     }
 
-    /// The operator capability this answer carries, if any. An authority allow
-    /// is accepted only when this is `Some`.
     pub fn operator_approval(&self) -> Option<&OperatorApproval> {
         match &self.answerer {
             Answerer::Operator(approval) => Some(approval),
@@ -1683,9 +1401,6 @@ impl PermissionAnswer {
         }
     }
 
-    /// Stable issuer tag for the journal: the real answering surface, never a
-    /// relabelling. An agent's resource patch is recorded as `resource_patch`
-    /// even when it denies something an operator would also have denied.
     pub fn issuer(&self) -> &'static str {
         match &self.answerer {
             Answerer::Operator(_) => OPERATOR_PROMPT_ISSUER,
@@ -1693,9 +1408,6 @@ impl PermissionAnswer {
         }
     }
 
-    /// The approver a grant records. Only ever the authenticated operator
-    /// identity — a non-operator answer has no approver, rather than an
-    /// unverified name.
     pub fn decision_attribution(&self) -> Option<(&PrincipalRef, &AppearanceSnapshot)> {
         match &self.answerer {
             Answerer::Operator(approval) => Some((approval.actor(), approval.appearance())),
@@ -1711,32 +1423,18 @@ impl PermissionAnswer {
     }
 }
 
-/// Result of resolving a permission request.
 #[derive(Debug)]
 pub struct ResolveOutcome {
-    /// The request had already been answered.
     pub duplicate: bool,
-    /// Owning issue, for status recompute / wake by the caller.
     pub issue_id: Option<String>,
-    /// The request was withdrawn before this answer arrived: the answer was
-    /// not recorded, nothing was replayed, and no turn was started. Carries
-    /// [`withdrawn_notice`], which every answer surface shows verbatim.
     pub withdrawn: Option<String>,
-    /// Another answerer's answer had already won the gate, so this one was not
-    /// recorded: what won, and whether it has been applied.
     pub prior: Option<PriorAnswer>,
 }
 
-/// The answer that had already won when a later one arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriorAnswer {
-    /// The winning answer as the gate stores it: `allow`, `allow_session` or
-    /// `deny`.
     pub answer: String,
-    /// Who gave it, as [`answerer_label`] words it.
     pub answered_by: String,
-    /// Whether its effect has been applied. Until it is, only the answerer who
-    /// won may apply it when that answerer is the operator.
     pub applied: bool,
 }
 
@@ -1757,7 +1455,6 @@ impl PriorAnswer {
         }
     }
 
-    /// What the later answerer is told about the permission at `segment`.
     pub fn receipt(&self, segment: &str) -> String {
         let decision = match self.answer.as_str() {
             "allow_session" => "allow for this session",
@@ -1787,8 +1484,6 @@ fn stored_winner_transport(
     serde_json::from_value(serde_json::Value::String(winner.winner_surface.clone())).ok()
 }
 
-/// The transports whose answer carries operator authority, which
-/// [`AnswerSurface::from_transport`] refuses to rebuild from a stored label.
 pub(crate) fn is_operator_transport(transport: AppearanceTransport) -> bool {
     matches!(
         transport,
@@ -1798,25 +1493,14 @@ pub(crate) fn is_operator_transport(transport: AppearanceTransport) -> bool {
     )
 }
 
-/// Whether a later answer from anyone but the winner has nothing left to
-/// drive: the winner's effect is applied, or only the operator who gave it can
-/// apply it, because operator authority is never rebuilt from a stored label.
-/// First answer wins, so a later answer never replaces either.
 fn winner_settled_for_a_later_answer(winner: &crate::channels::ledger::AskResolution) -> bool {
     winner.domain_resolved || stored_winner_transport(winner).is_some_and(is_operator_transport)
 }
 
 pub(crate) use crate::authorization::handoff::answerer_label;
 
-/// Key naming who denied a fence crossing or authority request, on its
-/// structured response.
 pub(crate) const DENIED_BY_KEY: &str = "deniedBy";
 
-/// The refusal a requesting agent receives for a denied fence crossing or
-/// authority request, rendered from the stored or broadcast response. Every
-/// deny site uses it, so the agent learns who refused and, when they said, what
-/// to do instead. A response recorded before the denier was stored reads as a
-/// plain "Denied".
 pub(crate) fn denial_text(subject: &str, response_json: &str) -> String {
     fn field<'a>(response: Option<&'a serde_json::Value>, key: &str) -> Option<&'a str> {
         response?
@@ -1840,7 +1524,6 @@ pub(crate) fn denial_text(subject: &str, response_json: &str) -> String {
     text
 }
 
-/// A `permission_requests` row, loaded for resolution.
 #[derive(Debug, Clone)]
 pub struct PermissionRequestRecord {
     pub id: String,
@@ -1868,43 +1551,21 @@ impl PermissionRequestRecord {
     }
 }
 
-/// Detail stored in a fence request's `tool_input`. Its presence distinguishes a
-/// worktree-fence crossing (re-execute the verb on allow) from a legacy tool
-/// prompt (the decision itself is the result). Carries the originating verb
-/// request so the slow-path resume can re-dispatch it with the grant in place.
 #[derive(Debug, Clone, serde::Deserialize)]
 struct CrossingDetail {
-    /// Crossing classification. Required so a legacy `tool_input` never parses
-    /// as a crossing by accident, and read at resolution time to tell a
-    /// path-scoped crossing from a command-scoped escape.
     kind: String,
-    /// The verb to re-dispatch: "read" | "write" | "run" (legacy "change"
-    /// still accepted for crossings suspended before the verb rename).
     verb: String,
-    /// Canonical key a session grant is recorded under in the requesting run's
-    /// session ([`containment_grants::ContainmentGrants`]).
     descriptor: String,
-    /// Human-readable crossing summary (used in the deny message).
     summary: String,
-    /// The originating verb request, kept intact for item correlation.
     request: McpCallbackRequest,
-    /// The exact denied run item. Legacy rows can omit this only when the
-    /// original call has exactly one item.
     #[serde(default)]
     item_stream_id: Option<String>,
-    /// How the denied item's `run` call was read, which its approved replay's
-    /// reply reports ([`crate::authorization::fence::Crossing::with_call_notes`]).
     #[serde(default)]
     call_notes: Vec<String>,
-    /// Origin marker for background terminal fence prompts, which should not
-    /// resume/re-dispatch an agent turn when answered.
     #[serde(default)]
     origin: Option<String>,
 }
 
-/// Parse a stored `tool_input` as a fence crossing. Returns `None` for a legacy
-/// tool prompt (whose `tool_input` lacks the verb/descriptor/request shape) and
-/// for an authority request (which carries no `descriptor`, by design).
 fn parse_crossing_detail(tool_input: &str) -> Option<CrossingDetail> {
     serde_json::from_str::<CrossingDetail>(tool_input).ok()
 }
@@ -1918,8 +1579,6 @@ enum Approval<'a> {
     Delegable(&'a CrossingDetail),
 }
 
-/// Classifies what an allow would do, not who may answer. Ancestry and the
-/// answering run's effective grants are checked separately.
 fn classify_approval<'a>(
     is_authority: bool,
     crossing: Option<&'a CrossingDetail>,
@@ -1942,7 +1601,6 @@ fn classify_approval<'a>(
     }
 }
 
-/// Agent-facing guidance for a stored, pending request.
 pub fn operator_only_approval_notice(
     tool_input: &str,
     deny_read: &[std::path::PathBuf],
@@ -1956,8 +1614,6 @@ pub fn operator_only_approval_notice(
     .then_some("Only the operator can allow this request. An authorized parent can deny it and include a reason or workaround.")
 }
 
-/// Test-visible probe proving the fence and authority stored shapes stay
-/// mutually exclusive.
 #[cfg(test)]
 pub(crate) fn parses_as_crossing(tool_input: &str) -> Option<String> {
     parse_crossing_detail(tool_input).map(|detail| detail.descriptor)
@@ -1972,32 +1628,14 @@ impl CrossingDetail {
         self.origin.as_deref() == Some("terminal")
     }
 
-    /// Whether this crossing names no path an approval could widen.
-    ///
-    /// A path-scoped crossing widens one named path and the sandbox is still
-    /// constructed around the re-execution. Anything else has no path to widen:
-    /// the kernel reported a blocked command without reporting what it touched,
-    /// or the row carries a kind this build does not know. The fence no longer
-    /// raises such a crossing, so it arrives only as a stored prompt.
-    ///
-    /// Asked as "is this a known path-scoped kind?" rather than "is this the
-    /// command kind?", so an unrecognized tag lands here. See
-    /// [`fence::tag_is_path_scoped`] for the two ways an unrecognized tag
-    /// arrives.
     fn names_no_path(&self) -> bool {
         !crate::authorization::fence::tag_is_path_scoped(&self.kind)
     }
 
-    /// The key a session grant holds this crossing under. A crossing that names
-    /// no path has nothing for a grant to hold: its descriptor is a command, and
-    /// a command's text must not reach a policy's list of granted paths.
     fn session_key(&self) -> Option<&str> {
         (!self.names_no_path()).then_some(self.descriptor.as_str())
     }
 
-    /// Whether allowing this crossing would open a path on the sensitive-read
-    /// denylist: a read crossing, which only that list refuses, or any crossing
-    /// whose path overlaps it, since a writable path is readable too.
     fn opens_sensitive_read(&self, deny_read: &[std::path::PathBuf]) -> bool {
         use crate::authorization::fence::{descriptor_grant, CrossingKind};
         self.kind == CrossingKind::SensitiveHostRead.tag()
@@ -2008,41 +1646,25 @@ impl CrossingDetail {
             })
     }
 
-    /// The part of Cairn's own state allowing this crossing would reach, whatever
-    /// verb raised it. A rerun's grant refuses this outright; the `write` verb
-    /// builds no policy, so its crossing arrives here.
     fn cairn_state_reached(&self) -> Option<std::path::PathBuf> {
         crate::authorization::fence::descriptor_grant(&self.descriptor)
             .and_then(|(path, _)| cairn_core_base::services::sandbox::cairn_state_reached_by(&path))
     }
 }
 
-/// Live-wait state captured while recording a permission answer. Public for the
-/// suspend/resume regression tests, which call [`record_permission_response`]
-/// directly to assert the NULL-turn predecessor recovery.
 #[derive(Debug)]
 pub struct PermissionResponseResume {
     pub run_id: String,
     pub session_id: Option<String>,
     pub issue_id: Option<String>,
     pub predecessor_turn_id: Option<String>,
-    /// What the answer did to the run's turn lineage, decided in the same
-    /// transaction that recorded it. `None` for a duplicate answer or a request
-    /// with no recoverable predecessor turn.
     pub successor: Option<HostWaitSuccessor>,
     pub job_id: Option<String>,
     pub duplicate: bool,
-    /// The request had been withdrawn when this answer reached it: what the
-    /// answerer is told instead. Read in the same transaction that would have
-    /// recorded the answer, so a withdrawal that lands after the resolver's
-    /// first look is still caught before any effect.
     pub withdrawn_notice: Option<String>,
 }
 
 impl PermissionResponseResume {
-    /// The turn the run continues in after this answer, when the answer owns
-    /// one: the `permission_response` successor, whether this answer minted it
-    /// or a sibling permission of the same predecessor did.
     pub fn successor_turn_id(&self) -> Option<&str> {
         match self.successor.as_ref() {
             Some(HostWaitSuccessor::Successor { turn_id, .. }) => Some(turn_id),
@@ -2051,36 +1673,6 @@ impl PermissionResponseResume {
     }
 }
 
-/// Persist an "allow all" decision for the agent that owns a permission request.
-///
-/// The normal permission response schema only has per-request allow/deny. The
-/// desktop's Allow all button additionally flips the requesting agent's worktree
-/// fence in the execution snapshot to [`Fence::Allow`] and tells any live process
-/// for that agent to switch permission mode. The database is resolved from the
-/// request id so team executions update their synced replica rather than the
-/// private database.
-///
-/// # Why this takes an [`OperatorApproval`]
-///
-/// Turning off an agent's containment fence is a capability expansion, and it is
-/// the one that subsumes every other. `Fence::Allow` means
-/// [`sandbox_applies`](cairn_core_base::services::sandbox::sandbox_applies) is false, so
-/// no sandbox policy is built at all: after this call the same live agent's next
-/// shell item runs unconfined, no kernel denial is produced, and every refusal
-/// keyed on a denial -- including the one protecting the desktop operator
-/// credential -- has nothing to fire on. An agent that could call this without a
-/// capability could therefore read the credential that approves authority, which
-/// would make the authority boundary a function of a switch the agent controls.
-///
-/// So the capability is required by the signature rather than checked by a
-/// caller: only [`PermissionAnswer::allow_all`] asks for it, and it takes an
-/// [`OperatorApproval`]. A surface answering a containment prompt with a plain
-/// `allow` is unaffected; only turning the fence off needs an operator.
-///
-/// It is planned here and written by the record transaction, never on its own:
-/// a fence flip committed separately from the answer could land and then lose
-/// the answer to a withdrawal, leaving a request nobody answered with the
-/// sandbox off.
 pub(crate) struct AllowAllPlan {
     execution_id: String,
     agent_id: String,
@@ -2092,13 +1684,6 @@ async fn plan_allow_all(
     request_id: &str,
     record: &PermissionRequestRecord,
 ) -> Result<AllowAllPlan, String> {
-    // "Allow all" is a containment decision, and an authority prompt is not a
-    // containment prompt. Flipping the fence here would answer a question the
-    // operator was not asked -- they were shown a named capability to approve,
-    // not a host path -- and it would leave the agent with an unlogged, blanket
-    // escape as a side effect of approving one MCP server. Refuse rather than
-    // silently doing the wrong half: the authority answer they want is a
-    // lifetime on the prompt itself, which is journaled and revocable.
     if super::authority_prompt::parse_authority_detail(&record.tool_input).is_some() {
         return Err(
             "'Allow all' turns off this agent's containment fence, which is a different \
@@ -2126,8 +1711,6 @@ async fn plan_allow_all(
     })
 }
 
-/// Carry an accepted "Allow all" to the live processes it governs. Called only
-/// after the record transaction that wrote the snapshot has committed.
 async fn apply_allow_all(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2135,10 +1718,8 @@ async fn apply_allow_all(
     plan: &AllowAllPlan,
     approval: &OperatorApproval,
 ) {
-    // A fence flip is neither journaled nor revocable (which is why an
-    // authority prompt refuses it), so the log line is the only record that it
-    // happened and who did it. Names the operator and the transport that was
-    // actually verified, never anything the payload claimed.
+    // WHY: a fence flip is neither journaled nor revocable, so this log line is its only record; it
+    // names only the verified operator and transport.
     log::info!(
         "permission {request_id}: operator {} ({}) turned off agent '{}' containment fence for execution {}",
         serde_json::to_string(approval.actor()).unwrap_or_else(|_| "<invalid actor>".to_string()),
@@ -2147,16 +1728,12 @@ async fn apply_allow_all(
         plan.agent_id,
         plan.execution_id,
     );
-    // Process-state propagation is host-local (live processes are keyed by
-    // session in memory), but the job-session lookup it drives reads the owning
-    // database.
+    // WHY: live processes are host-local, but the job-session lookup reads the owning database.
     propagate_fence_allow_to_processes(orch, db, &plan.execution_id, &plan.agent_id).await;
     let change = crate::notify::execution_db_change_for_id(db, &plan.execution_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
 }
 
-/// What a withdrawn request tells an answer, including an "Allow all" that
-/// therefore changed nothing.
 fn withdrawn_reply(response: Option<&str>, allow_all: bool) -> String {
     with_allow_all_note(withdrawn_notice(withdrawn_cause(response)), allow_all)
 }
@@ -2225,8 +1802,6 @@ async fn load_permission_snapshot_target(
     .map_err(|e| format!("Failed to load permission snapshot target: {e}"))
 }
 
-/// Write the snapshot only while the request that asked for it has not been
-/// withdrawn. `false` means the withdrawal won and nothing was written.
 async fn propagate_fence_allow_to_processes(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2292,16 +1867,6 @@ async fn load_agent_job_sessions(
     .map_err(|e| format!("Failed to load active job sessions: {e}"))
 }
 
-/// Resolve a pending permission request: record the answer, record any session
-/// grant, broadcast (waking an inline-waiting handler), and — when the run
-/// durably suspended past the inline budget — resume it.
-///
-/// For a worktree-fence crossing, an allow re-executes the originating verb with
-/// the grant in place and attaches its real output as the synthetic tool_result;
-/// a deny attaches an error result. For a legacy tool prompt, the response JSON
-/// itself is the result. Callers map their UI/resource shapes to
-/// `(decision, scope)` and call this. Session scope remains internal bookkeeping;
-/// prompt response payloads only expose allow/deny behaviors.
 pub async fn resolve_permission_request(
     orch: &Orchestrator,
     request_id: &str,
@@ -2331,14 +1896,8 @@ async fn resolve_permission_request_impl(
     let decision = answer.decision;
     let scope = answer.scope;
     let now = chrono::Utc::now().timestamp() as i32;
-    // Resolve the owning database ONCE (fail-closed, CAIRN-2227): a team
-    // execution's permission_requests/runs/turns/issue rows live WHOLLY in its
-    // synced replica, so the response record, the successor turn, and the
-    // issue-status recompute must all land there. Reading the private DB instead
-    // returns no row — the answer errors `Permission request not found` and
-    // returns before the resume, leaving the run parked at the approval gate.
-    // The resume mechanics (store_tool_result_event_with_turn / continue_job_impl)
-    // already self-route by run/job, so threading this handle covers the rest.
+    // WHY: a team execution's request, run, turn and issue rows live wholly in its synced replica,
+    // so the owning database is resolved once, failing closed.
     let owning_db =
         cairn_core_base::routing::owning_db_for_permission_request(&orch.db, request_id)
             .await
@@ -2347,10 +1906,6 @@ async fn resolve_permission_request_impl(
         .await
         .map_err(|e| format!("Permission request not found: {}", e))?;
 
-    // Ahead of every claim, grant, and record: a withdrawn request accepts no
-    // answer at all. Its turn has already been handed back. This is the fast
-    // path; the record transaction below is the authority, for a withdrawal
-    // that lands after this read.
     if record.status == "withdrawn" && !test_hooks::early_withdrawn_read_misses() {
         return Ok(ResolveOutcome {
             duplicate: false,
@@ -2365,10 +1920,6 @@ async fn resolve_permission_request_impl(
 
     answer_authorization::authorize(orch, &owning_db, &record, &answer, false).await?;
 
-    // Turning the fence off is the operator capability that subsumes every
-    // other, so it is refused here, at the canonical boundary, for any answer
-    // that does not carry one -- even though only an operator constructor sets
-    // the flag.
     if answer.allow_all
         && (answer.operator_approval().is_none()
             || !matches!(answer.decision, PermissionDecision::Allow))
@@ -2435,8 +1986,6 @@ async fn resolve_permission_request_impl(
                     answer.issuer(),
                 ));
             }
-            // Tool prompts receive the existing journaled effective-grants
-            // refusal below. A delegable crossing still needs an effective grant.
             Approval::ToolPrompt | Approval::Delegable(_) => {}
         }
     }
@@ -2447,9 +1996,8 @@ async fn resolve_permission_request_impl(
         PermissionDecision::Allow => "allowed",
         PermissionDecision::Deny => "denied",
     };
-    // The winning answer is recovered after an independently leased domain
-    // action, including after process loss. Persist session scope in the claim;
-    // keeping it only in this invocation would narrow a recovered allow to once.
+    // WHY: a winning answer can be recovered after process loss, so session scope persists in the
+    // claim or a recovered allow narrows to once.
     let behavior = match (decision, scope) {
         (PermissionDecision::Deny, _) => "deny",
         (PermissionDecision::Allow, PermissionScope::Once) => "allow",
@@ -2477,9 +2025,6 @@ async fn resolve_permission_request_impl(
         let answered_by_this_caller = won
             || (winner.winner_surface == resolution_surface
                 && winner.winner_actor == resolution_actor.as_deref().unwrap_or_default());
-        // A later answer from someone else is told what already won. It is not
-        // an authority failure: nothing about this caller was refused, there is
-        // simply nothing left for it to decide or apply.
         if !answered_by_this_caller && winner_settled_for_a_later_answer(&winner) {
             return Ok(ResolveOutcome {
                 duplicate: true,
@@ -2488,8 +2033,6 @@ async fn resolve_permission_request_impl(
                 prior: Some(PriorAnswer::from_winner(&winner)),
             });
         }
-        // The stored winner is what executes. A retry by the winner itself
-        // that asked for something else is told so too.
         let prior = (!answered_by_this_caller || winner.answer != behavior)
             .then(|| PriorAnswer::from_winner(&winner));
         let caller_note = answer.note.clone();
@@ -2510,21 +2053,12 @@ async fn resolve_permission_request_impl(
                     && winner.winner_surface == resolution_surface
                     && winner.winner_actor == resolution_actor.as_deref().unwrap_or_default() =>
             {
-                // A verified caller may carry the unpersistable operator
-                // capability across a retry, but only for the exact transport
-                // and actor that won durably. Stored labels alone still cannot
-                // recreate authority, and the stored answer below remains the
-                // decision that executes.
                 answer
             }
             Err(error) => return Err(error),
         };
         winning_answer.decision = winning_decision;
         winning_answer.provenance_resolution_id = Some(winner.resolution_id.clone());
-        // The note is the caller's own words, so it rides only on the caller's
-        // own answer. A winner recovered after its answerer went away (a crash
-        // mid-apply) is applied without one: the ledger keeps the decision, not
-        // the text.
         winning_answer.note = if answered_by_this_caller {
             caller_note
         } else {
@@ -2551,7 +2085,6 @@ async fn resolve_permission_request_impl(
         .await;
         return match result {
             Ok(outcome) => {
-                // A withdrawal that won the race is what the receipt says.
                 let receipt = outcome
                     .withdrawn
                     .clone()
@@ -2563,19 +2096,12 @@ async fn resolve_permission_request_impl(
                     chrono::Utc::now().timestamp_millis(),
                 )
                 .await?;
-                // This call applied someone else's winning answer; its own was
-                // not recorded, and the receipt says so.
                 let prior = prior.map(|prior| PriorAnswer {
                     applied: true,
                     ..prior
                 });
                 Ok(ResolveOutcome { prior, ..outcome })
             }
-            // The ledger decides whether this is worth attempting again. A
-            // recovered winner may be an answer that is not allowed to approve
-            // this prompt, and leaving that on the gate is what blocks the
-            // operator whose approval it is waiting for; parking withdraws it,
-            // so the caller who just hit this refusal can answer it themselves.
             Err(error) => {
                 crate::channels::ledger::record_ask_action_failure(
                     &owning_db,
@@ -2589,9 +2115,6 @@ async fn resolve_permission_request_impl(
         };
     }
 
-    // An authority request answers with the same minimal `{behavior}` shape a
-    // fence crossing does: both re-drive the originating verb, so the waiting
-    // handler only needs to know allow from deny.
     let structured = crossing.is_some() || authority.is_some();
     let answered_by = answerer_label(
         resolution_transport,
@@ -2609,9 +2132,6 @@ async fn resolve_permission_request_impl(
         .as_ref()
         .is_some_and(|detail| detail.queue_move_ask)
     {
-        // The accepted answer must always have a deliverable outcome, including
-        // a process loss between applying the move and saving its exact result.
-        // A retry reports uncertainty rather than repeating an already-applied act.
         let mut response: serde_json::Value =
             serde_json::from_str(&response_json).map_err(|error| error.to_string())?;
         response["queueMoveOutcome"] = format!(
@@ -2620,8 +2140,6 @@ async fn resolve_permission_request_impl(
         response_json = response.to_string();
     }
 
-    // "Allow all" is planned before the record and written BY it, so the fence
-    // turns off exactly when the answer is accepted and never otherwise.
     let allow_all_plan = if answer.allow_all {
         Some(plan_allow_all(&owning_db, request_id, &record).await?)
     } else {
@@ -2650,9 +2168,6 @@ async fn resolve_permission_request_impl(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Withdrawn between the first read and the record: nothing below may run,
-    // not the resolution columns, not a session allowance, not the broadcast,
-    // and (written in that same transaction) not an "Allow all".
     if let Some(notice) = resume.withdrawn_notice.take() {
         return Ok(ResolveOutcome {
             duplicate: false,
@@ -2662,8 +2177,6 @@ async fn resolve_permission_request_impl(
         });
     }
 
-    // Accepted: the snapshot already says `allow`. Tell the live processes
-    // before the broadcast or the resume re-drives anything under them.
     if let (Some(plan), false) = (allow_all_plan.as_ref(), resume.duplicate) {
         if let Some(approval) = answer.operator_approval() {
             apply_allow_all(orch, &owning_db, request_id, plan, approval).await;
@@ -2676,25 +2189,10 @@ async fn resolve_permission_request_impl(
         }
     }
 
-    // Mint the grant BEFORE any resume: the re-dispatched verb re-runs the same
-    // authorization check, so the grant has to already be on disk for it to find
-    // one. An approval that was not recorded is not an approval, so a minting
-    // failure turns the allow into a refusal the agent actually sees, rather
-    // than a silent re-prompt whose cause is only in the logs.
-    //
-    // Guarded on `duplicate` for the same reason the broadcast and the resume
-    // below are: a request that was already answered has already had its
-    // consequences. Without this, re-answering a completed authority prompt
-    // mints another grant every time — and for a standing lifetime each one is
-    // separately revocable, so revoking the grant an operator can see would
-    // leave its twins live. `record_permission_response` reports the duplicate
-    // rather than refusing, because a duplicate answer is an ordinary race (two
-    // windows, an inline waiter and a slow-path answer), so the caller is the
-    // one that has to know which effects are once-only.
+    // WHY: mint before any resume, since the re-dispatched verb re-checks against the grant on
+    // disk. Guarded on `duplicate` because duplicate answers are an ordinary race, and each
+    // standing grant minted again is separately revocable.
     let mut mint_failure: Option<String> = None;
-    // An allow whose asker's holder drifted mints nothing and is not a
-    // failure: the waiter, or the re-dispatched verb on a durable resume,
-    // reaches the gate again with fresh facts and a new card is raised.
     let mut holder_drift: Option<String> = None;
     if let Some(detail) = authority.as_ref() {
         if matches!(decision, PermissionDecision::Allow) && !resume.duplicate {
@@ -2749,9 +2247,6 @@ async fn resolve_permission_request_impl(
                 notice
                     .push_str(" The answer approved this move once; no lasting grant was issued.");
             }
-            // Save the result before delivering it, so a failed notification can
-            // be retried without performing the move again. The message itself
-            // is idempotently keyed by this permission request's id.
             let mut stored: serde_json::Value =
                 serde_json::from_str(&response_json).map_err(|e| e.to_string())?;
             stored["queueMoveOutcome"] = notice.clone().into();
@@ -2786,24 +2281,16 @@ async fn resolve_permission_request_impl(
     }
 
     let batch_crossing = crossing.as_ref().is_some_and(CrossingDetail::is_batch);
-    // The decision as it finally stands, not the row's provisional allow: a
-    // grant that could not be minted, or a holder that drifted, travels with it.
     let finalized_json = match (mint_failure.as_deref(), holder_drift.as_deref()) {
         (Some(error), _) => with_grant_error(&response_json, error),
         (None, Some(note)) => with_holder_drift(&response_json, note),
         (None, None) => response_json.clone(),
     };
-    // An authority card's live waiter registered under its tool call, which a
-    // superseding card keeps, so this answer reaches it whichever card in the
-    // chain it last heard of.
     let call_key = (authority.is_some() && !batch_crossing)
         .then(|| call_waiter_key(&record.run_id, &record.tool_use_id))
         .flatten();
-    // Snapshot the live-wait state before broadcasting. The broadcast can wake
-    // an inline waiter immediately; that waiter then transitions the process out
-    // of `AwaitingHost` while this resolver is still running. If we checked after
-    // the send, the slow-path guard could misread the inline wakeup as a durable
-    // suspend and try to resume the same permission a second time.
+    // WHY: snapshot before broadcasting: a woken inline waiter leaves AwaitingHost while this
+    // resolver runs, which would read as a durable suspend and resume the permission twice.
     let inline_waiter_was_present = if batch_crossing {
         let session_grant = if matches!(decision, PermissionDecision::Allow)
             && matches!(scope, PermissionScope::Session)
@@ -2826,8 +2313,6 @@ async fn resolve_permission_request_impl(
                 },
             )
     } else if let Some(key) = call_key.as_deref() {
-        // A failed delivery means the waiter relinquished: it is parking or
-        // parked, and this answer's resume is this resolver's to drive.
         !resume.duplicate
             && orch
                 .permission_waiters
@@ -2838,15 +2323,8 @@ async fn resolve_permission_request_impl(
     };
     let should_resume =
         should_resume_permission_response(crossing.as_ref(), &resume, inline_waiter_was_present);
-    // A batch crossing hands its grant and reply to an explicit owner: the
-    // registered inline waiter, or the durable driver that resumes the job.
-    // Without either, the answer takes the ordinary path below.
     let batch_owned = batch_crossing && (inline_waiter_was_present || should_resume);
 
-    // Containment session bookkeeping (only on allow + session). Authority
-    // requests are excluded on purpose: their reuse is the journaled grant, not
-    // a containment grant. The grant is held for the requesting run's session
-    // and answers no other.
     if authority.is_none()
         && !batch_owned
         && !resume.duplicate
@@ -2873,15 +2351,11 @@ async fn resolve_permission_request_impl(
         }
     }
 
-    // The record recomputed the issue's and thread's attention in its own
-    // transaction. Attention bookkeeping is host-local (CAIRN-2186), so the
-    // wake stays on orch.
+    // WHY: attention bookkeeping is host-local, so the wake stays on orch.
     if let Some(issue_id) = resume.issue_id.as_deref() {
         orch.wake_for_issue(issue_id).await;
     }
 
-    // Provider prompts, non-batch crossings and unowned batch answers use the
-    // native broadcast.
     if !resume.duplicate && !batch_owned {
         let broadcast_json = if should_resume {
             with_resumed_by_answer(&finalized_json)
@@ -2906,8 +2380,8 @@ async fn resolve_permission_request_impl(
     }
 
     if should_resume {
-        // A waiter that relinquished may still be handing its turn to the
-        // park; resume only once that park has landed.
+        // WHY: a relinquished waiter may still be handing its turn to the park; resume only once
+        // that park has landed.
         let park_owner = (batch_crossing || call_key.is_some())
             .then_some(resume.predecessor_turn_id.as_deref())
             .flatten()
@@ -2987,14 +2461,6 @@ async fn resolve_permission_request_impl(
             .as_ref()
             .is_some_and(CrossingDetail::is_terminal_origin)
     {
-        // Park-forever signature (CAIRN-2123): the run durably suspended (no
-        // inline waiter), this is the first answer (not a duplicate), and yet
-        // the answer has no turn to continue in -- the predecessor is missing
-        // or the run has no job/session. The resume-time predecessor fallback
-        // should have recovered one; if this fires, a permission was answered
-        // but its run stays parked. Logged at warn so a recurrence is
-        // diagnosable from logs, not just a live DB peek. An open provider turn
-        // is not this: its live poll receives the broadcast.
         if batch_crossing {
             let error = format!(
                 "no successor turn was available for the suspended batch: {:?}",
@@ -3018,15 +2484,6 @@ async fn resolve_permission_request_impl(
     })
 }
 
-/// Resolve a permission request addressed by its node URI segment (the
-/// `permissions/{segment}` resource patch path). Looks the request id up from
-/// the node coordinates + segment, then delegates to
-/// [`resolve_permission_request`].
-///
-/// `task_name: None` addresses a permission on the node itself; `Some` addresses
-/// one raised by a sub-agent task beneath that node. A task's job has a parent,
-/// so it is only reachable through its parent node's coordinate, never as a
-/// node in its own right.
 #[allow(clippy::too_many_arguments)]
 pub async fn answer_node_permission(
     orch: &Orchestrator,
@@ -3134,8 +2591,6 @@ async fn lookup_permission_request_for_node(
     .map_err(|e| e.to_string())
 }
 
-/// Re-read the pending card at delivery so old pushes do not advertise actions
-/// on a request that has since been answered or withdrawn.
 pub(crate) async fn pending_approval_notice_for_uri(
     orch: &Orchestrator,
     reference: &str,
@@ -3177,11 +2632,6 @@ pub(crate) async fn pending_approval_notice_for_uri(
     operator_only_approval_notice(&record.tool_input, &orch.sandbox_deny_read())
 }
 
-/// Build the response JSON for a resolved request. A fence crossing or
-/// authority request gets a minimal `{behavior}` the waiting verb handler
-/// parses, and a deny also names its denier and carries the denier's note, which
-/// [`denial_text`] renders for the agent. A legacy prompt gets the exact
-/// Claude/Codex permission schema.
 fn build_permission_response_json(
     record: &PermissionRequestRecord,
     behavior: &str,
@@ -3219,9 +2669,6 @@ fn build_permission_response_json(
     }
 }
 
-/// Attach a grant-minting failure to a response the inline waiter will read.
-/// Falls back to a minimal object if the response is not JSON, so the waiter
-/// still learns the approval did not take effect.
 fn with_grant_error(response_json: &str, error: &str) -> String {
     let mut value = serde_json::from_str::<serde_json::Value>(response_json)
         .unwrap_or_else(|_| serde_json::json!({"behavior": "allow"}));
@@ -3234,12 +2681,8 @@ fn with_grant_error(response_json: &str, error: &str) -> String {
     value.to_string()
 }
 
-/// Key carrying a grant-minting failure on an otherwise-allowing response.
 pub(crate) const GRANT_ERROR_KEY: &str = "grantError";
 
-/// Key marking an allow that minted nothing because the asker's holder
-/// changed since its card was raised. The waiter asks again rather than
-/// treating it as a refusal or an approval.
 pub(crate) const HOLDER_DRIFT_KEY: &str = "holderDrift";
 
 fn with_holder_drift(response_json: &str, note: &str) -> String {
@@ -3254,7 +2697,6 @@ fn with_holder_drift(response_json: &str, note: &str) -> String {
     value.to_string()
 }
 
-/// Key marking a broadcast answer whose resolver resumes the run itself.
 const RESUMED_BY_ANSWER_KEY: &str = "resumedByAnswer";
 
 fn with_resumed_by_answer(response_json: &str) -> String {
@@ -3288,9 +2730,6 @@ fn should_resume_permission_response(
         && !inline_waiter_was_present
 }
 
-/// Continue a batch crossing withdrawn after its provider turn ended through
-/// the call's own result, as its durable driver would have. Answers whether
-/// it took the continuation; any other withdrawal is handed back as before.
 pub(super) async fn continue_withdrawn_batch(
     orch: &Orchestrator,
     run_id: &str,
@@ -3371,12 +2810,6 @@ async fn record_permission_driver_failure(
     log::warn!("Failed to resume after permission {request_id}: {error}");
 }
 
-/// Resume a run that durably suspended on a permission request.
-///
-/// Stores a synthetic tool_result for the originating call's `tool_use_id` and
-/// resumes the job. For a fence allow the result is the re-executed verb's real
-/// output; for a fence deny it is an error; for a legacy prompt it is the
-/// decision JSON (the prompt's own result; the backend re-runs the gated tool).
 #[allow(clippy::too_many_arguments)]
 async fn resume_suspended_permission(
     orch: &Orchestrator,
@@ -3438,14 +2871,7 @@ async fn resume_suspended_permission(
         }
     }
 
-    // An authority allow re-drives the verb with the minted grant already on
-    // disk, so the re-check finds it. Unlike a fence allow there is nothing
-    // transient to insert: the grant IS the durable record, which is exactly
-    // what makes it listable and revocable.
     if let Some(detail) = authority {
-        // The operator allowed it but the grant did not persist, so there is no
-        // authority to re-dispatch under. Say that plainly instead of letting
-        // the re-check quietly re-prompt for the same thing.
         if let Some(error) = mint_failure {
             return finish_resume(
                 orch,
@@ -3479,9 +2905,6 @@ async fn resume_suspended_permission(
             ),
             PermissionDecision::Allow => {
                 let reply = re_dispatch_request(orch, &detail.verb, &detail.request).await;
-                // Another ungranted boundary in the same batch re-suspended the
-                // run on a fresh request; that request's answer drives the next
-                // resume.
                 if has_pending_permission_request(owning_db, &resume.run_id)
                     .await
                     .map_err(|error| format!("Could not check pending permission waits: {error}"))?
@@ -3505,8 +2928,6 @@ async fn resume_suspended_permission(
     }
 
     let (content, is_error) = match crossing {
-        // Every answer to a `run` crossing ends its call, whose own answer was
-        // only the suspension marker, so each carries how the call was read.
         Some(detail) => {
             let notes = detail.call_notes.clone();
             let (text, is_error) = match decision {
@@ -3539,10 +2960,6 @@ async fn resume_suspended_permission(
                     } else {
                         None
                     };
-                    // A `once` grant answers the stored call alone, and only while
-                    // it is re-dispatched. A `session` grant was already recorded
-                    // for this run's session by the caller, except for batch
-                    // crossings, which install it only once the driver is eligible.
                     if detail.is_batch() && matches!(scope, PermissionScope::Session) {
                         if let Some(key) = detail.session_key() {
                             orch.containment_grants.grant_crossing(session_id, key);
@@ -3575,12 +2992,6 @@ async fn resume_suspended_permission(
                     } else {
                         let reply = re_dispatch_verb(orch, detail).await;
                         drop(approved_call);
-                        // If the re-dispatched verb tripped ANOTHER ungranted crossing
-                        // it durably re-suspended the run on a fresh pending request.
-                        // That request's own answer drives the next resume — do not
-                        // attach the (suspend-marker) result or continue the run here,
-                        // which would hand the agent a misleading result and race the
-                        // new request's resume.
                         if has_pending_permission_request(owning_db, &resume.run_id)
                             .await
                             .map_err(|error| {
@@ -3598,7 +3009,6 @@ async fn resume_suspended_permission(
                 is_error,
             )
         }
-        // Legacy/Codex prompt: the decision JSON is the prompt call's result.
         None => (response_json.to_string(), false),
     };
 
@@ -3615,21 +3025,6 @@ async fn resume_suspended_permission(
     .await
 }
 
-/// Continue a permission the previous host answered but did not get as far
-/// as starting: a fenced batch or an authority card. The transcript is the
-/// result ledger. Once an approval is recorded, absence of a result does not
-/// prove the act never ran, so an approval is reported with its outcome
-/// unknown and never replayed; a retry passes the gate again, which acts only
-/// on a grant the approval actually recorded.
-///
-/// Several parked calls of one turn can share a successor. Every one of their
-/// results is stored, in the order the turn issued the calls, before that
-/// successor starts once: a successor started on the first answer would leave
-/// the rest to a later boundary, and a host lost after that start would
-/// strand them outside the next boot's unstarted-successor query. A write that
-/// still fails after a few attempts settles the group as failed, recording the
-/// reason on every answer in it, so the outcome is visible rather than a
-/// successor left pending until some later boot.
 pub(crate) async fn recover_permission_answers(orch: &Orchestrator, boot_at: i64) -> DbResult<()> {
     let db = &orch.db.local;
     let pending = db
@@ -3704,11 +3099,8 @@ pub(crate) async fn recover_permission_answers(orch: &Orchestrator, boot_at: i64
     Ok(())
 }
 
-/// Writes a recovered result is given before its group is settled as failed.
 const RECOVERED_RESULT_WRITE_ATTEMPTS: u64 = 3;
 
-/// One recovered answer: its request, run, predecessor turn, session, job,
-/// successor turn, resolution receipt and tool call.
 type RecoveredAnswer = (
     String,
     String,
@@ -3720,8 +3112,6 @@ type RecoveredAnswer = (
     String,
 );
 
-/// Store every answer's result for the calls sharing `turn_id`, in call order,
-/// then start that successor once with all of them.
 async fn recover_shared_successor(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3736,7 +3126,6 @@ async fn recover_shared_successor(
         let crossing = parse_crossing_detail(&record.tool_input).filter(CrossingDetail::is_batch);
         let authority = super::authority_prompt::parse_authority_detail(&record.tool_input)
             .filter(|detail| !detail.queue_move_ask);
-        // What the call was asked about, as its denial names it.
         let subject = match (&crossing, &authority) {
             (Some(crossing), _) => crossing.summary.clone(),
             (None, Some(detail)) => format!(
@@ -3760,11 +3149,8 @@ async fn recover_shared_successor(
             duplicate: false,
             withdrawn_notice: None,
         };
-        // Whether the call has a result and whether that result's text is
-        // still inline are separate questions: archival keeps a `tool_result`
-        // row's `toolUseId` but moves `toolResult` out of `data`. A row
-        // whose text is gone still answers the call, so it must never be
-        // answered again.
+        // WHY: archival keeps a `tool_result` row's `toolUseId` but moves `toolResult` out of
+        // `data`; a row whose text is gone still answers the call.
         let existing = db
             .query_all(
                 "SELECT json_extract(data, '$.toolResult') FROM events
@@ -3818,12 +3204,6 @@ async fn recover_shared_successor(
         };
         match stored {
             Ok(()) => delivered.push((id, job_id, text)),
-            // A result that cannot be written fails the whole group, never
-            // this answer alone: its siblings share the successor, so it is
-            // settled once and every answer in the group records why, in one
-            // transaction. If that cannot commit, nothing changes and the next
-            // boot selects the group again. Nothing is rerun, and the stored
-            // approval grants nothing.
             Err(error) => {
                 let reason = format!(
                     "Cairn restarted before this answer's continuation began and could not \
@@ -3869,14 +3249,6 @@ async fn recover_shared_successor(
     Ok(())
 }
 
-/// Attach the synthetic tool result to the call the agent is waiting on and
-/// continue the job. Shared by the fence, authority, and legacy-prompt resume
-/// paths so all three land the result identically.
-///
-/// The job continues INTO the successor the answer minted, by explicit id; it
-/// never allocates a turn of its own. When the job is busy with something else
-/// the result goes through its queue instead, where nothing is minted and so
-/// nothing can strand.
 #[allow(clippy::too_many_arguments)]
 async fn finish_resume(
     orch: &Orchestrator,
@@ -3904,8 +3276,6 @@ async fn finish_resume(
 
     match resume.successor.as_ref() {
         Some(HostWaitSuccessor::Successor { turn_id, .. }) => {
-            // The driver settles and records its own refusal; nothing further
-            // for the caller to report.
             continue_into_host_wait_successor(
                 orch,
                 owning_db,
@@ -3944,7 +3314,6 @@ async fn finish_resume(
     }
 }
 
-/// Journal an operator's refusal of an authority request.
 async fn journal_permission_authority_refusal(
     orch: &Orchestrator,
     record: &PermissionRequestRecord,
@@ -4024,9 +3393,6 @@ async fn apply_approved_queue_move(
     };
     let project_db = orch.db.for_project(&project).await;
     let project_id = cairn_core_base::run_context::project_id_by_key(&project_db, &project).await?;
-    // Another thread's entry moves as that thread's slice, so the protection
-    // check confirms under the queue lock that it is still the owner's; the
-    // provenance stays the asking run.
     let thread = match &detail.queue_move_owner {
         Some(owner) => owner.thread_id.clone(),
         None => Some(
@@ -4080,13 +3446,6 @@ async fn queue_move_location(
     }
 }
 
-/// Mint the grant an allowed authority request earns.
-///
-/// The anchors come from the request row and the resume state, never from the
-/// answering surface: a `turn` grant anchors to the turn the run will CONTINUE
-/// in (an approval that expired the instant the agent resumed would authorize
-/// nothing), and a `session` grant anchors to the run's durable session so it
-/// survives a runner restart.
 async fn mint_authority_grant(
     orch: &Orchestrator,
     record: &PermissionRequestRecord,
@@ -4094,18 +3453,11 @@ async fn mint_authority_grant(
     answer: &PermissionAnswer,
     resume: &PermissionResponseResume,
 ) -> Result<(), String> {
-    // The operator approved exactly what the card showed: the mutation mode,
-    // the MCP configuration for an MCP write, and, for Once, the act itself. A
-    // prompt that reached the operator without a fact its approval must bind
-    // cannot be turned into a grant at all.
-    // Queue-move cards approve one act, regardless of the answering surface.
     let lifetime = if detail.queue_move_ask || detail.authority.is_queue_move() {
         AuthorityLifetimeKind::Once
     } else {
         answer.grant_lifetime()
     };
-    // A bucket card froze what each lifetime mints; the answer mints exactly
-    // that, once the asker's holder, read now, still derives it.
     let fresh = if detail.minted.is_empty() {
         None
     } else {
@@ -4150,11 +3502,6 @@ async fn mint_authority_grant(
             .or_else(|| resume.predecessor_turn_id.clone()),
         session_id: resume.session_id.clone(),
         expires_at: answer.expires_at,
-        // Both the issuer and the approver come from the capability the
-        // answerer actually held, not from anything it claimed. Only an
-        // authenticated operator reaches a mint at all (see the resolver's
-        // authority check), so the approver here is always a real, trusted
-        // identity rather than a name someone typed.
         provenance: cairn_common::authorization::AuthorityProvenance {
             issuer: answer.issuer().to_string(),
             decision_actor: Some(decision_actor.clone()),
@@ -4176,38 +3523,18 @@ async fn mint_authority_grant(
     mint_issued_grant(orch, issue).await
 }
 
-/// Persist an issued grant (the tail of [`mint_authority_grant`]).
 async fn mint_issued_grant(
     orch: &Orchestrator,
     issue: crate::authorization::GrantIssue,
 ) -> Result<(), String> {
-    // Grants live in the private database on every path, so what enforcement
-    // reads is what the grant list shows and what revocation reaches.
-    //
-    // For a team run this is correct because an answer is only ever executed by
-    // the runner that OWNS the execution. A teammate's answer arrives as a
-    // remote intent, and `team_remote_intents` gates on
-    // `executions.runner_device_id` at three layers: the candidate scan joins on
-    // it, the claim UPDATE carries an EXISTS on it, and `verify_owner` re-checks
-    // after the claim to catch a reassignment landing in between. So the mint
-    // always happens on the runner that will re-dispatch the write, which is the
-    // one whose private database the re-check reads.
-    //
-    // Ownership CHANGING is not the hazard — it is a supported flow, and its
-    // outcome is the conservative one: the old owner's grant stays on the old
-    // machine and the run re-prompts on the new owner's, which is exactly right
-    // for a per-install grant, since the operator who now owns the execution is
-    // the one who should be asked. The hazard is an answer being executed
-    // anywhere OTHER than the owning runner, which is what those three layers
-    // prevent; defeating them would mint a grant on one machine while the run
-    // re-prompts forever on another.
+    // WHY: grants live in the private database on every path. A team run's answer executes only on
+    // the runner owning the execution (`team_remote_intents` gates on
+    // `executions.runner_device_id`), so the mint lands where the re-check reads.
     crate::authorization::issue_grant(&orch.db.local, issue)
         .await
         .map(|_| ())
 }
 
-/// True if the run has a still-pending permission request — used to detect that
-/// a slow-path re-dispatch tripped another crossing and re-suspended the run.
 async fn has_pending_permission_request(db: &LocalDb, run_id: &str) -> DbResult<bool> {
     db.query_opt_i64(
         concat!(
@@ -4234,20 +3561,10 @@ async fn a_failed_pending_permission_lookup_is_not_a_negative_answer() {
     assert!(has_pending_permission_request(&db, "run-1").await.is_err());
 }
 
-/// Re-execute a fenced verb with the grant already in place. The verb's reply
-/// becomes the synthetic tool_result the resumed agent sees.
-///
-/// The futures are boxed: a `write` that answers a `permissions` patch can
-/// resolve a fenced `write` crossing, which re-enters `handle_write` here — an
-/// indirectly recursive async fn that must be heap-allocated.
 async fn re_dispatch_verb(orch: &Orchestrator, detail: &CrossingDetail) -> (String, bool) {
     re_dispatch_request(orch, &detail.verb, &detail.request).await
 }
 
-/// Re-execute a verb from its stored request. Shared by the fence and authority
-/// resume paths: once the grant (of either kind) is in place, both simply
-/// re-drive the exact call the agent made. Answers the reply's text and whether
-/// it is an error, as [`re_dispatched_reply`] renders them.
 async fn re_dispatch_request(
     orch: &Orchestrator,
     verb: &str,
@@ -4257,7 +3574,6 @@ async fn re_dispatch_request(
     re_dispatched_reply(verb, output)
 }
 
-/// The stored call re-driven through the verb host that owns it.
 async fn re_dispatch_output(
     orch: &Orchestrator,
     verb: &str,
@@ -4268,9 +3584,6 @@ async fn re_dispatch_output(
         .await
 }
 
-/// A re-dispatched verb's output as the agent is handed it: what its client
-/// renders for the same call answered inline. A write's report is led by its
-/// failure line and is an error whenever an item or its commit failed.
 fn re_dispatched_reply(verb: &str, output: String) -> (String, bool) {
     if crate::callback::types::is_change_tool_name(verb) {
         let shown = cairn_common::delivery::change_result_text(&output);
@@ -4279,13 +3592,9 @@ fn re_dispatched_reply(verb: &str, output: String) -> (String, bool) {
     (output, false)
 }
 
-/// Facts shown by a native ceremony for a durable permission answer.
 pub enum PermissionVerificationFacts {
     Lifetime {
-        /// The scope as the summary shows it; `None` for a place whose scope
-        /// is an internal key (a bucket), which the binding names instead.
         place: Option<String>,
-        /// The canonical scope the signed act binds.
         scope: String,
         mode: String,
         binding: String,
@@ -4338,7 +3647,6 @@ pub async fn permission_verification_facts(
     if detail.queue_move_ask || detail.authority.is_queue_move() {
         return Err("A queue move can only be approved once".into());
     }
-    // What the operator signs is rendered from the set the answer mints.
     let minted = if detail.minted.is_empty() {
         None
     } else {
@@ -4346,8 +3654,6 @@ pub async fn permission_verification_facts(
             crate::authorization::holder::holder_facts_for_run(orch, &record.run_id).await?;
         match detail.minted_for_answer(Some(fresh), lifetime) {
             Ok(set) => set,
-            // The card no longer says what an answer would mint. Nothing is
-            // approved; the card is withdrawn and its asker asks again.
             Err(error) if error == super::authority_prompt::HOLDER_DRIFT_REFUSAL => {
                 return Err(retire_drifted_card(orch, &db, &record).await);
             }
@@ -4356,8 +3662,6 @@ pub async fn permission_verification_facts(
     };
     let labels = binding_labels(&db, minted.as_ref(), &detail.authority.scope).await;
     Ok(PermissionVerificationFacts::Lifetime {
-        // A bucket place's scope is an id-keyed authority key, never shown;
-        // its binding names the bucket instead.
         place: detail
             .authority
             .bucket_place()
@@ -4376,19 +3680,6 @@ pub async fn permission_verification_facts(
     })
 }
 
-/// Replace a card whose asker's holder changed before the operator verified
-/// an answer to it. No answer is recorded, so nothing unverified is approved.
-/// Returns what the operator is told.
-///
-/// The replacement never depends on who still waits. The stale row is
-/// withdrawn and a fresh pending card for the same tool call is filed from the
-/// run's current facts, in one transaction, and the turn is left as the wait
-/// left it. Then the old card's id is sent the replacement's id
-/// ([`REPLACED_BY_KEY`]): an inline waiter still holding it follows to the
-/// replacement and keeps waiting (taking its recorded answer if one already
-/// landed), and a run that already parked is waiting on the same tool call the
-/// replacement answers. Whichever order the notice, the budget and an answer
-/// arrive in, the call has exactly one consumer of the replacement's answer.
 async fn retire_drifted_card(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4416,16 +3707,10 @@ async fn retire_drifted_card(
     }
 }
 
-/// Key naming the request that superseded a drifted card for the same call.
 pub(crate) const REPLACED_BY_KEY: &str = "replacedBy";
 
-/// The card that owns a parking wait's call: follow the supersessions its
-/// request's row records. Only the park's name for the wait depends on it;
-/// an answer to any card in the chain reaches the call through its
-/// registration or, once the wait relinquished, through the durable resume.
 async fn card_owning_call(db: &LocalDb, mut request_id: String) -> String {
-    // A chain longer than this would need a drift per hop while one call
-    // waits; stop rather than walk an unbounded chain.
+    // WHY: each hop needs a drift while one call waits; bound the walk.
     for _ in 0..8 {
         let next = db
             .query_opt(
@@ -4448,7 +3733,6 @@ async fn card_owning_call(db: &LocalDb, mut request_id: String) -> String {
     request_id
 }
 
-/// The request a broadcast says superseded the one being waited on.
 fn replaced_by(response_json: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(response_json)
         .ok()?
@@ -4457,9 +3741,6 @@ fn replaced_by(response_json: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Supersede a drifted card: withdraw it and file the same tool call's card
-/// again from the run's current holder facts, in one transaction. Returns the
-/// new request's id, or `None` when the old one was no longer pending.
 async fn supersede_drifted_card(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4471,8 +3752,8 @@ async fn supersede_drifted_card(
     let card = detail.refreshed(fresh);
     let tool_input = serde_json::to_string(&card).map_err(|error| error.to_string())?;
     let replacement = ids::mint_child(&record.run_id);
-    // The superseded row names its replacement, so a wait that parks before
-    // the broadcast notice reaches it still finds the card that owns its call.
+    // WHY: the superseded row names its replacement so a wait that parks before the broadcast
+    // notice reaches it still finds the card that owns its call.
     let withdrawn = serde_json::json!({
         "withdrawn": { "cause": cairn_core_base::handoff::WithdrawalCause::Superseded },
         REPLACED_BY_KEY: replacement,
@@ -4592,15 +3873,10 @@ async fn supersede_drifted_card(
     Ok(Some(replacement))
 }
 
-/// The names a signed summary shows for the ids a grant binds: the holder's
-/// issue, thread or project address, and a bucket place's owning thread.
-/// Resolved when the summary is rendered; an id stands in only when its
-/// address cannot be read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BindingLabels {
     pub holder: Option<String>,
     pub bucket_thread: Option<String>,
-    /// The bucket's name, read from the bucket index by the place's bucket id.
     pub bucket_name: Option<String>,
 }
 
@@ -4670,9 +3946,6 @@ async fn binding_labels(
     .unwrap_or_default()
 }
 
-/// The signed summary of who a grant binds and, at a bucket place, what it
-/// opens there. A bound holder is named first; "any caller" is said only of
-/// a standing grant that truly binds no one.
 fn grant_verification_binding(
     principal: &cairn_common::authorization::AuthorityPrincipal,
     audience: &cairn_common::authorization::AuthorityAudience,
@@ -4682,9 +3955,6 @@ fn grant_verification_binding(
     labels: &BindingLabels,
 ) -> Result<String, String> {
     if let Some(place) = scope.bucket_place() {
-        // What the operator signs must say which bucket opens, by name, and
-        // whose runs hold it, by address; an id is not something a person
-        // can check.
         let unnamed = labels.bucket_name.is_none()
             || labels.bucket_thread.is_none()
             || matches!(
@@ -4773,8 +4043,6 @@ fn who_binding(
             None => format!("run {run}"),
         });
     }
-    // Standing ignores the original run, but still checks the exact audience
-    // and, when one was recorded, the actor.
     let actor = match principal.actor.as_ref() {
         None => "any caller".to_owned(),
         Some(PrincipalRef::Human {
@@ -4858,7 +4126,6 @@ fn verification_label_follows_the_grants_actual_actor_binding() {
         "machine mac in project demo",
     );
 
-    // A holder-bound standing grant names its holder, never "any caller".
     use cairn_common::authorization::{AuthorityConstraint, AuthorityConstraintSet};
     use cairn_common::standing_grant::GrantHolder;
     let held = |holder| AuthorityConstraintSet::new(vec![AuthorityConstraint::Holder { holder }]);
@@ -4895,7 +4162,6 @@ fn verification_label_follows_the_grants_actual_actor_binding() {
         bucket_thread: Some("cairn://p/demo/storage".into()),
         bucket_name: Some("runs".into()),
     };
-    // A bucket that cannot be named is not offered for a lasting approval.
     let unnamed = grant_verification_binding(
         &unbound,
         &audience,
@@ -4988,9 +4254,6 @@ pub async fn record_permission_response(
     .await
 }
 
-/// [`record_permission_response`], also writing an execution snapshot
-/// (`(execution_id, snapshot_json)`) in the same transaction if and only if
-/// this answer is the one recorded.
 async fn record_permission_response_with(
     db: &LocalDb,
     request_id: &str,
@@ -5034,17 +4297,9 @@ async fn record_permission_response_with(
                 let withdrawn_notice = (current_status == "withdrawn").then(|| {
                     withdrawn_notice(withdrawn_cause(row.opt_text(6).ok().flatten().as_deref()))
                 });
-                // CAIRN-2123: a fence crossing raised during the warm-reuse
-                // `Busy`-without-turn window stored `turn_id = NULL`. By the time
-                // the answer arrives (past the inline budget) the job's turn is
-                // long since persisted in `jobs.current_turn_id` and interrupted
-                // to a terminal state by the durable suspend, so recover it as
-                // the predecessor. Without this the successor turn is never
-                // created, `should_resume_permission_response` stays false, and
-                // the run parks forever (allow and deny both no-ops). A request
-                // with no owning job legitimately has no turn and
-                // must NOT be force-resumed, so the fallback is gated on job
-                // ownership.
+                // WHY: a crossing raised in the warm-reuse window stored a NULL turn; recover
+                // `jobs.current_turn_id` as predecessor or the run parks forever. Gated on job
+                // ownership: an unowned request legitimately has no turn.
                 let owns_wait = row.i64(7)? != 0;
                 let predecessor_turn_id = match (owns_wait, row.opt_text(2)?) {
                     (false, _) => None,
@@ -5125,8 +4380,6 @@ async fn record_permission_response_with(
                     .await?;
                 }
 
-                // The answer and its successor commit together: a reader never
-                // sees an answered request whose continuation is undecided.
                 let successor = match (duplicate, predecessor_turn_id.as_deref()) {
                     (false, Some(predecessor)) => Some(
                         ensure_host_wait_successor_conn(
@@ -5258,7 +4511,6 @@ fn build_codex_mcp_elicitation_response(
     serde_json::json!({ "action": action, "content": null, "_meta": meta })
 }
 
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -5300,8 +4552,6 @@ pub mod testing {
             .unwrap();
     }
 
-    /// The issue, execution, parent and child jobs and runs that
-    /// [`seed_allow_all_permission`] files its prompt under, with no prompt filed.
     pub async fn seed_permission_lineage(orch: &Orchestrator) {
         let snapshot = serde_json::json!({
             "recipe": {
@@ -5382,17 +4632,6 @@ pub mod testing {
             .unwrap();
     }
 
-    /// The property, asserted from the agent's side rather than at a boundary.
-    ///
-    /// An authenticated ancestor answers through a `permissions` resource, an
-    /// [`AnswerSurface::ResourcePatch`]. It may delegate a path-scoped crossing --
-    /// that widens one named path with the sandbox still built around the
-    /// re-execution. It may not allow a stored command-scoped one, which names
-    /// no path to widen.
-    ///
-    /// This is deliberately not a test about the invoke boundary. Closing one
-    /// switch there left two others open, because the boundary tests pinned the
-    /// gate rather than the property.
     pub fn desktop_approval() -> OperatorApproval {
         use cairn_common::identity::{
             Address, AppearanceEvidence, CredentialRef, VerificationMethod, VerificationRecord,
@@ -5427,9 +4666,6 @@ pub mod testing {
         OperatorApproval::authenticated(actor, snapshot).unwrap()
     }
 
-    /// Put the fixture's requesting run in a session of its own (`session-a`),
-    /// beside the parent's run in `session-parent`, so two agents' sessions
-    /// share one orchestrator.
     pub async fn seed_two_sessions(orch: &Orchestrator) {
         orch.db
             .local
@@ -5459,8 +4695,6 @@ pub(crate) mod tests {
         };
         assert!(OperatorApproval::authenticated(other, approval.appearance().clone()).is_err());
     }
-    /// Overwrite the seeded prompt with a real crossing `tool_input`, exactly as
-    /// `raise_fence` stores one.
     async fn store_crossing(orch: &Orchestrator, crossing: crate::authorization::fence::Crossing) {
         let tool_input = crossing.stored_tool_input_for_test().replace('\'', "''");
         orch.db
@@ -5482,9 +4716,6 @@ pub(crate) mod tests {
             .await
             .unwrap()
     }
-    /// An operator allows a standing bucket grant after the asker's issue
-    /// resolved: nothing is minted, the answer is not a failure, and the
-    /// waiter is told to ask again rather than to proceed or refuse.
     #[tokio::test]
     async fn an_allow_whose_holder_drifted_mints_nothing_and_asks_again() {
         use cairn_common::authorization::{
@@ -5528,7 +4759,6 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        // The issue resolves between the card and the answer.
         orch.db
             .local
             .execute(
@@ -5578,8 +4808,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A pending bucket card for run-1 whose standing answer would bind its
-    /// open issue, with that issue then closed before any answer.
     async fn seed_drifted_bucket_card(orch: &Orchestrator) {
         use cairn_common::authorization::{
             AuthorityAudience, AuthorityPrincipal, AuthorityRequest,
@@ -5632,9 +4860,6 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    /// The run is durably suspended on a card whose holder drifted before the
-    /// operator verified: nothing is approved, and a fresh pending card for
-    /// the same tool call replaces it, frozen from the run's current facts.
     #[tokio::test]
     async fn a_suspended_card_whose_holder_drifted_is_replaced_by_a_fresh_card() {
         let orch = test_orchestrator().await;
@@ -5670,8 +4895,6 @@ pub(crate) mod tests {
         assert!(refused.contains(&id), "{refused}");
         let card =
             crate::authorization::authority_prompt::parse_authority_detail(&tool_input).unwrap();
-        // The issue resolved and the run acts for no thread, so a standing
-        // approval has no holder left to bind; a run-bound one does.
         assert!(!card.minted.contains_key(&AuthorityLifetimeKind::Standing));
         assert!(card.minted.contains_key(&AuthorityLifetimeKind::Turn));
         assert!(has_pending_permission_request(&orch.db.local, "run-1")
@@ -5679,14 +4902,10 @@ pub(crate) mod tests {
             .unwrap());
     }
 
-    /// Start a live inline wait on run-1's drifted bucket card, the way
-    /// raise_authority raises one, and return its handle and request id.
     async fn live_wait_on_drifted_card(
         orch: &Orchestrator,
     ) -> (tokio::task::JoinHandle<&'static str>, String) {
         seed_drifted_bucket_card(orch).await;
-        // A live inline wait on the same card, raised the way raise_authority
-        // raises one.
         let card: serde_json::Value = serde_json::from_str(
             &get_permission_request_record(&orch.db.local, "perm-request-1")
                 .await
@@ -5745,11 +4964,6 @@ pub(crate) mod tests {
         PermissionAnswer::from_operator(PermissionDecision::Deny, desktop_approval())
     }
 
-    /// An inline waiter is still holding the card when its holder drifts at
-    /// verification: the replacement is filed whoever waits, the waiter
-    /// follows to it and keeps waiting, and the replacement's answer reaches
-    /// it. (A waiter whose budget expired first is the suspended case above:
-    /// the same replacement, answered through the durable resume.)
     #[tokio::test]
     async fn an_inline_waiter_follows_a_drifted_card_to_its_replacement() {
         let orch = test_orchestrator().await;
@@ -5770,7 +4984,6 @@ pub(crate) mod tests {
         assert_eq!(pending.len(), 1, "one card owns the call: {pending:?}");
         assert_ne!(pending[0], live);
         assert!(refused.contains(&pending[0]), "{refused}");
-        // The waiter followed the notice and is still waiting.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             !waiter.is_finished(),
@@ -5787,10 +5000,6 @@ pub(crate) mod tests {
         assert_eq!(minted_grants(&orch).await, 0);
     }
 
-    /// The replacement is answered while the waiter still listens for the
-    /// superseded id and no notice ever reaches it: the answer is handed to
-    /// the waiter through its call's registration, exactly as the resolver
-    /// finalized it.
     #[tokio::test]
     async fn an_answer_to_the_replacement_reaches_the_waiter_without_any_notice() {
         let orch = test_orchestrator().await;
@@ -5857,10 +5066,6 @@ pub(crate) mod tests {
         assert!(orch.permission_waiters.is_empty());
     }
 
-    /// Delivery and the waiter's departure are one handoff: whichever wins,
-    /// the answer has exactly one owner. A delivery that succeeds is in the
-    /// waiter's hands when it relinquishes; one that fails tells the resolver
-    /// to resume the run itself.
     #[test]
     fn delivery_and_relinquishing_hand_the_answer_to_exactly_one_owner() {
         let waiters = std::sync::Arc::new(PermissionWaiters::default());
@@ -6095,8 +5300,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-            // Another operator's unapplied answer is only theirs to apply. A
-            // mismatched proof is told it already won rather than carrying it.
             let outcome = resolve_permission_request(
                 &orch,
                 "perm-request-1",
@@ -6176,16 +5379,6 @@ pub(crate) mod tests {
             );
         }
     }
-    /// "The request is still pending for the operator" has to be true of the
-    /// GATE, not just of the row.
-    ///
-    /// A channel reply claims the first-answer-wins resolution before anything
-    /// asks whether that surface may make this decision. So an answer the domain
-    /// then refuses used to keep winning the gate forever: the operator's own
-    /// approval replayed the stored channel answer, hit the same refusal, and
-    /// never got recorded — while the sweep re-derived that refusal every few
-    /// seconds (CAIRN-4364). Parking withdraws the refused answer, which is what
-    /// makes the operator's approval land.
     #[tokio::test]
     async fn an_operator_can_approve_after_a_channel_answer_was_refused() {
         let orch = test_orchestrator().await;
@@ -6275,8 +5468,6 @@ pub(crate) mod tests {
             "the decision that executed is the one the gate records"
         );
     }
-    /// An authenticated parent with an allow fence may delegate a bounded path
-    /// crossing to its child without granting an escape from the sandbox.
     #[tokio::test]
     async fn an_ancestor_with_an_allow_fence_can_approve_a_path_scoped_crossing() {
         let orch = test_orchestrator().await;
@@ -6351,9 +5542,6 @@ pub(crate) mod tests {
         .expect("an ancestor may delegate its existing exact crossing grant");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("allowed"));
     }
-    /// Whether `run_id` gets `crossing` from the fence without anyone being
-    /// asked. A crossing nothing grants files a prompt and waits on it, which
-    /// the bound cuts short.
     async fn fence_answers_without_asking(
         orch: &Orchestrator,
         run_id: &str,
@@ -6386,8 +5574,6 @@ pub(crate) mod tests {
             Ok(crate::authorization::fence::FenceDecision::Allow)
         )
     }
-    /// An operator's "allow for this session" answers the session it was given
-    /// to. Another agent's session raising the same crossing is still asked.
     #[tokio::test]
     async fn a_session_crossing_grant_answers_only_its_own_session() {
         let orch = test_orchestrator().await;
@@ -6416,9 +5602,6 @@ pub(crate) mod tests {
             "session B must not be answered by session A's grant"
         );
     }
-    /// A `once` approval answers the one call it was given for, while that call
-    /// is re-dispatched: not another call of the same session, not another
-    /// session's call, and nothing once it is released.
     #[tokio::test]
     async fn a_once_crossing_grant_answers_only_its_call_while_held() {
         let orch = test_orchestrator().await;
@@ -6457,8 +5640,6 @@ pub(crate) mod tests {
         );
         assert!(orch.containment_grants.is_empty());
     }
-    /// A session's grants end with it, and the sweep that ends them leaves an
-    /// open session's alone.
     #[tokio::test]
     async fn a_sessions_grants_are_gone_after_it_ends() {
         let orch = test_orchestrator().await;
@@ -6575,9 +5756,6 @@ pub(crate) mod tests {
             }
         }
     }
-    /// Only a fence crossing is delegable to an ancestor. A tool prompt is the
-    /// operator's to answer on every backend, even when a Codex session
-    /// approval already covers the very tool.
     #[tokio::test]
     async fn an_ancestor_cannot_allow_a_tool_prompt() {
         for backend in ["claude", "codex"] {
@@ -6619,9 +5797,6 @@ pub(crate) mod tests {
             .is_none());
         }
     }
-    /// An agent may not give itself the sensitive-read denylist, through a `run`
-    /// read crossing, the `read` verb's, or a write whose path overlaps the list.
-    /// It may still deny one, and an operator may allow one.
     #[tokio::test]
     async fn an_agent_cannot_allow_a_crossing_that_opens_the_sensitive_denylist() {
         use crate::authorization::fence::Crossing;
@@ -6684,10 +5859,6 @@ pub(crate) mod tests {
             }
         }
     }
-    /// An agent may not approve its own way into Cairn's state through any verb.
-    /// `Crossing::write_outside` is what the `write` verb raises, and it builds
-    /// no policy for `grant_crossing` to refuse, so this gate is what stops it.
-    /// An operator may allow one, and an agent may still deny one.
     #[tokio::test]
     async fn only_an_operator_may_allow_a_crossing_into_cairns_own_state() {
         use crate::authorization::fence::Crossing;
@@ -6796,18 +5967,10 @@ pub(crate) mod tests {
             );
         }
     }
-    /// A prompt written before the path/command kinds were split is treated as
-    /// an escape rather than as a crossing.
-    ///
-    /// Pending prompts are durable and nothing expires them, so an agent
-    /// suspended on a command crossing when the app is upgraded resumes
-    /// afterwards facing a row tagged with the old ambiguous kind. Reading that
-    /// as path-scoped would hand it the exact escape this gate exists to stop,
-    /// through the exact surface it holds, on the exact prompt it is waiting on.
     #[tokio::test]
     async fn a_legacy_crossing_tag_is_treated_as_an_escape() {
-        // The descriptor deliberately begins with `/`: a shape heuristic would
-        // read this as a path and fail open on precisely the dangerous case.
+        // WHY: the descriptor deliberately begins with `/`: a shape heuristic would read it as a
+        // path and fail open on precisely the dangerous case.
         let legacy = serde_json::json!({
             "kind": "shell_escape",
             "verb": "run",
@@ -6841,8 +6004,6 @@ pub(crate) mod tests {
         .expect_err("a legacy command crossing must not be self-approvable");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("pending"));
     }
-    /// A stored escape, as an earlier build raised one for a command the
-    /// sandbox blocked without reporting a path.
     fn stored_escape() -> crate::authorization::fence::Crossing {
         crate::authorization::fence::Crossing::shell_command(
             "command blocked by the executor sandbox".to_string(),
@@ -6870,10 +6031,6 @@ pub(crate) mod tests {
             .await
             .unwrap()
     }
-    /// cairn/5529's specimen: the operator's desktop allowed the escape, then
-    /// the parent thread's deny arrived. That deny was refused with "cannot
-    /// reconstruct AuthenticatedDesktop permission authority", which read as
-    /// the thread lacking authority to deny. It is told what won instead.
     #[tokio::test]
     async fn a_late_deny_after_the_operators_allow_is_told_what_won() {
         let orch = test_orchestrator().await;
@@ -6911,9 +6068,6 @@ pub(crate) mod tests {
             "the late answer resumes nothing"
         );
     }
-    /// The same race before the operator's answer has been applied. Only the
-    /// operator's own retry can apply it, so a later answer neither replaces it
-    /// nor fails trying to rebuild the operator's authority.
     #[tokio::test]
     async fn a_late_deny_while_the_operators_allow_is_unapplied_leaves_it_to_the_operator() {
         let orch = test_orchestrator().await;
@@ -6973,9 +6127,6 @@ pub(crate) mod tests {
         .expect("the operator's own retry still applies it");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("allowed"));
     }
-    /// An agent's deny names the agent, not the operator, and its note reaches
-    /// both a waiter that is still inline (through the broadcast) and the
-    /// durable record.
     #[tokio::test]
     async fn an_agents_deny_names_its_denier_and_carries_its_note() {
         let orch = test_orchestrator().await;
@@ -7024,7 +6175,6 @@ pub(crate) mod tests {
             denial_text("s", r#"{"behavior":"deny","deniedBy":"the operator"}"#),
             "Denied by the operator: s"
         );
-        // A row answered before the denier was recorded.
         assert_eq!(denial_text("s", r#"{"behavior":"deny"}"#), "Denied: s");
         assert_eq!(
             denial_text("s", r#"{"behavior":"deny","message":"use $TMPDIR"}"#),
@@ -7140,7 +6290,6 @@ pub(crate) mod tests {
             serde_json::json!({ "action": "decline", "content": null, "_meta": null })
         );
     }
-    /// A job with one session and run, and a predecessor turn in `state`.
     async fn seed_successor_lineage(orch: &Orchestrator, predecessor_state: &str) {
         orch.db
             .local
@@ -7204,8 +6353,6 @@ pub(crate) mod tests {
             let HostWaitSuccessor::Successor { turn_id, .. } = successor else {
                 panic!("pending successor");
             };
-            // The callback's captured owner belongs to the previous registration,
-            // even though the replacement serves the same logical turn id.
             let mut replacement = RunHandle::test_handle(Some("session-1"), Some("job-1"));
             replacement.begin_turn("turn-pred");
             orch.process_state
@@ -7233,8 +6380,6 @@ pub(crate) mod tests {
                 "running",
                 "the live run keeps this standalone job running"
             );
-            // Idle is valid but cannot describe this live run. Cleanup must replace
-            // this stale projection after releasing the launch lock.
             orch.db
                 .local
                 .execute("UPDATE jobs SET status = 'idle' WHERE id = 'job-1'", ())
@@ -7395,8 +6540,6 @@ pub(crate) mod tests {
             let HostWaitSuccessor::Successor { turn_id, .. } = successor else {
                 panic!("sibling successor");
             };
-            // Success here is the callers' signal to return the inline answer,
-            // not an authorization to attach the sibling wait's continuation.
             start_inline_host_wait_successor(
                 &orch,
                 &orch.db.local,
@@ -7661,9 +6804,6 @@ pub(crate) mod tests {
         assert!(should_resume_permission_response(None, &resume, false));
         assert!(!should_resume_permission_response(None, &resume, true));
     }
-    /// A fenced `run` item's crossing stores how its call was read, and the
-    /// approval's replay reply carries those lines once. The stored request is
-    /// the call as already read, so the replay reports none of them itself.
     #[test]
     fn a_fenced_run_crossing_carries_its_calls_notes_to_the_replay_reply() {
         let line = "Adjusted: `executor` \"linux\" \u{2192} {\"os\":\"linux\"} (r).".to_string();
@@ -7691,9 +6831,6 @@ pub(crate) mod tests {
             .call_notes
             .is_empty());
     }
-    /// A denied fenced `run` crossing ends its call too, and the batch's own
-    /// answer was only the suspension marker, so the denial the agent receives
-    /// carries how its call was read, once, and stays an error.
     #[tokio::test]
     async fn a_denied_fenced_run_crossing_answers_with_its_calls_notes() {
         let orch = test_orchestrator().await;
@@ -7721,7 +6858,6 @@ pub(crate) mod tests {
             response: None,
             created_at: 1,
         };
-        // The lineage's one run with a session; it seeds no turns.
         let resume = PermissionResponseResume {
             run_id: "run-parent".to_string(),
             session_id: Some("session-parent".to_string()),
@@ -7740,8 +6876,6 @@ pub(crate) mod tests {
             actor: None,
             resolved_at: 1,
         };
-        // With no successor turn the resume ends in an error after storing
-        // the answer; the stored answer is what this test reads.
         let resumed = resume_suspended_permission(
             &orch,
             &orch.db.local,
@@ -7774,10 +6908,6 @@ pub(crate) mod tests {
     }
     #[test]
     fn terminal_origin_permission_response_never_resumes_agent_turn() {
-        // `shell_command_escape`, matching what this fixture actually is: the
-        // descriptor is a normalized command, not a resolved path. It read
-        // `shell_escape` before the two kinds were split, which is a shape the
-        // system no longer writes.
         let detail = serde_json::json!({
             "kind": "shell_command_escape",
             "verb": "run",
@@ -7819,7 +6949,6 @@ pub(crate) mod tests {
     fn grant_error_rides_on_the_response_without_rewriting_the_answer() {
         let augmented = with_grant_error(r#"{"behavior":"allow"}"#, "disk full");
         let value: serde_json::Value = serde_json::from_str(&augmented).unwrap();
-        // The recorded decision stays truthful; only the failure is added.
         assert_eq!(value["behavior"], "allow");
         assert_eq!(value[GRANT_ERROR_KEY], "disk full");
     }
@@ -7829,8 +6958,6 @@ pub(crate) mod tests {
         let value: serde_json::Value = serde_json::from_str(&augmented).unwrap();
         assert_eq!(value[GRANT_ERROR_KEY], "disk full");
     }
-    /// A lost answer whose notice cannot be queued says so, with the reason,
-    /// rather than promising the job was told.
     #[tokio::test]
     async fn a_lost_permission_answer_the_job_cannot_be_told_says_so() {
         let orch = test_orchestrator().await;
@@ -7853,8 +6980,6 @@ pub(crate) mod tests {
             "The act was not performed, and the job could not be told: run run-none has no owning job."
         );
     }
-    /// The question form: a lost answer that cannot be queued says so and
-    /// carries the answer itself.
     #[tokio::test]
     async fn a_lost_question_answer_the_job_cannot_be_told_carries_the_answer() {
         let orch = test_orchestrator().await;
@@ -7878,9 +7003,6 @@ pub(crate) mod tests {
         );
         assert!(reply.ends_with("The answer was: Option A"), "{reply}");
     }
-    /// A re-dispatched write that failed reaches the agent as the error its
-    /// client would have shown inline, led by the count line; anything else is
-    /// handed over unchanged.
     #[test]
     fn a_re_dispatched_write_renders_as_its_inline_reply() {
         let failed = r#"{"applied":[],"failures":[{"index":0,"target":"cairn://p/rs/queue","mode":"patch","kind":"resource","error":"refused"}]}"#;

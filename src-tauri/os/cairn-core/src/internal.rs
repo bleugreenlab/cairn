@@ -1,20 +1,3 @@
-//! Unstable host-facing runtime surface for Cairn's first-party apps.
-//!
-//! This module is gated behind the non-default `internal-api` feature and is not
-//! part of the intended semver contract for third-party consumers. The
-//! resource, callback, and pull-request hosts and the transport composition
-//! root use it to call engine-owned operations.
-//!
-//! Preserve the engine's module names here so ownership is visible at each
-//! call site. Export only what host crates use. Keep values and state that
-//! belong exclusively to a host in that host, and expose private engine
-//! state through narrowly scoped operations rather than fields.
-//!
-//! Rust does not let a private module be re-exported by name. Each wrapper
-//! exposes that module's public items without publishing the implementation
-//! module itself as part of the default interface.
-
-/// Build the real host adapter for integration tests of workflow reduction.
 #[cfg(feature = "test-utils")]
 pub fn workflow_runtime(
     orch: &crate::orchestrator::Orchestrator,
@@ -22,8 +5,6 @@ pub fn workflow_runtime(
     crate::workflow_host::runtime(orch)
 }
 
-/// Settle a finished delegated child into its spawner, as the child's own
-/// completion does, for integration tests of what that completion wakes.
 #[cfg(feature = "test-utils")]
 pub fn resume_parent_after_task_completion(
     orch: &crate::orchestrator::Orchestrator,
@@ -32,7 +13,6 @@ pub fn resume_parent_after_task_completion(
     crate::execution::delegation::resume_suspended_parent_after_task_completion(orch, child_job_id)
 }
 
-/// The one stack budget every headroom guard runs its path within.
 #[cfg(feature = "test-utils")]
 pub mod stack_headroom {
     pub use crate::stack_headroom::*;
@@ -78,9 +58,6 @@ pub mod fleet {
     pub use crate::fleet::*;
 }
 
-/// What the MCP gateway needs to launch a fleet machine service the way the
-/// supervisor resolved it: the confinement to wrap it in, and the record of
-/// the launch.
 pub mod machine_service_launches {
     pub use crate::project_services::launches::{record_gateway_spawn, MachineServiceLaunch};
     pub use cairn_sandbox::Confinement;
@@ -109,8 +86,6 @@ pub mod env {
 pub mod execution {
     pub use crate::execution::*;
 
-    /// Rejudge a cached verdict for a reader with no head of its own.
-    /// Non-lint lanes and observations no longer in the cache use the caller's compact verdict.
     pub async fn observed_lint_verdict_conn(
         conn: &cairn_core_base::storage::TrackedConnection,
         project_id: &str,

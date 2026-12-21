@@ -1,63 +1,6 @@
-//! The resident executor's Windows registration: one Task Scheduler task per
-//! account, `CairnExecutor.<account>`, that keeps `cairn-exec supervise` running
-//! for that account whether or not anyone is logged on.
-//!
-//! The division of labour is fixed by what Windows lets a non-administrator do
-//! (measured on bgsrv-win, cairn/5836):
-//!
-//! - **An administrator registers the task, once per machine.** A task that
-//!   runs without a logon needs a principal the executor account cannot
-//!   register for itself: S4U is refused to a non-administrator by every API,
-//!   and to an elevated administrator reached over ssh as well, and `Password`
-//!   needs the account's password, which the account never has. So
-//!   `scripts/setup-self-hosted-runner-windows.ps1 -ExecutorUser <name>`, run
-//!   elevated, sets a fresh random password for the account and registers the
-//!   task with it, so the password lives only in Task Scheduler's store. It
-//!   registers from [`EXECUTOR_TASK_TEMPLATE`], the one committed artifact that
-//!   this module and the script both read. Either way the account needs 'Log on
-//!   as a batch job'.
-//! - **The executor account operates it, and never removes it.** The template's
-//!   security descriptor lets that account read, run and end the task, so
-//!   `cairn-exec service install|uninstall` and the in-daemon self-uninstall run
-//!   as the account, over ssh or from the daemon, with no elevation. No
-//!   cairn-exec path deletes the task: the account could never register it
-//!   again, so a delete in a failed enrolment's rollback would send the operator
-//!   to an administrator before every retry. The registration is machine setup
-//!   that the setup script creates and removes.
-//!
-//! Whether the executor runs is therefore decided by what the minute tick
-//! finds, not by whether the task is registered. The supervisor starts the
-//! daemon only while its configuration exists and an
-//! [`EXECUTOR_INSTALLED_MARKER`] stands beside it, and otherwise exits 0 at
-//! once. `service install` writes the marker and then starts the task;
-//! `service uninstall` removes it before it ends the task; the self-uninstall
-//! removes the home both live in. So a registration made by the setup script
-//! starts nothing until the ceremony installs the executor (the tick cannot
-//! race the ceremony's own checks), and once the binary is gone the tick
-//! records a failed start and runs nothing. From cairn-exec's side the
-//! executor's service is *installed* exactly while the task exists and the
-//! marker stands, which is what a rollback proves false after an uninstall. Do
-//! not add a delete back to make a stop stick: the marker and the binary's
-//! absence are what make it stick.
-//!
-//! What the task expresses, and why:
-//!
-//! - A `TimeTrigger` repeating every minute, indefinitely, with
-//!   `MultipleInstancesPolicy=IgnoreNew`. The tick is what brings the supervisor
-//!   back at boot without a logon and after the supervisor itself died. There is
-//!   deliberately no `BootTrigger` (unreliable for this principal) and no
-//!   `RestartOnFailure`, which restarts a task only when it fails to *start*,
-//!   never a daemon that ran and then exited.
-//! - `Priority` 4. Task Scheduler's default of 7 is below-normal CPU, low I/O
-//!   and low memory priority, and every build the executor runs would inherit it
-//!   underneath the executor's own policy for lowering its children. The Windows
-//!   twin of `ProcessType=Interactive` on the launchd plist.
-//! - The action is `cairn-exec supervise --config <path>`: the supervisor
-//!   restarts the daemon with the same policy launchd and systemd express, which
-//!   the task itself cannot.
-//!
-//! Everything here except the real [`TaskHost`] is pure and compiled on every
-//! platform, so the sequencing is tested on the lanes that have no Windows.
+// WHY: No cairn-exec path deletes the task: the non-administrator account could never register it
+// again. Do not add a delete to make a stop stick; the installed marker and the binary's absence
+// are what make it stick.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -66,79 +9,44 @@ use serde::Deserialize;
 
 use super::{fill_placeholders, xml_escape, ServiceRuntime, TerminatedProcess};
 
-/// The task, as the setup script registers it. `@NAME@` placeholders are filled
-/// by [`executor_task_xml`] here and by the script's own substitution there.
-///
-/// The security descriptor, `D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFXSD;;;<SID>)`,
-/// grants the executor account read, execute and delete while Administrators
-/// and SYSTEM keep full control. Measured on bgsrv-win (cairn/5836), that
-/// lets the account query and export the task's definition, start it, end it
-/// (which ends the action and everything it started), and delete it; it
-/// cannot change or disable it. cairn-exec never uses the delete.
-/// Administrators, through the setup script, are the ones who remove it.
+// WHY: Measured on bgsrv-win, `D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFXSD;;;<SID>)` lets the executor
+// account query, export, start, end and delete the task but not change or disable it, while
+// Administrators and SYSTEM keep full control.
 pub const EXECUTOR_TASK_TEMPLATE: &str = include_str!("executor-task.xml");
 
-/// The placeholders [`EXECUTOR_TASK_TEMPLATE`] carries, in the order
-/// [`executor_task_xml`] fills them.
 pub const EXECUTOR_TASK_PLACEHOLDERS: [&str; 4] =
     ["USER_SID", "EXECUTABLE", "CONFIG", "WORKING_DIRECTORY"];
 
-/// `Get-ScheduledTask`'s `State`.
 pub const TASK_STATE_DISABLED: u32 = 1;
 pub const TASK_STATE_READY: u32 = 3;
 pub const TASK_STATE_RUNNING: u32 = 4;
 
-/// `LastTaskResult` values with a meaning of their own.
 pub const SCHED_S_TASK_RUNNING: u32 = 0x0004_1301;
 pub const SCHED_S_TASK_HAS_NOT_RUN: u32 = 0x0004_1303;
 pub const SCHED_S_TASK_TERMINATED: u32 = 0x0004_1306;
-/// A tick that `IgnoreNew` turned away because an instance was already
-/// running: "the operator or administrator has refused the request".
 pub const TICK_IGNORED_WHILE_RUNNING: u32 = 0x8007_10E0;
-/// The password Task Scheduler stores for the principal no longer logs on.
 pub const ERROR_LOGON_FAILURE: u32 = 0x8007_052E;
-/// The action's program is not there: the executor was uninstalled, or not
-/// yet installed, and the registration is waiting for it.
 pub const ACTION_FILE_NOT_FOUND: u32 = 0x8007_0002;
 pub const ACTION_PATH_NOT_FOUND: u32 = 0x8007_0003;
 
-/// The file, beside the executor's configuration, that `service install`
-/// writes and `service uninstall` removes: the executor is installed, so its
-/// supervisor may start it.
 pub const EXECUTOR_INSTALLED_MARKER: &str = "exec.installed";
 
-/// Whether `service install` has installed the executor configured at
-/// `config` since the last uninstall.
 pub fn executor_installed(config: &Path) -> bool {
     config
         .parent()
         .is_some_and(|home| home.join(EXECUTOR_INSTALLED_MARKER).is_file())
 }
 
-/// Whether the executor configured at `config` may be started: it is
-/// installed and its configuration exists. The supervisor's rule, read before
-/// every start.
 pub fn executor_may_start(config: &Path) -> bool {
     config.is_file() && executor_installed(config)
 }
 
-/// The principal lacks the logon right its logon type needs: for S4U, 'Log on
-/// as a batch job'.
 pub const ERROR_LOGON_TYPE_NOT_GRANTED: u32 = 0x8007_0569;
 pub const E_ACCESSDENIED: u32 = 0x8007_0005;
 
-/// The task XML for the executor at `executable` running against `config`,
-/// for the account `user_sid`.
-///
-/// The working directory is the binary's own directory, never the executor
-/// home: Windows refuses to delete a directory any process holds as its
-/// current directory, so a supervisor or daemon sitting in the home would
-/// keep the self-uninstall from removing it. The setup script derives it the
-/// same way, from the same string.
-///
-/// The template's line endings are normalized to LF: Git for Windows checks
-/// the file out with CRLF under `core.autocrlf`, and the generated definition
-/// must be the same bytes whichever checkout it was compiled from.
+// WHY: The working directory is the binary's own directory, never the home: Windows refuses to
+// delete a directory any process holds as its current directory. The template is normalized to LF
+// because Git for Windows checks it out with CRLF under `core.autocrlf`.
 pub fn executor_task_xml(executable: &Path, config: &Path, user_sid: &str) -> String {
     let executable = executable.display().to_string();
     fill_placeholders(
@@ -152,26 +60,17 @@ pub fn executor_task_xml(executable: &Path, config: &Path, user_sid: &str) -> St
     )
 }
 
-/// Everything before the last path separator, either kind, so the answer is
-/// the same for a Windows path whatever host computes it.
 fn directory_of(path: &str) -> &str {
     path.rfind(['\\', '/']).map_or("", |at| &path[..at])
 }
 
-/// The scheduler's account of the task, as the real host reads it through
-/// `Get-ScheduledTask`, `Get-ScheduledTaskInfo` and `Export-ScheduledTask`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScheduledTaskState {
     pub state: u32,
     pub enabled: bool,
     pub last_task_result: u32,
-    /// Changes with every run, which is how a start is told from the result of
-    /// the run before it.
     pub last_run_time: Option<String>,
-    /// The principal's SID, resolved from whatever form the scheduler reports
-    /// it in.
     pub user_sid: Option<String>,
-    /// The registered definition. `None` when it could not be exported.
     pub xml: Option<String>,
 }
 
@@ -210,9 +109,7 @@ struct RawTaskState {
     xml: Option<String>,
 }
 
-/// Read the real host's query output: one compressed JSON object, or `null`
-/// when no such task exists. `LastTaskResult` is an unsigned HRESULT that
-/// PowerShell may render either way.
+// WHY: `LastTaskResult` is an unsigned HRESULT that PowerShell may render either way.
 pub fn parse_scheduled_task_query(json: &str) -> Result<Option<ScheduledTaskState>, String> {
     let raw: Option<RawTaskState> = serde_json::from_str(json.trim())
         .map_err(|error| format!("parse the scheduled task's state: {error}"))?;
@@ -226,12 +123,7 @@ pub fn parse_scheduled_task_query(json: &str) -> Result<Option<ScheduledTaskStat
     }))
 }
 
-/// The scheduler's account as a [`ServiceRuntime`]. The task's process is the
-/// supervisor, not the daemon, so the pid and restart count are the
-/// supervisor's to report; this is what the scheduler alone can say.
 pub fn runtime_of(task: &ScheduledTaskState) -> ServiceRuntime {
-    // Not failures: routine outcomes, and the registration waiting for an
-    // executor that is not installed, which is a stop rather than a fault.
     let benign = [
         0,
         SCHED_S_TASK_RUNNING,
@@ -250,7 +142,6 @@ pub fn runtime_of(task: &ScheduledTaskState) -> ServiceRuntime {
     }
 }
 
-/// A field of the registered task that differs from what this executor needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskMismatch {
     pub field: &'static str,
@@ -277,25 +168,18 @@ impl std::fmt::Display for TaskMismatch {
     }
 }
 
-/// How one field is read from a task definition.
 enum Read {
-    /// An element's text, or the schema default when the element is absent.
     Text {
         path: &'static str,
         default: &'static str,
-        /// A path compared as Windows compares paths.
         fold_case: bool,
     },
-    /// The names of an element's children, in order.
     Children(&'static str),
-    /// Whether the element is present at all.
     Present(&'static str),
 }
 
-/// The fields that carry the task's shape. Not compared: the description, the
-/// security descriptor (the scheduler does not export it; a wrong one shows as
-/// an access refusal when the account operates the task), the trigger's start
-/// boundary, and the task's own enabled flag, which is state rather than shape.
+// WHY: Not compared: the description, the security descriptor (the scheduler does not export it),
+// the trigger's start boundary, and the enabled flag, which is state rather than shape.
 const TASK_FIELDS: &[(&str, Read)] = &[
     ("actions", Read::Children("Actions")),
     (
@@ -449,7 +333,6 @@ const TASK_FIELDS: &[(&str, Read)] = &[
     ),
 ];
 
-/// Every element of a task definition as (path below the root, text).
 struct TaskDocument(Vec<(String, String)>);
 
 impl TaskDocument {
@@ -458,7 +341,6 @@ impl TaskDocument {
         let mut reader = quick_xml::Reader::from_str(xml);
         let mut stack: Vec<String> = Vec::new();
         let mut elements: Vec<(String, String)> = Vec::new();
-        // Index into `elements` of each open element.
         let mut open: Vec<usize> = Vec::new();
         let error = |error: &dyn std::fmt::Display| format!("parse the task definition: {error}");
         loop {
@@ -549,9 +431,6 @@ impl TaskDocument {
     }
 }
 
-/// Compare the task registered on this machine with the one this executor
-/// needs, field by field. `registered_user_sid` is the principal as the host
-/// resolved it, since the scheduler may report the account by name.
 pub fn verify_executor_task(
     expected_xml: &str,
     registered_xml: &str,
@@ -596,9 +475,6 @@ pub fn verify_executor_task(
     Ok(mismatches)
 }
 
-/// The one command that registers the task correctly, with what to do after.
-/// `overrides` are the script's path arguments for an enrollment that does
-/// not use the default paths ([`setup_overrides`]).
 pub fn setup_remedy(account: &str, overrides: &[String]) -> String {
     let mut command = format!(
         "powershell -ExecutionPolicy Bypass -File .\\scripts\\setup-self-hosted-runner-windows.ps1 -ExecutorUser {account}"
@@ -613,11 +489,6 @@ pub fn setup_remedy(account: &str, overrides: &[String]) -> String {
     )
 }
 
-/// The setup script's path arguments this executor needs: none when it lives
-/// where the runner installs by default under the account's profile, and
-/// `-ExecutorBinary`/`-ExecutorConfig` for whichever it overrides, so the
-/// remedy registers the task this executor verifies against. With no profile
-/// to compare against, both are named.
 pub fn setup_overrides(task: &ExecutorTask<'_>, profile: Option<&str>) -> Vec<String> {
     let differs = |actual: &Path, default: Option<String>| {
         default.is_none_or(|default| !actual.display().to_string().eq_ignore_ascii_case(&default))
@@ -643,7 +514,6 @@ pub fn setup_overrides(task: &ExecutorTask<'_>, profile: Option<&str>) -> Vec<St
     overrides
 }
 
-/// A Task Scheduler operation the host refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRefusal {
     pub hresult: Option<u32>,
@@ -664,36 +534,24 @@ impl TaskRefusal {
     }
 }
 
-/// Where the executor's task and the processes it runs are kept. The real
-/// host is Windows's Task Scheduler and process table; tests fake it.
 pub trait TaskHost {
-    /// This account, as the remedies name it.
     fn account(&self) -> String;
-    /// This account's profile directory, which the runner's default paths
-    /// live under.
     fn profile(&self) -> Option<String>;
-    /// This account's SID.
     fn user_sid(&self) -> Result<String, String>;
     fn query(&self, name: &str) -> Result<Option<ScheduledTaskState>, String>;
     fn run(&self, name: &str) -> Result<(), TaskRefusal>;
     fn end(&self, name: &str) -> Result<(), TaskRefusal>;
-    /// The command line of the Run value the executor registered before it
-    /// was a scheduled task, if this account still has one.
     fn retired_run_value(&self) -> Result<Option<String>, String>;
     fn delete_retired_run_value(&self) -> Result<(), String>;
-    /// End the processes that Run value started.
     fn terminate_run_value_processes(
         &self,
         command_line: &str,
     ) -> Result<Vec<TerminatedProcess>, String>;
-    /// End every process running `program` with exactly one of `argument_sets`,
-    /// and what each started.
     fn terminate_instances(
         &self,
         program: &Path,
         argument_sets: &[Vec<String>],
     ) -> Result<Vec<TerminatedProcess>, String>;
-    /// The pids running `program` with one of `argument_sets`.
     fn find_instances(
         &self,
         program: &Path,
@@ -702,7 +560,6 @@ pub trait TaskHost {
     fn sleep(&self, duration: Duration);
 }
 
-/// The executor's task, as one machine's registration names it.
 #[derive(Debug, Clone)]
 pub struct ExecutorTask<'a> {
     pub name: &'a str,
@@ -711,9 +568,6 @@ pub struct ExecutorTask<'a> {
 }
 
 impl ExecutorTask<'_> {
-    /// The command lines of this instance, and only this one: the config path
-    /// is part of every match, so a second executor home on the machine, or an
-    /// operator's copy run against another config, is never taken.
     fn instance_arguments(&self) -> Vec<Vec<String>> {
         let config = self.config.display().to_string();
         ["supervise", "run"]
@@ -731,7 +585,6 @@ impl ExecutorTask<'_> {
     }
 }
 
-/// How long `install` waits for the task to report its instance running.
 #[derive(Debug, Clone, Copy)]
 pub struct StartWait {
     pub poll: Duration,
@@ -747,8 +600,6 @@ impl Default for StartWait {
     }
 }
 
-/// Remove the Run value an older build registered, and end what it started,
-/// so two generations never run against one home.
 fn evict_retired_run_value(host: &dyn TaskHost) -> Result<Vec<TerminatedProcess>, String> {
     let Some(command_line) = host.retired_run_value()? else {
         return Ok(Vec::new());
@@ -757,11 +608,7 @@ fn evict_retired_run_value(host: &dyn TaskHost) -> Result<Vec<TerminatedProcess>
     host.terminate_run_value_processes(&command_line)
 }
 
-/// Confirm the registered task is the one this executor needs, then start its
-/// instance through the scheduler and wait for it to be running. Never spawns
-/// the daemon itself: a process started from an ssh session dies with it.
-///
-/// Returns the processes it ended along the way (a Run-value generation).
+// WHY: Never spawns the daemon itself: a process started from an ssh session dies with it.
 pub fn install(
     task: &ExecutorTask<'_>,
     host: &dyn TaskHost,
@@ -801,7 +648,7 @@ pub fn install(
             "the scheduled task {name} is disabled. To register it again, {remedy}"
         ));
     }
-    // Written before the start, so the supervisor this start launches runs.
+    // WHY: Written before the start, so the supervisor this start launches runs.
     let marker = task
         .installed_marker()
         .ok_or_else(|| format!("the config {} names no home", task.config.display()))?;
@@ -812,8 +659,6 @@ pub fn install(
         )
     })?;
 
-    // An instance already running is a previous generation: ending the task
-    // ends the supervisor, whose job takes the daemon and every cell command.
     if registered.running() {
         host.end(name)
             .map_err(|refusal| refusal.describe(name, "end", &account, &remedy))?;
@@ -882,12 +727,6 @@ pub fn install(
     }
 }
 
-/// Stop the executor on this machine from outside it (the ceremony's
-/// `service uninstall`): withdraw its installed marker, so the minute tick's
-/// supervisor starts nothing; end the task, whose job takes the supervisor,
-/// the daemon and every cell command; remove the retired Run value; end any
-/// stray instance of this executor; and confirm none remains. The task stays
-/// registered (see the module docs).
 pub fn uninstall(
     task: &ExecutorTask<'_>,
     host: &dyn TaskHost,
@@ -947,14 +786,8 @@ pub fn uninstall(
     }
 }
 
-/// The registration's part of the self-uninstall a revoked credential directs,
-/// run inside the daemon the task supervises once the home and binary are
-/// gone. The task is neither ended nor deleted: ending it would end the caller
-/// through the supervisor's job before the daemon finished, and the account
-/// could never register it again. With the configuration gone the supervisor
-/// starts nothing (the daemon exits 0 after this, and the supervisor with it),
-/// and with the binary gone the tick runs nothing. What is left to remove is
-/// a Run value from before the task.
+// WHY: The task is neither ended nor deleted: ending it would end the caller through the
+// supervisor's job, and the account could never register it again.
 pub fn unregister_from_within(_task: &ExecutorTask<'_>, host: &dyn TaskHost) -> Result<(), String> {
     if host.retired_run_value()?.is_some() {
         host.delete_retired_run_value()?;

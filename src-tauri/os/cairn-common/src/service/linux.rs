@@ -1,7 +1,3 @@
-//! systemd user-unit lifecycle (Linux): write the unit under
-//! `~/.config/systemd/user` and enable/disable it in the `--user` manager. No
-//! elevation — a per-user unit so it reads that user's `~/.cairn`.
-
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +6,6 @@ use super::{
     LegacyIdentity, Linger, RegisteredUnit, ServiceSpec,
 };
 
-/// The login name of the user this process runs as.
 pub fn current_user() -> String {
     // SAFETY: getuid has no preconditions and cannot fail. getpwuid returns a
     // pointer into static storage or null; the name is copied out before
@@ -28,12 +23,10 @@ pub fn current_user() -> String {
         .unwrap_or_else(|| uid.to_string())
 }
 
-/// logind's linger, through `loginctl`.
 pub struct SystemLinger;
 
 impl Linger for SystemLinger {
     fn linger_enabled(&self, user: &str) -> Result<bool, String> {
-        // logind's own record of lingering users.
         if Path::new("/var/lib/systemd/linger").join(user).exists() {
             return Ok(true);
         }
@@ -46,8 +39,8 @@ impl Linger for SystemLinger {
                      systemd-logind"
                 )
             })?;
-        // A user with no session and no linger is "not logged in or lingering",
-        // which loginctl reports as a failure; both mean Linger=no.
+        // WHY: A user with no session and no linger is "not logged in or lingering", which loginctl
+        // reports as a failure; both mean Linger=no.
         Ok(result.status.success() && String::from_utf8_lossy(&result.stdout).trim() == "yes")
     }
 
@@ -76,7 +69,7 @@ pub fn install(spec: &ServiceSpec) -> Result<(), String> {
     let dir = unit_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
-    // Stop the old generation before the new unit can open the same data dir.
+    // WHY: Stop the old generation before the new unit can open the same data dir.
     if let Some(legacy) = spec.legacy.as_ref() {
         let _ = evict_legacy(legacy);
     }
@@ -92,10 +85,6 @@ pub fn install(spec: &ServiceSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// Rewrite the installed unit when its template has drifted, and reload the
-/// user manager so the running unit is supervised by the new policy. Acts only
-/// in the process the unit started (its cgroup names the unit). Returns
-/// whether this process rewrote the unit.
 pub fn refresh_if_stale(spec: &ServiceSpec) -> bool {
     let Ok(path) = unit_path(&spec.unit_name) else {
         return false;
@@ -140,8 +129,6 @@ pub fn refresh_if_stale(spec: &ServiceSpec) -> bool {
 }
 
 pub fn uninstall(spec: &ServiceSpec) -> Result<(), String> {
-    // Best-effort disable+stop; ignore errors so a partially-installed unit still
-    // cleans up.
     let _ = run_systemctl(&["disable", "--now", &spec.unit_name]);
     if let Ok(path) = unit_path(&spec.unit_name) {
         if path.exists() {
@@ -152,10 +139,8 @@ pub fn uninstall(spec: &ServiceSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// `systemctl --user stop` the unit and its pre-rename name. A stop job is not a
-/// failure, so `Restart=` does not fire; the unit stays enabled and starts again
-/// at the next login. A unit that is not loaded makes `stop` fail, which is
-/// nothing to stop, so only a unit still active afterwards is an error.
+// WHY: A stop job is not a failure, so `Restart=` does not fire. A unit that is not loaded makes
+// `stop` fail, which is nothing to stop, so only a unit still active afterwards is an error.
 pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
     let legacy = spec
         .legacy
@@ -178,9 +163,6 @@ pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
     )
 }
 
-/// Bounce the systemd user unit in place with `systemctl --user restart` — no
-/// unit-file rewrite. Falls back to [`install`] when the unit is not known to
-/// systemd (never installed, or written but not `daemon-reload`ed).
 pub fn restart(spec: &ServiceSpec) -> Result<(), String> {
     match run_systemctl(&["restart", &spec.unit_name]) {
         Ok(()) => Ok(()),
@@ -249,8 +231,6 @@ pub fn recent_log(spec: &ServiceSpec, lines: usize) -> Option<String> {
     ))
 }
 
-/// The user unit registered under `identity`'s unit name: its file, and the
-/// user manager's account of its main process.
 pub fn describe_unit(identity: &LegacyIdentity) -> Result<Option<RegisteredUnit>, String> {
     let Some(unit) = identity.unit_name.as_deref() else {
         return Ok(None);
@@ -295,14 +275,12 @@ pub fn describe_unit(identity: &LegacyIdentity) -> Result<Option<RegisteredUnit>
     }))
 }
 
-/// `disable --now` stops the unit, and with it every process in its cgroup,
-/// then the file is removed so the user manager forgets it.
 pub fn evict_legacy(identity: &LegacyIdentity) -> Result<(), String> {
     let Some(unit) = identity.unit_name.as_deref() else {
         return Ok(());
     };
-    // A unit that is not loaded makes `disable` fail; that is nothing to stop.
-    // A unit still active afterwards is a real failure, whatever disable said.
+    // WHY: A unit that is not loaded makes `disable` fail; that is nothing to stop. A unit still
+    // active afterwards is a real failure, whatever disable said.
     let disabled = run_systemctl(&["disable", "--now", unit]);
     let still_active = crate::spawn::command("systemctl")
         .args(["--user", "is-active", "--quiet", unit])

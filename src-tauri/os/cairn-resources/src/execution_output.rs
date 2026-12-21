@@ -1,16 +1,5 @@
-//! `…/output` reads: the retained output of a terminal or of one process item
-//! in a run batch, as the rolling execution-output store keeps it.
-//!
-//! One typed view serves both projections. The Markdown read's body is the
-//! captured text and nothing else, so the universal `offset`/`limit`/`grep`
-//! grammar pages and searches output alone; state, exit and capture health
-//! ride above it as segment notes. `format=json` returns one flat object for
-//! programs, and `tail=true` adds a bounded tail of text to it, or
-//! `from`/`max` the text of one logical byte range, which is how a live viewer
-//! appends what arrived since its last read and pages back through the rest.
-//!
-//! Offsets are logical byte offsets into the stream the process wrote:
-//! compaction drops leading bytes but never renumbers the bytes it keeps.
+// WHY: Offsets are logical byte offsets into the stream the process wrote: compaction drops leading
+// bytes but never renumbers the bytes it keeps.
 
 use cairn_common::query::QueryParam;
 use cairn_common::read::{Affordance, BodyFormat};
@@ -20,45 +9,31 @@ use cairn_core::internal::resource_support::values::RenderedResource;
 use cairn_uri::OutputOwner;
 use serde::{Deserialize, Serialize};
 
-/// The most text a `tail=true` read carries, in bytes and in lines.
 pub(crate) const TAIL_BYTES: usize = 64 * 1024;
 pub(crate) const TAIL_LINES: usize = 400;
-/// The most bytes one `from` range read carries, and its default size.
 pub(crate) const RANGE_MAX_BYTES: usize = 1024 * 1024;
 
-/// What one read asked for, once its query parameters are validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OutputRequest {
     pub json: bool,
     pub tail: bool,
-    /// `from` and `max`: a byte range rather than the tail.
     pub range: Option<ByteRange>,
     pub series: bool,
 }
 
-/// A logical byte range: offsets `from..from + max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ByteRange {
     pub from: u64,
     pub max: usize,
 }
 
-/// Where a capture stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OutputState {
-    /// Registered before execution; the process has written nothing yet.
     Pending,
     Live,
     Settled,
-    /// The bytes are gone; metadata remains. `at_secs` is the recorded
-    /// eviction, absent when the file went missing without one.
-    Evicted {
-        at_secs: Option<i64>,
-    },
-    /// The capture lives on a root that is not mounted or not verified now.
-    VolumeUnavailable {
-        root: String,
-    },
+    Evicted { at_secs: Option<i64> },
+    VolumeUnavailable { root: String },
 }
 
 impl OutputState {
@@ -72,29 +47,21 @@ impl OutputState {
         }
     }
 
-    /// Whether the store can hand back bytes in this state.
     fn readable(&self) -> bool {
         matches!(self, Self::Pending | Self::Live | Self::Settled)
     }
 }
 
-/// The store's answer for one owner, as this read projects it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutputView {
     pub state: OutputState,
-    /// Opaque: distinguishes successive captures behind one terminal slug.
     pub generation: String,
-    /// Logical bytes written so far, compacted bytes included.
     pub committed_offset: u64,
-    /// Leading bytes compaction removed.
     pub dropped_bytes: u64,
-    /// Logical offset of `bytes[0]`.
     pub start_offset: u64,
     pub bytes: Vec<u8>,
     pub exit_code: Option<i32>,
     pub exit_reason: Option<String>,
-    /// Capture completeness as the store records it, apart from the process
-    /// verdict: a stream that ended early is not a successful empty one.
     pub capture: String,
     pub capture_note: Option<String>,
 }
@@ -107,15 +74,11 @@ impl OutputView {
         }
     }
 
-    /// `capturing` and `complete` are the healthy values; anything else
-    /// (`incomplete`, `unreported`) is worth a line of its own.
     fn capture_healthy(&self) -> bool {
         matches!(self.capture.as_str(), "capturing" | "complete")
     }
 }
 
-/// Validate the query: `format=json`, `tail` (JSON only), and the universal
-/// grep and window keys (text only).
 pub(crate) fn parse_request(
     params: &[QueryParam],
     view_keys: &[&str],
@@ -218,8 +181,6 @@ pub(crate) fn parse_request(
     Ok(request)
 }
 
-/// How many leading bytes are UTF-8 continuation bytes of a character that
-/// began before the slice (at most three).
 fn leading_continuations(bytes: &[u8]) -> usize {
     bytes
         .iter()
@@ -228,7 +189,6 @@ fn leading_continuations(bytes: &[u8]) -> usize {
         .count()
 }
 
-/// How many trailing bytes begin a character the writer has not finished.
 fn incomplete_trailing(bytes: &[u8]) -> usize {
     let scan = bytes.len().min(3);
     for back in 1..=scan {
@@ -247,8 +207,6 @@ fn incomplete_trailing(bytes: &[u8]) -> usize {
     0
 }
 
-/// Text decoded from `bytes` (which begin at logical `start`), with its
-/// logical bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Decoded {
     pub text: String,
@@ -256,9 +214,6 @@ pub(crate) struct Decoded {
     pub end: u64,
 }
 
-/// Decode on whole characters: skip the tail of a character cut at the front,
-/// and on a live capture hold back a character the writer is mid-way through,
-/// which a later read returns whole. Invalid bytes elsewhere decode to U+FFFD.
 pub(crate) fn decode(bytes: &[u8], start: u64, live: bool) -> Decoded {
     let head = leading_continuations(bytes);
     let rest = &bytes[head..];
@@ -271,10 +226,6 @@ pub(crate) fn decode(bytes: &[u8], start: u64, live: bool) -> Decoded {
     }
 }
 
-/// The last `max_bytes`/`max_lines` of `bytes` (logical `start`), beginning at
-/// a whole line whenever the window cut one. A window holding a single line
-/// longer than the byte cap keeps that line's end. Returns the kept slice, its
-/// logical start and whether anything was cut.
 pub(crate) fn tail_window(
     bytes: &[u8],
     start: u64,
@@ -282,7 +233,6 @@ pub(crate) fn tail_window(
     max_lines: usize,
 ) -> (&[u8], u64, bool) {
     let mut cut = bytes.len().saturating_sub(max_bytes);
-    // The final newline closes the last line rather than opening another.
     let body_end = match bytes.last() {
         Some(b'\n') => bytes.len() - 1,
         _ => bytes.len(),
@@ -344,20 +294,13 @@ fn rfc3339(secs: i64) -> String {
         .unwrap_or_else(|| secs.to_string())
 }
 
-/// Which text a JSON read carries beside its state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JsonText {
     None,
-    /// The bounded tail; `truncated` says earlier bytes were left out.
     Tail,
-    /// The bytes the view holds, read for a `from`/`max` range; `truncated`
-    /// says more bytes follow the range.
     Range,
 }
 
-/// The flat JSON object. Its text fields appear only with `tail` or `from` and
-/// only in a state that has bytes to show; an evicted or unmounted capture
-/// carries its state and no text, never an empty text that reads as silence.
 pub(crate) fn render_json(uri: &str, view: &OutputView, text: JsonText) -> String {
     let live = view.state == OutputState::Live;
     let tail = match text {
@@ -377,8 +320,6 @@ pub(crate) fn render_json(uri: &str, view: &OutputView, text: JsonText) -> Strin
         JsonText::Range => {
             let window_end = view.start_offset + view.bytes.len() as u64;
             let more = window_end < view.committed_offset;
-            // A range cut short of the end holds back a split character just
-            // as a live capture does, so the next range starts on it whole.
             let decoded = decode(&view.bytes, view.start_offset, live || more);
             Some(TailJson {
                 text: decoded.text,
@@ -626,7 +567,6 @@ fn exit_phrase(view: &OutputView) -> String {
     }
 }
 
-/// The lines a text read shows above its body, never inside it.
 pub(crate) fn notes(view: &OutputView, shown_start: u64) -> Vec<String> {
     let committed = view.committed_offset;
     let mut notes = vec![match &view.state {
@@ -660,7 +600,6 @@ pub(crate) fn notes(view: &OutputView, shown_start: u64) -> Vec<String> {
     notes
 }
 
-/// Owner fields this read authorizes against.
 fn owner_project(owner: &OutputOwner) -> &str {
     match owner {
         OutputOwner::ProjectTerminal { project, .. }
@@ -671,8 +610,8 @@ fn owner_project(owner: &OutputOwner) -> &str {
     }
 }
 
-/// A run reads output only inside its own authenticated project, the same
-/// boundary attachments hold; the desktop's own reads route by project key.
+// WHY: A run reads output only inside its own authenticated project, the same boundary attachments
+// hold; the desktop's own reads route by project key.
 async fn authorize(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -697,7 +636,6 @@ async fn load(
     use cairn_core_base::execution_outputs::{read_owner, read_owner_range};
     let snapshot = match asked.range {
         Some(range) => read_owner_range(orch.output_access(), owner, range.from, range.max).await,
-        // One byte past the tail cap shows whether the window opens on a line.
         None => {
             read_owner(
                 orch.output_access(),
@@ -735,8 +673,6 @@ fn view_of(snapshot: cairn_core_base::execution_outputs::OutputSnapshot) -> Outp
     }
 }
 
-/// A text read's body and notes: the whole retained text, which the caller's
-/// view window or grep then projects.
 pub(crate) fn text_projection(view: &OutputView) -> (String, Vec<String>) {
     if !view.state.readable() {
         return (String::new(), notes(view, 0));
@@ -750,8 +686,6 @@ pub(crate) fn text_projection(view: &OutputView) -> (String, Vec<String>) {
     (decoded.text, notes)
 }
 
-/// The output read the resource dispatcher hands an `ExecutionOutput` to.
-/// `grep` searches the body produced here and never the notes.
 pub(crate) async fn produce(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -806,8 +740,6 @@ pub(crate) async fn produce(
         }
         return RenderedResource::line(BodyFormat::Text, body, None, None, None);
     }
-    // A reader of the text wants the screen the bytes drew: escape sequences,
-    // carriage-return redraws and backspaces applied. JSON tails stay raw.
     let (body, notes) = text_projection(&view);
     let body = cairn_mcp::handlers::resources::strip_ansi_sequences(&body);
     match window(body) {

@@ -1,5 +1,3 @@
-//! Engine materialization authority for durable content normalization.
-
 use crate::{callback::types::McpCallbackRequest, orchestrator::Orchestrator};
 use cairn_core_base::durable_content::{
     normalize_json_with, normalize_text_with, DurableImageAuthority, ReadFuture, StoreFuture,
@@ -16,26 +14,14 @@ struct RunAuthority<'a> {
     run_id: String,
     job_id: String,
     project_id: String,
-    /// Where images this run promotes are addressed from — the run's issue when
-    /// it has one, so a promoted image's URI names where it came from.
     scope: attachments::AttachmentScope,
     head: tokio::sync::OnceCell<String>,
 }
 
 impl RunAuthority<'_> {
-    /// The coordinate this run's cells are materialized at, resolved live from
-    /// the store.
-    ///
-    /// Run placement resolves a slot's coordinate exactly this way, so a
-    /// materialization selected here and the run that produced it agree by
-    /// construction rather than by coincidence. The recorded `jobs.base_commit`
-    /// row is the coordinate the branch was cut at and does not track a base
-    /// advance; selecting a residency by it asks for a coordinate the run has
-    /// already moved off, and the read silently finds nothing.
-    ///
-    /// Resolution is deferred to the first candidate because normalization runs
-    /// over every message and the overwhelming majority carry no image path at
-    /// all. One normalization pass resolves one coordinate.
+    // WHY: resolved live, as run placement resolves a slot's coordinate;
+    // `jobs.base_commit` is the branch's cut point and does not follow a base advance,
+    // so selecting a residency by it silently finds nothing.
     async fn head(&self) -> Option<&str> {
         self.head
             .get_or_try_init(|| async {

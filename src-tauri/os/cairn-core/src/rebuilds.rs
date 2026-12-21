@@ -1,8 +1,3 @@
-//! Credential-free journal ingestion for the detached macOS rebuild consumer.
-//!
-//! The path names an input, not its authority: reads use a checked directory
-//! descriptor and no-follow openat, then check the opened inode. Read-only ledger
-//! resources are portable; Linux/Windows do not run this privileged consumer.
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -17,61 +12,40 @@ use serde_json::Value;
 
 use cairn_core_base::storage::LocalDb;
 
-// Slice one's journals are intentionally readable, but only their owner writes.
-// Owner rw[x] is required; group/world may read (and traverse directories),
-// never write. This admits slice one's umask-restricted 0755/0644 files without
-// weakening integrity. Special mode bits are not part of this format.
 const DIRECTORY_MODE: u32 = 0o700;
 const JOURNAL_MODE: u32 = 0o600;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
-/// The private copy of bun every rebuild's actor runs from, staged once at
-/// `<root>/runtime/bun` by [`stage_actor_runtime`]. The path is stable on
-/// purpose: macOS records a permission for a standalone executable (such as
-/// access to a removable build volume) by its path, so a copy at a new path
-/// per rebuild asked the operator again every time, and an unanswered prompt
-/// held the actor in its first open on that volume.
+// WHY: macOS records a standalone executable's permissions (such as removable-volume access) by
+// path, so the actor's bun keeps one stable path; a fresh path per rebuild re-prompted the
+// operator, and an unanswered prompt held the actor in its first open.
 pub(crate) const ACTOR_RUNTIME: &str = "bun";
 const ACTOR_RUNTIME_DIR: &str = "runtime";
-/// How long a live actor may sit in a phase that normally takes seconds, with
-/// no journal event, before the runner names it stalled.
 pub(crate) const STALL_AFTER_SECONDS: i64 = 5 * 60;
-/// Phases that take milliseconds to seconds when nothing is wrong. Anything
-/// longer in one of them is a wait the actor cannot report itself.
 const QUICK_PHASES: &[&str] = &["free-space", "tree-lock", "preflight", "dependencies"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActorState {
-    /// launchd reports the label's process running.
     Running,
-    /// The label is still loaded, and launchd reports a process that ran and
-    /// is gone. A one-shot's definition stays like this until someone boots it
-    /// out, so this is death evidence, never a reason to wait.
+    // WHY: launchd keeps a one-shot's definition loaded after its process ends until it is booted
+    // out, so this state is death evidence, never a reason to wait.
     Exited,
-    /// launchd reports no such label in the domain.
     Absent,
     Unknown,
 }
 
 impl ActorState {
-    /// launchd positively shows that no actor process is alive.
     pub fn actor_gone(self) -> bool {
         matches!(self, Self::Absent | Self::Exited)
     }
 }
 
-/// One `launchctl print` of the actor label: the state, and what the print
-/// says about the definition holding it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActorJob {
     pub state: ActorState,
     pub pid: Option<u32>,
     pub program: Option<String>,
-    /// The definition's argv, as launchd prints it. Every rebuild runs the same
-    /// program, so the per-rebuild script among these names the attempt.
     pub arguments: Vec<String>,
-    /// launchd's own record of how the last process ended, verbatim: its exit
-    /// code, terminating signal or exit reason lines, joined.
     pub last_exit: Option<String>,
 }
 
@@ -181,7 +155,6 @@ fn errno_pointer() -> *mut libc::c_int {
     unsafe { libc::__errno_location() }
 }
 
-/// Enumerate the checked inode, not a second path-based open of its directory.
 fn journal_names(directory: &File) -> Result<Vec<String>, IngestionFault> {
     // SAFETY: dup borrows a valid descriptor; fdopendir takes the duplicate.
     let fd = unsafe { libc::dup(directory.as_raw_fd()) };
@@ -213,8 +186,8 @@ fn journal_names(directory: &File) -> Result<Vec<String>, IngestionFault> {
     let stream = Directory(pointer);
     let mut names = Vec::new();
     loop {
-        // Null means either EOF or I/O failure. Clear thread-local errno so
-        // failed enumeration is refused rather than mistaken for an empty dir.
+        // WHY: readdir returns null for both end-of-directory and failure, so errno is cleared
+        // first and a failed enumeration is refused rather than read as empty.
         // SAFETY: stream and errno remain live on this thread.
         let entry = unsafe {
             *errno_pointer() = 0;
@@ -279,8 +252,6 @@ fn read_journal(directory: &File, name: &str, uid: u32) -> Result<Vec<u8>, Inges
         ));
     }
     let mut bytes = Vec::new();
-    // An append racing this snapshot belongs to the next pass. Never read an
-    // unbounded stream, even when a trusted actor is still writing.
     (&mut file)
         .take(length)
         .read_to_end(&mut bytes)
@@ -304,7 +275,6 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// The phases `scripts/rebuild.ts` journals, in the order it runs them.
 const REBUILD_PHASES: &[&str] = &[
     "free-space",
     "tree-lock",
@@ -324,8 +294,6 @@ const REBUILD_PHASES: &[&str] = &[
     "start-runner",
     "verify-runner",
     "desktop-adoption",
-    // Install mode only: the updater's verified bundle is unpacked, then its
-    // migrations are compared with the ones the update prompt showed.
     "unpack",
     "migrations",
     "voice-handoff",
@@ -333,8 +301,8 @@ const REBUILD_PHASES: &[&str] = &[
     "rollback",
 ];
 
-/// Accepted only so journals from earlier rebuilds still ingest and render.
-/// The actor must never journal a retired phase.
+// WHY: retired phases still parse so journals from earlier rebuilds ingest and render; the actor
+// never journals them.
 const RETIRED_REBUILD_PHASES: &[&str] = &["preview-seed"];
 
 fn validate_event(value: &Value, rebuild: &str) -> Result<(), &'static str> {
@@ -389,8 +357,6 @@ fn parse_journal(bytes: &[u8], id: &str) -> (Vec<Entry>, Vec<IngestionFault>) {
     if bytes.is_empty() {
         return (entries, faults);
     }
-    // Only the delimiter after the final record is omitted; blank records and
-    // a torn last record are refused, never silently skipped.
     let records = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     for (index, line) in records.split(|b| *b == b'\n').enumerate() {
         let location = format!("{id}.jsonl line {}", index + 1);
@@ -448,7 +414,6 @@ fn scan(root: &Path, uid: u32) -> Result<Vec<JournalRead>, IngestionFault> {
     Ok(journals)
 }
 
-/// Where every rebuild's actor runs bun from: `<root>/runtime/bun`.
 pub(crate) fn actor_runtime_path(root: &Path) -> PathBuf {
     root.join(ACTOR_RUNTIME_DIR).join(ACTOR_RUNTIME)
 }
@@ -457,8 +422,6 @@ fn describe(fault: IngestionFault) -> String {
     format!("{}: {}", fault.name, fault.detail)
 }
 
-/// Open (creating it 0700 if absent) the directory `name` inside the checked
-/// `parent`, refusing a symlink or anything not a directory the runner owns.
 fn child_directory(parent: &File, name: &str, uid: u32) -> Result<File, String> {
     let c_name = CString::new(name).map_err(|_| format!("{name:?} is not a file name"))?;
     let open = || {
@@ -494,7 +457,6 @@ fn child_directory(parent: &File, name: &str, uid: u32) -> Result<File, String> 
     Ok(directory)
 }
 
-/// Whether `staged` holds exactly the bytes of `bundled`.
 fn same_bytes(staged: &mut File, bundled: &mut File) -> std::io::Result<bool> {
     if staged.metadata()?.len() != bundled.metadata()?.len() {
         return Ok(false);
@@ -503,7 +465,6 @@ fn same_bytes(staged: &mut File, bundled: &mut File) -> std::io::Result<bool> {
     loop {
         let read = staged.read(&mut left)?;
         if read == 0 {
-            // Equal lengths: both ends reached together, unless `bundled` grew.
             return Ok(bundled.read(&mut right[..1])? == 0);
         }
         bundled.read_exact(&mut right[..read])?;
@@ -513,15 +474,8 @@ fn same_bytes(staged: &mut File, bundled: &mut File) -> std::io::Result<bool> {
     }
 }
 
-/// Make `<root>/runtime/bun` hold exactly the bytes of `bundled`, mode 0700,
-/// and return its path. Identical bytes leave the file untouched, so its inode
-/// and mtime, and with them the operator's macOS grants, carry over. Differing
-/// bytes go to a sibling that is renamed over the old file, so an actor still
-/// running keeps the inode it mapped.
-///
-/// Everything is reached through the checked root descriptor with no-follow
-/// opens, and only a regular file is ever replaced: a symlink, directory or
-/// other special file at the runtime path refuses the staging.
+// WHY: identical bytes leave the file, its inode and mtime untouched so the operator's macOS grants
+// carry over; differing bytes are renamed over it so a running actor keeps the inode it mapped.
 pub(crate) fn stage_actor_runtime(root: &Path, bundled: &Path) -> Result<PathBuf, String> {
     let path = actor_runtime_path(root);
     // SAFETY: geteuid has no preconditions.
@@ -634,13 +588,8 @@ pub(crate) fn stage_actor_runtime(root: &Path, bundled: &Path) -> Result<PathBuf
     Ok(path)
 }
 
-/// What the runner observes about a rebuild's progress now. A live actor whose
-/// open phase is one of [`QUICK_PHASES`] and whose journal has been silent for
-/// [`STALL_AFTER_SECONDS`] is stalled; the actor cannot say so itself, since a
-/// blocked synchronous call (macOS holding an open behind a permission prompt)
-/// stops its timers too. A `tree-lock` that has named the build holding the
-/// tree is waiting by design. Unreadable liveness keeps the last observation;
-/// a gone actor or an outcome clears it.
+// WHY: a stalled actor cannot report itself: a blocked synchronous call (macOS holding an open
+// behind a permission prompt) stops its timers too.
 pub(crate) fn observe_stall(
     row: &RebuildRecord,
     actor: ActorState,
@@ -675,8 +624,6 @@ pub(crate) fn observe_stall(
     })
 }
 
-/// One boot/live pass. The injected liveness observation is deliberately
-/// three-valued: an unreadable launchctl never turns silence into death.
 pub async fn ingest_once(db: &LocalDb, root: &Path, actor: ActorState) -> Result<usize, String> {
     ingest_with_observation(db, root, || std::future::ready(actor)).await
 }
@@ -703,15 +650,13 @@ where
             (vec![], Some(error))
         }
     };
-    // An absence observed before the scan could refer to the moment just
-    // before an operator bootstrapped the actor whose journal we then read.
+    // WHY: liveness is observed after the scan: an absence seen before it could predate the
+    // operator bootstrapping the actor whose journal the scan then read.
     let actor = observe().await;
     let mut seen = HashSet::new();
     let mut applied = 0;
     for journal in journals {
         seen.insert(journal.id.clone());
-        // Refused/unreadable bytes cannot establish that a terminal record is
-        // absent. Keep the fault without inventing an actor-death outcome.
         let can_infer_death = journal.faults.is_empty() && actor.actor_gone();
         let report = ledger::ingest(
             db,
@@ -734,7 +679,6 @@ where
                 .map_err(|e| e.to_string())?;
         }
     }
-    // A deleted/unreadable journal must not silently vanish from the ledger.
     let mut offset = 0;
     loop {
         let rows = ledger::list(db, Some(256), offset)
@@ -742,7 +686,6 @@ where
             .map_err(|e| e.to_string())?;
         let count = rows.len();
         for row in rows {
-            // A launch intent not yet staged has no journal by design.
             let unstaged = row.events.is_empty() && row.unlaunched();
             if seen.contains(&row.id) || unstaged {
                 continue;
@@ -769,9 +712,6 @@ fn log_faults(id: &str, faults: &[IngestionFault]) {
     }
 }
 
-/// Only a successful print or the specific service-not-found diagnostic is
-/// evidence. Permission errors, missing domains, failed spawns and timeouts are
-/// UNKNOWN, never an absent actor.
 fn job_state(code: Option<i32>, stdout: &str, stderr: &str) -> ActorJob {
     if code == Some(0) {
         return parse_print(stdout);
@@ -786,11 +726,8 @@ fn job_state(code: Option<i32>, stdout: &str, stderr: &str) -> ActorJob {
     }
 }
 
-/// Reads only the service's own top-level keys: nested blocks (coalitions,
-/// endpoints) carry their own `state` and `active count`. `Exited` needs the
-/// whole picture — not running, nothing active, no pid, and a recorded exit
-/// (a code, a terminating signal or an exit reason) of a process that ran; a job never spawned, or any state launchd may add, is
-/// unknown.
+// WHY: launchctl print nests blocks (coalitions, endpoints) with their own `state` and `active
+// count`, so only the service's top-level keys are read.
 fn parse_print(stdout: &str) -> ActorJob {
     let mut depth = 0usize;
     let mut fields = std::collections::HashMap::new();
@@ -818,8 +755,8 @@ fn parse_print(stdout: &str) -> ActorJob {
     }
     let number = |key: &str| fields.get(key).and_then(|value| value.parse::<u32>().ok());
     let pid = number("pid");
-    // A clean exit prints its code. A killed process prints no code: a signal
-    // death prints its terminating signal, a jetsam kill only an exit reason.
+    // WHY: launchd prints a code only for a clean exit; a signal death prints its terminating
+    // signal, and a jetsam kill only an exit reason.
     let exits: Vec<String> = [
         "last exit code",
         "last terminating signal",
@@ -868,9 +805,8 @@ pub(crate) async fn actor_state() -> ActorJob {
     }
 }
 
-/// Await boot reconciliation before jobs can resume, then consume live appends.
-/// Polling avoids watching an unchecked pathname and also detects actor death
-/// without any final filesystem event. Every pass reopens and rechecks inodes.
+// WHY: polling rather than a filesystem watch: a watch would follow an unchecked pathname, and
+// actor death leaves no final filesystem event.
 #[cfg(target_os = "macos")]
 pub async fn start(db: std::sync::Arc<LocalDb>, root: PathBuf) {
     let observe = || async { actor_state().await.state };
@@ -889,7 +825,6 @@ pub async fn start(db: std::sync::Arc<LocalDb>, root: PathBuf) {
     });
 }
 
-// Requests drive only the macOS desktop rebuild; other runners never register it.
 #[cfg(target_os = "macos")]
 pub(crate) mod consumer;
 

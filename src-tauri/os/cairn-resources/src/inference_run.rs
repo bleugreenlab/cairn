@@ -1,7 +1,3 @@
-//! `cairn://inference/runs` and one run: the operator's runs of a model on a
-//! pool, each with its stage read from the rows it links. Markdown, or the
-//! same views as data with `?format=json`.
-
 use std::fmt::Write as _;
 
 use cairn_common::query::QueryParam;
@@ -32,7 +28,6 @@ fn data<T: serde::Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string_pretty(value).map_err(|error| error.to_string())
 }
 
-/// A stage in a few words.
 pub(crate) fn stage_said(stage: &RunStage) -> String {
     match stage {
         RunStage::Choosing => "choosing".into(),
@@ -107,7 +102,6 @@ fn section(out: &mut String, view: &RunView) {
     out.push('\n');
 }
 
-/// `cairn://inference/runs`.
 pub(crate) async fn render_runs(
     orch: &Orchestrator,
     params: &[QueryParam],
@@ -139,7 +133,6 @@ pub(crate) async fn render_runs(
     Ok(out)
 }
 
-/// `cairn://inference/runs/<id>`.
 pub(crate) async fn render_run(
     orch: &Orchestrator,
     id: i64,

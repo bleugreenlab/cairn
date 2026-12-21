@@ -1,4 +1,3 @@
-//! One absolute budget shared across async bounds and synchronous provider guards.
 use std::{
     future::Future,
     sync::{
@@ -29,7 +28,6 @@ struct InjectedExpiry {
     fired: AtomicBool,
     notify: tokio::sync::Notify,
 }
-/// Fires every bound derived from one injected deadline.
 pub struct DeadlineTrigger(Arc<InjectedExpiry>);
 impl DeadlineTrigger {
     pub fn fire(self) {
@@ -62,8 +60,6 @@ impl Deadline {
             DeadlineTrigger(state),
         )
     }
-    /// Clock bounds cannot extend the budget. Injected bounds fire together and
-    /// retain their provider clamp, without reintroducing a wall-clock expiry.
     pub fn earlier(&self, at: Instant) -> Self {
         Self {
             at: match self.source {
@@ -108,10 +104,9 @@ impl Deadline {
         future: F,
     ) -> impl Future<Output = Result<F::Output, Elapsed>> {
         let deadline = self.clone();
-        // Box before the async frame so large write futures aren't captured twice.
+        // WHY: box before the async frame so large write futures aren't captured twice.
         let mut future = Box::pin(future);
         async move {
-            // Like Tokio's timeout, poll the operation before checking expiry.
             tokio::select! {
                 biased;
                 result = &mut future => Ok(result),

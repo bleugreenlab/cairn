@@ -1,15 +1,3 @@
-//! The surface hosts a test builds its orchestrator with.
-//!
-//! The resource, callback and pull-request surfaces live above the engine, in
-//! cairn-resources, cairn-mcp and cairn-pr. A test binary [`install_surface_ports`]
-//! the real hosts it exercises before any test runs; every slot it leaves
-//! uninstalled is a tripwire that ends the test process the moment any method
-//! is called. A panic would not do: most orchestrator work runs off the test
-//! thread, where tokio turns a panic into a `JoinError` a detached handle
-//! drops, a `std::thread` dies without failing anything, and a `catch_unwind`
-//! supervisor swallows it. Ending the process fails the test from any thread or
-//! task, because nextest runs each test in its own process.
-
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -52,20 +40,13 @@ pub fn tripwires() -> SurfacePorts {
     }
 }
 
-/// The exit status of a test process that reached an uninstalled surface.
 pub(crate) const TRIPWIRE_EXIT_CODE: i32 = 86;
 
-/// Report a reach of an uninstalled `surface` host on stderr and end the process.
-///
-/// The report is written straight to the stderr descriptor, not through
-/// `eprintln!`, whose output libtest captures and would lose when the process
-/// ends. Off the test thread the backtrace is the only pointer back to the
-/// production call site. The process exits rather than aborts so that no core
-/// dump is written per tripped test.
-///
-/// Under nextest this fails exactly the test that reached the surface. Under a
-/// plain `cargo test`, where one process runs many tests, it ends the whole
-/// binary's run, with the report as its last output.
+// WHY: a panic off the test thread is swallowed (a dropped tokio JoinError, a
+// dying std::thread, a catch_unwind supervisor), so a tripwire ends the process,
+// which nextest scopes to one test. The report bypasses `eprintln!`, which libtest
+// captures and loses at exit, and the process exits rather than aborts so no
+// core dump is written per tripped test.
 pub(crate) fn tripped(surface: &str, method: &str) -> ! {
     use std::io::Write;
     let report = format!(
@@ -229,10 +210,6 @@ impl PrPort for PrTripwire {
 
 #[cfg(test)]
 mod tests {
-    //! Each test re-runs itself in a child process, where the scenario runs
-    //! and may end the process; the parent judges the child's outcome. This
-    //! binary installs no host, so every surface is a tripwire, and each test
-    //! reaches a different surface by a different escape route.
 
     use std::panic::AssertUnwindSafe;
     use std::process::Output;
@@ -289,7 +266,6 @@ mod tests {
             let task = cairn_common::task::spawn(async move {
                 orch.resources().references_block(&orch, "x").await
             });
-            // A swallowed JoinError, as a detached or ignored handle leaves it.
             let _ = task.await;
             return;
         }
@@ -302,7 +278,6 @@ mod tests {
         if in_child() {
             let orch = Arc::new(orch_with_db().await.0);
             let thread = std::thread::spawn(move || {
-                // The call itself reaches the surface; its future is never polled.
                 drop(orch.callbacks().stop_terminal_by_session(&orch, "session"));
             });
             let _ = thread.join();
@@ -316,7 +291,6 @@ mod tests {
     async fn a_pull_request_reach_under_catch_unwind_fails_the_test() {
         if in_child() {
             let orch = orch_with_db().await.0;
-            // A supervisor that swallows a panic cannot swallow the reach.
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 drop(orch.pr().observe_external_resolutions(&orch, "p", "branch"));
             }));

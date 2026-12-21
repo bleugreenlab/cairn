@@ -1,28 +1,14 @@
-//! Publishing posts and comments: the one write path every surface calls.
-//!
-//! An agent writes through `cairn://posts`, and the operator through the
-//! desktop's `create_post`. Those entry points differ only in how the author
-//! is authenticated and how the target is named; each hands [`publish_post`]
-//! an already-authenticated author and a [`PostTarget`], and this module
-//! writes the row, announces it, and mints its fact. Nothing else inserts a
-//! post.
-
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 
 use crate::models::{CreatePost, CreatePostComment, Post, PostComment};
 use crate::orchestrator::Orchestrator;
 
-/// Where a post is filed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostTarget {
-    /// The workspace-wide corpus.
     Workspace,
-    /// One project, by its row id.
     Project { project_id: String },
 }
 
-/// A post to publish. `actor_job_id` is the agent job writing it, or `None`
-/// for the operator; the job it names is never woken by its own post.
 pub struct PublishPost {
     pub target: PostTarget,
     pub title: Option<String>,
@@ -32,7 +18,6 @@ pub struct PublishPost {
     pub actor_job_id: Option<String>,
 }
 
-/// A comment to publish, under the same authorship rules as a post.
 pub struct PublishComment {
     pub post_id: i64,
     pub content: String,
@@ -41,12 +26,9 @@ pub struct PublishComment {
     pub actor_job_id: Option<String>,
 }
 
-/// Why a publish did not write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishError {
-    /// The caller asked for something it may not do; nothing was written.
     Refused(String),
-    /// Cairn failed while checking or writing.
     Internal(String),
 }
 
@@ -58,9 +40,6 @@ impl std::fmt::Display for PublishError {
     }
 }
 
-/// What a publish wrote: the row, and the outcome of minting its fact. The row
-/// is the durable content boundary, so a mint failure is reported beside it
-/// and never unwrites it.
 pub struct Published<T> {
     pub record: T,
     pub event: Result<Option<String>, String>,
@@ -79,7 +58,6 @@ fn emit_db_change(orch: &Orchestrator, table: &str) {
     }
 }
 
-/// Write the post, announce it, and mint its fact.
 pub async fn publish_post(
     orch: &Orchestrator,
     input: PublishPost,
@@ -113,7 +91,6 @@ pub async fn publish_post(
     })
 }
 
-/// Write a comment on an existing post, announce it, and mint its fact.
 pub async fn publish_comment(
     orch: &Orchestrator,
     input: PublishComment,
@@ -153,9 +130,6 @@ pub async fn publish_comment(
     })
 }
 
-/// Fill each post's `routing` with how routes delivered it, read by
-/// reference from its `post_created` fact's firings. Nothing in the posts
-/// domain is written; a post no route delivered keeps an empty list.
 pub async fn attach_routing(orch: &Orchestrator, posts: &mut [Post]) {
     let subjects: Vec<String> = posts
         .iter()

@@ -1,5 +1,3 @@
-//! Engine-side composition of the private database archive.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -40,20 +38,6 @@ impl ArchiveAuthority for SignedArchive {
     }
 }
 
-/// Install the private database's archive, the store its archived packs and
-/// segment blobs live in. Call once, after the private database's migrations
-/// and before anything archives or reconstructs.
-///
-/// With `storage.backend` local (the default) that is the file store at the
-/// configured `archive.path` (by default `archive` in the Cairn home). With S3
-/// it is a [`RemoteArchive`] over the bucket, reading through to the file
-/// archive until it is drained, and the returned handle is what the drain
-/// works against. Settings that cannot be used leave the file archive
-/// readable and refuse every write, so archival halts with the reason rather
-/// than writing somewhere the operator did not choose.
-///
-/// The S3 backend signs through an `ArchiveSigner` whose uses are caused by
-/// this installation's orchestrator, its machine principal.
 pub async fn install_private_archive(
     local: &Arc<LocalDb>,
     config_dir: &Path,
@@ -87,8 +71,6 @@ pub async fn install_private_archive(
     .await
 }
 
-/// [`install_private_archive`] with the settings already read and the S3
-/// backend's construction injected.
 pub(crate) async fn install_archive_with<F, Fut>(
     local: &LocalDb,
     config_dir: &Path,
@@ -131,8 +113,6 @@ where
     }
 }
 
-/// `path` with every existing ancestor resolved, so two paths compare by where
-/// they really are even when the tail does not exist yet.
 fn resolved(path: &Path) -> PathBuf {
     if let Ok(real) = path.canonicalize() {
         return real;
@@ -190,10 +170,9 @@ where
     .await
     .map_err(|error| error.to_string())?;
 
-    // The file archive this database used before, read through until the
-    // drain empties it. Opened without ever creating it: a fresh install on
-    // S3 never grows an `archive` directory. An unreadable record counts as
-    // one, so a possibly unmounted archive reads as offline, not as absent.
+    // WHY: never create the legacy archive, so a fresh S3 install grows no `archive`
+    // directory; an unreadable record counts as recorded, so a possibly unmounted
+    // archive reads as offline, not absent.
     let recorded = match progress::load(local, progress::ARCHIVE_ROOT).await {
         Ok(saved) => saved.cursor.is_some_and(|cursor| !cursor.is_empty()),
         Err(error) => {
@@ -222,8 +201,6 @@ where
     )))
 }
 
-/// The file archive at `root`: created only where this database has never
-/// had one, so a missing archive reads as offline instead of as empty.
 async fn install_local_archive(local: &LocalDb, root: &Path) {
     use cairn_core_base::archival::progress;
     if let Some(moved) = remote_objects_stranded(local).await {
@@ -283,8 +260,6 @@ async fn install_local_archive(local: &LocalDb, root: &Path) {
     }
 }
 
-/// How many archived objects the S3 drain has moved to (or found in) the
-/// bucket, when any: under local storage those read as missing.
 async fn remote_objects_stranded(local: &LocalDb) -> Option<i64> {
     match cairn_core_base::archival::remote_migration::status(local).await {
         Ok(Some(status)) if status.moved_any() => {
@@ -298,7 +273,6 @@ async fn remote_objects_stranded(local: &LocalDb) -> Option<i64> {
     }
 }
 
-/// Opens bucket storage before the hosts start archival maintenance.
 pub async fn install_bucket_store(
     local: &Arc<LocalDb>,
     config_dir: &Path,
@@ -309,9 +283,7 @@ pub async fn install_bucket_store(
         .map(Arc::new)
 }
 
-/// Results from startup recovery.
 pub struct StartupRecovery {
-    /// Pending outbox entries that need to be replayed after Orchestrator is built.
     pub outbox_entries: Vec<crate::effects::outbox::OutboxEntry>,
 }
 
@@ -366,7 +338,6 @@ mod tests {
         store.put(&hash, b"to the bucket").await.unwrap();
         assert!(remote.object(&archive.object_key(&hash).unwrap()).is_some());
 
-        // A home that has a file archive reads through it.
         let home = tempfile::tempdir().unwrap();
         let legacy = cairn_core_base::storage::FileContentStore::open(home.path().join("archive"));
         let old = content_hash(b"old");
@@ -423,7 +394,6 @@ mod tests {
             .join(cairn_common::home_retention::BLOB_CACHE_DIR)
             .exists());
 
-        // So does a backend that cannot be built.
         let db = storeless_private_db(tempfile::tempdir().unwrap().path()).await;
         let installed = install_archive_with(&db, home.path(), Ok(s3_settings()), |_| async {
             Err("unknown project".to_string())

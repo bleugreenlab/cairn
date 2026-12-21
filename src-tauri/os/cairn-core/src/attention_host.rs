@@ -1,5 +1,3 @@
-//! Application operations supplied to the durable attention engine.
-
 use crate::models::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_attention::runtime::BoxFuture;
@@ -216,18 +214,11 @@ impl AttentionHost for CoreAttentionHost {
         Box::pin(self.0.resources().resolve_reference(&self.0, uri))
     }
     fn references_block<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Option<String>> {
-        // Text that cites no resource has no block; the surface is not consulted.
         if cairn_common::references::cited_resource_uris(text).is_empty() {
             return Box::pin(async { None });
         }
         Box::pin(self.0.resources().references_block(&self.0, text))
     }
-    /// Record that a terminal child makes a watching thread's turns compactable.
-    ///
-    /// Best-effort by construction: compaction bookkeeping must never be able to
-    /// break attention delivery, so a failure is logged and the push proceeds. The
-    /// cost of a missed mark is one chapter's worth of turns staying verbatim until
-    /// the child is finalized again or the thread compacts on expiry.
     fn mark_thread_chapter<'a>(
         &'a self,
         db: &'a LocalDb,
@@ -251,8 +242,6 @@ impl AttentionHost for CoreAttentionHost {
                 .await
             {
                 Ok(Some(title)) => title,
-                // A chapter with no overview is exactly the bare address the design
-                // rejects, so fall back to the URI's own text rather than an empty line.
                 _ => child_issue_uri.to_string(),
             };
             let mark = crate::threads::compaction::ChildMark {

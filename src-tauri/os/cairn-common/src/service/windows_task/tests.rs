@@ -19,9 +19,6 @@ fn expected() -> String {
     executor_task_xml(&exe(), &config(), SID)
 }
 
-/// What `Export-ScheduledTask` returned for the spike tasks on bgsrv-win: the
-/// principal as a SID, `RunLevel` omitted because LeastPrivilege is the
-/// default, and a `URI` the scheduler adds.
 fn exported() -> String {
     expected()
         .replace("      <RunLevel>LeastPrivilege</RunLevel>\n", "")
@@ -58,8 +55,6 @@ fn the_template_carries_exactly_the_placeholders_the_generator_fills() {
     );
 }
 
-/// The shape the plan and the bgsrv-win spike settled, read back through the
-/// same parser the verifier uses.
 #[test]
 fn the_task_runs_the_supervisor_every_minute_as_the_account_at_normal_priority() {
     let document = TaskDocument::parse(&expected()).unwrap();
@@ -107,7 +102,6 @@ fn paths_are_escaped_into_the_xml_and_read_back_whole() {
         document.text("Actions/Exec/Arguments").unwrap(),
         format!("supervise --config \"{}\"", odd.display())
     );
-    // A value that looks like a placeholder is never substituted again.
     let sneaky = PathBuf::from(r"C:\@USER_SID@\cairn-exec.exe");
     assert!(executor_task_xml(&sneaky, &config(), SID).contains(r"C:\@USER_SID@\"));
 }
@@ -118,13 +112,11 @@ fn the_task_as_the_scheduler_exports_it_matches() {
         verify_executor_task(&expected(), &exported(), Some(SID)).unwrap(),
         []
     );
-    // The principal reported by name, resolved by the host to the same SID.
     let by_name = exported().replace(&format!("<UserId>{SID}</UserId>"), "<UserId>cairn</UserId>");
     assert_eq!(
         verify_executor_task(&expected(), &by_name, Some(SID)).unwrap(),
         []
     );
-    // Paths compare as Windows compares them.
     let shouted = exported().replace(r"C:\Users\cairn", r"c:\USERS\cairn");
     assert_eq!(
         verify_executor_task(&expected(), &shouted, Some(SID)).unwrap(),
@@ -136,8 +128,6 @@ fn fields(mismatches: &[TaskMismatch]) -> Vec<&'static str> {
     mismatches.iter().map(|mismatch| mismatch.field).collect()
 }
 
-/// The hand-made bgsrv-win task, and a task an older script or a person
-/// registered: each difference is named with both values.
 #[test]
 fn every_field_that_carries_the_shape_is_named_when_it_differs() {
     let check =
@@ -196,7 +186,6 @@ fn the_scheduler_query_reads_state_result_and_definition() {
     assert!(running.running());
     assert_eq!(running.last_task_result, SCHED_S_TASK_RUNNING);
     assert_eq!(running.user_sid.as_deref(), Some(SID));
-    // An HRESULT PowerShell rendered signed.
     let refused = parse_scheduled_task_query(
         r#"{"state":3,"enabled":true,"lastTaskResult":-2147023511,"lastRunTime":null,"userSid":null,"xml":""}"#,
     )
@@ -205,7 +194,6 @@ fn the_scheduler_query_reads_state_result_and_definition() {
     assert_eq!(refused.last_task_result, ERROR_LOGON_TYPE_NOT_GRANTED);
     assert_eq!(refused.xml, None);
     assert_eq!(refused.last_run_time, None);
-    // Unsigned, as Windows PowerShell 5.1 renders a UInt32.
     let unsigned =
         parse_scheduled_task_query(r#"{"state":1,"enabled":false,"lastTaskResult":2147943785}"#)
             .unwrap()
@@ -231,10 +219,8 @@ fn the_runtime_names_a_failure_and_nothing_routine() {
     );
 }
 
-/// A scripted host that records every call.
 struct FakeHost {
     calls: RefCell<Vec<String>>,
-    /// Successive answers to `query`; the last repeats.
     states: RefCell<VecDeque<Option<ScheduledTaskState>>>,
     run: Result<(), TaskRefusal>,
     end: Result<(), TaskRefusal>,
@@ -337,8 +323,6 @@ impl TaskHost for FakeHost {
     fn sleep(&self, _duration: Duration) {}
 }
 
-/// A real executor home with its configuration, for the lifecycle: install
-/// and uninstall read and write the installed marker beside the config.
 struct Home {
     _dir: tempfile::TempDir,
     exe: PathBuf,
@@ -513,8 +497,6 @@ fn install_names_a_task_this_account_may_not_operate() {
     install(&home.task(), &host, quick()).unwrap_err();
 }
 
-/// The race the marker closes: the setup script registers the task before the
-/// ceremony runs, so a configuration alone must not start the executor.
 #[test]
 fn the_supervisor_starts_only_an_executor_service_install_installed() {
     let home = Home::new();
@@ -578,8 +560,6 @@ fn uninstall_never_ends_another_accounts_task() {
 
 #[test]
 fn uninstall_of_a_stopped_task_ends_nothing_and_never_creates_a_home() {
-    // A home known not to exist: the runner's default path is a real
-    // executor's home on a Windows machine that runs this test as that account.
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join(".cairn-exec");
     let (exe, config) = (
@@ -617,8 +597,6 @@ fn the_self_uninstall_neither_ends_nor_removes_the_task() {
     assert_eq!(host.calls(), ["delete run value"]);
 }
 
-/// An enrollment that overrides the binary or home gets a remedy that
-/// registers the task it verifies against, instead of the defaults again.
 #[test]
 fn the_remedy_names_the_paths_an_enrollment_overrides() {
     let (exe, config) = (exe(), config());
@@ -652,9 +630,8 @@ fn the_remedy_names_the_paths_an_enrollment_overrides() {
     );
 }
 
-/// Measured on bgsrv-win: a registration whose program is gone records
-/// 0x80070002 on every tick and runs nothing. That is the stopped state, not
-/// a failure.
+// WHY: Measured on bgsrv-win: a registration whose program is gone records 0x80070002 on every tick
+// and runs nothing, which is the stopped state.
 #[test]
 fn a_registration_waiting_for_its_executor_is_not_a_failure() {
     let waiting = ScheduledTaskState {

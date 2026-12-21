@@ -1,20 +1,6 @@
-//! Resolve and introspect running `dev:instance`s for the `cairn://dev`
-//! collection (`cairn://dev/db` and `cairn://dev/pid`).
-//!
-//! `bun run dev:instance` is an attached client of a runner-resolved,
-//! executor-materialized immutable branch head. A branch-keyed instance keeps its
-//! persistent home at `~/.cairn-dev-<key>` (key = slugified branch), database at
-//! `<home>/cairn.db`, and — since the runner-daemon cutover — a `cairn-runner`
-//! that owns that database and hosts the `/api/mcp` callback route on the runner
-//! transport port `3849 + slot`, where the slot is persisted per branch in
-//! `~/.cairn-dev-instances.json`. (Before the cutover this route lived on the
-//! separate MCP callback port `3860 + slot`; the runner unified the two, so the
-//! reachable port is now the runner port.) That running runner holds a process
-//! lock on its own database file, so this module never opens the file directly:
-//! it asks the instance's own runner to run the read-only `cairn://db` projection
-//! over `/api/mcp` and relays the rows. The instance therefore re-validates the
-//! read-only statement policy on its side, and a not-running instance surfaces as
-//! an actionable error rather than a stale file read. See docs/dev-instances.md.
+// WHY: The instance's running runner holds a process lock on its own database, so this module never
+// opens the file: it asks that runner to run the read-only `cairn://db` projection over `/api/mcp`,
+// which re-validates the statement policy on its side.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -27,42 +13,31 @@ use cairn_common::paths;
 use cairn_common::protocol::{CallbackRequest, CallbackResponse};
 use cairn_common::read::ReadBatchEnvelope;
 
-/// Ceiling on a dev instance's callback response. A running instance answers a
-/// local read well under this; the cap just turns a hung/half-open port into a
-/// prompt error instead of blocking the shared callback runtime.
 const DEV_DB_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long to wait for a TCP connect when probing an instance's liveness.
 const DEV_DB_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// A registered `dev:instance`, resolved to everything needed to query it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DevInstance {
-    /// Slug key; the instance home is `~/.cairn-dev-<key>`.
     pub key: String,
-    /// Original branch name from the registry.
     pub branch: String,
-    /// Instance home directory (holds the `mcp_auth_secret`).
     pub home: PathBuf,
-    /// Runner transport port (`3849 + slot`); the instance's `cairn-runner`
-    /// hosts the `/api/mcp` callback route on this port.
     pub runner_port: u16,
 }
 
-/// Why a selector could not be resolved to a single instance.
 #[derive(Debug)]
 pub(crate) enum ResolveError {
-    /// No instances are registered at all.
     NoInstances,
-    /// A selector matched no registered instance.
     NotFound {
         selector: String,
         available: Vec<String>,
     },
-    /// No selector, several registered, and none are running.
-    NoneRunning { available: Vec<String> },
-    /// No selector, several registered, and more than one is running.
-    AmbiguousRunning { running: Vec<String> },
+    NoneRunning {
+        available: Vec<String>,
+    },
+    AmbiguousRunning {
+        running: Vec<String>,
+    },
 }
 
 impl ResolveError {
@@ -82,8 +57,6 @@ impl ResolveError {
     }
 }
 
-/// Load the branch->slot registry written by the launcher. A missing or
-/// malformed registry yields an empty map (treated as "no instances").
 fn load_registry() -> BTreeMap<String, u32> {
     let Some(path) = paths::dev_instance_registry_path() else {
         return BTreeMap::new();
@@ -94,10 +67,6 @@ fn load_registry() -> BTreeMap<String, u32> {
     serde_json::from_str::<BTreeMap<String, u32>>(&text).unwrap_or_default()
 }
 
-/// Build the instance list from a home root and a branch->slot registry. Pure so
-/// resolution is testable without touching the real home directory. An entry
-/// whose branch slugifies to nothing or whose slot overflows the port space is
-/// skipped; duplicate slug keys collapse to the first by sorted branch.
 fn instances_from(home_root: &Path, registry: &BTreeMap<String, u32>) -> Vec<DevInstance> {
     let mut instances: Vec<DevInstance> = registry
         .iter()
@@ -119,10 +88,6 @@ fn instances_from(home_root: &Path, registry: &BTreeMap<String, u32>) -> Vec<Dev
     instances
 }
 
-/// Every registered dev instance whose home directory still exists, sorted by
-/// slug key. The home-exists filter drops dead registry entries (a branch whose
-/// `~/.cairn-dev-<key>` was deleted) so they never appear in listings or count
-/// toward ambiguity.
 fn discover_instances() -> Vec<DevInstance> {
     let Some(home_root) = paths::os_home_dir() else {
         return Vec::new();
@@ -137,7 +102,6 @@ fn keys(instances: &[DevInstance]) -> Vec<String> {
     instances.iter().map(|i| i.key.clone()).collect()
 }
 
-/// Pick an instance by selector (branch name or slug key).
 fn select_by_key(instances: Vec<DevInstance>, selector: &str) -> Result<DevInstance, ResolveError> {
     let slug = paths::dev_instance_slug(selector);
     instances
@@ -150,9 +114,6 @@ fn select_by_key(instances: Vec<DevInstance>, selector: &str) -> Result<DevInsta
         })
 }
 
-/// Pick the instance to query when no selector is given. With one registered
-/// instance, use it (the query reports if it is down); with several, use the
-/// single running one (`running_keys`), else report an actionable ambiguity.
 fn select_default(
     instances: Vec<DevInstance>,
     running_keys: &[String],
@@ -179,8 +140,6 @@ fn select_default(
     }
 }
 
-/// Resolve a selector (branch or slug key, or `None`) to one instance, probing
-/// liveness only when needed to disambiguate several registered instances.
 pub(crate) async fn resolve_instance(selector: Option<&str>) -> Result<DevInstance, ResolveError> {
     let instances = discover_instances();
     match selector {
@@ -195,9 +154,6 @@ pub(crate) async fn resolve_instance(selector: Option<&str>) -> Result<DevInstan
     }
 }
 
-/// Probe every instance concurrently; return the slug keys that are running.
-/// The registry accumulates an entry per branch ever launched, so a sequential
-/// probe would be slow — these run together under one probe timeout.
 async fn running_keys(instances: &[DevInstance]) -> Vec<String> {
     let probes = instances
         .iter()
@@ -205,8 +161,6 @@ async fn running_keys(instances: &[DevInstance]) -> Vec<String> {
     join_all(probes).await.into_iter().flatten().collect()
 }
 
-/// Best-effort liveness probe: a successful TCP connect to the instance's
-/// callback port means its app process is up.
 async fn is_running(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     matches!(
@@ -215,14 +169,8 @@ async fn is_running(port: u16) -> bool {
     )
 }
 
-/// The inner `cairn://db` URI to run on the instance. `offset`/`limit` are plain
-/// integers; `sql` rides raw (verbatim, not percent-encoded) and last, because
-/// the receiving `cairn://db` parser takes the `sql` value literally (`sql` is a
-/// `RAW_VALUE_KEYS` member) — encoding it here would double-escape a `%`. A
-/// literal `&`/`=`/space inside SQL stays inside the value: a query-value `&`
-/// only separates when a known key follows it, and `=`/space are literal.
-/// The instance's own `cairn://db` read. With no `limit` the relay asks for
-/// none, and the instance (read from code, not by a model) returns every row.
+// WHY: `sql` rides raw and last because the receiving `cairn://db` parser takes it literally
+// (`RAW_VALUE_KEYS`); encoding it here would double-escape a `%`.
 fn build_db_uri(sql: &str, offset: usize, limit: Option<usize>) -> String {
     match limit {
         Some(limit) => format!("cairn://db?offset={offset}&limit={limit}&sql={sql}"),
@@ -230,15 +178,11 @@ fn build_db_uri(sql: &str, offset: usize, limit: Option<usize>) -> String {
     }
 }
 
-/// Pull the row body out of a single-target `read_batch` envelope for
-/// `cairn://db`. The composed text is `=== <uri> [..] ===\n<rows>\n\n<affordance>`;
-/// SQL rows are escaped to single lines, so the first blank line marks the start
-/// of the appended affordance. Everything between the frame header and that blank
-/// line is the rows body (or the producer's single-line error message).
+// WHY: SQL rows are escaped to single lines, so the first blank line after the frame header marks
+// the start of the appended affordance.
 fn extract_db_body(text: &str) -> String {
     let after_header = match text.split_once('\n') {
         Some((first, rest)) if first.starts_with("=== ") && first.ends_with(" ===") => rest,
-        // Single-line body (bare header / short error) or no frame: keep as-is.
         _ => text,
     };
     after_header
@@ -249,8 +193,6 @@ fn extract_db_body(text: &str) -> String {
         .to_string()
 }
 
-/// Run a read-only SQL projection against a running dev instance by relaying it
-/// to that instance's own `cairn://db` over its MCP callback server.
 pub(crate) async fn query_db(
     instance: &DevInstance,
     sql: &str,
@@ -323,13 +265,6 @@ pub(crate) async fn query_db(
     Ok(extract_db_body(&envelope.text))
 }
 
-/// Ask a running dev instance for its window's OS process id over its MCP
-/// callback server. The instance answers the `process_info` tool with the pid
-/// its desktop app registered over `/ws` (the window's `std::process::id()`). A
-/// windowless runner is reported as unavailable rather than returning the
-/// daemon's unrelated pid — no `lsof`, and the callback proves liveness in the
-/// same round trip the db relay uses.
-/// Errors are short fragments composed into a `pid_line`.
 async fn query_pid(instance: &DevInstance) -> Result<u32, String> {
     let token = cairn_common::auth::load_mcp_token_from(&instance.home).ok_or_else(|| {
         format!(
@@ -382,7 +317,6 @@ async fn query_pid(instance: &DevInstance) -> Result<u32, String> {
     parse_pid_body(&callback.result)
 }
 
-/// Parse the `process_info` callback result — a bare process id — into a pid.
 fn parse_pid_body(result: &str) -> Result<u32, String> {
     if result.trim() == cairn_mcp::dispatch::NO_ATTACHED_UI_PID {
         return Err("no desktop UI is attached; launch or reconnect the dev GUI".to_string());
@@ -393,10 +327,6 @@ fn parse_pid_body(result: &str) -> Result<u32, String> {
         .map_err(|_| format!("returned an unexpected process id: {result:?}"))
 }
 
-/// Discovered instances partitioned into the running ones and a count of the
-/// registered-but-stopped remainder, probing liveness once. Only running
-/// instances can answer a query, and the registry accumulates every branch ever
-/// launched, so stopped instances collapse to a single count.
 async fn partition_live() -> (Vec<DevInstance>, usize) {
     let instances = discover_instances();
     if instances.is_empty() {
@@ -412,7 +342,6 @@ async fn partition_live() -> (Vec<DevInstance>, usize) {
     (live, stopped)
 }
 
-/// One `- key branch=… port=…` line for a running instance.
 fn instance_line(inst: &DevInstance) -> String {
     format!(
         "- {} branch={} port={}",
@@ -420,8 +349,6 @@ fn instance_line(inst: &DevInstance) -> String {
     )
 }
 
-/// Render the `cairn://dev` collection entrypoint: the running instances plus
-/// the available process-introspection sub-tools.
 pub(crate) async fn render_collection() -> String {
     let (live, stopped) = partition_live().await;
     let mut lines = Vec::new();
@@ -456,8 +383,6 @@ pub(crate) async fn render_collection() -> String {
     lines.join("\n")
 }
 
-/// Render the discovery listing for `read cairn://dev/db` (no `?sql`). Only
-/// *running* instances are listed; stopped ones are summarized as a count.
 pub(crate) async fn render_listing() -> String {
     let (live, stopped) = partition_live().await;
     if live.is_empty() && stopped == 0 {
@@ -488,10 +413,6 @@ pub(crate) async fn render_listing() -> String {
     lines.join("\n")
 }
 
-/// Render `cairn://dev/pid`. With a selector, report that one instance's pid;
-/// without, report the pid of every running instance. Each pid is the instance
-/// reporting its own `std::process::id()` over its callback server. No
-/// registered or running instance is an empty listing, said in words.
 pub(crate) async fn render_pids(selector: Option<&str>) -> Result<String, String> {
     let instances = discover_instances();
     if instances.is_empty() {
@@ -524,8 +445,6 @@ pub(crate) async fn render_pids(selector: Option<&str>) -> Result<String, String
         .join("\n"))
 }
 
-/// A single `cairn://dev/pid` line for one instance: its reported pid, or an
-/// inline reason it could not be reached.
 async fn pid_line(inst: &DevInstance) -> String {
     match query_pid(inst).await {
         Ok(pid) => format!(
@@ -575,40 +494,32 @@ mod tests {
     fn select_by_key_accepts_branch_or_slug() {
         let reg = registry(&[("feature/Foo Bar", 1)]);
         let instances = instances_from(Path::new("/h"), &reg);
-        // By original branch...
         assert!(select_by_key(instances.clone(), "feature/Foo Bar").is_ok());
-        // ...and by the already-slugified key.
         assert!(select_by_key(instances.clone(), "feature-foo-bar").is_ok());
-        // A miss reports what is available.
         let err = select_by_key(instances, "nope").unwrap_err();
         assert!(matches!(err, ResolveError::NotFound { .. }));
     }
 
     #[test]
     fn select_default_rules() {
-        // None registered.
         assert!(matches!(
             select_default(vec![], &[]).unwrap_err(),
             ResolveError::NoInstances
         ));
 
         let many = instances_from(Path::new("/h"), &registry(&[("a", 1), ("b", 2)]));
-        // Exactly one registered -> used without probing.
         let one = instances_from(Path::new("/h"), &registry(&[("solo", 1)]));
         assert_eq!(select_default(one, &[]).unwrap().key, "solo");
-        // Several registered, one running -> that one.
         assert_eq!(
             select_default(many.clone(), &["b".to_string()])
                 .unwrap()
                 .key,
             "b"
         );
-        // Several registered, none running -> NoneRunning.
         assert!(matches!(
             select_default(many.clone(), &[]).unwrap_err(),
             ResolveError::NoneRunning { .. }
         ));
-        // Several running -> AmbiguousRunning.
         assert!(matches!(
             select_default(many, &["a".to_string(), "b".to_string()]).unwrap_err(),
             ResolveError::AmbiguousRunning { .. }
@@ -617,9 +528,6 @@ mod tests {
 
     #[test]
     fn build_db_uri_keeps_sql_raw_and_round_trips() {
-        // SQL rides verbatim: a `%` LIKE wildcard and a `&` both survive, and the
-        // receiving parser recovers the exact original sql. `& b` is not before a
-        // known key so it stays inside the value; `&limit=`/`&offset=` do split.
         let sql = "SELECT * FROM issues WHERE title LIKE '%bug%' AND a & b";
         let uri = build_db_uri(sql, 5, Some(10));
         let split = cairn_common::query::split_target_query(&uri).unwrap();
@@ -641,8 +549,6 @@ mod tests {
 
     #[test]
     fn parse_pid_body_reads_a_bare_pid() {
-        // The `process_info` callback result is a bare process id, optionally
-        // with surrounding whitespace.
         assert_eq!(parse_pid_body("12345").unwrap(), 12345);
         assert_eq!(parse_pid_body("  678\n").unwrap(), 678);
     }
@@ -650,8 +556,6 @@ mod tests {
     #[test]
     fn parse_pid_body_rejects_non_numeric() {
         assert!(parse_pid_body("").is_err());
-        // A framed/error body (not a bare pid) is rejected rather than silently
-        // yielding a bogus pid.
         assert!(parse_pid_body("Unknown tool: process_info").is_err());
     }
 }

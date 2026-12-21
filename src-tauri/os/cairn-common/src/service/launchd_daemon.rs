@@ -1,45 +1,6 @@
-//! The resident executor's macOS registration for an account with no login
-//! session: a system-domain LaunchDaemon, `computer.cairn.exec.<account>`, that
-//! launchd runs as that account while the executor is installed.
-//!
-//! A LaunchAgent lives in the account's GUI domain (`gui/<uid>`), which exists
-//! only while the account has a login session. A dedicated publisher account
-//! that never logs in has none, so `launchctl bootstrap gui/<uid>` refuses with
-//! `125: Domain does not support specified action`. The system domain is always
-//! there, and only root can register a job in it. The division of labour is
-//! therefore the Windows executor task's ([`super::windows_task`]):
-//!
-//! - **An administrator registers the daemon, once per machine.**
-//!   `sudo scripts/setup-self-hosted-runner-macos.sh --executor-daemon-user
-//!   <account>` renders [`EXECUTOR_DAEMON_TEMPLATE`] from the operator's
-//!   checkout, installs it as `root:wheel` 0644 under
-//!   `/Library/LaunchDaemons`, and bootstraps it into `system`. Root never
-//!   installs a plist the installed `cairn-exec` rendered: that binary sits
-//!   where the account, and every agent batch it runs, can write.
-//! - **The account operates it, and never registers or removes it.** Every
-//!   verb here runs as the account and none writes to the system domain.
-//!   `service install` confirms the registration field by field and starts the
-//!   job; `service uninstall`, a stop, and the self-uninstall a revocation
-//!   directs stop it and leave the registration for the setup script to remove.
-//!
-//! What starts and stops the job is the [`EXECUTOR_INSTALLED_MARKER`] beside
-//! the executor's configuration, the file that gates the Windows supervisor
-//! too. The plist's `KeepAlive` is `{PathState: {<marker>: true}}` with no
-//! `RunAtLoad`, so launchd runs the job exactly while the marker exists:
-//! `service install` writes it, a stop or uninstall removes it, and a
-//! self-uninstall removes the home it lives in. A registration made before
-//! enrolment therefore starts nothing until the ceremony installs the
-//! executor, and a revoked executor stays down through reboots without root.
-//! `KeepAlive = true` would respawn a revoked executor forever, and
-//! `SuccessfulExit` implies `RunAtLoad`.
-//!
-//! The program launchd runs is the account's own binary, which the account can
-//! rewrite. That is safe only because `UserName`, `GroupName` and `InitGroups`
-//! make launchd drop to the account before it execs: the program runs with the
-//! rights the account already has, and nothing in the plist runs as root.
-//!
-//! Everything here except the real [`DaemonHost`] is pure and compiled on every
-//! platform, so the sequencing is tested on the lanes that have no macOS.
+// WHY: Deliberately no delete or system-domain write in this module: root registers and removes the
+// daemon, and root never installs a plist the account's `cairn-exec` rendered, because that binary
+// sits where the account and every agent batch it runs can write.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,14 +12,12 @@ use super::{
     account_segment, fill_placeholders, parse_launchctl_print, xml_escape, EXECUTOR_LABEL,
 };
 
-/// The daemon, as the setup script registers it. `@NAME@` placeholders are
-/// filled by [`executor_daemon_plist`] here and by the script's own
-/// substitution there. `ThrottleInterval`, `ExitTimeOut` and `NumberOfFiles`
-/// are literal, so there is one place they are written; the executor's tests
-/// pin them to its supervision constants.
+// WHY: `UserName`, `GroupName` and `InitGroups` make launchd drop to the account before it execs
+// the account-writable binary, so nothing in this plist runs as root. `KeepAlive` is `PathState` on
+// the installed marker with no `RunAtLoad`: `KeepAlive = true` would respawn a revoked executor
+// forever, and `SuccessfulExit` implies `RunAtLoad`.
 pub const EXECUTOR_DAEMON_TEMPLATE: &str = include_str!("executor-daemon.plist");
 
-/// The placeholders [`EXECUTOR_DAEMON_TEMPLATE`] carries.
 pub const EXECUTOR_DAEMON_PLACEHOLDERS: [&str; 10] = [
     "LABEL",
     "USER",
@@ -72,49 +31,38 @@ pub const EXECUTOR_DAEMON_PLACEHOLDERS: [&str; 10] = [
     "ERR_LOG",
 ];
 
-/// Where launchd reads system-domain daemons from.
 pub const LAUNCH_DAEMONS_DIR: &str = "/Library/LaunchDaemons";
 
-/// The script, in a Cairn checkout, that registers and removes the daemon.
 pub const SETUP_SCRIPT: &str = "scripts/setup-self-hosted-runner-macos.sh";
 
 const LOG_PREFIX: &str = "exec";
 
-/// The daemon's label for `account`: one per account, because a host holds at
-/// most one executor per account, and independent of the executor's id, so a
-/// re-enrolment under a new id finds the same registration. Every byte outside
-/// `[A-Za-z0-9._-]` becomes `_`, as the script's `tr` does.
+// WHY: Every byte outside `[A-Za-z0-9._-]` becomes `_`, as the setup script's `tr` does, so both
+// name the same label.
 pub fn daemon_label(account: &str) -> String {
     format!("{EXECUTOR_LABEL}.{}", account_segment(account))
 }
 
-/// The registration file for `label`.
 pub fn daemon_plist_path(label: &str) -> PathBuf {
     Path::new(LAUNCH_DAEMONS_DIR).join(format!("{label}.plist"))
 }
 
-/// Where the daemon's stdout and stderr go: `~/Library/Logs/<label>/`, outside
-/// the Cairn home, so a self-uninstall never deletes a file launchd holds open,
-/// and the root step can create them before the home exists.
+// WHY: Outside the Cairn home, so a self-uninstall never deletes a file launchd holds open, and the
+// root step can create the logs before the home exists.
 pub fn daemon_log_dir(home: &Path, label: &str) -> PathBuf {
     home.join("Library").join("Logs").join(label)
 }
 
-/// The account a daemon runs as, as the password database and `confstr`
-/// describe it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonAccount {
     pub name: String,
-    /// Its primary group's name (`staff` for an ordinary local account).
     pub group: String,
-    /// Its home from the password database, not `$HOME`.
     pub home: PathBuf,
-    /// Its `DARWIN_USER_TEMP_DIR`, verbatim. A daemon inherits no `TMPDIR`, and
-    /// without one every tool falls back to the shared `/tmp`.
+    // WHY: A daemon inherits no `TMPDIR`, and without one every tool falls back to the shared
+    // `/tmp`.
     pub temp_dir: String,
 }
 
-/// The executor's daemon, as one machine's registration names it.
 #[derive(Debug, Clone)]
 pub struct ExecutorDaemon<'a> {
     pub account: &'a DaemonAccount,
@@ -131,12 +79,10 @@ impl ExecutorDaemon<'_> {
         daemon_plist_path(&self.label())
     }
 
-    /// `system/<label>`.
     pub fn target(&self) -> String {
         format!("system/{}", self.label())
     }
 
-    /// The file whose presence keeps the job running.
     pub fn marker(&self) -> PathBuf {
         self.config.with_file_name(EXECUTOR_INSTALLED_MARKER)
     }
@@ -145,15 +91,13 @@ impl ExecutorDaemon<'_> {
         daemon_log_dir(&self.account.home, &self.label())
     }
 
-    /// The log one of the daemon's streams (`out`, `err`) goes to.
     pub fn log_file(&self, stream: &str) -> PathBuf {
         super::service_log_file(&self.log_dir(), LOG_PREFIX, stream)
     }
 }
 
-/// The plist for `daemon`, byte for byte what the setup script installs for
-/// the same account and paths. Line endings are LF whatever the checkout gave
-/// the template.
+// WHY: Line endings are LF whatever the checkout gave the template, so the plist is byte for byte
+// what the setup script installs.
 pub fn executor_daemon_plist(daemon: &ExecutorDaemon<'_>) -> String {
     let path = |path: &Path| xml_escape(&path.display().to_string());
     fill_placeholders(
@@ -173,10 +117,6 @@ pub fn executor_daemon_plist(daemon: &ExecutorDaemon<'_>) -> String {
     )
 }
 
-/// An XML property list as `plutil -convert json` renders it: dictionaries as
-/// objects, `<true/>` and `<false/>` as booleans, integers and reals as
-/// numbers, and strings, dates and data as strings. So a rendered template and
-/// an installed plist, whatever encoding it was saved in, compare as values.
 pub fn plist_to_json(xml: &str) -> Result<Value, String> {
     use quick_xml::events::Event;
 
@@ -221,7 +161,6 @@ pub fn plist_to_json(xml: &str) -> Result<Value, String> {
     let name = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut stack: Vec<Frame> = Vec::new();
-    // The scalar element being read, and its text so far.
     let mut open: Option<(String, String)> = None;
     let mut root: Option<Value> = None;
     loop {
@@ -306,8 +245,6 @@ pub fn plist_to_json(xml: &str) -> Result<Value, String> {
     root.ok_or_else(|| error(&"it holds no value"))
 }
 
-/// A top-level key of the registered plist that differs from what this
-/// executor needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonMismatch {
     pub field: String,
@@ -331,9 +268,6 @@ impl std::fmt::Display for DaemonMismatch {
     }
 }
 
-/// Compare the registered plist with the one this executor needs, both as
-/// [`plist_to_json`] reads them, key by key. A key the template does not carry
-/// is a mismatch too: a `RunAtLoad` or a second `Program` is a different job.
 pub fn verify_executor_daemon(expected: &Value, installed: &Value) -> Vec<DaemonMismatch> {
     fn shown(value: &Value) -> String {
         match value {
@@ -374,10 +308,6 @@ fn shell_quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
-/// The setup script's path arguments this executor needs: none when it lives
-/// where enrolment installs by default under the account's home
-/// (`~/.local/bin/cairn-exec`, `~/.cairn-exec/executor.json`), and
-/// `--executor-binary`/`--executor-config` for whichever it overrides.
 pub fn daemon_setup_overrides(daemon: &ExecutorDaemon<'_>) -> Vec<String> {
     let home = &daemon.account.home;
     let mut overrides = Vec::new();
@@ -393,7 +323,6 @@ pub fn daemon_setup_overrides(daemon: &ExecutorDaemon<'_>) -> Vec<String> {
     overrides
 }
 
-/// The one command that registers the daemon correctly, with what to do after.
 pub fn daemon_setup_remedy(account: &str, overrides: &[String]) -> String {
     let mut command = format!("sudo {SETUP_SCRIPT} --executor-daemon-user {account}");
     for argument in overrides {
@@ -406,25 +335,17 @@ pub fn daemon_setup_remedy(account: &str, overrides: &[String]) -> String {
     )
 }
 
-/// The root command that removes the registration a stop or uninstall leaves.
 pub fn daemon_removal_command(account: &str) -> String {
     format!("sudo {SETUP_SCRIPT} --remove-executor-daemon-user {account}")
 }
 
-/// How the executor's macOS autostart is registered on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Registration {
-    /// This account's LaunchDaemon is installed: a deliberate root act, which
-    /// wins even when the account also has a login session.
     Daemon,
-    /// No daemon, and the account has a GUI domain: the per-user LaunchAgent.
     Agent,
-    /// Neither: `install` refuses before any bootstrap and names the root step.
     Unavailable,
 }
 
-/// Which registration a spec gets. Only the executor may use a daemon; the
-/// runner is always a LaunchAgent.
 pub fn launchd_registration(
     autostart: &super::MacosAutostart,
     daemon_plist_present: bool,
@@ -438,7 +359,6 @@ pub fn launchd_registration(
     }
 }
 
-/// The refusal for an executor with neither registration available.
 pub fn unavailable_refusal(daemon: &ExecutorDaemon<'_>) -> String {
     format!(
         "{account} has no launchd GUI domain (it has no login session), so the executor cannot run \
@@ -450,30 +370,18 @@ pub fn unavailable_refusal(daemon: &ExecutorDaemon<'_>) -> String {
     )
 }
 
-/// Where the daemon's registration and process are kept. The real host is
-/// launchd and `plutil` on macOS; tests fake it. There is deliberately no
-/// `bootout` or `bootstrap`: the account may not change the system domain,
-/// and nothing here tries.
+// WHY: Deliberately no `bootout` or `bootstrap`: the account may not change the system domain, and
+// nothing here tries.
 pub trait DaemonHost {
-    /// The plist at `path` as `plutil -convert json` reads it; `None` when
-    /// there is no file.
     fn read_plist(&self, path: &Path) -> Result<Option<Value>, String>;
-    /// `launchctl print <target>`: its output while the job is loaded,
-    /// `Ok(None)` when launchd answers that it has no such job, and an error
-    /// when it could not be asked. Only the second is evidence of absence.
     fn print(&self, target: &str) -> Result<Option<String>, String>;
-    /// Send SIGTERM to `pid`, a process of this account. A process already
-    /// gone is not an error.
     fn terminate(&self, pid: u32) -> Result<(), String>;
-    /// Boot this account's LaunchAgent `label` out of its GUI domain and
-    /// remove its plist, so two generations never run. Whether there was one.
     fn evict_agent(&self, label: &str) -> Result<bool, String>;
     fn sleep(&self, duration: Duration);
 }
 
-/// How long a lifecycle verb waits for launchd to start or stop the job. A
-/// stop is bounded by the executor's own 15-second exit and launchd's 5-second
-/// throttle on a respawn, so the default covers both with room.
+// WHY: A stop is bounded by the executor's own 15-second exit and launchd's 5-second throttle on a
+// respawn; the default covers both with room.
 #[derive(Debug, Clone, Copy)]
 pub struct DaemonWait {
     pub poll: Duration,
@@ -495,8 +403,6 @@ impl DaemonWait {
     }
 }
 
-/// What the registered plist differs from this executor's by, read through
-/// `host`. Empty when it matches. A plist that cannot be read is one entry.
 pub fn drift(daemon: &ExecutorDaemon<'_>, host: &dyn DaemonHost) -> Vec<String> {
     let path = daemon.plist_path();
     let installed = match host.read_plist(&path) {
@@ -533,11 +439,6 @@ fn remove_marker(marker: &Path) -> Result<(), String> {
     }
 }
 
-/// Confirm the registered daemon is the one this executor needs and is loaded,
-/// then start it by writing its marker. A process already running is a
-/// previous generation: it gets SIGTERM, and launchd starts the new one as
-/// soon as it exits, because the marker still stands. Returns once launchd
-/// reports a new process running. `restart` is the same act.
 pub fn install(
     daemon: &ExecutorDaemon<'_>,
     host: &dyn DaemonHost,
@@ -584,9 +485,9 @@ pub fn install(
     let Err(error) = start(daemon, host, wait, previous) else {
         return Ok(());
     };
-    // A start that created the marker and failed takes it back, so launchd
-    // cannot start or retry an executor this install reported as failed. A
-    // marker that already stood is a restart's, and stays.
+    // WHY: A start that created the marker and failed takes it back, so launchd cannot start or
+    // retry an executor this install reported as failed. A marker that already stood is a
+    // restart's, and stays.
     if marker_was_present {
         return Err(error);
     }
@@ -616,8 +517,6 @@ pub fn install(
     ))
 }
 
-/// The pid launchd reports running, `None` when it reports the job idle or
-/// absent, and an error when it could not be asked.
 fn running_pid(daemon: &ExecutorDaemon<'_>, host: &dyn DaemonHost) -> Result<Option<u32>, String> {
     Ok(host
         .print(&daemon.target())?
@@ -625,8 +524,6 @@ fn running_pid(daemon: &ExecutorDaemon<'_>, host: &dyn DaemonHost) -> Result<Opt
         .and_then(|runtime| runtime.pid.filter(|_| runtime.running)))
 }
 
-/// With the marker written: replace `previous`, if one runs, and wait for
-/// launchd to report a new process.
 fn start(
     daemon: &ExecutorDaemon<'_>,
     host: &dyn DaemonHost,
@@ -659,11 +556,6 @@ fn start(
     ))
 }
 
-/// Stop the executor from outside it (`service uninstall`, or a stop): remove
-/// its marker so launchd starts nothing, evict any LaunchAgent, SIGTERM the
-/// running process, and wait until launchd reports it gone. The registration
-/// stays (see the module docs); what is returned is the root command that
-/// removes it, for the caller to report.
 pub fn withdraw(
     daemon: &ExecutorDaemon<'_>,
     host: &dyn DaemonHost,
@@ -677,8 +569,8 @@ pub fn withdraw(
     if let Err(error) = host.evict_agent(EXECUTOR_LABEL) {
         errors.push(error);
     }
-    // A failed launchd query is never read as a stopped process: only launchd
-    // answering that the job is idle or absent proves the stop.
+    // WHY: A failed launchd query is never read as a stopped process: only launchd answering that
+    // the job is idle or absent proves the stop.
     if errors.is_empty() {
         match running_pid(daemon, host) {
             Ok(None) => {}
@@ -723,11 +615,6 @@ pub fn withdraw(
     }
 }
 
-/// The registration's part of the self-uninstall a revoked credential directs,
-/// run inside the daemon that is about to exit 0. The marker goes, so launchd
-/// never starts the job again, through reboots and with the binary deleted;
-/// the process is not signalled, because it is the caller. The registration
-/// stays, and the root command that removes it is logged.
 pub fn unregister_from_within(
     daemon: &ExecutorDaemon<'_>,
     host: &dyn DaemonHost,

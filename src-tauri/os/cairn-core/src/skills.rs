@@ -1,23 +1,12 @@
-//! Skill configuration import/export.
-//!
-//! This module handles parsing skill markdown files for import/export.
-//! Supports both the Agent Skills spec (agentskills.io) format and legacy Cairn format.
-
 use crate::models::slugify;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Skill frontmatter from markdown files.
-///
-/// Accepts both spec-compliant format (kebab-case, `allowed-tools`, `metadata` map)
-/// and legacy Cairn format (camelCase `allowedTools`, top-level `model`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct SkillFrontmatter {
-    /// Spec: lowercase slug matching directory name. Legacy: display name.
     name: String,
     description: String,
-    /// Spec: space-delimited string. Legacy: comma-separated string or YAML array.
     #[serde(
         default,
         alias = "allowedTools",
@@ -25,28 +14,20 @@ pub struct SkillFrontmatter {
         skip_serializing_if = "Option::is_none"
     )]
     allowed_tools: Option<AllowedToolsValue>,
-    /// Spec optional fields
     #[serde(default, skip_serializing_if = "Option::is_none")]
     license: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compatibility: Option<String>,
-    /// Spec: metadata map for extensions (display-name, etc.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<SkillMetadata>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bundles: Vec<String>,
-    // Legacy fields (read but not written in spec mode):
-    /// Legacy: explicit id field
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
-    /// Legacy: top-level model field (tolerated on read, omitted on rewrite)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
 }
 
-/// Wrapper for allowed tools that handles multiple input formats.
-/// Normalizes to a `Vec<String>` internally.
-/// Serializes as a space-delimited string (spec format).
 #[derive(Debug, Clone)]
 pub struct AllowedToolsValue(Vec<String>);
 
@@ -55,7 +36,6 @@ impl Serialize for AllowedToolsValue {
     where
         S: serde::Serializer,
     {
-        // Serialize as space-delimited string (spec format)
         serializer.serialize_str(&self.0.join(" "))
     }
 }
@@ -70,10 +50,6 @@ impl AllowedToolsValue {
     }
 }
 
-/// Custom deserializer that handles three formats:
-/// - Spec: space-delimited string ("Read Grep Glob")
-/// - Legacy: comma-separated string ("Read, Grep, Glob")
-/// - Legacy: YAML array (["Read", "Grep"])
 fn deserialize_allowed_tools<'de, D>(deserializer: D) -> Result<Option<AllowedToolsValue>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -112,8 +88,6 @@ where
             if value.is_empty() {
                 return Ok(None);
             }
-            // Detect format: if contains comma, parse as comma-separated (legacy)
-            // Otherwise parse as space-delimited (spec)
             let tools: Vec<String> = if value.contains(',') {
                 value
                     .split(',')
@@ -149,7 +123,6 @@ where
     deserializer.deserialize_any(ToolsVisitor)
 }
 
-/// Parsed skill with inference metadata
 #[derive(Debug, Clone)]
 pub struct ParsedSkill {
     pub id: String,
@@ -162,9 +135,6 @@ pub struct ParsedSkill {
     pub bundles: Vec<String>,
 }
 
-/// Validate a skill name against the Agent Skills spec rules.
-///
-/// Rules: 1-64 chars, lowercase `[a-z0-9-]` only, no leading/trailing/consecutive hyphens.
 pub fn validate_skill_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("Skill name cannot be empty".to_string());
@@ -240,30 +210,13 @@ pub fn validate_skill_parent(id: &str, parent: Option<&str>) -> Result<(), Strin
     Ok(())
 }
 
-/// Parse skill markdown file with YAML frontmatter.
-///
-/// Supports both spec-compliant format and legacy Cairn format:
-/// ```markdown
-/// ---
-/// name: testing
-/// description: Test structure and patterns
-/// allowed-tools: Read Grep Glob
-/// metadata:
-///   model: sonnet
-///   display-name: Testing
-/// ---
-///
-/// # Skill prompt content
-/// ```
 pub fn parse_skill_markdown(content: &str) -> Result<ParsedSkill, String> {
     let (frontmatter_str, prompt) = crate::markdown_frontmatter::split_yaml_frontmatter(content)?;
 
-    // Parse YAML frontmatter
     let mut frontmatter: SkillFrontmatter = serde_yaml::from_str(frontmatter_str)
         .map_err(|e| format!("Failed to parse frontmatter: {}", e))?;
     crate::config::contextual_packages::normalize_bundles(&mut frontmatter.bundles)?;
 
-    // Validate required fields
     if frontmatter.name.is_empty() {
         return Err("Skill name cannot be empty".to_string());
     }
@@ -271,13 +224,11 @@ pub fn parse_skill_markdown(content: &str) -> Result<ParsedSkill, String> {
         return Err("Skill description cannot be empty".to_string());
     }
 
-    // Extract allowed tools
     let allowed_tools = frontmatter
         .allowed_tools
         .map(|atv| atv.0)
         .filter(|v| !v.is_empty());
 
-    // Generate ID if not provided
     let (id, id_generated) = if let Some(id) = frontmatter.id {
         if id.is_empty() {
             return Err("Skill id cannot be empty if provided".to_string());
@@ -287,7 +238,6 @@ pub fn parse_skill_markdown(content: &str) -> Result<ParsedSkill, String> {
         (slugify(&frontmatter.name), true)
     };
 
-    // Resolve display name: metadata.display-name > frontmatter.name (if it looks like a display name)
     let parent = frontmatter
         .metadata
         .as_ref()
@@ -318,7 +268,6 @@ pub fn parse_skill_markdown(content: &str) -> Result<ParsedSkill, String> {
     })
 }
 
-/// Parameters for converting a skill to markdown
 pub struct SkillExportData<'a> {
     pub name: &'a str,
     pub description: &'a str,
@@ -326,10 +275,6 @@ pub struct SkillExportData<'a> {
     pub prompt: &'a str,
 }
 
-/// Convert skill to spec-compliant markdown format for export.
-///
-/// Writes spec frontmatter: `name` is slug, `allowed-tools` space-delimited,
-/// `model` goes into `metadata.model`, display name into `metadata.display-name`.
 pub fn skill_to_markdown(data: SkillExportData) -> String {
     let SkillExportData {
         name,
@@ -362,12 +307,9 @@ pub fn skill_to_markdown(data: SkillExportData) -> String {
     frontmatter
 }
 
-/// Parameters for spec-compliant export with slug ID separate from display name.
 pub struct SkillExportDataSpec<'a> {
     pub parent: Option<&'a str>,
-    /// Lowercase slug (directory/id name)
     pub slug: &'a str,
-    /// Display name
     pub display_name: &'a str,
     pub description: &'a str,
     pub allowed_tools: Option<&'a [String]>,
@@ -375,7 +317,6 @@ pub struct SkillExportDataSpec<'a> {
     pub prompt: &'a str,
 }
 
-/// Convert skill to spec-compliant markdown with explicit slug.
 pub fn skill_to_markdown_spec(data: SkillExportDataSpec) -> String {
     let SkillExportDataSpec {
         parent,
@@ -417,7 +358,6 @@ pub fn skill_to_markdown_spec(data: SkillExportDataSpec) -> String {
     frontmatter
 }
 
-/// Titlecase a slug: "my-skill" → "My Skill"
 pub fn titlecase_slug(slug: &str) -> String {
     titlecase(slug)
 }
@@ -439,9 +379,6 @@ fn titlecase(slug: &str) -> String {
         .join(" ")
 }
 
-/// Replace a markdown section by heading, returning the new prompt.
-///
-/// Finds the heading line, replaces content until the next same-level heading or EOF.
 pub fn replace_section_in_prompt(
     prompt: &str,
     heading: &str,
@@ -449,7 +386,6 @@ pub fn replace_section_in_prompt(
 ) -> Result<String, String> {
     let heading_trimmed = heading.trim();
 
-    // Determine heading level
     let level = heading_trimmed.chars().take_while(|&c| c == '#').count();
     if level == 0 {
         return Err("Heading must start with '#'".to_string());
@@ -458,7 +394,6 @@ pub fn replace_section_in_prompt(
 
     let lines: Vec<&str> = prompt.lines().collect();
 
-    // Find the heading line
     let start_idx = lines
         .iter()
         .position(|line| {
@@ -470,7 +405,6 @@ pub fn replace_section_in_prompt(
         })
         .ok_or_else(|| format!("Heading not found: {}", heading_trimmed))?;
 
-    // Find end: next same-level-or-higher heading, or EOF
     let end_idx = lines
         .iter()
         .enumerate()
@@ -486,15 +420,14 @@ pub fn replace_section_in_prompt(
         .map(|(i, _)| i)
         .unwrap_or(lines.len());
 
-    // Build result
     let mut result = Vec::new();
     result.extend_from_slice(&lines[..=start_idx]);
-    result.push(""); // blank line after heading
+    result.push("");
     for line in new_content.lines() {
         result.push(line);
     }
     if end_idx < lines.len() {
-        result.push(""); // blank line before next heading
+        result.push("");
         result.extend_from_slice(&lines[end_idx..]);
     }
 
@@ -586,8 +519,8 @@ Test content here.
 "#;
 
         let result = parse_skill_markdown(content).unwrap();
-        assert_eq!(result.name, "Testing"); // from metadata.display-name
-        assert_eq!(result.id, "testing"); // from slugified name
+        assert_eq!(result.name, "Testing");
+        assert_eq!(result.id, "testing");
         assert_eq!(
             result.allowed_tools,
             Some(vec![
@@ -670,7 +603,6 @@ Do something simple.
 
         assert!(markdown.contains("name: testing"));
         assert!(markdown.contains("allowed-tools: Read Grep"));
-        // "Testing" is titlecase of "testing", so no display-name needed
         assert!(!markdown.contains("display-name"));
         assert!(markdown.contains("# Test Prompt"));
     }
@@ -687,13 +619,11 @@ Do something simple.
             prompt: "Prompt.",
         });
 
-        // "Code Review Pro" != titlecase("code-review") = "Code Review"
         assert!(markdown.contains("display-name: Code Review Pro"));
     }
 
     #[test]
     fn test_skill_to_markdown_compat() {
-        // Legacy export function still works
         let tools = vec!["Read".to_string(), "Grep".to_string()];
         let markdown = skill_to_markdown(SkillExportData {
             name: "Test Skill",
@@ -716,7 +646,7 @@ Do something simple.
     #[test]
     fn test_validate_skill_name_invalid() {
         assert!(validate_skill_name("").is_err());
-        assert!(validate_skill_name("Code Review").is_err()); // uppercase
+        assert!(validate_skill_name("Code Review").is_err());
         assert!(validate_skill_name("-leading").is_err());
         assert!(validate_skill_name("trailing-").is_err());
         assert!(validate_skill_name("double--hyphen").is_err());
@@ -752,13 +682,11 @@ Do something simple.
 
     #[test]
     fn test_replace_section_preserves_sub_headings() {
-        // Replacing a ## heading should stop at the next ## (same level),
-        // not consume ### sub-headings of a sibling section.
         let prompt = "## A\n\nA content.\n\n### A1\n\nSub content.\n\n## B\n\n### B1\n\nB sub.";
         let result = replace_section_in_prompt(prompt, "## A", "Replaced A.").unwrap();
         assert!(result.contains("Replaced A."));
         assert!(!result.contains("A content."));
-        assert!(!result.contains("Sub content.")); // ### A1 is inside ## A's range
+        assert!(!result.contains("Sub content."));
         assert!(result.contains("## B"));
         assert!(result.contains("### B1"));
         assert!(result.contains("B sub."));
@@ -766,7 +694,6 @@ Do something simple.
 
     #[test]
     fn test_replace_section_higher_level_heading_stops() {
-        // Replacing ## should stop when it hits a # (higher level)
         let prompt = "## Section\n\nContent.\n\n# Top Level\n\nTop content.";
         let result = replace_section_in_prompt(prompt, "## Section", "New content.").unwrap();
         assert!(result.contains("New content."));
@@ -776,10 +703,9 @@ Do something simple.
 
     #[test]
     fn test_skill_to_markdown_emits_display_name() {
-        // When name doesn't match titlecase(slug), display-name should be emitted
         let tools = vec!["Read".to_string()];
         let markdown = skill_to_markdown(SkillExportData {
-            name: "TestNG Framework", // not titlecase of "testng-framework"
+            name: "TestNG Framework",
             description: "Testing tool",
             allowed_tools: Some(&tools),
             prompt: "Prompt.",
@@ -790,7 +716,6 @@ Do something simple.
 
     #[test]
     fn test_validate_skill_name_boundary_64_chars() {
-        // Exactly 64 chars should be valid
         let name = "a".repeat(64);
         assert!(validate_skill_name(&name).is_ok());
     }

@@ -1,10 +1,8 @@
-// Seal the cairn-core test binary away from every live Cairn home before any
-// test runs; see `cairn_common::test_seal`.
 ctor::declarative::ctor! {
     #[ctor(unsafe)]
     fn seal_test_process() {
-        // The embedded executor relaunches this binary as its authenticated
-        // helper. Dispatch before the seal changes the workload's environment.
+        // WHY: the embedded executor relaunches this binary as its authenticated
+        // helper; dispatch before the seal changes the workload's environment.
         #[cfg(unix)]
         if let Some(exit) = cairn_exec::launch_broker::dispatch_helper() {
             std::process::exit(if exit == std::process::ExitCode::SUCCESS { 0 } else { 1 });
@@ -14,8 +12,6 @@ ctor::declarative::ctor! {
     }
 }
 
-/// The seal this process runs inside, whether its constructor applied it or the
-/// Rust test runner did.
 fn seal_root() -> std::path::PathBuf {
     std::env::var_os(cairn_common::test_seal::SEALED_ENV)
         .map(std::path::PathBuf::from)
@@ -47,10 +43,6 @@ fn the_test_process_runs_inside_its_seal() {
     );
 }
 
-/// A temp directory that is not a repository must not resolve to one above it.
-/// Unsealed, with the temp directory a build slot's scratch under the live
-/// home, this resolved the home's own `.git`, and a remote or commit made "in a
-/// temp repo" landed in the operator's workspace repository.
 #[test]
 fn git_cannot_discover_a_repository_above_the_seal() {
     let dir = tempfile::tempdir().unwrap();

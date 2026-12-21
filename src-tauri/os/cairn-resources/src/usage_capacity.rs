@@ -1,14 +1,3 @@
-//! `cairn://models/usage?capacity`: what each subscription window has left
-//! per account and model family, the inverse (what a given spend would cost
-//! each window, and the chance it fits), and `?capacity=fit`, the drain fit's
-//! own report. Rates come from the orchestrator's served [`DrainFit`], which
-//! is refitted on a cadence. What each window holds now is read live from the
-//! latest readings on every read, so a reading is served as soon as it lands.
-//! A model the read names is resolved to the generation it is priced as, and
-//! a named spend is priced at that generation's own list rates. Accounts come
-//! from their serialized form, as every models page renders them, so a name
-//! never carries an email.
-
 use std::fmt::Write as _;
 
 use cairn_analytics::drain_inputs::{current_readings, list_price};
@@ -37,16 +26,12 @@ const KEYS: &[&str] = &[
     "output",
     "format",
 ];
-/// The inverse read's token keys, in [`Components`] order.
 const SPEND_KEYS: [&str; 4] = ["input", "cacheRead", "cacheWrite", "output"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CapacityView {
-    /// What each live account's windows have left, per model family.
     Accounts,
-    /// What this spend would cost each window it counts against.
     Inverse(Components),
-    /// The drain fit report.
     Fit,
 }
 
@@ -54,13 +39,10 @@ pub(crate) enum CapacityView {
 pub(crate) struct CapacityQuery {
     pub view: CapacityView,
     pub account: Option<String>,
-    /// The canonical id of the model asked about.
     pub model: Option<String>,
     pub json: bool,
 }
 
-/// Parse a capacity read, or `None` when the read is not one (no `capacity`
-/// key). A bare `capacity` parses as the empty value.
 pub(crate) fn capacity_query(params: &[QueryParam]) -> Option<Result<CapacityQuery, String>> {
     let value = find_query_value(params, "capacity")?;
     Some(parse(params, value))
@@ -146,17 +128,13 @@ fn parse(params: &[QueryParam], value: &str) -> Result<CapacityQuery, String> {
     })
 }
 
-/// One account as the capacity read names it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LiveAccount {
     pub id: String,
     pub name: String,
-    /// Why the account cannot run now: a hold, or a block still in force.
     pub blocked: Option<String>,
 }
 
-/// The accounts in their serialized form (`AccountInfo`), each with whether
-/// a hold or a block in force stops it now.
 pub(crate) fn live_accounts(accounts: &[Value], now: i64) -> Vec<LiveAccount> {
     accounts
         .iter()
@@ -184,8 +162,6 @@ pub(crate) fn live_accounts(accounts: &[Value], now: i64) -> Vec<LiveAccount> {
         .collect()
 }
 
-/// A window's latest reading as of now: one whose reset has passed reads as
-/// a fresh 100%.
 struct WindowNow<'a> {
     window: &'a CurrentWindow,
     used: f64,
@@ -237,9 +213,6 @@ impl<'a> WindowNow<'a> {
     }
 }
 
-/// One live account with readings, and its windows as of now.
-/// One account's answer to an inverse query: each applicable window with the
-/// expected percent and the rate behind it, and the chance the spend fits.
 type AccountEstimate<'r, 'a> = (
     &'r AccountNow<'a>,
     Vec<(
@@ -313,8 +286,6 @@ fn accounts_now<'a>(
         .collect()
 }
 
-/// The families to show for an account: the one asked for, else every family
-/// spent on its provider, the account's own largest first.
 fn families(fit: &DrainFit, account: &AccountNow, model: Option<&str>) -> Vec<String> {
     if let Some(model) = model {
         return family_of(model)
@@ -337,8 +308,6 @@ fn families(fit: &DrainFit, account: &AccountNow, model: Option<&str>) -> Vec<St
     families.into_iter().map(|(family, _)| family).collect()
 }
 
-/// Each window's capacity for `family` on the account, and the index of the
-/// binding one (the least left).
 fn capacities<'a>(
     fit: &DrainFit,
     account: &'a AccountNow,
@@ -623,8 +592,6 @@ fn render_inverse(
     out
 }
 
-/// Render a capacity read from the served fit, each window's current reading
-/// and the accounts.
 pub(crate) fn render(
     query: &CapacityQuery,
     fit: &DrainFit,
@@ -647,8 +614,6 @@ pub(crate) fn render(
     }
 }
 
-/// The read itself: the served fit (fitted once here when none is held yet),
-/// each window's current reading read now, and the workspace's accounts.
 pub(crate) async fn read_capacity(
     orch: &Orchestrator,
     query: &CapacityQuery,

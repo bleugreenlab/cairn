@@ -1,14 +1,8 @@
-//! The log lines a test asserts on, recorded by the one logger a test binary
-//! installs. cairn-core's tests and the callback tests in cairn-mcp that check
-//! an engine log line share it.
-
-/// Log targets some test has asked to record, and the lines recorded for them.
 static CAPTURED_TARGETS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 static CAPTURED_LINES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// The one logger of a test binary. `log` admits a single logger
-/// per process, so every test that asserts on a log line records it here and
-/// reads back only the lines it can attribute to itself.
+// WHY: `log` admits a single logger per process, so every test that asserts on
+// a log line shares this one and reads back only lines it can attribute to itself.
 struct CapturedLog;
 
 impl log::Log for CapturedLog {
@@ -30,7 +24,6 @@ impl log::Log for CapturedLog {
     fn flush(&self) {}
 }
 
-/// Record every Info-or-louder line logged to `target` from now on.
 pub fn capture_log(target: &'static str) {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
@@ -43,7 +36,6 @@ pub fn capture_log(target: &'static str) {
     }
 }
 
-/// The lines recorded for `target`, across the whole test binary.
 pub fn captured_log(target: &str) -> Vec<String> {
     CAPTURED_LINES
         .lock()

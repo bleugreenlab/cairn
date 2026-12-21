@@ -20,8 +20,6 @@ fn exe() -> PathBuf {
     PathBuf::from("/Users/cairnrelease/.local/bin/cairn-exec")
 }
 
-/// The golden fixture's config: a directory name with `&`, `<`, `>` and a
-/// space, so both renderers' escaping is pinned by the one file.
 fn odd_config() -> PathBuf {
     PathBuf::from("/Users/cairnrelease/R&D <ops>/executor.json")
 }
@@ -51,15 +49,13 @@ fn the_template_carries_exactly_the_placeholders_the_generator_fills() {
     assert!(!rendered.contains('\r'));
 }
 
-/// The setup script's dry run is compared with the same file
-/// (`scripts/setup-self-hosted-runner-macos.test.ts`), so the two renderers
-/// cannot drift apart.
+// WHY: The setup script's dry run is compared with the same file
+// (`scripts/setup-self-hosted-runner-macos.test.ts`), so the two renderers cannot drift apart.
 #[test]
 fn the_render_is_the_golden_plist() {
     assert_eq!(render(&account(), &odd_config()), GOLDEN);
 }
 
-/// The shape the plan settled, read back through the parser the verifier uses.
 #[test]
 fn the_daemon_runs_as_the_account_in_its_own_session_while_the_marker_exists() {
     let plist = plist_to_json(GOLDEN).unwrap();
@@ -99,8 +95,6 @@ fn the_daemon_runs_as_the_account_in_its_own_session_while_the_marker_exists() {
         key("StandardErrorPath"),
         "/Users/cairnrelease/Library/Logs/computer.cairn.exec.cairnrelease/exec.err.log"
     );
-    // launchd runs it only while the marker exists: never at load, and a
-    // `SuccessfulExit` key would imply `RunAtLoad`.
     assert!(plist.get("RunAtLoad").is_none());
     assert!(plist.get("Program").is_none());
     assert!(!GOLDEN.contains("SuccessfulExit"));
@@ -124,7 +118,7 @@ fn labels_are_per_account_and_sanitized_bytewise() {
         "computer.cairn.exec.Ops.Team_1-a"
     );
     assert_eq!(daemon_label("r&d ops/x"), "computer.cairn.exec.r_d_ops_x");
-    // Each byte of a multibyte character, as `tr` in the C locale sees it.
+    // WHY: Each byte of a multibyte character, as `tr` in the C locale sees it.
     assert_eq!(daemon_label("é"), "computer.cairn.exec.__");
     assert_eq!(
         daemon_plist_path("computer.cairn.exec.cairnrelease"),
@@ -141,8 +135,6 @@ fn a_value_that_looks_like_a_placeholder_is_never_substituted_again() {
     assert!(render(&sneaky, &odd_config()).contains("<string>/Users/@USER@</string>"));
 }
 
-/// Only the executor may run as a daemon, and a daemon, a deliberate root act,
-/// wins over a login session.
 #[test]
 fn the_registration_is_detected_and_a_daemon_wins() {
     let executor = MacosAutostart::AgentOrDaemon {
@@ -170,8 +162,6 @@ fn the_registration_is_detected_and_a_daemon_wins() {
 
 #[test]
 fn the_installed_plist_as_plutil_renders_it_matches() {
-    // `plutil -convert json` of the installed file: the same values, keys in
-    // another order.
     let installed = serde_json::to_value(plist_to_json(GOLDEN).unwrap()).unwrap();
     let expected = plist_to_json(&render(&account(), &odd_config())).unwrap();
     assert_eq!(verify_executor_daemon(&expected, &installed), []);
@@ -223,25 +213,16 @@ fn the_remedy_names_only_the_paths_enrolment_did_not_default() {
     assert!(remedy.ends_with("then enroll the machine again"));
 }
 
-/// launchd as the account sees its daemon: loaded or not, and running a
-/// process exactly while the marker exists (PathState), with a SIGTERMed
-/// process replaced at the next look.
 struct FakeLaunchd {
     plist: Option<Value>,
     loaded: bool,
     marker: PathBuf,
     pid: Cell<Option<u32>>,
     next_pid: Cell<u32>,
-    /// Never starts a process, whatever the marker says.
     stuck: bool,
-    /// Ignores SIGTERM.
     deaf: bool,
-    /// `launchctl print` cannot be asked (from the start, or once a SIGTERM
-    /// has been sent when `blind_after_terminate`).
     blind: Cell<bool>,
     blind_after_terminate: bool,
-    /// Once armed, the home turns read-only, so the marker cannot be taken
-    /// back.
     seal_home_when_armed: bool,
     calls: RefCell<Vec<String>>,
 }
@@ -361,13 +342,9 @@ fn install_starts_an_idle_daemon_by_writing_its_marker() {
 
     assert!(machine.marker().is_file());
     assert_eq!(launchd.pid.get(), Some(500));
-    // Nothing to replace, and a LaunchAgent of this account is evicted so two
-    // generations never run.
     assert_eq!(launchd.calls(), ["evict computer.cairn.exec"]);
 }
 
-/// A restart from the desktop and a re-enrolment both come here: the running
-/// process is signalled, never kickstarted, and PathState starts the next.
 #[test]
 fn install_replaces_a_running_generation_by_signalling_it() {
     let machine = Machine::new();
@@ -419,8 +396,6 @@ fn install_refuses_a_missing_drifted_or_unloaded_daemon_naming_the_root_step() {
     assert!(!machine.marker().exists(), "a refusal starts nothing");
 }
 
-/// A first install that times out leaves launchd nothing to start later; a
-/// restart that times out keeps the marker that was already there.
 #[test]
 fn install_that_never_sees_the_process_names_the_log_and_takes_back_only_its_own_marker() {
     let machine = Machine::new();
@@ -445,8 +420,6 @@ fn install_that_never_sees_the_process_names_the_log_and_takes_back_only_its_own
     assert!(machine.marker().exists(), "a restart's marker stays");
 }
 
-/// The account cannot boot a system job out, and nothing tries: the host has
-/// no such verb. The process stops because its marker is gone.
 #[test]
 fn withdraw_removes_the_marker_stops_the_process_and_names_the_root_removal() {
     let machine = Machine::new();
@@ -465,7 +438,6 @@ fn withdraw_removes_the_marker_stops_the_process_and_names_the_root_removal() {
         launchd.calls(),
         ["evict computer.cairn.exec", "terminate 321"]
     );
-    // Withdrawing an idle, uninstalled daemon is the same act and not an error.
     assert!(withdraw(&machine.daemon(), &launchd, WAIT).is_ok());
 }
 
@@ -480,8 +452,6 @@ fn withdraw_reports_a_process_that_outlives_its_sigterm() {
     assert!(error.contains("still runs pid 321"), "{error}");
 }
 
-/// A launchd that cannot be asked is never taken for a stopped job, before
-/// the SIGTERM or after it.
 #[test]
 fn withdraw_refuses_to_call_an_unobserved_job_stopped() {
     let machine = Machine::new();
@@ -505,13 +475,11 @@ fn withdraw_refuses_to_call_an_unobserved_job_stopped() {
     );
 }
 
-/// A first install that fails and cannot take its marker back says so, with
-/// the way to disarm it, after the original reason.
 #[cfg(unix)]
 #[test]
 fn a_failed_install_that_cannot_take_its_marker_back_says_how_to_disarm_it() {
     use std::os::unix::fs::PermissionsExt;
-    // Root writes through a read-only directory, so the failure cannot be made.
+    // WHY: Root writes through a read-only directory, so the failure cannot be made.
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
@@ -538,8 +506,6 @@ fn a_failed_install_that_cannot_take_its_marker_back_says_how_to_disarm_it() {
     assert!(machine.marker().exists());
 }
 
-/// Revocation, from inside the daemon: the marker goes and nothing is
-/// signalled, since the caller is the process and exits 0 itself.
 #[test]
 fn unregistering_from_within_withdraws_the_marker_and_signals_nothing() {
     let machine = Machine::new();

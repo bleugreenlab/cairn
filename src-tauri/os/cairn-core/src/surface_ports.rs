@@ -1,5 +1,3 @@
-//! Surfaces supplied by the runtime composition root.
-
 use std::sync::Arc;
 
 use crate::callback::port::CallbackPort;

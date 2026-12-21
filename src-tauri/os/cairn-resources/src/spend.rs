@@ -1,11 +1,3 @@
-//! `cairn://models/spend`: the Analytics page's spend-by-thread tree as a read.
-//!
-//! The data is `cairn_analytics::spend_by_thread`, the same function the
-//! Analytics panel invokes, scoped by [`cairn_analytics::Window`] the way the
-//! page's range selector scopes it, so the total matches the page's Cost card.
-//! Parsing the query and rendering the tree are pure; only [`read_spend`]
-//! touches the database.
-
 use std::fmt::Write as _;
 
 use cairn_analytics::{Bucket, Scope, SpendByThread, SpendNode, SpendNodeKind, TimeRange, Window};
@@ -16,7 +8,6 @@ use cairn_core::internal::resource_support::query::find_query_value;
 
 const URI: &str = "cairn://models/spend";
 const KEYS: &[&str] = &["by", "window", "thread", "project", "format"];
-/// Models listed per node in the markdown tree.
 const TOP_MODELS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +102,6 @@ pub(crate) async fn read_spend(
     }
 }
 
-/// The thread name behind a thread node's canonical URI.
 fn thread_name(node: &SpendNode) -> &str {
     node.id.rsplit('/').next().unwrap_or(&node.label)
 }
@@ -123,8 +113,6 @@ fn qualified(node: &SpendNode) -> String {
     }
 }
 
-/// Resolve `?thread=` to one root: a thread by bare or `KEY/`-qualified name,
-/// or the `unparented` / `other` roots.
 fn find_root<'a>(spend: &'a SpendByThread, wanted: &str) -> Result<&'a SpendNode, String> {
     let lower = wanted.to_ascii_lowercase();
     if lower == "unparented" || lower == "other" {
@@ -369,7 +357,6 @@ mod tests {
         }
     }
 
-    /// `models` in PRJ with #1 → #2 nested; `general` in both PRJ and TWO.
     fn spend() -> SpendByThread {
         let grandchild = node(
             "cairn://p/PRJ/2",
@@ -445,7 +432,6 @@ mod tests {
 
     #[test]
     fn one_thread_renders_its_nested_tree() {
-        // A qualified name picks one of a repeated name.
         let two = rendered(&[("thread", "two/general")]).unwrap();
         assert!(two.starts_with("# Spend by thread: TWO/general\n"), "{two}");
     }

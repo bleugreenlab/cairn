@@ -1,30 +1,3 @@
-//! The app's database browser (cairn/5914): the operator reading any
-//! database's schema and rows, and writing rows of a thread's database. It has
-//! no grammar of its own. Every read and write is one the row grammar at
-//! `<root>/db/<table>[/<pk>]` already answers; this module is only the browser's
-//! two doors into it.
-//!
-//! # Reads
-//!
-//! [`read_db`] is a run-less read of database URIs, dispatched through the read
-//! verb's own door ([`crate::callback::port::CallbackPort::dispatch_tool`]), so it answers exactly
-//! what a run-less `read` answers and is scrubbed at the same final crossing a
-//! model-visible read is. It admits only database URIs: a thread database's
-//! overview, schema, tables and rows in the caller's own project, and the
-//! application database's. It widens nothing. The runner's machine secret
-//! already admits a run-less read of every one of those URIs at `/api/mcp`, and
-//! the invoke route that carries this door takes no weaker credential.
-//!
-//! # Writes
-//!
-//! [`write_db_rows`] is the operator's row write through the browser: the same
-//! authority class a page write has ([`crate::row_writes`]), with the browser as
-//! the instrument. Its gate admits only the row grammar's writes (an `append` to
-//! a table, a `patch` or `delete` of a row or of a `where=`-scoped set of rows)
-//! in ONE thread's tables in the caller's project. The instrument is set here,
-//! from the door, never from the input. `cairn://db` is read-only at every URI
-//! (tenet #183) and is refused before anything is dispatched.
-
 use cairn_common::protocol::{RowWriteInstrument, RowWriteOrigin};
 use cairn_uri::{canonical_project, parse_uri, CairnResource};
 use serde_json::{json, Value};
@@ -34,16 +7,13 @@ use crate::orchestrator::Orchestrator;
 use crate::pages::PageOperator;
 use crate::row_writes::{self, GatedChange, InputError};
 
-/// The most URIs one browser read carries.
 const MAX_READ_PATHS: usize = 16;
 
 const NOUN: &str = "the database browser";
 
-/// The refusal for any write to the application database.
 const APP_DB_READ_ONLY: &str =
     "cairn://db is the application database, read-only at every URI; the database browser writes rows of a thread's tables";
 
-/// Why a browser call was not answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbBrowserError {
     BadRequest(String),
@@ -61,14 +31,11 @@ impl std::fmt::Display for DbBrowserError {
     }
 }
 
-/// The project id a URI's project segment names, or why it names none.
 async fn project_id_of(orch: &Orchestrator, project: &str) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
     cairn_core_base::run_context::project_id_by_key(&db, project).await
 }
 
-/// A thread URI's project must be the caller's: the browser is a pane of one
-/// project, and its runner answers for that project's threads.
 async fn require_project(
     orch: &Orchestrator,
     project_id: &str,
@@ -83,7 +50,6 @@ async fn require_project(
     }
 }
 
-/// `target` as a database URI the browser may read, or why it is not one.
 async fn gate_read(orch: &Orchestrator, project_id: &str, target: &str) -> Result<(), String> {
     if !target.starts_with("cairn://") {
         return Err(format!(
@@ -109,9 +75,6 @@ async fn gate_read(orch: &Orchestrator, project_id: &str, target: &str) -> Resul
     }
 }
 
-/// Read database URIs as a run-less read, returning the `{result, reminders}`
-/// callback response the `read_batch` tool returns, so the SDK client parses it
-/// unchanged. Any URI that is not a database URI refuses the whole call.
 pub async fn read_db(
     orch: &Orchestrator,
     project_id: &str,
@@ -145,14 +108,11 @@ pub async fn read_db(
     Ok(json!({ "result": output.content, "reminders": [] }))
 }
 
-/// One write's thread, as the first change named it.
 struct WriteThread {
     project: String,
     home: cairn_uri::ThreadHome,
 }
 
-/// Every change as a canonical row write in ONE thread's tables, or every
-/// refusal.
 fn gate_write(changes: &[Value]) -> Result<(Vec<GatedChange>, WriteThread), Vec<String>> {
     let mut gated = Vec::with_capacity(changes.len());
     let mut refusals = Vec::new();
@@ -232,9 +192,6 @@ fn gate_write(changes: &[Value]) -> Result<(Vec<GatedChange>, WriteThread), Vec<
     }
 }
 
-/// Write rows of one thread's database as `operator` through the database
-/// browser, returning the `{result, reminders}` callback response the `write`
-/// tool returns, so the SDK client parses its change report unchanged.
 pub async fn write_db_rows(
     orch: &Orchestrator,
     project_id: &str,

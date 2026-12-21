@@ -1,8 +1,3 @@
-//! The generating agent's fact tools: model files, pool hardware, fit,
-//! templates and starting profiles, and the generation's domain record.
-//! Conversation and progress live on its ordinary issue. Each tool answers
-//! Markdown or the same facts as data with `?format=json`.
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -37,7 +32,6 @@ fn reject(uri: &str, params: &[QueryParam], allowed: &[&str]) -> Option<String> 
     ))
 }
 
-/// Whether the read asked for data, or why its format is not one.
 fn json(uri: &str, params: &[QueryParam]) -> Result<bool, String> {
     match find_query_value(params, "format") {
         None => Ok(false),
@@ -69,7 +63,6 @@ async fn registered(orch: &Orchestrator, name: &str) -> Result<Model, String> {
         })
 }
 
-/// The hardware a `?generation=` read states for machines that report none.
 async fn stated(
     orch: &Orchestrator,
     params: &[QueryParam],
@@ -103,7 +96,6 @@ fn aux_line(out: &mut String, file: &AuxiliaryFile) {
     );
 }
 
-/// `cairn://inference/models/<name>/files`.
 pub(crate) async fn render_model_files(
     orch: &Orchestrator,
     name: &str,
@@ -205,7 +197,6 @@ pub(crate) async fn render_model_files(
     Ok(out)
 }
 
-/// `cairn://inference/pools/<pool>/hardware`.
 pub(crate) async fn render_pool_hardware(
     orch: &Orchestrator,
     pool: &str,
@@ -292,7 +283,6 @@ async fn pool_facts(
     ))
 }
 
-/// `cairn://inference/fit?model=&pool=&source=`.
 pub(crate) async fn render_fit(
     orch: &Orchestrator,
     params: &[QueryParam],
@@ -319,8 +309,6 @@ pub(crate) async fn render_fit(
             find_query_value(params, "source"),
             &stated,
         )?;
-        // Only the pool's own machines: a build elsewhere still downloads, or
-        // copies from a peer, before it runs here.
         let holders: Vec<_> = orch
             .fleet
             .attached_holdings()
@@ -433,7 +421,6 @@ fn template_lines(out: &mut String, template: &Template) {
     );
 }
 
-/// The pool a templates read is scoped to: its key and its accelerator.
 struct TemplatesScope {
     pool: String,
     accelerator: AcceleratorFamily,
@@ -467,8 +454,6 @@ fn templates_page(
     Ok(out)
 }
 
-/// `cairn://inference/templates`, every template or, with `?pool=`, those
-/// that serve the pool's accelerator and CPU.
 pub(crate) async fn render_templates(
     orch: &Orchestrator,
     params: &[QueryParam],
@@ -502,8 +487,6 @@ pub(crate) async fn render_templates(
     }
 }
 
-/// `cairn://inference/templates/<id>`, and with model, pool and source a
-/// starting profile as Cairn's record YAML.
 pub(crate) async fn render_template(
     orch: &Orchestrator,
     id: &str,
@@ -622,7 +605,6 @@ fn generation_section(out: &mut String, view: &GenerationView) {
     out.push('\n');
 }
 
-/// `cairn://inference/generations`.
 pub(crate) async fn render_generations(
     orch: &Orchestrator,
     params: &[QueryParam],
@@ -654,7 +636,6 @@ pub(crate) async fn render_generations(
     Ok(out)
 }
 
-/// `cairn://inference/generations/<id>`.
 pub(crate) async fn render_generation(
     orch: &Orchestrator,
     id: &str,

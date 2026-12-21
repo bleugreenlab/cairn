@@ -1,5 +1,3 @@
-//! Engine wiring for browser cleanup after durable job completion.
-
 use cairn_core_base::browsers::close_browsers_of_ended_jobs;
 
 fn ended_job_sweep_sender(
@@ -18,10 +16,6 @@ fn notify_job_ended() {
     }
 }
 
-/// Start the task that enforces [`close_browsers_of_ended_jobs`] live: one pass
-/// after each committed job end (`cairn_db::job_end_hint`), coalesced. Runner
-/// start-up installs this first and then runs one pass itself, which reconciles
-/// rows whose job ended while no runner was listening.
 pub fn spawn_ended_job_browser_sweep(orch: crate::orchestrator::Orchestrator) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     if let Ok(mut sender) = ended_job_sweep_sender().lock() {
@@ -99,11 +93,6 @@ mod tests {
         (orch, rx, dir)
     }
 
-    /// A job's browsers live as long as the job: the ended ones (complete,
-    /// failed, cancelled) are closed and their webviews released; idle and
-    /// running jobs and project browsers keep theirs. The same pass is the
-    /// start-up reconcile, so it is idempotent, and the closed row keeps its URL
-    /// for a resumed job's next write to reopen at.
     #[tokio::test]
     async fn ended_jobs_close_their_browsers_and_live_ones_keep_theirs() {
         let (orch, mut rx, _dir) = orch_with_jobs().await;
@@ -199,8 +188,6 @@ mod tests {
         assert_eq!(reopened.url.as_deref(), Some("http://localhost/j-complete"));
     }
 
-    /// The live edge: the one call every job-status writer makes hints the
-    /// browser sweep after commit when the status ends the job, and only then.
     #[tokio::test(flavor = "current_thread")]
     async fn a_job_status_write_that_ends_the_job_hints_the_browser_sweep() {
         let (orch, _rx, _dir) = orch_with_jobs().await;

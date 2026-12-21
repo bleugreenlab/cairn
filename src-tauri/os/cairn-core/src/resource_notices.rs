@@ -1,4 +1,3 @@
-//! Authored resource context, private to this install, evaluated at the read boundary.
 use cairn_db::turso::params;
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::Value;
@@ -67,7 +66,6 @@ async fn project_id(orch: &Orchestrator, project: &str) -> Result<String, String
         .ok_or_else(|| format!("project {project} does not exist"))
 }
 
-/// Set or clear only this author's notice. Preview performs the same validation without writing.
 pub async fn set(
     orch: &Orchestrator,
     project: &str,
@@ -235,7 +233,6 @@ fn display(result: Result<String, String>) -> String {
     result.unwrap_or_else(|error| format!("\n**Standing notice error:** {error}\n"))
 }
 
-/// Render exact notices and the single supported project rebase pattern.
 pub async fn render_for(orch: &Orchestrator, resource: &str) -> String {
     if !canonical(resource) {
         return display(Err("notice read requires a canonical resource URI".into()));
@@ -243,7 +240,6 @@ pub async fn render_for(orch: &Orchestrator, resource: &str) -> String {
     display(render(orch, None, Some(resource)).await)
 }
 
-/// List live project and installation-global notices without counting a display.
 pub async fn render_project(orch: &Orchestrator, project: &str) -> Result<String, String> {
     render(orch, Some(project), None).await
 }
@@ -256,14 +252,8 @@ pub(crate) async fn render_for_job(orch: &Orchestrator, db: &LocalDb, job_id: &s
     }
 }
 
-/// What introduces the notices a placement refusal carries, so none reads as
-/// the reason the batch was refused.
 const REFUSAL_NOTICES_PREAMBLE: &str = "\n\nNotices on machines this batch could use (context from their operators, not the reason it was refused):";
 
-/// The refused machines whose notices a placement refusal carries: those its
-/// request could have run on. A machine its selector or pin ruled out was
-/// never a candidate, as placement marked it when it decided the refusal
-/// (`PlacementRefusal::outside_target`).
 pub(crate) fn notice_machines(
     outcome: &cairn_common::executor_protocol::CellOutcome,
 ) -> std::collections::BTreeSet<String> {
@@ -281,11 +271,6 @@ pub(crate) fn notice_machines(
     }
 }
 
-/// Attach the live instruction a machine's page carries to a placement
-/// refusal, for each of its [`notice_machines`]; any other machine's notice is
-/// neither shown nor counted. The notices follow the refusal under
-/// [`REFUSAL_NOTICES_PREAMBLE`], and a refusal with no live notice is left as
-/// it was. Called after placement releases its locks.
 pub async fn annotate_refusal(
     orch: &Orchestrator,
     outcome: &mut cairn_common::executor_protocol::CellOutcome,
@@ -425,8 +410,6 @@ mod tests {
             .contains("Fleet maintenance"));
     }
 
-    /// Each row: the machine, its reason, and whether placement marked it
-    /// outside the request's target.
     fn refusal(
         rejected: Vec<(
             &str,
@@ -494,8 +477,6 @@ mod tests {
             .await
             .unwrap();
         }
-        // The mark decides, not the reason: `pinned` was refused as drained,
-        // a reason a candidate could give, but placement marked it outside.
         let mut outcome = refusal(vec![
             (
                 "bgcar",
@@ -523,7 +504,6 @@ mod tests {
         assert_eq!(shown(orch, "cairn://executors/bgcar").await, 0);
         assert_eq!(shown(orch, "cairn://executors/pinned").await, 0);
 
-        // Only machines it could not use have notices: the refusal is left as it was.
         let mut outcome = refusal(vec![
             (
                 "bgcar",

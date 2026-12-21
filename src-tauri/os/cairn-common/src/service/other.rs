@@ -1,7 +1,3 @@
-//! Fallback service backend for platforms without a supported per-user service
-//! manager. The daemon still runs when launched directly; only the OS-service
-//! lifecycle is unavailable.
-
 use std::path::PathBuf;
 
 use super::{LegacyIdentity, RegisteredUnit, ServiceSpec};

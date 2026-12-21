@@ -1,25 +1,9 @@
-//! The build center's reads: builds of Cairn itself, as the operator's app shows
-//! them beside the notification bell.
-//!
-//! [`list`] projects the rebuild ledger into what a person reads about a build:
-//! where it stands, its phases and their times, the version it built and the
-//! actor's one summary. The actor's events, facts and identifiers stay in the
-//! ledger (`cairn://rebuilds/<id>` renders them whole).
-//!
-//! [`build_log_tail`] serves the last lines of the acting rebuild's build log,
-//! read from the rebuild's own directory on the runner's host. It answers only
-//! while that rebuild is acting; a settled rebuild's log is evidence for the
-//! ledger record, not a live view.
-
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::rebuilds::{RebuildRecord, RebuildStall};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-/// Where the rebuild actor appends its dependency and build output, inside the
-/// rebuild's directory (`scripts/rebuild.ts`).
 const BUILD_LOG: &str = "build.log";
-/// The most a tail reads from the end of the log, whatever its size.
 const TAIL_BYTES: u64 = 64 * 1024;
 const MAX_TAIL_LINES: usize = 50;
 const MAX_LISTED: usize = 50;
@@ -37,43 +21,27 @@ pub struct RebuildPhaseView {
 #[serde(rename_all = "camelCase")]
 pub struct RebuildView {
     pub id: String,
-    /// `acting` until the actor's outcome event, or a death the runner
-    /// observed, settles the ledger row.
     pub status: String,
     pub outcome: Option<String>,
     pub summary: Option<String>,
-    /// The operator request this rebuild acts under; absent for one no request
-    /// launched.
     pub request_id: Option<String>,
     pub version: Option<String>,
-    /// When the actor began: its first phase, else the launch the runner
-    /// recorded before bootstrapping it.
     pub started_at: Option<String>,
-    /// When the actor reported its outcome.
     pub ended_at: Option<String>,
     pub phases: Vec<RebuildPhaseView>,
-    /// Set while the runner sees the acting build stuck where it normally
-    /// takes seconds, such as behind a macOS permission prompt.
     pub stall: Option<RebuildStall>,
-    /// While the build waits to relaunch: the operator acts running on this
-    /// Mac that stopping the runner would stop, as the actor last journaled
-    /// them (`relaunchWaitingFor`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub relaunch_waiting_for: Vec<RelaunchWaitView>,
 }
 
-/// One operator act a rebuild's relaunch waits for.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RelaunchWaitView {
-    /// The request's `cairn://requests/N`.
     pub request: String,
     pub started_at_unix_ms: i64,
-    /// Its start plus its own timeout: the wait ends by then.
     pub deadline_unix_ms: i64,
 }
 
-/// What the relaunch waits for, while its phase is the one open.
 fn relaunch_waiting_for(row: &RebuildRecord) -> Vec<RelaunchWaitView> {
     let waiting = row
         .phases
@@ -131,7 +99,6 @@ fn view(row: RebuildRecord) -> RebuildView {
     }
 }
 
-/// The newest rebuilds first.
 pub async fn list(db: &LocalDb, limit: usize) -> Result<Vec<RebuildView>, String> {
     let rows = db
         .list_rebuilds(Some(limit.clamp(1, MAX_LISTED)), 0)
@@ -140,7 +107,6 @@ pub async fn list(db: &LocalDb, limit: usize) -> Result<Vec<RebuildView>, String
     Ok(rows.into_iter().map(view).collect())
 }
 
-/// A ledger identifier is one path segment the journal reader also accepts.
 fn ledger_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 200
@@ -149,9 +115,6 @@ fn ledger_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// The last `lines` lines of the acting rebuild's build log, as a terminal would
-/// show them. `None` when no rebuild `id` is acting; empty while the actor has
-/// not logged yet.
 pub async fn build_log_tail(
     db: &LocalDb,
     rebuilds: &Path,
@@ -181,7 +144,6 @@ fn read_tail(path: &PathBuf, lines: usize) -> Result<Vec<String>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    // The rebuild directory is the actor's; a link planted in it is not its log.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -208,7 +170,6 @@ fn read_tail(path: &PathBuf, lines: usize) -> Result<Vec<String>, String> {
     let text = String::from_utf8_lossy(&bytes);
     let mut rows = text.split('\n');
     if start > 0 {
-        // A read that began mid-file began mid-line.
         rows.next();
     }
     Ok(last_lines(rows, lines))
@@ -224,9 +185,6 @@ fn last_lines<'a>(rows: impl Iterator<Item = &'a str>, lines: usize) -> Vec<Stri
     shown
 }
 
-/// What a terminal leaves on screen for one logged line: the frame after its
-/// last carriage return (a progress bar redraws in place), without escape
-/// sequences or other control characters.
 fn terminal_line(raw: &str) -> String {
     let raw = raw.trim_end_matches('\r');
     let frame = raw.rsplit('\r').next().unwrap_or(raw);
@@ -235,7 +193,6 @@ fn terminal_line(raw: &str) -> String {
     while let Some(c) = chars.next() {
         match c {
             '\u{1b}' => match chars.next() {
-                // CSI: parameters, then one final byte in @..~.
                 Some('[') => {
                     for next in chars.by_ref() {
                         if ('@'..='~').contains(&next) {
@@ -243,7 +200,6 @@ fn terminal_line(raw: &str) -> String {
                         }
                     }
                 }
-                // OSC: up to BEL or the ESC \ string terminator.
                 Some(']') => {
                     while let Some(next) = chars.next() {
                         if next == '\u{7}' {

@@ -1,15 +1,3 @@
-//! Standing grants of reach in use (tenet 1531): a run cites a label, Cairn
-//! checks the citation against the rows its holder holds, places the run on
-//! the grant's machine, widens the run's own fence by exactly the frozen
-//! widening, and logs the use.
-//!
-//! Citation is checked at dispatch for a batch and at creation for a terminal
-//! or REPL: the label must be held by the citing run's holder (read from the
-//! run's own job), unrevoked, its stored widening must fingerprint to what was
-//! signed, and for a signed-in tool the login the executor observes now must
-//! be the account the grant names. A revoke takes effect at the next
-//! citation. `grant_uses` rows are evidence of use, never approvals.
-
 use cairn_common::authorization::{
     AuthorityAudience, AuthorityContext, AuthorityMutation, AuthorityRequest,
 };
@@ -20,26 +8,20 @@ use cairn_db::storage::authority::{self as store, GrantUse, ReachGrantRow};
 use crate::operator_requests::grant::live_executor;
 use crate::orchestrator::Orchestrator;
 
-/// The most labels one run may cite.
 pub const MAX_CITED: usize = 8;
 
-/// One cited label, with exactly its own rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CitedLabel {
     pub label: String,
     pub grant_ids: Vec<String>,
-    /// The tool login observed for this label's rows; `None` for a label
-    /// that lifts no login (a host), whose far side Cairn does not observe.
     pub observed_account: Option<String>,
 }
 
-/// What a run's citation resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cited {
     pub labels: Vec<CitedLabel>,
     pub project_id: String,
     pub executor_id: String,
-    /// The executor's public name, which placement is pinned to.
     pub machine: String,
     pub widening: GrantWidening,
 }
@@ -51,7 +33,6 @@ fn holds(row: &ReachGrantRow, facts: &HolderFacts) -> bool {
         .is_some_and(|holder| holder.covers(facts))
 }
 
-/// Resolve the labels a run cites, or refuse naming what is missing.
 pub async fn cite(orch: &Orchestrator, run_id: &str, labels: &[String]) -> Result<Cited, String> {
     if labels.len() > MAX_CITED {
         return Err(format!("a run cites at most {MAX_CITED} grants"));
@@ -193,17 +174,12 @@ pub async fn cite(orch: &Orchestrator, run_id: &str, labels: &[String]) -> Resul
     })
 }
 
-/// One command a cited run started, and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsedCommand {
     pub command: String,
     pub exit_code: Option<i64>,
 }
 
-/// Log, for each command a cited run actually ran, one use per cited label,
-/// each with that label's own grants and observed account. Called once the
-/// executor has reported the items, so an attempt that never launched is not
-/// evidence of use. A logging failure never fails the run; it is reported.
 pub async fn record_uses(
     orch: &Orchestrator,
     cited: &Cited,
@@ -246,18 +222,14 @@ pub async fn record_uses(
     }
 }
 
-/// One held label as an agent or the operator reads it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldLabel {
     pub label: String,
     pub project_id: String,
-    /// `project` or `run`.
     pub holder: String,
-    /// The one holder these rows belong to; what a revoke names.
     pub holder_key: String,
     pub machine: String,
-    /// What each row opens, in the card's words.
     pub opens: Vec<String>,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
@@ -283,7 +255,6 @@ fn opens(row: &ReachGrantRow) -> String {
     }
 }
 
-/// Group rows by holder and label, newest first.
 pub fn summarize(orch: &Orchestrator, rows: &[ReachGrantRow]) -> Vec<HeldLabel> {
     let mut out: Vec<HeldLabel> = Vec::new();
     for row in rows {
@@ -327,7 +298,6 @@ pub fn summarize(orch: &Orchestrator, rows: &[ReachGrantRow]) -> Vec<HeldLabel> 
     out
 }
 
-/// The labels a run's project (or the run itself) holds now.
 pub async fn held_by_run(orch: &Orchestrator, run_id: &str) -> Result<Vec<HeldLabel>, String> {
     let facts = crate::authorization::holder::holder_facts_for_run(orch, run_id).await?;
     let project_id = facts.project_id.clone();
@@ -345,7 +315,6 @@ pub async fn held_by_run(orch: &Orchestrator, run_id: &str) -> Result<Vec<HeldLa
     Ok(summarize(orch, &rows))
 }
 
-/// The launch-context section: one line per held label, omitted when none.
 pub async fn launch_section(orch: &Orchestrator, run_id: &str) -> Option<String> {
     let held = held_by_run(orch, run_id).await.ok()?;
     if held.is_empty() {
@@ -365,17 +334,12 @@ pub async fn launch_section(orch: &Orchestrator, run_id: &str) -> Option<String>
     Some(out)
 }
 
-/// What a withheld-login refusal adds for a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantHint {
-    /// The run's project already holds this login: the sentence names the
-    /// label to cite, and it replaces the run-request offer.
     pub held: bool,
     pub sentence: String,
 }
 
-/// The sentence a withheld-login refusal carries for a run: the label to
-/// cite when its project holds the login, otherwise the grant filing.
 pub async fn withheld_login_sentence(
     orch: &Orchestrator,
     run_id: Option<&str>,
@@ -411,7 +375,6 @@ pub async fn withheld_login_sentence(
     )
 }
 
-/// Every label on the install, for the operator's list.
 pub async fn list_for_operator(orch: &Orchestrator) -> Result<Vec<HeldLabel>, String> {
     let rows = store::reach_grants(&orch.db.local, crate::authorization::WORKSPACE_ID)
         .await
@@ -419,9 +382,6 @@ pub async fn list_for_operator(orch: &Orchestrator) -> Result<Vec<HeldLabel>, St
     Ok(summarize(orch, &rows))
 }
 
-/// The operator revokes every live row one holder holds under `label`, and
-/// no other holder's. `operator` is the label the runner derived from the
-/// verified invoke identity.
 pub async fn revoke_label_as_operator(
     orch: &Orchestrator,
     holder_key: &str,
@@ -445,7 +405,6 @@ pub async fn revoke_label_as_operator(
     Ok(revoked)
 }
 
-/// The kinds a row of each reach names, for readers that group by kind.
 pub fn reach_kind(row: &ReachGrantRow) -> ReachKind {
     if row.widening.lifted_logins.is_empty() {
         ReachKind::Host

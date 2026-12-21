@@ -1,18 +1,3 @@
-//! The runner's client for the approvals service: the half of the phone
-//! approval ceremony that issues a challenge for a base merge, waits for the
-//! phone, claims the authorization, and reports what happened.
-//!
-//! Every response is decoded with unknown fields refused, against the shapes
-//! `fixtures/approvals/runner-routes-v1.json` records; the service's own tests
-//! assert it produces exactly those shapes. The canonical contract types in
-//! `cairn_common::approvals` stay canonical: a wire DTO converts into them and
-//! their `validate` runs.
-//!
-//! The signed Human assertion is verified here, by this runner, before anything
-//! is claimed. The service row saying "authorized" is not enough on its own:
-//! the assertion's signature, issuer, audience, organization, challenge, digest,
-//! and enrollment are what make the journaled attribution trustworthy.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -26,16 +11,11 @@ use serde::{Deserialize, Serialize};
 use cairn_core_base::api::{ApiConfig, RunnerCredential};
 use cairn_core_base::services::{HttpClient, HttpResponse};
 
-/// The `typ` header every Human approval assertion carries.
 pub const ASSERTION_TYP: &str = "cairn-approval+jwt";
 
-/// Why a call to the service did not produce the answer asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalsError {
-    /// No definitive answer: the request did not complete, the service failed
-    /// (5xx), or the answer did not decode. The act's state is unknown.
     Unreachable(String),
-    /// The service answered and declined.
     Refused { status: u16, message: String },
 }
 
@@ -52,7 +32,6 @@ impl std::fmt::Display for ApprovalsError {
     }
 }
 
-/// Display-only context for the phone. Never digested and never signed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalAdvisory {
@@ -69,19 +48,13 @@ pub struct ApprovalCheckCounts {
     pub pending: u32,
 }
 
-/// A challenge the service issued, in canonical form, with what the runner
-/// needs to verify the assertion that may follow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuedChallenge {
     pub challenge: ApprovalChallenge,
-    /// The `iss` the Human assertion for this challenge must carry.
     pub assertion_issuer: String,
-    /// The service confirmed it will state `phone_proof_algorithm` in this
-    /// challenge's assertion, so an assertion without it is refused.
     pub records_proof_algorithms: bool,
 }
 
-/// The issuing runner's view of a challenge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChallengeStatus {
     pub challenge_id: String,
@@ -120,11 +93,8 @@ pub struct EnrollmentSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimOutcome {
-    /// This call consumed the authorization.
     Claimed,
-    /// An earlier call with the same claim id already consumed it.
     AlreadyClaimed,
-    /// Nothing to consume: not authorized, superseded, or claimed by another id.
     Unavailable,
 }
 
@@ -151,8 +121,6 @@ pub enum InvalidationOutcome {
     Unavailable,
 }
 
-// ─── Wire shapes ───────────────────────────────────────────────────────────
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct IssueDto {
@@ -166,8 +134,6 @@ struct IssueDto {
     #[allow(dead_code)]
     advisory: Option<serde_json::Value>,
     assertion_issuer: String,
-    /// Present only when the service recorded this runner's
-    /// `recordsProofAlgorithms`; a service from before the field omits it.
     #[serde(default)]
     records_proof_algorithms: bool,
 }
@@ -242,12 +208,10 @@ fn digest_bytes(value: &str) -> Result<[u8; 32], ApprovalsError> {
     Ok(out)
 }
 
-/// Lowercase hex of a SHA-256 digest.
 pub fn digest_hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// An identifier that can sit in a URL path as it is.
 fn path_id(value: &str) -> Result<&str, ApprovalsError> {
     let safe = !value.is_empty()
         && value.len() <= 128
@@ -272,11 +236,6 @@ fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|error| ApprovalsError::Unreachable(format!("{what} did not decode: {error}")))
 }
 
-/// The approval service's signing keys, per API base, as last fetched.
-///
-/// Owned by whoever outlives the clients that verify against it (the
-/// orchestrator, in a runner), so a verification after the first skips the
-/// key-set fetch until a signature fails.
 #[derive(Debug, Default)]
 pub struct ApprovalKeys(Mutex<HashMap<String, Vec<String>>>);
 
@@ -292,7 +251,6 @@ impl ApprovalKeys {
     }
 }
 
-/// The runner's approvals-service client.
 pub struct ApprovalsClient<'a> {
     http: &'a dyn HttpClient,
     keys: Arc<ApprovalKeys>,
@@ -327,7 +285,6 @@ impl<'a> ApprovalsClient<'a> {
         headers
     }
 
-    /// Send, and separate "the service answered" from "we do not know".
     async fn send(
         &self,
         path: &str,
@@ -359,17 +316,14 @@ impl<'a> ApprovalsClient<'a> {
         }
     }
 
-    /// Ask the phone. A 409 `no_live_enrollment` is the service saying no phone
-    /// in this organization can accept the intent's installation.
     pub async fn issue(
         &self,
         intent: &BaseMergeIntentV2,
         advisory: &ApprovalAdvisory,
     ) -> Result<IssuedChallenge, ApprovalsError> {
-        // `recordsProofAlgorithms` tells the service this runner decodes the
-        // assertion's `phone_proof_algorithm` claim and the appearance's
-        // `algorithms`; without it the service mints the shape a runner from
-        // before those fields decodes. A service from before them ignores it.
+        // WHY: `recordsProofAlgorithms` asks for the assertion's `phone_proof_algorithm` claim
+        // and the appearance's `algorithms`; without it the service mints the legacy shape, and
+        // a service from before the fields ignores it.
         let body = serde_json::json!({
             "intent": intent,
             "advisory": advisory,
@@ -473,8 +427,6 @@ impl<'a> ApprovalsClient<'a> {
         }
     }
 
-    /// Report that the approved intent no longer describes reality, so the
-    /// phone shows `stale_ref`.
     pub async fn invalidate(
         &self,
         challenge_id: &str,
@@ -503,8 +455,6 @@ impl<'a> ApprovalsClient<'a> {
         }
     }
 
-    /// One enrollment's standing, or `None` when the organization has no such
-    /// enrollment.
     pub async fn enrollment(
         &self,
         enrollment_id: &str,
@@ -518,7 +468,6 @@ impl<'a> ApprovalsClient<'a> {
         }
     }
 
-    /// The organization's live approval phones.
     pub async fn enrollments(&self) -> Result<Vec<EnrollmentSummary>, ApprovalsError> {
         let response = self.send("runner/enrollments", None).await?;
         if response.status != 200 {
@@ -527,7 +476,6 @@ impl<'a> ApprovalsClient<'a> {
         decode::<EnrollmentsDto>("the enrollment list", &response).map(|dto| dto.enrollments)
     }
 
-    /// The Ed25519 public keys (`x`, base64url) the API signs with.
     pub async fn jwks(&self) -> Result<Vec<String>, ApprovalsError> {
         let response = self
             .http
@@ -565,9 +513,6 @@ impl<'a> ApprovalsClient<'a> {
         Ok(keys)
     }
 
-    /// [`verify_service_assertion`] against this deployment's keys: cached per
-    /// API base, and fetched again once if verification fails, in case the
-    /// service rotated its key.
     pub async fn verify_assertion(
         &self,
         token: &str,
@@ -577,9 +522,6 @@ impl<'a> ApprovalsClient<'a> {
         let base = self.api.base_url().to_string();
         if let Some(keys) = self.keys.get(&base) {
             match verify_service_assertion(token, &keys, expected, now) {
-                // Only a rejection that could mean a rotated key fetches again. A
-                // claims rejection already verified under a cached key, so new
-                // keys would not change it.
                 Err(AssertionRejection::InvalidSignature(_)) => {}
                 verdict => return verdict,
             }
@@ -593,8 +535,6 @@ impl<'a> ApprovalsClient<'a> {
     }
 }
 
-/// Everything a Human approval assertion must match for this runner to act on
-/// it.
 #[derive(Debug, Clone)]
 pub struct AssertionExpectation<'a> {
     pub issuer: &'a str,
@@ -602,40 +542,23 @@ pub struct AssertionExpectation<'a> {
     pub organization: &'a str,
     pub challenge_id: &'a str,
     pub intent_digest: &'a [u8; 32],
-    /// The enrollment the project's policy selected. An approval from any other
-    /// phone in the organization is not this project's approval.
     pub enrollment_id: &'a str,
-    /// The service confirmed on issuance that it states the phone's proof
-    /// algorithm ([`IssuedChallenge::records_proof_algorithms`]). A missing
-    /// claim then means an altered assertion or a faulty service, never a
-    /// legacy one, so it is refused rather than read as P-256.
     pub requires_phone_proof_algorithm: bool,
 }
 
-/// Why an assertion was not accepted, in the journal's vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssertionRejection {
-    /// The signature, header, issue time, digest, or enrollment is wrong.
     InvalidSignature(String),
-    /// It was minted for another issuer, audience, or organization.
     WrongAudience(String),
-    /// The key set could not be read, so nothing could be verified.
     KeysUnavailable(String),
-    /// The signature verified under the service's key, but the claims do not
-    /// satisfy this runner's contract: version or validation drift between
-    /// service and runner, not a forgery.
     ClaimsRejected(String),
 }
 
 impl AssertionRejection {
-    /// The `merge_attempt_events` state this rejection is journaled as.
     pub fn journal_state(&self) -> ApprovalOutcome {
         match self {
             Self::WrongAudience(_) => ApprovalOutcome::WrongAudience,
             Self::InvalidSignature(_) => ApprovalOutcome::InvalidSignature,
-            // Nothing was authorized either way, and neither is a forgery: the
-            // keys could not be read, or the service signed claims this runner
-            // cannot accept.
             Self::KeysUnavailable(_) | Self::ClaimsRejected(_) => ApprovalOutcome::Failed,
         }
     }
@@ -650,8 +573,6 @@ impl AssertionRejection {
     }
 }
 
-/// The longest claims-rejection detail kept. It reaches the journal and the
-/// operator's sentence, and a decoding error can be long.
 const CLAIMS_DETAIL_MAX_BYTES: usize = 300;
 
 fn claims_rejected(error: serde_json::Error) -> AssertionRejection {
@@ -669,22 +590,10 @@ fn claims_rejected(error: serde_json::Error) -> AssertionRejection {
     AssertionRejection::ClaimsRejected(detail)
 }
 
-/// The algorithm of every key in an approvals key set: `keys` hold Ed25519
-/// public keys only, and the header must say `EdDSA`. The Human appearance
-/// names it as the service-assertion half of its proof algorithms. When the
-/// key set holds several algorithms, this must become the algorithm of the key
-/// that verified the signature.
+// WHY: approvals key sets hold Ed25519 keys only; once they hold several algorithms this
+// must become the algorithm of the key that verified the signature.
 const ASSERTION_PROOF_ALGORITHM: ProofAlgorithm = ProofAlgorithm::Ed25519;
 
-/// Verify a `cairn_human_approval` assertion completely: the EdDSA signature
-/// under one of `keys`, the `cairn-approval+jwt` type, an issue time not in
-/// the future at `now`, the canonical claims
-/// ([`ServiceApprovalAssertion::validate`]), and that the approving enrollment
-/// is the one the policy selected. The assertion has no expiry to judge: it is
-/// attribution evidence, and the claim that follows spends it exactly once.
-///
-/// The returned appearance states its proof algorithms: the phone's from the
-/// signed `phone_proof_algorithm` claim, the assertion's from the verifying key.
 pub fn verify_service_assertion(
     token: &str,
     keys: &[String],
@@ -701,14 +610,15 @@ pub fn verify_service_assertion(
         return Err(invalid("the assertion is not a cairn-approval+jwt"));
     }
     let mut validation = Validation::new(Algorithm::EdDSA);
-    // Issue time, issuer, and audience are judged below against `now` and the
-    // canonical claims, so each failure is named rather than folded into one.
+    // WHY: the assertion has no expiry: it is attribution evidence the claim spends once.
+    // Issue time, issuer and audience are judged below so each failure is named rather than
+    // folded into one.
     validation.validate_exp = false;
     validation.validate_nbf = false;
     validation.validate_aud = false;
     validation.required_spec_claims.clear();
-    // The signature first, over claims of any shape, so a strict decoding
-    // failure is never mistaken for a forgery.
+    // WHY: the signature first, over claims of any shape, so a strict decoding failure is
+    // never mistaken for a forgery.
     let verified = keys
         .iter()
         .filter_map(|x| DecodingKey::from_ed_components(x).ok())
@@ -763,7 +673,6 @@ mod tests {
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 
     const FIXTURE: &str = include_str!("../../../../fixtures/approvals/runner-routes-v1.json");
-    /// RFC 8032's first test seed, the one the fixture is signed with.
     const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 
     fn fixture() -> serde_json::Value {
@@ -820,7 +729,6 @@ mod tests {
             .unwrap()
     }
 
-    /// The fixture's claims, re-signed with the fixture key after `edit`.
     fn resign(edit: impl FnOnce(&mut serde_json::Value), header: Header) -> String {
         use base64::Engine as _;
         let jwt = fixture()["assertion"]["jwt"].as_str().unwrap().to_string();
@@ -869,8 +777,6 @@ mod tests {
             cairn_common::identity::PrincipalRef::Human { .. }
         ));
         assert_eq!(claims.appearance.principal(), &claims.principal);
-        // A production-shaped enrollment id, which an earlier CredentialRef
-        // rule refused, so a real approval failed as a forgery.
         assert_eq!(
             serde_json::to_value(&claims.appearance).unwrap()["verification"]["credential_ref"],
             format!(
@@ -898,7 +804,6 @@ mod tests {
         };
         let both = vec![ProofAlgorithm::P256EcdsaSha256, ProofAlgorithm::Ed25519];
 
-        // The current shape: the service's signed claim names the phone half.
         let claims = verify_service_assertion(
             fixture["assertion"]["jwt"].as_str().unwrap(),
             &keys(),
@@ -916,8 +821,6 @@ mod tests {
             serde_json::json!(["p256_ecdsa_sha256", "ed25519"])
         );
 
-        // An assertion minted for a runner that did not declare it reads the
-        // claim carries neither; before the phone cutoff it reads as P-256.
         let legacy = verify_service_assertion(
             fixture["assertion"]["legacyJwt"].as_str().unwrap(),
             &keys(),
@@ -928,8 +831,6 @@ mod tests {
         assert_eq!(legacy.phone_proof_algorithm, None);
         assert_eq!(stated(&legacy), both);
 
-        // Once the service confirmed it states the claim for this challenge,
-        // its absence is not legacy: the assertion is refused.
         let declared = AssertionExpectation {
             requires_phone_proof_algorithm: true,
             ..expect.clone()
@@ -971,7 +872,6 @@ mod tests {
             );
         };
 
-        // Altered without the service's key: the signature no longer verifies.
         let jwt = fixture["assertion"]["jwt"].as_str().unwrap();
         let parts: Vec<&str> = jwt.split('.').collect();
         let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -987,27 +887,21 @@ mod tests {
         );
         refused(&tampered);
 
-        // Signed, but inconsistent: each fails the gate.
         for edit in [
-            // The claim no longer matches the phone half of the appearance.
             (|c: &mut serde_json::Value| c["phone_proof_algorithm"] = "ml_dsa_65_p256".into())
                 as fn(&mut serde_json::Value),
-            // The claim is stripped while the appearance still states one.
             |c| {
                 c.as_object_mut().unwrap().remove("phone_proof_algorithm");
             },
-            // The appearance states algorithms with no claim behind them.
             |c| {
                 c.as_object_mut().unwrap().remove("phone_proof_algorithm");
                 c["appearance"]["verification"]["algorithms"] =
                     serde_json::json!(["ml_dsa_65_p256", "ed25519"]);
             },
-            // Not an algorithm a phone signs with.
             |c| {
                 c["phone_proof_algorithm"] = "ed25519".into();
                 c["appearance"]["verification"]["algorithms"][0] = "ed25519".into();
             },
-            // The assertion half disagrees with the key that verified it.
             |c| {
                 c["appearance"]["verification"]["algorithms"][1] = "ml_dsa_65_ed25519".into();
             },
@@ -1036,10 +930,8 @@ mod tests {
             let rejection = verify_service_assertion(token, &keys(), &expect, now).unwrap_err();
             assert_eq!(rejection.journal_state(), state, "{rejection:?}");
         };
-        // The control: re-signing unchanged claims still verifies.
         verify_service_assertion(&resign(|_| {}, approval_header()), &keys(), &expect, now)
             .unwrap();
-        // Elapsed time is not a reason to refuse: a day after issue it verifies.
         verify_service_assertion(
             fixture["assertion"]["jwt"].as_str().unwrap(),
             &keys(),
@@ -1048,18 +940,15 @@ mod tests {
         )
         .unwrap();
 
-        // Bad signature: one byte of the signature flipped.
         let jwt = fixture["assertion"]["jwt"].as_str().unwrap();
         let mut forged = jwt.to_string();
         let last = forged.pop().unwrap();
         forged.push(if last == 'A' { 'B' } else { 'A' });
         check(&forged, ApprovalOutcome::InvalidSignature);
-        // Wrong typ.
         check(
             &resign(|_| {}, Header::new(Algorithm::EdDSA)),
             ApprovalOutcome::InvalidSignature,
         );
-        // An algorithm other than EdDSA.
         let hs = encode(
             &Header {
                 typ: Some(ASSERTION_TYP.to_string()),
@@ -1070,8 +959,6 @@ mod tests {
         )
         .unwrap();
         check(&hs, ApprovalOutcome::InvalidSignature);
-        // The service's key signed claims this runner cannot accept: a
-        // contract mismatch, failed closed and never journaled as a forgery.
         let claims_rejected = |token: String| {
             let rejection = verify_service_assertion(&token, &keys(), &expect, now).unwrap_err();
             assert_eq!(
@@ -1094,12 +981,10 @@ mod tests {
             |claims| claims["surprise"] = true.into(),
             approval_header(),
         ));
-        // A lifetime is not part of this contract, so a claim naming one is refused.
         claims_rejected(resign(
             |claims| claims["exp"] = (now + 300).into(),
             approval_header(),
         ));
-        // Issued in the future.
         check(
             &resign(
                 |claims| claims["iat"] = (now + 61).into(),
@@ -1107,7 +992,6 @@ mod tests {
             ),
             ApprovalOutcome::InvalidSignature,
         );
-        // Wrong audience, issuer, organization.
         check(
             &resign(
                 |claims| claims["aud"] = "cairn-runner:other".into(),
@@ -1132,7 +1016,6 @@ mod tests {
             ),
             ApprovalOutcome::WrongAudience,
         );
-        // Wrong digest.
         check(
             &resign(
                 |claims| claims["intent_digest_sha256"] = "00".repeat(32).into(),
@@ -1140,7 +1023,6 @@ mod tests {
             ),
             ApprovalOutcome::InvalidSignature,
         );
-        // Approved on a phone other than the selected one.
         let other = AssertionExpectation {
             enrollment_id: "cae_other",
             ..expect.clone()
@@ -1231,7 +1113,6 @@ mod tests {
         );
         assert_eq!(client.enrollments().await.unwrap().len(), 1);
 
-        // Every recorded status and standing decodes.
         for (_, body) in responses["status"].as_object().unwrap() {
             serde_json::from_value::<StatusDto>(body.clone()).unwrap();
         }
@@ -1246,14 +1127,12 @@ mod tests {
         )
         .unwrap();
 
-        // Every request carried the runner's bearer.
         let bearer = format!("Bearer {}", credential().token());
         assert!(http
             .requests()
             .iter()
             .all(|request| request.authorization() == Some(bearer.as_str())));
 
-        // A field the service added that this runner does not know is refused.
         let mut extra = responses["status"]["pending"].clone();
         extra["surprise"] = true.into();
         http = MockHttpClient::new().respond_to("/approvals/challenges/", respond(200, &extra));
@@ -1298,7 +1177,6 @@ mod tests {
                 message: "no_live_enrollment".to_string()
             })
         );
-        // An identifier that would change the path is never sent.
         assert!(client.status("../tokens").await.is_err());
     }
 }

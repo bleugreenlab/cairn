@@ -6,67 +6,23 @@ use serde_json::Value;
 
 pub type TranscriptRow = (String, i32, String, String);
 
-/// Transcript event type for a resume prompt Cairn synthesized for itself.
-///
-/// A resume that carries no operator content still needs prompt text, and Cairn
-/// writes it (`SYNTHETIC_CONTINUATION_PROMPT`). Namespacing the stored event
-/// away from plain `user` is what makes the attribution correct by construction:
-/// no projection that renders `user` as the operator can reach this row, and
-/// each projection opts in deliberately with [`CONTINUATION_MARKER_LINE`]
-/// (CAIRN-3175).
+// WHY: namespaced away from plain `user` so no projection that renders `user` as the operator
+// reaches a prompt Cairn wrote for itself; each projection opts in with CONTINUATION_MARKER_LINE.
 pub const CONTINUATION_EVENT_TYPE: &str = "user:continuation";
 
-/// The one line every text projection renders for a [`CONTINUATION_EVENT_TYPE`]
-/// event. The prompt body is deliberately not shown: it is Cairn's own wake
-/// text, not conversation, and it stays addressable in the raw stream.
 pub const CONTINUATION_MARKER_LINE: &str = "· [automatic resume — no operator message]";
 
-/// Transcript event type for the prompt a job was launched with.
-///
-/// The third member of the namespaced user-slot family (after
-/// [`CONTINUATION_EVENT_TYPE`] and `user:seed`), and for the same reason: a job's
-/// opening prompt occupies the user slot because that is the only channel a
-/// launch has, but nobody typed it. Cairn composes it from the issue's resolved
-/// inputs, so its author is whoever filed the issue — for a delegated child, the
-/// coordinator or thread that spawned it.
-///
-/// That authorship is what makes the plain `user` type actively wrong rather than
-/// merely imprecise. A watching parent receives its child's chat as ride-along
-/// catch-up context, and a launch event typed `user` renders there as
-/// `**User:** …` — echoing the parent's own issue description back at it as if
-/// someone had sent it (CAIRN-3408, the surface adjacent to CAIRN-3390's operator
-/// digest). Namespacing fixes the attribution by construction at every
-/// projection at once, rather than teaching each renderer to guess authorship
-/// from content.
+// WHY: a launch prompt fills the user slot but nobody typed it; typed `user`, a watching parent's
+// ride-along catch-up would echo its own issue description back as `**User:**`, so it is namespaced
+// for every projection at once.
 pub const LAUNCH_EVENT_TYPE: &str = "user:launch";
 
-/// The speaker label full-fidelity projections give a [`LAUNCH_EVENT_TYPE`]
-/// event.
-///
-/// Unlike a continuation or a seed, a launch prompt has a body worth reading —
-/// it is the task itself, and a session reseeded from a digest needs it to know
-/// what it was asked to do. So the faithful projections keep the content and
-/// correct only the attribution; it is the skim projections that collapse it to
-/// [`LAUNCH_MARKER_LINE`].
 pub const LAUNCH_LABEL: &str = "**Launch prompt:** ";
 
-/// The one line skim projections render for a [`LAUNCH_EVENT_TYPE`] event.
-///
-/// A digest exists to tell a reader what happened; the task a node was given is
-/// not something that happened, and for the parent that authored it the body is
-/// pure echo. It stays addressable at the issue, at `{node}/chat/turn/1`, and in
-/// the raw stream.
 pub const LAUNCH_MARKER_LINE: &str = "· [launch prompt — the task this node was given]";
 
-/// The speaker label full-fidelity projections give a `system:error` event: the
-/// host's record of why a turn failed, not something any participant said.
 pub(crate) const ERROR_LABEL: &str = "**System error:** ";
 
-/// Format transcript rows into markdown without truncation.
-///
-/// Intended for reuse in places where we need a faithful text rendering of the
-/// visible conversation, such as `cairn://.../chat` reads and resume fallback
-/// prompt construction.
 pub fn format_transcript_full(events: &[TranscriptRow]) -> String {
     let mut transcript = String::new();
 
@@ -134,10 +90,8 @@ pub fn format_transcript_full(events: &[TranscriptRow]) -> String {
                 transcript.push_str("\n\n");
             }
             LAUNCH_EVENT_TYPE => {
-                // Full fidelity: keep the body, fix the speaker. This projection
-                // backs the resume-fallback prompt, so dropping the task text
-                // here would strand a rebuilt session with no statement of what
-                // it is doing.
+                // WHY: this projection backs the resume-fallback prompt, so the task text stays:
+                // dropping it would strand a rebuilt session with no statement of what it is doing.
                 if let Some(content) = event_data.get("content").and_then(|c| c.as_str()) {
                     if !content.is_empty() {
                         transcript.push_str(LAUNCH_LABEL);
@@ -156,9 +110,6 @@ pub fn format_transcript_full(events: &[TranscriptRow]) -> String {
                 }
             }
             "system:session_boundary" | "system:compact_boundary" => {
-                // A rebuilt session reads this projection as its own history, so
-                // it should know the seam it is standing on rather than seeing a
-                // conversation that appears to have run continuously.
                 if let Some(line) = system_boundary_line(event_type, &event_data) {
                     transcript.push_str(&line);
                     transcript.push_str("\n\n");
@@ -175,8 +126,6 @@ pub fn format_transcript_full(events: &[TranscriptRow]) -> String {
     }
 }
 
-/// The `**System:** …` line a session or compaction boundary reads as in the
-/// full-fidelity projections, or `None` for any other event type.
 pub fn system_boundary_line(event_type: &str, event_data: &Value) -> Option<String> {
     let raw = event_data.get("raw");
     let field = |name: &str| {
@@ -235,10 +184,6 @@ mod tests {
 
     #[test]
     fn format_transcript_full_labels_a_launch_prompt_without_claiming_a_speaker() {
-        // This is the full-fidelity projection — it backs `/chat/raw` and the
-        // resume-fallback prompt — so a launch prompt keeps its body: a session
-        // rebuilt from it would otherwise have no statement of its task. What it
-        // must not do is attribute that body to a person (CAIRN-3408).
         let task = "Fix the panic in the CLI logger";
         let events = vec![(
             "run-1".to_string(),

@@ -1,25 +1,3 @@
-//! The `cairn://executors` family: the fleet as an agent reads it.
-//!
-//! Two representations over one cached projection. The collection answers "what
-//! machines exist and what can they do" — the question an agent has before it
-//! decides a batch belongs somewhere specific. The item answers "what is that
-//! machine doing right now, and is anything wrong with it" — the question behind
-//! a placement refusal.
-//!
-//! Three properties hold across both, and each is load-bearing:
-//!
-//! - **Names, never identities.** A machine is addressed here by exactly the
-//!   name a placement request accepts, so what an agent can read is what it can
-//!   target. Opaque executor and device identifiers stay inside the runner; an
-//!   address an agent cannot discover is not an address.
-//! - **Timestamped readings or named gaps.** Every machine number is a
-//!   [`Measurement`], rendered with the instant it was taken or with the reason
-//!   there is no reading. A gap is never printed as a zero: "this platform
-//!   cannot answer" and "this machine has no memory left" are opposite facts.
-//! - **Cached state only.** The read serves what the runner already holds. It
-//!   never probes an executor and never provokes fleet-wide sampling, so
-//!   inspecting the fleet costs nothing that running work would notice.
-
 use cairn_common::executor_protocol::{
     BindingEvent, DeclineReason, ExecutorHealthStatus, ExecutorInspection, FleetPublisher,
     MachineRole, PlacementDecision, PlacementOutcome, PlacementPrediction, PlacementReason,
@@ -35,7 +13,6 @@ use cairn_common::executor_protocol::{
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_fleet::rollout_runtime::{duration_ms, hold_remaining};
 
-/// The `Lease:` line on one machine's page.
 pub(crate) fn render_lease_line(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     executor_id: &str,
@@ -166,7 +143,6 @@ pub(crate) fn render_lease_json(
     serde_json::to_string_pretty(&value).map_err(|error| error.to_string())
 }
 
-/// `cairn://executors/<name>/lease`: the machine's lease, or that it has none.
 pub(crate) async fn render_lease(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     name: &str,
@@ -335,13 +311,6 @@ pub(crate) mod projection;
 pub(crate) use attribution::running_attributions;
 use attribution::RunningAttributions;
 
-/// Questions held back from their next answer because an earlier answer may
-/// still be running, or nothing when none are.
-///
-/// The collection lists every one, including those that never reached a
-/// machine; a machine's own page lists the ones it holds. Read-only on purpose:
-/// the only escape is an operator naming the overlap in the app, because this
-/// resource's writes arrive with no person behind them.
 pub(crate) fn render_blocked_questions(
     blocked: &[cairn_core::internal::fleet::BlockedQuestion],
     journal_error: Option<&str>,
@@ -374,10 +343,6 @@ pub(crate) fn render_blocked_questions(
     out
 }
 
-/// This runner's own private agent-session lanes and the ephemeral-call lanes
-/// that share their host memory. Kept at collection scope because both run on
-/// the runner, not on any executor; rendered from each promoter's last
-/// recorded decision, never a fresh probe.
 pub(crate) fn render_session_admission(
     sessions: &[cairn_db::storage::LaneBudget],
     calls: &[cairn_core::internal::execution::jobs::CallLaneBudget],
@@ -419,10 +384,6 @@ pub(crate) fn render_session_admission(
     out
 }
 
-/// A host's fresh-pipe floor as one line (cairn/6023): whether new processes
-/// are admitted there, on what reading, and how it clears. Never part of the
-/// link line, which says only whether the machine is reachable, and never
-/// green without a measurement: an unsampled or unsupported host says why.
 pub(crate) fn pipe_floor_line(
     assessment: &cairn_common::pipe_health::PipeHealthAssessment,
 ) -> String {
@@ -467,8 +428,6 @@ fn executor_pipe_floor(
     }
 }
 
-/// The runner host's own floor, which gates its agent processes rather than
-/// any executor's work.
 pub(crate) fn render_runner_pipe_floor(
     assessment: &cairn_common::pipe_health::PipeHealthAssessment,
 ) -> String {
@@ -478,7 +437,6 @@ pub(crate) fn render_runner_pipe_floor(
     )
 }
 
-/// The persisted host-memory groups, read strictly from the fleet settings.
 pub(crate) fn render_host_memory_groups(config_dir: &std::path::Path) -> String {
     let mut out = String::from("\n## Host-memory groups (persisted)\n\n");
     match cairn_core::config::settings::read_fleet_strict(config_dir) {
@@ -494,11 +452,6 @@ pub(crate) fn render_host_memory_groups(config_dir: &std::path::Path) -> String 
     out
 }
 
-/// The identity a bootstrap writes into every resident executor.
-///
-/// Kept at collection scope because it belongs to the runner, not to any one
-/// machine. An operator can compare this value with a remote daemon's refusal
-/// without reading runner logs or guessing which configured endpoint won.
 pub(crate) fn render_listener_identity(listener: Option<&ExecutorListenerAdvertisement>) -> String {
     match listener {
         Some(listener) => format!(
@@ -509,10 +462,6 @@ pub(crate) fn render_listener_identity(listener: Option<&ExecutorListenerAdverti
         None => "\n## Executor listener\n\nNot configured; this runner accepts no resident remote executors.\n".to_string(),
     }
 }
-// Deliberately its own statement rather than folded into the import above. That
-// list is edited by whoever touches the reservation rendering; keeping the
-// fleet-visibility types on a separate line means two branches working on this
-// file do not collide on one line neither of them cares about.
 use cairn_common::executor_protocol::{
     AllocatorState, BuildPrerequisiteStatus, EnrolledRemote, ExecutorCapabilities,
     ExecutorListenerAdvertisement, GenerationEndMemory, RemoteArtifactFault, RemoteAttachAttempt,
@@ -540,14 +489,6 @@ use cairn_common::executor_protocol::{
 use cairn_core::internal::fleet::management::{EnrollmentCleanup, EnrollmentOperation};
 use cairn_fleet::pools::{derive_pools, FAST_LINK_FLOOR_GBPS};
 
-/// The runner's own abnormal restart, when it had one.
-///
-/// Every machine in this resource attaches to one runner, so a runner that
-/// killed itself is a fleet-level fact: it is why links reset, why work was
-/// interrupted, and why an executor's heartbeat age reads younger than the work
-/// it was doing. Rendering it first is the same rule the machines already follow
-/// -- a reading or a named gap, never silence. A runner that came up cleanly has
-/// nothing to say here and says nothing.
 fn runner_restart_section(exit: Option<&AbnormalExit>, captured_at_unix_ms: u64) -> String {
     let Some(exit) = exit else {
         return String::new();
@@ -564,8 +505,8 @@ fn runner_restart_section(exit: Option<&AbnormalExit>, captured_at_unix_ms: u64)
     ));
     out.push_str(&format!("- Cause: {}\n", exit.reason));
     out.push_str(&format!("- Predecessor pid: {}\n", exit.pid));
-    // The report is resolved now rather than stored, because the OS writes it
-    // seconds after the abort -- after the successor has already booted.
+    // WHY: The report is resolved now rather than stored, because the OS writes it seconds after
+    // the abort, after the successor has already booted.
     match crash_report_for(exit) {
         Some(path) => out.push_str(&format!("- Crash report: {}\n\n", path.display())),
         None => out.push_str(
@@ -586,10 +527,6 @@ pub(crate) fn render_attach_log(remote: &EnrolledRemote, captured_at_unix_ms: u6
         "- Attempted: {}\n",
         age(captured_at_unix_ms.saturating_sub(attempt.attempted_at_unix_ms))
     ));
-    // The same helper the summary line uses. `duration_ms` renders a decimal
-    // minute, so one uptime read as "7m" beside the machine and "7.0m" in its
-    // own log — two spellings of one quantity, which this test has been failing
-    // on. Uptime has one rendering.
     if let Some(uptime) = attempt.held_for_ms {
         out.push_str(&format!("- Link held: {}\n", held(uptime)));
     }
@@ -603,8 +540,6 @@ pub(crate) fn render_attach_log(remote: &EnrolledRemote, captured_at_unix_ms: u6
     out
 }
 
-/// What retiring a machine's pre-inversion executor found and did, as the
-/// attach log states it. Empty when no retirement has run.
 pub(crate) fn retirement_lines(retired: &[String]) -> String {
     match retired {
         [] => String::new(),
@@ -638,9 +573,6 @@ fn render_connection_timeline(
         if let Some(reason) = &transition.reason {
             evidence.push(reason.clone());
         }
-        // Before the stderr, which can run to many lines: the size a machine
-        // died at is the first thing an operator investigating a kill is
-        // looking for, and it must not be buried under a log tail.
         if let Some(memory) = &transition.memory_at_generation_end {
             evidence.push(generation_end_memory_summary(
                 memory,
@@ -665,24 +597,9 @@ fn render_connection_timeline(
     out
 }
 
-/// How big the executor process was when its generation ended.
-///
-/// The one line a machine killed for its size could not previously produce
-/// anywhere: its own telemetry died with it, and the process that replaced it
-/// reported a fresh start. Both the size and the allocator split are here,
-/// because after the fact they are read together — the size says whether memory
-/// was the cause, and the split says where the fix belongs.
-///
-/// The age stated is the reading's own, from when the executor took it, not
-/// from when the runner received the heartbeat carrying it. A sampler starves
-/// under the pressure that ends the process, so the last heartbeat can be
-/// recent while the reading inside it is minutes old. Aging the reading by the
-/// heartbeat printed "measured 1s before it ended" beside a 2 GiB reading of a
-/// process the kernel killed at 10 GiB (CAIRN-4627).
-///
-/// Past the sampler's own bound the reading is not a size at all: it is the
-/// last thing the executor measured before it stopped measuring, and it is
-/// rendered as that.
+// WHY: The age is the reading's own, from when the executor took it, not the heartbeat's: a sampler
+// starves under the pressure that ends the process, so the last heartbeat can be recent while the
+// reading inside it is minutes old.
 fn generation_end_memory_summary(memory: &GenerationEndMemory, occurred_at_unix_ms: u64) -> String {
     let resident = &memory.process.resident_bytes;
     let Some(size) = resident.value() else {
@@ -699,8 +616,6 @@ fn generation_end_memory_summary(memory: &GenerationEndMemory, occurred_at_unix_
             before_end(MACHINE_READING_STALE_AFTER_MS),
         );
     }
-    // The allocator split is read beside the size, so it has to be as fresh as
-    // the size to mean anything next to it.
     let allocator = &memory.process.allocator;
     let allocator = match allocator.value() {
         Some(state)
@@ -733,17 +648,6 @@ fn connection_phase_label(phase: RemoteConnectionPhase) -> &'static str {
     }
 }
 
-/// A machine waiting on a publication is not a machine with a problem, and the
-/// two get different registers below.
-///
-/// Render the fleet collection: one line per machine, plus the toolchains and
-/// load an agent weighs before targeting one.
-///
-/// Enrolled machines that are not attached are listed too, under their own
-/// heading. They cannot be targeted, but omitting them is what let three
-/// machines disappear from this resource for hours while their enrollments sat
-/// intact: an empty fleet and a fleet whose machines are all unreachable are
-/// opposite facts, and this rendering has to be able to tell them apart.
 #[cfg(test)]
 pub(crate) fn render_executors(
     executors: &[ExecutorInspection],
@@ -766,12 +670,6 @@ pub(crate) fn render_executors(
     )
 }
 
-/// The fleet listing, with every `publishOnly` executor among `publishers`
-/// taken out of the machines. A publisher is a role its host has, not a
-/// machine (docs/executor.md, "Publishes only"): it is not listed, counted,
-/// put in the role census or in a model pool, and its host's row carries one
-/// `Publisher:` line instead. One alone on its host, with no row to fold
-/// into, is named in a short section of its own below the machines.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_fleet(
     executors: &[ExecutorInspection],
@@ -831,9 +729,6 @@ pub(crate) fn render_fleet(
                 "# Executors\n\nNo executor is attached to this runner.\n\nThe runner supervises a colocated executor named `local`; if nothing is listed here it is not currently attached. Enrolled machines are added with `cairn executor add <user@host>`.\n",
             )
         };
-        // Deliberately rendered even here. An empty fleet right after a runner
-        // abort is not a quiet fleet; it is the aftermath, and that is precisely
-        // the moment the restart explains what is being read.
         empty.push_str(&runner_restart_section(
             replaced_abnormal_exit,
             captured_at_unix_ms,
@@ -1012,11 +907,6 @@ pub(crate) fn render_fleet(
     out
 }
 
-/// Publishers with no host row to fold into: alone on their host, beside
-/// only other publishers, or beside an ordinary executor this listing does
-/// not show. Still not machines: they take publication legs only, so nothing
-/// else can be placed on them. Publishers of one machine are listed together,
-/// under the one the others fold into.
 fn lone_publishers_section(publishers: &[&FleetPublisher]) -> String {
     if publishers.is_empty() {
         return String::new();
@@ -1056,9 +946,6 @@ fn lone_publishers_section(publishers: &[&FleetPublisher]) -> String {
     out
 }
 
-/// The publisher section of a host machine's page: each publisher that shares
-/// it, whether it can publish now, and where its full detail is. Nothing when
-/// no publisher shares the machine.
 pub(crate) fn render_host_publisher(
     host_executor_id: &str,
     publishers: &[FleetPublisher],
@@ -1088,10 +975,6 @@ pub(crate) fn render_host_publisher(
     out
 }
 
-/// A publisher's own page, retitled so it reads as the publisher on its host
-/// rather than as a machine: its `# Executor <name>` heading gives way to one
-/// that names the host, and the executor facts follow unchanged. Any other
-/// executor's page is returned as it is.
 pub(crate) fn frame_as_publisher(
     page: String,
     executor_id: &str,
@@ -1120,11 +1003,6 @@ pub(crate) fn frame_as_publisher(
     format!("{opening}{body}")
 }
 
-/// The review lanes the lane breaker holds, or nothing when there are none.
-///
-/// They belong beside the machines because "is this lane failing because of a
-/// machine?" is the question an operator brings here, and a held lane is the
-/// answer that it fails the same way on every machine it can reach.
 pub(crate) fn render_held_lanes(
     held: &Result<Vec<cairn_core::internal::execution::lane_breaker::HeldLane>, String>,
 ) -> String {
@@ -1156,9 +1034,6 @@ pub(crate) fn render_held_lanes(
     out
 }
 
-/// The `## Room line` section of one machine's page: the main-cadence lanes
-/// that take its next freed room, and how many requests wait behind them, or
-/// nothing when no such lane waits for it.
 pub(crate) fn render_room_line(
     line: &cairn_fleet::queue::RoomLine,
     machine: &str,
@@ -1192,12 +1067,6 @@ pub(crate) fn render_room_line(
     out
 }
 
-/// The fleet-wide line for machines refused on protocol that this runner
-/// cannot repair, or nothing when there are none.
-///
-/// It sits beside the attached count because it is the same kind of fact: how
-/// much of the fleet can take work. Leaving it to each machine's own line is how
-/// five machines read as merely absent after a protocol bump.
 fn stranded_summary(enrolled: &[&EnrolledRemote]) -> String {
     let stranded: Vec<_> = enrolled
         .iter()
@@ -1227,12 +1096,6 @@ fn stranded_summary(enrolled: &[&EnrolledRemote]) -> String {
     )
 }
 
-/// Render an enrollment that is still running, or the one that most recently
-/// failed, for a name that has no machine behind it yet.
-///
-/// This is what makes an enrollment legible while it happens: the alternative is
-/// a name that reads as unknown for the several minutes an SSH bootstrap takes,
-/// which is indistinguishable from a name that was never enrolled at all.
 pub(crate) fn render_enrollment(
     operation: &EnrollmentOperation,
     captured_at_unix_ms: u64,
@@ -1265,8 +1128,6 @@ pub(crate) fn render_enrollment(
     out
 }
 
-/// The line naming the models placement holds resident on a machine, or
-/// nothing when it holds none.
 fn model_residents_line(
     residents: &[cairn_common::executor_protocol::MachineModelResident],
 ) -> String {
@@ -1371,7 +1232,6 @@ fn owned_drain_lines(state: &cairn_common::executor_protocol::ExecutorDrainState
     out
 }
 
-/// Resident work continues while new admission is refused.
 fn drain_line(executor: &ExecutorInspection) -> String {
     if !executor.drain_state.effective_refusal {
         return "no".to_string();
@@ -1394,15 +1254,6 @@ fn drain_line(executor: &ExecutorInspection) -> String {
     )
 }
 
-/// Render one enrolled machine that is not attached.
-///
-/// Deliberately short. Everything the full executor rendering shows — load,
-/// admission, queues, the work resident on a machine — comes from the machine
-/// itself, and none of it was measured. Printing those sections as zeroes would
-/// describe an idle machine rather than an absent one.
-/// Every machine by role, in one line, once any machine is not general: the
-/// service tier, the build tier and the inference tier at a glance. Nothing
-/// when every machine is general, which is what a fleet without roles is.
 fn role_census(executors: &[&ExecutorInspection], enrolled: &[&EnrolledRemote]) -> String {
     let mut by_name = std::collections::BTreeMap::<&str, MachineRole>::new();
     for remote in enrolled {
@@ -1567,8 +1418,6 @@ fn render_reach(history: Option<&ReachHistory>, captured_at_unix_ms: u64) -> Str
     out
 }
 
-/// What a machine is for, and what that means for today's classes of work,
-/// derived from the role's own [`MachineRole::accepts`].
 fn machine_role_line(role: MachineRole) -> String {
     format!("- Role: {} ({})\n", role.label(), role.describe_accepted())
 }
@@ -1599,9 +1448,6 @@ pub(crate) fn render_enrolled_remote(
         remote.reach_history.as_ref(),
         captured_at_unix_ms,
     ));
-    // Draining is runner-side state, so it is one of the few things worth
-    // saying about a machine that is reporting nothing: it decides what happens
-    // when this one comes back.
     if remote.drain_state.effective_refusal {
         out.push_str(&format!(
             "- Draining: yes — new admission refused by the runner. {}\n",
@@ -1684,7 +1530,6 @@ pub(crate) fn render_enrolled_remote(
         out.push_str("\nNo load, admission, or occupancy is reported: those are measured on the machine, and this one is not reporting.\n");
         return out;
     }
-    // A service box does not sleep, so its silence is never "ordinary".
     if let (
         MachineRole::ServicesOnly,
         RemoteLinkState::Absent {
@@ -1706,9 +1551,6 @@ pub(crate) fn render_enrolled_remote(
         RemoteLinkState::Bootstrapping { .. } => {
             "This machine is being bootstrapped: the runner is installing the executor and registering it as a service over SSH. That is a one-time ceremony; once it finishes the machine connects on its own and the runner stops reaching into it.\n"
         }
-        // Waiting for a publication is not a fault and must not be painted as
-        // one: nobody has to do anything, and it clears itself when CI lands
-        // the artifact.
         RemoteLinkState::BootstrapFailed { .. }
             if remote
                 .last_attempt
@@ -1740,16 +1582,10 @@ pub(crate) fn render_enrolled_remote(
     out
 }
 
-/// One machine's link condition in a single line.
 fn enrolled_link_summary(remote: &EnrolledRemote, captured_at_unix_ms: u64) -> String {
-    // Ahead of the link state, which still reads absent: the machine does dial
-    // in, and what keeps it out is the runner, which is the fact to lead with.
     if let Some(stranded) = &remote.stranded {
         return stranded.describe();
     }
-    // Ahead of the link too, whose reason is still the executor's parting
-    // `executor updating to build …`: past the return bound the runner has
-    // concluded otherwise, and that conclusion is the fact to lead with.
     if let Some(update) = &remote.unreturned_update {
         return cairn_fleet::unreturned::describe(
             update,
@@ -1763,9 +1599,6 @@ fn enrolled_link_summary(remote: &EnrolledRemote, captured_at_unix_ms: u64) -> S
         RemoteLinkState::Bootstrapping { phase } => {
             format!("bootstrapping — {}", bootstrap_phase_label(*phase))
         }
-        // An artifact this fleet is merely waiting on speaks for itself; adding
-        // "bootstrap failed" in front of it would put a fault register on a
-        // condition nobody has to act on.
         RemoteLinkState::BootstrapFailed { .. }
             if attempt.is_some_and(is_artifact_publish_wait) =>
         {
@@ -1788,10 +1621,6 @@ fn enrolled_link_summary(remote: &EnrolledRemote, captured_at_unix_ms: u64) -> S
         RemoteLinkState::Connected { generation, .. } => {
             format!("connected — generation {generation}")
         }
-        // A link that HELD and then went away says how long it held. That is
-        // the difference between a machine that flapped on arrival and one that
-        // worked for hours before its network went, and they are investigated
-        // differently.
         RemoteLinkState::Absent { last_reason, .. } => match attempt
             .and_then(|attempt| Some((attempt.held_for_ms?, attempt.summary.as_str())))
         {
@@ -1802,7 +1631,6 @@ fn enrolled_link_summary(remote: &EnrolledRemote, captured_at_unix_ms: u64) -> S
     }
 }
 
-/// An attempt that is waiting on a publication rather than reporting a fault.
 fn is_artifact_publish_wait(attempt: &RemoteAttachAttempt) -> bool {
     attempt.artifact_fault == Some(RemoteArtifactFault::Unpublished)
 }
@@ -1847,11 +1675,6 @@ fn held(ms: u64) -> String {
     age(ms).trim_end_matches(" ago").to_string()
 }
 
-/// Render the durable result of the resident executor's most recent update.
-///
-/// Kept independent of the fleet storage location: the link owns updating the
-/// cached report, while every attached and absent-machine view needs one spelling
-/// of its operational meaning.
 pub(crate) fn render_update_report(
     report: Option<&UpdateReport>,
     captured_at_unix_ms: u64,
@@ -1879,9 +1702,6 @@ pub(crate) fn render_update_report(
     out
 }
 
-/// The running build beside the one the runner would have it run: the
-/// supervisor's launch for the colocated executor, the served artifact for a
-/// remote's target.
 fn render_build(executor: &ExecutorInspection) -> String {
     let target = executor
         .self_update
@@ -1914,8 +1734,6 @@ fn render_build(executor: &ExecutorInspection) -> String {
     }
 }
 
-/// Where the rolling self-update stands for this machine, in the words an
-/// operator asking "is the fleet running the fix" needs.
 fn render_self_update(
     status: &cairn_common::executor_protocol::SelfUpdateStatus,
     captured_at_unix_ms: u64,
@@ -2095,7 +1913,6 @@ fn render_self_update(
     }
 }
 
-/// `1 machine`, `2 machines`.
 fn machines(count: u32) -> String {
     match count {
         1 => "1 machine".to_string(),
@@ -2103,8 +1920,6 @@ fn machines(count: u32) -> String {
     }
 }
 
-/// `terminal `lab` of cairn/6613 ends with the restart, no earlier than
-/// 18:38 UTC (owner told at 18:33 UTC)`, for each resident.
 fn resident_clauses(residents: &[cairn_common::executor_protocol::ResidentHold]) -> String {
     residents
         .iter()
@@ -2120,7 +1935,6 @@ fn resident_clauses(residents: &[cairn_common::executor_protocol::ResidentHold])
         .join("; ")
 }
 
-/// What a resident's owner has been told, for the page.
 fn owner_told(notice: &cairn_common::executor_protocol::ResidentNotice) -> String {
     use cairn_common::executor_protocol::{describe_clock, ResidentNotice};
     match notice {
@@ -2132,7 +1946,6 @@ fn owner_told(notice: &cairn_common::executor_protocol::ResidentNotice) -> Strin
     }
 }
 
-/// `; restarts by 18:38 UTC`, or nothing while no bound stands.
 fn restart_at(restart_expected_unix_ms: Option<u64>) -> String {
     match restart_expected_unix_ms {
         Some(at) => format!(
@@ -2143,8 +1956,6 @@ fn restart_at(restart_expected_unix_ms: Option<u64>) -> String {
     }
 }
 
-/// The service instances a self-update restart ends, which their owners place
-/// again once the machine returns.
 fn restart_cycles(cycles: &[String]) -> String {
     match cycles {
         [] => String::new(),
@@ -2152,10 +1963,6 @@ fn restart_cycles(cycles: &[String]) -> String {
     }
 }
 
-/// The line saying an enrolled machine's own executor.json names it
-/// differently from the name this runner addresses it by, or nothing when they
-/// agree. Only the runner's name is an address; the machine's is what a rename
-/// left behind on the host, which re-enrolling rewrites.
 fn advertised_name_line(executor: &ExecutorInspection) -> String {
     let advertised = &executor.health.advertisement.identity.display_name;
     if executor.colocated
@@ -2236,7 +2043,6 @@ fn render_planning_memory(budget: Option<u64>) -> String {
     )
 }
 
-/// Render a fixture without querying the runner's kill history.
 #[cfg(test)]
 pub(crate) fn render_executor(executor: &ExecutorInspection) -> String {
     render_executor_with_kills(
@@ -2248,9 +2054,6 @@ pub(crate) fn render_executor(executor: &ExecutorInspection) -> String {
     )
 }
 
-/// The `## Object mirror` section: what the runner's grant journal has seen of
-/// this machine as an object-plane mirror since the runner started. Nothing
-/// for a machine that is not an assigned mirror.
 fn render_object_mirror(executor: &ExecutorInspection) -> String {
     let Some(counters) = &executor.object_mirror else {
         return String::new();
@@ -2285,8 +2088,6 @@ fn render_object_mirror(executor: &ExecutorInspection) -> String {
     )
 }
 
-/// `view=storage`: the machine page's storage block alone, with the quarantine
-/// census that sits under process ownership on the full page.
 pub(crate) fn render_executor_storage(executor: &ExecutorInspection) -> String {
     let mut out = format!("# Executor {} storage\n\n", executor.name);
     out.push_str(&render_storage_block(executor));
@@ -2297,15 +2098,12 @@ pub(crate) fn render_executor_storage(executor: &ExecutorInspection) -> String {
     out
 }
 
-/// A repository channel read by the runner from the project's default revision.
 pub(crate) struct ProjectRustPin {
     pub project_id: String,
     pub project_key: String,
     pub channel: String,
 }
 
-/// Render one machine's operational status with optional runner kill history.
-/// Only the async read path can query that history; `None` omits it.
 pub(crate) fn render_executor_with_kills(
     executor: &ExecutorInspection,
     recorded_kills: Option<&RecordedKills>,
@@ -2407,8 +2205,6 @@ pub(crate) fn render_executor_with_kills(
     if let Some(cooldown) = &executor.offer_cooldown {
         out.push_str(&format!("- Offers: {}\n", cooldown.describe()));
     }
-    // A machine riding a tunnel inherits the tunnel's stalls as link losses,
-    // which is invisible from either end without this line.
     if let Some(path) = &executor.link_path {
         out.push_str(&format!(
             "- Path: {} ({} → {})\n",
@@ -2431,9 +2227,6 @@ pub(crate) fn render_executor_with_kills(
         "- Last heartbeat: {}\n",
         age(health.heartbeat_age_ms)
     ));
-    // Link staleness and fact staleness are separate verdicts on purpose: a
-    // machine beating on time can still be shipping numbers that stopped
-    // moving, and folding the two would report a healthy host as a dead one.
     out.push_str(&format!(
         "- Telemetry measured: {}\n",
         match health.liveness_age_ms {
@@ -2449,10 +2242,6 @@ pub(crate) fn render_executor_with_kills(
             None => "not reported by this executor".to_string(),
         }
     ));
-    // A freeze the machine explains and one it does not are different facts,
-    // and the difference is why this link is still up: the runner stops reading
-    // an explained freeze as a dead transport, so this line is what keeps it
-    // from becoming invisible instead.
     if let Some(blocked) = &health.advertisement.facts_stale_refresh_blocked {
         out.push_str(&format!(
             "- Telemetry blocked: the refresh pass has been {} for {} (pass began {} ago) — every number above stands still until it returns\n",
@@ -2653,9 +2442,6 @@ pub(crate) fn render_executor_with_kills(
         "- Accepted {} / rejected {} / timed out {}\n",
         admission.accepted_count, admission.rejected_count, admission.timed_out_count
     ));
-    // A project provisions one cell at a time, and its other work declines as
-    // capacity while it does. Naming the hold, its owner, and its age is what
-    // tells that apart from a machine that is actually full.
     for hold in &executor.occupancy.provisioning_holds {
         out.push_str(&format!(
             "- Provisioning hold: project {} held by request `{}`{}, taken {}\n",
@@ -2676,10 +2462,6 @@ pub(crate) fn render_executor_with_kills(
             executor.occupancy.orphaned_provisioning_releases
         ));
     }
-    // The host-stall brake is what stands between a saturated or thrashing
-    // machine and more work, so whether each instrument can currently see is a
-    // fact the Admission section owes its reader. A machine that stopped
-    // measuring reads as idle everywhere else on this page.
     for instrument in StallInstrument::ALL {
         let summary = match instrument {
             StallInstrument::DiskWrite => disk_write_brake_summary(
@@ -2797,9 +2579,6 @@ pub(crate) fn render_executor_with_kills(
         health.command_processes.resident_settlement.as_ref(),
     ));
 
-    // Only when there are any: an eviction is the one place the fleet destroys
-    // an owner's uncommitted work, and it should be legible here rather than
-    // only in the machine's log, which nobody reads until something is wrong.
     if !health.evicted_cells.is_empty() {
         out.push_str("\n## Environments evicted at adoption\n");
         for evicted in &health.evicted_cells {
@@ -2815,9 +2594,6 @@ pub(crate) fn render_executor_with_kills(
                     .captured_at_unix_ms
                     .saturating_sub(evicted.evicted_at_unix_ms)),
                 evicted.reason,
-                // The worse condition, so it is never left implied: the machine
-                // came up without this cell but did not get rid of it, and every
-                // restart from here meets it again.
                 if evicted.retirement_failed {
                     " — STILL ON DISK: retirement failed, so this repeats on every restart until an operator clears it"
                 } else {
@@ -2826,9 +2602,6 @@ pub(crate) fn render_executor_with_kills(
             ));
         }
     }
-    // Only when there are any. The machine attached without these, so this is
-    // the one place that says it holds cells it is not managing, and why: the
-    // reason otherwise lives only in a log file on the machine.
     if !health.unadopted_cells.is_empty() {
         out.push_str(&format!(
             "\n## Not adopted at startup ({})\n",
@@ -2871,10 +2644,6 @@ pub(crate) fn render_executor_with_kills(
             ));
         }
     }
-    // Only when there are any. A declined slot is still in the pool and still
-    // Idle, so nothing else on this page distinguishes it from a warm one that
-    // claims simply have not needed; this is the one place that says claims
-    // keep refusing it, and why.
     if !health.busy_declined_cells.is_empty() {
         out.push_str("\n## Slots declined at claim\n");
         for declined in &health.busy_declined_cells {
@@ -2927,17 +2696,10 @@ pub(crate) fn render_executor_with_kills(
     ));
     out.push('\n');
 
-    // A services-only machine keeps no pool of build cells, so the pool's
-    // counts and slots would describe a machine it is not; its residents and
-    // anything left from before the role are on the storage block above.
     let services_only = health.role == MachineRole::ServicesOnly;
     out.push_str("## Occupancy\n");
     let occupancy = &executor.occupancy;
     if !services_only {
-        // "Materialized" is every cell in the pool. It used to read "checked
-        // out", which an operator took for holds and went looking for bytes
-        // held cells did not have; holds are `held`, and only idle cells are
-        // reclaimable.
         out.push_str(&format!(
             "- Cells: {} materialized ({} held, {} running, {} idle reclaimable)\n",
             health.inventory.checked_out_count,
@@ -2960,15 +2722,10 @@ pub(crate) fn render_executor_with_kills(
         "- Running: {}\n",
         occupancy.executing_requests.len()
     ));
-    // The machine's own queue. Check requests the runner holds for this
-    // machine are listed separately, under their own heading.
     out.push_str(&format!(
         "- Queued on this machine: {}\n",
         occupancy.queued_requests.len()
     ));
-    // Finished work the runner has not yet acknowledged. Kept apart from what
-    // runs: the machine holds each result on disk and replays it after a
-    // restart, so it neither runs nor holds an update.
     if !occupancy.unacknowledged_results.is_empty() {
         let requests: Vec<String> = occupancy
             .unacknowledged_results
@@ -3016,11 +2773,6 @@ pub(crate) fn render_executor_with_kills(
     out
 }
 
-/// The machine page's storage block: the `## Storage` section, the physical
-/// and custodial verdict, a cleanup blocking admission, the last pressure
-/// pass, sweep skips, reclamation alarms, accounting cadence, volume discards
-/// and the cell target budget. The full page and `view=storage` both render
-/// it from here, so the two cannot drift.
 fn render_storage_block(executor: &ExecutorInspection) -> String {
     let health = &executor.health;
     let mut out = String::new();
@@ -3029,19 +2781,12 @@ fn render_storage_block(executor: &ExecutorInspection) -> String {
     } else {
         out.push_str(&render_storage(executor));
     }
-    // Two verdicts, never one. The physical half is how much room is left; the
-    // custodial half is whether the executor still owns bytes it has admitted it
-    // cannot reclaim. Flattening them is what let an `Ok` volume hide two
-    // unreclaimable trees for sixteen days (CAIRN-4217).
     let reclamation = health.disk.reclamation.as_ref();
     let custodial = match reclamation {
         Some(reclamation) if reclamation.is_outstanding() => "Degraded",
         Some(_) => "Ok",
         None => "Unreported",
     };
-    // A sweep that skipped something never reads as a bare `Completed`: a
-    // quarantine the janitor could not see once sat behind exactly that word for
-    // a week, dropped from every pass while it held 170 GB (CAIRN-4858).
     let skipped = health.disk.cleanup_skipped_entries.unwrap_or(0);
     let partial = match skipped {
         0 => String::new(),
@@ -3050,9 +2795,6 @@ fn render_storage_block(executor: &ExecutorInspection) -> String {
             inline_skip_paths(&health.disk.cleanup_skipped, count)
         ),
     };
-    // A latched machine never reads as a sweep that merely completed: every
-    // admission is being refused, and the page is where an operator learns
-    // which write is holding it (CAIRN-5067).
     let sweep = if health.disk.cleanup_blocked {
         format!(
             "{:?} with error — admission blocked",
@@ -3118,8 +2860,6 @@ fn render_storage_block(executor: &ExecutorInspection) -> String {
                 out.push_str(&format!("    survivors: {}\n", alarm.survivors));
             }
         }
-        // Stated every time, because the one thing an operator must not assume
-        // is that Cairn has already tried something destructive on their behalf.
         out.push_str(
             "  - Cairn has not modified these paths. Reclaiming them is destructive and requires operator confirmation.\n",
         );
@@ -3147,8 +2887,6 @@ fn render_storage_block(executor: &ExecutorInspection) -> String {
     out
 }
 
-/// The `## Pool slots` section: every cell this machine keeps, with its head,
-/// lifecycle, footprint and last use.
 fn render_pool_slots(executor: &ExecutorInspection) -> String {
     let occupancy = &executor.occupancy;
     let mut out = String::from("## Pool slots\n");
@@ -3161,8 +2899,6 @@ fn render_pool_slots(executor: &ExecutorInspection) -> String {
             .ok()
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_else(|| "unknown".into());
-        // The walk's measurement when there is one, labelled with its age; the
-        // running counter otherwise, labelled as the estimate it is.
         let footprint = executor
             .slots
             .iter()
@@ -3197,9 +2933,6 @@ fn render_pool_slots(executor: &ExecutorInspection) -> String {
             out.push_str(&format!("  - Seeded: {}\n", seed.describe()));
         }
         if let Some(key) = &cell.last_affinity_key {
-            // A merge-queue lane's pin (`sticky until`) holds the cell against
-            // the idle ceiling and pressure band; a plain key only orders
-            // eviction.
             let pin = match cell.sticky_until_unix_ms {
                 Some(until) if until > executor.captured_at_unix_ms => {
                     format!(", sticky for {}", age(until - executor.captured_at_unix_ms))
@@ -3272,8 +3005,6 @@ fn render_pool_slots(executor: &ExecutorInspection) -> String {
     out
 }
 
-/// Whether a cell is a service resident's scratch: the one kind of cell a
-/// services-only machine is meant to hold.
 fn is_resident_scratch(cell: &cairn_common::executor_protocol::PersistentCellState) -> bool {
     cell.residency.as_ref().is_some_and(|residency| {
         matches!(
@@ -3283,13 +3014,6 @@ fn is_resident_scratch(cell: &cairn_common::executor_protocol::PersistentCellSta
     })
 }
 
-/// The `## Storage` head for a services-only machine: the volume, the one rung
-/// it is meant to hold, and whatever it still holds from before the role.
-///
-/// The executor is never told its role, so build cells, the dependency
-/// catalog, managed objects and caches made before the change stay until the
-/// executor's own idle retention reclaims them. They are named here, sized,
-/// rather than hidden, so the page can show that nothing new is being made.
 fn render_services_only_storage(executor: &ExecutorInspection) -> String {
     let health = &executor.health;
     let captured = executor.captured_at_unix_ms;
@@ -3357,13 +3081,6 @@ fn render_services_only_storage(executor: &ExecutorInspection) -> String {
     out
 }
 
-/// Every recent placement this machine took part in — won or lost.
-///
-/// This is the answer to the two questions an operator actually has about a
-/// fleet: why did that work run there, and why is this machine idle. Both are
-/// read off the same record, which is why there is no second placement log.
-/// Local execution appears here on the same terms as any other machine: it says
-/// what it won on, and "local fallback" is never an unstated state.
 pub(crate) fn render_placements(executor: &ExecutorInspection) -> String {
     let mut out = format!("# Executor {} placement decisions\n\n", executor.name);
     if executor.recent_placements.is_empty() {
@@ -3406,9 +3123,6 @@ pub(crate) fn render_placements(executor: &ExecutorInspection) -> String {
         .filter(|decision| !is_routine_placement(decision))
     {
         let asked = placement_ask(decision);
-        // The binding shape when there is one: what happened to the machines
-        // that were asked, not only which one placement picked. A decision whose
-        // chain holds a decline is never routine, so it always reaches here.
         let outcome = match (&decision.outcome, describe_binding(decision)) {
             (_, Some(binding)) => binding,
             (PlacementOutcome::Selected(selection), None) => format!(
@@ -3433,9 +3147,6 @@ pub(crate) fn render_placements(executor: &ExecutorInspection) -> String {
 }
 
 fn is_routine_placement(decision: &PlacementDecision) -> bool {
-    // A decline is the interesting case by definition: a machine placement
-    // chose was asked and said no. Collapsing such a decision into the routine
-    // count would hide the one thing the binding chain exists to show.
     if decision.binding_elided > 0
         || decision
             .binding
@@ -3457,12 +3168,6 @@ fn is_routine_placement(decision: &PlacementDecision) -> bool {
     )
 }
 
-/// How a decision actually bound, in one line.
-///
-/// The list view's job is to make an unusual placement worth opening, so this
-/// says what happened to the machines that were asked rather than only which
-/// one won: `chose bbs (claimed)`, or `chose bbs (declined: pressure), then
-/// fedora (claimed)`.
 fn describe_binding(decision: &PlacementDecision) -> Option<String> {
     if decision.binding.is_empty() {
         return None;
@@ -3505,13 +3210,6 @@ fn describe_binding(decision: &PlacementDecision) -> Option<String> {
     Some(format!("chose {}", steps.join(", then ")))
 }
 
-/// The head of the `## Storage` section: the volume against its thresholds,
-/// what Cairn holds by category, and what of the volume is not Cairn's.
-///
-/// A bare `Ok` beside a volume one build from refusing work is the defect this
-/// section exists to end: the verdict is always shown with the lines it was
-/// computed against, and the category split the executor already walks is
-/// shown rather than only carried.
 fn render_storage(executor: &ExecutorInspection) -> String {
     let health = &executor.health;
     let disk = &health.disk;
@@ -3545,9 +3243,6 @@ fn render_storage(executor: &ExecutorInspection) -> String {
             inode_text(volume)
         )
     };
-    // While a build root apart from the home is here, the verdict and its
-    // thresholds are that volume's: cells grow there. The home keeps its own
-    // floor, which every admission still needs.
     let build_present = health
         .build_volume
         .as_ref()
@@ -3616,9 +3311,6 @@ fn render_storage(executor: &ExecutorInspection) -> String {
     out
 }
 
-/// `inodes 1,048,000 free of 1,048,576 (floor 65,536)`, or `inodes not
-/// limited` for a volume with no fixed table (btrfs, ZFS) or a reading from an
-/// executor that predates inode readings.
 fn inode_text(volume: &cairn_common::executor_protocol::MachineVolume) -> String {
     use cairn_common::executor_protocol::describe_count;
     match (volume.free_inodes, volume.total_inodes, volume.inode_line()) {
@@ -3633,8 +3325,6 @@ fn inode_text(volume: &cairn_common::executor_protocol::MachineVolume) -> String
     }
 }
 
-/// Why the verdict is what it is, when a volume's inodes drove it: `` (build
-/// volume under its inode line: 0 free, floor 65,536)``. Empty otherwise.
 fn inode_verdict_reason(
     status: cairn_common::executor_protocol::DiskHealthStatus,
     machine: &cairn_common::executor_protocol::MachineTelemetry,
@@ -3663,10 +3353,6 @@ fn inode_verdict_reason(
         .unwrap_or_default()
 }
 
-/// The host's shared temp filesystem, named and measured. Said plainly when it
-/// is out of inodes or nearly out of room. Fenced Cairn work can write there
-/// beside the host's other users and nothing measures who holds what, so the
-/// line names its holders as unattributed rather than blaming either side.
 fn host_temp_line(
     measurement: &Measurement<cairn_common::executor_protocol::HostTempVolume>,
     captured: u64,
@@ -3720,9 +3406,6 @@ fn host_temp_line(
     )
 }
 
-/// The executor's live storage guard: every volume fenced work can write, its
-/// one floor for stopping and admitting, its admission latch, and how fresh
-/// the reading is. What the guard has not observed is said, never zero.
 fn storage_guard_lines(
     report: Option<&cairn_common::executor_protocol::StorageGuardReport>,
     captured: u64,
@@ -3746,7 +3429,6 @@ fn storage_guard_lines(
             refresh_duration(report.freshness_ms)
         )
     };
-    // Ages are as of the executor's report; the snapshot may be later still.
     let lag = captured.saturating_sub(report.observed_at_unix_ms);
     match (&report.inventory_error, report.inventory_age_ms) {
         (Some(error), _) => out.push_str(&format!("  - Volume inventory failed: {error}\n")),
@@ -3817,7 +3499,6 @@ fn storage_guard_lines(
     out
 }
 
-/// How full a volume is, in whole percent, or `None` for a volume of no size.
 fn percent_full(volume: &cairn_common::executor_protocol::MachineVolume) -> Option<u64> {
     (volume.total_bytes > 0).then(|| {
         (u128::from(volume.total_bytes.saturating_sub(volume.free_bytes)) * 100
@@ -3825,7 +3506,6 @@ fn percent_full(volume: &cairn_common::executor_protocol::MachineVolume) -> Opti
     })
 }
 
-/// `82% busy, 56 MB/s written, mean write 150 ms (5 s window)`.
 fn device_load_text(load: &cairn_common::executor_protocol::DeviceLoad) -> String {
     let mean = if load.stalled {
         format!(
@@ -3846,7 +3526,6 @@ fn device_load_text(load: &cairn_common::executor_protocol::DeviceLoad) -> Strin
     )
 }
 
-/// `nvme0n1 (CT4000P3PSSD8)`.
 fn device_name(device: &cairn_common::executor_protocol::VolumeDevice) -> String {
     match &device.model {
         Some(model) => format!("{} ({model})", device.name),
@@ -3854,8 +3533,6 @@ fn device_name(device: &cairn_common::executor_protocol::VolumeDevice) -> String
     }
 }
 
-/// The device under the build volume and its live load, or the named reason
-/// it is unmeasured.
 fn device_line(
     device: Option<&cairn_common::executor_protocol::VolumeDevice>,
     io: &Measurement<cairn_common::executor_protocol::IoPressure>,
@@ -3893,21 +3570,13 @@ fn device_line(
     format!("- Device: {identity}; {load}\n")
 }
 
-/// How long after the build-volume write instrument was last pressured the
-/// machine page still recommends a remedy.
 const WRITE_SATURATION_RECOMMENDATION_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
 
-/// A recommendation derived from a measured write saturation (tenet 1000:
-/// derived, never configured).
 struct WriteSaturationRecommendation {
-    /// `nvme0n1, 93% full`, for the fleet row.
     flag: String,
     text: String,
 }
 
-/// The remedy for a build volume that saturated under writes within the
-/// last day, or whose last pressure pass ran for that cause, on a
-/// non-rotational device: built from the device's own numbers.
 fn write_saturation_recommendation(
     health: &cairn_common::executor_protocol::ExecutorHealthSnapshot,
     captured: u64,
@@ -3938,8 +3607,6 @@ fn write_saturation_recommendation(
         .and_then(|volume| volume.value())
         .or_else(|| health.machine.volume.value());
     let full = volume.and_then(percent_full);
-    // The live window when the device is loaded now; otherwise the window
-    // the last saturation pass saw.
     let live = health
         .host
         .io_pressure
@@ -3991,7 +3658,6 @@ fn write_saturation_recommendation(
     })
 }
 
-/// The build root, its volume, and whether it is here, in words.
 fn build_root_line(
     report: &cairn_common::executor_protocol::BuildVolumeReport,
     volume: Option<&Measurement<cairn_common::executor_protocol::MachineVolume>>,
@@ -4039,12 +3705,6 @@ fn build_root_line(
     }
 }
 
-/// Where the external caches' bytes sit, so the dependency catalog and dev
-/// targets, which are Cairn's own regenerable output, read apart from the
-/// caches whose writers keep their own retention. A catalog staging tree an
-/// abandoned population left once sat inside the single figure, beside a
-/// "next action" that named only the owner-retained part. Empty from an
-/// executor that predates the split.
 fn external_cache_breakdown(caches: &ExternalCacheBreakdown) -> String {
     let parts = [
         ("catalog staging", caches.catalog_staging_bytes),
@@ -4065,18 +3725,10 @@ fn external_cache_breakdown(caches: &ExternalCacheBreakdown) -> String {
     }
 }
 
-/// How many nodes a volume's node storage names one by one, largest first.
 const NODE_STORAGE_LISTED: usize = 12;
 
-/// How long a closed node's replica (its scratch and cache) is expected to
-/// take to be deleted. Past it, the replica is still retried and still charged
-/// to its node; the page says it is overdue.
 const NODE_CLEANUP_TARGET_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Each node's scratch replica and general-purpose cache on one volume, named
-/// by the node that owns them, with what holds each back from deletion. Bytes
-/// the walk has not measured read as not yet measured, never zero. Nothing is
-/// said for an executor that does not report it.
 fn render_node_storage(
     out: &mut String,
     on: &str,
@@ -4334,7 +3986,6 @@ fn node_storage_line(
     format!("{owner}: {}", parts.join(" · "))
 }
 
-/// What Cairn holds on one volume, and what that volume holds outside it.
 fn render_holdings(
     out: &mut String,
     on: &str,
@@ -4344,8 +3995,6 @@ fn render_holdings(
     former_roots_reported: bool,
     captured: u64,
 ) {
-    // An executor that reports each former root gets a line per root from
-    // `render_former_build_roots`; the aggregate is for one that predates it.
     let aggregate_former_root = |former_build_root_bytes| {
         if former_roots_reported {
             String::new()
@@ -4383,9 +4032,6 @@ fn render_holdings(
                 String::new()
             };
             let external_caches = external_cache_breakdown(&categories.external_caches);
-            // Apart from quarantines, because they are already being freed: an
-            // operator reading a near-full volume must not mistake bytes the
-            // executor is deleting for holds to release by hand.
             let discards = if categories.discards_bytes > 0 {
                 format!(
                     " · discards pending deletion {}",
@@ -4416,9 +4062,6 @@ fn render_holdings(
             for home in &accounting.retired_homes {
                 out.push_str(&retired_home_line(home));
             }
-            // A partial walk names what it could not price, so a directory
-            // the executor cannot read is a path on this page rather than a
-            // count nobody can act on.
             if accounting.is_partial() {
                 out.push_str("- Accounting skipped:\n");
                 for entry in &accounting.skipped {
@@ -4435,10 +4078,8 @@ fn render_holdings(
                 }
             }
             if let Some(volume) = volume_reading.value() {
-                // Unaccounted, never "not Cairn's": the walk covers what
-                // Cairn manages, and Cairn's processes write outside it too.
-                // A full volume whose remainder read as someone else's was
-                // in fact holding a reclaimed target's binaries open.
+                // WHY: Unaccounted, never "not Cairn's": the walk covers what Cairn manages, and
+                // Cairn's processes write outside it too.
                 if accounting.is_partial() {
                     out.push_str(&format!(
                         "- Outside Cairn's accounting: not inferred — accounting is partial ({} entries skipped)\n",
@@ -4459,9 +4100,6 @@ fn render_holdings(
                 "- Cairn holds{on}: {}\n",
                 reading(accounting_reading, captured, |_| String::new())
             ));
-            // A restarted executor has no walk of its own for hours, and a
-            // failed walk has none either; the last successful one's names
-            // are still the answer to whose the bytes are.
             if let Some(restored) = restored {
                 let other_top = restored
                     .other_top
@@ -4485,8 +4123,6 @@ fn render_holdings(
     }
 }
 
-/// A former build root, as what it is: bytes a retirement reclaims, never
-/// folded into live cells or into what no rule reaches.
 fn former_build_root_line(former_build_root_bytes: u64) -> String {
     if former_build_root_bytes == 0 {
         return String::new();
@@ -4497,9 +4133,6 @@ fn former_build_root_line(former_build_root_bytes: u64) -> String {
     )
 }
 
-/// Every build root the executor stopped using, one line each, until its
-/// retirement finds none of its derived state left. A root never measured,
-/// or measured only in part, says so rather than reading as empty.
 fn render_former_build_roots(
     out: &mut String,
     roots: &[cairn_common::executor_protocol::FormerBuildRootReport],
@@ -4591,7 +4224,6 @@ fn render_former_build_roots(
     }
 }
 
-/// The home entries holding bytes no retention rule reaches, by name.
 fn render_unreclaimable(
     out: &mut String,
     holdings: &[cairn_common::executor_protocol::UnreclaimableHolding],
@@ -4634,10 +4266,6 @@ fn render_unreclaimable(
     }
 }
 
-/// The runner's own scratch root on the colocated machine: who owns what is in
-/// it, what went when its owner ended, what went after seven quiet days, and
-/// what the last pass under disk pressure took. Exclusive bytes are what a removal frees at least; logical
-/// bytes overstate a tree of clones.
 pub(crate) fn render_runner_scratch(
     report: &cairn_core::scratch::residences::Report,
     captured_at_unix_ms: u64,
@@ -4805,8 +4433,6 @@ pub(crate) fn render_runner_scratch(
     out
 }
 
-/// A build-root change the runner holds but its executor has not started with
-/// yet, or nothing when the two agree. Only the colocated machine has one.
 pub(crate) fn render_pending_build_root(
     configured: Option<&std::path::Path>,
     in_effect: Option<&str>,
@@ -4822,8 +4448,6 @@ pub(crate) fn render_pending_build_root(
     )
 }
 
-/// One retired executor home: a named component with its bytes, never folded
-/// into the unaccounted remainder, and what the ladder is doing with it.
 fn retired_home_line(home: &RetiredHomeAccounting) -> String {
     let at = |unix_ms: u64| {
         cairn_core::internal::clock::stamp_millis_with_seconds(unix_ms as i64)
@@ -4885,11 +4509,6 @@ fn retired_home_line(home: &RetiredHomeAccounting) -> String {
     )
 }
 
-/// The unmet lane floor beside the pressure line. A volume under it refuses
-/// that lane whatever its verdict reads, so the page says so, says when free
-/// space sits above the pressure line (where only the target rung reclaims for
-/// the lane), and says whether a pass has run (cairn/6430: bginf-sp1 read `Ok`
-/// at 66.5 GiB free while refusing every 88 GiB lane and reclaiming nothing).
 fn lane_floor_line(executor: &ExecutorInspection) -> Option<String> {
     let disk = &executor.health.disk;
     let lane = disk.lane_disk_floor?;
@@ -4926,8 +4545,6 @@ fn lane_floor_line(executor: &ExecutorInspection) -> Option<String> {
     ))
 }
 
-/// The pressure tier's own account: what the last pass asked for, what each
-/// rung gave, whether that was enough, and which trees it left alone.
 fn render_storage_pressure(executor: &ExecutorInspection) -> String {
     let disk = &executor.health.disk;
     let captured = executor.captured_at_unix_ms;
@@ -4953,9 +4570,6 @@ fn render_storage_pressure(executor: &ExecutorInspection) -> String {
             let retired = by_rung(StorageReclaimRung::RetiredCells);
             let retired_homes = by_rung(StorageReclaimRung::RetiredHomes);
             if executor.health.role == MachineRole::ServicesOnly {
-                // Only the rungs that gave anything: the build rungs of a
-                // services-only machine hold nothing but leftovers, and a row
-                // of zeroes would read as build storage it keeps.
                 let gave = [
                     ("retired executor homes", StorageReclaimRung::RetiredHomes),
                     ("retired trees", StorageReclaimRung::RetiredTrees),
@@ -5078,10 +4692,6 @@ fn render_storage_pressure(executor: &ExecutorInspection) -> String {
     out
 }
 
-/// The operator's next action after a pass that took every rung it may and
-/// still fell short: the external caches the executor accounts but never
-/// deletes. Named with their size, because "held by policy" alone left the
-/// reader with nothing to do while a machine stayed wedged.
 fn external_cache_lever(pressure: &StoragePressureReport) -> Option<String> {
     if pressure.outcome != StoragePressureOutcome::Unrelieved {
         return None;
@@ -5100,9 +4710,6 @@ fn external_cache_lever(pressure: &StoragePressureReport) -> Option<String> {
     ))
 }
 
-/// One class of bytes a pressure pass left in place, naming why and what
-/// releases it, so the reader can tell relief that is Cairn's to give from
-/// relief that is theirs.
 fn withheld_line(withheld: &StorageWithheld) -> String {
     let count = |one: &str, many: &str| {
         format!(
@@ -5145,8 +4752,6 @@ fn withheld_line(withheld: &StorageWithheld) -> String {
     }
 }
 
-/// Why the pressure tier left a tree alone, naming the rule that fired and
-/// what would release it.
 fn occupied_skip_reason(skip: &OccupiedTreeSkip) -> String {
     let who = |pid: u32| match (&skip.process, &skip.executable) {
         (Some(name), Some(executable)) => format!("pid {pid} ({name}, {executable})"),
@@ -5193,15 +4798,12 @@ fn occupied_skip_reason(skip: &OccupiedTreeSkip) -> String {
             "occupancy unknown: this platform cannot say which processes hold files, so this rung never strips here"
                 .into()
         }
-        // A peer that predates the rule.
         (None, Some(pid)) if !skip.unknown => format!("occupied by pid {pid}"),
         (None, Some(pid)) => format!("occupancy unknown: pid {pid}'s holdings could not be read"),
         _ => "occupancy unknown".into(),
     }
 }
 
-/// The processes a strip's vacancy did not consult, so the page says what the
-/// rung acted without reading.
 fn not_consulted_clause(strip: &QuarantineTargetStrip) -> String {
     if strip.withheld_outside_lineage.is_empty() {
         return String::new();
@@ -5236,8 +4838,6 @@ fn not_consulted_clause(strip: &QuarantineTargetStrip) -> String {
     )
 }
 
-/// Which kernel containers the executor counts as its own, so a reader can
-/// see what a "not consulted" clause was measured against.
 fn occupancy_lineage_line(lineage: &OccupancyLineageReport) -> String {
     if let Some(why) = &lineage.unknown {
         return format!(
@@ -5261,7 +4861,6 @@ fn occupancy_lineage_line(lineage: &OccupancyLineageReport) -> String {
     )
 }
 
-/// Whether waiting can relieve a disk refusal, in a word or two.
 fn disk_outlook_word(outlook: &DiskReliefOutlook) -> &'static str {
     match outlook {
         DiskReliefOutlook::InFlight => "sweep in flight",
@@ -5300,33 +4899,21 @@ fn decline_reason_word(reason: DeclineReason) -> &'static str {
     }
 }
 
-/// How many journal rows one page of a historical placement lookup reads. A
-/// decision row carries the whole evidence tree (around ten kilobytes for a
-/// spill-eligible check), and a request that waited a long time leaves hundreds.
 const JOURNAL_PLACEMENT_PAGE: i64 = 32;
 
-/// What the queue journal holds for a request the runner's recent window no
-/// longer does.
 #[derive(Debug, Default)]
 pub(crate) struct JournaledPlacement {
-    /// The newest journaled decision for the request that names this machine.
     pub(crate) found: Option<JournaledDecision>,
-    /// Decision rows for the request that did not parse. An absence is never
-    /// claimed over rows that could not be read.
     pub(crate) unreadable: usize,
-    /// Why the journal could not be read at all.
     pub(crate) error: Option<String>,
 }
 
-/// One decision read back from `execution_queue`, with the row it came from.
 #[derive(Debug)]
 pub(crate) struct JournaledDecision {
     pub(crate) decision: PlacementDecision,
     pub(crate) entry_id: String,
     pub(crate) sequence: i64,
     pub(crate) recorded_at_unix_ms: u64,
-    /// Evaluations between the entry's previous decision row and this one
-    /// that repeated a decision already journaled, and so were not written.
     pub(crate) unchanged_evaluations: u64,
 }
 
@@ -5338,12 +4925,6 @@ struct JournaledScoring {
     unchanged_evaluations: u64,
 }
 
-/// The single-decision view: the runner's recent window first, then the
-/// decision the queue journal persisted for the request. A request still
-/// queued is answered first from the queue's own account of it
-/// (`queued`, [`cairn_core::internal::fleet::Fleet::queued_request_account`]), whether or
-/// not any placement decision names this machine: a request pinned here and
-/// refused by it is never recorded as a decision (cairn/6499).
 pub(crate) async fn read_placement(
     db: &cairn_core_base::storage::LocalDb,
     executor: &ExecutorInspection,
@@ -5374,10 +4955,6 @@ pub(crate) async fn read_placement(
     out
 }
 
-/// A queued request's account, read on one machine's page (cairn/6499):
-/// since when it has waited, what this machine last said of it and under
-/// which of its rooms, and the whole sentence of what holds it, the one the
-/// check board writes on a check request's row.
 pub(crate) fn render_queued_account(
     executor: &ExecutorInspection,
     request_id: &str,
@@ -5435,12 +5012,8 @@ pub(crate) fn render_queued_account(
     out
 }
 
-/// The newest decision journaled for `request_id` that names `executor_id`,
-/// under the same membership rule the recent window applies. A newer decision
-/// for the request that never named this machine does not answer for it.
-///
-/// Pages run newest first; a row journaled mid-lookup lands ahead of the
-/// cursor and can only repeat a row, never skip one.
+// WHY: Pages run newest first; a row journaled mid-lookup lands ahead of the cursor and can only
+// repeat a row, never skip one.
 async fn journaled_placement(
     db: &cairn_core_base::storage::LocalDb,
     request_id: &str,
@@ -5569,14 +5142,9 @@ fn placement_not_found(
     )
 }
 
-/// For a request that is a run batch this runner holds: the batch's own
-/// resource, whose `action:"cancel"` patch ends that batch and nothing else.
-/// The fleet request id of a run batch is the batch's request id.
 fn run_batch_line(request_id: &str) -> String {
     use cairn_core::internal::runs::batches::detached;
     match detached::live_owner(request_id).and_then(|owner| owner.home) {
-        // A service's batch is read at its project request address, which
-        // offers no cancel.
         Some(home) if !detached::home_has_batches(&home) => format!(
             "  - Run batch: `{}`, which reads its whole lifecycle\n",
             detached::batch_uri_under(&home, None, request_id)
@@ -5592,8 +5160,6 @@ fn run_batch_line(request_id: &str) -> String {
     }
 }
 
-/// What a placement request asked for, in the terms a reader can act on. A pin
-/// is the runner's own fact, so it never hides the selector the caller wrote.
 fn placement_ask(decision: &PlacementDecision) -> String {
     let selector = decision
         .selector
@@ -5740,9 +5306,6 @@ fn render_placement_detail(out: &mut String, decision: &PlacementDecision) {
             render_prediction(out, "    Predicted", prediction);
         }
     }
-    // How the decision actually bound. `rejected` below says which machines
-    // placement never asked; this says what happened to the ones it did ask,
-    // which is the half that used to leave no evidence but a log line.
     if !decision.binding.is_empty() {
         out.push_str("  - Binding:\n");
         if decision.binding_elided > 0 {
@@ -5823,10 +5386,6 @@ fn render_placement_detail(out: &mut String, decision: &PlacementDecision) {
             };
             out.push_str(&format!("    - Admission blocker: {}; reason: {}; generation: {}; incarnation: {}; estimate: {}\n", blocker.owner, reason, blocker.generation, blocker.incarnation.as_deref().unwrap_or("none"), blocker.estimate.as_deref().unwrap_or("not applicable")));
         }
-        // A machine that was actually ranked shows its own numbers here, so
-        // "why not that one" is answered by the same record that answered
-        // "why this one". A structurally rejected machine was never priced
-        // and prints nothing rather than a fabricated total.
         if let Some(prediction) = &rejection.prediction {
             render_prediction(out, "    Predicted", prediction);
         }
@@ -5834,13 +5393,6 @@ fn render_placement_detail(out: &mut String, decision: &PlacementDecision) {
     out.push('\n');
 }
 
-/// What one machine was predicted to cost, with every component's evidence.
-///
-/// The total and its legs are rendered together and always in the same order,
-/// because a total on its own is indistinguishable from a constant. A leg that
-/// is unknown says so in words; nothing here renders an absent measurement as a
-/// zero, which is the failure that let an unreadable machine look like an empty
-/// one.
 fn render_prediction(out: &mut String, label: &str, prediction: &PlacementPrediction) {
     out.push_str(&format!(
         "  - {label}: {} to a verdict\n",
@@ -5869,8 +5421,6 @@ fn render_prediction(out: &mut String, label: &str, prediction: &PlacementPredic
         }
     ));
     out.push_str(&format!("    - Cache: {}\n", prediction.warmth.describe()));
-    // A summand like the queue and the run, so it is named wherever the total
-    // is: a winner that was penalized and still won says so too.
     if let Some(reliability) = &prediction.reliability {
         out.push_str(&format!("    - Priced: {}\n", reliability.describe()));
     }
@@ -5880,17 +5430,12 @@ fn render_prediction(out: &mut String, label: &str, prediction: &PlacementPredic
     if let Some(io) = &prediction.io_pressure {
         out.push_str(&format!("    - I/O: {}\n", io.describe("I/O")));
     }
-    // History, not a reading: the reason this machine ranked behind ones that
-    // never refused this entry, whatever its numbers say.
     if let Some(decline) = prediction.declined_here {
         out.push_str(&format!(
             "    - Declined here: {}\n",
             cairn_common::executor_protocol::describe_prior_decline(decline)
         ));
     }
-    // Preparation is evidence, never a summand. No transfer history exists to
-    // turn missing object bytes into milliseconds, and inventing a rate would be
-    // exactly the kind of proxy this ranking replaced.
     out.push_str(&format!(
         "    - Preparation: {}\n",
         prediction.preparation.describe()
@@ -5906,14 +5451,6 @@ fn render_prediction(out: &mut String, label: &str, prediction: &PlacementPredic
     ));
 }
 
-/// How a reservation came to be the number it is, in one line.
-///
-/// A reservation has two independent halves and they are rendered as two, never
-/// as one. Concurrency is stated by the caller and cannot be learned; memory and
-/// disk are learned per command identity and cannot be declared. Presenting the
-/// learned half's confidence as the explanation for a declared whole-machine
-/// charge is what made an over-reserved host read as a profile's conclusion
-/// (CAIRN-3345).
 fn describe_rationale(rationale: &ReservationRationale) -> String {
     let declared = match rationale.declared_concurrency_units {
         Some(1) => Some("1 concurrency unit declared by the caller".to_string()),
@@ -6030,10 +5567,6 @@ mod rationale_tests {
         );
     }
 
-    /// cairn/6499: the account of a request pinned to a machine that refuses
-    /// it, read on that machine's page, carries the machine's refusal
-    /// verbatim and the room it came under; a request no machine has refused
-    /// says that instead of saying nothing.
     #[test]
     fn a_queued_requests_account_names_this_machines_refusal_and_its_room() {
         let mut executor = super::tests::inspection("bgsrv-ub", false);
@@ -6061,11 +5594,6 @@ mod rationale_tests {
     }
 }
 
-/// The refusal for a name that addresses nothing, naming every name that does.
-///
-/// Enrolled-but-unattached names are named too. They address a real machine, so
-/// leaving them out of the refusal would tell a caller that a machine it is
-/// entitled to ask about does not exist.
 pub(crate) fn unknown_executor(
     name: &str,
     executors: &[ExecutorInspection],
@@ -6097,17 +5625,6 @@ pub(crate) fn unknown_executor(
     )
 }
 
-/// How big the executor daemon is, and which of its own owners is holding it.
-///
-/// The two halves answer different questions and the section is only useful
-/// with both. Resident size says whether there is a problem; the owner table
-/// says where it is. Before this, an operator watching a helper reach a hundred
-/// gigabytes could read the first and had nothing at all for the second, and
-/// restarting to reclaim the machine destroyed the evidence.
-///
-/// Peaks are rendered beside live values because a settled snapshot is read
-/// after the incident far more often than during it, and "empty now, held two
-/// hundred megabytes" is the sentence that identifies a transient owner.
 fn render_executor_memory(executor: &ExecutorInspection) -> String {
     let process = &executor.health.machine.process;
     let mut out = String::from("## Executor memory\n");
@@ -6187,14 +5704,6 @@ fn render_executor_memory(executor: &ExecutorInspection) -> String {
     out
 }
 
-/// The allocator's split, written so the sentence itself says which half the
-/// reader is looking at.
-///
-/// The owner table above accounts only for memory something is holding, so a
-/// resident set it cannot explain reads as a failure of attribution. It is not,
-/// when the unexplained bytes are free: the program released them and the
-/// allocator kept them, and no owner exists to name however many are added.
-/// "Free but retained" is the phrase that closes that gap in one line.
 fn allocator_split(state: &AllocatorState) -> String {
     format!(
         "{} in use, {} free but retained (arena {}, mmapped {} across {} chunks)",
@@ -6206,15 +5715,8 @@ fn allocator_split(state: &AllocatorState) -> String {
     )
 }
 
-/// What one instrument of the executor's host-stall brake can currently see,
-/// and the bars it is held to.
-///
-/// Blindness is judged against the clock here, not read off the reported state,
-/// for the same reason the executor judges it that way: the state only advances
-/// when the sampler runs, and a sampler that has stopped cannot report that it
-/// stopped. `blindness` is that judgement, made by the caller with
-/// [`StallBlindness::classify`] so every line on the page uses the one rule
-/// admission does.
+// WHY: Blindness is judged against the clock, not read off the reported state: the state only
+// advances when the sampler runs, and a sampler that has stopped cannot report that it stopped.
 fn stall_brake_summary(
     gauge: StallGauge,
     health: &StallInstrumentHealth,
@@ -6262,7 +5764,6 @@ fn stall_brake_summary(
         None => {}
     }
     let percent = |value: f64| match gauge {
-        // A stall share is small where it matters, so it keeps a decimal.
         StallGauge::Memory | StallGauge::DiskWrite(DiskWriteArm::Stall) => {
             format!("{:.1}%", value * 100.0)
         }
@@ -6420,7 +5921,6 @@ fn render_outside_cpu(
     }
 }
 
-/// What lowered work did over the last window, or why this executor has no such reading.
 fn render_lowered_work(lowered: &Measurement<LoweredCpu>, captured_at_unix_ms: u64) -> String {
     if let MeasurementReading::Unavailable {
         reason: cairn_common::wire_vocabulary::MeasurementGap::UnsupportedPlatform,
@@ -6453,12 +5953,6 @@ fn render_lowered_work(lowered: &Measurement<LoweredCpu>, captured_at_unix_ms: u
     })
 }
 
-/// The CPU instrument. On a machine whose lowered-wait arm never measured
-/// (Linux, Windows, a remote executor) it is the utilisation arm's one line,
-/// exactly as before that arm existed. Where the arm has measured it renders
-/// as the build-volume write brake does: the verdict, naming the arm a hold is
-/// on and, for the lowered-wait arm, the hold reason admission gives, then
-/// each arm against its own bars.
 fn cpu_brake_summary(
     host: &HostHealth,
     cpu: &Measurement<cairn_common::executor_protocol::CpuPressure>,
@@ -6536,13 +6030,6 @@ fn cpu_brake_summary(
     )
 }
 
-/// The build-volume write instrument: its verdict, then each arm against its
-/// own bars, so a reader sees which arm tripped and what the other one reads.
-///
-/// The headline and the arm lines are one rendering of one state: the verdict
-/// is derived from the arms shown beneath it, and both are classified by the
-/// same blindness rule at the same instant, so no arm line can say admission
-/// is held under a headline that says it is accepting.
 fn disk_write_brake_summary(
     host: &HostHealth,
     policy: &ExecutorRuntimePolicy,
@@ -6557,10 +6044,6 @@ fn disk_write_brake_summary(
             captured_at_unix_ms,
         )
     };
-    // Whether the instrument holds is decided once, by the classification
-    // admission and placement use, on the verdict derived from the arms. An
-    // arm's own staleness only describes that arm: while its sibling reads,
-    // the instrument still sees and the stopped arm holds nothing.
     let instrument = host
         .stall_blindness(captured_at_unix_ms)
         .into_iter()
@@ -6627,13 +6110,6 @@ fn disk_write_brake_summary(
     )
 }
 
-/// What the runner's supervisor is doing about the colocated executor, or the
-/// empty string when there is nothing to say.
-///
-/// Rendered beside `local` and, crucially, when `local` is not attached at all:
-/// that is when a supervisor waiting on a held generation, or a successor
-/// failing to start, is the only account of why (cairn/4569, where `local` read
-/// "online, generation 1" for hours while every successor failed).
 pub(crate) fn render_colocated_supervision(
     substrate: Option<&ExecutorSubstrateEvidence>,
     supervision: &ColocatedSupervision,
@@ -6649,8 +6125,6 @@ pub(crate) fn render_colocated_supervision(
         )
     };
     let mut lines = Vec::new();
-    // First: while the kernel holds a thread of the executor, nothing else the
-    // supervisor could be doing is what decides when `local` comes back.
     if let Some(wait) = &supervision.kernel_wait {
         lines.push(format!(
             "- Supervisor: since {}, {}",
@@ -6725,10 +6199,6 @@ pub(crate) fn render_colocated_supervision(
     out
 }
 
-/// The compile cache's fitness on this machine: one line for each managed
-/// root its daemon may not serve, or nothing when it may serve them all.
-/// Rendered beside `local` because the daemon serves this machine's cells;
-/// the sentences come from the supervisor's record, never a probe.
 pub(crate) fn render_compile_cache_fitness(sentences: &[String]) -> String {
     if sentences.is_empty() {
         return String::new();
@@ -6742,12 +6212,6 @@ pub(crate) fn render_compile_cache_fitness(sentences: &[String]) -> String {
     out
 }
 
-/// What placing queued work has cost this runner: the last whole minute's
-/// growth, which is the rate a reader compares, and the totals since start.
-/// Where a machine looks for model files an inference start can reuse
-/// without a download, and what each place held when it last reported
-/// (cairn/8494). Empty for a machine that has reported nothing and was given
-/// no roots.
 fn render_weight_roots(
     name: &str,
     configured: &[String],
@@ -6794,9 +6258,6 @@ fn render_weight_roots(
     out
 }
 
-/// The room a machine last announced (cairn/7303): what its own admission
-/// decides by, in the figures it announced them, with what closes it to which
-/// work. Placement does not read it yet; the room-driven dispatcher will.
 pub(crate) fn render_room(
     announced: Option<&cairn_common::executor_protocol::RoomAnnouncement>,
     captured_at_unix_ms: u64,
@@ -6925,11 +6386,6 @@ pub(crate) fn render_placement_work(
     out
 }
 
-/// The runner's own lifecycle facts over the last hour, read from the
-/// `runner_events` journal: a local table read, never a probe.
-///
-/// The footer always says what clears the table, because a window that shows
-/// nothing is only evidence of a quiet hour if nothing pruned or dropped it.
 pub(crate) fn render_runner_events(
     window: &Result<cairn_fleet::runner_events::RunnerEventsWindow, String>,
     journal: &cairn_fleet::runner_events::JournalState,
@@ -7077,9 +6533,6 @@ fn generation_hold_cause(hold: &ColocatedGenerationHold, captured_at_unix_ms: u6
     }
 }
 
-/// One survivor of a retirement, as the person reading the fleet needs it:
-/// which process, where, since when, what has been done about it, and when it
-/// will be looked at next.
 fn describe_survivor(survivor: &WorkloadSurvivor, captured_at_unix_ms: u64) -> String {
     let mut line = format!(
         "pid {} ({}, start token `{}`) outlived its executor's retirement at verification; cell `{}`, lock {}; first seen {}; {} verified SIGKILL{} sent",
@@ -7224,8 +6677,6 @@ fn substrate_state_label(state: ExecutorSubstrateState) -> &'static str {
 
 fn link_summary(executor: &ExecutorInspection) -> String {
     match executor.health.status {
-        // The link being up is not the whole answer when the machine itself
-        // says it cannot take work.
         ExecutorHealthStatus::Online => {
             match executor
                 .occupancy
@@ -7267,8 +6718,6 @@ fn link_summary(executor: &ExecutorInspection) -> String {
     }
 }
 
-/// One reading, rendered as its value with an age, or as the named reason there
-/// is no value. A gap never renders as a number.
 fn reading<T>(
     measurement: &Measurement<T>,
     captured_at_unix_ms: u64,
@@ -7313,15 +6762,6 @@ fn render_cache_distance(
     )
 }
 
-/// Public keys come from cached owner metadata or the project-scoped slot path,
-/// never from an opaque project UUID or an executor-local absolute path.
-/// A cell's head as its checkout reports it, with the executor's own record
-/// beside it whenever the two disagree.
-///
-/// The record alone is what this page used to show, and it read as a healthy
-/// slot while the checkout's HEAD had left the object store. An executor that
-/// predates the observation, or has not yet looked, gets its record labelled as
-/// one.
 fn render_cell_head(cell: &cairn_common::executor_protocol::PersistentCellState) -> String {
     let recorded = cell.last_sealed_commit.as_deref();
     let Some(observed) = &cell.observed_head else {
@@ -7369,10 +6809,8 @@ fn slot_project_name(cell: &cairn_common::executor_protocol::PersistentCellState
         .unwrap_or_else(|| "name unavailable".into())
 }
 
-/// How far back the page lists out-of-memory kills.
 const OOM_KILLS_SHOWN_MS: u64 = 24 * 60 * 60 * 1_000;
 
-/// A span in the coarsest unit that keeps it readable.
 fn duration_words(ms: u64) -> String {
     let minutes = ms / 60_000;
     match minutes {
@@ -7382,14 +6820,6 @@ fn duration_words(ms: u64) -> String {
     }
 }
 
-/// The out-of-memory kills this machine saw: one line per kill the executor
-/// attributed in the last day, under a line that says how many the kernel made
-/// and how many Cairn could not attribute, so an unnamed kill still shows.
-/// Said only when the kernel has killed something.
-///
-/// A killed command whose placement here was made without a measurement of
-/// its process on this platform says so: that is why the fit was silent, and
-/// the kill was the platform's first measurement of it.
 fn render_oom_kills(
     record: &cairn_common::executor_protocol::MemoryRecord,
     captured_at_unix_ms: u64,
@@ -7447,33 +6877,18 @@ fn render_oom_kills(
     out
 }
 
-/// How far back the page's per-suite tally of recorded kills reaches.
 pub(crate) const RECORDED_KILLS_WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
-/// One suite's kill records in one machine context within the window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SuiteKillTally {
     pub suite: String,
     pub records: u64,
-    /// Records per cause, keyed by the cause string the event stored, so a
-    /// value is shown as recorded and never re-derived.
     pub causes: std::collections::BTreeMap<String, u64>,
     pub latest_unix_ms: u64,
 }
 
-/// The runner's recorded suite kills for one machine, or why they could not
-/// be read.
 pub(crate) type RecordedKills = Result<Vec<SuiteKillTally>, String>;
 
-/// The suite-scoped rows of `memory_kill_events` in this machine's exact
-/// evidence context (the context placement keys them by), whose recorded time
-/// lies in the last [`RECORDED_KILLS_WINDOW_MS`] before `now_unix_ms`, tallied
-/// per suite and cause, most records first.
-///
-/// A row is one observation, not one kernel event: a completion records its
-/// kill at the command's finish time and a resident's kill report at the
-/// kernel's kill time, and nothing joins the two, so the tally counts records.
-/// A row whose JSON cannot be read is counted under `unreadable`, not dropped.
 pub(crate) async fn recorded_suite_kills(
     db: &cairn_core_base::storage::LocalDb,
     executor: &ExecutorInspection,
@@ -7530,7 +6945,6 @@ pub(crate) async fn recorded_suite_kills(
     Ok(tallies)
 }
 
-/// The recorded cause as the page names it.
 fn recorded_cause(cause: &str) -> String {
     match cause {
         "executorCgroup" => "executor cgroup memory.max".into(),
@@ -7540,8 +6954,6 @@ fn recorded_cause(cause: &str) -> String {
     }
 }
 
-/// The kill section's per-suite line block for the runner's recorded kills,
-/// so a machine killing the same suite again and again is seen in one read.
 fn render_recorded_kills(recorded: &RecordedKills, captured_at_unix_ms: u64) -> String {
     const LEAD: &str = "- Kill records the runner holds for this machine in the last 7 days";
     const RECORDS: &str = "one per completion or resident kill report; a completion is recorded at its finish time and a resident's report at the kernel's, and nothing joins them, so these count records, not distinct kernel kills";
@@ -7570,8 +6982,6 @@ fn render_recorded_kills(recorded: &RecordedKills, captured_at_unix_ms: u64) -> 
     }
 }
 
-/// For a killed command whose placement record shows it was placed with no
-/// measurement of its process on this platform, the clause that says so.
 fn placed_blind(
     kill: &cairn_common::executor_protocol::OomKillReport,
     placements: &[PlacementDecision],
@@ -7596,11 +7006,6 @@ fn placed_blind(
     ))
 }
 
-/// The commands this machine ended, and what each teardown left alive.
-///
-/// Said only when there is something to say, except where the machine cannot
-/// stop a stalled command at all: there the absence of stops is not evidence
-/// that nothing stalled, and the reader is owed that.
 fn render_stopped_commands(
     stopped: &[cairn_common::executor_protocol::StoppedCommandReport],
     os: &str,
@@ -7652,15 +7057,6 @@ fn render_stopped_commands(
     out
 }
 
-/// Cells a per-call batch (a page call's) left fenced: the call ended, its
-/// tree did not fully end, and release moved the processes it could not prove
-/// gone into the cell's drain. Keyed by the owner the batch's scratch-only
-/// repository named, which is how an operator finds whose calls they were.
-///
-/// Said only when there is one. The cell leaves the fence only when its drain
-/// proves those processes gone (signalling the ones its launch recorded), and
-/// its per-call directory goes with the drain or, under disk pressure, to the
-/// storage ladder first.
 fn render_fenced_per_call_cells(
     cells: &[cairn_common::executor_protocol::PersistentCellState],
     captured_at_unix_ms: u64,
@@ -7696,8 +7092,6 @@ fn render_fenced_per_call_cells(
         } else {
             format!("pids {} recorded alive", pids.join(", "))
         };
-        // The scratch's place under the executor's root, never the machine's
-        // absolute path.
         let directory = draining
             .ownership
             .per_call_dir_name()
@@ -7723,14 +7117,9 @@ fn render_fenced_per_call_cells(
     out
 }
 
-/// The last completed refresh pass, and every phase of it long enough to
-/// matter, separating time spent queueing for pool state from time spent
-/// working: the first is a machine waiting on a holder, the second a phase
-/// that is itself slow.
 fn render_refresh_timings(
     refresh: &cairn_common::executor_protocol::LivenessRefreshTimings,
 ) -> String {
-    /// Phases shorter than this are noise beside the ones worth reading.
     const SHOWN_FROM_MS: u64 = 100;
     let phases: Vec<String> = refresh
         .phases
@@ -7807,12 +7196,6 @@ fn render_io_pressure(pressure: &cairn_common::executor_protocol::IoPressure) ->
     line
 }
 
-/// The `## GPU` section: one line per device, or the named reason there are
-/// none.
-///
-/// A unified device's pool is quoted from the machine's own `Memory` reading
-/// and from nowhere else, because it is the same memory: printing a second
-/// figure for it is how a reader would come to add the two together.
 fn render_gpus(
     gpus: &Measurement<Vec<GpuDevice>>,
     memory: &Measurement<MachineMemory>,
@@ -7868,8 +7251,6 @@ fn render_gpus(
     out
 }
 
-/// A machine's RDMA ports, each with the interface and IPv4 addresses it
-/// carries: the links a model pool is derived from.
 fn render_interconnects(
     ports: &Measurement<Vec<Interconnect>>,
     captured_at_unix_ms: u64,
@@ -7912,8 +7293,6 @@ fn render_interconnects(
     out
 }
 
-/// The model pools the attached machines' own reports derive, or nothing when
-/// no attached machine reports a GPU.
 fn render_model_pools(executors: &[&ExecutorInspection]) -> String {
     let pools = derive_pools(
         executors
@@ -7957,8 +7336,6 @@ fn render_model_pools(executors: &[&ExecutorInspection]) -> String {
     out
 }
 
-/// Why a GPU machine is a pool of its own, in the terms an operator acts on:
-/// a reading it never sent is a different fix from a cable it does not have.
 fn standing_alone_because(host: &HostHealth) -> String {
     match &host.interconnects.reading {
         MeasurementReading::Unavailable { reason, .. } => {
@@ -7997,11 +7374,9 @@ fn render_gpu_memory(
             apertures,
             wired_limit_bytes,
         } => {
-            // The Memory reading is quoted as the pool only where the executor
-            // says it measures the host. Under a cgroup limit it is the limit,
-            // which bounds the executor's processes but not the GPU's
-            // allocations, and quoting it would put 100 GiB of GPU memory
-            // inside a 32 GiB "pool".
+            // WHY: The Memory reading is quoted as the pool only where the executor says it
+            // measures the host. Under a cgroup limit it is the limit, which bounds the executor's
+            // processes but not the GPU's allocations.
             let pool = match pool {
                 MeasurementReading::Measured {
                     value: UnifiedPool::HostMemory,
@@ -8042,9 +7417,8 @@ fn render_gpu_memory(
                     |allocated| format!("GPU-mapped system memory (GTT) {}", bytes(*allocated)),
                 ),
             };
-            // `rocm-smi` and the firmware print both of these as the GPU's
-            // memory, so each is named for what it is: neither is room a model
-            // can be fitted into.
+            // WHY: `rocm-smi` and the firmware print both of these as the GPU's memory, so each is named
+            // for what it is: neither is room a model can be fitted into.
             let apertures = apertures.as_ref().map_or(String::new(), |apertures| {
                 format!(
                     "; {}; {}",
@@ -8075,7 +7449,6 @@ fn render_gpu_memory(
     })
 }
 
-/// One per-device field: its value, or `<label> unavailable: <reason>`.
 fn gpu_field<T>(
     label: &str,
     reading: &MeasurementReading<T>,
@@ -8098,10 +7471,6 @@ fn refresh_duration(ms: u64) -> String {
     }
 }
 
-/// A fault in a repository every slot of a project shares. Only when there
-/// are any. It is the machine's fact, never a slot's, so it has a section of
-/// its own rather than a Quarantine line under some slot that happened to meet
-/// it first.
 fn render_repository_faults(
     faults: &[cairn_common::executor_protocol::RepositoryFaultReport],
     captured_at_unix_ms: u64,
@@ -8125,9 +7494,6 @@ fn render_repository_faults(
     out
 }
 
-/// Cairn refs the executor deleted because git could not resolve them. The
-/// claim that removes one clears the repository fault it met, so without this
-/// section the only trace of the removal is the executor's journal.
 fn render_removed_cairn_refs(
     removed: &[cairn_common::executor_protocol::RemovedCairnRefReport],
     captured_at_unix_ms: u64,
@@ -8155,9 +7521,6 @@ fn render_removed_cairn_refs(
     out
 }
 
-/// The quarantines on disk by cause. A slot quarantined out of the pool leaves
-/// every per-slot listing on this page, so without this a machine holding
-/// hundreds of them, all from one cause, rendered nothing at all.
 fn render_quarantine_census(
     census: Option<&cairn_common::executor_protocol::QuarantineCensus>,
     captured_at_unix_ms: u64,
@@ -8192,9 +7555,6 @@ fn render_quarantine_census(
     out
 }
 
-/// Each running command and live resident process, with what it is using now,
-/// cited with the age of the window it was measured over. The same live usage
-/// the fleet pane reads, from the same join, so the two cannot disagree.
 #[cfg(test)]
 fn render_running_now(
     occupancy: &cairn_common::executor_protocol::FleetSnapshot,
@@ -8277,8 +7637,6 @@ fn render_running_now_with_attribution(
             .build_jobs
             .map(|jobs| format!("; {}", jobs.describe()))
             .unwrap_or_default();
-        // An adopted tree is no cell's command: it is named by where it runs
-        // and its leader, and by its attempt rather than a request.
         let (place, identity) = match &request.adopted {
             Some(tree) => (
                 format!(
@@ -8301,9 +7659,6 @@ fn render_running_now_with_attribution(
                 }
             }),
         };
-        // A phased test lane names the charge it holds and the phase it is
-        // in, so a retained compile reserve reads apart from a measured test
-        // reserve.
         let charge = match request.memory_charge() {
             (charged, Some(phase)) => {
                 format!("; {} charged ({})", bytes(charged), phase.describe())
@@ -8324,8 +7679,6 @@ fn render_running_now_with_attribution(
             usage(request.live_usage)
         ));
     }
-    // Commands done, Result not yet produced: the executor's own work, named
-    // so a slow one reads as a slow executor rather than a hung command.
     for finishing in &occupancy.finishing_requests {
         let command: String = finishing.command.chars().take(80).collect();
         let attribution = attributions
@@ -8339,7 +7692,6 @@ fn render_running_now_with_attribution(
             ));
             continue;
         }
-        // Its batch already answered, with no command run.
         if finishing.phase
             == cairn_common::executor_protocol::FinishingPhase::JobEnvironmentCheckout
         {
@@ -8361,8 +7713,6 @@ fn render_running_now_with_attribution(
             age(now.saturating_sub(finishing.commands_exited_at_unix_ms)),
         ));
     }
-    // Admitted, no command spawned yet: the executor's own preparation,
-    // named so a long setup reads as setup rather than as a silent claim.
     for preparing in &occupancy.preparing_requests {
         let command: String = preparing.command.chars().take(80).collect();
         let attribution = attributions
@@ -8396,11 +7746,6 @@ fn render_running_now_with_attribution(
     out
 }
 
-/// What the executor charges a live resident against its memory budget and
-/// its admission hold, which price it alike, and on what evidence: a
-/// measurement, the claim it started under and how long it has been watched,
-/// or a stated reservation. Empty for a process that declares nothing and for
-/// an executor that does not report the charge.
 fn describe_resident_charge(process: &cairn_common::executor_protocol::ResidentProcess) -> String {
     use cairn_common::executor_protocol::{
         ResidentChargeBasis, MEASURED_RESERVATION_HEADROOM_PERCENT,
@@ -8450,9 +7795,6 @@ fn describe_resident_charge(process: &cairn_common::executor_protocol::ResidentP
     format!("; charged {} ({why})", bytes(charge.memory_bytes))
 }
 
-/// Resident leaders the executor holds unreaped, and any settlement that has
-/// not let one go: parked after its supervisor ended, failed, or stuck in a
-/// persistence callback. Each of those keeps a zombie and a cell held.
 fn render_resident_settlement(
     report: Option<&cairn_common::executor_protocol::ResidentSettlementHealth>,
 ) -> String {
@@ -8492,7 +7834,6 @@ fn render_orphan_census(
     let Some(report) = report else {
         return "- Cell orphan census: not yet measured\n".into();
     };
-    // Keep process-supplied text on one line and out of Markdown table/code syntax.
     fn diagnostic(value: &str) -> String {
         value
             .chars()
@@ -8557,8 +7898,6 @@ fn age(ms: u64) -> String {
     format!("{}h ago", minutes / 60)
 }
 
-/// A span of time as the coarsest unit that keeps it readable: a week reads
-/// as days, not as ten thousand minutes.
 fn span(ms: u64) -> String {
     let minutes = ms / 60_000;
     if minutes < 60 {
@@ -8571,9 +7910,6 @@ fn span(ms: u64) -> String {
     format!("{}d", hours / 24)
 }
 
-/// Who discards (TRIMs) the executor's volumes, and how far each has got.
-/// The distribution's weekly timer stalled bbs's build volume for an hour
-/// (cairn/5811), so the page says who owns the job and when it last ran.
 fn render_volume_discards(executor: &ExecutorInspection) -> String {
     use cairn_common::executor_protocol::{VolumeDiscardOwner, VolumeDiscardRefusalKind};
     let Some(report) = executor.health.disk.volume_discards.as_ref() else {
@@ -8660,14 +7996,6 @@ fn bytes(value: u64) -> String {
     }
 }
 
-/// The toolchain line for the fleet listing: the advertised set, and when that
-/// is empty, the reason the machine itself gave.
-///
-/// A bare "none advertised" is the fleet fact an operator can act on least,
-/// because it reads the same whether the machine has no toolchain or its probe
-/// never worked. Those are opposite facts, exactly as a gap and a zero are
-/// elsewhere in this file, so the emptiness is reported with the account it was
-/// probed as and the failure that produced it.
 fn toolchain_summary(capabilities: &ExecutorCapabilities) -> String {
     if !capabilities.toolchains.is_empty() {
         let list = capabilities.toolchains.join(", ");
@@ -8698,9 +8026,6 @@ fn toolchain_summary(capabilities: &ExecutorCapabilities) -> String {
     )
 }
 
-/// The listing's note for each probe whose latest attempt measured nothing:
-/// a verified toolchain still advertised on an aging verdict, and one no probe
-/// has completed for, which is a gap rather than an absence.
 fn toolchain_gaps(capabilities: &ExecutorCapabilities) -> Vec<String> {
     use cairn_common::executor_protocol::ToolchainProbeState;
     let Some(detection) = &capabilities.toolchain_detection else {
@@ -8726,15 +8051,6 @@ fn toolchain_gaps(capabilities: &ExecutorCapabilities) -> Vec<String> {
         .collect()
 }
 
-/// One machine's build-prerequisite verdict for the fleet listing, or nothing
-/// when the machine is equipped and there is no news.
-///
-/// A machine whose executor predates the check is reported rather than passed
-/// over in silence, because "nothing is wrong here" and "nobody asked" are
-/// exactly the pair this listing must not merge — the same rule the memory and
-/// CPU readings follow. Merging them is the whole defect: a Linux machine with
-/// no `libwebkit2gtk-4.1-dev` advertises `rust`, is placed on a lint lane, and
-/// returns an infrastructure exit that names nothing an operator can repair.
 fn build_prerequisite_summary(capabilities: &ExecutorCapabilities) -> Option<String> {
     let Some(check) = &capabilities.build_prerequisites else {
         return Some("not reported (this machine's executor predates the check)".to_string());
@@ -8754,17 +8070,6 @@ fn build_prerequisite_summary(capabilities: &ExecutorCapabilities) -> Option<Str
     }
 }
 
-/// The machine's prerequisite verdict in full, in the script's own words.
-///
-/// The script's text is reproduced rather than summarized because the summary
-/// is precisely what makes the failure unactionable: `CAIRN_INFRASTRUCTURE_EXIT`
-/// says only that Cairn could not run the check, while the script names the
-/// host, the packages it could not find, and the command that installs them.
-///
-/// The verdict is stamped "at attach" because that is when it was taken and
-/// nothing refreshes it: a machine provisioned while it stays attached goes on
-/// reporting the old answer until it reattaches. Saying so is the difference
-/// between a known seam and a quiet lie.
 fn render_build_prerequisites(capabilities: &ExecutorCapabilities) -> String {
     let Some(check) = &capabilities.build_prerequisites else {
         return "- Build prerequisites: not reported by this executor\n".to_string();
@@ -8781,10 +8086,6 @@ fn render_build_prerequisites(capabilities: &ExecutorCapabilities) -> String {
     };
     let mut out =
         format!("- Build prerequisites: {status} — {source}, as of this machine's last attach\n");
-    // A verdict stands until re-attach, so an executor that reported its own
-    // staging failure as MISSING keeps showing it until it is replaced. Say
-    // what it is, or an operator goes looking for packages the check never
-    // looked for.
     if check.is_probe_failure_reported_as_missing() {
         out.push_str("  - This executor reported MISSING, but its probe could not run the script: it ended on the shell's own error about the copy it staged, below, so it says nothing about this machine and placement does not enforce it. An executor carrying the staging fix asks again when it next attaches.\n");
     }
@@ -8799,9 +8100,6 @@ fn render_build_prerequisites(capabilities: &ExecutorCapabilities) -> String {
     out
 }
 
-/// Each project the runner knows, and whether placement lets this machine
-/// take its work. The reasons are placement's own, so a machine that reads
-/// healthy everywhere else still says here why a project never lands on it.
 fn render_project_eligibility(
     eligibility: &[cairn_common::executor_protocol::ProjectEligibility],
     captured_at_unix_ms: u64,
@@ -8838,8 +8136,6 @@ fn render_project_eligibility(
     out
 }
 
-/// A refusal the machine recorded that placement does not apply, in words
-/// that cannot read as a current ineligibility.
 fn unapplied_refusal(
     project_id: &str,
     refusal: &PlacementRejectionReason,
@@ -8859,10 +8155,6 @@ fn unapplied_refusal(
     }
 }
 
-/// Whether a machine can authenticate to github.com, as its probe last
-/// measured, in one line: `available as bleugreen (verified against
-/// https://github.com/bleugreen/tm-cards, 12m ago)`, `no credential (…)`,
-/// or `unmeasured (…)`.
 fn github_credential_summary(
     capabilities: &ExecutorCapabilities,
     captured_at_unix_ms: u64,
@@ -8900,14 +8192,8 @@ fn github_credential_summary(
     }
 }
 
-/// Where a publisher's secret is guarded, said once under its verdict. The
-/// leg runs in an ordinary cell: its fence restricts writes, not reads (on
-/// Linux it enforces no read rule at all), so the cell does not guard
-/// `release.env`; the account does, and that is what the verdict measures.
 const PUBLISH_CUSTODY_LINE: &str = "  - Custody: the release secret lives in this account's home (~/.config/cairn-publish/release.env). A publication leg runs in an ordinary cell whose fence restricts writes, not reads, so the account boundary measured here, not the fence, is what keeps the secret\n";
 
-/// The publication kinds a publisher was enrolled for, as a page line; empty
-/// for a machine that is no publisher. An empty list is the default set.
 fn publishes_line(
     role: MachineRole,
     kinds: &[cairn_common::executor_protocol::PublicationKind],
@@ -8925,10 +8211,6 @@ fn publishes_line(
     format!("- Publishes: {}\n", names.join(", "))
 }
 
-/// A publisher's isolation verdict, in one line: `PASS (measured 4m ago)`,
-/// `FAIL: <reason> (…)` or `unmeasured: <reason> (…)`, with why placement
-/// refuses it anyway when it does. `None` for a machine that is neither
-/// enrolled as a publisher nor advertising a verdict.
 fn publish_isolation_summary(
     role: MachineRole,
     capabilities: &ExecutorCapabilities,
@@ -8982,10 +8264,6 @@ fn publish_isolation_summary(
     Some(summary)
 }
 
-/// The fleet page's account of what each project needs of a machine beyond
-/// its toolchains: what its config declares under `requires`, and what the
-/// runner learned from a run that failed for want of a capability, with that
-/// run's evidence. Empty when no project needs anything.
 pub(crate) fn render_project_requirements(
     declared: &[(String, Vec<ProjectCapability>)],
     learned: &[cairn_fleet::learned_requirements::LearnedRequirement],
@@ -9029,7 +8307,6 @@ pub(crate) fn render_project_requirements(
     )
 }
 
-/// A project's refusals as the listing's one line, or `None` when eligible.
 fn ineligibility_summary(refusals: &[PlacementRejectionReason]) -> Option<String> {
     let parts: Vec<String> = refusals
         .iter()
@@ -9054,7 +8331,6 @@ fn ineligibility_summary(refusals: &[PlacementRejectionReason]) -> Option<String
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-/// Collapse a multi-line diagnostic onto the listing's single line.
 fn one_line(detail: &str) -> String {
     let joined = detail
         .lines()
@@ -9069,24 +8345,6 @@ fn one_line(detail: &str) -> String {
     }
 }
 
-/// What this machine has actually measured about its own containment, edge by
-/// edge.
-///
-/// The point of the page is that an operator can tell why a machine qualifies
-/// for an envelope or why it does not, without reading the code. So every edge
-/// prints, an unmeasured one prints its reason verbatim, and the build and boot
-/// the measurements are bound to print beside them -- those are what turn "this
-/// was measured" into "this is still true".
-///
-/// Colocated and enrolled rows mean different things and are labelled as such.
-/// A colocated machine's probe ran in the process tree that will spawn the
-/// batch; an enrolled machine's row is that machine's own authenticated claim,
-/// which binding cannot upgrade into proof.
-///
-/// A positive row that is no longer current says so and why, by the same
-/// currency rule placement applies, and every row carries its age, so a
-/// re-probe after an input moved is visible. Ages are reckoned on the
-/// executor's clock, from the beat that carried the matrix.
 fn render_containment(
     capabilities: &ExecutorCapabilities,
     colocated: bool,
@@ -9151,9 +8409,6 @@ fn render_containment(
     out
 }
 
-/// Whether this machine's fenced runs hold the operator's GitHub login, in one
-/// line: what its `OperatorLoginReachable` edge measured.
-/// An operator moving or signing out a login reads here that it worked.
 fn withheld_login_line(capabilities: &ExecutorCapabilities) -> String {
     use cairn_common::executor_protocol::{EdgeDisposition, EdgeId};
     const LINE: &str = "- Operator GitHub login from fenced runs";
@@ -9165,9 +8420,6 @@ fn withheld_login_line(capabilities: &ExecutorCapabilities) -> String {
         .observations
         .iter()
         .find(|observation| observation.edge == edge);
-    // A refusal stands only while its fingerprint is current, by the rule the
-    // containment rows and placement apply: a login that reappeared since the
-    // probe must not read as refused while the re-probe is pending.
     let state = match measured.map(|observation| &observation.disposition) {
         None => "not measured yet".to_string(),
         Some(EdgeDisposition::Refused { .. }) => match containment.edge_currency(edge) {
@@ -9186,18 +8438,6 @@ fn withheld_login_line(capabilities: &ExecutorCapabilities) -> String {
     format!("{LINE}: {state}\n")
 }
 
-/// Whether a macOS machine's check lanes can apply a nested Seatbelt profile,
-/// with the context that answer holds for.
-///
-/// Placement selects `requiresMacosNestedSandboxWrite` work on exactly this,
-/// so the page shows all of it: the result and its reason, the launcher, the
-/// credential floor and outer profile it was measured under, and the
-/// fingerprint whose movement re-runs the probe. A machine advertised capable
-/// while its lanes were refused, with nothing on this page to say so, is how
-/// cairn/5316 went unseen.
-///
-/// The age is reckoned on the executor's clock, from the beat that carried the
-/// measurement, so a skewed runner clock cannot make it read fresh.
 fn render_nested_sandbox(
     capabilities: &ExecutorCapabilities,
     beat_observed_at_unix_ms: u64,
@@ -9261,17 +8501,6 @@ fn render_nested_sandbox(
     out
 }
 
-/// What the fence on a macOS machine does, in one line: whether a fenced
-/// batch's out-of-bounds write is denied, read off the confined batch's
-/// filesystem edge, and whether the denied path is recovered, read off the
-/// violation-recovery measurement.
-///
-/// The two are separate facts. Seatbelt denies the write whether or not
-/// anything is watching; recovery is what names the path, attributes the
-/// denial and scopes the crossing an agent may ask for, and it depends on the
-/// executor account reaching `log stream`. A page that said "fenced" while
-/// recovery was blind would overclaim exactly the way an account dropped from
-/// `admin` made it do.
 fn render_macos_fence(
     capabilities: &ExecutorCapabilities,
     beat_observed_at_unix_ms: u64,
@@ -9307,8 +8536,8 @@ fn render_macos_fence(
         .sandbox
         .as_ref()
         .and_then(|evidence| evidence.violation_recovery.as_ref());
-    // Each watcher is a `log stream` the executor runs only while fenced work
-    // needs it, so a count that stays above 0 on an idle machine is a leak.
+    // WHY: Each watcher is a `log stream` the executor runs only while fenced work needs it, so a
+    // count that stays above 0 on an idle machine is a leak.
     let watchers = evidence
         .and_then(|evidence| evidence.live_watchers)
         .map(|count| {
@@ -9341,22 +8570,12 @@ fn render_macos_fence(
     format!("- Fence: {denials}; {recovery}{watchers}\n")
 }
 
-/// The Fence line of a machine that reported it cannot apply a fence profile
-/// at all: it confines nothing, and placement offers it only unfenced work.
 fn no_fence_summary(reason: &str) -> String {
     format!(
         "- Fence: none; this machine can't run fenced batches ({reason}), so placement offers it only work its fence dial leaves unfenced\n"
     )
 }
 
-/// What a fenced Linux batch on this machine is actually kept from, in one
-/// line, read off the confined batch's host-socket edge.
-///
-/// The landlock fence always confines writes; whether it also keeps a batch
-/// off the session bus, the ssh and gpg agents, X11 and other users' tmux
-/// servers depends on the kernel (Landlock ABI 9), and a page that said
-/// "fenced" without saying which would be the overclaim cairn/5083 was filed
-/// on. Reads are never confined on Linux, so the line never implies they are.
 fn linux_fence_summary(
     containment: &cairn_common::executor_protocol::ContainmentObservations,
 ) -> String {
@@ -9401,22 +8620,8 @@ fn describe_disposition(disposition: &cairn_common::executor_protocol::EdgeDispo
     }
 }
 
-/// The full probe record for one machine: what ran, as whom, where the program
-/// resolved, and what came back — for toolchains that were found as well as
-/// those that were not.
-///
-/// The account is printed even on success because it is what makes a later
-/// absence intelligible: a per-user toolchain install belongs to one account, so
-/// the account a probe ran as is frequently the whole explanation for what it
-/// could and could not see.
-/// The `cairn` CLI this machine's cells resolve, by content, beside the
-/// executor's own build.
-///
-/// By digest because the version string cannot tell two builds apart: a CLI a
-/// month stale reported the same `cairn-cmd 0.12.34` as the runner's selection
-/// (cairn/5154). Not advertised means it is not the runner's selected build,
-/// and the detail says which build was found and, after a failed refresh, why
-/// it was not replaced.
+// WHY: By digest because the version string cannot tell two builds apart: a month-stale CLI
+// reported the same version as the runner's selection.
 fn render_cli_build(capabilities: &ExecutorCapabilities) -> String {
     let Some(probe) = capabilities
         .toolchain_detection
@@ -9446,7 +8651,6 @@ fn render_cli_build(capabilities: &ExecutorCapabilities) -> String {
     }
 }
 
-/// Rustup's default is diagnostic evidence only, never a placement requirement.
 fn render_rust_default(executor: &ExecutorInspection, pins: &[ProjectRustPin]) -> String {
     let capabilities = &executor.health.advertisement.capabilities;
     let probe = capabilities
@@ -9466,7 +8670,7 @@ fn render_rust_default(executor: &ExecutorInspection, pins: &[ProjectRustPin]) -
             .unwrap_or("this executor reported no rustup default evidence");
         return format!("  - rust default: unmeasured — {reason}\n");
     };
-    // Rustup appends the host triple to a channel; a pin may name either form.
+    // WHY: Rustup appends the host triple to a channel; a pin may name either form.
     let host = format!("-{}-", capabilities.arch);
     let channel = default
         .split_once(&host)
@@ -9518,10 +8722,6 @@ fn render_rust_default(executor: &ExecutorInspection, pins: &[ProjectRustPin]) -
     out
 }
 
-/// Each probe in one of three states — verified, absent, not measured — with
-/// when its verdict was measured and, beside a verdict, the latest attempt
-/// that measured nothing. A held verdict is what keeps the toolchain
-/// advertised through a probe that timed out on a loaded host (cairn/6432).
 fn render_toolchain_probes(
     capabilities: &ExecutorCapabilities,
     captured_at_unix_ms: u64,
@@ -9629,9 +8829,6 @@ mod storage_section_tests {
         executor
     }
 
-    /// Each node's scratch and cache are Cairn's and the node's, by name; what
-    /// the walk has not measured is said so rather than read as zero, and a
-    /// closed node's pending delete names how long it has waited.
     #[test]
     fn node_storage_names_each_node_and_never_reads_unmeasured_as_zero() {
         use cairn_common::executor_protocol::NodeStorageUsage;
@@ -9678,9 +8875,6 @@ mod storage_section_tests {
         assert!(silent.is_empty(), "an older executor reports no nodes");
     }
 
-    /// fedora's failure, as the page now reads it: the volume's inodes and the
-    /// verdict's reason for them, and a full host temp whose holders are named
-    /// unattributed: fenced work writes there, so it is not other tenants'.
     #[test]
     #[allow(clippy::redundant_closure_call)]
     fn storage_names_inodes_and_a_full_host_temp_filesystem() {
@@ -9720,8 +8914,6 @@ mod storage_section_tests {
         assert!(!rendered.contains("other tenants"), "{rendered}");
     }
 
-    /// The guard's floor, latch and sample age per volume; a volume it never
-    /// sampled reads as not sampled, and an older executor as not reported.
     #[test]
     fn storage_guard_lines_name_floor_latch_and_freshness_without_inventing_zero() {
         use cairn_common::executor_protocol::{GuardAdmission, GuardedVolume, StorageGuardReport};
@@ -9770,9 +8962,6 @@ mod storage_section_tests {
         );
     }
 
-    /// The section the CAIRN-4860 operator had to reconstruct by hand: the
-    /// verdict against its thresholds, Cairn's bytes by category, and what of
-    /// the volume is not Cairn's.
     #[test]
     fn the_storage_section_names_thresholds_categories_and_what_is_not_cairns() {
         let rendered = render_executor(&tight_local());
@@ -9786,10 +8975,6 @@ mod storage_section_tests {
         );
     }
 
-    /// 11-09: the volume at 99% while the page said only "other" and a
-    /// remainder outside Cairn. What no rule reaches is named with its owner
-    /// and the issue that owes it a rule, and a former build root reads as
-    /// what retiring it reclaims, never among them.
     #[test]
     fn unreclaimable_holdings_and_a_former_build_root_are_named() {
         use cairn_common::executor_protocol::{UnreclaimableHolding, UnreclaimableReason};
@@ -9835,9 +9020,6 @@ mod storage_section_tests {
         );
     }
 
-    /// Each former root reads on its own line, by what it still holds and why
-    /// it is not yet gone, in place of the single aggregate; a root never
-    /// measured never reads as empty.
     #[test]
     fn each_former_build_root_is_named_with_where_its_retirement_stands() {
         use cairn_common::executor_protocol::{
@@ -9894,9 +9076,6 @@ mod storage_section_tests {
         );
     }
 
-    /// A restarted executor's first walk can be hours away. Until it lands,
-    /// the page keeps the last walk's names, marked as restored, rather than
-    /// reading "not sampled".
     #[test]
     fn a_restarted_executor_shows_the_last_walks_names_as_restored() {
         use cairn_common::executor_protocol::{
@@ -9930,7 +9109,6 @@ mod storage_section_tests {
         );
     }
 
-    /// A total short by an unknown amount cannot support a subtraction.
     #[test]
     fn the_storage_section_names_the_build_root_present_absent_and_pending() {
         use cairn_common::executor_protocol::{
@@ -10030,8 +9208,6 @@ mod storage_section_tests {
         );
     }
 
-    /// A retired executor home is a named component with its bytes, inside
-    /// Cairn's accounting, in whatever state the ladder left it.
     #[test]
     fn each_retired_executor_home_is_named_with_its_bytes_and_state() {
         use cairn_common::executor_protocol::{RetiredHomeAccounting, RetiredHomeState};
@@ -10103,8 +9279,6 @@ mod storage_section_tests {
         }
     }
 
-    /// The page says who trims the executor's volumes, when each last finished
-    /// and what it cost, where a paused pass resumes, and a refusal's remedy.
     #[test]
     fn volume_discards_name_their_owner_last_pass_resume_point_and_refusal() {
         use cairn_common::executor_protocol::{
@@ -10163,9 +9337,6 @@ mod storage_section_tests {
         }
     }
 
-    /// Every skip names the rule that fired and what would release it; a strip
-    /// names the withheld processes it did not consult; and the lineage those
-    /// were measured against is on the page.
     #[test]
     fn occupancy_skips_name_their_rule_and_strips_name_what_they_did_not_consult() {
         use cairn_common::executor_protocol::{
@@ -10292,10 +9463,6 @@ mod storage_verdict_tests {
         }
     }
 
-    /// The CAIRN-4217 regression, stated as a test: a volume with room to spare
-    /// and a janitor that has permanently given up is not `Ok`. Two such trees
-    /// sat unreclaimable for sixteen days behind a verdict derived only from
-    /// free space.
     #[test]
     fn an_outstanding_alarm_degrades_an_otherwise_healthy_volume() {
         let mut executor = inspection("local", true);
@@ -10317,8 +9484,6 @@ mod storage_verdict_tests {
         assert!(rendered.contains("target/debug/build"), "{rendered}");
     }
 
-    /// A sweep that could not reach something says so and says what, so a tree
-    /// the janitor cannot see is never hidden behind a bare `Completed`.
     #[test]
     fn a_partial_sweep_names_what_it_skipped() {
         let mut executor = inspection("local", true);
@@ -10357,9 +9522,6 @@ mod storage_verdict_tests {
         );
     }
 
-    /// A sweep whose error latched admission says so on the verdict line and
-    /// names the error and its path, so a machine refusing every admission
-    /// never reads as a sweep that merely completed.
     #[test]
     fn a_latched_sweep_names_what_is_blocking_admission() {
         let mut executor = inspection("local", true);
@@ -10383,8 +9545,6 @@ mod storage_verdict_tests {
     }
 }
 
-/// The first few skipped paths, for the verdict line, so the tree a partial
-/// sweep could not reach is named where the verdict is read.
 fn inline_skip_paths(skipped: &[SkippedEntry], count: usize) -> String {
     const INLINE_SKIP_PATHS: usize = 3;
     let mut paths = skipped
@@ -10422,9 +9582,6 @@ mod blocked_question_tests {
     };
     use cairn_fleet::purpose::PurposeKey;
 
-    /// Every debt is listed on the collection, including one that never
-    /// reached a machine, and a debt a restart reloaded says so. A machine's
-    /// own page lists only what that machine holds.
     #[test]
     fn blocked_questions_name_unplaced_and_reloaded_debts() {
         let fleet = cairn_core::internal::fleet::Fleet::default();
@@ -10630,9 +9787,6 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// A page call whose tree did not fully end leaves its cell fenced, and
-    /// the page names it by the owner the call's batch ran under, with what
-    /// still holds it and where its directory is, and nothing private.
     #[test]
     fn a_fenced_per_call_cell_is_named_by_its_owner() {
         use cairn_common::executor_protocol::{
@@ -10689,9 +9843,6 @@ pub(crate) mod tests {
         assert!(!rendered.contains("/private/"), "{rendered}");
     }
 
-    /// A cell that left quarantine keeps the reason it was fenced for; the page
-    /// names it only while the fence stands, so processes long gone are not
-    /// reported as holding a cell that is back in service.
     #[test]
     fn a_quarantine_line_is_shown_only_while_the_cell_is_quarantined() {
         use cairn_common::executor_protocol::PersistentCellLifecycle;
@@ -10824,8 +9975,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A Linux machine's page says which boundaries its fence holds, read off
-    /// the measured socket edge, and never implies read protection.
     #[test]
     fn the_linux_fence_summary_names_what_the_kernel_enforces() {
         use cairn_common::executor_protocol::{
@@ -10866,9 +10015,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A Linux machine whose kernel has no Landlock reports that it cannot
-    /// fence, and its page says it has no fence rather than claiming writes,
-    /// whatever its (unmeasurable) socket edge reads.
     #[test]
     fn a_machine_that_cannot_fence_is_not_described_as_fencing_writes() {
         use cairn_common::executor_protocol::{
@@ -10902,8 +10048,6 @@ pub(crate) mod tests {
         assert!(!rendered.contains("- Fence: writes"), "{rendered}");
     }
 
-    /// The login line says refused only while the refusal is current; once a
-    /// login file or keychain moved its fingerprint it says so.
     #[test]
     fn the_login_line_says_refused_only_while_the_refusal_is_current() {
         use cairn_common::executor_protocol::{
@@ -10966,9 +10110,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A refusal whose inputs moved under it is marked stale on the page and
-    /// not current in the JSON projection, by the same rule placement refuses
-    /// it with, and a current one is neither.
     #[test]
     fn a_containment_row_whose_fingerprint_moved_is_marked_stale() {
         use super::projection::{executor_json, ExecutorEntry};
@@ -11046,9 +10187,6 @@ pub(crate) mod tests {
         assert_eq!(edge_current(&executor), false);
     }
 
-    /// The nested-Seatbelt answer placement uses is on the machine page with
-    /// its reason and the context it holds for, and an executor that measured
-    /// from its own process reads as unverified rather than capable.
     #[test]
     fn the_machine_page_shows_the_check_lane_nested_seatbelt_answer() {
         use cairn_common::executor_protocol::{
@@ -11067,8 +10205,6 @@ pub(crate) mod tests {
             violation_recovery: None,
         };
 
-        // The probe's detail, as `cairn-sandbox` composes it on a machine
-        // whose only credential is a dormant runner's machine secret.
         let machine_secret_only = "outer profile inherited: a confined process cannot apply a second profile (check-lane commands carry the non-relaxable operator credential floor, which also covers privileged rebuild state; this machine holds the machine secret mcp_auth_secret in /Users/dev/.cairn); nested Seatbelt in-bounds temp write refused (exit Some(71))";
         evidence.nested_sandbox_write_available = false;
         evidence.nested_sandbox_write_detail = machine_secret_only.into();
@@ -11089,9 +10225,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A Mac whose fence denies writes but whose executor account cannot reach
-    /// the violation stream says both, with the refusal that blinded it, and
-    /// turns to measured once the stream works.
     #[test]
     fn the_macos_fence_line_separates_denials_from_recovery() {
         use cairn_common::executor_protocol::{
@@ -11100,8 +10233,6 @@ pub(crate) mod tests {
             RemotePlatform, SandboxCapabilityEvidence, ViolationRecoveryEvidence,
             ViolationRecoveryOutcome, ViolationStreamAccess,
         };
-        // Ages below are reckoned on the executor's clock plus the 4s-old
-        // heartbeat `inspection` carries.
         let mut executor = inspection("bgsrv-mac", false);
         let capabilities = &mut executor.health.advertisement.capabilities;
         capabilities.os = "macos".into();
@@ -11168,9 +10299,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Stages the state bglab-win was actually in: a machine whose probe ran
-    /// and truthfully found nothing, because the toolchain belongs to a
-    /// different OS account.
     fn probed_and_absent() -> ToolchainDetection {
         ToolchainDetection {
             account: "mitch".into(),
@@ -11219,8 +10347,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The CLI build sits beside the executor's, so a machine whose cells
-    /// resolve a stale `cairn` is visible as one, digest and reason included.
     #[test]
     fn the_cli_build_is_rendered_beside_the_executor_build() {
         let stale = render_executor(&with_toolchains(
@@ -11251,10 +10377,6 @@ pub(crate) mod tests {
         executor
     }
 
-    /// The listing is where an empty toolchain set is first seen, so it is where
-    /// the emptiness has to be explainable. A bare "none advertised" reads the
-    /// same for a machine without Rust and for a broken probe; naming the
-    /// account and the failure is what separates them.
     #[test]
     fn a_machine_advertising_nothing_names_the_account_and_the_failure() {
         let rendered = render_executors(
@@ -11278,9 +10400,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The machine's own page carries the whole record, including for a probe
-    /// that succeeded: which command proved it, where the program resolved, and
-    /// the account that could see it.
     #[test]
     fn the_machine_page_records_the_probe_behind_a_detected_toolchain() {
         let rendered = render_executor(&with_toolchains(
@@ -11363,10 +10482,6 @@ pub(crate) mod tests {
         )
     }
 
-    /// The bginf-sp1 specimen on the page: a verified npm whose latest probe
-    /// timed out stays advertised, with the timeout beside the verdict; a
-    /// measured absence reads absent; a probe that never completed reads not
-    /// measured. Three states, three words.
     #[test]
     fn the_machine_page_renders_three_toolchain_states() {
         let held = npm_machine(npm_probe(
@@ -11382,10 +10497,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A probe that resolved a program and still failed is the interesting case:
-    /// the path is reported alongside the failure rather than suppressed,
-    /// because "found it and it does not work" is a different problem from
-    /// "could not find it".
     #[test]
     fn a_program_that_resolves_and_then_fails_reports_both_facts() {
         let detection = ToolchainDetection {
@@ -11422,10 +10533,6 @@ pub(crate) mod tests {
         executor
     }
 
-    /// The measurement this whole facility exists for, staged as it was found on
-    /// bglab-sp1: a machine that truthfully advertises `rust`, is eligible for
-    /// the Rust lanes, and dies in a `glib-sys` build script before compiling a
-    /// single first-party crate.
     fn missing_webkit() -> BuildPrerequisiteCheck {
         BuildPrerequisiteCheck {
             script: "scripts/setup-self-hosted-runner-linux.sh --check".into(),
@@ -11434,9 +10541,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A machine that cannot build has to be legible as that in the listing an
-    /// operator scans, naming the package and the command that repairs it — the
-    /// two things `CAIRN_INFRASTRUCTURE_EXIT` leaves them without.
     #[test]
     fn a_machine_that_cannot_build_says_so_beside_the_toolchain_it_advertises() {
         let rendered = render_executors(
@@ -11454,9 +10558,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// cairn/7074: a publisher's page names its isolation verdict, its age,
-    /// why placement refuses it anyway, and where the secret is guarded; a
-    /// machine that is no publisher says nothing about it.
     #[test]
     fn a_windows_publishers_effective_cross_check_does_not_replace_its_local_report() {
         use cairn_common::executor_protocol::{
@@ -11494,7 +10595,6 @@ pub(crate) mod tests {
     #[test]
     fn a_publisher_page_names_its_isolation_verdict_and_where_the_secret_is_guarded() {
         use cairn_common::executor_protocol::{PublishIsolationEvidence, PublishIsolationVerdict};
-        // Later than CAPTURED_AT, so a stale verdict's age fits before it.
         const NOW: u64 = 10_000_000_000;
         let publisher = |verdict: Option<PublishIsolationVerdict>, age_ms: u64| {
             let mut executor = inspection("cairn-publish", false);
@@ -11533,9 +10633,6 @@ pub(crate) mod tests {
         assert!(!render_executor(&inspection("dev", false)).contains("- Publishes:"));
     }
 
-    /// cairn/5873: each machine says whether it can authenticate to GitHub, in
-    /// all three states, on the listing and its own page, and the fleet page
-    /// names what each project needs with the evidence for a learned need.
     #[test]
     fn each_machine_says_whether_it_can_authenticate_to_github() {
         use cairn_common::executor_protocol::{GithubCredentialEvidence, GithubCredentialState};
@@ -11594,9 +10691,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A machine that cannot prepare a project's cells reads as that, not as a
-    /// healthy online peer: in the listing as one line per project, and on its
-    /// page with placement's own reason for each.
     #[test]
     fn a_machine_placement_will_not_use_for_a_project_says_so() {
         let mut executor = with_prerequisites("bgsrv-ub2", Some(missing_webkit()));
@@ -11645,9 +10739,6 @@ pub(crate) mod tests {
         assert!(page.contains("Provision bglab-sp1 once with"), "{page}");
     }
 
-    /// A setup refusal placement does not apply, recorded under a setup this
-    /// runner cannot match to the project's current one, reads beside an
-    /// eligible project as recorded and not applied, never as ineligibility.
     #[test]
     fn a_setup_refusal_placement_does_not_apply_reads_as_recorded_not_applied() {
         let mut executor = with_prerequisites("bgsrv-ub2", None);
@@ -11670,9 +10761,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The machine's own page keeps the script's diagnostic intact, line by
-    /// line, and states when the verdict was taken — nothing refreshes it while
-    /// a machine stays attached, so a page that implied otherwise would lie.
     #[test]
     fn the_machine_page_reproduces_the_scripts_own_diagnostic() {
         let rendered = render_executor(&with_prerequisites("bglab-sp1", Some(missing_webkit())));
@@ -11690,11 +10778,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The distinction the defect is made of. A machine nobody could ask must
-    /// never read like a machine that answered — in either direction: not as
-    /// equipped, which is what silence would imply, and not as missing packages
-    /// it was never asked about, which would send an operator to install things
-    /// that are already there.
     #[test]
     fn a_machine_that_was_never_asked_reads_as_neither_equipped_nor_missing() {
         let unchecked = BuildPrerequisiteCheck {
@@ -11748,9 +10831,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The write brake's headline is derived from the arms beneath it and
-    /// classified by the same rule at the same instant, so the two can never
-    /// disagree; a pressured headline names the arm that holds it.
     #[test]
     fn the_write_brake_headline_and_arms_render_one_state() {
         let mut executor = inspection("arms", false);
@@ -11767,12 +10847,8 @@ pub(crate) mod tests {
         host.disk_write_arms.stall = reading(StallInstrumentState::Accepting, 0.0, now - 2_000);
         host.disk_write_arms.latency = reading(StallInstrumentState::Accepting, 3.0, now - 2_000);
 
-        // The sampler itself stopped: blind on the headline and both arms.
         executor.health.host.cpu_admission.measured_at_unix_ms = Some(stale);
 
-        // Mixed-age accepting arms: the instrument still reads through its
-        // fresh arm, so admission holds nothing on it, and the page must not
-        // say otherwise, whether CPU never measured or is itself blind.
         executor.health.host.disk_write_arms.stall =
             reading(StallInstrumentState::Accepting, 0.0, now - 20_000);
         executor.health.host.disk_write_arms.latency =
@@ -11796,9 +10872,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The collection is an address book: every machine listed under the name a
-    /// placement request accepts, with the platform and toolchains that decide
-    /// whether it is the right one.
     #[test]
     fn the_collection_lists_every_machine_by_the_name_placement_accepts() {
         let rendered = render_executors(
@@ -11814,8 +10887,6 @@ pub(crate) mod tests {
         assert!(rendered.contains("## local"), "{rendered}");
     }
 
-    /// An empty fleet says what is true and what to do about it, rather than
-    /// rendering an empty list an agent has to interpret.
     #[test]
     fn held_lanes_are_listed_by_name_and_quiet_when_there_are_none() {
         let rendered = render_held_lanes(&Ok(vec![
@@ -11833,9 +10904,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The CAIRN-3419 requirement: a deliberate self-abort must still be legible
-    /// after the successor is up and healthy. Time, cause, and the pid that died
-    /// all have to survive the restart that erased everything else.
     #[test]
     fn a_runner_that_aborted_itself_reports_it_after_the_restart() {
         let exit = AbnormalExit {
@@ -11859,8 +10927,6 @@ pub(crate) mod tests {
         assert!(rendered.contains("74402"), "{rendered}");
     }
 
-    /// Far enough from the epoch that a machine can have been gone for hours,
-    /// which is the duration this whole record is about.
     const REMOTE_CAPTURED_AT: u64 = 10_000_000;
 
     fn enrolled(name: &str, link: RemoteLinkState) -> EnrolledRemote {
@@ -11889,8 +10955,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// bgsrv-win, 11-02: directed to a build, closed its link saying so, and
-    /// never came back.
     fn updating_specimen(
         unreturned_update: Option<cairn_common::executor_protocol::UnreturnedUpdate>,
     ) -> EnrolledRemote {
@@ -11920,8 +10984,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Past the return bound the page says the update stranded the machine,
-    /// on the fleet page and the machine's own, and no longer says 'updating'.
     #[test]
     fn an_unreturned_update_reads_as_did_not_return_not_as_updating() {
         let remote = updating_specimen(Some(unreturned(None)));
@@ -11940,8 +11002,6 @@ pub(crate) mod tests {
         assert!(!fleet.contains("executor updating to build"), "{fleet}");
     }
 
-    /// The single restart's outcome rides on the same line, and the page
-    /// says the runner does not try again.
     #[test]
     fn the_restart_attempt_and_its_outcome_are_on_the_page() {
         let remote = updating_specimen(Some(unreturned(Some(
@@ -11960,8 +11020,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Before the bound, or once it is back, a machine renders as it always
-    /// has: the conclusion is what changes the sentence, not the absence.
     #[test]
     fn a_machine_with_no_unreturned_update_renders_its_link_as_before() {
         let remote = updating_specimen(None);
@@ -11972,10 +11030,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A generation with no retained reading says nothing about memory, rather
-    /// than saying it had none. The transition itself still renders in full:
-    /// the size is additional evidence on a line that stood on its own before
-    /// it existed, and every machine that predates this reading has one.
     #[test]
     fn a_generation_without_a_retained_reading_claims_no_size() {
         let mut remote = enrolled(
@@ -12006,9 +11060,6 @@ pub(crate) mod tests {
         assert!(!rendered.contains("resident 0 B"), "{rendered}");
     }
 
-    /// A machine that is not reporting still has one operational fact worth
-    /// stating: whether the runner is holding it drained. It decides what
-    /// happens the moment the machine comes back.
     #[test]
     fn a_machine_page_states_its_role_and_its_attachment_attached_or_not() {
         let mut executor = inspection("sp1", false);
@@ -12065,8 +11116,6 @@ pub(crate) mod tests {
         assert!(overview.contains("- Role: explicit only"), "{overview}");
     }
 
-    /// The fleet listing names every machine by role once any is not general,
-    /// and says nothing about roles while all are.
     #[test]
     fn the_fleet_listing_carries_a_role_census_once_any_machine_has_a_role() {
         let local = inspection("local", true);
@@ -12108,10 +11157,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A publisher beside its host's ordinary executor is a role that machine
-    /// has, not a machine: it is not counted, listed, put in the role census
-    /// or given a row, and the host's row carries its state in one line,
-    /// attached or not.
     #[test]
     fn a_co_hosted_publisher_is_a_line_on_its_hosts_row_not_a_machine() {
         use cairn_common::executor_protocol::{PublishIsolationEvidence, PublishIsolationVerdict};
@@ -12192,8 +11237,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Two publishers of disjoint kinds on one host fold into its one row,
-    /// a line each in name order, and its page names both under one heading.
     #[test]
     fn two_publishers_on_one_host_are_two_lines_on_its_row() {
         let mut fedora = inspection("fedora", false);
@@ -12261,8 +11304,6 @@ pub(crate) mod tests {
         assert!(render_host_publisher("elsewhere", &publishers).is_empty());
     }
 
-    /// Two publishers on a machine with no ordinary executor are listed
-    /// together, the second under the first, and neither is a machine.
     #[test]
     fn publishers_of_one_machine_without_an_ordinary_executor_are_listed_together() {
         let mut local = inspection("local", true);
@@ -12312,8 +11353,6 @@ pub(crate) mod tests {
         assert_eq!(listed.matches("- cairn-release").count(), 1, "{listed}");
     }
 
-    /// A service box does not sleep: its silence is an incident on the page,
-    /// where any other machine's is ordinary.
     #[test]
     fn a_silent_services_only_machine_reads_as_an_incident_not_sleep() {
         let mut remote = enrolled(
@@ -12414,8 +11453,6 @@ pub(crate) mod tests {
         assert!(log.contains("fatal: Not a valid commit name"), "{log}");
     }
 
-    /// The retirement account sits beside the attempt's cause, one fact per
-    /// line, and is absent when no retirement ran.
     #[test]
     fn an_attach_log_states_what_retiring_the_legacy_executor_did() {
         let mut remote = enrolled_after(
@@ -12436,9 +11473,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The defect this whole record exists for: three enrolled machines stopped
-    /// reporting and this resource rendered exactly as though they had never
-    /// been enrolled. An unattached machine is listed, named, and explained.
     #[test]
     fn an_enrolled_machine_that_is_not_attached_is_still_listed() {
         let rendered = render_executors(
@@ -12487,9 +11521,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A fleet with no attached machine but live enrollments is NOT the same
-    /// fact as a fleet with no machines, and saying "no executor is attached"
-    /// alone is what let an outage read as an ordinary empty runner.
     #[test]
     fn every_machine_unattached_is_not_rendered_as_an_empty_fleet() {
         let rendered = render_executors(
@@ -12518,10 +11549,6 @@ pub(crate) mod tests {
         assert!(rendered.contains("### bglab-ub"), "{rendered}");
     }
 
-    /// The cairn/5510 fleet: Linux machines refused on protocol 157 by a runner
-    /// that speaks 159 and holds no Linux executor past 157. Each must read as
-    /// stranded, with the count beside the attached count, rather than as
-    /// absent and directed to a self-update that cannot happen.
     #[test]
     fn a_stranded_machine_is_named_and_counted_rather_than_read_as_absent() {
         let stranded = |name: &str, target: &str| {
@@ -12583,15 +11610,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The two down states mean opposite things about whether a person needs to
-    /// act, so each one says which it is and what follows from it.
     #[test]
     fn the_two_down_states_are_told_apart_in_words() {
-        // After the inversion the pair is not "unreachable versus attach
-        // failed" — the runner does not reach for a machine at all. It is a
-        // machine that is simply not here right now, which is ordinary and
-        // self-correcting, versus a bootstrap that never completed, which
-        // nothing retries because nothing was installed to retry.
         let absent = render_enrolled_remote(
             &enrolled(
                 "bglab-ub",
@@ -12643,9 +11663,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A ceremony waiting on the runner's own listener is the runner's fact.
-    /// Rendering it as the machine's failure is what sent an operator to six
-    /// hosts that had nothing wrong with them.
     #[test]
     fn a_runner_held_bootstrap_names_the_runner_and_never_the_machine() {
         let mut remote = enrolled(
@@ -12753,9 +11770,6 @@ pub(crate) mod tests {
         assert!(rendered.contains("CPU outside Cairn's accounting: unreadable: permission denied (process snapshot refused)"), "{rendered}");
     }
 
-    /// A gap is a named reason, never a zero. "This platform cannot answer" and
-    /// "this machine has no memory left" are opposite facts, and rendering the
-    /// first as `0 B available` states the second.
     #[test]
     fn an_unavailable_reading_renders_its_named_gap_and_never_a_zero() {
         let mut executor = inspection("bglab-ub", false);
@@ -12782,8 +11796,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A slow pass is read off the page rather than the journal, with the time
-    /// it spent waiting for pool state told apart from the time it worked.
     #[test]
     fn the_last_refresh_pass_renders_its_slow_phases_and_their_pool_state_waits() {
         use cairn_common::executor_protocol::{
@@ -12868,7 +11880,6 @@ pub(crate) mod tests {
         assert!(rendered.contains("bbl.tigon-trout.ts.net:3846 = 100.75.184.96:3846 (tailnet, connection or handshake did not complete within 10 s"), "{rendered}");
     }
 
-    /// Which route a remote link took reads off the page.
     #[test]
     fn a_remote_link_names_its_path() {
         use cairn_common::executor_protocol::ExecutorLinkPath;
@@ -12953,8 +11964,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A Spark as the gate reads it: a GB10 and two of its four RoCE links to
-    /// its twin, this machine at `.host` on each.
     fn spark_inspection(name: &str, host: u8) -> ExecutorInspection {
         let mut executor = inspection(name, false);
         measured(&mut executor);
@@ -12979,8 +11988,6 @@ pub(crate) mod tests {
         executor
     }
 
-    /// Each port renders on the machine's page with the interface and
-    /// addresses it carries, after the GPUs; a gap says why there is no list.
     #[test]
     fn interconnects_render_each_port_or_the_gap() {
         let mut executor = spark_inspection("bginf-sp1", 1);
@@ -13004,9 +12011,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Each GPU renders as one line under its own heading after placement
-    /// telemetry, discrete memory as its own number and unified memory as the
-    /// machine's Memory reading, quoted rather than repeated.
     #[test]
     fn gpus_render_discrete_and_unified_memory_per_device() {
         let mut executor = inspection("bbs", false);
@@ -13039,10 +12043,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A cgroup limit is never presented as a unified GPU's pool. The
-    /// executor's Memory reading stays exactly what the brake acts on, and the
-    /// GPU line says the physical pool is unmeasured rather than placing
-    /// 100 GiB of GPU allocations inside a 32 GiB limit.
     #[test]
     fn a_cgroup_limited_executor_does_not_present_its_limit_as_the_gpu_pool() {
         let mut executor = inspection("spark", false);
@@ -13076,9 +12076,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// No reading is never "no GPUs": a host without a reader, and an
-    /// executor too old to report, name why; a reader that found nothing says
-    /// exactly that.
     #[test]
     fn gpu_gaps_render_unmeasured_and_an_empty_list_renders_as_none_found() {
         let mut executor = inspection("bgsrv-ub", false);
@@ -13096,10 +12093,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Nothing internal escapes into either representation: not the opaque
-    /// executor or device identity, not a path on the machine's disk. An address
-    /// an agent cannot discover is not an address, and one it must not know is
-    /// not published beside the ones it must.
     #[test]
     fn neither_representation_leaks_an_opaque_identity() {
         let mut executor = inspection("bglab-ub", false);
@@ -13128,10 +12121,6 @@ pub(crate) mod tests {
         assert!(render_executor(&executor).contains("Resident processes: 2"));
     }
 
-    /// Eviction is the one moment the fleet destroys an owner's uncommitted
-    /// work. A machine's own log is not where the owner looks, so the loss is
-    /// named here: which environment, whose it was, and why it could not be
-    /// taken.
     #[test]
     fn an_evicted_environment_names_its_holder_and_the_reason() {
         let mut executor = inspection("bglab-mac", false);
@@ -13152,8 +12141,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A cell the machine came up without is named on its page, with the
-    /// holder and the error, because the machine's log is on the machine.
     #[test]
     fn an_unadopted_cell_names_its_slot_holder_and_error() {
         use cairn_common::executor_protocol::UnadoptedCellReport;
@@ -13229,17 +12216,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// bbs held 561 quarantines from one dangling ref and its page said
-    /// nothing. The census renders them as one cause with its count and its
-    /// newest instance, and the repository fault as the machine's, naming the
-    /// slot that met it.
     #[test]
     fn quarantines_render_by_cause_and_a_repository_fault_as_the_machines() {
         use cairn_common::executor_protocol::{
             QuarantineCauseReport, QuarantineCensus, RepositoryFaultReport,
         };
         let mut executor = inspection("bbs", false);
-        // Late enough that "an hour before the capture" is a time.
         executor.captured_at_unix_ms = 10 * 3_600_000;
         let at = executor.captured_at_unix_ms;
         let reason =
@@ -13275,8 +12257,6 @@ pub(crate) mod tests {
             );
         }
 
-        // A claim that removed a ref has cleared the fault it met; the
-        // removal is what the page still names.
         executor.health.removed_cairn_refs =
             vec![cairn_common::executor_protocol::RemovedCairnRefReport {
                 repository: "/home/dev/.cairn-exec/managed-objects/e2e0/repository.git".into(),
@@ -13296,7 +12276,6 @@ pub(crate) mod tests {
             );
         }
 
-        // An older executor sends neither field, and the page says nothing.
         let mut report = serde_json::to_value(&executor.health).unwrap();
         let object = report.as_object_mut().unwrap();
         object.remove("quarantines");
@@ -13306,9 +12285,6 @@ pub(crate) mod tests {
         assert!(decoded.quarantines.is_none() && decoded.repository_faults.is_empty());
     }
 
-    /// A slot claims keep declining is still in the pool, so the page says so
-    /// plainly, with the lock, its age, and its holder, or the diagnostic when
-    /// no lock was named.
     #[test]
     fn a_slot_declined_at_claim_names_its_lock_and_stays_in_the_pool() {
         let mut executor = inspection("bglab-mac", false);
@@ -13338,8 +12314,6 @@ pub(crate) mod tests {
         let declined = &mut executor.health.busy_declined_cells[0];
         declined.holder = None;
 
-        // A decline from a git step's contention may name no lock at all; the
-        // diagnostic is then the whole account.
         let declined = &mut executor.health.busy_declined_cells[0];
         declined.lock_path = None;
         declined.lock_age_ms = None;
@@ -13352,7 +12326,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// An older executor's report carries no declined slots, and reads as none.
     #[test]
     fn a_report_without_declined_slots_decodes_to_none() {
         let mut report = serde_json::to_value(
@@ -13369,9 +12342,6 @@ pub(crate) mod tests {
         assert!(decoded.busy_declined_cells.is_empty());
     }
 
-    /// A stop names the command, the evidence that justified it, and anything
-    /// its teardown could not end, so a surviving pid is visible here rather
-    /// than only in the host's process table.
     #[test]
     fn a_stopped_command_names_its_cause_and_its_survivors() {
         let mut executor = inspection("bglab-mac", false);
@@ -13398,7 +12368,6 @@ pub(crate) mod tests {
                 surviving_pids: vec![4133],
             }];
         let rendered = render_executor(&executor);
-        // Hung and disk-bound read differently after the fact.
         assert!(
             rendered.contains("(1 waiting on storage): pid 4133 D in folio_wait_bit_common `rust-lld -flavor gnu` (2100ms CPU, 340 MiB storage I/O)"),
             "{rendered}"
@@ -13406,9 +12375,6 @@ pub(crate) mod tests {
         assert!(rendered.contains("STILL RUNNING: pids 4133"), "{rendered}");
     }
 
-    /// bgsrv-ub on 11-04: the kernel killed rustc three times and the page
-    /// said nothing. Each attributed kill is a line with its process, size
-    /// and owner, and the counts say how many went unnamed.
     #[test]
     fn an_out_of_memory_kill_is_a_line_on_the_page() {
         use cairn_common::executor_protocol::{LiveUsageSubject, MemoryRecord, OomKillReport};
@@ -13453,12 +12419,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// execution ada1dda0: a kill loop on a machine is seen in one read. The
-    /// page tallies the runner's suite kill records in this machine's exact
-    /// context over the last seven days, by suite and recorded cause, and calls
-    /// them records rather than distinct kernel kills. Other machines, other
-    /// toolchain contexts, command-scoped rows and older rows are not counted;
-    /// an unreadable row is counted as such rather than dropped.
     #[tokio::test]
     async fn the_kill_section_tallies_seven_days_of_suite_kill_records_by_cause() {
         use cairn_common::executor_protocol::MemoryRecord;
@@ -13488,7 +12448,6 @@ pub(crate) mod tests {
                 NOW - 72 * HOUR,
                 "not json",
             ),
-            // Older than seven days.
             (
                 "suite",
                 "rust-tests",
@@ -13497,7 +12456,6 @@ pub(crate) mod tests {
                 NOW - 8 * 24 * HOUR,
                 unit,
             ),
-            // Another machine.
             (
                 "suite",
                 "rust-tests",
@@ -13506,7 +12464,6 @@ pub(crate) mod tests {
                 NOW - HOUR,
                 unit,
             ),
-            // This machine under another toolchain context.
             (
                 "suite",
                 "rust-tests",
@@ -13515,7 +12472,6 @@ pub(crate) mod tests {
                 NOW - HOUR,
                 unit,
             ),
-            // The same kill's command-scoped row.
             (
                 "command",
                 "1:check:rust",
@@ -13524,7 +12480,6 @@ pub(crate) mod tests {
                 NOW - HOUR,
                 unit,
             ),
-            // Recorded after the reading's instant.
             ("suite", "rust-tests", &here[0], &here[3], NOW + 1, unit),
         ];
         for (scope_kind, scope_key, class, toolchains, at, json) in rows {
@@ -13629,14 +12584,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A name that addresses nothing is answered with every name that does — the
-    /// same list the collection renders, from the same cache — so the refusal
-    /// and the resource cannot disagree.
-    /// The two questions an operator has about a fleet are "why did that run
-    /// there" and "why is this machine idle", and both are answered off one
-    /// record. Local winning has to read as a measured result, because "local
-    /// fallback" being an unstated default is exactly how a broken remote stays
-    /// invisible.
     #[test]
     fn a_placement_record_names_the_machine_the_evidence_and_the_passed_over() {
         let mut executor = inspection("bglab-ub", false);
@@ -13669,7 +12616,6 @@ pub(crate) mod tests {
             ),
             serde_json::json!({"owner":{"kind":"legacy"},"reason":"imposed before ownership was recorded","generation":1,"provenance":{"kind":"legacy_unknown"}}),
         ];
-        // The read schema must continue to match the canonical config schema.
         for record in &records {
             let config: cairn_config::drain::DrainRecord =
                 serde_json::from_value(record.clone()).unwrap();
@@ -13690,7 +12636,6 @@ pub(crate) mod tests {
         let mut executor = inspection("renamed-attached", false);
         executor.drain_state = owned_drain_view_fixture();
         executor.health.identity.executor_id = "stable-executor".into();
-        // Executor-reported health is not the authority for the owned record list.
         executor.health.drain_mode = false;
         let mut remote = enrolled(
             "renamed-detached",
@@ -13785,8 +12730,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A spill-eligible decision that chose `executor_name` for `request_id`
-    /// on full readings, passing over a volume-blind local machine.
     fn sample_placement(request_id: &str, executor_name: &str) -> PlacementDecision {
         use cairn_common::executor_protocol::{
             CpuPressure, MachineMeasurement, MachineMemory, MachineVolume, ObservationReuse,
@@ -13904,10 +12847,6 @@ pub(crate) mod tests {
         assert!(rendered.contains("check-cadence-7"), "{rendered}");
     }
 
-    /// A decision that has aged out of the recent window is read back from the
-    /// queue journal, newest first, under the window's own membership rule: a
-    /// newer decision that never named this machine does not answer for it,
-    /// and an unparseable row is counted rather than read as absence.
     #[tokio::test]
     async fn a_placement_past_the_recent_window_is_read_from_the_journal() {
         let db =
@@ -13975,8 +12914,6 @@ pub(crate) mod tests {
         assert!(refusal.contains("bglab-ub, local"), "{refusal}");
     }
 
-    /// An enrolled name addresses a real machine. Refusing it as unknown would
-    /// tell a caller that a machine it is entitled to ask about does not exist.
     #[test]
     fn a_refusal_names_the_enrolled_machines_too() {
         let refusal = unknown_executor(
@@ -14009,9 +12946,6 @@ pub(crate) mod tests {
         executor
     }
 
-    /// "Is the fleet running the fix" is answered on the page, by the build
-    /// the runner serves beside the one the machine runs, and by where the
-    /// rolling update stands.
     #[test]
     fn the_page_names_the_served_build_and_the_rollout_state() {
         use cairn_common::executor_protocol::SelfUpdatePhase;
@@ -14048,9 +12982,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The cairn/6630 specimen on the page: a terminal holds the drain only
-    /// to its notice bound, named with whose it is, when it ends, and whether
-    /// its owner was told; a released drain names its unresolved attempts and cost.
     #[test]
     fn the_page_names_residents_their_bound_and_settlement_wait() {
         use cairn_common::executor_protocol::{
@@ -14122,9 +13053,6 @@ mod supervision_tests {
         }
     }
 
-    /// A starting executor the kernel holds is named on the page as a wait, not
-    /// as a failure, with the thread and the kernel function it waits in, and
-    /// it reads above any hold or failure streak.
     #[test]
     fn a_kernel_wait_names_the_thread_and_where_it_waits() {
         use cairn_common::executor_protocol::{ColocatedKernelWait, KernelWaitStage};
@@ -14165,9 +13093,6 @@ mod supervision_tests {
         assert!(rendered.contains("bootstrap failed"), "{rendered}");
     }
 
-    /// A retirement whose workload outlived it must not read as a clean
-    /// handoff, and each survivor is named with everything needed to act on
-    /// it: which process, which cell, since when, and when it is looked at next.
     #[test]
     fn workload_survivors_are_named_with_their_cell_and_next_look() {
         let supervision = ColocatedSupervision {
@@ -14216,9 +13141,6 @@ mod supervision_tests {
         );
     }
 
-    /// Unknown workload is a verification failure in its own right, and each
-    /// cell whose workload is unknown is named with why and when it is looked
-    /// at next.
     #[test]
     fn unknown_workload_is_named_as_a_failure_with_each_unresolved_cell() {
         let supervision = ColocatedSupervision {
@@ -14337,7 +13259,6 @@ mod running_now_tests {
                 "{row}"
             );
         }
-        // An old attempt's metadata cannot identify a new attempt of the same request.
         snapshot.executing_requests[0].attempt_id = "new-attempt".into();
         let rendered = super::render_running_now_with_attribution(
             &snapshot,
@@ -14382,9 +13303,6 @@ mod running_now_tests {
         }
     }
 
-    /// A request whose commands exited and whose Result has not left is
-    /// listed under Running now with what the executor is doing for it,
-    /// rather than omitted as if nothing ran.
     #[test]
     fn a_request_finishing_after_its_commands_is_listed_with_its_phase() {
         use cairn_common::executor_protocol::{FinishingCellRequest, FinishingPhase};
@@ -14414,8 +13332,6 @@ mod running_now_tests {
         );
     }
 
-    /// Every running row carries its class; an adopted build reads as what
-    /// it is, where it runs, and what it measured, never as a cell.
     #[test]
     fn running_rows_carry_their_class_and_an_adopted_build_names_its_label() {
         use cairn_common::executor_protocol::{AdoptedTree, LiveUsageSample, MeasurementQuality};
@@ -14484,8 +13400,6 @@ mod runner_scratch_tests {
         }
     }
 
-    /// The colocated machine's page names who owns what, in exclusive bytes
-    /// beside logical ones, and what the last pass under pressure took.
     #[test]
     fn the_runner_scratch_section_names_owners_removals_and_the_last_pass() {
         let report = Report {
@@ -14556,7 +13470,6 @@ mod runner_scratch_tests {
     }
 }
 
-/// Both sides are cached independently; their sample times need not coincide.
 pub(crate) fn render_memory_diagnostic(
     evidence: &cairn_common::executor_protocol::MemoryDiagnosticEvidence,
     runner: Option<&(

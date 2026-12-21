@@ -1,15 +1,3 @@
-//! The one sanitizer. Exact registered values first, structural heuristics only
-//! where a false positive is free.
-//!
-//! This is the structural policy that shipped for browser network capture
-//! (CAIRN-2692), lifted out of `browser_network` and given an exact-value stage
-//! in front of it. Browser capture now calls it with the same behaviour it had
-//! before; the model and transcript crossings call it in [`SanitizeMode::ExactOnly`].
-//!
-//! Ordering matters and is fixed here: **sanitize, then bound**. Truncating
-//! first would leave a partial credential in the kept prefix and hide the rest
-//! from the scrubber; truncating after means every byte was inspected.
-
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -46,8 +34,6 @@ const BUILTIN_SENSITIVE_NAMES: &[&str] = &[
     "token",
 ];
 
-/// Field, header, and query-parameter names whose *values* are redacted
-/// wholesale under [`SanitizeMode::ExactAndStructural`].
 #[derive(Debug, Clone)]
 pub struct RedactionPolicy {
     sensitive_names: HashSet<String>,
@@ -87,25 +73,14 @@ fn normalize_name(name: &str) -> String {
         .collect()
 }
 
-/// How aggressively to sanitize. See the module docs on why the choice is not
-/// "always the strongest one".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SanitizeMode {
-    /// Replace only values a producer registered, plus their bounded derived
-    /// forms. Safe for the agent's own observed work, where a false positive is
-    /// silent corruption of legitimate content.
     ExactOnly,
-    /// Exact values, then field/header/URL/shape heuristics. For untrusted
-    /// third-party payloads where over-redacting costs nothing.
     ExactAndStructural,
 }
 
-/// One sanitization pass, carrying the registry view it started from and the
-/// non-secret detections it accumulated.
-///
-/// A `Sanitizer` takes its registry snapshot once at construction, so a whole
-/// record is sanitized against one consistent set of registered values even
-/// while another thread registers or releases one.
+// WHY: The registry snapshot is taken once, so a whole record is sanitized against one consistent
+// set even while another thread registers or releases one.
 pub struct Sanitizer<'a> {
     snapshot: Arc<RegistrySnapshot>,
     policy: Option<&'a RedactionPolicy>,
@@ -113,8 +88,6 @@ pub struct Sanitizer<'a> {
 }
 
 impl Sanitizer<'static> {
-    /// Exact-value sanitization against the process registry. The mode used at
-    /// the model, transcript, and live-event crossings.
     pub fn exact() -> Self {
         Self {
             snapshot: registry().snapshot(),
@@ -125,8 +98,6 @@ impl Sanitizer<'static> {
 }
 
 impl<'a> Sanitizer<'a> {
-    /// Exact values plus the structural policy. For untrusted third-party
-    /// payloads (browser network capture).
     pub fn structural(policy: &'a RedactionPolicy) -> Self {
         Self {
             snapshot: registry().snapshot(),
@@ -135,8 +106,6 @@ impl<'a> Sanitizer<'a> {
         }
     }
 
-    /// Build against an explicit registry view. Tests use this to exercise the
-    /// sanitizer without touching process-global state.
     pub fn with_snapshot(
         snapshot: Arc<RegistrySnapshot>,
         policy: Option<&'a RedactionPolicy>,
@@ -155,15 +124,10 @@ impl<'a> Sanitizer<'a> {
         }
     }
 
-    /// Whether this pass can possibly change anything. An exact-only pass over
-    /// an empty registry is a no-op, and every guarded crossing checks this
-    /// before walking a payload.
     pub fn is_noop(&self) -> bool {
         self.policy.is_none() && self.snapshot.is_empty()
     }
 
-    /// A pass with this one's registry view and policy that records nothing:
-    /// for re-running, in pieces, a match this pass has already counted.
     pub fn shadow(&self) -> Sanitizer<'a> {
         Self {
             snapshot: self.snapshot.clone(),
@@ -180,7 +144,6 @@ impl<'a> Sanitizer<'a> {
         self.found
     }
 
-    /// Sanitize a string, borrowing it back unchanged when nothing matched.
     pub fn text<'t>(&mut self, text: &'t str) -> Cow<'t, str> {
         let base = self.exact_text(text);
         if self.policy.is_none() {
@@ -192,12 +155,9 @@ impl<'a> Sanitizer<'a> {
         }
     }
 
-    /// Registered exact values only, regardless of mode.
-    ///
-    /// Used where structural heuristics would corrupt an already-structured
-    /// value — notably a rendered URL, whose `token=…` query shape the assignment
-    /// heuristic would collapse into a single marker after the query pairs were
-    /// already handled individually.
+    // WHY: Structural heuristics would corrupt an already-structured value, notably a rendered URL
+    // whose `token=` query the assignment heuristic would collapse after its pairs were already
+    // handled.
     fn exact_text<'t>(&mut self, text: &'t str) -> Cow<'t, str> {
         self.snapshot
             .scrub_str(text, &mut self.found)
@@ -217,11 +177,8 @@ impl<'a> Sanitizer<'a> {
         }
     }
 
-    /// Recursively sanitize a JSON value in place.
-    ///
-    /// Object keys are inspected only in structural mode: a key is metadata
-    /// about the value, and redacting by key name is exactly the heuristic that
-    /// must not fire on the agent's own content.
+    // WHY: Object keys are inspected only in structural mode: redacting by key name is exactly the
+    // heuristic that must not fire on the agent's own content.
     pub fn json(&mut self, value: &mut Value) {
         match value {
             Value::Object(map) => {
@@ -243,10 +200,8 @@ impl<'a> Sanitizer<'a> {
         }
     }
 
-    /// Sanitize a URL: userinfo, fragment, and sensitive query values.
-    ///
-    /// A URL that will not parse is treated as unstructured text rather than
-    /// passed through, so a malformed credential-bearing string is not a bypass.
+    // WHY: A URL that will not parse is sanitized as text rather than passed through, so a
+    // malformed credential-bearing string is not a bypass.
     pub fn url(&mut self, raw: &str) -> String {
         let Ok(mut url) = url::Url::parse(raw) else {
             return self.text(raw).into_owned();
@@ -261,8 +216,8 @@ impl<'a> Sanitizer<'a> {
                 self.found.record_structural();
                 let _ = url.set_password(Some(REDACTED));
             }
-            // URL fragments are client-only and frequently carry OAuth
-            // credentials. They are not required to identify the request.
+            // WHY: URL fragments are client-only and frequently carry OAuth credentials. They are
+            // not required to identify the request.
             url.set_fragment(None);
         }
         let pairs = url
@@ -285,14 +240,12 @@ impl<'a> Sanitizer<'a> {
             url.query_pairs_mut().extend_pairs(pairs);
         }
         let rendered = url.to_string();
-        // The host and path can still literally contain a registered credential.
-        // Exact-only: the query component was already handled pair by pair, and
-        // re-running the structural heuristics over the assembled string would
-        // swallow the whole query.
+        // WHY: The host and path can still literally contain a registered credential. Exact-only:
+        // the query was already handled pair by pair, and the structural heuristics over the
+        // assembled string would swallow the whole query.
         self.exact_text(&rendered).into_owned()
     }
 
-    /// Sanitize header pairs, bounding names and values after sanitization.
     pub fn headers(&mut self, headers: &[(String, String)]) -> Vec<(String, String)> {
         headers
             .iter()
@@ -320,12 +273,6 @@ const MAX_HEADERS: usize = 128;
 const MAX_HEADER_NAME_CHARS: usize = 256;
 const MAX_HEADER_VALUE_CHARS: usize = 8192;
 
-/// Shaped-credential heuristics: `Bearer`/`Basic` blobs, JWTs, and
-/// `name=value` assignments to a sensitive-looking name.
-///
-/// These patterns are compiled once. Rebuilding them per call (as the original
-/// browser implementation did) put three regex compilations on the path of
-/// every captured header, body string, and stack frame.
 fn redact_unstructured(text: &str, found: &mut Detections) -> Option<String> {
     static BEARER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}").expect("valid regex")
@@ -354,15 +301,14 @@ fn redact_unstructured(text: &str, found: &mut Detections) -> Option<String> {
     changed.then(|| out.into_owned())
 }
 
-/// Truncate to a character count. Bounding runs *after* sanitization; see the
-/// module docs.
+// WHY: Callers bound only after sanitizing; truncating first would leave a partial credential in
+// the kept prefix and hide the rest from the scrubber.
 pub fn truncate_string(value: &mut String, max_chars: usize) {
     if value.chars().count() > max_chars {
         *value = value.chars().take(max_chars).collect();
     }
 }
 
-/// Truncate to a byte count without splitting a character.
 pub fn truncate_utf8(value: &mut String, max_bytes: usize) {
     if value.len() <= max_bytes {
         return;
@@ -404,8 +350,6 @@ mod tests {
     fn exact_mode_leaves_ordinary_content_alone() {
         let registry = with_secret();
         let mut sanitizer = exact(&registry);
-        // Shaped like a credential, but not a registered one: exact mode must
-        // not touch the agent's own file content.
         let text = "api_key: ${LINEAR_KEY}\nBearer abcdefghijkl";
         assert_eq!(sanitizer.text(text), Cow::Borrowed(text));
         assert!(sanitizer.detections().is_empty());

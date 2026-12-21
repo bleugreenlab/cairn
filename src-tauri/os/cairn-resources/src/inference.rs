@@ -1,11 +1,3 @@
-//! Renderers for the cairn-inference facet's resources, `cairn://inference/*`.
-//!
-//! Each page renders an [`InferenceView`]: the stored inventory, what Cairn
-//! has done to the deployments it acted on, the enrolled executors, and what
-//! placement holds and decides about local models ([`ModelsView`]): the pools
-//! it detects, the residents on them, and the requests with what each waits
-//! on, as the last pass left them.
-
 use std::fmt::Write as _;
 
 use cairn_common::query::QueryParam;
@@ -64,8 +56,6 @@ fn age_since(view: &InferenceView, ms: i64) -> String {
     age((view.now_ms - ms) / 1_000)
 }
 
-/// Where Cairn reaches `deployment`'s head and where it learned that, with
-/// the URLs derived from it; or why it cannot reach the head.
 fn head_lines(out: &mut String, view: &InferenceView, deployment: &Deployment) {
     match Addresses::new(&view.inventory, &view.network).from_orch(&deployment.head) {
         Some(head) => {
@@ -94,7 +84,6 @@ fn enrolment(view: &InferenceView, machine: &MachineName) -> &'static str {
     }
 }
 
-/// What is left of bginf, and how to clear it, one fact per line.
 fn retired_lines(view: &InferenceView) -> String {
     let mut out = String::new();
     let foreign = view.inventory.foreign_records();
@@ -125,8 +114,6 @@ fn reject_params(uri: &str, params: &[QueryParam], allowed: &[&str]) -> Option<S
     })
 }
 
-/// `cairn://inference`: the record counts, the collections, and, under
-/// `?format=yaml`, the inventory in Cairn's own record format.
 pub(crate) fn render_index(view: &InferenceView, params: &[QueryParam]) -> Result<String, String> {
     const URI: &str = "cairn://inference";
     if let Some(error) = reject_params(URI, params, &["format"]) {
@@ -522,7 +509,6 @@ fn at(view: &InferenceView, ms: i64) -> String {
     format!("{} ({} ago)", when_ms(ms), age_since(view, ms))
 }
 
-/// Where placement may run a deployment now, or why it may not.
 fn pool_line(view: &InferenceView, id: &DeploymentId) -> String {
     match view.models.placement(id) {
         Some(placement) => match (&placement.pool, &placement.refused) {
@@ -534,7 +520,6 @@ fn pool_line(view: &InferenceView, id: &DeploymentId) -> String {
     }
 }
 
-/// One deployment's phase as Cairn holds it, in one sentence.
 fn phase_summary(view: &InferenceView, id: &DeploymentId) -> String {
     let Some(row) = view.deployment_control.states.get(id) else {
         return "never acted on by Cairn; it is probed once, and adopted as a resident if it answers".into();
@@ -598,9 +583,6 @@ fn footprint_line(footprint: &std::collections::BTreeMap<String, u64>) -> String
         .join(", ")
 }
 
-/// What a deployment needs on each machine and where that comes from: its
-/// last measured load, else its profile's statement, else a prediction marked
-/// as one; or why it has no need, which refuses its start.
 fn need_line(
     view: &InferenceView,
     deployment: &Deployment,
@@ -654,7 +636,6 @@ fn need_line(
     }
 }
 
-/// A load's settled footprint and attributed peak.
 fn load_footprint(load: &LoadRow) -> String {
     let settled = load
         .footprint
@@ -706,8 +687,6 @@ fn machine_line(
     } else {
         ""
     };
-    // A machine holds as many residents as fit in its memory: this one's
-    // own room first, then each other model resident beside it.
     let (own, others): (Vec<_>, Vec<_>) = view
         .models
         .pools
@@ -759,8 +738,6 @@ fn machine_line(
     )
 }
 
-/// `cairn://inference/deployments/<id>`: one deployment and what Cairn has
-/// done to it.
 pub(crate) fn render_deployment(
     view: &InferenceView,
     id: &str,
@@ -847,7 +824,6 @@ pub(crate) fn render_deployment(
     Ok(out)
 }
 
-/// A resident's phase in a few words; the deployment's own page has the rest.
 fn phase_label(phase: Option<&DeploymentPhase>) -> String {
     match phase {
         None => "chosen; the start is being asked for".to_string(),
@@ -860,7 +836,6 @@ fn phase_label(phase: Option<&DeploymentPhase>) -> String {
     }
 }
 
-/// Why it is resident, and its latest start again after a failure.
 fn why_resident(resident: &ResidentView, now: i64) -> String {
     match &resident.restarted {
         Some(restart) => format!("{}; {}", resident.why_said, restart.describe(now)),
@@ -868,7 +843,6 @@ fn why_resident(resident: &ResidentView, now: i64) -> String {
     }
 }
 
-/// Why a resident keeps its machines, or that it may go.
 fn stays(resident: &ResidentView, now: i64) -> String {
     match &resident.hold {
         Some(hold) => format!("stays: {}", hold.describe(now)),
@@ -1021,9 +995,6 @@ pub(crate) fn render_pools(view: &InferenceView, params: &[QueryParam]) -> Resul
     Ok(out)
 }
 
-/// `cairn://inference/requests`: every waiting request with what it waits on,
-/// then the newest answered ones (placement's view carries a bounded window of
-/// the week it keeps), newest first.
 pub(crate) fn render_requests(
     view: &InferenceView,
     params: &[QueryParam],
@@ -1074,9 +1045,8 @@ pub(crate) fn render_requests(
     Ok(out)
 }
 
-/// A verification's served context and its endpoint's maximum, each named for
-/// what it is. A row from before the two were kept apart has only `context`,
-/// which may have been either.
+// WHY: A row from before served context and the endpoint maximum were kept apart has only
+// `context`, which may have been either.
 fn context_facts(row: &VerificationRow, profile: Option<&InferenceProfile>) -> Vec<String> {
     let configured = profile.and_then(cairn_inference::verify::context_of);
     let mut facts = Vec::new();
@@ -1094,7 +1064,6 @@ fn context_facts(row: &VerificationRow, profile: Option<&InferenceProfile>) -> V
     facts
 }
 
-/// One verification in one line: what it reached and what it measured.
 fn verification_line(view: &InferenceView, row: &VerificationRow) -> String {
     let mut parts = vec![format!(
         "{} on pool {} ({}) {}",
@@ -1176,7 +1145,6 @@ fn verification_line(view: &InferenceView, row: &VerificationRow) -> String {
     format!("`{}`: {}", row.id, parts.join("; "))
 }
 
-/// The newest verification of `profile` on each pool.
 fn latest_per_pool<'a>(view: &'a InferenceView, profile: &str) -> Vec<&'a VerificationRow> {
     let mut seen = std::collections::BTreeSet::new();
     view.verifications
@@ -1566,9 +1534,6 @@ machines:
         );
     }
 
-    /// An attached executor with no machine record is reached where its
-    /// connection came from, and the page says so; one neither recorded nor
-    /// attached says what would give it an address.
     #[test]
     fn a_head_s_address_names_where_it_came_from() {
         let mut view = view();

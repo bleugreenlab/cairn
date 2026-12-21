@@ -1,103 +1,3 @@
-//! Ref-store maintenance: keeping each project's shared Git ref store and jj
-//! operation log bounded, and showing an operator how big they are.
-//!
-//! A project's jj store uses the project checkout's own `.git` as its backend,
-//! so every publication, check batch, executor rescue, and the operator's own
-//! git share one `packed-refs`. jj protects every commit it writes with a
-//! `refs/jj/keep` ref and snapshots every git ref into each operation's view,
-//! and nothing ever pruned either. This pass does.
-//!
-//! Every hour it takes a lock-free census of each store's refs and of its Git
-//! object database (packs, kept packs, loose objects, the multi-pack index)
-//! and records it. Once a day it prunes each store:
-//!
-//! 1. Cairn's own refs whose lifecycle ended: `refs/cairn/checks/*` that no
-//!    check batch holds (which every pass also retires, below),
-//!    `refs/cairn/stranded/*` whose issue was resolved more than the retention
-//!    window ago, and `refs/cairn/rescued/*` older than it.
-//! 2. The local bookmarks of finished agent branches ([`BranchLifecycle`])
-//!    that teardown never retired, because they resolved before it retired
-//!    bookmarks at all. Each goes through teardown's own judgement
-//!    (`execution::teardown::retire_local_copies`): reserved, then judged and
-//!    removed under the store lock, a merged branch only while its bookmark
-//!    holds what its landing recorded. Every bookmark is in every operation's
-//!    view, so these are most of each view's bytes. The lock is released after
-//!    the retirement in progress as soon as anyone else queues for it, so a
-//!    writer waits behind one retirement (one jj transaction, like any other
-//!    writer's), and an uncontended hold lasts at most [`BOOKMARK_HOLD`]; a
-//!    prune spends at most [`BOOKMARK_BUDGET`] on it, and whatever is left
-//!    waits for the next prune.
-//! 3. Under the store lock, the store's view. First the origin tracking ref of
-//!    every agent branch Cairn's records say is finished
-//!    ([`BranchLifecycle`]) is retired with its `<branch>@origin` remote
-//!    bookmark (`cairn_vcs::jj::retire_remote_tracking_refs`): the store never
-//!    prunes its fetches, so without this a tracking ref outlives the branch
-//!    GitHub deleted after the merge and anchors its history for good. The
-//!    remote's advertisement is never the key, because it can lag the store's
-//!    own push. Then every visible commit that no bookmark, remote bookmark,
-//!    tag, working copy, or base reaches is hidden, after any bookmark
-//!    conflicted between two replays of one branch is settled on the newer one
-//!    (`cairn_vcs::jj::sweep_store_view`). Superseded history that some step
-//!    made visible again would otherwise stay visible for good, as divergent
-//!    twins and unreferenced heads that keep their objects alive. Hiding
-//!    changes only the view; objects go only through step 5's reclaim.
-//! 4. The operation log older than [`OP_LOG_WINDOW`], on every prune. The
-//!    rewrite, whose cost follows the size of the window it keeps rather than
-//!    what it drops, runs without the store lock and stops with nothing
-//!    changed at [`TRUNCATION_BUDGET`]. Only the head swap takes the lock
-//!    ([`truncate_under_lock`]): it rewrites what landed meanwhile, at most
-//!    `LOCKED_CATCH_UP_LIMIT` operations, and stops at [`LOCKED_BUDGET`], so
-//!    the hold does not grow with the window. Truncating daily costs what
-//!    weekly would and keeps the store at about one window and a day of views.
-//! 5. Outside the store lock, unreachable operations and views, keep refs for
-//!    anything that is not an index head, and the commit metadata table; then,
-//!    at most once per retention window and outside every Cairn lock, a cruft
-//!    repack that reclaims unreferenced Git objects older than [`RETENTION`].
-//!    `cairn_vcs::jj::reclaim_unreachable_objects` documents how it honours
-//!    the operator's reflogs, stash, and branches, and how it sets expired
-//!    objects aside for [`RECLAIM_SETTLE`] and restores any a writer reused. The operation-store
-//!    collection reads reachability from the operation heads when it starts
-//!    and spares only what is younger than [`OP_STORE_GC_GRACE`]: that grace
-//!    is the invariant that lets it run without the lock, because a writer's
-//!    operation not yet named by the heads it read was written after it
-//!    started. Holding the lock instead would stall every landing for the
-//!    collection's length, which is the number of views it deletes. Writers'
-//!    object leases are never refused or held off: the collection and the
-//!    reclaim each wait for the leases older than themselves and ignore later
-//!    ones (`cairn_vcs::jj` object leases explain why that suffices), and a
-//!    lease outliving that patience defers the collection, recorded as
-//!    partial, with nothing deleted.
-//!
-//! Each prune logs one line saying what the truncation, the collection and
-//! the bookmark retirement did, with the truncation's lock hold and the
-//! collection's unlocked time reported apart.
-//!
-//! It never prunes while a reconcile intent for the store is pending or
-//! running, or while the operator's git holds `index.lock` or
-//! `packed-refs.lock`; a skipped prune is recorded and retried next hour.
-//!
-//! Separately from the prune, and ahead of it, every hour retires the
-//! `refs/cairn/checks/*` refs no check batch in this process holds once they
-//! are past the grace a batch in another process may need. Each is a deletion
-//! the check runner owed and never made, so this runs whatever the prune gate
-//! says, and the first pass after a restart recovers whatever the previous
-//! process leaked.
-//!
-//! Also separately from the prune, every hour, the object database is compacted
-//! whenever git's own auto-gc thresholds trip ([`compaction_due`]): small packs
-//! are rolled up geometrically under a multi-pack index. Compaction removes
-//! nothing, so it takes no lock and waits for no confirmation; only an
-//! opted-out store is left alone. It does wait out the operator's own git
-//! ([`object_store_busy`]). Staying under those thresholds is also what keeps
-//! the operator's own `git gc --auto` from deciding to repack the whole store.
-//!
-//! Pruning is the default. The one gate is the first prune of a store that is
-//! already above a size threshold: that rewrites a large, long-lived ref store
-//! and object database in one go, so it waits for a single confirmation
-//! (`refStorePrune: true` on the project resource) and keeps measuring until it
-//! gets one. `refStorePrune: false` opts a store out: it is measured and never
-//! pruned. See [`prune_gate`].
-
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -115,136 +15,75 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 const DAY: u64 = 24 * 60 * 60;
 
-/// Unreferenced objects, the commit metadata of hidden commits, and Cairn's
-/// stranded and rescued refs younger than this are kept. A commit older than
-/// it that nothing references any more (a rewritten or abandoned commit cited
-/// in an old issue) stops resolving.
 pub const RETENTION: Duration = Duration::from_secs(30 * DAY);
 
-/// How far back the operation log is kept. Every operation's view snapshots
-/// every ref and head (about 860 KB each on the Cairn store, written some
-/// 4,400 times a day), so this window, not [`RETENTION`], is what bounds the
-/// store. Nothing in flight depends on an older operation: every restore runs
-/// under the store lock from a snapshot taken under the same hold, and the
-/// truncation takes that lock. The window only decides how far back
-/// `jj op log` can look. A commit hidden longer ago than this loses its keep
-/// ref, but its objects stay in Git until the reclaim.
 pub const OP_LOG_WINDOW: Duration = Duration::from_secs(7 * DAY);
 
-/// Unreachable operations and views younger than this survive a collection:
-/// long enough for a writer outside the store lock to land the operation-head
-/// update that names the operation it just wrote.
 const OP_STORE_GC_GRACE: Duration = Duration::from_secs(60 * 60);
 
-/// The truncation's unlocked rewrite stops here with nothing changed.
-/// Rewriting 33,306 retained operations took 182 s on a copy of the Cairn
-/// store; the rate is about 5.7 ms per retained operation.
+// WHY: measured: rewriting 33,306 retained operations took 182 s on a copy of the Cairn
+// store, about 5.7 ms per retained operation.
 const TRUNCATION_BUDGET: Duration = Duration::from_secs(10 * 60);
 
-/// The truncation's head swap, under the store lock, stops here with nothing
-/// changed. It rewrites at most `LOCKED_CATCH_UP_LIMIT` operations, about
-/// 1.2 s, so this is a ceiling, not an estimate.
+// WHY: a ceiling, not an estimate: the swap rewrites at most `LOCKED_CATCH_UP_LIMIT`
+// operations, about 1.2 s.
 const LOCKED_BUDGET: Duration = Duration::from_secs(30);
 
-/// Times the head swap is tried when the store outruns its locked catch-up.
 const FINISH_ATTEMPTS: u32 = 3;
 
-// A prepared truncation's operations are unreachable until its head swap, so
-// the collection's grace must outlive every prepared truncation.
+// WHY: a prepared truncation's operations are unreachable until its head swap, so the
+// collection's grace must outlive every prepared truncation.
 const _: () = assert!(
     TRUNCATION_BUDGET.as_secs() <= cairn_core_base::jj::PREPARED_TRUNCATION_LIFETIME.as_secs()
         && cairn_core_base::jj::PREPARED_TRUNCATION_LIFETIME.as_secs()
             < OP_STORE_GC_GRACE.as_secs()
 );
 
-/// The longest one uncontended hold of the store lock retiring finished
-/// bookmarks. Each retirement is a jj transaction that writes a full view; a
-/// hold ends after the current one whenever anyone else queues for the lock.
 const BOOKMARK_HOLD: Duration = Duration::from_secs(60);
-/// How long one prune spends retiring finished bookmarks, across holds.
 const BOOKMARK_BUDGET: Duration = Duration::from_secs(15 * 60);
-/// Finished branches reserved ahead of one hold.
 const BOOKMARK_SLICE: usize = 100;
-/// A finished branch someone else holds reserved is in use; it is not waited
-/// for, only counted and left for the next prune.
 const BOOKMARK_RESERVE_WAIT: Duration = Duration::from_millis(200);
 
-/// How long a loose keep ref is spared without being an index head: long enough
-/// for a writer to commit the operation that names its commit.
 const KEEP_REF_GRACE: Duration = Duration::from_secs(60 * 60);
 
-/// A check ref no batch in this process holds is spared this long, for a batch
-/// another process on this machine (a dev instance) may still be running.
 const CHECK_REF_GRACE: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) const MEASURE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const PRUNE_INTERVAL: Duration = Duration::from_secs(DAY);
-/// An enabled store whose operation log has gone this long without a
-/// truncation is not being bounded, whatever its ref sweeps report. Every
-/// prune truncates, so this matches [`PRUNE_OVERDUE`].
 pub const TRUNCATION_OVERDUE: Duration = Duration::from_secs(2 * DAY);
-/// An enabled store whose last successful prune is older than this is overdue.
 pub const PRUNE_OVERDUE: Duration = Duration::from_secs(2 * DAY);
 
-/// Above either threshold a prune is due at the next hourly pass, whatever the
-/// daily schedule says.
 pub const KEEP_REF_THRESHOLD: u64 = 50_000;
 pub const PACKED_BYTES_THRESHOLD: u64 = 4 * 1024 * 1024;
 
-/// Packs (kept packs aside) above which compaction runs: `gc.autoPackLimit`'s
-/// default. Past it the operator's own `git gc --auto` repacks everything into
-/// one pack, rewriting the base pack (28 minutes on the Cairn project), and
-/// every object lookup pays to open each pack; git does not count kept packs,
-/// and neither does this.
+// WHY: `gc.autoPackLimit`'s default. Past it the operator's own `git gc --auto` repacks
+// everything into one pack (28 minutes on the Cairn project). git does not count kept
+// packs, and neither does this.
 pub const PACK_LIMIT: u64 = 50;
-/// Loose objects, estimated the way git estimates them, above which compaction
-/// runs: `gc.auto`'s default, past which `git gc --auto` runs.
+// WHY: `gc.auto`'s default, past which `git gc --auto` runs.
 pub const LOOSE_OBJECT_LIMIT: u64 = 6_700;
-/// The cruft reclaim rewrites the base pack, so it runs at most once per
-/// retention window. An object is dropped by the first reclaim after it is a
-/// window older than its last repack (see `cairn_vcs::jj` maintenance for why
-/// compaction restamps it). Garbage written just after one reclaim is moved
-/// into a cruft pack by the next and dropped by the one after, so it lives
-/// between one and about two windows.
 pub const RECLAIM_INTERVAL: Duration = RETENTION;
-/// How long the reclaim waits, with the objects it expired set aside, before
-/// checking that no commit written meanwhile needs one: time for a writer that
-/// found an expired tree or blob already present, and so did not rewrite it,
-/// to finish the commit that references it. One jj transaction, even a large
-/// snapshot, is well inside it.
 pub(crate) const RECLAIM_SETTLE: Duration = Duration::from_secs(5 * 60);
-/// An `index.lock` or `packed-refs.lock` older than this is a leftover of an
-/// interrupted writer, not the operator's git at work. Such leftovers do
-/// accumulate in a busy store, and treating each as busy would skip object
-/// maintenance for good.
 const STALE_LOCK: Duration = Duration::from_secs(600);
-/// git's own rule: a `gc.pid` older than twelve hours belongs to a gc that
-/// died. A live gc repacking a large store legitimately runs for half an hour.
+// WHY: git's own rule: a `gc.pid` older than twelve hours belongs to a gc that died.
 const STALE_GC_PID: Duration = Duration::from_secs(12 * 60 * 60);
 
 const STORE_LOCK_WAIT: Duration = Duration::from_secs(600);
 
-/// A commit younger than this is never hidden by the view sweep: a writer
-/// outside the store lock may not yet have named it.
 const VIEW_SWEEP_GRACE: Duration = Duration::from_secs(60 * 60);
 
-/// A branch finished more recently than this keeps its tracking ref: the merge
-/// or close that finished it may still be pushing or deleting it.
 const FINISHED_BRANCH_GRACE: Duration = Duration::from_secs(60 * 60);
 
-/// The remote whose tracking refs of finished branches the prune retires.
 const TRACKING_REMOTE: &str = "origin";
 
 const CHECK_PREFIX: &str = "refs/cairn/checks/";
 const STRANDED_PREFIX: &str = "refs/cairn/stranded/";
 const RESCUED_PREFIX: &str = "refs/cairn/rescued/";
 
-/// One project store on this machine.
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectStore {
     pub(crate) project_id: String,
     pub(crate) store: PathBuf,
-    /// The base branches of every project the store serves.
     pub(crate) base_branches: Vec<String>,
 }
 
@@ -252,12 +91,8 @@ pub(crate) async fn run_pass(orch: &Orchestrator) {
     run_pass_with_settle(orch, RECLAIM_SETTLE).await;
 }
 
-/// One pass over every store, with a reclaim's set-aside objects held for
-/// `settle` before they are dropped.
 pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) {
     for project in project_stores(orch).await {
-        // Only the prune drops objects; everything else in the pass proceeds
-        // while a legacy acceptance's commit may still lack its pin.
         let pending =
             crate::operator_requests::resolution::reconcile_pending(orch, &project.project_id)
                 .await;
@@ -329,26 +164,19 @@ pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) 
     }
 }
 
-/// Compaction removes nothing, so it needs no confirmation; only a store the
-/// operator opted out is left untouched.
 pub(crate) fn compaction_allowed(gate: PruneGate) -> bool {
     gate != PruneGate::OptedOut
 }
 
-/// Whether git's own auto-gc thresholds have tripped.
 pub(crate) fn compaction_due(census: &ObjectStoreCensus) -> bool {
     census.packs.saturating_sub(census.kept_packs) > PACK_LIMIT
         || census.loose_objects > LOOSE_OBJECT_LIMIT
 }
 
-/// Whether a prune should also reclaim unreferenced objects.
 pub(crate) fn reclaim_is_due(last_reclaim: Option<i64>, now: i64) -> bool {
     last_reclaim.is_none_or(|last| now - last >= RECLAIM_INTERVAL.as_secs() as i64)
 }
 
-/// Compact the store's object database if a fresh census says it is due. The
-/// census is taken again here because a prune that just reclaimed has left the
-/// store compacted.
 async fn compact_if_due(db: &LocalDb, project: &ProjectStore) {
     let store = project.store.clone();
     let census = blocking(move || {
@@ -370,9 +198,6 @@ async fn compact_if_due(db: &LocalDb, project: &ProjectStore) {
     }
 }
 
-/// Run one geometric compaction of the store's object database and record it.
-/// It holds no Cairn lock: it never drops an object, so every reader and
-/// writer may run beside it.
 pub(crate) async fn compact(
     db: &LocalDb,
     project: &ProjectStore,
@@ -399,15 +224,9 @@ pub(crate) async fn compact(
     record_compaction(db, project, started, &result, &before).await;
 }
 
-/// What the operator's own git holds that an object repack must not race,
-/// named with its age so a leftover lock is visible as one: a `gc.pid` younger
-/// than [`STALE_GC_PID`] (the operator's own gc is repacking), or an
-/// `index.lock` or `packed-refs.lock` younger than [`STALE_LOCK`]. An older
-/// lock is logged as a leftover and not waited for.
 pub(crate) fn object_store_busy(git_dir: &Path, now: SystemTime) -> Option<String> {
     let age = |lock: &str| {
         let meta = git_dir.join(lock).metadata().ok()?;
-        // A lock whose age cannot be read counts as just taken.
         Some(
             meta.modified()
                 .ok()
@@ -439,8 +258,6 @@ pub(crate) fn object_store_busy(git_dir: &Path, now: SystemTime) -> Option<Strin
     None
 }
 
-/// One line per compaction or reclaim: what it changed and how long it took, or
-/// why it did not run.
 fn log_object_step(store: &Path, mode: &str, result: &Result<ObjectStoreCompaction, String>) {
     match result {
         Ok(step) => log::info!(
@@ -459,16 +276,11 @@ fn log_object_step(store: &Path, mode: &str, result: &Result<ObjectStoreCompacti
     }
 }
 
-/// How this machine treats a store's prune, as set through `refStorePrune`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PrunePolicy {
-    /// No choice recorded: prune, except a first prune of a store over a
-    /// threshold, which waits for confirmation.
     #[default]
     Default,
-    /// Pruning confirmed, which also clears the first-prune gate.
     Confirmed,
-    /// Measured, never pruned.
     OptedOut,
 }
 
@@ -481,14 +293,6 @@ pub(crate) enum PruneGate {
 
 pub(crate) const AWAITING_CONFIRMATION: &str = "skipped:awaiting-first-prune-confirmation";
 
-/// Whether a store may be pruned.
-///
-/// Pruning is the default, because the writes that grow a store are what must
-/// bound it, with nobody having to remember a switch. The one exception is the
-/// risk this pass was built around: the first prune of a store that is already
-/// above a threshold rewrites a large, long-lived ref store and object
-/// database in one go, so it waits for a single confirmation. A store that has
-/// been pruned once has been pruned safely, and later growth needs nothing.
 pub(crate) fn prune_gate(
     policy: PrunePolicy,
     ever_pruned: bool,
@@ -506,8 +310,6 @@ pub(crate) fn over_threshold(census: &RefStoreCensus) -> bool {
     keep_refs(census) > KEEP_REF_THRESHOLD || census.packed_bytes > PACKED_BYTES_THRESHOLD
 }
 
-/// Record that the store is waiting for its first-prune confirmation, at most
-/// once a day, so the wait is visible without a row every hour.
 async fn record_awaiting_confirmation(db: &LocalDb, project: &ProjectStore) {
     let now = unix_now();
     let recent = db
@@ -535,8 +337,6 @@ async fn record_awaiting_confirmation(db: &LocalDb, project: &ProjectStore) {
     }
 }
 
-/// Every project with a repository on this machine and a jj store beside it,
-/// once per store however many databases name it.
 async fn project_stores(orch: &Orchestrator) -> Vec<ProjectStore> {
     let mut stores: Vec<ProjectStore> = Vec::new();
     for db in orch.db.all_dbs().await {
@@ -577,8 +377,6 @@ async fn project_stores(orch: &Orchestrator) -> Vec<ProjectStore> {
     stores
 }
 
-/// The store's git directory and a census of its refs and objects, or `None`
-/// when the store has no git backend this pass can resolve.
 async fn census_store(
     store: &Path,
 ) -> Result<Option<(PathBuf, RefStoreCensus, ObjectStoreCensus)>, String> {
@@ -595,7 +393,6 @@ async fn census_store(
     .map_err(|error| format!("census task failed: {error}"))?
 }
 
-/// The key a store is recorded under: its path as the store lock names it.
 fn store_key(store: &Path) -> String {
     store.to_string_lossy().into_owned()
 }
@@ -716,7 +513,6 @@ pub(crate) async fn prune_policy(db: &LocalDb, store: &Path) -> PrunePolicy {
     }
 }
 
-/// Confirm this machine's prune of `store` (`true`) or opt it out (`false`).
 pub async fn set_prune_confirmed(
     db: &LocalDb,
     project_id: &str,
@@ -738,8 +534,6 @@ pub async fn set_prune_confirmed(
     .map_err(|error| format!("record the ref-store prune setting: {error}"))
 }
 
-/// When the store's refs were last swept and collected, which a partial prune
-/// did too.
 async fn last_successful_prune(db: &LocalDb, store: &Path) -> Option<i64> {
     db.query_opt(
         "SELECT MAX(started_at) FROM ref_store_samples
@@ -754,9 +548,6 @@ async fn last_successful_prune(db: &LocalDb, store: &Path) -> Option<i64> {
     .flatten()
 }
 
-/// When the store's operation log was last truncated. Every prune truncates,
-/// but one whose truncation was refused records no `ops_reparented` and so
-/// does not count; one that truncated and then failed only its reclaim does.
 async fn last_truncation(db: &LocalDb, store: &Path) -> Option<i64> {
     db.query_opt(
         "SELECT MAX(started_at) FROM ref_store_samples
@@ -771,8 +562,6 @@ async fn last_truncation(db: &LocalDb, store: &Path) -> Option<i64> {
     .flatten()
 }
 
-/// When a prune last reclaimed unreferenced objects: the latest prune that ran
-/// the reclaim (`reclaimed_bytes` set) and did not fail.
 pub(crate) async fn last_successful_reclaim(db: &LocalDb, store: &Path) -> Option<i64> {
     db.query_opt(
         "SELECT MAX(started_at) FROM ref_store_samples
@@ -787,14 +576,11 @@ pub(crate) async fn last_successful_reclaim(db: &LocalDb, store: &Path) -> Optio
     .flatten()
 }
 
-/// Whether the census or the schedule calls for a prune now.
 pub(crate) fn prune_is_due(census: &RefStoreCensus, last_ok_prune: Option<i64>, now: i64) -> bool {
     over_threshold(census)
         || last_ok_prune.is_none_or(|last| now - last >= PRUNE_INTERVAL.as_secs() as i64)
 }
 
-/// What one prune did, accumulated as it goes so a pass that stops halfway
-/// still records what it changed.
 #[derive(Debug, Default)]
 struct PruneReport {
     before: Option<RefStoreCensus>,
@@ -802,37 +588,25 @@ struct PruneReport {
     store_bytes_before: Option<u64>,
     store_bytes_after: Option<u64>,
     cairn: CairnRefSweep,
-    /// Finished branches whose local bookmark was retired, or why the step
-    /// could not run.
     bookmarks: Option<Result<BookmarkRetirements, String>>,
-    /// Finished branches whose origin tracking ref the view sweep retired, or
-    /// why it could not.
     tracking_refs: Option<Result<cairn_core_base::jj::RetiredTrackingRefs, String>>,
     view: Option<cairn_core_base::jj::StoreViewSweep>,
-    /// The operation log was cut at this unix time.
     truncation_cutoff: Option<i64>,
     truncation: Option<OperationLogTruncation>,
     truncation_refusal: Option<String>,
     gc: Option<StoreGarbageCollection>,
-    /// Why the collection waited out its patience for an older object lease
-    /// and deleted nothing; the next prune collects.
     collection_deferred: Option<String>,
     reclaim: Option<ObjectStoreCompaction>,
-    /// Why a reclaim that was due did not run; the next prune retries it.
     reclaim_skipped: Option<String>,
-    /// git's error from a reclaim that ran and failed; the next prune retries it.
     reclaim_failed: Option<String>,
 }
 
-/// Cairn-owned refs the sweep retired, and the ones it deliberately kept.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CairnRefSweep {
     pub(crate) checks: u64,
     pub(crate) stranded: u64,
     pub(crate) rescued: u64,
-    /// Stranded refs whose job and issue the database cannot name, kept.
     pub(crate) stranded_unattributed: u64,
-    /// Refs left because a leftover `<ref>.lock` blocks them.
     pub(crate) locked: u64,
 }
 
@@ -842,17 +616,9 @@ impl CairnRefSweep {
     }
 }
 
-/// Run one prune of `project`'s store and record it. A reclaim holds the
-/// objects it sets aside for `settle` ([`RECLAIM_SETTLE`] in production).
 pub(crate) async fn prune(orch: &Orchestrator, project: &ProjectStore, settle: Duration) {
     let started = unix_now();
     let mut report = PruneReport::default();
-    // A truncation refused by a live foreign workspace leaves the refs swept
-    // but the history unbounded, and a failed reclaim leaves the objects
-    // unreclaimed, so either is recorded as partial, never as ok. Partial
-    // still counts as swept, so a reclaim that keeps failing (a full repack
-    // needs about the store's size in free disk) is retried at the next daily
-    // prune rather than re-running the whole prune every hour.
     let outcome = match run_prune(orch, project, &mut report, settle).await {
         Ok(()) => match (
             &report.truncation_refusal,
@@ -872,9 +638,6 @@ pub(crate) async fn prune(orch: &Orchestrator, project: &ProjectStore, settle: D
     record_prune(&orch.db.local, project, started, &outcome, &report).await;
 }
 
-/// The prune itself. `Err` carries the recorded outcome: `skipped:<reason>`
-/// for a precondition that will pass on a later hour, `failed:<error>`
-/// otherwise.
 async fn run_prune(
     orch: &Orchestrator,
     project: &ProjectStore,
@@ -909,9 +672,8 @@ async fn run_prune(
         .await
         .map_err(failed)?;
 
-    // Ahead of the view sweep, so the commits a retired bookmark alone kept
-    // visible are hidden by this same prune. Like the sweep, it never holds
-    // back the rest of the prune.
+    // WHY: ahead of the view sweep, so the commits a retired bookmark alone kept visible are
+    // hidden by this same prune.
     let bookmarks = retire_finished_bookmarks(orch, project).await;
     if let Err(error) = &bookmarks {
         log::warn!(
@@ -921,8 +683,6 @@ async fn run_prune(
     }
     report.bookmarks = Some(bookmarks);
 
-    // The view sweep only hides; a skipped or failed one leaves residue the
-    // next prune collects, so it never holds back the rest of this one.
     match sweep_view(orch, project).await {
         Ok((tracking, sweep)) => {
             match &tracking {
@@ -973,15 +733,12 @@ async fn run_prune(
     report.truncation_cutoff = Some(unix_of(cutoff));
     match truncate_operation_log(orch, &store, cutoff).await? {
         Ok(truncation) => report.truncation = Some(truncation),
-        // A live foreign workspace, a busy store, or a deadline refuses with
-        // nothing changed; the rest of the pass still bounds the refs.
         Err(error) if error.contains("refused") => report.truncation_refusal = Some(error),
         Err(error) => return Err(failed(error)),
     }
 
-    // Outside the store lock: see the module documentation for why the grace
-    // makes that safe. The cutoffs are taken once the older object leases
-    // have drained, inside the collection's wait.
+    // WHY: outside the store lock: a writer's operation the collection's heads do not name yet
+    // was written after it started, and `OP_STORE_GC_GRACE` spares it.
     let gc = blocking({
         let store = store.clone();
         move || {
@@ -997,8 +754,6 @@ async fn run_prune(
     .await;
     match gc {
         Ok(gc) => report.gc = Some(gc),
-        // Nothing was deleted, and the keep refs the reclaim relies on were
-        // not recreated, so the reclaim waits for the next prune too.
         Err(error) if error.starts_with(cairn_core_base::jj::RECLAMATION_DEFERRED) => {
             report.collection_deferred = Some(error);
         }
@@ -1006,11 +761,9 @@ async fn run_prune(
     }
     log::info!("{}", prune_summary(&store, report));
 
-    // After the keep refs were recreated, so every hidden commit inside the
-    // window is reachable when the repack walks; outside every Cairn lock,
-    // because it rewrites the base pack and takes as long as a full gc. A
-    // reclaim the operator's git is racing, or one that fails, waits for the
-    // next prune rather than failing a prune whose ref work already landed.
+    // WHY: only after a collection recreated the keep refs, so every hidden commit inside the
+    // window is reachable when the repack walks; outside every Cairn lock, because it rewrites
+    // the base pack and takes as long as a full gc.
     if report.gc.is_some()
         && reclaim_is_due(
             last_successful_reclaim(&orch.db.local, &store).await,
@@ -1040,9 +793,6 @@ async fn run_prune(
                         log_object_step(&store, "reclaim", &Ok(step));
                         report.reclaim = Some(step);
                     }
-                    // Deferred by an older lease, refused by a git without
-                    // `--expire-to`, or rescued: nothing was dropped, and the
-                    // next prune retries.
                     Err(error)
                         if error.starts_with(cairn_core_base::jj::RECLAMATION_DEFERRED)
                             || error.starts_with(cairn_core_base::jj::RECLAIM_SKIPPED) =>
@@ -1072,9 +822,6 @@ async fn run_prune(
     Ok(())
 }
 
-/// Truncate `store`'s operation log at `cutoff`: the rewrite without the
-/// store lock, then the head swap under it. The outer `Err` is a recorded
-/// outcome, as in [`run_prune`]; the inner one is the truncation's own.
 async fn truncate_operation_log(
     orch: &Orchestrator,
     store: &Path,
@@ -1109,8 +856,8 @@ async fn truncate_operation_log(
         else {
             return Err("skipped:store-busy".into());
         };
-        // The lock is what every reconcile takes, so this answer cannot change
-        // until the head swap is done.
+        // WHY: every reconcile takes this lock, so the answer cannot change until the head swap
+        // is done.
         if reconcile_in_flight(orch, store).await {
             return Err("skipped:reconcile-in-flight".into());
         }
@@ -1139,15 +886,13 @@ async fn truncate_operation_log(
     }
 }
 
-/// Swap `prepared`'s operation head, under the store lock `guard` must be.
-/// The swap gives every retained operation a new id, so a caller without the
-/// lock could cross a landing that snapshotted one for rollback; this refuses,
-/// with nothing changed, unless `guard` covers the store.
 pub(crate) fn truncate_under_lock(
     guard: &crate::orchestrator::JjStoreGuard,
     prepared: &mut cairn_core_base::jj::PreparedTruncation,
     deadline: Instant,
 ) -> Result<OperationLogTruncation, String> {
+    // WHY: the swap gives every retained operation a new id, so without the store lock it
+    // could cross a landing that snapshotted one for rollback.
     if !guard.covers(prepared.store()) {
         return Err(format!(
             "operation-log truncation refused: it needs the lock of {}, which this caller does \
@@ -1158,8 +903,6 @@ pub(crate) fn truncate_under_lock(
     prepared.finish(deadline, guard)
 }
 
-/// Each step of the head swap is a named phase of the hold, so a long one
-/// says which step took it.
 impl cairn_core_base::jj::TruncationPhases for crate::orchestrator::JjStoreGuard {
     fn phase<T>(&self, name: &'static str, work: impl FnOnce() -> T) -> T {
         self.blocking_phase(name, work)
@@ -1170,9 +913,6 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-/// The one line a prune logs about what bounded the store: the bookmark
-/// retirement and its lock holds, the truncation and its lock hold, and the
-/// unlocked collection, each timed apart.
 fn prune_summary(store: &Path, report: &PruneReport) -> String {
     let mut parts = Vec::new();
     match &report.bookmarks {
@@ -1244,20 +984,12 @@ fn prune_summary(store: &Path, report: &PruneReport) -> String {
     )
 }
 
-/// What retiring finished branches' local bookmarks did in one prune.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BookmarkRetirements {
-    /// Finished branches that still had a local bookmark.
     pub(crate) candidates: u64,
     pub(crate) retired: Vec<String>,
-    /// The bookmark went but its git ref could not.
     pub(crate) partial: u64,
-    /// Kept, counted by [`crate::execution::teardown::Kept::reason`] and the
-    /// sweep's own reasons (`reserved`, `no-resolved-issue`,
-    /// `merge-target-unresolved`).
     pub(crate) kept: BTreeMap<String, u64>,
-    /// Left for the next prune when this one's budget ran out or the store
-    /// lock could not be had.
     pub(crate) remaining: u64,
     pub(crate) holds: u64,
     pub(crate) longest_hold: Duration,
@@ -1270,8 +1002,6 @@ impl BookmarkRetirements {
     }
 }
 
-/// Retire the local bookmarks of finished branches that teardown never
-/// retired, through teardown's own judgement, bounded by time under the lock.
 async fn retire_finished_bookmarks(
     orch: &Orchestrator,
     project: &ProjectStore,
@@ -1297,7 +1027,7 @@ async fn retire_finished_bookmarks(
     report.candidates = queue.len() as u64;
 
     while !queue.is_empty() && started.elapsed() < BOOKMARK_BUDGET {
-        // Reservations come before the store lock, never under it.
+        // WHY: reservations are taken before the store lock, never under it.
         let mut slice = Vec::new();
         while slice.len() < BOOKMARK_SLICE {
             let Some((name, owner)) = queue.pop_front() else {
@@ -1343,9 +1073,8 @@ async fn retire_finished_bookmarks(
         let mut unreached = Vec::new();
         let mut attempted = 0;
         for (name, owner, reservation) in slice {
-            // One retirement per hold while anyone waits, so a writer queued
-            // behind upkeep waits for one jj transaction, as it would behind
-            // any other writer.
+            // WHY: one retirement per hold while anyone waits, so a writer queued behind upkeep
+            // waits for one jj transaction, as it would behind any other writer.
             let yielding = attempted > 0 && orch.jj_store_lock_contended(&store);
             if yielding || held.elapsed() >= BOOKMARK_HOLD {
                 unreached.push((name, owner, reservation));
@@ -1406,8 +1135,6 @@ async fn retire_finished_bookmarks(
     Ok(report)
 }
 
-/// Put reserved branches a hold did not reach back at the front of the
-/// queue, releasing their reservations.
 fn requeue(
     queue: &mut VecDeque<(String, Option<BranchOwner>)>,
     slice: Vec<(String, BranchOwner, crate::orchestrator::BranchReservation)>,
@@ -1417,10 +1144,6 @@ fn requeue(
     }
 }
 
-/// Retire finished branches' tracking refs, then sweep the store's view, under
-/// the store lock, which every reconcile and replay takes, so no rewrite is
-/// between naming a commit and anchoring it. A retirement that fails is
-/// reported beside the sweep and does not stop it.
 async fn sweep_view(
     orch: &Orchestrator,
     project: &ProjectStore,
@@ -1431,6 +1154,8 @@ async fn sweep_view(
     ),
     String,
 > {
+    // WHY: every reconcile and replay takes the store lock, so no rewrite lands between
+    // naming a commit and anchoring it.
     let Ok(_guard) = orch
         .acquire_jj_store_lock_with_timeout(
             &project.store,
@@ -1473,23 +1198,13 @@ async fn sweep_view(
     .map_err(failed)
 }
 
-/// What Cairn's own records say about one agent branch: whether anything has
-/// finished it, and whether anything still holds it.
-///
-/// A branch is finished once an issue it belongs to was resolved (merged or
-/// closed) or a pull request from it was merged or closed, provided nothing
-/// holds it: no node on it that is not done, no published pull request from it
-/// that is still open, and no issue it belongs to that is unresolved. A branch
-/// no record names is never finished, whatever the remote says about it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BranchLifecycle {
-    /// The latest moment a record finished the branch.
     pub(crate) finished_at: Option<i64>,
     pub(crate) held: bool,
 }
 
 impl BranchLifecycle {
-    /// A node on the branch, with the issue it works for.
     pub(crate) fn job(&mut self, status: &str, issue: Option<(&str, i64)>) {
         if !matches!(status, "complete" | "failed" | "cancelled") {
             self.held = true;
@@ -1497,12 +1212,6 @@ impl BranchLifecycle {
         self.issue(issue);
     }
 
-    /// A pull request from the branch, with the issue it belongs to.
-    ///
-    /// Either Cairn's own status or GitHub's last observed state saying merged
-    /// or closed makes it terminal: each lags the other in recorded history. An
-    /// open one never published to GitHub is a draft whose lifecycle is its
-    /// issue's.
     pub(crate) fn pull_request(
         &mut self,
         status: &str,
@@ -1511,6 +1220,8 @@ impl BranchLifecycle {
         settled_at: i64,
         issue: Option<(&str, i64)>,
     ) {
+        // WHY: Cairn's status and GitHub's observed state each lag the other in recorded
+        // history, so either one saying merged or closed is terminal.
         let terminal = is_resolution(status)
             || github_state.is_some_and(|state| is_resolution(&state.to_ascii_lowercase()));
         if terminal {
@@ -1533,7 +1244,6 @@ impl BranchLifecycle {
         self.finished_at = Some(self.finished_at.map_or(at, |known| known.max(at)));
     }
 
-    /// Finished, and by no record later than `cutoff`.
     pub(crate) fn finished_by(&self, cutoff: i64) -> bool {
         !self.held && self.finished_at.is_some_and(|at| at <= cutoff)
     }
@@ -1543,17 +1253,12 @@ fn is_resolution(status: &str) -> bool {
     matches!(status, "merged" | "closed" | "done")
 }
 
-/// A finished agent branch, and the resolved issue whose teardown judgement
-/// decides whether its local bookmark may go.
 #[derive(Clone)]
 struct FinishedBranch {
     name: String,
     owner: Option<BranchOwner>,
 }
 
-/// The resolved issue a finished branch is retired as: a merged one if any
-/// merged issue names the branch (its landing proof is the stricter rule),
-/// otherwise the latest closed one.
 #[derive(Clone)]
 struct BranchOwner {
     db: Arc<LocalDb>,
@@ -1561,12 +1266,10 @@ struct BranchOwner {
     issue_id: String,
     merged: bool,
     resolved_at: i64,
-    /// The issue's nodes on the branch, for teardown's merge-target fallback.
     job_ids: Vec<String>,
 }
 
 impl BranchOwner {
-    /// Offer a resolved issue naming the branch; keep whichever governs.
     fn offer(slot: &mut Option<BranchOwner>, candidate: BranchOwner) {
         match slot {
             Some(known) if known.issue_id == candidate.issue_id => {
@@ -1580,9 +1283,6 @@ impl BranchOwner {
     }
 }
 
-/// The agent branches of `project`'s store that every database's records say
-/// were finished by `cutoff`. An unreadable record is not evidence that nothing
-/// holds a branch, so any read failure retires nothing.
 async fn finished_branches(
     orch: &Orchestrator,
     project: &ProjectStore,
@@ -1761,21 +1461,16 @@ async fn reconcile_in_flight(orch: &Orchestrator, store: &Path) -> bool {
             )
             .await;
         if !matches!(pending, Ok(None)) {
-            // An unreadable intent table is not evidence that nothing is in
-            // flight.
             return true;
         }
     }
     false
 }
 
-/// The operator's own git is mid-operation on the checkout. The ref sweep
-/// itself contends for `packed-refs.lock`, so here any lock counts.
 fn operator_git_busy(git_dir: &Path) -> bool {
     git_dir.join("index.lock").exists() || git_dir.join("packed-refs.lock").exists()
 }
 
-/// Bytes under `dir`, counted from file metadata.
 fn directory_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -1790,7 +1485,6 @@ fn directory_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// Retire the Cairn-owned refs whose lifecycle has ended.
 async fn sweep_cairn_refs(
     orch: &Orchestrator,
     store: &Path,
@@ -1852,9 +1546,6 @@ async fn sweep_cairn_refs(
     Ok(sweep)
 }
 
-/// The check refs no check batch is coming back for: none in this process
-/// holds them, and they are past the grace a batch in another process on this
-/// machine may still need.
 fn unheld_check_refs(git_dir: &Path, checks: Vec<RefTarget>, now: SystemTime) -> Vec<RefTarget> {
     checks
         .into_iter()
@@ -1865,15 +1556,6 @@ fn unheld_check_refs(git_dir: &Path, checks: Vec<RefTarget>, now: SystemTime) ->
         .collect()
 }
 
-/// Finish the deletions of check refs whose batches will never delete them.
-///
-/// A check batch deletes its own ref, so an unheld one past the grace is one
-/// whose deletion never ran: its runner stopped first, or its retirement was
-/// lost. At start-up that is every check ref an earlier process left, so the
-/// first pass after a restart recovers whatever that process leaked, with no
-/// operator involved. It runs on every pass and whatever the store's prune gate
-/// says, because it completes a deletion the check runner already owed rather
-/// than pruning anything the gate protects.
 async fn retire_unheld_check_refs(project: &ProjectStore) {
     let store = project.store.clone();
     let retired = blocking(move || {
@@ -1907,8 +1589,8 @@ async fn retire_unheld_check_refs(project: &ProjectStore) {
     }
 }
 
-/// A packed ref has no age of its own; it was packed by a maintenance pass or
-/// an operator long after it was written, so it counts as old.
+// WHY: a packed ref has no file of its own to date, and it was packed long after it was
+// written, so it counts as old.
 fn ref_older_than(git_dir: &Path, name: &str, cutoff: SystemTime) -> bool {
     git_dir
         .join(name)
@@ -1924,8 +1606,7 @@ enum StrandedOwner {
     ResolvedAt(i64),
 }
 
-/// The job a stranded ref is named for, from `refs/cairn/stranded/<job>/<attempt>`.
-/// A flat `refs/cairn/stranded/<attempt>` predates job attribution.
+// WHY: a flat `refs/cairn/stranded/<attempt>` ref predates job attribution and names no job.
 pub(crate) fn stranded_ref_job(name: &str) -> Option<&str> {
     let rest = name.strip_prefix(STRANDED_PREFIX)?;
     let (job, attempt) = rest.split_once('/')?;
@@ -1957,7 +1638,6 @@ async fn stranded_ref_resolution(orch: &Orchestrator, name: &str) -> StrandedOwn
     StrandedOwner::Unattributed
 }
 
-/// The capture time a rescued ref carries as its last path segment.
 pub(crate) fn rescued_ref_millis(name: &str) -> Option<i64> {
     name.strip_prefix(RESCUED_PREFIX)?
         .rsplit('/')
@@ -1991,8 +1671,6 @@ async fn record_prune(
             "locked": report.cairn.locked,
         },
         "bookmarks": match &report.bookmarks {
-            // A retired bookmark's last value is in the operation log for
-            // the operation-log window; the names say which to look up.
             Some(Ok(bookmarks)) => json!({
                 "candidates": bookmarks.candidates,
                 "retired": bookmarks.retired.len(),
@@ -2008,8 +1686,8 @@ async fn record_prune(
             None => serde_json::Value::Null,
         },
         "origin_tracking_refs": match &report.tracking_refs {
-            // Deleting a ref deletes its reflog, so the refs and objects
-            // recorded here are the only way to re-create them.
+            // WHY: deleting a ref deletes its reflog, so the refs and objects recorded here are the
+            // only way to re-create them.
             Some(Ok(retired)) => json!({
                 "retired": retired.refs.len(),
                 "locked": retired.locked,
@@ -2121,8 +1799,6 @@ async fn record_prune(
     }
 }
 
-/// Record one compaction: the census after it (before it, when it did not
-/// run) in the object columns, and both in `detail_json`.
 async fn record_compaction(
     db: &LocalDb,
     project: &ProjectStore,
@@ -2177,9 +1853,6 @@ async fn record_compaction(
     if let Err(error) = result {
         log::warn!("failed to record an object-store compaction: {error}");
     }
-    // A busy store compacts several times a day. Older rows go after the
-    // retention window, as measurements do, but the latest always stays so the
-    // page can say when a quiet store was last compacted.
     if let Err(error) = db
         .execute(
             "DELETE FROM ref_store_samples
@@ -2194,7 +1867,6 @@ async fn record_compaction(
     }
 }
 
-/// What the project page shows about a store.
 #[derive(Debug, Clone, Default)]
 pub struct RefStoreOverview {
     pub policy: PrunePolicy,
@@ -2202,19 +1874,13 @@ pub struct RefStoreOverview {
     pub day_ago: Option<RefStoreSample>,
     pub week_ago: Option<RefStoreSample>,
     pub last_prune: Option<PruneSample>,
-    /// The last prune that swept refs, fully or partially.
     pub last_ok_prune_at: Option<i64>,
-    /// The last prune that also truncated the operation log.
     pub last_truncation_at: Option<i64>,
-    /// The latest census of the object database, from whichever row last took
-    /// one. Its row records no cruft packs, so that count reads zero.
     pub objects: Option<ObjectStoreCensus>,
     pub last_compaction: Option<ObjectStepSample>,
-    /// The last prune that reclaimed unreferenced objects.
     pub last_reclaim: Option<ObjectStepSample>,
 }
 
-/// One compaction or reclaim as recorded.
 #[derive(Debug, Clone, Default)]
 pub struct ObjectStepSample {
     pub started_at: i64,
@@ -2231,7 +1897,6 @@ pub struct RefStoreSample {
     pub packed_entries: u64,
     pub loose_refs: u64,
     pub ref_locks: u64,
-    /// `(namespace, packed, loose)`, in the census's namespace order.
     pub namespaces: Vec<(String, u64, u64)>,
 }
 
@@ -2258,17 +1923,11 @@ pub struct PruneSample {
     pub removed_cairn_refs: Option<i64>,
     pub ops_abandoned: Option<i64>,
     pub truncated: bool,
-    /// Operation views the collection deleted, and the operation-store bytes
-    /// that freed.
     pub views_deleted: Option<u64>,
     pub op_store_bytes_freed: Option<u64>,
-    /// Finished branches' bookmarks this prune retired, and how many it left
-    /// for the next one.
     pub bookmarks_retired: Option<u64>,
     pub bookmarks_remaining: Option<u64>,
-    /// Why the reclaim this prune was due to run did not.
     pub reclaim_skipped: Option<String>,
-    /// git's error from this prune's reclaim.
     pub reclaim_failed: Option<String>,
 }
 
@@ -2320,8 +1979,6 @@ async fn sample_at_or_before(db: &LocalDb, project_id: &str, at: i64) -> Option<
     .flatten()
 }
 
-/// Everything the project page renders about a project's ref store on this
-/// machine.
 pub async fn ref_store_overview(
     orch: &Orchestrator,
     project_id: &str,
@@ -2438,8 +2095,6 @@ fn detail(text: Option<String>) -> Option<serde_json::Value> {
     serde_json::from_str(&text?).ok()
 }
 
-/// One compaction or reclaim row, its before and after census read from
-/// `detail_json` at `pointer`.
 async fn object_step(
     db: &LocalDb,
     sql: &str,

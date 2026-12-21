@@ -1,14 +1,5 @@
-//! Renderers for the cairn-models facet's resources, `cairn://models/*`.
-//!
-//! Each renders an answer from [`Models`], never from the orchestrator directly,
-//! so what these pages show is exactly what the facet interface says, and a
-//! test can seed any facet it likes. The one exception is
-//! `cairn://models/embeddings`, which renders the orchestrator's
-//! `EmbeddingStatus` handed to it as a value: that status is what the stored
-//! vectors hold, which the facet does not know, and taking it as a value keeps
-//! the renderer just as testable. Accounts are rendered from their
-//! serialized form, the same projection the settings UI receives, which is why
-//! no credential value can reach a page: it was never in the projection.
+// WHY: Accounts are rendered from their serialized form, the same projection the settings UI
+// receives, so no credential value can reach a page.
 
 use cairn_common::query::QueryParam;
 use cairn_config::allotment::model_ref;
@@ -88,7 +79,6 @@ const INDEX: &[(&str, &str)] = &[
     ),
 ];
 
-/// Refuse any query key a resource does not read, naming the ones it does.
 fn unsupported(uri: &str, params: &[QueryParam], allowed: &[&str]) -> Option<String> {
     let unknown = params
         .iter()
@@ -124,7 +114,6 @@ fn percent(value: f64) -> String {
     format!("{}%", (value * 10.0).round() / 10.0)
 }
 
-/// Per-token USD prices, as providers report them, rendered per million.
 fn per_million(price: &str) -> String {
     match price.parse::<f64>() {
         Ok(value) => format!("${}/M", (value * 1_000_000.0 * 1000.0).round() / 1000.0),
@@ -144,9 +133,8 @@ fn charge(charge: Charge) -> &'static str {
     }
 }
 
-/// Input and output tokens first, as `in $X/M, out $Y/M`, then every other
-/// price the provider set, each in its own unit. A price of zero on any other
-/// meter is left out: providers report it for every charge they don't make.
+// WHY: A price of zero on any meter but input and output is left out: providers report it for every
+// charge they don't make.
 fn pricing(pricing: &ModelPricing) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(prompt) = pricing.usd_per(Charge::Input, None, BillingUnit::Tokens) {
@@ -176,7 +164,6 @@ fn pricing(pricing: &ModelPricing) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// `text+image → text`, or `None` when the provider said nothing.
 fn modalities(modalities: &Modalities) -> Option<String> {
     if modalities.input.is_empty() && modalities.output.is_empty() {
         return None;
@@ -198,19 +185,9 @@ fn modalities(modalities: &Modalities) -> Option<String> {
     ))
 }
 
-/// The verbs grouped by the wire each rides, `complete, session
-/// (openai-chat)`, or `None` for serving nothing. A verb with capabilities
-/// says them inside its own group: `speak (openai-speech: segmented ·
-/// pcm_24000|mp3|opus · speed 25–400%)`, `image (openrouter-images: ≤4 ·
-/// refs ≤16 · no mask)`, or `embed (openai-embeddings: 2560 · native width
-/// only · query prefix · ≤32 texts)`. A decide offer that takes optional
-/// System One inputs names them: `decide (systemone: segments, images,
-/// adapters)`.
 fn served(serves: &[ServedVerb]) -> Option<String> {
     enum Group<'a> {
-        /// Capability-free verbs sharing a wire.
         Verbs(Wire, Vec<&'static str>),
-        /// One verb that says what it can do.
         Capable(&'a ServedVerb),
     }
     let mut groups: Vec<Group> = Vec::new();
@@ -262,8 +239,6 @@ fn served(serves: &[ServedVerb]) -> Option<String> {
     })
 }
 
-/// What a model or offer line appends after its context and price: its
-/// modalities when known, and what it serves.
 fn capability(modalities_known: Option<&Modalities>, serves: &[ServedVerb]) -> String {
     let mut out = String::new();
     if let Some(text) = modalities_known.and_then(modalities) {
@@ -348,27 +323,16 @@ fn heading(descriptor: &ProviderDescriptor) -> String {
     format!("{} (`{}`)", descriptor.display_name, descriptor.key)
 }
 
-/// The pair a caller passes to run `model` on `provider`: `provider/model`,
-/// split at the first `/`. It is the allotment entry a task's or call's
-/// `models` parses and the provider-qualified native id a thread's `model`
-/// resolves, so a catalog line found by grep can be copied into either door
-/// without reading its section heading.
 fn runnable(provider: &str, model: &str) -> String {
     model_ref(&ModelSelection::new(provider, Model::new(model)))
 }
 
-/// What a grep of the `cairn://models` index that matched nothing says: the
-/// index names the facet's resources, not models, so a reader hunting a model
-/// is sent to the catalog with the same pattern.
 pub(crate) fn index_grep_miss(pattern: &str) -> String {
     format!(
         "cairn://models indexes the facet's resources, not models. Models and the provider/model pair that runs each are listed at cairn://models/catalog?grep={pattern}"
     )
 }
 
-/// One listed model. Its `serves` is the listing's resolved answer; its maker
-/// and effort scale are what `provider` (the catalog's record of the same
-/// provider) answers, which is what selection reads.
 fn model_line(
     key: &str,
     model: &DiscoveredModel,
@@ -415,20 +379,12 @@ fn model_line(
     line
 }
 
-/// What a provider that holds no account stands on, when it is one: Cairn's
-/// gateway runs on this device's Cairn token and is listed only while one
-/// exists.
 fn accountless(provider: &ProviderDescriptor) -> Option<&'static str> {
     (provider.key == CAIRN_GATEWAY_KEY).then_some("this device's Cairn token")
 }
 
-/// Whether `account` (serialized [`AccountInfo`]) belongs on `provider`'s
-/// tab: a custom provider owns exactly its own account, Cairn's gateway owns
-/// none (its descriptor shares the custom credential provider, but no custom
-/// endpoint's key is ever its credential), and every other provider owns the
-/// accounts of its credential provider.
-///
-/// [`AccountInfo`]: cairn_models::accounts::AccountInfo
+// WHY: Cairn's gateway owns no account: its descriptor shares the custom credential provider, but
+// no custom endpoint's key is ever its credential.
 fn account_serves(account: &Value, provider: &ProviderDescriptor) -> bool {
     if accountless(provider).is_some() {
         return false;
@@ -441,7 +397,6 @@ fn account_serves(account: &Value, provider: &ProviderDescriptor) -> bool {
     }
 }
 
-/// Refuse a `provider` filter naming none of `known`, listing them.
 fn unknown_provider<'a>(
     only: Option<&str>,
     known: impl Iterator<Item = &'a str>,
@@ -469,7 +424,6 @@ pub(super) fn sorted_accounts(
     Ok(accounts)
 }
 
-/// `cairn://models/ladder`: the view the Models page reads, as text.
 pub fn render_ladder(
     params: &[QueryParam],
     view: impl FnOnce()
@@ -590,9 +544,6 @@ pub fn render_ladder(
     Ok(out)
 }
 
-/// `cairn://models/selection`: what an allotment would run on now.
-/// `preview` is handed the allotment as written (`None` for what a node
-/// naming none runs on) and the verb.
 pub fn render_selection(
     params: &[QueryParam],
     preview: impl FnOnce(
@@ -712,8 +663,6 @@ pub(crate) fn render_index() -> String {
     out
 }
 
-/// The decide door: what it takes, and every offer that could answer through
-/// it now.
 pub(crate) fn render_decide(
     facet: &dyn Models,
     workspace_default: &cairn_core::internal::orchestrator::model_defaults::SettingStanding,
@@ -741,8 +690,6 @@ pub(crate) fn render_decide(
             );
         }
     }
-    // The invocation instructions above stand without the catalog, so a
-    // catalog failure is one section of this page, not the whole read.
     let catalog = match facet.catalog(&ModelScope::workspace()) {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -768,8 +715,6 @@ pub(crate) fn render_decide(
     Ok(out)
 }
 
-/// One decide offer as the decide door lists it: how it is measured, which
-/// its offer declares, and the wire it is carried over.
 fn decide_offer_line(name: &str, offer: &cairn_models::interface::SelectedOffer) -> String {
     let measured = offer
         .measured_by()
@@ -780,14 +725,10 @@ fn decide_offer_line(name: &str, offer: &cairn_models::interface::SelectedOffer)
     )
 }
 
-/// The embed door: what it takes, and every offer that could embed through it
-/// now, with what each declares.
 pub(crate) fn render_embed(facet: &dyn Models) -> Result<String, String> {
     let mut out = String::from(
         "# Embed\n\nInvoke with `run`, not `write`: `run({commands:[{target:\"cairn://models/embed\", payload:{args_json:{model, input, purpose?, width?, save?, requirements?}}}]})`. It embeds each text, in input order, with the exact model and width that produce the vectors. `purpose` is `document` (the default) or `query`; `width` asks for exactly that many dimensions, and is refused when the offer cannot return it. `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the texts and refuses anything else before it is sent; the reply's `zeroDataRetention` says how it was kept. The reply's `cost` is the provider's figure, or the catalog's list price for the tokens reported (`costSource` says which). The model is never chosen for you.\n\nThe reply is saved into your node's `$TMPDIR`, and the result is one line (`N × D · model · provider · cost · latency`) and the two files: `embeddings/<stamp>-<id>.json` holds the whole reply (model, dims, provider, usage, cost, and the input texts beside their vectors), and the `.npy` beside it holds the vectors as float32, shape `[N, dims]`. Your next `run` finds them on whatever machine it lands. Load them in Python with `np.load(os.environ[\"TMPDIR\"] + \"/embeddings/<name>.npy\")`, or in Bun with `(await Bun.file(process.env.TMPDIR + \"/embeddings/<name>.json\").json()).vectors`. A script also gets every vector in the item's `data`, with the paths as `saved`. Pass `save: false` when embedding a corpus in many calls, so the copies do not fill the scratch; an unsaved result is the whole reply.\n\n",
     );
-    // The invocation instructions above stand without the catalog, so a
-    // catalog failure is one section of this page, not the whole read.
     let catalog = match facet.catalog(&ModelScope::workspace()) {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -817,8 +758,6 @@ pub(crate) fn render_embed(facet: &dyn Models) -> Result<String, String> {
     Ok(out)
 }
 
-/// The image or speak door: what it takes, the workspace default that stands
-/// in for an omitted model, and the offers that serve the verb now.
 pub(crate) fn render_media(
     facet: &dyn Models,
     verb: VerbKind,
@@ -863,8 +802,6 @@ pub(crate) fn render_media(
             );
         }
     }
-    // The invocation instructions above stand without the catalog, so a
-    // catalog failure is one section of this page, not the whole read.
     let catalog = match facet.catalog(&ModelScope::workspace()) {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -904,19 +841,12 @@ pub(crate) fn render_media(
     Ok(out)
 }
 
-/// How many of a provider's completion models the complete page names before
-/// pointing at the catalog.
 const COMPLETE_MODELS_NAMED: usize = 5;
 
-/// The complete door: what it takes, and which providers serve completions
-/// now. A routing provider offers hundreds of models, so each provider is a
-/// line with its count and a few names, and the catalog holds the rest.
 pub(crate) fn render_complete(facet: &dyn Models) -> Result<String, String> {
     let mut out = String::from(
         "# Complete\n\nInvoke with `run`, not `write`: `run({commands:[{target:\"cairn://models/complete\", payload:{args_json:{model, prompt | messages, system?, options?, output?, requirements?}}}]})`. `requirements: {zeroDataRetention: true}` admits only a deployment that keeps none of the conversation and refuses anything else before it is sent; the reply's `zeroDataRetention` says how it was kept. One tool-free completion, sent and journaled exactly as a named response's is, without writing a definition first. `output` is a JSON Schema the answer must meet; the parsed answer comes back as `structured`. The model is never chosen for you.\n\nThe reply contains `text`, nullable `reasoning`, the selected `model` and `provider`, `usage`, optional `cost` (USD) with `costSource` (`provider`, or `catalog` when it is the list price for the tokens reported), `latencyMs`, and `history` (the response-history URI). `structured` is present only when an output schema was supplied and satisfied. `usage` contains `inputTokens`, `outputTokens`, `cachedInputTokens`, and `reasoningTokens`: each is null when unreported, preserves an explicit zero, and otherwise carries the provider-reported count. Reasoning tokens are a detail of output tokens, not an additional total. `reasoning` contains only visible plain reasoning or summaries, concatenated in provider order up to 16 KiB of UTF-8 in total; absent, empty, or over-limit reasoning is null, never truncated. Opaque signatures, redacted thinking, and encrypted continuation state are excluded. Chat accepts `reasoning` and `reasoning_content`; visible structured details take precedence, otherwise plain text is used. Messages exposes visible thinking, and Responses exposes summary text. Claude and Codex one-shot CLI replies currently return null reasoning. After a schema retry, reply text, reasoning, and usage describe the accepted attempt.\n\n",
     );
-    // The invocation instructions above stand without the catalog, so a
-    // catalog failure is one section of this page, not the whole read.
     let catalog = match facet.catalog(&ModelScope::workspace()) {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -1007,8 +937,6 @@ pub fn render_catalog(facet: &dyn Models, params: &[QueryParam]) -> Result<Strin
     let only = find_query_value(params, "provider");
     let scope = ModelScope::workspace();
     match find_query_value(params, "view") {
-        // The providers view is the catalog listing, the same answer the app's
-        // settings pages read.
         None | Some("providers") => {
             let mut listing = match facet.catalog_listing(&scope, serving) {
                 Ok(listing) => listing,
@@ -1048,7 +976,6 @@ pub fn render_catalog(facet: &dyn Models, params: &[QueryParam]) -> Result<Strin
                 include_uninstalled,
             ))
         }
-        // The catalog-id view is the projection offer selection walks.
         Some("models") => {
             let catalog = match facet.catalog(&scope) {
                 Ok(catalog) => catalog,
@@ -1297,12 +1224,8 @@ fn credential_kind(account: &Value) -> String {
     parts.join(", ")
 }
 
-/// One usage window, labelled by whether it still speaks for the account.
-///
-/// Liveness is the canonical rule (`ProviderUsageWindow::is_live_at`): a
-/// window whose reset has passed has rolled over since it was measured, so its
-/// number is history, not remaining capacity. Showing it as "N% left" would
-/// report an account that emptied before its reset as still empty after it.
+// WHY: A window whose reset has passed has rolled over since it was measured, so showing its number
+// as left would report an account that emptied before its reset as still empty after it.
 fn window_line(window: &Value, captured_at: Option<i64>, now: i64) -> String {
     let label = window["label"].as_str().unwrap_or("window");
     let remaining = percent(window["remainingPercent"].as_f64().unwrap_or_default());
@@ -1328,9 +1251,6 @@ fn window_line(window: &Value, captured_at: Option<i64>, now: i64) -> String {
     line
 }
 
-/// ` · plan Max 20x $200/mo`, ` · plan Pro, no price (set_plan: pro_200 |
-/// pro_500)`, or the provider's raw plan for an account that is not priced
-/// by plan.
 fn plan_text(account: &Value) -> String {
     let subscription = &account["subscription"];
     let Some(label) = subscription["label"].as_str() else {
@@ -1355,8 +1275,6 @@ fn plan_text(account: &Value) -> String {
     text
 }
 
-/// `1 usage reset, soonest expires …`: what an account holds to spend with
-/// `use_reset`.
 fn resets_text(resets: &ProviderPoolAccountResets) -> String {
     let mut text = format!(
         "{} usage reset{}",
@@ -1369,8 +1287,6 @@ fn resets_text(resets: &ProviderPoolAccountResets) -> String {
     text
 }
 
-/// Each account's usage-reset credits. Only the live usage snapshot holds
-/// them, so they are read from the pools rather than the stored account.
 fn account_resets(
     facet: &dyn Models,
     scope: &ModelScope,
@@ -1393,8 +1309,6 @@ fn account_block(
 ) {
     let label = account["label"].as_str().unwrap_or_default();
     let id = account["id"].as_str().unwrap_or_default();
-    // Agents read this, so the account's email (and a label that is one)
-    // stays out of it; Settings shows the operator who it is.
     let name = agent_account_name(id, label);
     if name == id {
         let _ = write!(out, "- `{id}` — {}", credential_kind(account));
@@ -1426,7 +1340,6 @@ fn account_block(
         if let Some(captured) = captured {
             let _ = writeln!(out, "  - measured {}", when(captured));
         }
-        // A hold is in force until an operator acts, so it carries the act.
         if let Ok(hold) =
             serde_json::from_value::<cairn_core::credentials::AccountHold>(health["held"].clone())
         {
@@ -1436,8 +1349,6 @@ fn account_block(
                 hold.describe(&when(hold.since), name)
             );
         }
-        // Only a block still in force is one; a past block is history, as the
-        // settings credential status also reads it.
         match health["blockedUntil"].as_i64() {
             Some(until) if until > now => {
                 let _ = writeln!(out, "  - blocked until {}", when(until));
@@ -1467,15 +1378,10 @@ fn account_block(
     }
 }
 
-/// The sign-in deadline a serialized [`AccountInfo`] carries.
-///
-/// [`AccountInfo`]: cairn_models::accounts::AccountInfo
 fn sign_in_expiry(account: &Value) -> Option<cairn_core::credentials::SignInExpiry> {
     serde_json::from_value(account["signInExpiry"].clone()).ok()
 }
 
-/// Where an account's sign-in stands against its deadline, naming the act
-/// that keeps it in rotation once one is due.
 fn sign_in_line(account: &Value, now: i64) -> Option<String> {
     use cairn_core::credentials::{SignInExpirySource, SignInStage};
     let expiry = sign_in_expiry(account)?;
@@ -1497,8 +1403,6 @@ fn sign_in_line(account: &Value, now: i64) -> Option<String> {
     })
 }
 
-/// The headline over every account: who needs reconnecting soonest. A lapsed
-/// or refused account outranks any deadline still ahead.
 fn reconnect_headline(accounts: &[Value], now: i64) -> Option<String> {
     let name = |account: &Value| {
         agent_account_name(
@@ -1617,8 +1521,6 @@ pub(crate) fn render_accounts(
     Ok(out)
 }
 
-/// Who started a sign-in, as a reader may see it. Never the appearance
-/// evidence behind it.
 fn initiator_line(initiator: Option<&PrincipalRef>) -> String {
     match initiator {
         Some(PrincipalRef::Agent { node, .. }) => node.clone(),
@@ -1638,7 +1540,7 @@ fn history_line(event: &CredentialEvent) -> String {
             initiator_line(event.initiator.as_ref())
         ),
         CredentialEventKind::Completed => {
-            // Never the login's email: agents read this.
+            // WHY: Never the login's email: agents read this.
             let mut line = format!("{at} — completed");
             if let Some(plan) = &event.plan {
                 let _ = write!(line, " ({plan})");
@@ -1656,7 +1558,6 @@ fn history_line(event: &CredentialEvent) -> String {
     }
 }
 
-/// What an account's page shows about sign-in beyond the account itself.
 #[derive(Debug)]
 pub(crate) struct AccountSignIns {
     pub pending: Vec<PendingSignIn>,
@@ -1800,8 +1701,6 @@ fn pool_block(pool: &ProviderPoolSnapshot, label: &str, out: &mut String) {
         out.push('\n');
     }
     for account in &pool.accounts {
-        // The pool's label is the account's email where it has one, which
-        // the operator's usage views show; agents read the account's id.
         let name = agent_account_name(&account.account_id, &account.label);
         let state = match account.state {
             ProviderPoolAccountState::Measured => "measured".to_string(),
@@ -1855,7 +1754,6 @@ fn pool_block(pool: &ProviderPoolSnapshot, label: &str, out: &mut String) {
     }
 }
 
-/// `1234567` as `1,234,567`.
 fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::new();
@@ -1874,8 +1772,6 @@ fn instant(millis: i64) -> String {
         .unwrap_or_else(|| millis.to_string())
 }
 
-/// `cairn://models/embeddings`: the embedding model and how far the stored
-/// vectors are in it.
 pub(crate) fn render_embeddings(
     status: &cairn_core::internal::embeddings::status::EmbeddingStatus,
     params: &[QueryParam],
@@ -1980,7 +1876,6 @@ pub(crate) fn render_embeddings(
     Ok(out)
 }
 
-/// Where learning the active model's vibe axes stands, as one line.
 fn vibe_progress(progress: &cairn_core::internal::embeddings::VibeAxesProgress) -> String {
     use cairn_core::internal::embeddings::VibeAxesProgress;
     match progress {
@@ -2007,8 +1902,6 @@ fn vibe_progress(progress: &cairn_core::internal::embeddings::VibeAxesProgress) 
     }
 }
 
-/// The served API's clients, or one client with its grants and recent
-/// requests. A key hash is never rendered.
 pub(crate) async fn render_clients(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     one: Option<&str>,
@@ -2083,7 +1976,6 @@ pub(crate) async fn render_clients(
     Ok(out)
 }
 
-/// The served API's requests: per-client totals, then the rows newest first.
 fn render_requests(
     query: &cairn_models::interface::RequestsQuery,
     rows: &[cairn_models::interface::RequestRecord],
@@ -2158,7 +2050,6 @@ fn render_requests(
     out
 }
 
-/// What `cairn://models/usage?history=<account>` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UsageHistoryQuery {
     pub account: String,
@@ -2168,18 +2059,13 @@ pub(crate) struct UsageHistoryQuery {
 }
 
 impl UsageHistoryQuery {
-    /// The earliest `captured_at` the query reads, given the current time.
     pub fn since(&self, now: i64) -> Option<i64> {
         self.hours.map(|hours| now - i64::from(hours) * 3600)
     }
 }
 
-/// Rows a model-facing read shows per window in the markdown history; JSON,
-/// and a read from code, return them all.
 const USAGE_HISTORY_ROWS_SHOWN: usize = 500;
 
-/// Parse a usage-history read, or `None` when the read is not one (no
-/// `history` key), so the caller renders the card instead.
 pub(crate) fn usage_history_query(
     params: &[QueryParam],
 ) -> Option<Result<UsageHistoryQuery, String>> {
@@ -2221,7 +2107,6 @@ pub(crate) fn usage_history_query(
     }))
 }
 
-/// An account's recorded usage-window readings, grouped by window.
 pub(crate) fn render_usage_history(
     query: &UsageHistoryQuery,
     rows: &[cairn_db::storage::usage_readings::UsageWindowReadingRow],
@@ -2436,8 +2321,6 @@ pub(crate) fn render_sessions(facet: &dyn Models) -> String {
     out
 }
 
-/// A session's process: its pid, and its CPU priority beside `runner`'s, so
-/// the lowering its launch applied can be checked without `ps`.
 fn process_facts(
     session: &SessionView,
     runner: Option<cairn_platform::priority::CpuPriority>,
@@ -2547,9 +2430,6 @@ mod tests {
         );
     }
 
-    /// A catalog line a grep finds must carry the pair that runs its model,
-    /// for every kind of provider key, in both views: one the task door
-    /// parses as that selection and the thread door resolves to that offer.
     #[test]
     fn every_catalog_model_line_leads_with_the_pair_both_doors_run() {
         use cairn_config::allotment::{parse_model_ref, AllotmentEntry};
@@ -2780,8 +2660,6 @@ mod tests {
         }
     }
 
-    /// Sign-in labels an account with its login's email, so neither the
-    /// account's own page nor the usage page it feeds may print that label.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_account_labelled_with_its_email_reads_without_it() {
         use cairn_core::credentials::{ApiProvider, ProviderAuth};
@@ -2867,7 +2745,6 @@ mod tests {
             "cairn://models/usage?history=acct-a&window=Opus&format=json",
         )
         .await;
-        // The JSON leads the page; the affordance block follows it.
         let parsed: serde_json::Value = serde_json::Deserializer::from_str(&json)
             .into_iter::<serde_json::Value>()
             .next()

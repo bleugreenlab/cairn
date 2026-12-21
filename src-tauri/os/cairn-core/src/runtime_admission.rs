@@ -1,5 +1,3 @@
-//! Local provider-admission snapshot projection and cache.
-
 pub use cairn_core_base::storage::RuntimeResourceCapacity;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -45,8 +43,6 @@ pub struct ProviderAdmissionSnapshot {
     pub local_runner_id: Option<String>,
 }
 
-/// Equality excludes observation clocks: refreshing an unchanged authority must
-/// not announce another snapshot just because time passed.
 #[derive(Clone)]
 pub struct EncodedProviderAdmissionSnapshot {
     pub snapshot: Arc<ProviderAdmissionSnapshot>,
@@ -163,8 +159,6 @@ pub async fn published_provider_admission(
         .await
 }
 
-/// Rebuild the authority snapshot and hydrate only unresolved immutable owners.
-/// The same path serves cold publication and subsequent cache refreshes.
 async fn rebuild_provider_admission_snapshot(
     dbs: &cairn_core_base::db::DbState,
     now_ms: i64,
@@ -209,8 +203,6 @@ async fn rebuild_provider_admission_snapshot(
         }
         if !owner_resolved {
             if let Some(job_id) = &record.owner.job_id {
-                // Local projections already know this ID. Only a successful
-                // owner query may mark enrichment resolved for later refreshes.
                 record.owner.project_id = None;
                 unresolved.entry(job_id.clone()).or_default().push(index);
             }
@@ -375,8 +367,6 @@ pub(crate) fn provider_admission_cache(
                         .is_some_and(|run_id| process_state.is_warm(run_id));
                     record.state = project_retained_warm_state(record.state, warm);
                 }
-                // Queued private work also depends on measured memory and the
-                // boot-ramp deadline.
                 if snapshot.records.iter().any(|record| {
                     matches!(
                         record.state,

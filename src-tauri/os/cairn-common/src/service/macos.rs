@@ -1,15 +1,3 @@
-//! launchd lifecycle (macOS), in the two registrations the executor may have
-//! ([`Registration`]).
-//!
-//! The LaunchAgent: write the plist under `~/Library/LaunchAgents` and
-//! bootstrap/bootout it in the per-user GUI domain. No elevation — a per-user
-//! agent so it reads that user's `~/.cairn`. The runner is always one, and so
-//! is the executor on an account with a login session.
-//!
-//! The executor's LaunchDaemon, for an account with none, is sequenced in
-//! [`super::launchd_daemon`]; what lives here is [`SystemDaemonHost`], its real
-//! launchd and `plutil`, and the dispatch that picks a registration per call.
-
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,16 +29,13 @@ fn kickstart_command(target: &str, replace_running: bool) -> Command {
     command
 }
 
-/// The per-user GUI domain target, e.g. `gui/501`.
 fn gui_domain() -> String {
     // SAFETY: getuid() is infallible and has no preconditions.
     let uid = unsafe { libc::getuid() };
     format!("gui/{uid}")
 }
 
-/// This account as the password database and `confstr` describe it, never
-/// `$HOME` or `$USER`, which a daemon is started without and a shell may set
-/// to anything.
+// WHY: Never `$HOME` or `$USER`, which a daemon is started without and a shell may set to anything.
 fn this_account() -> Result<DaemonAccount, String> {
     // SAFETY: getuid() is infallible and has no preconditions.
     let uid = unsafe { libc::getuid() };
@@ -115,8 +100,8 @@ fn group_name(gid: libc::gid_t) -> Result<String, String> {
         .into_owned())
 }
 
-/// `confstr(_CS_DARWIN_USER_TEMP_DIR)`, which `getconf DARWIN_USER_TEMP_DIR`
-/// prints for the setup script: the same value, so the two renders agree.
+// WHY: The setup script reads the same value through `getconf DARWIN_USER_TEMP_DIR`, so the two
+// renders agree.
 fn darwin_user_temp_dir() -> Result<String, String> {
     let mut buffer = vec![0 as libc::c_char; libc::PATH_MAX as usize];
     // SAFETY: the buffer is writable for its stated length.
@@ -139,7 +124,6 @@ fn darwin_user_temp_dir() -> Result<String, String> {
         .into_owned())
 }
 
-/// Which registration `spec` is under for this account right now.
 enum Mode<'a> {
     Agent,
     Daemon(DaemonAccount, &'a Path),
@@ -158,7 +142,6 @@ fn mode(spec: &ServiceSpec) -> Mode<'_> {
         }
     };
     let present = daemon_plist_path(&daemon_label(&account.name)).exists();
-    // Asked only when it can decide anything: a daemon wins regardless.
     let gui = !present && super::Launchctl::print(&SystemLaunchctl, &gui_domain()).is_some();
     match launchd_registration(&spec.macos, present, gui) {
         Registration::Agent => Mode::Agent,
@@ -199,8 +182,8 @@ fn install_agent(spec: &ServiceSpec) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
     let domain = gui_domain();
-    // Adoption ordering is load-bearing: stop and remove any pre-rename job
-    // before launchd can start the new identity against the same data dir.
+    // WHY: Stop and remove any pre-rename job before launchd can start the new identity against the
+    // same data dir.
     if let Some(legacy) = spec.legacy.as_ref() {
         let _ = evict_legacy(legacy);
     }
@@ -210,21 +193,16 @@ fn install_agent(spec: &ServiceSpec) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", path.display()))?;
 
     let target = format!("{domain}/{}", spec.label);
-    // Idempotent: replaces any instance already loaded.
     super::replace_launchd_job(&SystemLaunchctl, &domain, &target, &path.to_string_lossy())?;
-    // RunAtLoad should start it, but a non-destructive kickstart makes "running
-    // now" explicit if launchd has not scheduled it yet. Do not use `-k` here:
-    // bootstrap may already have started the new process, and killing that fresh
-    // process immediately puts its replacement behind launchd's crash throttle.
+    // WHY: `RunAtLoad` should start it, but a non-destructive kickstart makes "running now"
+    // explicit. No `-k`: bootstrap may already have started the new process, and killing it puts
+    // its replacement behind launchd's crash throttle.
     let _ = kickstart_command(&target, false).output();
     Ok(())
 }
 
-/// The real `launchctl`, in this user's GUI domain.
 struct SystemLaunchctl;
 
-/// The real launchd and `plutil`, for the executor's LaunchDaemon. Nothing
-/// here writes to the system domain.
 struct SystemDaemonHost;
 
 impl DaemonHost for SystemDaemonHost {
@@ -257,8 +235,8 @@ impl DaemonHost for SystemDaemonHost {
         if out.status.success() {
             return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
         }
-        // 113 is launchd's "Could not find service in domain": an answer, not
-        // a failure to ask.
+        // WHY: 113 is launchd's "Could not find service in domain": an answer, not a failure to
+        // ask.
         if out.status.code() == Some(113) {
             return Ok(None);
         }
@@ -344,20 +322,9 @@ impl super::Launchctl for SystemLaunchctl {
     }
 }
 
-/// File-only self-heal for template drift: when launchd spawned this process
-/// from an installed plist whose contents no longer match what
-/// [`plist_contents`] generates, rewrite the file in place. No
-/// bootout/bootstrap — that would kill this very process — so the refreshed
-/// plist (e.g. a `ProcessType` change) applies at the next launchd respawn
-/// (reboot, crash, or explicit service restart).
-///
-/// Never runs for cargo/dev/manual invocations: those are not launchd children
-/// (parent pid != 1), and must not clobber the installed service's plist with
-/// their own exe path and environment.
-///
-/// The executor's LaunchDaemon is root's, so it is never rewritten: drift is
-/// logged with the root command that renders it again, and the job keeps
-/// running under the plist it has.
+// WHY: File-only: a bootout/bootstrap would kill this very process, so the refreshed plist applies
+// at the next launchd respawn. Only a launchd child (parent pid 1) rewrites, so a dev or manual run
+// never clobbers the installed plist, and root's LaunchDaemon is never rewritten.
 pub fn refresh_if_stale(spec: &ServiceSpec) {
     // SAFETY: getppid() is infallible and has no preconditions.
     if unsafe { libc::getppid() } != 1 {
@@ -381,7 +348,7 @@ pub fn refresh_if_stale(spec: &ServiceSpec) {
         return;
     };
     let Ok(existing) = std::fs::read_to_string(&path) else {
-        return; // not installed (or unreadable) — nothing to refresh
+        return;
     };
     let desired = plist_contents(spec);
     if existing == desired {
@@ -396,9 +363,6 @@ pub fn refresh_if_stale(spec: &ServiceSpec) {
     }
 }
 
-/// The plist's drift, plus a log file launchd would append to that this
-/// account does not own: the root step creates both logs as the account, and
-/// one owned by root (or a symlink) means it did not.
 fn daemon_drift(daemon: &ExecutorDaemon<'_>) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
     let remedy = launchd_daemon::daemon_setup_remedy(
@@ -513,12 +477,6 @@ fn uninstall_agent(spec: &ServiceSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// `launchctl bootout` the job and its pre-rename label. Bootout both stops the
-/// process and removes the job from the GUI domain, so `KeepAlive` has nothing
-/// left to respawn until the next login or bootstrap.
-///
-/// The executor's LaunchDaemon cannot be booted out by its account; it is
-/// stopped as an uninstall stops it, by withdrawing its marker.
 pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
     if let Mode::Daemon(account, config) = mode(spec) {
         return launchd_daemon::withdraw(
@@ -561,13 +519,6 @@ pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
     )
 }
 
-/// Bounce the launchd job in place with `launchctl kickstart -k` — no plist
-/// rewrite, no bootout/bootstrap flap. Falls back to a full [`install`] when the
-/// job is on disk but not bootstrapped in this GUI domain (kickstart then fails
-/// to resolve the service).
-///
-/// The executor's LaunchDaemon restarts through [`install`], which SIGTERMs
-/// the running process and lets PathState start the next.
 pub fn restart(spec: &ServiceSpec) -> Result<(), String> {
     if !matches!(mode(spec), Mode::Agent) {
         return install(spec).map(|_| ());
@@ -586,9 +537,8 @@ pub fn restart(spec: &ServiceSpec) -> Result<(), String> {
     install_agent(spec)
 }
 
-/// For the executor's LaunchDaemon: registered, and installed by `service
-/// install` since the last uninstall. The registration outlives an uninstall,
-/// so its existence alone would read every uninstalled executor as installed.
+// WHY: The LaunchDaemon's registration outlives an uninstall, so its existence alone would read
+// every uninstalled executor as installed.
 pub fn is_installed(spec: &ServiceSpec) -> bool {
     match mode(spec) {
         Mode::Daemon(account, config) => daemon(spec, &account, config).marker().is_file(),
@@ -598,7 +548,6 @@ pub fn is_installed(spec: &ServiceSpec) -> bool {
     }
 }
 
-/// The `launchctl print` target `spec` is answered from.
 fn print_target(spec: &ServiceSpec) -> String {
     match mode(spec) {
         Mode::Daemon(account, config) => daemon(spec, &account, config).target(),
@@ -606,11 +555,9 @@ fn print_target(spec: &ServiceSpec) -> String {
     }
 }
 
-/// For the executor's LaunchDaemon: loaded in `system` and armed by its
-/// installed marker, as the Windows task counts only while its marker stands.
-/// A withdrawn daemon stays loaded, because only root can boot it out, yet
-/// launchd runs nothing for it; reading it as loaded would make a rollback
-/// that withdrew it look like one that failed.
+// WHY: A withdrawn LaunchDaemon stays loaded, because only root can boot it out, yet launchd runs
+// nothing for it; reading it as loaded would make a rollback that withdrew it look like one that
+// failed.
 pub fn is_loaded(spec: &ServiceSpec) -> bool {
     if let Mode::Daemon(account, config) = mode(spec) {
         let daemon = daemon(spec, &account, config);
@@ -648,9 +595,6 @@ pub fn recent_log(spec: &ServiceSpec, lines: usize) -> Option<String> {
     Some(super::tail_lines(&String::from_utf8_lossy(&log), lines))
 }
 
-/// The LaunchAgent registered under `identity`'s label: its plist, read through
-/// `plutil` so every plist encoding parses the same way, and launchd's account
-/// of its process.
 pub fn describe_unit(identity: &LegacyIdentity) -> Result<Option<RegisteredUnit>, String> {
     let Some(label) = identity.label.as_deref() else {
         return Ok(None);
@@ -693,8 +637,6 @@ pub fn describe_unit(identity: &LegacyIdentity) -> Result<Option<RegisteredUnit>
     }))
 }
 
-/// Boot the job out of the GUI domain, which stops its process, and remove its
-/// plist so nothing bootstraps it again at the next login.
 pub fn evict_legacy(identity: &LegacyIdentity) -> Result<(), String> {
     let Some(label) = identity.label.as_deref() else {
         return Ok(());
@@ -703,8 +645,8 @@ pub fn evict_legacy(identity: &LegacyIdentity) -> Result<(), String> {
     let booted_out = crate::spawn::command("launchctl")
         .args(["bootout", &target])
         .output();
-    // Nothing loaded is an error from launchctl and not one here; a job still
-    // loaded afterwards is, whatever bootout said, because it keeps respawning.
+    // WHY: Nothing loaded is an error from launchctl and not one here; a job still loaded
+    // afterwards is, whatever bootout said, because it keeps respawning.
     let still_loaded = crate::spawn::command("launchctl")
         .args(["print", &target])
         .output()

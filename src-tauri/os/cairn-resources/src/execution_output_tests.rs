@@ -126,7 +126,6 @@ fn a_range_is_json_only_bounded_and_never_beside_tail() {
 
 #[test]
 fn a_range_says_whether_more_follows_and_holds_back_a_cut_character() {
-    // Bytes 4..8 of a settled 13-byte capture.
     let mut middle = view(OutputState::Settled, b"two\n");
     middle.start_offset = 4;
     middle.committed_offset = 13;
@@ -139,8 +138,6 @@ fn a_range_says_whether_more_follows_and_holds_back_a_cut_character() {
     );
     assert_eq!(json["truncated"], true);
 
-    // A range cut two bytes into "€" stops before it, even once settled, so
-    // the next range starts on the whole character.
     let mut split = view(OutputState::Settled, &[b'a', 0xE2, 0x82]);
     split.committed_offset = 10;
     let json: serde_json::Value =
@@ -150,13 +147,11 @@ fn a_range_says_whether_more_follows_and_holds_back_a_cut_character() {
         (Some("a"), Some(1))
     );
 
-    // The last range of a settled capture is not truncated.
     let end = view(OutputState::Settled, b"done\n");
     let json: serde_json::Value =
         serde_json::from_str(&render_json(URI, &end, JsonText::Range)).unwrap();
     assert_eq!(json["truncated"], false);
 
-    // An evicted capture carries no range text either.
     let evicted = view(OutputState::Evicted { at_secs: None }, b"");
     let json: serde_json::Value =
         serde_json::from_str(&render_json(URI, &evicted, JsonText::Range)).unwrap();
@@ -165,8 +160,6 @@ fn a_range_says_whether_more_follows_and_holds_back_a_cut_character() {
 
 #[test]
 fn decoding_starts_on_a_whole_character_and_a_live_capture_holds_back_a_split_one() {
-    // "é" is C3 A9 and "€" is E2 82 AC; the slice opens on é's second byte and
-    // ends two bytes into €.
     let bytes = [0xA9, b'a', b'\n', 0xE2, 0x82];
     let live = decode(&bytes, 100, true);
     assert_eq!(
@@ -178,13 +171,10 @@ fn decoding_starts_on_a_whole_character_and_a_live_capture_holds_back_a_split_on
         }
     );
 
-    // A settled capture never finishes that character, so it decodes as U+FFFD
-    // and the end offset covers every byte.
     let settled = decode(&bytes, 100, false);
     assert_eq!(settled.text, "a\n\u{FFFD}");
     assert_eq!((settled.start, settled.end), (101, 105));
 
-    // A complete four-byte character at the end is not held back.
     let whole = decode("x🦀".as_bytes(), 0, true);
     assert_eq!((whole.text.as_str(), whole.end), ("x🦀", 5));
 }
@@ -192,21 +182,15 @@ fn decoding_starts_on_a_whole_character_and_a_live_capture_holds_back_a_split_on
 #[test]
 fn the_tail_opens_on_a_whole_line_within_both_caps() {
     let bytes = b"one\ntwo\nthree\nfour\n";
-    // A byte cut mid-line advances to the next line.
     let (kept, start, cut) = tail_window(bytes, 10, 8, 100);
     assert_eq!((kept, start, cut), (&b"four\n"[..], 24, true));
-    // The line cap keeps the last N lines; the final newline opens none.
     let (kept, start, cut) = tail_window(bytes, 0, 1024, 2);
     assert_eq!((kept, start, cut), (&b"three\nfour\n"[..], 8, true));
-    // An unterminated last line counts as a line.
     let (kept, _, _) = tail_window(b"a\nb\nc", 0, 1024, 2);
     assert_eq!(kept, b"b\nc");
-    // Under both caps nothing is cut.
     assert_eq!(tail_window(bytes, 0, 1024, 100), (&bytes[..], 0, false));
-    // One line longer than the byte cap keeps its end rather than nothing.
     let (kept, start, cut) = tail_window(b"abcdefghij", 0, 4, 100);
     assert_eq!((kept, start, cut), (&b"ghij"[..], 6, true));
-    // A cut that lands just after a newline is already on a whole line.
     let (kept, _, _) = tail_window(b"ab\ncd\n", 0, 3, 100);
     assert_eq!(kept, b"cd\n");
 }
@@ -240,8 +224,6 @@ fn json_is_one_flat_object_whose_tail_appears_only_when_asked() {
         "compacted bytes precede the text"
     );
 
-    // An empty pending capture still carries a tail: there is nothing yet,
-    // and that is a fact about the process, not a failed read.
     let pending: serde_json::Value = serde_json::from_str(&render_json(
         URI,
         &view(OutputState::Pending, b""),
@@ -277,7 +259,6 @@ fn evicted_and_unmounted_captures_report_their_state_and_no_text() {
         "evicted output has no text, not an empty one"
     );
 
-    // A file found missing without a recorded eviction names no time.
     let gap = view(OutputState::Evicted { at_secs: None }, b"");
     let json: serde_json::Value =
         serde_json::from_str(&render_json(URI, &gap, JsonText::None)).unwrap();
@@ -313,7 +294,6 @@ fn the_text_body_is_captured_output_alone_and_state_rides_in_notes() {
         ]
     );
 
-    // Each state with no lines still says which state it is.
     let states = [
         (OutputState::Pending, "Output: pending"),
         (OutputState::Live, "Output: live"),
@@ -349,8 +329,6 @@ fn compacted_text_says_where_it_begins() {
     );
 }
 
-/// Through the dispatcher and the real store: a capture of item 0 of batch 7
-/// on node `builder`, issue 1, of project `prj`, whose live run is `run-1`.
 mod through_the_store {
     use super::super::{patch_pins, patch_pins_as_operator};
     use crate::read::produce_cairn_resource;
@@ -439,8 +417,6 @@ mod through_the_store {
             produce_cairn_resource(&orch, &desktop(), &format!("{ITEM}?grep=Output")).await;
         assert_eq!(notes_only.total_units, Some(0), "{}", notes_only.content);
 
-        // The view layer windows a line resource; the producer hands it the
-        // whole text and the requested window, notes kept apart.
         let last = produce_cairn_resource(&orch, &desktop(), &format!("{ITEM}?offset=-1")).await;
         assert!(!last.failed, "{}", last.content);
         assert_eq!((last.offset, last.limit), (Some(-1), None));
@@ -472,7 +448,6 @@ mod through_the_store {
         assert_eq!(live["text"], String::from_utf8_lossy(BYTES).as_ref());
         assert_eq!(live["endOffset"], BYTES.len());
 
-        // Settled without its live stream summary: exit 1, capture incomplete.
         let end = store::CaptureEnd {
             exit_code: Some(1),
             exit_reason: None,

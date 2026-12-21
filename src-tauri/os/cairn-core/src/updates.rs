@@ -1,13 +1,3 @@
-//! Desktop updater installs, as the runner sees them.
-//!
-//! The desktop downloads and verifies an update, then asks the runner, with
-//! the desktop operator credential, to install it. On macOS the runner hands
-//! the verified payload to the rebuild actor's install mode, which stops the
-//! runner and the desktop, swaps the bundle, and verifies the new runner and
-//! the desktop's adoption of it exactly as a rebuild does (`docs/updater.md`).
-//! This module holds the parts every platform reads: the request, its
-//! validation, the install's outcome, and the migrations this install applied.
-
 use cairn_db::storage::rebuilds as ledger;
 pub use cairn_db::storage::rebuilds::MigrationRef;
 use serde::{Deserialize, Serialize};
@@ -15,18 +5,13 @@ use std::path::PathBuf;
 
 use crate::orchestrator::Orchestrator;
 
-/// The desktop's request to install an update the operator consented to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateInstall {
-    /// The verified payload, written by the desktop into
-    /// `<home>/rebuilds/incoming/`.
     pub payload: PathBuf,
     pub version: String,
     pub channel: String,
-    /// The migrations the manifest listed; `None` when it listed none.
     pub migrations: Option<Vec<MigrationRef>>,
-    /// The pending migrations the prompt named.
     #[serde(default)]
     pub shown_pending: Vec<MigrationRef>,
 }
@@ -38,7 +23,6 @@ fn numeric(part: &str) -> bool {
         && (part == "0" || !part.starts_with('0'))
 }
 
-/// `X.Y.Z` or `X.Y.Z-dev.N`, the only versions a desktop release carries.
 pub fn is_desktop_version(version: &str) -> bool {
     let (core, pre) = match version.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
@@ -58,9 +42,6 @@ fn identifier(value: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Refuse a request whose fields could not have come from a verified manifest
-/// and the prompt that showed it. The payload's own checks belong to the
-/// consumer, which owns the directory it must sit in.
 pub fn validate_update_install(request: &UpdateInstall) -> Result<(), String> {
     if !is_desktop_version(&request.version) {
         return Err(format!(
@@ -103,8 +84,6 @@ pub fn validate_update_install(request: &UpdateInstall) -> Result<(), String> {
     Ok(())
 }
 
-/// Hand a consented update to the rebuild actor's install mode. Returns the
-/// install's ledger id (`cairn://rebuilds/<id>`).
 pub async fn launch_update(orch: &Orchestrator, request: UpdateInstall) -> Result<String, String> {
     validate_update_install(&request)?;
     #[cfg(target_os = "macos")]
@@ -120,7 +99,6 @@ pub async fn launch_update(orch: &Orchestrator, request: UpdateInstall) -> Resul
     }
 }
 
-/// The newest updater install, as the desktop shows it after relaunching.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LastUpdateInstall {
@@ -128,12 +106,10 @@ pub struct LastUpdateInstall {
     pub version: String,
     pub from_version: String,
     pub channel: String,
-    /// `acting` until the actor is gone, then the journal's outcome.
     pub status: String,
     pub outcome: Option<String>,
     pub summary: Option<String>,
     pub last_phase: Option<String>,
-    /// The actor's journal, which names every phase it ran.
     pub journal: PathBuf,
     pub recorded_at: i64,
     pub settled_at: Option<i64>,
@@ -169,7 +145,6 @@ pub async fn last_update_install(orch: &Orchestrator) -> Result<Option<LastUpdat
     }))
 }
 
-/// Every migration this install's database has applied.
 pub async fn applied_migrations(orch: &Orchestrator) -> Result<Vec<MigrationRef>, String> {
     ledger::applied_migrations(&orch.db.local)
         .await

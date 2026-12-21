@@ -1,31 +1,11 @@
-//! The runner's own copy of the Cairn JavaScript packages, and how it reaches
-//! the machine that runs a batch.
-//!
-//! [`cairn_common::runtime`] owns WHERE these packages install and why placement
-//! rather than a resolver hook is the mechanism. This module owns WHAT is
-//! installed: the version-matched `@cairn/sdk` that ships with this build, read
-//! from the runtime the app provisions into `<CAIRN_HOME>/runtime` (or, in a
-//! development build, straight from the checkout it was compiled from).
-//!
-//! One source serves every surface that runs Cairn-owned JavaScript -- workflows,
-//! inline TypeScript and JavaScript, and the TypeScript REPL -- so those surfaces
-//! cannot drift onto different copies of the SDK.
-
 use std::path::{Path, PathBuf};
 
 use cairn_common::wire_vocabulary::ResidentRuntimeAsset;
 
-/// The npm scope every Cairn-owned package lives under.
 pub const SCOPE: &str = "@cairn";
 
-/// Locate one Cairn-owned runtime package on this machine.
-///
-/// A release build reads the tree the app provisioned into `<CAIRN_HOME>/runtime`
-/// (see `workspace::bundle::provision_workflow_runtime`). A development build
-/// reads the checkout it was compiled from first, because that is the only copy
-/// guaranteed to match it: a runtime provisioned under `CAIRN_HOME` by some
-/// earlier app launch is whatever that launch staged, and a debug binary or test
-/// that shipped it would exercise an SDK nobody is reviewing.
+// WHY: a development build prefers its own checkout: a runtime provisioned under CAIRN_HOME is
+// whatever an earlier launch staged, not the SDK this build is reviewed with.
 pub fn runtime_package(name: &str) -> Result<PathBuf, String> {
     #[cfg(debug_assertions)]
     if let Some(checkout) = checkout_runtime_package(name) {
@@ -39,8 +19,6 @@ pub fn runtime_package(name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// The package in the checkout this binary runs from, found at run time rather
-/// than baked in: see [`cairn_common::paths::development_checkout_ancestor`].
 #[cfg(debug_assertions)]
 fn checkout_runtime_package(name: &str) -> Option<PathBuf> {
     let package = |repo: &Path| repo.join("packages").join(name);
@@ -58,18 +36,9 @@ fn installed_runtime_package(home: &Path, name: &str) -> Option<PathBuf> {
         .then_some(installed)
 }
 
-/// The files a rendered page read hands bun, built by `scripts/build-page-render.ts`.
 pub const PAGE_RENDER_HOST: &str = "host.js";
 pub const PAGE_RENDER_KIT: &str = "page-kit.text.js";
 
-/// The directory holding the page render bundle (the text page kit and the
-/// headless host).
-///
-/// A release build reads the copy the app provisioned into
-/// `<CAIRN_HOME>/runtime/page-render`. A development build reads its own
-/// checkout's `src-tauri/runtime/page-render`, rebuilding it first when its
-/// inputs changed since it was stamped, so a kit edit shows in the next
-/// rendered read and a test renders with the kit it is reviewing.
 pub fn page_render_bundle() -> Result<PathBuf, String> {
     #[cfg(debug_assertions)]
     if let Some(repo) = cairn_common::paths::development_checkout_ancestor(|repo| {
@@ -93,7 +62,6 @@ fn page_render_bundle_complete(dir: &Path) -> bool {
         .all(|file| dir.join(file).is_file())
 }
 
-/// Build the checkout's bundle if it is stale, one build at a time per process.
 #[cfg(debug_assertions)]
 fn checkout_page_render_bundle(repo: &Path) -> Result<PathBuf, String> {
     static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -125,9 +93,8 @@ fn checkout_page_render_bundle(repo: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// Which files of a Cairn-owned runtime package run, shared with release
-/// staging (`scripts/stage-workflow-runtime.ts`) so a development build ships
-/// exactly the files a release does.
+// WHY: `scripts/stage-workflow-runtime.ts` applies this same rule file, so a development build
+// ships exactly the files a release does.
 const RUNTIME_FILES: &str = include_str!("../../../../packages/runtime-files.json");
 
 struct RuntimeFileRule {
@@ -155,8 +122,8 @@ fn parse_runtime_file_rule(text: &str) -> Result<RuntimeFileRule, String> {
         exclude: Vec<String>,
     }
     let raw: Raw = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    // `*` stays inside one path segment, as it does for `Bun.Glob` in the
-    // staging script; the cross-check test holds the two engines to one set.
+    // WHY: `*` stays inside one path segment to match `Bun.Glob` in the staging script;
+    // the cross-check test holds the two engines to one set.
     let set = |patterns: &[String]| {
         let mut builder = globset::GlobSetBuilder::new();
         for pattern in patterns {
@@ -174,10 +141,6 @@ fn parse_runtime_file_rule(text: &str) -> Result<RuntimeFileRule, String> {
     })
 }
 
-/// Read every file of `source` into runtime assets addressed under
-/// `destination`. For a package someone else authored (a workflow's own
-/// package), shipped as written; a Cairn-owned runtime package goes through
-/// [`collect_runtime_package`] instead.
 pub fn collect_package_assets(
     source: &Path,
     destination: &Path,
@@ -186,13 +149,6 @@ pub fn collect_package_assets(
     collect_selected(source, destination, "", &|_| true, out)
 }
 
-/// Resolve the Cairn-owned runtime package `name` (see [`runtime_package`]) and
-/// read the files `packages/runtime-files.json` selects into runtime assets
-/// addressed under `destination`.
-///
-/// The rule applies whichever tree resolved: a development checkout carries
-/// tests, READMEs and tsconfig that must not travel, and a provisioned release
-/// runtime is already the rule's output, so it selects every file there.
 pub fn collect_runtime_package(
     name: &str,
     destination: &Path,
@@ -238,8 +194,6 @@ fn collect_selected(
     Ok(())
 }
 
-/// The SDK as runtime assets addressed relative to a `node_modules` root, ready
-/// to travel to whichever machine runs the batch.
 pub fn sdk_packages() -> Result<Vec<ResidentRuntimeAsset>, String> {
     let mut assets = Vec::new();
     collect_runtime_package("sdk", Path::new(SCOPE).join("sdk").as_path(), &mut assets)?;
@@ -247,12 +201,8 @@ pub fn sdk_packages() -> Result<Vec<ResidentRuntimeAsset>, String> {
     Ok(assets)
 }
 
-/// Install the SDK for a checkout this host runs against itself.
-///
-/// `Ok(None)` means the checkout has no Cairn-owned ancestor (a live checkout in
-/// the user's own repository), which is a statement about the destination rather
-/// than a failure to install: Cairn does not write packages into a repository it
-/// does not own.
+// WHY: `Ok(None)` is a checkout with no Cairn-owned ancestor (a live checkout in the user's own
+// repository): Cairn does not write packages into a repository it does not own.
 pub fn install_sdk_for_checkout(checkout: &Path) -> Result<Option<PathBuf>, String> {
     let Some(parent) = cairn_common::runtime::shared_runtime_parent(checkout) else {
         return Ok(None);
@@ -266,8 +216,6 @@ pub fn install_sdk_for_checkout(checkout: &Path) -> Result<Option<PathBuf>, Stri
 mod tests {
     use super::*;
 
-    /// A release build has no source checkout to fall back to, so the provisioned
-    /// runtime under CAIRN_HOME has to be found on its own.
     #[test]
     fn installed_runtime_resolves_without_a_source_checkout() {
         let temp = tempfile::tempdir().unwrap();
@@ -281,10 +229,6 @@ mod tests {
         );
     }
 
-    /// A development build ships the SDK from its own checkout, whatever a
-    /// previous app launch provisioned under `CAIRN_HOME`. The expected path is
-    /// spelled relative to the manifest rather than through the same ancestor
-    /// walk, so an off-by-one in that walk cannot agree with itself.
     #[cfg(debug_assertions)]
     #[test]
     fn a_development_build_ships_the_sdk_from_its_own_checkout() {
@@ -303,11 +247,6 @@ mod tests {
         );
     }
 
-    /// A development build ships each Cairn runtime package from its checkout,
-    /// which also holds tests, a README and a tsconfig. Those never run, so they
-    /// must not travel, and the files that do travel must be exactly the ones
-    /// release staging copies for the same checkout: otherwise a debug launch
-    /// pays bytes a release does not and exercises a different asset set.
     #[cfg(debug_assertions)]
     #[test]
     fn a_development_build_ships_the_runtime_files_release_stages() {
@@ -368,9 +307,6 @@ mod tests {
         assert!(!rule.selects("src/nested/deep.ts"));
     }
 
-    /// A directory without a `package.json` is not a package. Accepting one would
-    /// install an empty tree and turn a missing runtime into an import error
-    /// blamed on the user's code.
     #[test]
     fn a_directory_without_a_manifest_is_not_a_package() {
         let temp = tempfile::tempdir().unwrap();
@@ -378,9 +314,6 @@ mod tests {
         assert_eq!(installed_runtime_package(temp.path(), "sdk"), None);
     }
 
-    /// Assets are addressed relative to the `node_modules` they install into, so
-    /// the paths the executor writes are exactly what bun's upward walk expects
-    /// to find.
     #[test]
     fn collected_assets_are_addressed_under_the_package_scope() {
         let temp = tempfile::tempdir().unwrap();

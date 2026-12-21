@@ -29,8 +29,6 @@ use cairn_core_base::storage::RowExt;
 pub mod home_owner;
 
 const PROCESS_KEY: &str = "dev-instance";
-/// The entrypoint the executor runs inside the materialized checkout, relative
-/// to that checkout's root.
 const RUNTIME_ENTRYPOINT: &str = "scripts/dev-instance-runtime.ts";
 const READY_MARKER: &str = "CAIRN_DEV_INSTANCE_READY=";
 // WHY: The 14.15 GiB cold process-tree peak on a 24 GiB Mac needs build headroom.
@@ -39,22 +37,12 @@ const LEASE_TIMEOUT_MS: u64 = 30_000;
 const RECLAIM_GRACE_MS: u64 = 10_000;
 const RENEW_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Advance every live dev server launched from `branch` to the commit that now
-/// names that branch. The executor serializes this mutation with every other
-/// operation on the residency, while the caller performs it only after the
-/// branch publication lock has been released.
-///
-/// A dev checkout is a projection, not an authoring surface. Its refresh is
-/// therefore stricter than a terminal's: tracked dirt refuses the move and the
-/// owner receives a blocking state instead of the old tree continuing silently.
 pub async fn sync_live_branch_instances(
     orch: &Orchestrator,
     project_id: &str,
     branch: &str,
     new_tip: &str,
 ) -> Vec<String> {
-    // Every producer of a new branch head reaches this, so a live branch
-    // preview follows the same head from here.
     crate::previews::lifecycle::note_branch_head(orch, project_id, branch, new_tip);
     let fences = live_branch_instance_fences(orch.fleet.snapshot(), project_id, branch);
 
@@ -114,15 +102,8 @@ fn orphan_dev_runner_candidates(
         .collect()
 }
 
-/// Reconcile development runners which predate executor-owned process
-/// supervision. These processes are not represented by a residency after their
-/// launcher and executor disappear, so the residency sweep above cannot see
-/// them. The branch-keyed target path is their remaining durable identity.
-///
-/// A branch is protected whenever any database still describes non-terminal
-/// work on it, or the connected executor reports a live dev residency for it.
-/// Protection wins over terminal ownership so a held cell can never be reaped
-/// because another replica has an older terminal record for the same branch.
+// WHY: a branch with live work in any database, or a live dev residency, stays
+// protected even when another replica holds an older terminal record for it.
 #[cfg(unix)]
 pub async fn sweep_terminal_dev_runners(orch: &Orchestrator) -> Result<usize, String> {
     let mut terminal = HashSet::new();
@@ -300,8 +281,6 @@ fn parse_dev_runner_processes(output: &str) -> Vec<DevRunnerProcess> {
         .collect()
 }
 
-/// Reconcile dev residencies left behind by issues that reached a terminal
-/// state before deterministic teardown was introduced.
 pub async fn sweep_terminal_issue_instances(
     orch: &Orchestrator,
     executor_id: &str,
@@ -389,10 +368,6 @@ pub async fn sweep_terminal_issue_instances(
     Ok(released)
 }
 
-/// Select dev-instance residencies owned by jobs being torn down. Older
-/// residencies may predate owner attribution, so an unattributed instance is
-/// matched by its project and agent branch. An instance attributed to a
-/// different job is never consumed merely because it shares a selector.
 fn issue_instance_fences(
     snapshot: cairn_common::executor_protocol::FleetSnapshot,
     project_id: &str,
@@ -517,9 +492,6 @@ pub struct DevInstanceResolution {
     pub repository_path: PathBuf,
     pub selector: String,
     pub commit_id: String,
-    /// The work the selector names, when it names an agent branch this project
-    /// minted for a job. Descriptive: it is what a surface calls the instance,
-    /// not who holds its lease.
     pub owner_ref: Option<CellOwnerRef>,
 }
 
@@ -565,15 +537,8 @@ pub async fn resolve_launch_coordinate(
                 diagnostic: format!("project '{}' has no local repository", request.project_id),
             })?;
     let managed_store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository_path);
-    // The store's git backend is the project's own `.git`, but its view of refs
-    // is only as current as its last import: a commit that reached the checkout
-    // after the last job provisioning is otherwise unresolvable here. Preparing
-    // the store is what makes both an explicit selector and the checkout's own
-    // head resolve against the refs that exist right now.
-    //
-    // The import writes local bookmarks, so it runs under the per-store lock: an
-    // import inside another writer's rollback window would be rewound by that
-    // rollback (see `docs/jj-migration.md`).
+    // WHY: the import writes local bookmarks, so it runs under the per-store lock; inside
+    // another writer's rollback window it would be rewound (docs/jj-migration.md).
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = managed_store.clone();
     let repository = repository_path.clone();
@@ -590,8 +555,8 @@ pub async fn resolve_launch_coordinate(
                 "project store import: dev instance launch",
             )
             .await;
-        // The bracket owns the guard on its own task, so a cancelled launcher
-        // cannot release the writer exclusion while the import still runs.
+        // WHY: the bracket owns the guard on its own task, so a cancelled launcher cannot
+        // release the writer exclusion while the import still runs.
         orch.bracket_store_mutation(store_guard, None, journal, &request.project_id, move || {
             cairn_core_base::jj::ensure_project_store(&jj, &store, &repository)
         })
@@ -610,10 +575,6 @@ pub async fn resolve_launch_coordinate(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    // The selector is the instance's identity — it keys the lease, the instance
-    // home, and the build cache — while the coordinate is what gets resolved to
-    // a commit. They differ only for an implicit launch, where the branch names
-    // the instance and the checkout's own head names the commit.
     let (selector, coordinate) = match explicit {
         Some(selector) => {
             let selector =
@@ -652,10 +613,8 @@ pub async fn resolve_launch_coordinate(
             })?;
             let name = match checkout.branch {
                 Some(branch) => branch,
-                // A detached checkout's own commit names nothing on its own, so
-                // the branch has to come from somewhere. Provenance first: when
-                // the runner materialized this checkout for a job, it knows
-                // which branch that job works on and never has to guess.
+                // WHY: provenance is asked before the store: an agent branch starts at its base's
+                // tip, so the commit alone would name the base branch.
                 None => {
                     match checkout_provenance_branch(orch, &request.project_id, &source).await {
                         Some(branch) => branch,
@@ -744,17 +703,6 @@ pub async fn resolve_launch_coordinate(
     })
 }
 
-/// The issue a selector belongs to, when the selector names an agent branch the
-/// runner minted for a job on this project. An instance built from that branch
-/// is the operator's build *of that work*, so the row listing it can say `#3104`
-/// the way every other row does instead of naming a lease slug.
-///
-/// `job_id` is deliberately left unset. It is the field lease adoption keys off
-/// (`fleet::find_adoptable_residency`), and a dev instance is emphatically
-/// not that job's execution home: claiming the id would let a running job move
-/// into the operator's instance. An unresolvable selector — a plain branch, a
-/// commit, a branch whose job is gone — yields `None`, and the instance names
-/// itself by its selector.
 async fn issue_owner_for_selector(
     orch: &Orchestrator,
     project_id: &str,
@@ -800,23 +748,14 @@ async fn issue_owner_for_selector(
         project_id: project_id.to_string(),
         project_key: row.0,
         issue_number: Some(row.2?),
+        // WHY: lease adoption keys off job_id, so naming the job would let a running job
+        // move into the operator's instance.
         job_id: None,
         execution_seq: None,
         node_kind: row.1,
     })
 }
 
-/// The coordinate an explicit selector names, in the one spelling that keys the
-/// instance.
-///
-/// A node URI names work rather than a revision, so it resolves to the branch
-/// that node minted. Canonicalizing here is what makes
-/// `--branch cairn://p/CAIRN/3104/1/builder` and
-/// `--branch agent/CAIRN-3104-builder-1` the same instance rather than two
-/// builds of one commit with separate homes, databases, ports, and Cargo
-/// caches — the same reason `main` resolves to the project's own default
-/// branch. Everything downstream, the lease key and the row's attribution
-/// alike, sees only the resolved branch.
 async fn canonical_selector(
     orch: &Orchestrator,
     project_id: &str,
@@ -897,18 +836,6 @@ async fn canonical_selector(
     }
 }
 
-/// Prove the resolved commit can actually host a development instance before any
-/// lease is acquired: the object must be present in the project's own database,
-/// and its tree must carry the runtime entrypoint the executor is about to run.
-///
-/// Resolution answers a coordinate against the project's managed store, whose
-/// git backend is this repository's `.git` — so a coordinate that survives
-/// resolution but fails here names a commit this project cannot build. The
-/// diagnostic names the selector and the commit, and the caller raises it as a
-/// typed `UnbuildableCoordinate` failure. Refusing at resolution is what keeps
-/// the alternative from happening: a checkout materialized at a commit that was
-/// never the Cairn application, failing later as a relative-path module error
-/// that says nothing about what was resolved.
 fn prove_buildable_coordinate(
     git: &dyn GitClient,
     repository_path: &Path,
@@ -960,36 +887,12 @@ fn prove_buildable_coordinate(
     Ok(())
 }
 
-/// What the operator currently has checked out: the branch it is on, when it is
-/// on one, and the commit a build from that checkout would contain.
-///
-/// A checkout Cairn materializes is a git worktree with a DETACHED head, so
-/// `branch` is absent for every launch from a job's own shell. The commit is
-/// still there — it is what gets built — but it is a storage address, and an
-/// address cannot serve as the instance's name. Which branch names such a
-/// checkout is a question for the project's store, not for git's HEAD.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CheckoutCoordinate {
     branch: Option<String>,
     commit: String,
 }
 
-/// The branch a checkout was materialized for, when the runner materialized it.
-///
-/// This is the authoritative answer for a launch from a job's own shell, and it
-/// has to come before any commit lookup: a job's cell is a detached worktree,
-/// and an agent branch begins life at the tip of the branch it was cut from, so
-/// `main` and the agent's own branch routinely name the same commit until the
-/// job's first commit lands. Inverting the commit to a bookmark would therefore
-/// answer `main` for exactly the launch most worth attributing — one made from
-/// a job terminal before its branch diverged — losing the `#<issue>` identity
-/// and sharing `main`'s instance and cache rather than the job's.
-///
-/// The provenance is read from the runner's own state: the cell records the
-/// residency holding it, and that job records the branch it works on. Nothing
-/// here consults the launching shell's environment, so an exported
-/// `CAIRN_WORKTREE_BRANCH` still cannot speak for a launch (CAIRN-3107) while
-/// the launch nevertheless knows whose checkout it was made from.
 async fn checkout_provenance_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -1022,12 +925,6 @@ async fn checkout_provenance_branch(
         .filter(|branch| !branch.is_empty())
 }
 
-/// The job holding the cell a checkout path lives in, if any.
-///
-/// The launch carries the directory it was run from, which may be anywhere
-/// inside the checkout, so a cell claims it by containment rather than
-/// equality. Paths are canonicalized before comparison because a cell root and
-/// a caller's `cwd` can spell the same directory differently.
 fn cell_job_for_checkout(
     cells: &[cairn_common::executor_protocol::PersistentCellState],
     project_id: &str,
@@ -1046,21 +943,6 @@ fn cell_job_for_checkout(
     })
 }
 
-/// The branch that names an instance built from a detached checkout the fleet
-/// does not own — an operator's own checkout of some commit.
-///
-/// The commit alone cannot name it: it tells two dev builds apart only by hash,
-/// it keys a fresh cold build cache on every commit instead of reusing the
-/// branch's, and it is what a Running-panel row was left rendering as the
-/// operator's identity (CAIRN-3241). The store knows which branch that commit
-/// is the tip of, so the launch asks it rather than inventing a name.
-///
-/// More than one bookmark can sit on one commit. No job's identity is at stake
-/// here — a checkout the fleet does not own belongs to no job, and one that
-/// does is answered by [`checkout_provenance_branch`] before this is reached —
-/// so the project's default branch wins, because that commit IS the default
-/// branch's code. Past that it is the first name in sorted order, so repeated
-/// launches of one checkout always agree on which instance they are.
 fn branch_naming_commit(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1080,15 +962,6 @@ fn branch_naming_commit(
     bookmarks.into_iter().next()
 }
 
-/// The checkout a caller launched from, when it is genuinely a checkout of this
-/// project's repository. An implicit launch names the branch the caller is
-/// standing on, and only the caller knows which working tree that is — but a
-/// path arriving over the wire is a claim, so it is proven against the
-/// repository the project is registered at before any ref is read. Worktrees cut
-/// from one repository share a common directory, which is exactly the identity
-/// that makes them the same repository and different checkouts. An unrelated or
-/// unreadable path yields `None`, and the caller falls back to the project's own
-/// checkout.
 fn caller_checkout(
     git: &dyn GitClient,
     candidate: &Path,
@@ -1110,9 +983,6 @@ fn caller_checkout(
     (common_directory(candidate)? == project).then(|| candidate.to_path_buf())
 }
 
-/// Read the live checkout's committed coordinate. `None` when the path is not a
-/// checkout with a readable commit, which the caller turns into a typed refusal
-/// rather than a guess about what to build.
 fn live_checkout_coordinate(
     git: &dyn GitClient,
     repository_path: &Path,
@@ -1205,10 +1075,6 @@ pub async fn run_launch_session(
                         absolute_path: resolution.repository_path.to_string_lossy().into_owned(),
                     },
                     initial_base_commit: resolution.commit_id.clone(),
-                    // A dev instance's checkout carries its own node_modules and
-                    // build cache, which is what makes this footprint large. The
-                    // concurrency its server holds is declared on the server
-                    // process, not here.
                     footprint: ResidencyFootprint {
                         memory_bytes: 0,
                         disk_growth_bytes: 8 * 1024 * 1024 * 1024,
@@ -1306,7 +1172,6 @@ pub async fn run_launch_session(
     let callback_fence = fence.clone();
     let generation = Arc::new(AtomicU64::new(0));
     let callback_generation = generation.clone();
-    // Held until the launch returns, which is when nothing reads the events.
     let _events = orch.fleet.subscribe_resident_process_events(move |event| {
         let expected = callback_generation.load(Ordering::Acquire);
         if event.holder == callback_fence.holder
@@ -1486,10 +1351,8 @@ pub async fn run_launch_session(
     }
 }
 
-/// The runtime command line for a launch. Caller overrides travel as arguments
-/// rather than in the process environment: the runtime must apply them after it
-/// computes the instance environment, and refuse the ones it owns, and it can
-/// only do either if it can tell them apart from what it inherited.
+// WHY: overrides travel as arguments, not environment, so the runtime can apply them
+// after computing the instance environment and refuse the ones it owns.
 fn runtime_args(selector: &str, request: &DevInstanceLaunchRequest) -> Vec<String> {
     let mut args = vec![
         RUNTIME_ENTRYPOINT.into(),
@@ -1601,15 +1464,6 @@ fn stable_branch_key(selector: &str) -> String {
     }
 }
 
-/// The launch session a resolved coordinate belongs to: the instance it names.
-///
-/// A session is shared so that a client whose transport blips reattaches to its
-/// own running launch instead of starting a second one. What may share it is the
-/// instance, not the wire request that asked for it — an implicit launch carries
-/// no branch at all, so keying on the request made every implicit launch on the
-/// machine one session, and the second caller silently inherited a stream that
-/// had already been delivered. Keying on the resolved instance keeps reconnect
-/// working and lets two branches launch at once.
 pub fn launch_session_key(resolution: &DevInstanceResolution) -> String {
     format!(
         "{}:{}",
@@ -1678,8 +1532,6 @@ mod tests {
         );
     }
 
-    /// A cell as the fleet snapshot reports one, carrying only what claiming a
-    /// checkout depends on.
     fn cell_state(
         project_id: &str,
         path: &str,
@@ -1780,8 +1632,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Make a checkout one a dev instance can be built from: the launch proves
-    /// the runtime entrypoint is present at the resolved commit before leasing.
     fn commit_runtime_entrypoint(repo: &Path) {
         std::fs::create_dir_all(repo.join("scripts")).unwrap();
         std::fs::write(repo.join(RUNTIME_ENTRYPOINT), "// runtime\n").unwrap();
@@ -1834,9 +1684,6 @@ mod tests {
         );
     }
 
-    /// Two operators on two branches must produce two instances. Before this,
-    /// an implicit launch read the *project's* checkout no matter where it came
-    /// from, so both resolved the same coordinate and only one ever built.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn an_implicit_launch_names_the_callers_own_checkout() {
@@ -1888,8 +1735,6 @@ mod tests {
             "two branches must not share one launch session"
         );
 
-        // A path that is not this project's is a claim, and the runner refuses
-        // to read a stranger's refs on it.
         let stranger = tempfile::TempDir::new().unwrap();
         init_project(stranger.path());
         git(stranger.path(), &["checkout", "-q", "-b", "unrelated"]);
@@ -1903,10 +1748,6 @@ mod tests {
         );
     }
 
-    /// The reported defect (CAIRN-3241): a dev instance launched from a job's
-    /// own checkout showed a 40-character commit as its operator identity and
-    /// keyed a cold cargo partition by that same hash. Every checkout Cairn
-    /// materializes is detached, so this is the ordinary case, not an edge.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_detached_checkout_is_named_by_the_branch_at_its_commit() {
@@ -1930,8 +1771,6 @@ mod tests {
         }
         git(checkout.path(), &["checkout", "-q", "main"]);
 
-        // How the executor materializes a cell: a worktree detached at a
-        // branch's tip, so `git branch --show-current` is empty inside it.
         let worktrees = tempfile::TempDir::new().unwrap();
         let cell = worktrees.path().join("slot-1");
         git(
@@ -1966,9 +1805,6 @@ mod tests {
             "naming the instance by a branch does not change which commit gets built"
         );
 
-        // A commit in the middle of a branch's history has nothing to name it,
-        // and the launch says what to pass rather than minting a hash-shaped
-        // instance nobody can tell from another.
         git(&cell, &["checkout", "-q", "HEAD~1"]);
         let refusal = resolve_launch_coordinate(&orch, &launch_from(None, Some(cell.as_path())))
             .await
@@ -1982,14 +1818,6 @@ mod tests {
         );
     }
 
-    /// The review finding on CAIRN-3241, pinned at the seam that decides it.
-    ///
-    /// An agent's cell is detached at its branch tip, and until the job's first
-    /// commit lands that tip is also `main`'s. Inverting the commit answers
-    /// `main` and loses the issue; provenance answers the job's own branch,
-    /// which is what carries `#<issue>` into the row. The cell is matched from
-    /// the caller's `cwd`, which is normally somewhere inside it rather than its
-    /// root.
     #[test]
     fn a_jobs_own_checkout_is_claimed_by_the_cell_that_holds_it() {
         let cells = vec![
@@ -2036,8 +1864,6 @@ mod tests {
             None,
             "an operator's own checkout belongs to no job, and falls through to the store"
         );
-        // Prefix matching is on path components, not characters: a sibling
-        // directory whose name merely begins with a cell's name is not inside it.
         assert_eq!(
             cell_job_for_checkout(&cells, "proj-1", Path::new("/cells/slot-10")),
             None,
@@ -2045,11 +1871,6 @@ mod tests {
         );
     }
 
-    /// Seed the fleet with the cells an executor reports, which is where a
-    /// launch reads a checkout's provenance from.
-    ///
-    /// The returned receiver is the executor's end of the connection; dropping
-    /// it closes the channel, so a caller holds it for the test's duration.
     fn attach_cells(
         orch: &Orchestrator,
         cells: Vec<cairn_common::executor_protocol::PersistentCellState>,
@@ -2119,20 +1940,6 @@ mod tests {
         receiver
     }
 
-    /// The review finding on CAIRN-3241, end to end through the launch.
-    ///
-    /// An agent branch begins life at the tip of the branch it was cut from, so
-    /// until the job's first commit lands one commit carries both names and the
-    /// inversion cannot tell them apart. The negative control runs first and
-    /// shows what that costs: with no residency over the checkout the inversion
-    /// is reached, and it answers `main` — the operator's dev build of an
-    /// agent's work would share main's instance, home, database, and cache, and
-    /// the Running panel would name it `main` rather than the issue. Seeding the
-    /// residency that actually holds the cell flips the same launch to the job's
-    /// own branch, which is what carries `#<issue>` into the row.
-    ///
-    /// Ordering is the whole assertion: both halves resolve here, and only
-    /// asking provenance first gets the right one.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_launch_from_a_job_cell_sharing_mains_tip_is_named_by_the_job() {
@@ -2145,9 +1952,6 @@ mod tests {
         let checkout = tempfile::TempDir::new().unwrap();
         init_project(checkout.path());
         commit_runtime_entrypoint(checkout.path());
-        // The job's branch is cut at main's tip and has not diverged, so one
-        // commit answers to both names. This is the ordinary state of an agent
-        // branch before its first commit lands, not a contrived edge.
         git(
             checkout.path(),
             &["branch", "agent/proj-3241-builder-1", "main"],
@@ -2220,8 +2024,6 @@ mod tests {
             )],
         );
 
-        // The launch carries a directory inside the cell, as a shell running in
-        // the job's own checkout would.
         let owned = resolve_launch_coordinate(
             &orch,
             &launch_from(None, Some(cell.join("scripts").as_path())),
@@ -2244,11 +2046,6 @@ mod tests {
         );
     }
 
-    /// A checkout the fleet does not own belongs to no job, so no issue identity
-    /// is at stake when several bookmarks share its commit. The default branch
-    /// wins, because that commit is exactly the default branch's code — and
-    /// either way the answer has to be the same on every launch, or one checkout
-    /// would sprawl into several instances.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_commit_several_branches_share_is_named_the_same_way_every_time() {
@@ -2302,8 +2099,6 @@ mod tests {
         let git_client = RealGitClient;
         let without_runtime = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
 
-        // A commit the object database cannot produce is refused at resolution
-        // too, instead of being handed to a materialization that half-succeeds.
         let absent = "0000000000000000000000000000000000000000";
         prove_buildable_coordinate(&git_client, repo.path(), "main", absent)
             .expect_err("an absent commit cannot host an instance");
@@ -2346,9 +2141,6 @@ mod tests {
             git_stdout(checkout.path(), &["rev-parse", "HEAD"])
         );
 
-        // A commit made after the store already existed still resolves: the
-        // launch is what the operator has checked out right now, not the last
-        // coordinate the store happened to import.
         std::fs::write(checkout.path().join("later.rs"), "later\n").unwrap();
         git(checkout.path(), &["add", "-A"]);
         git(checkout.path(), &["commit", "-q", "-m", "later"]);
@@ -2361,8 +2153,6 @@ mod tests {
         );
         assert_ne!(advanced.commit_id, resolved.commit_id);
 
-        // An explicit selector keeps resolving through the store, and an
-        // unresolvable one keeps its typed refusal.
         let explicit = resolve_launch_coordinate(&orch, &launch(Some("main")))
             .await
             .unwrap();
@@ -2426,8 +2216,6 @@ mod tests {
         );
     }
 
-    /// A project with one execution and one builder node holding a minted
-    /// branch — the shape both selector spellings have to agree about.
     async fn orchestrator_with_a_builder_node(
         db_name: &str,
     ) -> (Orchestrator, tempfile::TempDir, tempfile::TempDir) {
@@ -2487,8 +2275,6 @@ mod tests {
             "the project's own default branch still resolves as before"
         );
 
-        // The launch refuses what it cannot resolve rather than handing a URI
-        // to the revision resolver, which would report it as an unknown commit.
         assert!(matches!(
             canonical("cairn://p/proj/9999/1/builder").await,
             Err(DevInstanceLaunchFailure::SelectorNotFound { .. })
@@ -2508,10 +2294,6 @@ mod tests {
             );
             return;
         };
-        // CAIRN-3120: the launch client identified the wrong registered project
-        // and the runner resolved that project's own head, which materialized a
-        // checkout with no development runtime in it. Resolution now refuses
-        // before a lease is acquired.
         let checkout = tempfile::TempDir::new().unwrap();
         init_project(checkout.path());
         let db = cairn_core_base::storage::migrated_test_db("dev-instance-foreign-repo.db").await;
@@ -2745,16 +2527,8 @@ mod tests {
     }
 }
 
-/// One-time tickets for the dev-instance launch route.
-///
-/// The launch is a WebSocket held open on the runner, and an agent shell reaches
-/// the runner only through its executor's request/response relay, so no
-/// credential a shell holds can be presented there, and it may not read the
-/// machine credential. A run, or a terminal started for no run, asks for a ticket
-/// through that relay instead (`cairn://dev/launch-ticket`) and presents it on the
-/// connection it then opens directly. The ticket carries no authority past that
-/// one connection, so it is not a registered secret: the write's answer has to be
-/// able to carry it.
+// WHY: a ticket is deliberately not a registered secret: it carries no authority past
+// one connection, and the launch-ticket write's answer must carry it.
 pub mod launch_ticket {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -2770,16 +2544,12 @@ pub mod launch_ticket {
         issued_at: Instant,
     }
 
-    /// Who a ticket was issued to, which is who its launch is journaled against
-    /// and whose end refuses it.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Issuer {
         Run(String),
         Terminal(TerminalIssuer),
     }
 
-    /// A terminal started for no run. There is no run to be answerable for its
-    /// launch, so the terminal is, with whichever run created it.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct TerminalIssuer {
         pub relay_id: ResidentRelayId,
@@ -2796,7 +2566,6 @@ pub mod launch_ticket {
         Sha256::digest(token.as_bytes()).into()
     }
 
-    /// A fresh ticket for `issuer`. Only its digest is kept.
     pub fn issue(issuer: Issuer) -> String {
         let token = format!("dev-launch-{}", uuid::Uuid::new_v4().simple());
         let mut book = book().lock().unwrap_or_else(|e| e.into_inner());
@@ -2811,9 +2580,6 @@ pub mod launch_ticket {
         token
     }
 
-    /// Spend `token`. Taking it out of the book under the lock is the spend, so
-    /// of any number of concurrent presentations one wins. A second
-    /// presentation, an expired ticket, and anything else get `None`.
     pub fn redeem(token: &str) -> Option<Issuer> {
         let ticket = book()
             .lock()
@@ -2822,10 +2588,6 @@ pub mod launch_ticket {
         (ticket.issued_at.elapsed() < LIFETIME).then_some(ticket.issuer)
     }
 
-    /// Spend `token` for a launch. A ticket whose issuer has ended launches
-    /// nothing, whatever it asked for in its last minute: a run that has
-    /// finalized, or a terminal whose process has exited, been stopped or been
-    /// replaced.
     pub fn admit(orch: &crate::orchestrator::Orchestrator, token: &str) -> Result<Issuer, String> {
         let issuer = redeem(token)
             .ok_or_else(|| "This is not a live dev-instance launch ticket".to_string())?;

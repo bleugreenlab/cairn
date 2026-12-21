@@ -1,12 +1,3 @@
-//! The storage settings journal: one `storage_settings_events` row per desktop
-//! save of `storage.backend` or `storage.backup`.
-//!
-//! The settings file and the database cannot share a transaction, so a save
-//! records its row first, writes the file, then settles the row's outcome. The
-//! journal can name an attempt that did not apply, but never misses a change. A
-//! save whose edit raised its floor is attributed to the verified operator act,
-//! with its type and method; a credential-level save to the desktop operator's
-//! own appearance, with no act type.
 use cairn_common::identity::{
     AppearanceSnapshot, PrincipalPosition, PrincipalRef, VerificationLevel,
 };
@@ -429,7 +420,6 @@ pub async fn notify_saved(orch: &crate::internal::orchestrator::Orchestrator) {
     }
 }
 
-/// Which half of `storage:` a save wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Backend,
@@ -447,7 +437,6 @@ impl Section {
     }
 }
 
-/// How an attempted save ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Applied,
@@ -463,13 +452,10 @@ impl Outcome {
     }
 }
 
-/// One attempted save, before its outcome is known.
 #[derive(Debug, Clone)]
 pub struct StorageSettingsEvent {
     pub section: Section,
     pub destination_id: Option<String>,
-    /// The operator act that verified a raising edit; `None` for one that
-    /// needed only the operator credential.
     pub act_type: Option<OperatorActType>,
     pub raised: bool,
     pub from: String,
@@ -481,9 +467,6 @@ pub struct StorageSettingsEvent {
     pub installation_id: String,
 }
 
-/// Record `event` and return its id, to [`settle`] once the write ends. The
-/// appearance must name the actor, and a raising edit must carry its act and
-/// local user verification.
 pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, String> {
     event
         .actor
@@ -576,7 +559,6 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
     .map_err(|error| format!("the storage settings change was not recorded: {error}"))
 }
 
-/// Settle a recorded attempt's outcome, once.
 pub async fn settle(db: &LocalDb, id: i64, outcome: Outcome) -> Result<(), String> {
     let changed = db
         .execute(
@@ -591,7 +573,6 @@ pub async fn settle(db: &LocalDb, id: i64, outcome: Outcome) -> Result<(), Strin
     Ok(())
 }
 
-/// A unit variant's serde name, as the journal stores it.
 fn serde_name<T: serde::Serialize>(value: &T) -> Result<String, String> {
     match serde_json::to_value(value).map_err(|error| error.to_string())? {
         serde_json::Value::String(text) => Ok(text),
@@ -802,10 +783,6 @@ mod tests {
         }
     }
 
-    /// A credential-level save is journaled with no act; a raising one cannot
-    /// be journaled under the operator credential alone; another principal's
-    /// appearance is refused; and a row settles exactly once and is never
-    /// rewritten or deleted.
     #[tokio::test]
     async fn the_journal_settles_once_and_refuses_misattribution() {
         let db = db().await;
@@ -852,7 +829,6 @@ mod tests {
         }
         let open = record(&db, event(false, None)).await.unwrap();
         assert!(open > id, "ids follow journal order");
-        // An open row may change only its outcome when it settles.
         for sql in [
             "UPDATE storage_settings_events SET act_type = 'storage.backend.set', \
              outcome = 'applied' WHERE id = ?1",

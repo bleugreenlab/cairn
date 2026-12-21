@@ -1,16 +1,3 @@
-//! Windows service lifecycle, in the two shapes of [`WindowsAutostart`].
-//!
-//! The runner's HKCU Run value is the per-user, zero-elevation autostart store
-//! that matches a desktop daemon: the current interactive user can write it at
-//! medium integrity and Explorer launches it at logon. What the Run key cannot
-//! do is supervise. It expresses no restart policy, so a daemon that dies stays
-//! dead until the next logon — stated here rather than papered over, because
-//! the launchd and systemd backends do restart and code reading only one of
-//! them would assume parity.
-//!
-//! The executor's scheduled task is sequenced in [`super::windows_task`]; what
-//! lives here is [`SystemTaskHost`], its real Task Scheduler and process table.
-
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -35,7 +22,6 @@ const RUN_KEY_SUBPATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 use crate::spawn::{SilentCreationFlags, DETACHED_PROCESS};
 
-/// The spec's scheduled task, when it registers as one.
 fn executor_task(spec: &ServiceSpec) -> Option<ExecutorTask<'_>> {
     match &spec.windows {
         WindowsAutostart::ScheduledTask { name, config } => Some(ExecutorTask {
@@ -83,9 +69,6 @@ pub fn unregister_from_within(spec: &ServiceSpec) -> Result<(), String> {
     }
 }
 
-/// A Run value has no supervisor, so there is no restart policy to suspend:
-/// the caller ends the running process, and the value itself acts only at
-/// logon. A scheduled task's instance is ended; its next tick starts it again.
 pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
     let Some(task) = executor_task(spec) else {
         return Ok(());
@@ -103,11 +86,8 @@ pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
     }
 }
 
-/// Ensure the Run value points at this binary and spawn the current daemon. This
-/// is the Windows adoption path after an app update: the new binary is launched
-/// directly, since the Run key alone would not take effect until the next logon.
-/// A scheduled task's install already ends any running instance and starts it
-/// again.
+// WHY: The Run key alone would not take effect until the next logon, so after an app update the new
+// binary is launched directly.
 pub fn restart(spec: &ServiceSpec) -> Result<(), String> {
     if executor_task(spec).is_some() {
         return install(spec).map(|_| ());
@@ -122,16 +102,9 @@ pub fn restart(spec: &ServiceSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// Refresh only a value that already describes THIS instance. HKCU is per user
-/// while a machine can host several Cairn instances (`~/.cairn` vs
-/// `~/.cairn-dev`), so a manually-started dev daemon must not rewrite a
-/// production autostart value merely because its executable path differs. The
-/// guard is therefore the argument tail: same arguments, stale program path.
-///
-/// A scheduled task is never refreshed from here: only an administrator can
-/// register one, and its action names the stable installed path, which a
-/// self-update renames in place. `service install` reports a task that has
-/// drifted.
+// WHY: HKCU is per user while a machine can host several Cairn instances (`~/.cairn` vs
+// `~/.cairn-dev`), so only a value with the same argument tail and a stale program path is
+// refreshed; a dev daemon never rewrites a production autostart.
 pub fn refresh_if_stale(spec: &ServiceSpec) {
     if executor_task(spec).is_some() {
         return;
@@ -181,9 +154,8 @@ fn query_task(spec: &ServiceSpec) -> Option<Option<ScheduledTaskState>> {
     }
 }
 
-/// For the executor's task: registered, and installed by `service install`
-/// since the last uninstall. The task itself outlives an uninstall, so its
-/// existence alone would read every uninstalled executor as installed.
+// WHY: The task outlives an uninstall, so its existence alone would read every uninstalled executor
+// as installed.
 pub fn is_installed(spec: &ServiceSpec) -> bool {
     match executor_task(spec) {
         Some(task) => {
@@ -208,14 +180,10 @@ pub fn location(_spec: &ServiceSpec) -> Option<PathBuf> {
     None
 }
 
-/// The Run key starts a process at logon and keeps no account of it; a
-/// scheduled task's account is the scheduler's.
 pub fn runtime(spec: &ServiceSpec) -> Option<super::ServiceRuntime> {
     query_task(spec)?.as_ref().map(windows_task::runtime_of)
 }
 
-/// What the executor's supervisor wrote of the daemon's stderr. A Run value's
-/// daemon has its std handles nulled, so there is nothing to read.
 pub fn recent_log(spec: &ServiceSpec, lines: usize) -> Option<String> {
     executor_task(spec)?;
     std::fs::read(spec.log_path("err"))
@@ -223,8 +191,6 @@ pub fn recent_log(spec: &ServiceSpec, lines: usize) -> Option<String> {
         .map(|bytes| tail_lines(&String::from_utf8_lossy(&bytes), lines))
 }
 
-/// Everything after the quoted program path, which is what identifies WHICH
-/// instance a Run value describes.
 fn argument_tail(value: &str) -> &str {
     match value
         .strip_prefix('"')
@@ -238,20 +204,15 @@ fn argument_tail(value: &str) -> &str {
 fn spawn_daemon(spec: &ServiceSpec) {
     let mut command = crate::spawn::command(&spec.exe);
     command.args(&spec.args);
-    // The Run value itself carries no environment (see `windows_run_command`), so
-    // this only shapes the process THIS install starts; a logon-time launch
-    // depends on the arguments alone.
+    // WHY: The Run value itself carries no environment, so this only shapes the process this
+    // install starts; a logon-time launch depends on the arguments alone.
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    // NUL stdio is load-bearing. `install`/`restart` are run by the desktop
-    // under `std::process::Command::output()`, which reads the subprocess's
-    // stdout/stderr pipes until EOF. With inherited (default) stdio this
-    // detached daemon would inherit those pipe write-ends and hold them open
-    // for its entire life, so the caller's `.output()` would block forever
-    // waiting for an EOF that never comes — the "Starting Cairn…" spin. Cairn
-    // daemons log through their internal JSONL logger, so nulling their std
-    // handles loses nothing.
+    // WHY: NUL stdio is load-bearing. The desktop runs `install`/`restart` under
+    // `Command::output()`, which reads the pipes until EOF; a detached daemon inheriting them would
+    // hold them open for its life and block the caller forever. The daemons log through their JSONL
+    // logger, so nothing is lost.
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -272,9 +233,6 @@ fn cleanup_legacy(spec: &ServiceSpec) {
     }
 }
 
-/// The Run value registered under `identity`. The Run key keeps no account of
-/// the process it started, so there is no runtime; the value itself is
-/// returned as the command line that process was started with.
 pub fn describe_unit(identity: &LegacyIdentity) -> Result<Option<RegisteredUnit>, String> {
     let Some(name) = identity.run_value.as_deref() else {
         return Ok(None);
@@ -291,8 +249,6 @@ pub fn describe_unit(identity: &LegacyIdentity) -> Result<Option<RegisteredUnit>
     }))
 }
 
-/// Delete the Run value. This stops nothing: what it started at logon keeps
-/// running, which [`terminate_run_value_processes`] ends (cairn/4845).
 pub fn evict_legacy(identity: &LegacyIdentity) -> Result<(), String> {
     match identity.run_value.as_deref() {
         Some(name) => delete_run_value_named(name),
@@ -300,10 +256,6 @@ pub fn evict_legacy(identity: &LegacyIdentity) -> Result<(), String> {
     }
 }
 
-/// End every process a Run value launched, and what each started: same
-/// executable, same argument tail. The argument tail is what tells one
-/// instance from another ([`refresh_if_stale`]), so a process of the same
-/// program running against a different home is not touched.
 pub fn terminate_run_value_processes(command_line: &str) -> Result<Vec<TerminatedProcess>, String> {
     let program = parse_run_value(command_line)
         .program
@@ -312,9 +264,7 @@ pub fn terminate_run_value_processes(command_line: &str) -> Result<Vec<Terminate
     terminate_trees(&program, |line| argument_tail(line).trim() == wanted_tail)
 }
 
-/// Whether `line` runs its program with exactly one of `argument_sets`.
-/// Compared without case, because every word that can differ is a Windows
-/// path; the program word is the caller's to check, against the image.
+// WHY: Compared without case, because every word that can differ is a Windows path.
 fn runs_one_of(line: &str, argument_sets: &[Vec<String>]) -> bool {
     let words = split_command_line(line);
     let Some(arguments) = words.get(1..) else {
@@ -329,7 +279,6 @@ fn runs_one_of(line: &str, argument_sets: &[Vec<String>]) -> bool {
     })
 }
 
-/// A process as `Win32_Process` lists it.
 struct ListedProcess {
     pid: u32,
     parent: Option<u32>,
@@ -337,7 +286,6 @@ struct ListedProcess {
     command_line: Option<String>,
 }
 
-/// This machine's processes, and the instant the listing was taken.
 fn list_processes() -> Result<(Vec<ListedProcess>, u64), String> {
     let listed_at_ms = now_unix_ms();
     let stdout = powershell(
@@ -372,8 +320,6 @@ fn list_processes() -> Result<(Vec<ListedProcess>, u64), String> {
     Ok((listed, listed_at_ms))
 }
 
-/// The listed processes running `program` whose command line `is_root`
-/// accepts.
 fn matching_roots<'a>(
     processes: &'a [ListedProcess],
     program: &Path,
@@ -389,17 +335,10 @@ fn matching_roots<'a>(
         .collect()
 }
 
-/// End every process running `program` whose command line `is_root` accepts,
-/// and everything each started.
-///
-/// A pid read from a process listing names nothing by the time it is acted
-/// on, so each one is opened first and every check runs through the held
-/// handle, which keeps the pid from being reused until it is closed: the
-/// process must have existed when the listing was taken (its creation time is
-/// no later than that), a root must still run `program`, and a descendant must
-/// have been created no earlier than the parent it was listed under. It is
-/// then terminated and waited on through the same handle, and reported with
-/// its creation time as its start token.
+// WHY: A pid from a process listing names nothing by the time it is acted on, so each is opened
+// first and every check runs through the held handle, which keeps the pid from being reused:
+// created no later than the listing, a root still runs `program`, and a descendant was created no
+// earlier than its listed parent.
 fn terminate_trees(
     program: &Path,
     is_root: impl Fn(&str) -> bool,
@@ -411,7 +350,6 @@ fn terminate_trees(
         .collect();
     let program = program.to_string_lossy().to_lowercase();
     let mut ended = Vec::new();
-    // (pid, the verified creation time of the parent it was listed under)
     let mut queue: std::collections::VecDeque<(u32, Option<u64>)> =
         roots.into_iter().map(|pid| (pid, None)).collect();
     let mut seen = std::collections::HashSet::new();
@@ -432,7 +370,6 @@ fn terminate_trees(
                 continue;
             }
         }
-        // Children first in the listing order, through this verified parent.
         for child in processes
             .iter()
             .filter(|process| process.parent == Some(pid))
@@ -452,7 +389,6 @@ fn terminate_trees(
     Ok(ended)
 }
 
-/// Run a PowerShell script and return its stdout, read as UTF-8.
 fn powershell(script: &str) -> Result<String, String> {
     let output = crate::spawn::command("powershell")
         .args([
@@ -470,7 +406,6 @@ fn powershell(script: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// A task name as a PowerShell single-quoted literal.
 fn quoted(name: &str) -> String {
     format!("'{}'", name.replace('\'', "''"))
 }
@@ -484,11 +419,8 @@ struct OperationOutcome {
     message: Option<String>,
 }
 
-/// Windows's Task Scheduler and process table, as this account sees them.
-///
-/// Every scheduler operation goes through the ScheduledTasks cmdlets rather
-/// than `schtasks.exe`, because their refusals carry the HRESULT
-/// (`error_Code` on the CIM error) where schtasks prints only localized text.
+// WHY: The ScheduledTasks cmdlets rather than `schtasks.exe`, because their refusals carry the
+// HRESULT (`error_Code` on the CIM error) where schtasks prints only localized text.
 pub struct SystemTaskHost;
 
 impl SystemTaskHost {
@@ -620,11 +552,9 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// A process held open by handle, so its pid cannot be reused while held.
 struct OpenedProcess(windows_sys::Win32::Foundation::HANDLE, u32);
 
 impl OpenedProcess {
-    /// `None` when no such process exists any more.
     fn open(pid: u32) -> Result<Option<Self>, String> {
         use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
         use windows_sys::Win32::System::Threading::{
@@ -664,7 +594,7 @@ impl OpenedProcess {
                 std::io::Error::last_os_error()
             ));
         }
-        // 100ns intervals since 1601-01-01.
+        // WHY: FILETIME counts 100ns intervals since 1601-01-01.
         let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
         Ok((ticks / 10_000).saturating_sub(11_644_473_600_000))
     }
@@ -693,7 +623,6 @@ impl OpenedProcess {
         use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
         if unsafe { TerminateProcess(self.0, 1) } == 0 {
             let error = std::io::Error::last_os_error();
-            // Already exiting: the wait below decides.
             tracing::debug!(pid = self.1, %error, "TerminateProcess refused");
         }
         if unsafe { WaitForSingleObject(self.0, 5_000) } != WAIT_OBJECT_0 {

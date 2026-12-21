@@ -1,19 +1,3 @@
-//! The app's Read pane (`cairn_uri::Surface::Read`): the operator opening any
-//! cairn:// address that has no dedicated view and seeing what the read verb
-//! returns for it.
-//!
-//! It has no renderer of its own. [`read_address`] is a run-less read of one
-//! address through the read verb's own door ([`crate::callback::port::CallbackPort::dispatch_tool`]),
-//! exactly as [`crate::db_browser::read_db`] is for database URIs, so the pane
-//! shows the Markdown an agent's `read` gets, scrubbed at the same final
-//! crossing. It widens nothing: the runner's machine secret already admits a
-//! run-less read of every such address at `/api/mcp`, and the invoke route that
-//! carries this door takes no weaker credential.
-//!
-//! Only cairn:// addresses the grammar resolves are read. A `file:` target, a
-//! web page, or a string that names nothing is refused before dispatch, so the
-//! door cannot become a general file or network reader.
-
 use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
 use cairn_uri::{delegate_thread_descendant, parse_uri};
 use serde::Serialize;
@@ -22,12 +6,9 @@ use serde_json::json;
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 
-/// Why an address was not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressReadError {
-    /// Not a cairn:// address the grammar resolves.
     NotAnAddress(String),
-    /// The read verb answered with something that is not a read envelope.
     Failed(String),
 }
 
@@ -39,8 +20,6 @@ impl std::fmt::Display for AddressReadError {
     }
 }
 
-/// What the pane renders: the read's body and its affordance blocks, both the
-/// Markdown an agent sees, and whether the read failed in place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddressRead {
@@ -50,7 +29,6 @@ pub struct AddressRead {
     pub failed: bool,
 }
 
-/// `uri` as an address the pane may read, or why it is not one.
 fn gate(uri: &str) -> Result<&str, AddressReadError> {
     let target = uri.trim();
     let translated = cairn_uri::legacy::translate(target);
@@ -71,7 +49,6 @@ fn gate(uri: &str) -> Result<&str, AddressReadError> {
     }
 }
 
-/// Read one cairn:// address as a run-less read.
 pub async fn read_address(orch: &Orchestrator, uri: &str) -> Result<AddressRead, AddressReadError> {
     let target = gate(uri)?;
     let request = McpCallbackRequest {

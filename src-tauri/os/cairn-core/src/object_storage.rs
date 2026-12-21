@@ -1,11 +1,3 @@
-//! The configured object-storage backend, built from workspace settings.
-//!
-//! Settings name where objects go and which secret slot signs for them; they
-//! never hold a key. [`s3_backend`] builds an `S3Backend` whose only signer is
-//! a broker session (`security::broker::slot::storage_use::StorageUse`) for
-//! one purpose and cause, so every request it sends was signed through the
-//! slot's standing grant and journaled under that operation. Named apart from
-//! `cairn_core_base::storage`, which is the local database.
 use std::sync::Arc;
 
 use cairn_common::authorization::StorageUsePurpose;
@@ -21,8 +13,6 @@ use cairn_core_base::object_storage::{
 };
 use cairn_core_base::storage::LocalDb;
 
-/// The slot binding `settings` configure, with where it sends, or `None` for
-/// local storage.
 pub async fn s3_binding_for(
     db: Arc<LocalDb>,
     settings: &StorageSettings,
@@ -47,16 +37,12 @@ pub async fn location_binding(
     ))
 }
 
-/// An S3 backend signing through one operation's session.
 pub struct SessionBackend {
     pub backend: S3Backend,
     pub binding: Arc<SlotS3Binding>,
     pub session: Arc<StorageUse>,
 }
 
-/// The S3 backend `settings` configure, signing through a session opened for
-/// `purpose` on behalf of `cause`, or `None` for local storage. The caller
-/// finishes the session when the operation ends.
 pub async fn s3_backend(
     db: Arc<LocalDb>,
     settings: &StorageSettings,
@@ -86,9 +72,6 @@ pub async fn location_backend(
     })
 }
 
-/// The process-lifetime archive backend `settings` configure, signing
-/// through an [`ArchiveSigner`] caused by this installation's orchestrator,
-/// or `None` for local storage.
 pub async fn archive_backend(
     db: Arc<LocalDb>,
     settings: &StorageSettings,
@@ -101,9 +84,8 @@ pub async fn archive_backend(
     Ok(Some((signed_s3_backend(target, signer.clone())?, signer)))
 }
 
-/// [`check`] against the workspace settings in `config_dir`, read fresh. It
-/// deliberately tests the saved backend, not the one this process booted
-/// with, so the operator can test a backend change before restarting into it.
+// WHY: tests the saved settings, not the backend this process booted with, so the operator can test
+// a backend change before restarting into it.
 pub async fn check_configured(
     db: Arc<LocalDb>,
     config_dir: &std::path::Path,
@@ -117,11 +99,6 @@ pub async fn check_configured(
     .await
 }
 
-/// List one key under the configured prefix through the configured backend:
-/// the smallest request that proves the slot, its grant and the remote all
-/// answer, journaled as one `check` act caused by `cause`. `Err` is the
-/// broker's refusal, the store's reason, or the remote's error, never a
-/// credential.
 pub async fn check(
     db: Arc<LocalDb>,
     settings: &StorageSettings,
@@ -165,9 +142,6 @@ pub async fn check_location(
     })
 }
 
-/// A secret slot the storage backend may sign through: the label it was
-/// supplied with, the name `storage.backend.credentials.slot` refers to it
-/// by, and the project it is scoped to. Nothing else about the slot.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EligibleSlot {
@@ -176,16 +150,12 @@ pub struct EligibleSlot {
     pub project: Option<String>,
 }
 
-/// The slots a backend could use, or why the secret store cannot say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EligibleSlots {
     Ready(Vec<EligibleSlot>),
     Unavailable(String),
 }
 
-/// Every supplied slot whose standing grant binds the storage backend, and,
-/// with `origin`, that origin as its audience: the slots a backend there
-/// could sign through. Reads metadata only and never unseals a value.
 pub async fn eligible_backend_slots(
     db: &Arc<LocalDb>,
     origin: Option<&str>,
@@ -194,9 +164,6 @@ pub async fn eligible_backend_slots(
     eligible_backend_slots_in(db, origin, store).await
 }
 
-/// [`eligible_backend_slots`] given whether the sealed store can answer
-/// (`Some(reason)` when it cannot), asked before any row is read so an empty
-/// list never stands for a store that could not say.
 pub(crate) async fn eligible_backend_slots_in(
     db: &Arc<LocalDb>,
     origin: Option<&str>,
@@ -241,12 +208,9 @@ pub(crate) async fn eligible_backend_slots_in(
     Ok(EligibleSlots::Ready(slots))
 }
 
-/// The archive drain as the storage settings page shows it: `None` when this
-/// process spawned no drain.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DrainView {
-    /// Spawned and not yet completed.
     pub active: bool,
     pub objects_migrated: Option<i64>,
     pub remaining_objects: Option<i64>,
@@ -257,8 +221,6 @@ pub struct DrainView {
     pub last_pass_at: Option<i64>,
 }
 
-/// The drain this process spawned, from its stored totals; active with no
-/// counts before its first pass.
 pub async fn archive_drain(db: &cairn_core_base::db::DbState) -> Result<Option<DrainView>, String> {
     if !db.archive_drain_spawned() {
         return Ok(None);
@@ -313,8 +275,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A store that cannot answer is reported as such even when no slot rows
-    /// exist, so an empty list always means an empty answer.
     #[tokio::test]
     async fn an_unavailable_store_is_never_an_empty_list() {
         let dir = tempfile::tempdir().unwrap();
@@ -335,8 +295,7 @@ mod tests {
         );
     }
 
-    /// The check reports the origin requests are sent to, which for a
-    /// virtual-hosted bucket is the bucket's own host, not the endpoint.
+    // WHY: a virtual-hosted bucket is addressed at the bucket's own host, not the endpoint.
     #[test]
     fn the_reported_origin_is_where_requests_go() {
         assert_eq!(

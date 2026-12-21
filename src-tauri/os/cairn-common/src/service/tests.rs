@@ -1,6 +1,3 @@
-//! Cross-platform coverage for the pure unit generators. They compile on every
-//! host, so one machine can assert what all three service managers will be told.
-
 use std::path::PathBuf;
 
 use super::*;
@@ -38,9 +35,6 @@ fn plist_carries_program_arguments_env_and_logs() {
     assert_eq!(out.matches("<integer>8192</integer>").count(), 2);
 }
 
-/// An always-on daemon is restarted whatever its exit status, on both
-/// managers, and inherits launchd's own throttle default rather than naming
-/// one.
 #[test]
 fn always_on_supervision_keeps_alive_unconditionally() {
     let out = plist_contents(&spec());
@@ -52,19 +46,14 @@ fn always_on_supervision_keeps_alive_unconditionally() {
     assert!(unit.contains("RestartSec=5"));
 }
 
-/// Both service managers express one cadence from one number. This is the guard
-/// against the platforms drifting apart: a change to the delay has to move both
-/// generated units or fail here.
 #[test]
 fn retry_on_failure_expresses_one_cadence_on_both_managers() {
     let mut spec = spec();
     spec.supervision = Supervision::retry_on_failure(60);
 
     let plist = plist_contents(&spec);
-    // A clean exit is a decision and stays stopped…
     assert!(plist.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
     assert!(!plist.contains("<key>KeepAlive</key>\n\t<true/>"));
-    // …and a failure waits the shared interval, overriding launchd's 10s default.
     assert!(plist.contains("<key>ThrottleInterval</key>\n\t<integer>60</integer>"));
 
     let unit = systemd_unit_contents(&spec);
@@ -81,8 +70,6 @@ fn systemd_unit_has_execstart_env_and_install_target() {
     assert!(out.contains("WantedBy=default.target"));
 }
 
-/// A child the kernel OOM-kills is not the daemon's end, and a daemon that
-/// keeps failing is retried rather than parked by systemd's start limit.
 #[test]
 fn systemd_unit_survives_a_childs_oom_kill_and_never_latches_off() {
     let unit = systemd_unit_contents(&spec());
@@ -94,8 +81,6 @@ fn systemd_unit_survives_a_childs_oom_kill_and_never_latches_off() {
     );
 }
 
-/// Only a daemon that bounds its own exit names a short stop window; the rest
-/// keep systemd's default.
 #[test]
 fn systemd_stop_timeout_is_written_only_when_the_spec_names_one() {
     assert!(!systemd_unit_contents(&spec()).contains("TimeoutStopSec"));
@@ -114,20 +99,15 @@ fn facts(mem_total_kib: u64, threads_max: u64) -> MachineFacts {
     }
 }
 
-/// The fleet's machines as measured (`MemTotal`, `threads-max`), and the
-/// bounds each gets: a quarter of the machine left to the host, at least
-/// 4 GiB and at most 16 GiB, in 256 MiB steps.
 #[test]
 fn unit_bounds_are_sized_from_each_fleet_machine() {
     let table = [
-        // bgsrv-ub2: 15.37 GiB. The 14.1 GiB rustc dies at 11.25 GiB.
         (
             "bgsrv-ub2",
             facts(16_116_228, 124_760),
             45 * GRANULE,
             18_714,
         ),
-        // bbs: 61.9 GiB, a quarter of it reserved.
         ("bbs", facts(64_907_853, 505_800), 185 * GRANULE, 75_870),
     ];
     for (host, facts, memory_max_bytes, tasks_max) in table {
@@ -141,7 +121,6 @@ fn unit_bounds_are_sized_from_each_fleet_machine() {
             "{host}"
         );
     }
-    // The tighter of the kernel's two task ceilings is the one shared.
     let pid_bound = MachineFacts {
         pid_max: 32_768,
         ..facts(16_116_228, 124_760)
@@ -171,8 +150,6 @@ fn the_host_reserve_has_a_floor_a_cap_and_never_takes_half() {
     assert_eq!(memory(0), 0);
 }
 
-/// A kernel update that moves `MemTotal` by a few MiB does not change the
-/// unit, so it does not rewrite it.
 #[test]
 fn a_few_mib_of_memtotal_drift_leave_the_unit_text_alone() {
     let unit = |kib: u64| {
@@ -217,9 +194,6 @@ fn a_bounded_unit_says_so_and_an_unbounded_one_says_nothing() {
     }
 }
 
-/// Only the generation that rewrote its unit with a watchdog restarts to be
-/// armed; the restarted one, which finds the unit current, never does, even
-/// if it was not armed either, so it cannot loop.
 #[test]
 fn only_the_rewriting_generation_restarts_to_arm_its_watchdog() {
     let mut bounded = spec();
@@ -239,8 +213,6 @@ fn only_the_rewriting_generation_restarts_to_arm_its_watchdog() {
     );
 }
 
-/// The page reports what the kernel enforces on the unit's own cgroup, not
-/// what the template asked for.
 #[test]
 fn enforced_bounds_are_read_from_the_units_cgroup() {
     let root = tempfile::tempdir().unwrap();
@@ -271,7 +243,6 @@ fn enforced_bounds_are_read_from_the_units_cgroup() {
             host_memory_bytes: None,
         })
     );
-    // An installation from before bounds: every limit reads `max`.
     for file in ["memory.max", "memory.swap.max", "pids.max"] {
         std::fs::write(unit.join(file), "max\n").unwrap();
     }
@@ -287,7 +258,6 @@ fn the_units_own_cgroup_is_recognized_on_v2_and_v1() {
         "12:memory:/user.slice\n1:name=systemd:/user.slice/user@1000.service/cairn-test.service\n",
         "cairn-test.service"
     ));
-    // A login session's scope, or another unit, is not this unit.
     assert!(!cgroup_is_unit(
         "0::/user.slice/user-1000.slice/user@1000.service/app.slice/cairn-orch.service\n",
         "cairn-test.service"
@@ -301,7 +271,6 @@ fn a_drifted_unit_is_rewritten_and_reloaded_only_by_its_own_process() {
     std::fs::write(&path, "[Service]\nRestartSec=60\n").unwrap();
     let spec = spec();
 
-    // Another unit's process (a dev run, a colocated child) leaves it alone.
     let mut reloaded = false;
     let outcome = refresh_systemd_unit(
         &spec,
@@ -324,7 +293,6 @@ fn a_drifted_unit_is_rewritten_and_reloaded_only_by_its_own_process() {
         Ok(SystemdRefresh::NotTheUnit)
     );
 
-    // The unit's own process rewrites it and reloads, once.
     let mut reloads = 0;
     let outcome = refresh_systemd_unit(
         &spec,
@@ -355,7 +323,6 @@ fn a_drifted_unit_is_rewritten_and_reloaded_only_by_its_own_process() {
     assert_eq!(outcome, Ok(SystemdRefresh::Current));
     assert_eq!(reloads, 1);
 
-    // A current file whose earlier reload failed is reloaded now.
     let outcome = refresh_systemd_unit(
         &spec,
         Some(UNIT_CGROUP),
@@ -369,7 +336,6 @@ fn a_drifted_unit_is_rewritten_and_reloaded_only_by_its_own_process() {
     assert_eq!(outcome, Ok(SystemdRefresh::Reloaded));
     assert_eq!(reloads, 2);
 
-    // Nothing installed is nothing to refresh.
     assert_eq!(
         refresh_systemd_unit(
             &spec,
@@ -382,10 +348,6 @@ fn a_drifted_unit_is_rewritten_and_reloaded_only_by_its_own_process() {
     );
 }
 
-/// The headless runner's shape: its unit launches through a stable
-/// `current/` symlink that activation swaps, while the running binary sees
-/// itself at the versioned path the symlink resolves to. The refresh keeps
-/// the installed program, so the unit never gets pinned to one version.
 #[cfg(unix)]
 #[test]
 fn a_unit_launching_through_a_symlink_keeps_its_symlinked_program() {
@@ -401,7 +363,6 @@ fn a_unit_launching_through_a_symlink_keeps_its_symlinked_program() {
     let path = dir.path().join("cairn-test.service");
     std::fs::write(&path, systemd_unit_contents(&installed)).unwrap();
 
-    // What the running binary would build: its own resolved path.
     let mut running = spec();
     running.exe = std::fs::canonicalize(versioned.join("cairn-test")).unwrap();
     assert_eq!(
@@ -410,7 +371,6 @@ fn a_unit_launching_through_a_symlink_keeps_its_symlinked_program() {
         "the same binary through its symlink is not drift"
     );
 
-    // A template drift is rewritten, and still through the symlink.
     std::fs::write(
         &path,
         systemd_unit_contents(&installed).replace("OOMPolicy=continue\n", ""),
@@ -423,7 +383,6 @@ fn a_unit_launching_through_a_symlink_keeps_its_symlinked_program() {
     let rewritten = std::fs::read_to_string(&path).unwrap();
     assert_eq!(rewritten, systemd_unit_contents(&installed));
 
-    // A unit naming some other binary is drift, and takes the running one.
     let mut elsewhere = spec();
     elsewhere.exe = dir.path().join("old").join("cairn-test");
     std::fs::write(&path, systemd_unit_contents(&elsewhere)).unwrap();
@@ -437,8 +396,6 @@ fn a_unit_launching_through_a_symlink_keeps_its_symlinked_program() {
     );
 }
 
-/// A launchd job that died at startup: not running, its exit code, and how
-/// many times launchd spawned it. Nested blocks that reuse `state` are ignored.
 #[test]
 fn launchctl_print_reports_a_job_that_keeps_dying() {
     let output = "gui/501/computer.cairn.exec = {
@@ -493,8 +450,6 @@ fn launchctl_print_reports_a_running_job_that_never_exited() {
     );
 }
 
-/// A unit between restarts is not running, and its last exit is reported only
-/// because the main process has exited.
 #[test]
 fn systemctl_show_reports_a_unit_waiting_to_restart() {
     let output = "ActiveState=activating\nSubState=auto-restart\nMainPID=0\nExecMainCode=1\nExecMainStatus=78\nNRestarts=5\n";
@@ -520,8 +475,6 @@ fn systemctl_show_reports_a_unit_waiting_to_restart() {
     );
 }
 
-/// The legacy runner's spec as the pre-rename generator shaped it: the home in
-/// `CAIRN_HOME` on launchd and systemd, in `--data-dir` on Windows.
 fn legacy_runner_spec(windows: bool) -> ServiceSpec {
     ServiceSpec {
         label: PRE_RENAME_RUNNER_LABEL.to_string(),
@@ -586,7 +539,6 @@ fn a_launchd_plist_as_plutil_renders_it_reads_back_its_program_and_home() {
             cairn_home: Some(PathBuf::from("/Users/dev/.cairn-executor")),
         }
     );
-    // A unit that names no home leaves the default to the caller.
     let bare = r#"{"ProgramArguments":["/usr/local/bin/cairn-runner","run"]}"#;
     assert_eq!(parse_launchd_plist_json(bare).unwrap().cairn_home, None);
     assert!(parse_launchd_plist_json("not json").is_err());
@@ -621,8 +573,6 @@ fn the_runner_identities_are_distinct_on_every_platform() {
     assert!(legacy.platform_name().is_some());
 }
 
-/// The executor's task never shares a name with any Run value, current or
-/// retired, so evicting one can never remove the other.
 #[test]
 fn the_executor_task_is_named_apart_from_every_run_value() {
     for run_value in [
@@ -657,8 +607,6 @@ fn the_executor_task_is_named_for_its_account() {
     );
 }
 
-/// A logind stand-in: whether the user lingers, whether this session may turn
-/// it on, and whether turning it on actually sticks.
 struct FakeLinger {
     lingering: std::cell::Cell<bool>,
     enable: Result<(), String>,
@@ -739,9 +687,6 @@ fn linger_that_cannot_be_read_is_a_refusal_without_an_enable() {
     assert_eq!(host.enable_calls.get(), 0);
 }
 
-/// A stop covers the current identity and the pre-rename one. One failing must
-/// not leave the other running, so every identity is attempted before the
-/// failures are reported together.
 #[test]
 fn stop_attempts_every_identity_before_reporting_a_failure() {
     let mut attempted = Vec::new();
@@ -760,12 +705,9 @@ fn stop_attempts_every_identity_before_reporting_a_failure() {
     assert_eq!(stop_each(["a", "b"], |_| Ok(())), Ok(()));
 }
 
-/// launchctl for one job that `print` reports loaded for its first
-/// `loaded_prints` reads after bootout, and unloaded after.
 struct FakeLaunchctl {
     loaded_prints: std::cell::Cell<u32>,
     bootstrap: Result<(), String>,
-    /// The bootstrap loads the job even when it reports an error.
     loaded_after_bootstrap: bool,
     calls: std::cell::RefCell<Vec<String>>,
 }

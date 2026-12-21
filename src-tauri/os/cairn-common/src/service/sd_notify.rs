@@ -1,10 +1,5 @@
-//! The systemd watchdog, from the supervised daemon's side.
-//!
-//! A unit with `WatchdogSec=` expects its main process to send `WATCHDOG=1`
-//! on the socket systemd names in `NOTIFY_SOCKET` more often than that
-//! interval, and ends the process when it stops. This is the whole of the
-//! protocol a watchdog needs, so it is written here rather than taken as a
-//! dependency: read the socket and interval once, send one datagram.
+// WHY: The watchdog protocol is one datagram on `NOTIFY_SOCKET`, so it is written here rather than
+// taken as a dependency.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -13,7 +8,6 @@ const NOTIFY_SOCKET: &str = "NOTIFY_SOCKET";
 const WATCHDOG_PID: &str = "WATCHDOG_PID";
 const WATCHDOG_USEC: &str = "WATCHDOG_USEC";
 
-/// The watchdog systemd armed for this process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemdWatchdog {
     socket: String,
@@ -21,20 +15,15 @@ pub struct SystemdWatchdog {
 }
 
 impl SystemdWatchdog {
-    /// How long systemd waits for a notification before ending the process.
     pub fn interval(&self) -> Duration {
         self.interval
     }
 
-    /// Tell systemd this process is alive.
     pub fn notify(&self) -> std::io::Result<()> {
         send(&self.socket, b"WATCHDOG=1")
     }
 }
 
-/// The watchdog `get` describes for the process `own_pid`: `None` when no
-/// socket is named, no interval is set, or the interval is for another
-/// process (systemd sets `WATCHDOG_PID` to the one it watches).
 pub fn watchdog_from_env(
     get: impl Fn(&str) -> Option<String>,
     own_pid: u32,
@@ -54,12 +43,9 @@ pub fn watchdog_from_env(
 
 static WATCHDOG: OnceLock<Option<SystemdWatchdog>> = OnceLock::new();
 
-/// Read the watchdog from this process's environment, once, and remove its
-/// variables so that nothing this process spawns inherits them. Every
-/// command a daemon runs inherits its environment, and a systemd-aware child
-/// (a test daemon, a nested executor) would otherwise try to notify a socket
-/// that accepts only the main process. Call it first thing in `main`, before
-/// any other thread can read the environment.
+// WHY: The variables are removed so nothing this process spawns inherits them: a systemd-aware
+// child would try to notify a socket that accepts only the main process. Call it first thing in
+// `main`, before any other thread can read the environment.
 pub fn take_watchdog_env() -> Option<&'static SystemdWatchdog> {
     WATCHDOG
         .get_or_init(|| {
@@ -72,14 +58,10 @@ pub fn take_watchdog_env() -> Option<&'static SystemdWatchdog> {
         .as_ref()
 }
 
-/// The watchdog [`take_watchdog_env`] read, or `None` when it found none or
-/// was never called.
 pub fn watchdog() -> Option<&'static SystemdWatchdog> {
     WATCHDOG.get().and_then(Option::as_ref)
 }
 
-/// Send `message` to the notify socket `socket`: a filesystem path, or an
-/// abstract socket written with a leading `@`.
 #[cfg(unix)]
 fn send(socket: &str, message: &[u8]) -> std::io::Result<()> {
     use std::os::unix::net::UnixDatagram;
@@ -149,7 +131,7 @@ mod tests {
             None,
             "another process's watchdog"
         );
-        // systemd may leave the pid out; the interval is then this process's.
+        // WHY: systemd may leave the pid out; the interval is then this process's.
         assert!(watchdog_from_env(env(&[armed[0], armed[2]]), 7).is_some());
         assert_eq!(watchdog_from_env(env(&[armed[0], armed[1]]), 4242), None);
         assert_eq!(watchdog_from_env(env(&[armed[1], armed[2]]), 4242), None);

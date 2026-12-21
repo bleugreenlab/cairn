@@ -1,6 +1,3 @@
-//! The production [`ResourcePort`]: each method is the resource function it
-//! names.
-
 use std::sync::Arc;
 
 use cairn_common::query::QueryParam;
@@ -23,7 +20,6 @@ use cairn_core::internal::resource_support::values::{
 };
 use cairn_core_base::storage::{AdHocRead, DbResult, LocalDb};
 
-/// The resource surface as the engine reaches it in production.
 pub struct ResourcesHost;
 
 impl ResourcePort for ResourcesHost {
@@ -144,26 +140,18 @@ impl ResourcePort for ResourcesHost {
                     Err(error) => Prepared::Invalid(error),
                 });
             }
-            // A sign-in through `cairn://models/accounts` reaches the same place a
-            // `cairn://settings` `accounts` patch does, so it is the same boundary.
             if let Some(request) = crate::mutations::models_account_authority(orch, item) {
                 prepared.push(match request {
                     Ok(request) => Prepared::Authority(request),
                     Err(error) => Prepared::Invalid(error),
                 });
             }
-            // Cairn's own inference records say what its inference machines run,
-            // shell included, which is the place the `inference` settings section
-            // reaches.
             if let Some(request) = crate::mutations::inference_records_authority(item) {
                 prepared.push(match request {
                     Ok(request) => Prepared::Authority(request),
                     Err(error) => Prepared::Invalid(error),
                 });
             }
-            // Minting, importing or granting remote use to a served-API client
-            // widens who may spend this workspace's models: the `servedApi`
-            // boundary, whichever carrier reaches it.
             if let Some(request) =
                 crate::mutations::models_clients::models_client_authority(orch, item).await
             {
@@ -172,13 +160,9 @@ impl ResourcePort for ResourcesHost {
                     Err(error) => Prepared::Invalid(error),
                 });
             }
-            // Moving, parking or unparking work in the asking thread's queue slice
-            // is the operator's to approve; a thread asks with a card.
             if let Some(outcome) = crate::mutations::queue_authority(orch, request, item).await {
                 prepared.push(outcome);
             }
-            // Removing a stored object deletes its bytes for every reader; only
-            // the operator allows it, whoever owns the issue it was attached in.
             if let Some(outcome) =
                 crate::mutations::attachment_removal_authority(orch, request, item).await
             {
@@ -191,24 +175,16 @@ impl ResourcePort for ResourcesHost {
             {
                 prepared.push(outcome);
             }
-            // Selecting a machine service runs a standing process outside every
-            // fence, so an agent's `machineServices` patch that widens what runs
-            // on a machine asks the operator with a card for exactly that act.
             if let Some(outcome) =
                 crate::mutations::machine_services_authority(orch, request, item).await
             {
                 prepared.push(outcome);
             }
-            // Leasing a whole machine holds every other caller's work off it,
-            // so an agent's acquire asks the operator once, unless a standing
-            // grant covers its project or thread.
             if let Some(outcome) =
                 crate::mutations::executor_lease_authority(orch, request, item).await
             {
                 prepared.push(outcome);
             }
-            // Exempting one branch from replay is the operator's to approve; an
-            // agent's `catch-up-mode` write on a node's rebase page asks with a card.
             if let Some(outcome) = crate::mutations::rebase_authority(orch, request, item).await {
                 prepared.push(outcome);
             }
@@ -218,9 +194,6 @@ impl ResourcePort for ResourcesHost {
                     Err(error) => Prepared::Invalid(error),
                 });
             }
-            // A request raised here suspends the caller's turn until the operator
-            // answers, which the agent can only plan around if the action it read
-            // said so. Every gate test that drives a write passes through here.
             #[cfg(debug_assertions)]
             {
                 let raises = prepared

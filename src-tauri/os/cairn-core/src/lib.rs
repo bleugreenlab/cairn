@@ -1,23 +1,14 @@
-//! Cairn Core provides Cairn's publishable domain model plus a narrow set of
-//! stable, data-oriented operations.
-//!
-//! The default public surface is intentionally small. Host/runtime wiring used by
-//! the desktop app and server is available only through the `internal-api`
-//! feature, via the unstable `internal` module, and is explicitly unstable.
-
-// The layout of the deepest test futures (a notice fanned out through job
-// writers that each refresh run-queue activity) exceeds the default 128.
+// WHY: the deepest test futures (a notice fanned out through job writers that
+// each refresh run-queue activity) exceed the default limit of 128.
 #![recursion_limit = "256"]
 
-// The unit tests are written against the `test-utils` surface, and the crate
-// deliberately does not enable it on itself through a dev-dependency: that
-// would make this test unit wait for a second compile of the library.
+// WHY: the crate deliberately does not enable `test-utils` on itself through a
+// dev-dependency; that would make this test unit wait for a second library compile.
 #[cfg(all(test, not(feature = "test-utils")))]
 compile_error!(
     "cairn-core's tests need `--features test-utils`; `bun run test:rust -p cairn-core` adds it"
 );
 
-// ── Domain operations ──────────────────────────────────
 pub mod action_configs;
 pub mod action_runs;
 pub mod address_read;
@@ -47,8 +38,8 @@ pub mod project_notice;
 pub mod projects;
 pub mod publications;
 pub mod storage_settings;
-// The detached rebuild consumer and its kernel trust checks are macOS-only;
-// Unix builds keep the reader available for fixture tests, never dispatch it.
+// WHY: the detached rebuild consumer and its kernel trust checks are macOS-only;
+// Linux keeps the reader only for fixture tests and never dispatches it.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub mod rebuilds;
 pub mod runs;
@@ -72,7 +63,6 @@ pub mod web_providers;
 pub mod workflow_journal;
 pub mod workflow_progress;
 
-// ── Stable public operations ───────────────────────────
 pub use backends::SessionStart;
 pub use resource_support::paging::ReadLimits;
 
@@ -90,7 +80,6 @@ pub mod log_capture;
 #[cfg(any(test, feature = "test-utils"))]
 mod stack_headroom;
 
-// ── Stable data/config surface ─────────────────────────
 pub mod error;
 pub use error::CairnError;
 
@@ -101,9 +90,6 @@ pub mod credentials;
 pub mod docs;
 pub mod github;
 pub mod ingress;
-// `models` and `db_records` descend into cairn-db (with the storage engine);
-// re-exported here at their original crate paths so `crate::models` and
-// `crate::db_records` consumers compile unchanged.
 pub use cairn_db::models;
 pub mod output_schemas;
 pub mod references;
@@ -115,7 +101,6 @@ pub mod system_prompt;
 pub mod transcripts;
 pub mod upstream_contributions;
 
-// ── Internal implementation modules ────────────────────
 mod agent_process;
 mod backends;
 mod build_center;
@@ -149,15 +134,6 @@ mod vcs_maintenance;
 mod voice;
 mod workspace;
 
-// Cross-engine parity tests comparing the fff worktree index (cairn-symbols)
-// against this crate's canonical ripgrep walk. Only cairn-core sees both
-// engines, so the comparison is anchored here rather than in cairn-symbols.
-
-/// Unstable app-facing API used by Cairn host crates.
-///
-/// This surface exists so the desktop app and server can share runtime wiring
-/// without making those implementation details part of the default semver
-/// contract for published `cairn-core` releases.
 #[cfg(feature = "internal-api")]
 pub mod internal;
 

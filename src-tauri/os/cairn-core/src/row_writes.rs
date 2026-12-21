@@ -1,17 +1,3 @@
-//! The operator's row writes into a thread's database, made through an
-//! instrument: a page's frame (`pages::write`) or the app's database browser
-//! (`db_browser`).
-//!
-//! Both are one authority class (cairn/5517, cairn/5914): a verified operator
-//! writing rows of exactly one thread's tables through the row grammar
-//! (`append` to a table, `patch` or `delete` of a row or of a `where=`-scoped
-//! set of rows), with no SQL, no commit, and no approval boundary. They differ
-//! only in which tables an instrument may name (a page's manifest; the one
-//! thread the browser is showing), so each gate is its caller's. Everything
-//! else lives here, once: reading a change as a row write, the dispatch that
-//! carries the typed origin (the only place one is built outside tests), and
-//! the journal that attributes each row.
-
 use cairn_common::authorization::AuthorityMutation;
 use cairn_common::protocol::{DispatchOrigin, RowWriteOrigin};
 use cairn_uri::{parse_uri, CairnResource};
@@ -20,16 +6,12 @@ use serde_json::{Map, Value};
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 
-/// One change as its instrument sent it, every key past `target`, `mode` and
-/// `payload` refused.
 pub(crate) struct Change<'a> {
     pub object: &'a Map<String, Value>,
     pub target: String,
     pub mode: String,
 }
 
-/// `change` read as `{target, mode, payload}`, or the refusal. `noun` names the
-/// instrument ("a page").
 pub(crate) fn read_change<'a>(change: &'a Value, noun: &str) -> Result<Change<'a>, String> {
     let object = change
         .as_object()
@@ -57,23 +39,16 @@ pub(crate) fn read_change<'a>(change: &'a Value, noun: &str) -> Result<Change<'a
     })
 }
 
-/// A thread-database table or row that a canonical write target names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowTarget {
-    /// The project segment, as the URI spelled it.
     pub project: String,
     pub home: cairn_uri::ThreadHome,
     pub table: String,
-    /// One row (`.../<table>/<pk>`) rather than the table.
     pub row: bool,
-    /// The table, scoped by `where=` (a collection patch or delete).
     pub scoped: bool,
 }
 
 impl RowTarget {
-    /// What `mode` does to this target, or `None` when the row grammar has no
-    /// such write: `append` to a table, `patch` or `delete` of a row or of a
-    /// `where=`-scoped table.
     pub(crate) fn mutation(&self, mode: &str) -> Option<AuthorityMutation> {
         match (self.row, self.scoped, mode) {
             (false, false, "append") => Some(AuthorityMutation::Create),
@@ -83,7 +58,6 @@ impl RowTarget {
         }
     }
 
-    /// The canonical collection URI the change writes into.
     pub(crate) fn collection(&self) -> String {
         cairn_uri::build_db_table_uri(
             &format!(
@@ -95,10 +69,6 @@ impl RowTarget {
     }
 }
 
-/// A canonical, home-resolved `target` as a thread-database row target.
-/// `Ok(None)` when it names anything else; a refusal for a fragment, or for
-/// any query but the `where=` that scopes a collection patch or delete (the
-/// write path parses and enforces the `where=` itself).
 pub(crate) fn row_target(resolved: &str, target: &str) -> Result<Option<RowTarget>, String> {
     if resolved.contains('#') {
         return Err(format!("{target}: a write target carries no fragment"));
@@ -146,16 +116,13 @@ pub(crate) fn row_target(resolved: &str, target: &str) -> Result<Option<RowTarge
     })
 }
 
-/// One gated change, canonical and ready to dispatch.
 pub(crate) struct GatedChange {
     pub item: Value,
     pub mutation: AuthorityMutation,
-    /// The canonical row collection the change writes into.
     pub collection: String,
 }
 
 impl GatedChange {
-    /// `change` with its target replaced by the canonical `resolved`.
     pub(crate) fn new(
         change: &Change<'_>,
         resolved: String,
@@ -176,17 +143,12 @@ impl GatedChange {
     }
 }
 
-/// Why an instrument's write input was not taken.
 #[derive(Debug)]
 pub(crate) enum InputError {
-    /// The input is malformed.
     BadRequest(String),
-    /// The input carries a key no instrument may send.
     Refused(String),
 }
 
-/// The write input's changes and atomic flag, refusing every other key.
-/// `command` names the door (`page_write`), `noun` the instrument ("a page").
 pub(crate) fn split_input(
     input: &Value,
     command: &str,
@@ -230,10 +192,8 @@ pub(crate) fn split_input(
     Ok((changes, atomic))
 }
 
-/// Dispatch gated changes through the write path as `origin`, returning the
-/// write path's raw change report. The write path confines a row-write origin
-/// to row writes in its one thread and never lets it cross an approval
-/// boundary, whatever the gate above it admitted.
+// WHY: the write path, not the caller's gate, confines a row-write origin to row writes in its one
+// thread and never lets it cross an approval boundary.
 pub(crate) async fn dispatch(
     orch: &Orchestrator,
     origin: &RowWriteOrigin,
@@ -255,8 +215,6 @@ pub(crate) async fn dispatch(
     orch.callbacks().write_gated_rows(orch, &request).await
 }
 
-/// The URIs a change report names as written: each applied change's row URI
-/// (every row's, for a bulk append), or its target when it names none.
 pub(crate) fn written_uris(report: &Value) -> Vec<String> {
     report
         .get("applied")
@@ -291,7 +249,6 @@ pub(crate) fn written_uris(report: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Each failure a change report carries, as `target: error`.
 pub(crate) fn failures(report: &Value) -> Vec<String> {
     report
         .get("failures")
@@ -317,16 +274,12 @@ pub(crate) fn failures(report: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether a change report asks for an answer: unreachable past a row gate,
-/// and closed if it is ever reached, since an instrument has no one to answer.
 pub(crate) fn is_blocking(report: &Value) -> bool {
     report
         .get("blocking")
         .is_some_and(|blocking| !blocking.is_null())
 }
 
-/// Journal every applied change as `origin`'s actor, through its instrument:
-/// one event per row, matched to its gated change by index.
 pub(crate) async fn journal(
     orch: &Orchestrator,
     origin: &RowWriteOrigin,

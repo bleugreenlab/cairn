@@ -1,5 +1,3 @@
-//! Permission handoff and the engine's withdrawal transaction.
-
 use crate::models::{TurnStartReason, TurnState, TurnYieldReason};
 use crate::orchestrator::Orchestrator;
 use crate::runs::durable_suspend;
@@ -14,7 +12,6 @@ use cairn_db::turso::params;
 
 use cairn_core_base::handoff::{HandoffClosed, WithdrawalCause};
 
-/// The stored `response` of a withdrawn request.
 fn withdrawn_response_json(cause: WithdrawalCause) -> String {
     serde_json::json!({ "withdrawn": { "cause": cause } }).to_string()
 }
@@ -23,8 +20,6 @@ fn withdrawn_response_json(cause: WithdrawalCause) -> String {
 mod withdrawal_cause_tests {
     use super::*;
 
-    /// Rows withdrawn under the handoff vocabulary still read back, and every
-    /// cause round-trips through the stored response.
     #[test]
     fn withdrawal_causes_round_trip_including_stored_handoff_values() {
         for (stored, cause) in [
@@ -52,13 +47,11 @@ mod withdrawal_cause_tests {
     }
 }
 
-/// The cause stored on a withdrawn request, or `None` if it cannot be read.
 pub fn withdrawn_cause(response: Option<&str>) -> Option<WithdrawalCause> {
     let value = serde_json::from_str::<serde_json::Value>(response?).ok()?;
     serde_json::from_value(value.get("withdrawn")?.get("cause")?.clone()).ok()
 }
 
-/// What every answer surface says to an answer that arrived after withdrawal.
 pub fn withdrawn_notice(cause: Option<WithdrawalCause>) -> String {
     let cause = cause
         .map(WithdrawalCause::sentence)
@@ -69,10 +62,6 @@ pub fn withdrawn_notice(cause: Option<WithdrawalCause>) -> String {
     )
 }
 
-/// What the agent is told when its permission is withdrawn after its provider
-/// turn ended: the content of the successor turn the withdrawal continues
-/// into. It says what the open-turn case's failed call says. [`withdrawn_notice`]
-/// is for a late answerer, and its "no turn was started" would be false here.
 fn withdrawn_continuation_notice(cause: WithdrawalCause) -> String {
     format!(
         "The permission you were waiting on was withdrawn before it was answered: {}. No \
@@ -81,20 +70,14 @@ fn withdrawn_continuation_notice(cause: WithdrawalCause) -> String {
     )
 }
 
-/// Whether a permission wait can learn that its handoff closed.
-///
-/// Only the executor-relayed fence wait is watched: every other caller holds
-/// its own callback open for as long as the wait runs.
 pub(crate) enum Handoff {
     Unwatched,
     Watched(tokio::sync::watch::Receiver<Option<HandoffClosed>>),
 }
 
 impl Handoff {
-    /// How long to wait inline before suspending. A relayed wait carries a
-    /// callback the runner cannot see, which an older executor abandons at a
-    /// flat 30 s even while its batch keeps running, so it answers inside that
-    /// (`callback_contract::RELAYED_FENCE_WAIT_BUDGET`).
+    // WHY: an older executor abandons a relayed fence callback at a flat 30 s even while its
+    // batch keeps running, so a watched wait answers inside `RELAYED_FENCE_WAIT_BUDGET`.
     pub(crate) fn budget(&self) -> std::time::Duration {
         match self {
             Self::Unwatched => INLINE_DURABLE_WAIT_BUDGET,
@@ -102,7 +85,6 @@ impl Handoff {
         }
     }
 
-    /// The closure observed so far, without waiting.
     pub(crate) fn observed(&self) -> Option<HandoffClosed> {
         match self {
             Self::Unwatched => None,
@@ -110,7 +92,6 @@ impl Handoff {
         }
     }
 
-    /// Resolve once the handoff closes; never, for an unwatched one.
     pub(crate) async fn closed(&mut self) -> HandoffClosed {
         let Self::Watched(rx) = self else {
             return std::future::pending().await;
@@ -120,21 +101,12 @@ impl Handoff {
                 return cause;
             }
             if rx.changed().await.is_err() {
-                // The sender always records a cause before it is dropped, so
-                // reaching here means it was dropped without one.
                 return rx.borrow().unwrap_or(HandoffClosed::ContextDropped);
             }
         }
     }
 }
 
-/// Close only permissions owned by the stopped batch calls, naming `cause` on
-/// each withdrawn card. Independent asks and provider-native permissions do not
-/// belong to this cancellation.
-///
-/// An answered card's unstarted successor ends `user_stop` whatever the cause:
-/// a provider change is the operator's edit and ends its turns so too, as
-/// `kill_cut_off_reason` records.
 pub(crate) async fn stop_batch_permissions_conn(
     conn: &cairn_db::storage::TrackedConnection,
     run_id: &str,
@@ -163,9 +135,10 @@ pub(crate) async fn stop_batch_permissions_conn(
         let _ = cairn_db::stored_status::notifications::permission_closed(conn, &id, now).await?;
     }
 
-    // An answer may already have won the card's CAS without driving its turn.
-    // Stop and record the competing terminal disposition before the park can
-    // release that driver. Never cancel a newer or running successor here.
+    // WHY: an answer may already have won the card's CAS without driving its turn, so stop
+    // and record this terminal disposition before the park can release that driver. It ends
+    // `user_stop` whatever the cause, as `kill_cut_off_reason` records: a provider change is
+    // the operator's edit. Never cancel a newer or running successor here.
     let mut successors = conn
         .query(
             concat!(
@@ -195,61 +168,35 @@ pub(crate) async fn stop_batch_permissions_conn(
     Ok(())
 }
 
-/// What [`withdraw_permission_request`] did.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Withdrawal {
-    /// The request was no longer pending; nothing changed.
     NotPending,
     Withdrawn {
-        /// An outer run-batch wait the request had taken over was handed back.
         restored_outer_wait: bool,
         hand_back: HandBack,
     },
 }
 
-/// Who continues the yielded turn once its permission is withdrawn.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum HandBack {
-    /// The request carried no turn.
     NoTurn,
-    /// Another pending wait still holds the turn; it stays yielded for that
-    /// wait's own resume.
     HeldByAnotherWait,
-    /// The provider turn was still open, so it was un-yielded in place.
     Unyielded,
-    /// The provider turn has ended and nothing else owns it. The withdrawal
-    /// decided its successor in the same transaction, through the single
-    /// minter [`ensure_host_wait_successor_conn`]; a pending one is continued
-    /// into with the withdrawal notice once the transaction commits.
     ProviderTurnEnded {
         job_id: Option<String>,
         successor: HostWaitSuccessor,
     },
-    /// The caller settles the turn itself ([`HandBackPolicy::None`]); nothing
-    /// was handed back.
     Settled,
 }
 
-/// Whether withdrawing a request may hand its turn back to the provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HandBackPolicy {
-    /// Un-yield the turn in place when its provider turn is still open. A
-    /// handoff closure takes this: the agent is still there to continue.
     Resume,
-    /// Never hand back. An operator Compact withdraws every ask of a session
-    /// it is about to kill, and settles the turn itself; un-yielding it would
-    /// restart work in the session being torn down.
+    // WHY: an operator Compact withdraws every ask of a session it is about to kill and
+    // settles the turn itself; un-yielding would restart work in the session being torn down.
     None,
 }
 
-/// Withdraw a pending permission whose handoff closed, in one transaction:
-/// mark it `withdrawn` with its cause, hand back an outer run-batch wait it had
-/// taken over, recompute owner attention, and un-yield the turn if its
-/// provider turn is still open and no other wait holds it.
-///
-/// Process occupancy is read first: it is the only witness to whether the
-/// provider turn is still open, and it decides between un-yielding and
-/// deferring to a successor owner, never both.
 pub(crate) async fn withdraw_permission_request(
     orch: &Orchestrator,
     run_id: &str,
@@ -261,6 +208,8 @@ pub(crate) async fn withdraw_permission_request(
 ) -> DbResult<Withdrawal> {
     use crate::agent_process::process::RunOccupancy;
 
+    // WHY: process occupancy is the only witness to whether the provider turn is still open;
+    // it decides between un-yielding and deferring to a successor owner, never both.
     let provider_turn_open = policy == HandBackPolicy::Resume
         && predecessor_turn_id.is_some_and(|turn| match orch.process_state.get_occupancy(run_id) {
             Some(RunOccupancy::AwaitingHost { turn_id }) => turn_id == turn,
@@ -478,15 +427,13 @@ fn hand_back_successor(hand_back: &HandBack) -> &HostWaitSuccessor {
     }
 }
 
-/// Whether some wait other than `request_id` still holds `turn_id` yielded: a
-/// pending permission, an unanswered question, or a durable wait. A call held
-/// open on its socket (`agent_waits.hold`) keeps its turn running, not
-/// yielded, so it holds nothing here.
 async fn turn_held_by_another_wait(
     conn: &cairn_db::storage::TrackedConnection,
     turn_id: &str,
     request_id: &str,
 ) -> DbResult<bool> {
+    // WHY: a call held open on its socket (`agent_waits.hold`) keeps its turn running, not
+    // yielded, so it holds nothing here.
     let mut rows = conn
         .query(
             "SELECT EXISTS(SELECT 1 FROM permission_requests \
@@ -585,20 +532,13 @@ pub(crate) async fn yield_turn_for_host(
         i64::from(now),
     )
     .await?;
-    // A parked turn may free its execution's fleet slot.
+    // WHY: a parked turn may free its execution's fleet slot.
     conn.on_commit(cairn_db::admission_hint::evidence_changed);
     Ok(true)
 }
 
-/// Outcome of [`ensure_wait_resolved_successor`].
 pub enum WaitSuccessor {
-    /// The wait's own `WaitResolved` successor — either freshly created (pending,
-    /// unstarted) or an existing one reused on replay.
     Ready(SuccessorTurnUpdate),
-    /// The predecessor already has a DIFFERENT successor from a racing
-    /// continuation (predecessor -> successor is 1:1). The wait must not hijack a
-    /// foreign turn as its own; the caller decides what to do based on `state` (a
-    /// pending foreign turn means the run has NOT resumed yet).
     Collision {
         turn_id: String,
         start_reason: String,
@@ -606,19 +546,6 @@ pub enum WaitSuccessor {
     },
 }
 
-/// Resolve the owned wait's `WaitResolved` successor by explicit identity, WITHOUT
-/// starting it. A yielded predecessor turn has at most one successor, so:
-///
-/// - an existing `wait_resolved` successor is the wait's own — reuse it (idempotent
-///   replay);
-/// - an existing successor with any other `start_reason` is a racing continuation
-///   (e.g. a user steer that resumed the run mid-wait) — report a `Collision` so the
-///   caller does not adopt it;
-/// - no successor yet — create the wait's pending `WaitResolved` turn.
-///
-/// Matching on `start_reason` (not predecessor identity alone) is what keeps the
-/// resolver from hijacking a foreign turn or silently skipping delivery against it
-/// (CAIRN-2970).
 pub async fn ensure_wait_resolved_successor(
     db: &LocalDb,
     run_id: &str,
@@ -645,6 +572,8 @@ pub async fn ensure_wait_resolved_successor(
                     None => None,
                 }
             };
+            // WHY: a racing continuation such as a user steer may already be the predecessor's
+            // successor; matching `start_reason` keeps the wait from adopting a foreign turn.
             if let Some((turn_id, start_reason, state)) = existing {
                 if start_reason == TurnStartReason::WaitResolved.to_string() {
                     return Ok(Some(WaitSuccessor::Ready(SuccessorTurnUpdate {
@@ -674,9 +603,6 @@ pub async fn ensure_wait_resolved_successor(
     .await
 }
 
-/// Who gave an answer, in words the requesting agent and a later answerer can
-/// act on. Every operator transport reads as the operator; an agent's resource
-/// patch names the node that sent it.
 pub(crate) fn answerer_label(
     transport: AppearanceTransport,
     actor: Option<&str>,
@@ -686,8 +612,7 @@ pub(crate) fn answerer_label(
         AppearanceTransport::AuthenticatedOperator
         | AppearanceTransport::AuthenticatedDesktop
         | AppearanceTransport::CompanionApp => "the operator".to_string(),
-        // The actor is the answering agent's serialized principal; rows stored
-        // before the principal was recorded hold the node URI as plain text.
+        // WHY: rows stored before the principal was recorded hold the node URI as plain text.
         AppearanceTransport::ResourcePatch => match actor {
             None => "an agent".to_string(),
             Some(actor) => match serde_json::from_str::<PrincipalRef>(actor) {
@@ -704,8 +629,6 @@ pub(crate) fn answerer_label(
         AppearanceTransport::NonOperatorInvoke => {
             "a signed-in user without operator rights".to_string()
         }
-        // A loopback caller with neither credential: a script, the CLI, an
-        // agent shell. It may say who it is; nothing verified it.
         AppearanceTransport::LocalInvoke => "an unverified local caller".to_string(),
         AppearanceTransport::RemoteClient => "operator via an enrolled device".to_string(),
         AppearanceTransport::Ingress

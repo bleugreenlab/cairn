@@ -1,8 +1,3 @@
-//! A small, wire-neutral read model for companion endpoints.
-//!
-//! This module owns presentation bounds and continuity. Lifecycle interpretation
-//! remains in the canonical execution, job, check, and post queries it calls.
-
 use std::{collections::BTreeMap, sync::Arc};
 
 use cairn_db::turso::params;
@@ -19,6 +14,8 @@ pub const MAX_TEXT_CHARS: usize = 1_000;
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
 pub const MAX_DELTA_FRAME_BYTES: usize = 48 * 1024;
 
+// WHY: examples/generate_ios_companion_wire.rs copies the text between these
+// markers into the generated Swift.
 // IOS_WIRE_DESCRIPTION_BEGIN
 pub struct CompanionProjectionWireDescription {
     pub entities: &'static [(&'static str, &'static [&'static str])],
@@ -152,12 +149,10 @@ impl CompanionSections {
     }
 }
 
-/// The live executions are read through `idx_executions_live` alone, never
-/// their rows, which carry the snapshot. Both predicates are spelled exactly as
-/// the partial index's so Turso can substitute it, and `INDEXED BY` turns any
-/// drift into a `no query solution` error instead of a silent row walk.
-/// `CROSS JOIN` fixes the join order: executions drive the issue lookup, and
-/// ranked issues drive the per-issue execution seek.
+// WHY: both predicates are spelled exactly as `idx_executions_live`'s so Turso
+// substitutes the partial index instead of reading snapshot-carrying rows;
+// `INDEXED BY` turns drift into a `no query solution` error rather than a silent
+// row walk, and `CROSS JOIN` pins the join order.
 const ACTIVE_GRAPH_CTES: &str = "WITH ranked_issues AS (
  SELECT i.id, i.number, i.title, i.status, MAX(ex.started_at) AS latest_started
  FROM executions ex INDEXED BY idx_executions_live CROSS JOIN issues i ON i.id=ex.issue_id
@@ -191,8 +186,6 @@ fn nodes_sql() -> String {
           FROM selected_jobs j LEFT JOIN turns t ON t.id=COALESCE(j.current_turn_id,(SELECT id FROM turns WHERE job_id=j.id ORDER BY created_at DESC,sequence DESC LIMIT 1))")
 }
 
-/// `check_result_cache` is wide (`target_results_json`), so the window sort
-/// carries only the columns the outer select takes.
 fn checks_sql() -> String {
     format!("{ACTIVE_GRAPH_CTES}, latest AS (
           SELECT c.job_id, c.check_name, c.passed, c.failure_kind, c.ran_at,
@@ -201,9 +194,6 @@ fn checks_sql() -> String {
           SELECT job_id,check_name,passed,failure_kind,ran_at FROM latest WHERE rn=1 ORDER BY ran_at DESC,job_id,check_name LIMIT ?4")
 }
 
-/// Section reads per database handle, as `(graph, checks, feed)`. Keyed by the
-/// handle's process-unique instance, so a test counts the reads made against
-/// its own database and not those of a test running beside it.
 #[cfg(test)]
 static SECTION_READS: std::sync::Mutex<std::collections::BTreeMap<u64, (usize, usize, usize)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -216,7 +206,6 @@ fn count_read(db: &LocalDb, bump: fn(&mut (usize, usize, usize))) {
     bump(reads.entry(db.instance()).or_default());
 }
 
-/// The reads counted against `db` since the last call, resetting them.
 #[cfg(test)]
 fn take_read_counts(db: &LocalDb) -> (usize, usize, usize) {
     SECTION_READS
@@ -358,8 +347,6 @@ async fn read_feed(db: &LocalDb) -> Result<BTreeMap<String, CompanionFeedItem>, 
     })).await.map_err(|e|e.to_string())
 }
 
-/// Refresh selected runner-global sections into `baseline`. SQL applies all
-/// ranking and cardinality bounds before rows cross the database boundary.
 pub async fn refresh_companion_snapshot(
     db: Arc<LocalDb>,
     baseline: &CompanionSnapshot,
@@ -371,8 +358,6 @@ pub async fn refresh_companion_snapshot(
         next.issues = i;
         next.executions = e;
         next.nodes = n;
-        // Graph membership selects the nodes whose checks are visible. Refresh
-        // checks with it so newly admitted nodes converge without a later check event.
         next.checks = read_checks(&db).await?;
         next.checks
             .retain(|_, c| next.nodes.contains_key(&c.node_id));
@@ -425,9 +410,6 @@ pub fn diff(old: &CompanionSnapshot, new: &CompanionSnapshot) -> CompanionDelta 
     }
 }
 
-/// Trim a snapshot to an encoded representation while preserving the projection's
-/// global newest-first ranking. The caller supplies the real wire encoder so the
-/// bound includes every transport envelope byte.
 pub fn bound_companion_snapshot(
     s: &mut CompanionSnapshot,
     mut encoded_len: impl FnMut(&CompanionSnapshot) -> Result<usize, String>,
@@ -508,8 +490,6 @@ pub fn bound_companion_snapshot(
     Ok(())
 }
 
-/// Greedily chunks entity operations. Every returned JSON value is independently
-/// decodable and no larger than `ceiling`; an individually oversized entity is rejected.
 pub fn chunk_delta(delta: &CompanionDelta, ceiling: usize) -> Result<Vec<CompanionDelta>, String> {
     let mut chunks = Vec::new();
     let mut current = CompanionDelta::default();
@@ -637,7 +617,6 @@ mod tests {
         db
     }
 
-    /// Every active-graph statement, with the parameters the runtime binds.
     fn active_graph_statements() -> Vec<(&'static str, String, Vec<cairn_db::turso::Value>)> {
         use cairn_db::turso::Value;
         let bounds =
@@ -650,10 +629,6 @@ mod tests {
         ]
     }
 
-    /// An execution's row carries its snapshot, and Turso assembles the whole
-    /// row to read any column (cairn/5894), so the projection reads the live
-    /// set from `idx_executions_live` alone: a scan of the partial index to
-    /// rank issues, and a per-issue seek of it to select executions.
     #[tokio::test]
     async fn active_graph_reads_never_touch_an_execution_row() {
         use crate::execution::approvals::testing::{assert_index_only, query_plan, steps_reaching};
@@ -683,8 +658,6 @@ mod tests {
         }
     }
 
-    /// Finished executions sit outside the partial index; the rewritten reads
-    /// must still exclude them from both membership and issue ranking.
     #[tokio::test]
     async fn finished_executions_neither_appear_nor_rank_issues() {
         let db = projection_db().await;

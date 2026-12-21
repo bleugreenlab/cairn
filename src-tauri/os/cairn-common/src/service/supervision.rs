@@ -1,22 +1,10 @@
-//! Positive proof that this process is the one its service manager supervises,
-//! and that the manager will start it again after a failed exit.
-//!
-//! A runner may end itself deliberately only when something is certain to start
-//! a successor; otherwise ending itself turns a degraded runner into no runner.
-//! So the answer is [`SupervisionProof::Supervised`] only when every check
-//! passes, and anything short of that (a disagreement, an error, a timeout)
-//! is [`SupervisionProof::NotSupervised`] with the reason.
-//!
-//! Cheaper signals are deliberately not trusted. `XPC_SERVICE_NAME` is
-//! inherited by every child of the job, agent shells and build-slot dev
-//! instances included, and `getppid() == 1` is equally true of an orphan, which
-//! is reparented to launchd. Only the manager's own account of which pid it
-//! runs tells the installed runner from a hand-started one beside it.
+// WHY: Cheaper signals are deliberately not trusted. `XPC_SERVICE_NAME` is inherited by every child
+// of the job, agent shells and build-slot dev instances included, and `getppid() == 1` is equally
+// true of an orphan reparented to launchd. Only the manager's own account of which pid it runs
+// tells the installed runner from a hand-started one.
 
 use std::time::{Duration, Instant};
 
-/// Whether a deliberate exit of this process would be followed by a fresh
-/// one, and if not, why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisionProof {
     Supervised,
@@ -36,17 +24,12 @@ impl SupervisionProof {
     }
 }
 
-/// Asks whether this process is supervised. A trait so a test can stand one in.
 pub trait SupervisorProbe: Send + Sync {
     fn probe(&self) -> SupervisionProof;
 }
 
-/// The most one probe may spend across every subprocess it runs.
 pub const PROBE_BUDGET: Duration = Duration::from_secs(5);
 
-/// The installed runner's probe: launchd's `computer.cairn.orch` job on macOS,
-/// the `cairn-orch.service` user unit on Linux, and nothing on Windows, whose
-/// Run-key autostart has no restart policy.
 pub struct RunnerSupervisorProbe;
 
 impl SupervisorProbe for RunnerSupervisorProbe {
@@ -140,8 +123,6 @@ fn platform_probe(_deadline: Instant) -> SupervisionProof {
     SupervisionProof::NotSupervised("no service manager is known on this platform".to_owned())
 }
 
-/// Judge launchd's account of the runner job (`launchctl print`) and its
-/// installed plist (as `plutil -convert json` renders it) for `own_pid`.
 #[cfg(any(target_os = "macos", test))]
 pub fn judge_launchd(print: &str, plist_json: &str, own_pid: u32) -> SupervisionProof {
     let label = super::RUNNER_LABEL;
@@ -166,9 +147,8 @@ pub fn judge_launchd(print: &str, plist_json: &str, own_pid: u32) -> Supervision
     }
 }
 
-/// Whether a plist's `KeepAlive` relaunches a process that exits non-zero.
-/// Only `true` and `{SuccessfulExit: false}` promise that; `false`,
-/// `{SuccessfulExit: true}`, `PathState`, and every other shape do not.
+// WHY: Only `true` and `{SuccessfulExit: false}` relaunch a non-zero exit; `false`,
+// `{SuccessfulExit: true}`, `PathState`, and every other shape do not.
 pub fn launchd_relaunches_failed_exit(plist_json: &str) -> Result<(), String> {
     let plist: serde_json::Value = serde_json::from_str(plist_json)
         .map_err(|error| format!("the LaunchAgent plist could not be parsed: {error}"))?;
@@ -190,13 +170,8 @@ pub fn launchd_relaunches_failed_exit(plist_json: &str) -> Result<(), String> {
     }
 }
 
-/// The `systemctl show` properties [`judge_systemd`] reads.
 pub const SYSTEMD_PROOF_PROPERTIES: &str = "ActiveState,SubState,MainPID,Restart";
 
-/// Judge `/proc/self/cgroup` and `systemctl --user show <unit>
-/// --property=`[`SYSTEMD_PROOF_PROPERTIES`] for `own_pid`: in the unit's
-/// cgroup, the unit active and running (not stopping), its main pid this one,
-/// and a `Restart=` that relaunches a non-zero exit.
 #[cfg(any(target_os = "linux", test))]
 pub fn judge_systemd(
     proc_self_cgroup: &str,
@@ -246,9 +221,6 @@ pub fn judge_systemd(
     }
 }
 
-/// Run `command` to completion, or kill and reap it at `deadline`. Unlike
-/// `Command::output`, which waits as long as the child does, a probe that asks
-/// a hung service manager must still answer.
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub fn run_bounded(
     command: &mut std::process::Command,
@@ -262,8 +234,8 @@ pub fn run_bounded(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("could not start: {error}"))?;
-    // Drained on threads of their own so a child that fills a pipe cannot
-    // block on it while this waits for it to exit.
+    // WHY: Drained on threads of their own so a child that fills a pipe cannot block on it while
+    // this waits for it to exit.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
@@ -311,9 +283,6 @@ mod tests {
 
     const PRINT_RUNNING: &str = "gui/501/computer.cairn.orch = {\n\tactive count = 1\n\tpath = /Users/me/Library/LaunchAgents/computer.cairn.orch.plist\n\tstate = running\n\tprogram = /Applications/cairn.app/Contents/MacOS/cairn-orch\n\truns = 1\n\tpid = 53971\n\tlast exit code = (never exited)\n}\n";
 
-    /// The operator's Mac on 12-09: launchd's job runs pid 53971 from the
-    /// installed app, and a hand-started debug runner beside it (pid 41817)
-    /// shares nothing with it but the binary's name.
     #[test]
     fn only_the_pid_launchd_runs_with_a_relaunching_keep_alive_is_supervised() {
         let keep_alive = r#"{"Label":"computer.cairn.orch","KeepAlive":true}"#;
@@ -392,8 +361,6 @@ mod tests {
         }
     }
 
-    /// A child that outlives the deadline is killed and reaped, and the probe
-    /// answers within the deadline rather than with the child.
     #[cfg(unix)]
     #[test]
     fn a_bounded_run_kills_and_reaps_a_child_past_its_deadline() {
