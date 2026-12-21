@@ -450,7 +450,8 @@ mod tests {
             }
             .describe(),
             "request r1 runs alone: it sets its own build jobs, which nothing priced; \
-             compile-class and unclassified work wait until it ends"
+             outside compiles, exclusive work, and background unclassified work wait; \
+             interactive non-compile work can run when memory fits"
         );
     }
 

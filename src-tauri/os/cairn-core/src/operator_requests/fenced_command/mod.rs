@@ -890,8 +890,8 @@ pub(crate) fn alone(
     Some(FencedCommandAlone {
         reason,
         sentence: format!(
-            "Runs alone on {machine}: {cause}, so {} there.",
-            hold.consequence()
+            "Runs alone on {machine}: {cause}, so {}.",
+            hold.consequence(None)
         ),
     })
 }
@@ -929,7 +929,7 @@ mod alone_tests {
         assert_eq!(alone.reason, FencedCommandAloneReason::CommandSetsJobs);
         assert_eq!(
             alone.sentence,
-            "Runs alone on local: it sets cargo's build jobs itself, so compile-class and unclassified work wait until it ends there."
+            "Runs alone on local: it sets cargo's build jobs itself, so outside compiles, exclusive work, and background unclassified work wait; interactive non-compile work can run when memory fits."
         );
         assert_eq!(alone_for("cargo build --release"), None);
         assert_eq!(alone_for("date; ls; tail -n 20 log"), None);
@@ -946,14 +946,14 @@ mod alone_tests {
         assert_eq!(alone(&specimen, "local", Some(6)), None);
         assert_eq!(
             alone(&specimen, "small", Some(4)).unwrap().sentence,
-            "Runs alone on small: it sets cargo's build jobs to 6, more than its 4-job compile slot, so compile-class and unclassified work wait until it ends there."
+            "Runs alone on small: it sets cargo's build jobs to 6, more than its 4-job compile slot, so outside compiles, exclusive work, and background unclassified work wait; interactive non-compile work can run when memory fits."
         );
         assert!(alone(&specimen, "local", None).is_some());
         assert_eq!(
             alone(&act("cargo build -j $N"), "local", Some(64))
                 .unwrap()
                 .sentence,
-            "Runs alone on local: it sets cargo's build jobs itself, so compile-class and unclassified work wait until it ends there."
+            "Runs alone on local: it sets cargo's build jobs itself, so outside compiles, exclusive work, and background unclassified work wait; interactive non-compile work can run when memory fits."
         );
     }
 }

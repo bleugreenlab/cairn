@@ -12467,6 +12467,11 @@ pub struct LearnedResourceEstimate {
 /// whose room carries cell room. An older executor sends no cell room and is
 /// debited nothing, as before v214; a v214 executor that announces only before
 /// cell-affecting claims leaves a debit until its next frame, as it did.
+///
+/// Admission compatibility (no wire change): hold scope uses the group already
+/// on the wire. An older executor can refuse an interactive offer under its
+/// stricter local policy; the runner handles that existing refusal without
+/// treating the offer as a claim.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 214;
 
 #[cfg(test)]
@@ -16985,40 +16990,41 @@ fn fits_ordinarily(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
             Some(alone.hold.clone()),
         ));
     }
-    // Interactive work that compiles nothing (a shell, a diagnostic, a
-    // recovery command) must run on a machine however busy (tenet 1323). An
-    // interactive compile is fitted as any compile is: its rustc kills a
-    // machine it does not fit as surely as a lane's does (cairn/8171). What
-    // interactive work keeps is precedence over protected headroom holds
-    // (`passes_protected_hold`), the bare disk watermark, and freedom from
-    // closures scoped to non-interactive work.
-    //
-    // Unclassified work is not known to compile nothing: a benchmark script
-    // that runs cargo reads as `other`. On a machine with no compile company
-    // it keeps the exemption, so a shell still runs however busy the machine
-    // is with other work. Beside a compile lane it is held as a compile is,
-    // on memory and by an alone hold, never by capacity: admitted on a
-    // 512 MiB guess beside a starting workspace lane, a script that compiled
-    // 17 GiB took the lane down with it (cairn/8490).
-    //
-    // Work whose caller stated a floor or exclusive admission keeps no
-    // exemption: the statement says it holds what its command does not show
-    // (cairn/8888).
     let compile_company = room.compiling > 0 || room.alone.is_some();
-    let memory_exempt = need.interactive && !need.compile && !need.stated;
+    let interactive_non_compile = need.interactive && !need.compile && !need.exclusive;
+    let memory_exempt = interactive_non_compile && !need.stated;
     if memory_exempt && !(need.unclassified && compile_company) {
         return Ok(());
     }
-    if need.compile || need.unclassified || need.exclusive {
-        // A lane running alone admits its own companion group beside it:
-        // while it holds, nothing outside the group compiles there.
-        if let Some(alone) = room.alone.as_ref().filter(|alone| {
-            need.companion_group.is_none() || alone.hold.group != need.companion_group
-        }) {
-            return Err(memory_short(
-                need.memory_bytes.saturating_add(alone.charge_bytes),
-                Some(alone.hold.clone()),
-            ));
+    if let Some(alone) = room.alone.as_ref().filter(|alone| {
+        let companion = need.companion_group.is_some() && alone.hold.group == need.companion_group;
+        !companion
+            && (need.compile
+                || need.exclusive
+                || (need.unclassified
+                    && (!need.interactive || !alone.hold.allows_interactive_unclassified())))
+    }) {
+        return Err(memory_short(
+            need.memory_bytes.saturating_add(alone.charge_bytes),
+            Some(alone.hold.clone()),
+        ));
+    }
+    if interactive_non_compile && need.unclassified && room.memory.is_none() {
+        if let Some(alone) = room
+            .alone
+            .as_ref()
+            .filter(|alone| alone.hold.allows_interactive_unclassified())
+        {
+            return Err(RoomShort::Closed(RoomClosure {
+                scope: RoomScope::Everything,
+                reason: DeclineReason::Capacity,
+                detail: Some(format!(
+                    "live memory is unreadable beside {}",
+                    alone.hold.describe()
+                )),
+                disk: None,
+                conditions: Vec::new(),
+            }));
         }
     }
     if room
@@ -17140,7 +17146,8 @@ impl AnnouncedRoom {
     pub fn capacity_short(&self, need: &Need) -> CapacityShort {
         CapacityShort {
             compile_slot: need.compile && self.free_slots() == 0,
-            cores: !self.cores_for(need).holds(u64::from(need.cores)),
+            cores: !(need.interactive && !need.compile && !need.exclusive)
+                && !self.cores_for(need).holds(u64::from(need.cores)),
             memory_budget: self
                 .memory_budget
                 .is_some_and(|budget| !budget.holds(need.budget_memory_bytes)),
@@ -18463,9 +18470,6 @@ mod room_tests {
         ));
     }
 
-    /// Classified work that compiles nothing runs beside an alone lane;
-    /// unclassified work is not known to compile nothing and waits for it
-    /// (cairn/8490).
     #[test]
     fn a_lane_running_alone_holds_compiles_and_unclassified_work_only() {
         let mut room = idle();
@@ -18497,6 +18501,95 @@ mod room_tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn interactive_other_respects_hold_scope_and_live_memory() {
+        for (reason, group, shares) in [
+            (AloneReason::CallerStated, Some(7), true),
+            (AloneReason::CommandSetsJobs, None, true),
+            (AloneReason::CallerStated, None, false),
+            (AloneReason::IdleMemoryFallback, None, false),
+        ] {
+            let mut room = idle();
+            room.cores.committed = room.cores.limit;
+            room.compiling = room.slots.slots;
+            room.alone = Some(AloneRoom {
+                hold: AloneHold {
+                    request_id: "lane".into(),
+                    reason,
+                    group,
+                },
+                charge_bytes: 8 * GIB,
+            });
+            for stated in [false, true] {
+                let request = Need {
+                    stated,
+                    ..need(GIB, CellCommandClass::Other, true)
+                };
+                let floor = request.memory_bytes;
+                for free in [floor - 1, floor] {
+                    room.memory = Some(MemoryRoom {
+                        available_bytes: 8 * GIB + free,
+                        owed_bytes: 8 * GIB,
+                        total_bytes: 32 * GIB,
+                    });
+                    assert_eq!(fits(&room, &request).is_ok(), shares && free == floor);
+                }
+                if shares {
+                    for blocked in [
+                        Need {
+                            interactive: false,
+                            ..request.clone()
+                        },
+                        Need {
+                            exclusive: true,
+                            ..request.clone()
+                        },
+                        need(GIB, CellCommandClass::CargoClippy, true),
+                    ] {
+                        assert!(matches!(
+                            fits(&room, &blocked),
+                            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+                                alone_beside: Some(_),
+                                ..
+                            }))
+                        ));
+                    }
+                }
+            }
+            if group.is_some() {
+                room.compiling = 1;
+                room.cores.committed = 0;
+                let sibling = Need {
+                    companion_group: group,
+                    ..need(GIB, CellCommandClass::CargoClippy, false)
+                };
+                assert_eq!(fits(&room, &sibling), Ok(()));
+            }
+            if shares {
+                let plain = need(GIB, CellCommandClass::Other, true);
+                let floored = Need {
+                    stated: true,
+                    ..plain.clone()
+                };
+                room.memory_budget = Some(Allowance {
+                    limit: GIB,
+                    committed: GIB,
+                });
+                assert_eq!(fits(&room, &plain), Ok(()));
+                assert_eq!(fits(&room, &floored), Err(RoomShort::Capacity));
+                let capacity = room.capacity_short(&floored);
+                assert!(capacity.memory_budget && !capacity.cores);
+                room.memory = None;
+                for budget in [room.memory_budget, None] {
+                    room.memory_budget = budget;
+                    for request in [&plain, &floored] {
+                        assert!(matches!(fits(&room, request), Err(RoomShort::Closed(_))));
+                    }
+                }
+            }
+        }
     }
 
     /// Behind a lane that runs alone, the shortfall's inequality is printed
@@ -19311,41 +19404,49 @@ pub enum AloneReason {
 pub mod build_jobs;
 
 impl AloneReason {
-    /// Why the lane runs alone, as a clause: `it sets its own build jobs, which nothing priced`.
-    pub fn cause(&self) -> &'static str {
+    fn allows_interactive_unclassified(self, group: Option<u64>) -> bool {
         match self {
-            Self::CommandSetsJobs => "it sets its own build jobs, which nothing priced",
-            Self::CallerStated => {
-                "its caller stated exclusive admission for work the executor cannot see"
-            }
-            Self::IdleMemoryFallback => {
-                "it was admitted to this idle machine past its available memory"
-            }
+            Self::CommandSetsJobs => true,
+            Self::CallerStated => group.is_some(),
+            Self::IdleMemoryFallback => false,
         }
     }
 
-    /// What the hold does to other work on the machine. Both reasons hold the
-    /// same work: compile-class and unclassified (which is not known to
-    /// compile nothing) wait, and interactive work that compiles nothing runs
-    /// beside it.
-    pub fn consequence(&self) -> &'static str {
-        match self {
-            Self::CommandSetsJobs | Self::CallerStated => {
-                "compile-class and unclassified work wait until it ends"
-            }
-            Self::IdleMemoryFallback => "all other work waits until it ends",
+    pub fn consequence(self, group: Option<u64>) -> &'static str {
+        if self.allows_interactive_unclassified(group) {
+            "outside compiles, exclusive work, and background unclassified work wait; interactive non-compile work can run when memory fits"
+        } else if self == Self::IdleMemoryFallback {
+            "all other work waits until it ends"
+        } else {
+            "compile-class, unclassified, and exclusive work wait until it ends"
         }
     }
 }
 
 impl AloneHold {
-    /// `request r1 runs alone: it sets its own build jobs, which nothing priced; compile-class and unclassified work wait until it ends`
+    fn allows_interactive_unclassified(&self) -> bool {
+        self.reason.allows_interactive_unclassified(self.group)
+    }
+
+    fn cause(&self) -> &'static str {
+        match self.reason {
+            AloneReason::CommandSetsJobs => "it sets its own build jobs, which nothing priced",
+            AloneReason::CallerStated if self.group.is_some() => {
+                "it is a lane in an isolated companion-group batch"
+            }
+            AloneReason::CallerStated => "its caller requested exclusive admission",
+            AloneReason::IdleMemoryFallback => {
+                "it was admitted to this idle machine past its available memory"
+            }
+        }
+    }
+
     pub fn describe(&self) -> String {
         format!(
             "request {} runs alone: {}; {}",
             self.request_id,
-            self.reason.cause(),
-            self.reason.consequence()
+            self.cause(),
+            self.reason.consequence(self.group)
         )
     }
 }
@@ -43520,7 +43621,16 @@ mod stated_admission_tests {
                 group: None,
             }
             .describe(),
-            "request r1 runs alone: its caller stated exclusive admission for work the executor cannot see; compile-class and unclassified work wait until it ends"
+            "request r1 runs alone: its caller requested exclusive admission; compile-class, unclassified, and exclusive work wait until it ends"
+        );
+        assert_eq!(
+            AloneHold {
+                request_id: "r1".into(),
+                reason: AloneReason::CallerStated,
+                group: Some(7),
+            }
+            .describe(),
+            "request r1 runs alone: it is a lane in an isolated companion-group batch; outside compiles, exclusive work, and background unclassified work wait; interactive non-compile work can run when memory fits"
         );
     }
 }

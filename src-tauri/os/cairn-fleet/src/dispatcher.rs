@@ -5109,6 +5109,50 @@ mod tests {
     }
 
     #[test]
+    fn interactive_other_passes_waiting_merge_queue_headroom() {
+        let now = 60_000;
+        let batch = Need {
+            compile: true,
+            unclassified: false,
+            exclusive: true,
+            stated: true,
+            companion_group: Some(7),
+            ..need(8, 40)
+        };
+        let mut merge = waiting(0, &["a"], &batch);
+        merge.seat = Seat::MergeQueue { recovery: false };
+        merge.reserve_from_unix_ms = 0;
+        assert_eq!(merge.seat.entitled_from(), Some(0));
+
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        let mut full = busy(8, 64);
+        full.compiling = full.slots.slots;
+        full.memory.as_mut().unwrap().owed_bytes = 24 * GIB;
+        d.set_room("a", 1, 1, full.clone(), now, &mut yes());
+        let reserved = d.enqueue(merge, now, &mut yes());
+        assert_eq!(offered(&reserved), ["e0"]);
+        assert!(reserved.assigned[0].reserve);
+        d.decline("e0", "a", 1, now, &mut yes());
+        let held = holding(full, 0, &batch);
+        assert_eq!(held.memory.unwrap().free_bytes(), 0);
+        let updated = d.set_room("a", 1, 2, held, now, &mut yes());
+        assert!(updated.assigned.iter().all(|assignment| assignment.reserve));
+        assert!(d.waiting_on("a").iter().any(|(id, _)| id == "e0"));
+
+        let interactive = Need {
+            interactive: true,
+            stated: true,
+            ..need(1, 1)
+        };
+        let mut agent = waiting(1, &["a"], &interactive);
+        agent.priority = CellPriority::AgentInteractive;
+        let assigned = d.enqueue(agent, now, &mut yes());
+        assert_eq!(offered(&assigned), ["e1"]);
+        assert!(!assigned.assigned[0].reserve);
+    }
+
+    #[test]
     fn batch_claims_the_first_vacancy_before_outside_compile_work() {
         let now = 60_000;
         let outside = Need {
