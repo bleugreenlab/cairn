@@ -103,6 +103,240 @@ fn authority_of(frame: &Value) -> (String, String) {
     )
 }
 #[tokio::test]
+async fn overlapping_first_calls_recover_one_resident_without_replaying_old_calls() {
+    let h = harness().await;
+    h.host.recovering_generation.store(41, Ordering::Release);
+    let (first, second, ()) = tokio::join!(
+        call(&h.orch, request("echo", "echo", agent())),
+        call(&h.orch, request("echo", "echo", agent())),
+        async {
+            eventually("the first caller to observe the old generation", || {
+                supervisor(&h.orch)
+                    .status("p", &ServiceOwner::Project, "echo")
+                    .is_some_and(|status| status.state == ServiceState::Recovering)
+            })
+            .await;
+            let recovering = status(&h, "echo");
+            assert_eq!(recovering.generation, Some(41));
+            assert!(recovering
+                .last_error
+                .unwrap()
+                .contains("calls remain active"));
+            assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
+            assert!(h.host.frames_of("call").is_empty());
+            h.host.recovering_generation.store(0, Ordering::Release);
+        }
+    );
+    assert_eq!(first.unwrap()["generation"], 42);
+    assert_eq!(second.unwrap()["generation"], 42);
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 1);
+    assert_eq!(h.host.frames_of("call").len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fresh_supervisor_drains_the_executor_resident_before_its_first_direct_call() {
+    if cairn_sandbox::skip_without_nested_sandbox(
+        "a_fresh_supervisor_drains_the_executor_resident_before_its_first_direct_call",
+    ) {
+        return;
+    }
+    recover_live_executor_resident(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fresh_supervisor_drains_the_executor_resident_on_its_first_due_tick() {
+    if cairn_sandbox::skip_without_nested_sandbox(
+        "a_fresh_supervisor_drains_the_executor_resident_on_its_first_due_tick",
+    ) {
+        return;
+    }
+    recover_live_executor_resident(true).await;
+}
+
+#[cfg(unix)]
+async fn recover_live_executor_resident(scheduled_first: bool) {
+    use cairn_common::executor_protocol::ResidencyHolder;
+    use cairn_fleet::project_services::{host::LeaseHost, protocol::RunnerFrame};
+
+    crate::fleet::service_placement_testing::tests::name_callback_socket();
+    let h = harness().await;
+    let supervisor = supervisor(&h.orch);
+    let install_fresh_host = || {
+        supervisor.install_for_test(
+            Arc::new(LeaseHost::default()),
+            Arc::new(FakeProvider(h.source.clone())),
+        );
+    };
+    install_fresh_host();
+    let source = r#"
+        import { createInterface } from "node:readline";
+        let held;
+        let draining = false;
+        const send = (frame) => console.log(JSON.stringify(frame));
+        for await (const line of createInterface({ input: process.stdin })) {
+            const frame = JSON.parse(line);
+            if (frame.type === "hello") send({type: "ready", methods: ["hold", "echo", "barrier"]});
+            if (frame.type === "call") {
+                if (frame.method === "hold") {
+                    held = frame.id;
+                    console.error("old handler entered");
+                } else send({type: "result", id: frame.id, ok: true, value: held ?? "successor"});
+            }
+            if (frame.type === "cancel" && held === frame.id) {
+                send({type: "result", id: held, ok: true, value: "old call finished"});
+                held = undefined;
+            }
+            if (frame.type === "drain") draining = true;
+            if (draining && !held) {
+                send({type: "drained"});
+                break;
+            }
+        }
+    "#;
+    h.source.put("echo", ECHO_THROUGH_REPLACEMENT, source);
+    match call(&h.orch, request("echo", "echo", agent())).await {
+        Ok(value) => assert_eq!(value, json!("successor")),
+        Err(error) => panic!(
+            "could not boot the old service: {error:?}; log: {:?}",
+            log_texts(&h, "echo").await
+        ),
+    }
+    let target = ServiceRef::project("p", "cairn", "echo");
+    restart(&h.orch, &target, "test").await.unwrap();
+    assert_eq!(target.status(supervisor).unwrap().generation, Some(2));
+    let old_call = call(&h.orch, request("echo", "hold", agent()));
+    let observe_and_restart = async {
+        let cell = target.cell(supervisor);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !log_texts(&h, "echo")
+                .await
+                .iter()
+                .any(|line| line.contains("old handler entered"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the old service began handling its call");
+        let old = cell.serving().unwrap();
+        let id = old.pending.lock().unwrap().keys().next().unwrap().clone();
+        let old_run = old.run_id.clone();
+        let holder = ResidencyHolder::Service {
+            service_id: "project:p:echo".into(),
+        };
+        let old_relay = h
+            .orch
+            .fleet
+            .resident_relays()
+            .relay_of_process(&holder, "svc-2")
+            .unwrap();
+        h.orch.fleet.resident_relays().revoke(&old_relay);
+        old.retiring.store(true, Ordering::Release);
+        supervisor.cells.lock().unwrap().clear();
+        install_fresh_host();
+
+        if !scheduled_first {
+            let mut impatient = request("echo", "echo", agent());
+            impatient.timeout = Some(Duration::from_millis(100));
+            let refused = tokio::time::timeout(Duration::from_secs(2), call(&h.orch, impatient))
+                .await
+                .expect("recovery does not strand a caller")
+                .unwrap_err();
+            assert_eq!(refused.code, "service_recovering");
+            assert_eq!(old.pending_len(), 1);
+            h.source.put(
+                "echo",
+                ECHO_THROUGH_REPLACEMENT,
+                &source.replace(
+                    "if (frame.type === \"hello\") send",
+                    "if (frame.type === \"hello\") await Bun.sleep(6000); if (frame.type === \"hello\") send",
+                ),
+            );
+        }
+        let first_entry = async {
+            if scheduled_first {
+                let owner = ServiceOwner::Project;
+                let entries = cairn_fleet::project_services::declaration::thread_package(
+                    "echo",
+                    TUTOR,
+                    &scheduled("echo"),
+                )
+                .unwrap()
+                .declaration
+                .schedule;
+                recorded_earlier(&h, &owner, "echo", &entries).await;
+                supervisor.projects_current.store(true, Ordering::Release);
+                let rows = schedule::list(&h.orch.db.local, "p", &owner, "echo")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    schedule::fire_due(&h.orch, &target.cell(supervisor), &rows, now_secs()).await,
+                    1
+                );
+                let row = settled(&h, &owner, "echo").await;
+                assert_eq!(
+                    row.last_status.as_deref(),
+                    Some("ok"),
+                    "{:?}",
+                    row.last_error
+                );
+            } else {
+                let mut impatient = request("echo", "echo", agent());
+                impatient.timeout = Some(Duration::from_secs(4));
+                let error = call(&h.orch, impatient).await.unwrap_err();
+                assert_eq!(error.code, "service_recovering");
+                assert_eq!(
+                    target.status(supervisor).unwrap().state,
+                    ServiceState::Starting
+                );
+                assert!(h
+                    .orch
+                    .fleet
+                    .resident_relays()
+                    .relay_of_process(&holder, "svc-3")
+                    .is_some());
+                assert_eq!(
+                    call(&h.orch, request("echo", "echo", agent()))
+                        .await
+                        .unwrap(),
+                    json!("successor")
+                );
+            }
+        };
+        tokio::join!(first_entry, async {
+            eventually("the rebuilt supervisor to observe its resident", || {
+                target
+                    .status(supervisor)
+                    .is_some_and(|status| status.state == ServiceState::Recovering)
+            })
+            .await;
+            assert_eq!(old.pending_len(), 1);
+            assert_eq!(
+                old.phase(),
+                cairn_fleet::project_services::state::Phase::Ready
+            );
+            old.send(&RunnerFrame::Cancel { id }).await.unwrap();
+        });
+        let status = target.status(supervisor).unwrap();
+        assert_eq!(status.state, ServiceState::Running);
+        assert_ne!(old_run, status.run_id);
+        assert_eq!(status.generation, Some(3));
+        let new_relay = h
+            .orch
+            .fleet
+            .resident_relays()
+            .relay_of_process(&holder, "svc-3")
+            .unwrap();
+        assert_ne!(old_relay, new_relay);
+        stop(&h.orch, &target, "test").await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(old_call, observe_and_restart);
+    assert_eq!(answer.unwrap(), json!("old call finished"));
+}
+
+#[tokio::test]
 async fn a_call_starts_the_service_answers_and_revokes_its_bearer() {
     let h = harness().await;
     let value = call(&h.orch, request("echo", "echo", agent()))
@@ -1787,7 +2021,7 @@ async fn recorded_earlier(
 /// and no catch-up, the occurrence that fell due while no runner was up
 /// fires. The project pass that follows the catch-up leaves it serving.
 #[tokio::test]
-async fn a_thread_schedule_fires_at_boot_without_the_catch_up() {
+async fn a_thread_schedule_recovers_a_resident_at_boot_without_the_catch_up() {
     let h = thread_harness().await;
     let payload = scheduled("echo");
     crate::project_services::thread_store::write(
@@ -1816,6 +2050,7 @@ async fn a_thread_schedule_fires_at_boot_without_the_catch_up() {
         "nothing runs before boot"
     );
 
+    h.host.recovering_generation.store(41, Ordering::Release);
     start_at_boot(&h.orch).await;
     assert!(
         !h.orch
@@ -1825,6 +2060,15 @@ async fn a_thread_schedule_fires_at_boot_without_the_catch_up() {
             .load(Ordering::Acquire),
         "boot does not wait for, or stand in for, the catch-up"
     );
+    eventually("the due tick to observe the old generation", || {
+        tutor().status(supervisor(&h.orch)).is_some_and(|status| {
+            status.state == ServiceState::Recovering && status.generation == Some(41)
+        })
+    })
+    .await;
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
+    assert!(h.host.frames_of("call").is_empty());
+    h.host.recovering_generation.store(0, Ordering::Release);
     eventually("the boot-time scheduled call", || {
         h.host.frames_of("call").len() == 1
     })

@@ -15,6 +15,7 @@ pub enum ServiceState {
     #[default]
     Stopped,
     Starting,
+    Recovering,
     Running,
     Backoff,
     Failed,
@@ -26,6 +27,7 @@ impl ServiceState {
         match self {
             ServiceState::Stopped => "stopped",
             ServiceState::Starting => "starting",
+            ServiceState::Recovering => "recovering",
             ServiceState::Running => "running",
             ServiceState::Backoff => "backoff",
             ServiceState::Failed => "failed",

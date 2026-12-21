@@ -230,6 +230,7 @@ pub struct LeaseCore {
     release_notify: tokio::sync::Notify,
     health: Arc<StdMutex<ServicePlacementHealth>>,
     routes: ProcessRoutes,
+    legacy_drains: StdMutex<HashMap<String, u64>>,
     /// The executor last reported lost under this lease.
     machine_lost: tokio::sync::watch::Sender<Option<String>>,
     /// Whether the current outage has been reported, so a machine that stays
@@ -325,6 +326,7 @@ pub async fn acquire_service_lease(
             release_notify: tokio::sync::Notify::new(),
             health: Arc::new(StdMutex::new(ServicePlacementHealth::Ready)),
             routes,
+            legacy_drains: StdMutex::new(HashMap::new()),
             machine_lost: tokio::sync::watch::channel(None).0,
             loss_reported: AtomicBool::new(false),
             _events: events,
@@ -830,6 +832,126 @@ impl LeaseCore {
             process_generation: generation,
             events: receiver,
         })
+    }
+
+    pub async fn recover_services(&self) -> Result<Option<(u64, String)>, ServicePlacementError> {
+        let cell = match self
+            .ports
+            .operate(ResidencyOperation::Renew {
+                fence: self.current_fence(),
+            })
+            .await
+        {
+            ResidencyResult::State { cell } => cell,
+            ResidencyResult::Failed { diagnostic, .. } => {
+                return Err(ServicePlacementError::Operation(diagnostic));
+            }
+            other => {
+                return Err(ServicePlacementError::Operation(format!(
+                    "unexpected service residency state: {other:?}"
+                )));
+            }
+        };
+        let mut recovering = None;
+        for (key, process) in cell.occupancy.live_processes() {
+            if !matches!(&process.kind, cairn_common::executor_protocol::ResidentProcessKind::Service { role, .. } if role == "service")
+            {
+                continue;
+            }
+            if self.routes.lock().unwrap().contains_key(key) {
+                continue;
+            }
+            let generation = key
+                .strip_prefix("svc-")
+                .and_then(|number| number.parse::<u64>().ok())
+                .unwrap_or(process.generation);
+            let reason = self
+                .recover_service(key, Some(process.generation))
+                .await?
+                .map_or_else(
+                    || "checking remaining service residents".into(),
+                    |(_, reason)| reason,
+                );
+            if recovering
+                .as_ref()
+                .is_none_or(|(seen, _)| generation >= *seen)
+            {
+                recovering = Some((generation, reason));
+            }
+        }
+        Ok(recovering)
+    }
+
+    pub async fn recover_service(
+        &self,
+        key: &str,
+        process_generation: Option<u64>,
+    ) -> Result<Option<(u64, String)>, ServicePlacementError> {
+        if self.routes.lock().unwrap().contains_key(key) {
+            return Ok(None);
+        }
+        match self
+            .ports
+            .operate(ResidencyOperation::RecoverService {
+                fence: self.current_fence(),
+                process_key: key.into(),
+                process_generation,
+            })
+            .await
+        {
+            ResidencyResult::State { cell } => {
+                let Some((_, process)) = cell
+                    .occupancy
+                    .live_processes()
+                    .find(|(name, _)| name.as_str() == key)
+                else {
+                    return Ok(None);
+                };
+                let generation = process.generation;
+                let sent = self.legacy_drains.lock().unwrap().get(key) == Some(&generation);
+                if !sent {
+                    let result = self
+                        .ports
+                        .operate(ResidencyOperation::WriteProcessInput {
+                            fence: self.current_fence(),
+                            process_key: key.to_string(),
+                            process_generation: generation,
+                            data: b"{\"type\":\"drain\"}\n".to_vec(),
+                        })
+                        .await;
+                    match result {
+                        ResidencyResult::State { .. } => {
+                            self.legacy_drains
+                                .lock()
+                                .unwrap()
+                                .insert(key.into(), generation);
+                        }
+                        ResidencyResult::Failed { diagnostic, .. } => {
+                            return Err(ServicePlacementError::Operation(diagnostic));
+                        }
+                        other => {
+                            return Err(ServicePlacementError::Operation(format!(
+                                "unexpected service drain result: {other:?}"
+                            )));
+                        }
+                    }
+                }
+                Ok(Some((
+                    generation,
+                    "drain requested; waiting for verified process exit".into(),
+                )))
+            }
+            ResidencyResult::ServiceRecovering {
+                process_generation,
+                reason,
+            } => Ok(Some((process_generation, reason))),
+            ResidencyResult::Failed { diagnostic, .. } => {
+                Err(ServicePlacementError::Operation(diagnostic))
+            }
+            other => Err(ServicePlacementError::Operation(format!(
+                "unexpected service recovery result: {other:?}"
+            ))),
+        }
     }
 
     pub async fn write_input(&self, key: &str, data: &[u8]) -> Result<(), ServicePlacementError> {

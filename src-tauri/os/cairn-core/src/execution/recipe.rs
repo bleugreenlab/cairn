@@ -1897,6 +1897,24 @@ async fn insert_issue_execution_atomic(
                     ));
                 }
             }
+            {
+                use cairn_core_base::storage::RowExt;
+                let mut fix = conn
+                    .query(
+                        "SELECT state FROM merge_queue_fixes WHERE execution_id = ?1",
+                        params![execution.id.as_str()],
+                    )
+                    .await?;
+                if let Some(row) = fix.next().await? {
+                    if row.text(0)? != "open" {
+                        return Err(cairn_core_base::storage::DbError::internal(
+                            "The merge-queue repair this execution was minted for settled before \
+                             it launched (a newer attempt replaced the one it repaired, or the \
+                             fix ended). Nothing was filed.",
+                        ));
+                    }
+                }
+            }
             let now = chrono::Utc::now().timestamp();
             crate::execution::gates::authoring::refuse_cycles_conn(
                 conn, &dbs, &own_db, &issue_id, None, &gates, &satisfied,
@@ -2572,6 +2590,96 @@ mod tests {
             .unwrap();
         assert_eq!(next.seq, 2, "a failed insertion consumes no sequence");
         assert_eq!(next.supersessions.len(), 1);
+    }
+
+    async fn insert_fix(
+        env: &crate::execution::gates::sweep::testing::Env,
+        entry: &str,
+        execution: &str,
+    ) -> cairn_db::storage::merge_queue_fixes::Opened {
+        env.db
+            .execute(
+                "INSERT INTO merge_queue_entries (id, project_id, issue_id, branch, head_sha,
+                     authorization_ref, priority, risk_tier, checked_in_at_ms,
+                     first_checked_in_at_ms, state, state_since_ms, updated_ms, execution_id)
+                 VALUES (?1, 'p', 'i2', 'agent/b', 'head', 'auth', 'normal', 'standard', 1, 1,
+                         'ejected', 1, 1, 'old')",
+                params![entry],
+            )
+            .await
+            .unwrap();
+        cairn_db::storage::merge_queue_fixes::open(
+            &env.db,
+            &cairn_db::storage::merge_queue_fixes::NewFix {
+                entry_id: entry.into(),
+                project_id: "p".into(),
+                issue_id: "i2".into(),
+                incident_ref: None,
+                ejection: "code_failure".into(),
+                landed_sha: "landed".into(),
+                original_head: "head".into(),
+                diagnostics: String::new(),
+                fix_round: 0,
+                execution_id: execution.into(),
+                opened_at_ms: 1,
+                deadline_ms: i64::MAX,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_repair_of_a_replaced_attempt_neither_opens_nor_launches() {
+        use crate::execution::gates::sweep::testing::{count, env};
+        let env = env("repair-replaced.db").await;
+        pending_filing(&env, "old", LaunchIntent::NewAttempt, false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            insert_fix(&env, "entry-before", "repair").await,
+            cairn_db::storage::merge_queue_fixes::Opened::Inserted(_)
+        ));
+
+        let newer = pending_filing(&env, "new", LaunchIntent::NewAttempt, false)
+            .await
+            .unwrap();
+        assert_eq!(newer.supersessions.len(), 1);
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM merge_queue_fixes WHERE entry_id = 'entry-before' AND state = 'withdrawn' AND reason = 'superseded'"
+            )
+            .await,
+            1,
+            "a fix whose launch was still in flight is withdrawn by the supersession"
+        );
+        let Err(refused) =
+            pending_filing(&env, "repair", LaunchIntent::AutomaticTrigger, false).await
+        else {
+            panic!("the in-flight repair launch must be refused");
+        };
+        assert!(refused.contains("Nothing was filed"), "{refused}");
+        assert_eq!(
+            count(&env, "SELECT COUNT(*) FROM executions WHERE id = 'repair'").await,
+            0,
+            "the in-flight launch lands no execution behind the new attempt"
+        );
+
+        assert_eq!(
+            insert_fix(&env, "entry-after", "repair-late").await,
+            cairn_db::storage::merge_queue_fixes::Opened::AttemptReplaced,
+            "an ejection of a replaced attempt's head opens no repair"
+        );
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM merge_queue_fixes WHERE state = 'open'"
+            )
+            .await,
+            0,
+            "a stale repair never holds the new attempt's seat or freezes its branch"
+        );
     }
 
     #[tokio::test]

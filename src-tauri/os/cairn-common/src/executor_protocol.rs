@@ -12742,6 +12742,10 @@ pub struct LearnedResourceEstimate {
 /// `cairn_common::pinned_tls` so a remote GUI client shares it. Pin parsing,
 /// the aws-lc-rs provider and the pin-only, no-expiry verification are
 /// unchanged, so an older executor and an older runner see the same handshake.
+///
+/// Service resident recovery adds a request and reply used only with an
+/// executor advertising service_recovery. Earlier executors omit the flag;
+/// the runner reads their resident state using the existing renewal request.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 217;
 
 #[cfg(test)]
@@ -14799,6 +14803,8 @@ pub struct ExecutorCapabilities {
     /// Additive and defaulted, so not a wire boundary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_command_hold: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub service_recovery: bool,
     /// The bounds this executor's service manager enforces on it and on
     /// everything it runs, read from the kernel rather than from the unit
     /// file. `None` from an executor with no bound: one predating bounds,
@@ -32876,6 +32882,11 @@ pub enum ResidencyOperation {
         fence: ResidencyFence,
         process_key: String,
     },
+    RecoverService {
+        fence: ResidencyFence,
+        process_key: String,
+        process_generation: Option<u64>,
+    },
     WriteProcessInput {
         fence: ResidencyFence,
         process_key: String,
@@ -33016,6 +33027,10 @@ pub enum ResidencyFailureKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum ResidencyResult {
+    ServiceRecovering {
+        process_generation: u64,
+        reason: String,
+    },
     State {
         #[serde(rename = "slot")]
         cell: PersistentCellState,
@@ -38550,6 +38565,7 @@ mod tests {
                 credential_floor_service_residents: false,
                 resident_output_end: false,
                 terminal_command_hold: false,
+                service_recovery: false,
                 service_bounds: None,
                 fence_unavailable: None,
             },

@@ -561,7 +561,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             }
             ResidencyResult::ConflictMaterialized { .. } | ResidencyResult::CheckoutHeld { .. } => {
             }
-            ResidencyResult::Failed { .. } => {}
+            ResidencyResult::ServiceRecovering { .. } | ResidencyResult::Failed { .. } => {}
         }
     }
 
@@ -857,6 +857,7 @@ pub fn residency_operation_holder(operation: &ResidencyOperation) -> Option<&Res
         | ResidencyOperation::Release { fence }
         | ResidencyOperation::StartProcess { fence, .. }
         | ResidencyOperation::StopProcess { fence, .. }
+        | ResidencyOperation::RecoverService { fence, .. }
         | ResidencyOperation::WriteProcessInput { fence, .. }
         | ResidencyOperation::ResizePty { fence, .. }
         | ResidencyOperation::MaterializeConflict { fence, .. }

@@ -132,6 +132,12 @@ pub async fn open(orch: &Orchestrator, entry_id: &str, ejection: Ejection) -> Re
         Opened::Inserted(fix) => fix,
         Opened::Existing(fix) if fix.state == FixState::Open => fix,
         Opened::Existing(_) => return Ok(()),
+        Opened::AttemptReplaced => {
+            log::info!(
+                "merge queue: entry {entry_id} was checked in by a replaced attempt; no fix opens"
+            );
+            return Ok(());
+        }
         Opened::IssueBusy(other) => {
             log::info!(
                 "merge queue: entry {entry_id}'s issue already has fix {} open; no second fix",

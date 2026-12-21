@@ -246,7 +246,7 @@ pub async fn apply(
                         Ok(incarnation) => install(host, &cell, incarnation),
                         Err(error) => {
                             let mut state = cell.state.lock().unwrap();
-                            if state.current.is_none() {
+                            if state.current.is_none() && state.status != ServiceState::Recovering {
                                 state.status = ServiceState::Stopped;
                             }
                             state.last_error = Some(error.message);

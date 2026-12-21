@@ -287,8 +287,13 @@ pub async fn next_seq_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult
     Ok((max_seq + 1) as i32)
 }
 
+pub const FIX_REASON_SUPERSEDED: &str = "superseded";
+
 // WHY: the cascade reaches delegated jobs only through `jobs.execution_id`;
 // delegation materializes a child into its parent's execution, so it carries that id.
+// This runs before the successor is inserted, so every merge-queue repair found
+// here repairs an attempt being replaced. Withdrawing the open fix keeps
+// `repair::sweep` from relaunching it or escalating its fenced execution as failed.
 pub async fn supersede_canonical_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -298,7 +303,13 @@ pub async fn supersede_canonical_conn(
 ) -> DbResult<Vec<Supersession>> {
     let mut rows = conn
         .query(
-            "SELECT id FROM executions WHERE issue_id = ?1 AND lifecycle = 'canonical'",
+            "SELECT id FROM executions
+              WHERE issue_id = ?1
+                AND (lifecycle = 'canonical'
+                     OR (lifecycle = 'parallel'
+                         AND EXISTS (SELECT 1 FROM merge_queue_fixes f
+                                      WHERE f.execution_id = executions.id)))
+              ORDER BY lifecycle = 'parallel', seq",
             params![issue_id],
         )
         .await?;
@@ -306,46 +317,83 @@ pub async fn supersede_canonical_conn(
     while let Some(row) = rows.next().await? {
         targets.push(row.text(0)?);
     }
+    drop(rows);
 
     let mut written = Vec::new();
     for execution_id in targets {
-        let stop_targets = freeze_execution_conn(conn, &execution_id, now).await?;
-        conn.execute(
-            "UPDATE executions SET lifecycle = 'superseded' WHERE id = ?1",
-            params![execution_id.as_str()],
-        )
-        .await?;
-        // WHY: the cascade's job writes recomputed status while lifecycle was still
-        // canonical, so recompute again now that the fence is written.
-        crate::transitions::outcome::recompute_execution_status_conn(conn, &execution_id).await?;
-        crate::transitions::outcome::recompute_issue_status_conn(conn, issue_id).await?;
-
-        let id = cairn_common::ids::mint_child(&execution_id);
-        conn.execute(
-            "INSERT INTO execution_supersessions (
-                 id, issue_id, superseded_execution_id, successor_execution_id,
-                 reason, actor_kind, actor_ref, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                id.as_str(),
+        written.push(
+            supersede_execution_conn(
+                conn,
                 issue_id,
-                execution_id.as_str(),
+                execution_id,
                 successor_execution_id,
-                REASON_SUCCESSOR_CREATED,
-                actor.kind,
-                actor.reference.as_deref(),
+                actor,
                 now,
-            ],
+            )
+            .await?,
+        );
+    }
+    if let Some(open) =
+        cairn_db::storage::merge_queue_fixes::open_for_issue_conn(conn, issue_id).await?
+    {
+        cairn_db::storage::merge_queue_fixes::settle_conn(
+            conn,
+            &open.entry_id,
+            &cairn_db::storage::merge_queue_fixes::Settlement {
+                state: cairn_db::storage::merge_queue_fixes::FixState::Withdrawn,
+                reason: Some(FIX_REASON_SUPERSEDED),
+                reentry_entry_id: None,
+                now_ms: now.saturating_mul(1000),
+            },
         )
         .await?;
-
-        written.push(Supersession {
-            id,
-            superseded_execution_id: execution_id,
-            stop_targets,
-        });
     }
     Ok(written)
+}
+
+async fn supersede_execution_conn(
+    conn: &TrackedConnection,
+    issue_id: &str,
+    execution_id: String,
+    successor_execution_id: &str,
+    actor: &SupersessionActor,
+    now: i64,
+) -> DbResult<Supersession> {
+    let stop_targets = freeze_execution_conn(conn, &execution_id, now).await?;
+    conn.execute(
+        "UPDATE executions SET lifecycle = 'superseded' WHERE id = ?1",
+        params![execution_id.as_str()],
+    )
+    .await?;
+    // WHY: the cascade's job writes recomputed status while lifecycle was still
+    // live, so recompute again now that the fence is written.
+    crate::transitions::outcome::recompute_execution_status_conn(conn, &execution_id).await?;
+    crate::transitions::outcome::recompute_issue_status_conn(conn, issue_id).await?;
+
+    let id = cairn_common::ids::mint_child(&execution_id);
+    conn.execute(
+        "INSERT INTO execution_supersessions (
+             id, issue_id, superseded_execution_id, successor_execution_id,
+             reason, actor_kind, actor_ref, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id.as_str(),
+            issue_id,
+            execution_id.as_str(),
+            successor_execution_id,
+            REASON_SUCCESSOR_CREATED,
+            actor.kind,
+            actor.reference.as_deref(),
+            now,
+        ],
+    )
+    .await?;
+
+    Ok(Supersession {
+        id,
+        superseded_execution_id: execution_id,
+        stop_targets,
+    })
 }
 
 // WHY: runs before the successor insert in the filing transaction, so a failed

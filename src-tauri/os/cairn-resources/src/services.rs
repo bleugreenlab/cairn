@@ -263,7 +263,12 @@ fn status_block(status: Option<&ServiceStatus>, serving: Option<i64>) -> String 
         out.push_str(&format!("- Restarting in: {wait}s\n"));
     }
     if let Some(error) = &status.last_error {
-        out.push_str(&format!("- Last error: {error}\n"));
+        let label = if status.state.as_str() == "recovering" {
+            "Recovery"
+        } else {
+            "Last error"
+        };
+        out.push_str(&format!("- {label}: {error}\n"));
     }
     out
 }

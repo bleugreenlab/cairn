@@ -119,6 +119,7 @@ pub(super) fn fleet_entry_at(
                     credential_floor_service_residents: false,
                     resident_output_end: false,
                     terminal_command_hold: false,
+                    service_recovery: false,
                     service_bounds: None,
                     fence_unavailable: None,
                 },

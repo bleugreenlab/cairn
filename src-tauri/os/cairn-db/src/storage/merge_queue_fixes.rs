@@ -152,6 +152,7 @@ pub enum Opened {
     Existing(QueueFix),
     /// Another entry of the same issue has an open fix; nothing was written.
     IssueBusy(QueueFix),
+    AttemptReplaced,
 }
 
 /// Open `new` in the caller's transaction. Idempotent on the ejected entry.
@@ -162,6 +163,17 @@ pub async fn open_conn(conn: &TrackedConnection, new: &NewFix) -> DbResult<Opene
     if let Some(busy) = open_for_issue_conn(conn, &new.issue_id).await? {
         return Ok(Opened::IssueBusy(busy));
     }
+    let mut replaced = conn
+        .query(
+            "SELECT 1 FROM merge_queue_entries m JOIN executions e ON e.id = m.execution_id \
+             WHERE m.id = ?1 AND e.lifecycle IN ('superseded', 'withdrawn') LIMIT 1",
+            vec![text(&new.entry_id)],
+        )
+        .await?;
+    if replaced.next().await?.is_some() {
+        return Ok(Opened::AttemptReplaced);
+    }
+    drop(replaced);
     conn.execute(
         "INSERT INTO merge_queue_fixes (entry_id, project_id, issue_id, incident_ref, ejection, \
          landed_sha, original_head, diagnostics, fix_round, execution_id, opened_at_ms, \

@@ -416,7 +416,7 @@ async fn acquire_with_logging(
         ResidencyResult::State { cell } => cell,
         // Only `Acquire` reaches here, and it materializes nothing.
         ResidencyResult::ConflictMaterialized { cell, .. } => cell,
-        ResidencyResult::CheckoutHeld { .. } => {
+        ResidencyResult::ServiceRecovering { .. } | ResidencyResult::CheckoutHeld { .. } => {
             return Err(PlacementRefusal::structural(
                 "acquisition returned a held checkout refresh",
             ));
@@ -1198,6 +1198,7 @@ pub mod resident_callback_testing {
                         credential_floor_service_residents: false,
                         resident_output_end: false,
                         terminal_command_hold: false,
+                        service_recovery: false,
                         service_bounds: None,
                         fence_unavailable: None,
                     },

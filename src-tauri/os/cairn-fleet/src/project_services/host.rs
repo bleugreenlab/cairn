@@ -99,7 +99,15 @@ fn process_for(spec: &LaunchSpec) -> ResidentLaunch {
     ResidentLaunch {
         program: "bun".to_string(),
         args: vec!["-e".to_string(), loader],
-        env: spec.env.clone(),
+        env: spec
+            .env
+            .iter()
+            .cloned()
+            .chain(std::iter::once((
+                cairn_common::service_protocol::SERVICE_TIMEOUT_ENV.into(),
+                spec.declaration.limits.call_timeout_seconds.to_string(),
+            )))
+            .collect(),
         runtime_assets: Vec::new(),
         runtime_packages: Vec::new(),
         sandbox_mode: ProcessSandboxMode::Confined,
@@ -196,6 +204,19 @@ impl LeaseHost {
 
 #[async_trait]
 impl ServiceHost for LeaseHost {
+    async fn recover_cold_resident(
+        &self,
+        host: &dyn LeaseLaunchHost,
+        spec: &LaunchSpec,
+        _expected: Option<u64>,
+    ) -> Result<Option<(u64, String)>, LaunchError> {
+        if spec.native.is_some() {
+            return Ok(None);
+        }
+        let lease = self.lease(host, spec).await?;
+        lease.recover_services().await.map_err(launch_error)
+    }
+
     async fn callback(
         &self,
         host: &dyn LeaseLaunchHost,
@@ -409,6 +430,15 @@ pub trait LeaseLaunchHost: Send + Sync {
 
 #[async_trait]
 pub trait ServiceHost: Send + Sync {
+    async fn recover_cold_resident(
+        &self,
+        _host: &dyn LeaseLaunchHost,
+        _spec: &LaunchSpec,
+        _expected: Option<u64>,
+    ) -> Result<Option<(u64, String)>, LaunchError> {
+        Ok(None)
+    }
+
     async fn callback(
         &self,
         host: &dyn LeaseLaunchHost,

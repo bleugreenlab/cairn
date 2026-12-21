@@ -64,19 +64,24 @@ pub fn boot<'a>(
     Box::pin(boot_incarnation(host, cell, package, actor))
 }
 
+const SERVICE_RECOVERING: &str = "service_recovering";
+
 async fn boot_incarnation(
     host: &impl ServiceBootHost,
     cell: &Arc<Cell>,
     package: &ServicePackage,
     actor: &str,
 ) -> Result<Arc<Incarnation>, CallError> {
-    let generation = {
-        let mut state = cell.state.lock().unwrap();
-        state.generation += 1;
-        if state.current.is_none() {
-            state.status = ServiceState::Starting;
-        }
-        state.generation
+    let (generation, cold, expected) = {
+        let state = cell.state.lock().unwrap();
+        (
+            state
+                .generation
+                .max(state.recovering_generation.unwrap_or(0))
+                + 1,
+            state.generation == 0,
+            state.recovering_generation,
+        )
     };
     let mut spec = LaunchSpec {
         project_id: cell.project_id.clone(),
@@ -89,6 +94,37 @@ async fn boot_incarnation(
         env: Vec::new(),
         native: package.launch.clone(),
     };
+    if cold {
+        match host
+            .service_host()
+            .recover_cold_resident(host, &spec, expected)
+            .await
+        {
+            Ok(Some((old_generation, reason))) => {
+                let mut state = cell.state.lock().unwrap();
+                state.status = ServiceState::Recovering;
+                state.recovering_generation =
+                    Some(old_generation.max(state.recovering_generation.unwrap_or(0)));
+                state.last_error = Some(reason.clone());
+                return Err(CallError::new(SERVICE_RECOVERING, reason));
+            }
+            Err(error) => {
+                cell.state.lock().unwrap().recovering_generation = None;
+                return Err(error.into_call_error());
+            }
+            Ok(None) => {}
+        }
+    }
+    {
+        let mut state = cell.state.lock().unwrap();
+        state.generation = generation;
+        if state.recovering_generation.take().is_some() {
+            state.last_error = None;
+        }
+        if state.current.is_none() {
+            state.status = ServiceState::Starting;
+        }
+    }
     let standing = match package.declaration.callback {
         Callback::Cairn => {
             Some(prepare_standing_run(host, cell, generation, package, &mut spec, actor).await?)
@@ -356,6 +392,48 @@ pub async fn ensure_serving(
     cell: &Arc<Cell>,
     actor: &str,
 ) -> Result<Arc<Incarnation>, CallError> {
+    ensure_serving_with_timeout(host, cell, actor, None).await
+}
+
+pub async fn ensure_serving_with_timeout(
+    host: &impl ServiceRestartHost,
+    cell: &Arc<Cell>,
+    actor: &str,
+    timeout: Option<Duration>,
+) -> Result<Arc<Incarnation>, CallError> {
+    let started = tokio::time::Instant::now();
+    let mut limit = timeout;
+    let mut result = ensure_serving_once(host, cell, actor, &mut limit).await;
+    if !matches!(&result, Err(error) if error.code == SERVICE_RECOVERING) {
+        return result;
+    }
+    let deadline = started + limit.unwrap_or(Duration::ZERO);
+    loop {
+        let retry_at = tokio::time::Instant::now() + Duration::from_millis(250);
+        tokio::time::sleep_until(retry_at.min(deadline)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return result;
+        }
+        let (host, cell, actor) = ((*host).clone(), cell.clone(), actor.to_owned());
+        let next = tokio::time::timeout_at(
+            deadline,
+            detached(async move { ensure_serving_once(&host, &cell, &actor, &mut limit).await }),
+        )
+        .await;
+        match next {
+            Ok(Err(error)) if error.code == SERVICE_RECOVERING => result = Err(error),
+            Ok(result) => return result,
+            Err(_) => return result,
+        }
+    }
+}
+
+async fn ensure_serving_once(
+    host: &impl ServiceRestartHost,
+    cell: &Arc<Cell>,
+    actor: &str,
+    limit: &mut Option<Duration>,
+) -> Result<Arc<Incarnation>, CallError> {
     if let Some(incarnation) = cell.serving() {
         return Ok(incarnation);
     }
@@ -402,10 +480,16 @@ pub async fn ensure_serving(
         }
     }
     let package = host.read_service_package(cell).await?;
+    let max = Duration::from_secs(package.declaration.limits.call_timeout_seconds as u64);
+    *limit = Some(limit.map_or(max, |limit| limit.min(max)));
     match boot(host, cell, &package, actor).await {
         Ok(incarnation) => {
             install(host, cell, incarnation.clone());
             Ok(incarnation)
+        }
+        Err(error) if error.code == SERVICE_RECOVERING => {
+            host.announce_service_state(cell);
+            Err(error)
         }
         Err(error) => {
             let mut state = cell.state.lock().unwrap();
@@ -444,6 +528,10 @@ pub async fn replace(
                 cairn_common::task::spawn(retire(old));
             }
             Ok(())
+        }
+        Err(error) if error.code == SERVICE_RECOVERING => {
+            host.announce_service_state(cell);
+            Err(error)
         }
         Err(error) => {
             let mut state = cell.state.lock().unwrap();
@@ -532,6 +620,7 @@ async fn stop_matching_attachment(
         state.current.take()
     };
     let generation = current.as_ref().map_or(0, |i| i.generation);
+    cell.state.lock().unwrap().recovering_generation = None;
     host.end_service_notice_windows(cell).await;
     host.log_boot(cell, generation, "stopped", actor).await;
     if let Some(current) = current {

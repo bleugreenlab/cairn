@@ -260,10 +260,16 @@ impl Fleet {
         sender: mpsc::UnboundedSender<ExecutorMessage>,
         toolchains: &[&str],
     ) -> u64 {
-        self.attach_colocated_advertising(
+        let generation = self.attach_colocated_advertising(
             sender,
             toolchains.iter().map(|name| name.to_string()).collect(),
-        )
+        );
+        if let Some(connection) = self.lock_connections().get_mut(COLOCATED_EXECUTOR_ID) {
+            Arc::make_mut(&mut connection.advertisement)
+                .capabilities
+                .service_recovery = true;
+        }
+        generation
     }
 
     pub(super) fn attach_colocated_advertising(
@@ -302,6 +308,7 @@ impl Fleet {
                 credential_floor_service_residents: false,
                 resident_output_end: false,
                 terminal_command_hold: false,
+                service_recovery: false,
                 service_bounds: None,
                 fence_unavailable: None,
             },

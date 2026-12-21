@@ -1,5 +1,5 @@
 use super::{
-    boot::{detached, ensure_serving, ServiceRestartHost},
+    boot::{detached, ensure_serving, ensure_serving_with_timeout, ServiceRestartHost},
     declaration::Transport,
     host::ServiceHost,
     log::LogKind,
@@ -545,7 +545,7 @@ async fn call_body(
     let actor = request.caller.acting_for.clone();
     let started = Instant::now();
 
-    let first = ensure_serving(host, &cell, &actor).await?;
+    let first = ensure_serving_with_timeout(host, &cell, &actor, request.timeout).await?;
     let limits = first.declaration.limits;
     let max = Duration::from_secs(limits.call_timeout_seconds as u64);
     let timeout = request.timeout.map_or(max, |timeout| timeout.min(max));

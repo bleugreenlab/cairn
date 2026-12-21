@@ -986,6 +986,7 @@ pub mod testing {
     #[derive(Default)]
     pub struct FakeHost {
         pub launches: AtomicU64,
+        pub recovering_generation: AtomicU64,
         pub envs: StdMutex<Vec<Vec<(String, String)>>>,
         pub next_boot: StdMutex<Option<Boot>>,
         pub frames: StdMutex<Vec<Value>>,
@@ -1130,6 +1131,23 @@ pub mod testing {
 
     #[async_trait]
     impl ServiceHost for FakeServiceHost {
+        async fn recover_cold_resident(
+            &self,
+            _host: &dyn LeaseLaunchHost,
+            _spec: &LaunchSpec,
+            expected: Option<u64>,
+        ) -> Result<Option<(u64, String)>, LaunchError> {
+            let generation = self.0.recovering_generation.load(Ordering::Acquire);
+            if generation == 0 {
+                return Ok(None);
+            }
+            assert!(expected.is_none_or(|old| old == generation));
+            Ok(Some((
+                generation,
+                "old service calls remain active after the drain deadline".into(),
+            )))
+        }
+
         async fn callback(
             &self,
             host: &dyn LeaseLaunchHost,

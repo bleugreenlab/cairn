@@ -717,6 +717,13 @@ impl Fleet {
                     Ok(routed) => routed,
                     Err(refusal) => return refusal,
                 };
+                if let ResidencyOperation::RecoverService { fence, .. } = &operation {
+                    if !selected.capabilities.service_recovery {
+                        operation = ResidencyOperation::Renew {
+                            fence: fence.clone(),
+                        };
+                    }
+                }
                 if let ResidencyOperation::StartProcess { process_key, .. } = &operation {
                     let mut request = residency_runtime_config_request(&residency);
                     request.request_id = format!("{}:start:{process_key}", request.request_id);

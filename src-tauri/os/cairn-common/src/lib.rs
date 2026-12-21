@@ -78,6 +78,7 @@ pub mod secret_slot;
 pub mod security;
 pub mod security_key;
 pub mod service;
+pub mod service_protocol;
 pub mod shell_words;
 pub mod signed_in_tool;
 pub mod skip_ledger;

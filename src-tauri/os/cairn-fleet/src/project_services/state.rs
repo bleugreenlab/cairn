@@ -91,6 +91,7 @@ pub struct CellState {
     pub status: ServiceState,
     pub sticky_stop: bool,
     pub generation: u64,
+    pub recovering_generation: Option<u64>,
     pub current: Option<Arc<Incarnation>>,
     pub crashes: VecDeque<Instant>,
     pub placement_refusals: u32,
@@ -371,7 +372,9 @@ impl ServiceSupervisor {
         Some(ServiceStatus {
             state: state.status,
             sticky_stop: state.sticky_stop,
-            generation: current.map(|i| i.generation),
+            generation: current
+                .map(|i| i.generation)
+                .or(state.recovering_generation),
             run_id: current.and_then(|i| i.run_id.clone()),
             executor: current.map(|i| i.executor.clone()),
             source_hash: current
