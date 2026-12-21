@@ -2473,7 +2473,26 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
                         lane_hash.map(String::as_str).unwrap_or("unavailable"),
                     );
                     log::warn!("check request {}: {evidence}", row.id);
-                    settle(orch, db, &row, CheckRequestAnswer::Lost { evidence }).await;
+                    settle(
+                        orch,
+                        db,
+                        &row,
+                        CheckRequestAnswer::Lost {
+                            evidence: evidence.clone(),
+                        },
+                    )
+                    .await;
+                    if item_index.is_some() {
+                        withdraw_adopted(
+                            orch,
+                            &(claim.request_id.clone(), claim.attempt_id.clone()),
+                            &row.suite,
+                            &row.consumer,
+                            &row.id,
+                            &evidence,
+                        )
+                        .await;
+                    }
                     return;
                 }
             },

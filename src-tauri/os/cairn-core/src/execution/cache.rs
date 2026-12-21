@@ -8207,7 +8207,7 @@ pub(crate) mod tests {
         let db = cache_db().await;
         db.execute_script(
             "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms)
-               VALUES('fresh-handle','project-a',1,'smoke','requested','test','review_check','queued',1,1),('foreign-handle','project-b',1,'smoke','requested','test','review_check','queued',1,1);",
+               VALUES('fresh-handle','project-a',1,'rust','requested','test','review_check','queued',1,1),('foreign-handle','project-b',1,'rust','requested','test','review_check','queued',1,1);",
         )
         .await
         .unwrap();
@@ -8286,7 +8286,7 @@ pub(crate) mod tests {
         .unwrap();
         db.execute_script(
             "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms,commit_sha,tree_hash,input_hash,outcome_json)
-             VALUES('shutdown-handle','project-a',1,'smoke','requested','test','review_check','queued',1,1,'commit-1','tree-commit-1','input-rust','{\"awaitingAdoption\":true}');",
+             VALUES('shutdown-handle','project-a',1,'rust','requested','test','review_check','queued',1,1,'commit-1','tree-commit-1','input-rust','{\"awaitingAdoption\":true}');",
         ).await.unwrap();
         for (project, commit, tree, input) in [
             ("project-b", "commit-1", "tree-commit-1", "input-rust"),
@@ -8357,7 +8357,7 @@ pub(crate) mod tests {
         let db = cache_db().await;
         db.execute_script(
             "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms)
-             VALUES('settled-handle','project-a',1,'smoke','requested','test','review_check','queued',1,1);",
+             VALUES('settled-handle','project-a',1,'rust','requested','test','review_check','queued',1,1);",
         )
         .await
         .unwrap();
@@ -8471,7 +8471,7 @@ pub(crate) mod tests {
         .unwrap();
         db.execute_script(
             "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms)
-               VALUES('cached-handle','project-a',1,'smoke','requested','test','review_check','queued',1,1);",
+               VALUES('cached-handle','project-a',1,'rust','requested','test','review_check','queued',1,1);",
         )
         .await
         .unwrap();

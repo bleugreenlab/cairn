@@ -12,13 +12,13 @@ const REQUEST: &str = "cross-commit-physical";
 const ATTEMPT: &str = "cross-commit-attempt";
 
 #[tokio::test]
-#[serial_test::serial(jj)]
+#[serial_test::serial(jj, smoke_recording_retries)]
 async fn cross_commit_live_follower_publishes_physical_source_and_projects_both_manual_handles() {
     cross_commit(false, false).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(jj)]
+#[serial_test::serial(jj, smoke_recording_retries)]
 async fn cross_commit_live_follower_publication_replays_after_observation_before_waiter_crash() {
     cross_commit(true, false).await;
 }
@@ -80,7 +80,7 @@ async fn assert_projection(
 }
 
 #[tokio::test]
-#[serial_test::serial(jj)]
+#[serial_test::serial(jj, smoke_recording_retries)]
 async fn cross_commit_live_consumer_aborted_after_result_does_not_pin_physical_ack() {
     cross_commit(false, true).await;
 }

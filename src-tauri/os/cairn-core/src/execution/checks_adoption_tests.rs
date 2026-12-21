@@ -439,6 +439,7 @@ async fn unreadable_claim_store_is_undecided_and_sends_no_ack() {
 }
 
 #[tokio::test]
+#[serial_test::serial(smoke_recording_retries)]
 async fn replay_after_observation_commit_before_claim_commit_reuses_the_original_observation() {
     let home = tempfile::tempdir().unwrap();
     let handle = uuid::Uuid::new_v4().to_string();
@@ -705,6 +706,7 @@ async fn seeded_lane(
         },
     )];
     edit(&mut physical);
+    let sealed_input = physical.input_hashes[0].clone();
     let mut consumer_waiter = waiter(&physical);
     consumer_waiter.state = "running".into();
     claims::insert_grant(&local, &physical, &[consumer_waiter])
@@ -713,10 +715,10 @@ async fn seeded_lane(
     local
         .execute(
             "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,requester_job_id,
-                priority,state,request_id,executor,accepted_at_ms,state_since_ms,updated_ms)
+                priority,state,request_id,executor,input_hash,accepted_at_ms,state_since_ms,updated_ms)
              VALUES(?1,'project-a','smoke','job-a',?4,'cairn://p/PA/1/1/builder','job-a',
-                'review_check',?5,?2,?3,1,1,1)",
-            (id.clone(), REQUEST.to_string(), REMOTE.to_string(),consumer.as_str().to_string(), request_state.to_string()),
+                'review_check',?5,?2,?3,?6,1,1,1)",
+            (id.clone(), REQUEST.to_string(), REMOTE.to_string(),consumer.as_str().to_string(), request_state.to_string(), sealed_input),
         )
         .await
         .unwrap();
