@@ -4378,7 +4378,9 @@ async fn place_and_run_attempts(
         let about_home = home_ceiling.clone().or_else(|| {
             last_release
                 .as_ref()
-                .filter(|(from, _)| from.is_some() && *from == home_id)
+                .filter(|(from, release)| {
+                    released_away_from_home(from.as_deref(), release, home_id.as_deref())
+                })
                 .map(|(_, release)| release.clone())
         });
         let (residence, gap, basis) = if unavailable_home.is_some() {
@@ -4640,6 +4642,14 @@ async fn place_and_run_attempts(
             None => return cancelled_batch(residence),
         }
     }
+}
+
+fn released_away_from_home(
+    from: Option<&str>,
+    release: &CannotPlace,
+    home_id: Option<&str>,
+) -> bool {
+    from.is_some() && (from == home_id || home_id != Some(release.alternative_executor_id.as_str()))
 }
 
 fn reacquire_after_superseded(
@@ -7127,6 +7137,30 @@ mod tests {
             diagnostic: String::new(),
         })
         .expect("a release is read as one")
+    }
+
+    #[test]
+    fn a_release_from_the_machine_a_batch_was_sent_to_keeps_it_away_unless_it_points_home() {
+        use cairn_common::executor_protocol::HomeShortfall;
+        let to_b = released(HomeShortfall::Unavailable("busy".into()));
+        assert!(released_away_from_home(Some("id-a"), &to_b, Some("id-a")));
+        assert!(
+            released_away_from_home(Some("id-c"), &to_b, Some("id-a")),
+            "released from the alternative to a third machine: it does not return home"
+        );
+        assert!(!released_away_from_home(Some("id-c"), &to_b, Some("id-b")));
+        assert!(!released_away_from_home(None, &to_b, Some("id-a")));
+        assert_eq!(
+            BatchResidence::decide(
+                None,
+                Some(
+                    &HomeFacts::for_test("exec-a", Some(true), &[])
+                        .with_unavailable_for_test("busy", "id-b", "exec-b")
+                ),
+                false,
+            ),
+            Ok(BatchResidence::Detached)
+        );
     }
 
     #[test]

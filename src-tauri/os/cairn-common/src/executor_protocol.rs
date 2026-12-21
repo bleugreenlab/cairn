@@ -12664,6 +12664,11 @@ pub struct LearnedResourceEstimate {
 /// data. Both peers use the existing command and admission fields unchanged.
 /// An older executor can still infer a heavier local reservation from data in
 /// a command; it does not misread the class, grant, or payload on the wire.
+///
+/// No protocol bump: the runner no longer offers untargeted work to a Windows
+/// executor and words that refusal with the existing selector-mismatch reason.
+/// The decision is the runner's alone; an older executor is simply offered
+/// less, through the same offer and refusal messages.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 214;
 
 #[cfg(test)]

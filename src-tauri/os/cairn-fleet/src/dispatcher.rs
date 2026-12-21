@@ -5823,6 +5823,22 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_warm_home_releases_compile_and_other_work_at_once() {
+        for class in [CellCommandClass::Other, CellCommandClass::CargoTest] {
+            let mut need = need(1, 8);
+            need.compile = class.is_compile_class();
+            let mut d = homes(busy(8, 64), room(8, 64));
+            let effects = d.enqueue(warm(0, &["a", "b"], &need, "a"), 0, &mut yes());
+            assert!(effects.assigned.is_empty(), "{class:?}: {effects:?}");
+            assert_eq!(released_to(&effects), [("e0", "b")], "{class:?}");
+
+            let mut d = homes(room(8, 64), room(8, 64));
+            let effects = d.enqueue(warm(0, &["a", "b"], &need, "a"), 0, &mut yes());
+            assert_eq!(assigned_to(&effects), [("e0", "a")], "{class:?}");
+        }
+    }
+
+    #[test]
     fn a_warm_entry_holds_room_only_on_its_home() {
         // Entitled, and both machines busy but able to hold it once their
         // running work ends: room is held on the home, never elsewhere.

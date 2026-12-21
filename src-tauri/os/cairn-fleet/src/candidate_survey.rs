@@ -470,6 +470,11 @@ pub fn detached_candidate_rejection(
             trusted: scope.verdict_platforms.to_vec(),
         };
     }
+    if let Some(reason) =
+        crate::eligibility::posix_default_rejection(&machine.os, &machine.executor_id, false, scope)
+    {
+        return reason;
+    }
     if !scope.mobility.may_spill() && !scope.targeted() {
         return PlacementRejectionReason::NotColocated;
     }

@@ -24096,7 +24096,7 @@ fn a_cargo_command_is_rust_work_without_a_rust_selector() {
     let win = windows_without_clang_cl();
     let batch = |command: &str| {
         let mut request = spillable_request();
-        request.executor = None;
+        request.executor = Some(on_windows());
         request.command = command.into();
         request.command_class = CellCommandClass::classify(command);
         request.project_requirements = project_needs(&["bun"], &[WINDOWS_PREREQUISITES]).into();
@@ -24146,6 +24146,7 @@ fn a_jobs_execution_environment_is_rust_work_and_other_residencies_are_not() {
     let mut win = windows_without_clang_cl();
     let acquisition = |holder: ResidencyHolder| {
         let mut request = residency_placement_request(&fleet_residency_request(holder));
+        request.executor = Some(on_windows());
         request.project_requirements = project_needs(&["bun"], &[WINDOWS_PREREQUISITES]).into();
         request
     };
@@ -24187,6 +24188,80 @@ fn a_jobs_execution_environment_is_rust_work_and_other_residencies_are_not() {
         ..missing_clang_cl()
     });
     assert!(!gated(&win, &home));
+}
+
+fn on_windows() -> ExecutorSelector {
+    ExecutorSelector {
+        os: Some("windows".into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn untargeted_work_never_reaches_windows_and_any_explicit_choice_does() {
+    use cairn_common::executor_protocol::PinBasis;
+    let (win_id, mut win) = fleet_entry("bgsrv-win", "windows", 0, &[]);
+    advertising(&mut win, &["bun", "rust", "python"]);
+    let (_, mut linux) = fleet_entry("bbs", "linux", 3, &[]);
+    advertising(&mut linux, &["bun", "rust", "python"]);
+    let refused = |entry: &ExecutorConnectionState, request: &CellRequest| {
+        candidate_rejection(entry, PlacementScope::of(request), NOW)
+    };
+    let posix_only = |request: &CellRequest| {
+        assert_eq!(
+            refused(&win, request),
+            Some(PlacementRejectionReason::SelectorMismatch {
+                requested: cairn_fleet::eligibility::POSIX_DEFAULT_REQUESTED.into()
+            }),
+            "{}",
+            request.command
+        );
+        assert_eq!(refused(&linux, request), None, "{}", request.command);
+    };
+    let batch = |command: &str| {
+        let mut request = spillable_request();
+        request.command = command.into();
+        request.command_class = CellCommandClass::classify(command);
+        request
+    };
+    for command in ["ls -la", "python3 - <<'PY'", "bun run /tmp/cell.ts"] {
+        posix_only(&batch(command));
+    }
+    let mut toolchains_only = batch("bun run check:lint");
+    toolchains_only.executor = Some(ExecutorSelector {
+        required_toolchains: vec!["bun".into()],
+        ..Default::default()
+    });
+    posix_only(&toolchains_only);
+    posix_only(&residency_placement_request(&fleet_residency_request(
+        ResidencyHolder::Job {
+            job_id: "job-1".into(),
+        },
+    )));
+
+    let mut warm = batch("ls");
+    warm.pinned_executor_id = Some(win_id.clone());
+    warm.pin_basis = Some(PinBasis::Warmth);
+    let released = cairn_fleet::placement_state::release_form(&warm).unwrap();
+    posix_only(&released);
+
+    let mut by_os = batch("ls");
+    by_os.executor = Some(on_windows());
+    let mut by_name = batch("ls");
+    by_name.executor = Some(ExecutorSelector {
+        name: Some("bgsrv-win".into()),
+        ..Default::default()
+    });
+    let mut lane = batch("ls");
+    lane.verdict_platforms = vec!["windows".into()];
+    let mut bound = batch("ls");
+    bound.pinned_executor_id = Some(win_id);
+    bound.pin_basis = Some(PinBasis::Bound {
+        by: "terminal `dev` is running in this job's working tree".into(),
+    });
+    for chosen in [by_os, by_name, lane, bound] {
+        assert_eq!(refused(&win, &chosen), None, "{:?}", chosen.executor);
+    }
 }
 
 /// The executors page shows what placement enforces, per project.
@@ -25943,11 +26018,10 @@ async fn a_service_acquisition_leaves_its_drained_home() {
     .await;
 }
 
-/// A platform no test machine that means to lose is ever on by accident.
 fn another_platform() -> &'static str {
     match std::env::consts::OS {
-        "windows" => "linux",
-        _ => "windows",
+        "linux" => "macos",
+        _ => "linux",
     }
 }
 

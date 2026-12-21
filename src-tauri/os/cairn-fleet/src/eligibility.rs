@@ -1064,6 +1064,30 @@ pub(crate) fn explicit_only_rejection(
         .then_some(PlacementRejectionReason::ExplicitExecutorRequired { name })
 }
 
+pub const POSIX_DEFAULT_REQUESTED: &str =
+    "linux or macos (Windows runs only work that names `os: windows` or the machine)";
+
+pub fn posix_default_rejection(
+    os: &str,
+    executor_id: &str,
+    colocated: bool,
+    scope: PlacementScope<'_>,
+) -> Option<PlacementRejectionReason> {
+    let opted_in = colocated
+        || scope
+            .selector
+            .is_some_and(|selector| selector.os.is_some() || selector.name.is_some())
+        || scope.explicit_executor_name.is_some()
+        || !scope.verdict_platforms.is_empty()
+        || scope.pinned_executor_id == Some(executor_id)
+        || scope.resident_executor_id == Some(executor_id);
+    (!opted_in && os.eq_ignore_ascii_case("windows")).then(|| {
+        PlacementRejectionReason::SelectorMismatch {
+            requested: POSIX_DEFAULT_REQUESTED.to_string(),
+        }
+    })
+}
+
 pub fn structural_candidate_rejection(
     facts: CandidateFacts<'_>,
     scope: PlacementScope<'_>,
@@ -1133,6 +1157,13 @@ pub fn structural_candidate_rejection(
             os: facts.capabilities.os.clone(),
             trusted: scope.verdict_platforms.to_vec(),
         })
+    } else if let Some(reason) = posix_default_rejection(
+        &facts.capabilities.os,
+        facts.executor_id,
+        facts.colocated,
+        scope,
+    ) {
+        Some(reason)
     } else if scope
         .pinned_executor_id
         .is_some_and(|id| id != facts.executor_id)
