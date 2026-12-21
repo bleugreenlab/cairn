@@ -1776,7 +1776,7 @@ pub async fn queue_notice(
     now_secs: i64,
 ) -> DbResult<()> {
     let id = crate::orchestrator::wakes::run_batch_notice_id(request_id);
-    queue_notice_as(c, &id, job_id, request_id, sentence, now_secs).await
+    queue_notice_as(c, &id, job_id, request_id, sentence, now_secs, None).await
 }
 
 fn late_notice_id(request_id: &str) -> String {
@@ -1793,8 +1793,36 @@ async fn queue_notice_as(
     request_id: &str,
     sentence: &str,
     now_secs: i64,
+    batch_outcome: Option<(&DetachedBatch, &str)>,
 ) -> DbResult<()> {
-    crate::messages::side_channel::queue_owed_notice(
+    let result = if let Some((batch, verdict)) = batch_outcome {
+        let mut rows = c
+            .query(
+                "SELECT tool_use_id FROM run_batch_requests WHERE request_id=?1",
+                params![request_id],
+            )
+            .await?;
+        let tool_use_id = match rows.next().await? {
+            Some(row) => row.opt_text(0)?,
+            None => None,
+        };
+        drop(rows);
+        let handle = batch.handle();
+        let detail_uri =
+            crate::messages::side_channel::canonical_notice_uri(c, job_id, Some(&handle)).await?;
+        Some(crate::orchestrator::wakes::LateToolResult {
+            detail_uri,
+            tool_use_id,
+            summary: format!(
+                "batch {} {verdict}",
+                batch_segment(batch.number, request_id)
+            ),
+            is_error: verdict != SUCCEEDED_VERDICT,
+        })
+    } else {
+        None
+    };
+    crate::messages::side_channel::queue_owed_notice_with_result(
         c,
         notice_id,
         job_id,
@@ -1802,6 +1830,7 @@ async fn queue_notice_as(
         request_id,
         sentence,
         now_secs,
+        result.as_ref(),
     )
     .await
 }
@@ -1891,7 +1920,15 @@ async fn finish(
                 .ok()
                 .flatten();
             if notify && (!parked || batch.reason != INLINE_CAPTURE) {
-                queue_notice(c, &batch.job_id, &id, &notice_sentence(&batch), now / 1000)
+                queue_notice_as(
+                    c,
+                    &crate::orchestrator::wakes::run_batch_notice_id(&id),
+                    &batch.job_id,
+                    &id,
+                    &notice_sentence(&batch),
+                    now / 1000,
+                    Some((&batch, batch.verdict.as_deref().unwrap_or("lost"))),
+                )
                     .await?;
                 c.execute(
                     "UPDATE run_batch_detached SET notified_ms=?2 WHERE request_id=?1",
@@ -2061,6 +2098,7 @@ pub(crate) async fn report_late(
                     &id,
                     &late_notice_sentence(&batch, &late),
                     chrono::Utc::now().timestamp(),
+                    Some((&batch, &late.verdict)),
                 )
                 .await?;
                 Ok(Some(batch))

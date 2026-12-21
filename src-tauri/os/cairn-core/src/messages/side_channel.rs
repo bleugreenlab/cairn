@@ -46,8 +46,53 @@ pub async fn queue_owed_notice(
     content: &str,
     now_secs: i64,
 ) -> cairn_core_base::storage::DbResult<()> {
+    queue_owed_notice_with_result(
+        c,
+        notice_id,
+        job_id,
+        source_kind,
+        source_ref,
+        content,
+        now_secs,
+        None,
+    )
+    .await
+}
+
+pub async fn canonical_notice_uri(
+    c: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    uri: Option<&str>,
+) -> cairn_core_base::storage::DbResult<Option<String>> {
+    let Some(uri) = uri.filter(|uri| !uri.is_empty()) else {
+        return Ok(None);
+    };
+    let uri = if let Some(path) = uri.strip_prefix("cairn:~/") {
+        let home = cairn_core_base::jobs::queries::home_uri_for_job_conn(c, job_id).await?;
+        home.map(|home| format!("{}/{path}", home.trim_end_matches('/')))
+    } else {
+        Some(uri.to_owned())
+    };
+    Ok(uri.map(|uri| cairn_uri::canonicalize_uri_identity(&uri)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn queue_owed_notice_with_result(
+    c: &cairn_db::storage::TrackedConnection,
+    notice_id: &str,
+    job_id: &str,
+    source_kind: &str,
+    source_ref: &str,
+    content: &str,
+    now_secs: i64,
+    result: Option<&crate::orchestrator::wakes::LateToolResult>,
+) -> cairn_core_base::storage::DbResult<()> {
+    let metadata = result
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| cairn_db::storage::DbError::internal(error.to_string()))?;
     c.execute(
-        "INSERT OR IGNORE INTO suppressed_wakes (id, subscription_id, job_id, source_kind, source_ref, fact_kind, occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, 1, NULL, ?6, ?7, ?7, NULL)",
+        "INSERT OR IGNORE INTO suppressed_wakes (id, subscription_id, job_id, source_kind, source_ref, fact_kind, occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at, late_tool_result_json) VALUES (?1, NULL, ?2, ?3, ?4, ?5, 1, ?8, ?6, ?7, ?7, NULL, ?9)",
         params![
             notice_id,
             job_id,
@@ -55,7 +100,9 @@ pub async fn queue_owed_notice(
             source_ref,
             crate::orchestrator::wakes::FACT_KIND_MESSAGE,
             content,
-            now_secs
+            now_secs,
+            result.and_then(|result| result.detail_uri.as_deref()),
+            metadata
         ],
     )
     .await?;
@@ -91,6 +138,8 @@ pub struct SideChannelNotice {
     pub(crate) content: String,
     #[serde(default)]
     pub(crate) origin: SideChannelOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) late_tool_result: Option<crate::orchestrator::wakes::LateToolResult>,
     pub(crate) created_at: i64,
     pub(crate) delivered_at: Option<i64>,
 }
@@ -265,6 +314,7 @@ fn notice_from_wake(wake: crate::orchestrator::wakes::SuppressedWake) -> SideCha
         child_uri,
         content,
         origin,
+        late_tool_result: wake.late_tool_result,
         created_at: wake.created_at,
         delivered_at: wake.delivered_at,
     }
@@ -342,6 +392,7 @@ async fn record_issue_side_channel_async(
             child_uri: issue_uri.clone(),
             content: content.to_string(),
             origin: kind.origin(normalized_source.to_string()),
+            late_tool_result: None,
             created_at: 0,
             delivered_at: None,
         };
@@ -645,6 +696,7 @@ mod tests {
             fact_kind: Some("message".to_string()),
             occurrences: 1,
             latest_detail_uri: Some(child_uri.to_string()),
+            late_tool_result: None,
             content: Some(rendered),
             created_at,
             updated_at: created_at,
@@ -790,9 +842,9 @@ mod tests {
         let content =
             "Cairn: verification v1 of draft profile d on pool box failed: out of memory.";
         use crate::orchestrator::inference_generate::settlement::queue;
-        assert!(queue(&db, "job-a", "v1", content).await.unwrap());
+        assert!(queue(&db, "job-a", "v1", content, "failed").await.unwrap());
         assert!(
-            queue(&db, "job-a", "v1", content).await.unwrap(),
+            queue(&db, "job-a", "v1", content, "failed").await.unwrap(),
             "a repeat finds it still owed"
         );
         assert_eq!(pending_owed_result_count(&db, "job-a").await, 1);
@@ -813,7 +865,7 @@ mod tests {
             .unwrap();
         assert_eq!(claimed.len(), 1);
         assert!(
-            !queue(&db, "job-a", "v1", content).await.unwrap(),
+            !queue(&db, "job-a", "v1", content, "failed").await.unwrap(),
             "once delivered, a replay neither queues it again nor owes a wake"
         );
         assert_eq!(pending_owed_result_count(&db, "job-a").await, 0);

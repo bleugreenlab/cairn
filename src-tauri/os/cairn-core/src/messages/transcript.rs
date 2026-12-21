@@ -564,6 +564,23 @@ pub(crate) fn render_side_channel_prompt_block(notices: &[SideChannelNotice]) ->
         .join("\n\n")
 }
 
+fn side_channel_raw(notice: &SideChannelNotice) -> serde_json::Value {
+    let mut raw = serde_json::json!({
+        "side_channel_notice_id": notice.id,
+        "child_uri": notice.child_uri,
+        "content": notice.content,
+        "channel_type": notice.channel_type(),
+    });
+    if let Some(result) = &notice.late_tool_result {
+        raw["late_tool_result"] = true.into();
+        raw["detail_uri"] = serde_json::json!(result.detail_uri);
+        raw["tool_use_id"] = serde_json::json!(result.tool_use_id);
+        raw["summary"] = serde_json::json!(result.summary);
+        raw["is_error"] = result.is_error.into();
+    }
+    raw
+}
+
 pub(crate) async fn insert_side_channel_event(
     orch: &Orchestrator,
     run_id: &str,
@@ -576,12 +593,7 @@ pub(crate) async fn insert_side_channel_event(
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp() as i32;
     let event_id = ids::mint_child(run_id);
-    let mut raw = Some(serde_json::json!({
-        "side_channel_notice_id": notice.id,
-        "child_uri": notice.child_uri,
-        "content": notice.content,
-        "channel_type": notice.channel_type(),
-    }));
+    let mut raw = Some(side_channel_raw(notice));
     if by_reference {
         mark_by_reference(&mut raw);
     }
@@ -663,12 +675,7 @@ pub(crate) fn insert_side_channel_events_sync(
             is_error: false,
             thinking_ms: None,
             queued_message_id: None,
-            raw: Some(serde_json::json!({
-                "side_channel_notice_id": notice.id,
-                "child_uri": notice.child_uri,
-                "content": notice.content,
-                "channel_type": notice.channel_type(),
-            })),
+            raw: Some(side_channel_raw(notice)),
         };
         let data = transcript_event.observed().to_event_json();
         insert_system_event_sync(
@@ -927,7 +934,7 @@ mod tests {
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::services::EventEmitter;
-    use cairn_core_base::storage::SearchIndex;
+    use cairn_core_base::storage::{RowExt, SearchIndex};
     use std::sync::Mutex;
     use tempfile::tempdir;
 
@@ -1085,10 +1092,17 @@ mod tests {
             child_uri: "cairn://p/proj/42/1/child".to_string(),
             content: "child says hi".to_string(),
             origin: SideChannelOrigin::UserChild,
+            late_tool_result: None,
             created_at: 1,
             delivered_at: None,
         };
         insert_side_channel_event(&orch, "run-1", Some("session-1"), &notice, false).await;
+
+        let marker = orch.db.local.query_opt_text(
+            "SELECT json_extract(data,'$.raw.late_tool_result') FROM events WHERE event_type='system:message'",
+            (),
+        ).await.unwrap();
+        assert!(marker.is_none());
 
         let changes = events_changes(&events);
         assert_eq!(changes.len(), 1);
@@ -1532,6 +1546,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_transcript_writers_keep_late_write_metadata_and_content() {
+        let (orch, _) = orch_with_recorder().await;
+        let db = &orch.db.local;
+        seed_run(db, "run-1").await;
+        let notice = SideChannelNotice {
+            id: "late-async".into(),
+            parent_job_id: "job-1".into(),
+            child_uri: "cairn://p/proj/42/1/builder/writes/write-1".into(),
+            content: "Full outcome\nwith another line".into(),
+            origin: SideChannelOrigin::WriteOutcome {
+                write: "write-1".into(),
+            },
+            late_tool_result: Some(crate::orchestrator::wakes::LateToolResult {
+                detail_uri: Some("cairn://p/proj/42/1/builder/writes/write-1".into()),
+                tool_use_id: Some("write-tool".into()),
+                summary: "write outcome: applied".into(),
+                is_error: false,
+            }),
+            created_at: 1,
+            delivered_at: None,
+        };
+        assert!(
+            insert_side_channel_event(&orch, "run-1", Some("session-1"), &notice, false)
+                .await
+                .is_some()
+        );
+        let sync_notice = SideChannelNotice {
+            id: "late-sync".into(),
+            ..notice.clone()
+        };
+        insert_side_channel_events_sync(&orch, "run-1", Some("session-1"), None, &[sync_notice])
+            .unwrap();
+
+        let rows = db
+            .query_all(
+                "SELECT json_extract(data,'$.raw') FROM events WHERE event_type='system:message' ORDER BY sequence",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (raw, id) in rows.iter().zip(["late-async", "late-sync"]) {
+            let raw: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(raw["side_channel_notice_id"], id);
+            assert_eq!(raw["channel_type"], "write_outcome");
+            assert_eq!(raw["content"], notice.content);
+            assert_eq!(raw["late_tool_result"], true);
+            assert_eq!(raw["detail_uri"], notice.child_uri);
+            assert_eq!(raw["tool_use_id"], "write-tool");
+            assert_eq!(raw["summary"], "write outcome: applied");
+            assert_eq!(raw["is_error"], false);
+        }
+    }
+
+    #[tokio::test]
     async fn insert_side_channel_events_sync_emits_scoped_events_change() {
         let (orch, events) = orch_with_recorder().await;
         seed_run(&orch.db.local, "run-1").await;
@@ -1542,6 +1612,7 @@ mod tests {
             child_uri: "cairn://p/proj/42/1/child".to_string(),
             content: "resume-time notice".to_string(),
             origin: SideChannelOrigin::UserChild,
+            late_tool_result: None,
             created_at: 1,
             delivered_at: None,
         };

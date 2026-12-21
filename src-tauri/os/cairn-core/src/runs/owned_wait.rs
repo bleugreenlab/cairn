@@ -485,9 +485,9 @@ pub async fn trigger(orch: Orchestrator, db: Arc<LocalDb>, r: Record) -> Result<
         Condition::Batch {
             uri,
             request_id,
-            job_id,
             project,
-        } => batch(&orch, &db, &r, uri, request_id, job_id, project).await,
+            ..
+        } => batch(&orch, &db, &r, uri, request_id, project).await,
         Condition::RunBatch { .. }
         | Condition::McpContinuation { .. }
         | Condition::OperatorRequest { .. }
@@ -507,13 +507,28 @@ async fn stand_down_if_settled(db: &LocalDb, wait_id: &str) -> Result<(), String
     }
 }
 
+pub async fn acknowledge_batch_answer(db: &LocalDb, wait: &Record) {
+    if let Condition::Batch {
+        request_id, job_id, ..
+    } = &wait.condition
+    {
+        if job_id == &wait.job_id {
+            let notice = crate::orchestrator::wakes::run_batch_notice_id(request_id);
+            if let Err(error) =
+                crate::messages::side_channel::stamp_delivered_by_id_async(db, &notice).await
+            {
+                log::warn!("batch wait {}: {error}", wait.id);
+            }
+        }
+    }
+}
+
 async fn batch(
     orch: &Orchestrator,
     db: &LocalDb,
     wait: &Record,
     uri: &str,
     request_id: &str,
-    job_id: &str,
     project: &str,
 ) -> Result<String, String> {
     use super::batches::detached;
@@ -524,15 +539,6 @@ async fn batch(
         // WHY: Subscribing after the read can miss a settlement between the read and the wait.
         let mut settled = detached::subscribe_settlements();
         if let Some(answer) = batch_outcome(orch, &batch_db, uri, request_id).await? {
-            if wait.job_id == job_id {
-                let notice = crate::orchestrator::wakes::run_batch_notice_id(request_id);
-                if let Err(error) =
-                    crate::messages::side_channel::stamp_delivered_by_id_async(&batch_db, &notice)
-                        .await
-                {
-                    log::warn!("batch wait {}: {error}", wait.id);
-                }
-            }
             return Ok(answer);
         }
         let _ = tokio::time::timeout(HEARTBEAT, settled.changed()).await;

@@ -319,6 +319,14 @@ pub struct WakeSubscription {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LateToolResult {
+    pub detail_uri: Option<String>,
+    pub tool_use_id: Option<String>,
+    pub summary: String,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SuppressedWake {
     pub id: String,
@@ -329,6 +337,8 @@ pub struct SuppressedWake {
     pub fact_kind: Option<String>,
     pub occurrences: i64,
     pub latest_detail_uri: Option<String>,
+    #[serde(skip)]
+    pub late_tool_result: Option<LateToolResult>,
     pub content: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -442,6 +452,7 @@ pub fn suppressed_from_row(row: &cairn_db::turso::Row) -> DbResult<SuppressedWak
         fact_kind: row.opt_text(5)?,
         occurrences: row.i64(6)?,
         latest_detail_uri: row.opt_text(7)?,
+        late_tool_result: None,
         content: row.opt_text(8)?,
         created_at: row.i64(9)?,
         updated_at: row.i64(10)?,

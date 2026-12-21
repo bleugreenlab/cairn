@@ -17,7 +17,8 @@ use cairn_core::internal::runs::durable_suspend::{self, Condition, Record};
 use cairn_core::internal::runs::owned_wait::terminal_wait_recovery_note;
 pub(crate) use cairn_core::internal::runs::owned_wait::trigger;
 use cairn_core::internal::runs::owned_wait::{
-    batch_condition, check_requests_condition, job_project_key, own_checks_condition,
+    acknowledge_batch_answer, batch_condition, check_requests_condition, job_project_key,
+    own_checks_condition,
 };
 use cairn_core::internal::runs::tool_use_correlation::{claim_tool_use_id, Claim};
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -138,8 +139,11 @@ pub async fn handle_inline_child_wait(
         deadline,
         created,
     };
-    match tokio::time::timeout_at(inline.deadline(), trigger(orch.clone(), db, record)).await {
-        Ok(Ok(result)) => InlineChildWait::Fired(with_wait_adjustments(result, &own)),
+    match tokio::time::timeout_at(inline.deadline(), trigger(orch.clone(), db.clone(), record.clone())).await {
+        Ok(Ok(result)) => {
+            acknowledge_batch_answer(&db, &record).await;
+            InlineChildWait::Fired(with_wait_adjustments(result, &own))
+        }
         Ok(Err(error)) => InlineChildWait::Refused(error),
         Err(_) => InlineChildWait::Expired(format!(
             "The wait ({label}) had not fired when this JavaScript cell's time ran out. Nothing was armed, so nothing resumes it. {INLINE_WAIT_ALTERNATIVE}"
@@ -338,7 +342,10 @@ async fn serve_owned_wait(
     };
     drop(steerable);
     match inline {
-        Some(Ok(result)) => result,
+        Some(Ok(result)) => {
+            acknowledge_batch_answer(&db, &record).await;
+            result
+        }
         Some(Err(error)) => error,
         None => {
             // WHY: claimed by the wait as the model wrote it: the transcript records that
@@ -2206,13 +2213,10 @@ mod tests {
         );
         assert_eq!(notice_delivered(&orch, "req-a").await, Some(false));
 
-        let answer = trigger(
-            orch.clone(),
-            orch.db.local.clone(),
-            record(batch_condition_of("req-a", "job-1"), None),
-        )
-        .await
-        .unwrap();
+        let wait = record(batch_condition_of("req-a", "job-1"), None);
+        let answer = trigger(orch.clone(), orch.db.local.clone(), wait.clone())
+            .await
+            .unwrap();
         assert!(
             answer.starts_with(
                 "Batch cairn://p/prj/1/1/builder/batches/req-a settled: failed, committed nothing."
@@ -2220,6 +2224,8 @@ mod tests {
             "{answer}"
         );
         assert!(answer.ends_with("item 1 exited 2.\nboom"), "{answer}");
+        assert_eq!(notice_delivered(&orch, "req-a").await, Some(false));
+        acknowledge_batch_answer(&orch.db.local, &wait).await;
         assert_eq!(notice_delivered(&orch, "req-a").await, Some(true));
     }
 

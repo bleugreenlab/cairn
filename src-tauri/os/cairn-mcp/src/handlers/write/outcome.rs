@@ -44,6 +44,23 @@ pub(crate) async fn finish_late(
         address.as_ref().map(|(_, uri)| uri.as_str()),
         content,
     );
+    let is_error = snapshot
+        .items
+        .iter()
+        .any(|item| *item != ItemState::Applied);
+    let result = cairn_core::internal::orchestrator::wakes::LateToolResult {
+        detail_uri: address.map(|(_, uri)| uri),
+        tool_use_id: request.tool_use_id.clone(),
+        summary: format!(
+            "write outcome: {}",
+            if is_error {
+                "not fully applied"
+            } else {
+                "applied"
+            }
+        ),
+        is_error,
+    };
     let job_id = run.job_id.clone();
     let queued = db
         .write(|c| {
@@ -53,8 +70,9 @@ pub(crate) async fn finish_late(
                 source_ref.clone(),
                 text.clone(),
             );
+            let result = result.clone();
             Box::pin(async move {
-                cairn_core::internal::messages::side_channel::queue_owed_notice(
+                cairn_core::internal::messages::side_channel::queue_owed_notice_with_result(
                     c,
                     &notice_id,
                     &job_id,
@@ -62,6 +80,7 @@ pub(crate) async fn finish_late(
                     &source_ref,
                     &text,
                     chrono::Utc::now().timestamp(),
+                    Some(&result),
                 )
                 .await
             })
@@ -365,6 +384,21 @@ mod late_notice_tests {
             &cairn_core::internal::orchestrator::wakes::write_outcome_notice_id("run", "cb-late")
         );
         assert_eq!(source_ref.as_deref(), Some(address.as_str()));
+        let (detail, metadata) = db
+            .query_one(
+                "SELECT latest_detail_uri, late_tool_result_json FROM suppressed_wakes WHERE id=?1",
+                (id.clone(),),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        let metadata: cairn_core::internal::orchestrator::wakes::LateToolResult =
+            serde_json::from_str(&metadata).unwrap();
+        assert_eq!(detail, address);
+        assert_eq!(metadata.detail_uri.as_deref(), Some(address.as_str()));
+        assert_eq!(metadata.tool_use_id.as_deref(), Some("toolu_late"));
+        assert_eq!(metadata.summary, "write outcome: applied");
+        assert!(!metadata.is_error);
         assert_eq!(*delivered_at, None);
         assert!(content.contains(&format!("`{address}`")), "{content}");
         assert!(

@@ -1,6 +1,6 @@
 use cairn_db::turso::params;
 
-use crate::storage::{DbResult, LocalDb};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 use super::types::*;
 
@@ -173,7 +173,7 @@ async fn select_pending_live_side_channel(
     let mut rows = conn
         .query(
             "SELECT id, subscription_id, job_id, source_kind, source_ref, fact_kind,
-                    occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at
+                    occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at, late_tool_result_json
              FROM suppressed_wakes
              WHERE job_id = ?1 AND delivered_at IS NULL
                AND subscription_id IS NULL AND content IS NOT NULL
@@ -185,7 +185,13 @@ async fn select_pending_live_side_channel(
         .await?;
     let mut notices = Vec::new();
     while let Some(row) = rows.next().await? {
-        notices.push(suppressed_from_row(&row)?);
+        let mut notice = suppressed_from_row(&row)?;
+        notice.late_tool_result = row.opt_text(12)?.and_then(|json| {
+            serde_json::from_str(&json)
+                .inspect_err(|error| log::warn!("Could not load late result metadata: {error}"))
+                .ok()
+        });
+        notices.push(notice);
     }
     Ok(notices)
 }

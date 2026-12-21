@@ -6,7 +6,7 @@ use crate::orchestrator::inference_verify::{
 };
 use crate::orchestrator::inference_wording::startup_phrase;
 use crate::orchestrator::wakes::{
-    FACT_KIND_MESSAGE, NOTICE_DELIVERY_HORIZON_SECS, SOURCE_KIND_INFERENCE_VERIFICATION,
+    LateToolResult, NOTICE_DELIVERY_HORIZON_SECS, SOURCE_KIND_INFERENCE_VERIFICATION,
 };
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
@@ -89,7 +89,7 @@ async fn deliver(orch: &Orchestrator, verification: &str) -> Result<(), String> 
     let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, &generation.job_id)
         .await
         .map_err(|error| error.to_string())?;
-    if queue(&owning, &generation.job_id, &row.id, &content).await? {
+    if queue(&owning, &generation.job_id, &row.id, &content, &row.outcome).await? {
         let _ = orch.services.emitter.emit(
             "db-change",
             serde_json::json!({"table": "suppressed_wakes", "action": "insert"}),
@@ -104,6 +104,7 @@ pub(crate) async fn queue(
     job_id: &str,
     verification: &str,
     content: &str,
+    outcome: &str,
 ) -> Result<bool, String> {
     let (id, job_id, verification, content) = (
         notice_id(verification),
@@ -111,33 +112,32 @@ pub(crate) async fn queue(
         verification.to_string(),
         content.to_string(),
     );
-    let detail = format!("cairn://inference/verifications/{verification}");
+    let result = LateToolResult {
+        detail_uri: Some(format!("cairn://inference/verifications/{verification}")),
+        tool_use_id: None,
+        summary: format!("inference verification {outcome}"),
+        is_error: outcome != "passed",
+    };
     let now = chrono::Utc::now().timestamp();
     owning
         .write(move |conn| {
-            let (id, job_id, verification, content, detail) = (
+            let (id, job_id, verification, content, result) = (
                 id.clone(),
                 job_id.clone(),
                 verification.clone(),
                 content.clone(),
-                detail.clone(),
+                result.clone(),
             );
             Box::pin(async move {
-                conn.execute(
-                    "INSERT OR IGNORE INTO suppressed_wakes
-                       (id, subscription_id, job_id, source_kind, source_ref, fact_kind,
-                        occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at)
-                     VALUES (?1, NULL, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?8, NULL)",
-                    params![
-                        id.as_str(),
-                        job_id.as_str(),
-                        SOURCE_KIND_INFERENCE_VERIFICATION,
-                        verification.as_str(),
-                        FACT_KIND_MESSAGE,
-                        detail.as_str(),
-                        content.as_str(),
-                        now
-                    ],
+                crate::messages::side_channel::queue_owed_notice_with_result(
+                    conn,
+                    &id,
+                    &job_id,
+                    SOURCE_KIND_INFERENCE_VERIFICATION,
+                    &verification,
+                    &content,
+                    now,
+                    Some(&result),
                 )
                 .await?;
                 let mut rows = conn

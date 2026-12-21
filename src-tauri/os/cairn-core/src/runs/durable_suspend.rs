@@ -2210,7 +2210,7 @@ async fn resolve_inner(
         return Ok(());
     }
 
-    let prompt = resume_prompt_for_turn(db, r, result).await;
+    let (prompt, carried_batches, _) = resume_delivery_for_turn(db, r, result).await;
     let mut backoff = COLLISION_POLL_INITIAL;
     loop {
         if overtaken(db, &r.id).await {
@@ -2220,6 +2220,15 @@ async fn resolve_inner(
             SuccessorOutcome::Ready { turn_id, state } => {
                 if !claim_continuation(db, &r.id, &turn_id).await? {
                     return Ok(());
+                }
+                for request in &carried_batches {
+                    let notice = crate::orchestrator::wakes::run_batch_notice_id(request);
+                    if let Err(error) =
+                        crate::messages::side_channel::stamp_delivered_by_id_async(db, &notice)
+                            .await
+                    {
+                        log::warn!("batch wait {}: {error}", r.id);
+                    }
                 }
                 if state == TurnState::Pending {
                     let goal_owner = resolved_cohort_goal_owner(orch, db, r).await;
@@ -2414,12 +2423,45 @@ async fn is_set_aside(db: &LocalDb, id: &str) -> Result<bool, String> {
     .map_err(|error| error.to_string())
 }
 
+const DETACHED_BATCH_NOTICE_OUTCOME: &str = r#"{"outcome":"delivered_by_detached_batch"}"#;
+
 fn owes_a_result(resolution: Option<&str>) -> bool {
     !is_abandonment(resolution)
         && !matches!(
             resolution,
-            Some(TRANSFERRED_OUTCOME) | Some(DELIVERED_INLINE_OUTCOME)
+            Some(TRANSFERRED_OUTCOME | DELIVERED_INLINE_OUTCOME | DETACHED_BATCH_NOTICE_OUTCOME)
         )
+}
+
+async fn batch_wait_failed(orch: &Orchestrator, condition: &Condition) -> bool {
+    let Condition::Batch {
+        request_id,
+        project,
+        ..
+    } = condition
+    else {
+        return false;
+    };
+    let db = orch.db.for_project(project).await;
+    detached::load(&db, request_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|batch| {
+            matches!(batch.state, detached::DetachedState::Lost)
+                || batch
+                    .verdict
+                    .as_deref()
+                    .is_some_and(|verdict| verdict != detached::SUCCEEDED_VERDICT)
+        })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WaitOutcome {
+    outcome: Option<String>,
+    verdict: Option<String>,
+    exit_code: Option<i64>,
 }
 
 async fn queue_wait_notice_conn(
@@ -2428,8 +2470,56 @@ async fn queue_wait_notice_conn(
     wait_id: &str,
     content: &str,
     now_secs: i64,
+    batch_failed: bool,
 ) -> DbResult<()> {
-    crate::messages::side_channel::queue_owed_notice(
+    let mut rows = c
+        .query(
+            "SELECT condition_json, tool_use_id, resolution_is_error, resolution_json FROM agent_waits WHERE id=?1",
+            params![wait_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(());
+    };
+    let condition = serde_json::from_str::<Condition>(&row.text(0)?)
+        .map_err(|error| cairn_db::storage::DbError::internal(error.to_string()))?;
+    let tool_use_id = row.opt_text(1)?.filter(|id| !id.is_empty());
+    let answer = row.opt_text(3)?.and_then(|json| {
+        serde_json::Deserializer::from_str(&json)
+            .into_iter::<WaitOutcome>()
+            .next()
+            .and_then(Result::ok)
+    });
+    let is_error = row.opt_i64(2)?.unwrap_or_default() != 0
+        || batch_failed
+        || answer.as_ref().is_some_and(|value| {
+            matches!(
+                value.outcome.as_deref(),
+                Some("error" | "failed" | "cancelled")
+            ) || value.verdict.as_deref() == Some("failed")
+                || value.exit_code.is_some_and(|code| code != 0)
+        });
+    drop(rows);
+    let (label, uri) = match &condition {
+        Condition::Batch { uri, .. } => ("batch", Some(uri)),
+        Condition::Checks { uri, .. } | Condition::CheckRequests { uri, .. } => {
+            ("checks", Some(uri))
+        }
+        Condition::Terminal { uri, .. } => ("terminal", Some(uri)),
+        Condition::ArtifactGate { artifact_uri, .. } => ("artifact gate", Some(artifact_uri)),
+        Condition::Duration => ("duration wait", None),
+        _ => ("wait", None),
+    };
+    let detail_uri =
+        crate::messages::side_channel::canonical_notice_uri(c, job_id, uri.map(String::as_str))
+            .await?;
+    let metadata = crate::orchestrator::wakes::LateToolResult {
+        detail_uri,
+        tool_use_id,
+        summary: format!("{label} {}", if is_error { "failed" } else { "settled" }),
+        is_error,
+    };
+    crate::messages::side_channel::queue_owed_notice_with_result(
         c,
         &crate::orchestrator::wakes::durable_wait_notice_id(wait_id),
         job_id,
@@ -2437,6 +2527,7 @@ async fn queue_wait_notice_conn(
         wait_id,
         content,
         now_secs,
+        Some(&metadata),
     )
     .await
 }
@@ -2448,21 +2539,41 @@ async fn notify_job_of_result(
     result: &str,
     set_aside: bool,
 ) -> Result<(), String> {
-    let notice = if set_aside {
-        set_aside_notice(&r.condition.label(), r.created, result)
+    let (notice, carried_batches, carries_siblings) = if set_aside {
+        (
+            set_aside_notice(&r.condition.label(), r.created, result),
+            Vec::new(),
+            false,
+        )
     } else {
-        let body = resume_prompt_for_turn(db, r, result).await;
-        let label = if body == result {
-            r.condition.label()
-        } else {
+        let (body, carried_batches, carries_siblings) =
+            resume_delivery_for_turn(db, r, result).await;
+        let label = if carries_siblings {
             "several calls of one turn".to_string()
+        } else {
+            r.condition.label()
         };
-        moved_past_notice(&label, &body)
+        (
+            moved_past_notice(&label, &body),
+            carried_batches,
+            carries_siblings,
+        )
     };
     let (id, job_id) = (r.id.clone(), r.job_id.clone());
+    let same_job_batch = match &r.condition {
+        Condition::Batch {
+            request_id,
+            job_id: owner,
+            ..
+        } if !carries_siblings && owner == &job_id => Some(request_id.clone()),
+        _ => None,
+    };
+    let batch_failed = batch_wait_failed(orch, &r.condition).await;
     let queued = db
         .write(|c| {
             let (id, job_id, notice) = (id.clone(), job_id.clone(), notice.clone());
+            let same_job_batch = same_job_batch.clone();
+            let carried_batches = carried_batches.clone();
             Box::pin(async move {
                 let mut rows = c
                     .query(
@@ -2479,16 +2590,38 @@ async fn notify_job_of_result(
                 if state != "resolving" || successor.is_some() {
                     return Ok(false);
                 }
-                let owed = owes_a_result(resolution.as_deref());
-                if owed {
-                    queue_wait_notice_conn(c, &job_id, &id, &notice, chrono::Utc::now().timestamp())
+                let batch_delivered = if let Some(request_id) = same_job_batch {
+                    let mut notices = c
+                        .query(
+                            "SELECT 1 FROM suppressed_wakes WHERE job_id=?1 AND source_kind=?2 AND source_ref=?3 LIMIT 1",
+                            params![
+                                job_id.clone(),
+                                crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH,
+                                request_id
+                            ],
+                        )
                         .await?;
+                    notices.next().await?.is_some()
+                } else {
+                    false
+                };
+                let owed = !batch_delivered && owes_a_result(resolution.as_deref());
+                if owed {
+                    queue_wait_notice_conn(c, &job_id, &id, &notice, chrono::Utc::now().timestamp(), batch_failed)
+                        .await?;
+                    for request in carried_batches {
+                        let notice = crate::orchestrator::wakes::run_batch_notice_id(&request);
+                        c.execute(
+                            "UPDATE suppressed_wakes SET delivered_at=?2, updated_at=?2 WHERE id=?1 AND job_id=?3 AND delivered_at IS NULL",
+                            params![notice, chrono::Utc::now().timestamp(), job_id.clone()],
+                        ).await?;
+                    }
                 }
                 let before = wait_now(c, &id).await?;
                 let resolved = c
                     .execute(
-                        "UPDATE agent_waits SET state='resolved',resolved_at=?2 WHERE id=?1 AND state='resolving'",
-                        params![id.as_str(), chrono::Utc::now().timestamp_millis()],
+                        "UPDATE agent_waits SET state='resolved',resolved_at=?2,resolution_json=CASE WHEN ?3 THEN ?4 ELSE resolution_json END WHERE id=?1 AND state='resolving'",
+                        params![id.as_str(), chrono::Utc::now().timestamp_millis(), batch_delivered as i64, DETACHED_BATCH_NOTICE_OUTCOME],
                     )
                     .await?;
                 moved_if_changed(c, &before, resolved, "resolved").await?;
@@ -2525,9 +2658,11 @@ async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> usiz
         if !owes_a_result(resolution.as_deref()) {
             continue;
         }
-        let label = serde_json::from_str::<Condition>(&condition_json)
-            .map(|condition| condition.label())
-            .unwrap_or_else(|_| "suspended call".to_string());
+        let Ok(condition) = serde_json::from_str::<Condition>(&condition_json) else {
+            continue;
+        };
+        let batch_failed = batch_wait_failed(orch, &condition).await;
+        let label = condition.label();
         let notice = moved_past_notice(&label, resolution.as_deref().unwrap_or_default());
         let written = db
             .write(|c| {
@@ -2539,6 +2674,7 @@ async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> usiz
                         &wait_id,
                         &notice,
                         chrono::Utc::now().timestamp(),
+                        batch_failed,
                     )
                     .await
                 })
@@ -2645,7 +2781,16 @@ pub struct ParkedCall {
     resolution: Option<String>,
 }
 
+#[cfg(test)]
 async fn resume_prompt_for_turn(db: &LocalDb, r: &Record, driver_result: &str) -> String {
+    resume_delivery_for_turn(db, r, driver_result).await.0
+}
+
+async fn resume_delivery_for_turn(
+    db: &LocalDb,
+    r: &Record,
+    driver_result: &str,
+) -> (String, Vec<String>, bool) {
     let calls = match parked_calls_of_turn(db, r).await {
         Ok(calls) => calls,
         Err(error) => {
@@ -2656,18 +2801,42 @@ async fn resume_prompt_for_turn(db: &LocalDb, r: &Record, driver_result: &str) -
             Vec::new()
         }
     };
-    compose_resume_prompt(&calls, driver_result)
+    let answered = answered_calls(&calls);
+    let prompt = compose_resume_prompt(&calls, driver_result);
+    let carries_siblings = answered.len() >= 2;
+    let conditions = if !carries_siblings {
+        vec![&r.condition]
+    } else {
+        answered.iter().map(|call| &call.condition).collect()
+    };
+    let batches = conditions
+        .into_iter()
+        .filter_map(|condition| match condition {
+            Condition::Batch {
+                request_id, job_id, ..
+            } if job_id == &r.job_id => Some(request_id.clone()),
+            _ => None,
+        })
+        .collect();
+    (prompt, batches, carries_siblings)
 }
 
-fn compose_resume_prompt(calls: &[ParkedCall], driver_result: &str) -> String {
-    let answered: Vec<&ParkedCall> = calls
+fn answered_calls(calls: &[ParkedCall]) -> Vec<&ParkedCall> {
+    calls
         .iter()
         .filter(|call| {
             call.resolution.as_deref().is_some_and(|resolution| {
-                resolution != TRANSFERRED_OUTCOME && resolution != DELIVERED_INLINE_OUTCOME
+                !matches!(
+                    resolution,
+                    TRANSFERRED_OUTCOME | DELIVERED_INLINE_OUTCOME | DETACHED_BATCH_NOTICE_OUTCOME
+                )
             })
         })
-        .collect();
+        .collect()
+}
+
+fn compose_resume_prompt(calls: &[ParkedCall], driver_result: &str) -> String {
+    let answered = answered_calls(calls);
     if answered.len() < 2 {
         return driver_result.to_string();
     }
@@ -8364,6 +8533,213 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn diverted_batch_waits_deliver_once_with_a_structured_transcript() {
+        for (request, settle_first, owner, inline) in [
+            ("early", true, "job-1", false),
+            ("late", false, "job-1", false),
+            ("cross", false, "other", false),
+            ("inline", false, "job-1", true),
+            ("moved", false, "job-1", false),
+        ] {
+            let (orch, base, _) = durable_env().await;
+            let db = &orch.db.local;
+            if owner == "other" {
+                db.execute(
+                    "INSERT INTO jobs (id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES ('other','e','i','p','Other','running',1,1,'other')",
+                    (),
+                ).await.unwrap();
+            }
+            let mut batch = detached::testing::running(request);
+            batch.job_id = owner.into();
+            batch.run_id = base.run_id.clone();
+            db.execute(
+                "INSERT INTO run_batch_requests (request_id,tool_use_id,job_id,run_id,project_id,received_ms) VALUES (?1,?2,?3,'run-1','p',1)",
+                params![request, format!("batch-tool-{request}"), owner],
+            ).await.unwrap();
+            detached::insert(db, &batch).await.unwrap();
+            let node = if owner == "other" { "other" } else { "builder" };
+            let number = db
+                .query_one(
+                    "SELECT number FROM run_batch_requests WHERE request_id=?1",
+                    (request,),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap();
+            let uri = format!("cairn://p/prj/1/1/{node}/batches/{number}");
+            let record = Record {
+                id: format!("wait-{request}"),
+                tool_use_id: format!("wait-tool-{request}"),
+                condition: Condition::Batch {
+                    uri: uri.clone(),
+                    request_id: request.into(),
+                    job_id: owner.into(),
+                    project: "prj".into(),
+                },
+                deadline: None,
+                ..base.clone()
+            };
+            let settle = || async {
+                assert!(
+                    detached::settle_and_deliver(
+                        &orch,
+                        db,
+                        request,
+                        "failed",
+                        "stderr:\nlarge output"
+                    )
+                    .await
+                );
+            };
+            if settle_first {
+                settle().await;
+            }
+            if request == "moved" {
+                insert(db, &record).await.unwrap();
+            } else {
+                set_aside(&orch, db, &record).await.unwrap();
+            }
+            if inline {
+                detached::settle_answered_inline(&orch, db, request, "failed", "failed").await;
+            } else if !settle_first {
+                settle().await;
+            }
+            if request == "moved" {
+                insert_foreign_successor(&orch, "complete").await;
+                db.execute("UPDATE turns SET state='complete' WHERE id='pred-turn'", ())
+                    .await
+                    .unwrap();
+            }
+            let answer = owned_wait::trigger(orch.clone(), db.clone(), record.clone())
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                resolve(&orch, db, &record, answer.as_str(), false)
+                    .await
+                    .unwrap();
+            }
+            if request == "moved" {
+                assert_eq!(deliver_stranded_resolutions(&orch, db).await, 0);
+            }
+            let notices = crate::messages::side_channel::claim_pending_side_channel_for_job_async(
+                db, "job-1",
+            )
+            .await
+            .unwrap();
+            assert_eq!(notices.len(), 1, "{request}");
+            let notice = &notices[0];
+            let result = notice.late_tool_result.as_ref().unwrap();
+            assert_eq!(result.detail_uri.as_deref(), Some(uri.as_str()));
+            assert!(result.is_error);
+            assert_eq!(result.summary.lines().count(), 1);
+            if inline || owner == "other" {
+                assert_eq!(
+                    result.tool_use_id.as_deref(),
+                    Some(record.tool_use_id.as_str())
+                );
+                assert!(matches!(
+                    notice.origin,
+                    crate::messages::side_channel::SideChannelOrigin::DurableWait { .. }
+                ));
+            } else {
+                assert_eq!(result.tool_use_id, Some(format!("batch-tool-{request}")));
+            }
+            if settle_first {
+                crate::messages::transcript::insert_side_channel_events_sync(
+                    &orch,
+                    "run-1",
+                    Some("session-1"),
+                    None,
+                    &notices,
+                )
+                .unwrap();
+            } else {
+                assert!(crate::messages::transcript::insert_side_channel_event(
+                    &orch,
+                    "run-1",
+                    Some("session-1"),
+                    notice,
+                    false,
+                )
+                .await
+                .is_some());
+            }
+            let (count, stored_uri) = db
+                .query_one(
+                    "SELECT COUNT(*), MAX(latest_detail_uri) FROM suppressed_wakes WHERE job_id='job-1' AND (source_ref=?1 OR source_ref=?2)",
+                    params![request, record.id.clone()],
+                    |row| Ok((row.i64(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(count, 1, "{request}");
+            assert_eq!(stored_uri.as_deref(), Some(uri.as_str()));
+            let raw = db.query_one(
+                "SELECT json_extract(data,'$.raw') FROM events WHERE event_type='system:message' AND json_extract(data,'$.raw.side_channel_notice_id')=?1",
+                params![notice.id.clone()],
+                |row| row.text(0),
+            ).await.unwrap();
+            let raw: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(raw["late_tool_result"], true);
+            assert_eq!(raw["detail_uri"], uri);
+            assert_eq!(raw["is_error"], true);
+            assert_eq!(raw["tool_use_id"], serde_json::json!(result.tool_use_id));
+            assert_eq!(raw["summary"], result.summary);
+        }
+    }
+    #[tokio::test]
+    async fn diverted_owned_waits_classify_the_structured_answer_before_adjustments() {
+        let (orch, base, _) = durable_env().await;
+        let db = &orch.db.local;
+        for (id, condition, answer, expected) in [
+            (
+                "red",
+                Condition::Checks {
+                    uri: "cairn://p/prj/1/1/builder/checks".into(),
+                    job_id: base.job_id.clone(),
+                    suite: None,
+                    own: false,
+                },
+                r#"{"outcome":"settled","verdict":"failed"}"#,
+                "checks failed",
+            ),
+            (
+                "exit",
+                Condition::Terminal {
+                    uri: "cairn://p/prj/1/1/builder/terminal/dev".into(),
+                    slug: "dev".into(),
+                    owner: None,
+                    on: TerminalWaitEvent::Exit,
+                    phrase: None,
+                },
+                r#"{"outcome":"exited","exitCode":2}"#,
+                "terminal failed",
+            ),
+        ] {
+            let record = Record {
+                id: id.into(),
+                tool_use_id: format!("tool-{id}"),
+                condition,
+                ..base.clone()
+            };
+            set_aside(&orch, db, &record).await.unwrap();
+            let answer = format!("{answer}\nAdjusted: wait input.");
+            resolve(&orch, db, &record, answer.as_str(), false)
+                .await
+                .unwrap();
+            let notices = crate::messages::side_channel::claim_pending_side_channel_for_job_async(
+                db, "job-1",
+            )
+            .await
+            .unwrap();
+            assert_eq!(notices.len(), 1);
+            let result = notices[0].late_tool_result.as_ref().unwrap();
+            assert!(result.is_error);
+            assert_eq!(result.summary, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn a_set_aside_wait_wakes_its_complete_job_once_with_a_notice() {
         let (orch, record, _) = durable_env().await;
         set_aside(&orch, &orch.db.local, &record).await.unwrap();
@@ -8801,6 +9177,85 @@ mod tests {
         assert_eq!(wait_row(&orch, "wait-1").await.0, "resolved");
         assert_eq!(wait_row(&orch, "wait-2").await.0, "resolved");
         assert_eq!(active_wait_count(&orch).await, 0);
+    }
+    #[tokio::test]
+    async fn a_sibling_carries_the_batch_without_a_second_notice() {
+        for (moved_past, batch_first) in
+            [(false, true), (false, false), (true, true), (true, false)]
+        {
+            let (orch, base, _) = durable_env().await;
+            let db = &orch.db.local;
+            let first = Record {
+                condition: Condition::Batch {
+                    uri: "cairn://p/prj/1/1/builder/batches/cohort".into(),
+                    request_id: "cohort".into(),
+                    job_id: base.job_id.clone(),
+                    project: "prj".into(),
+                },
+                ..base.clone()
+            };
+            let second = sibling_record(&base);
+            if !moved_past {
+                register_warm(&orch);
+            }
+            insert(db, &first).await.unwrap();
+            insert(db, &second).await.unwrap();
+            let batch = detached::DetachedBatch {
+                job_id: base.job_id.clone(),
+                run_id: base.run_id.clone(),
+                ..detached::testing::running("cohort")
+            };
+            detached::insert(db, &batch).await.unwrap();
+            let resolve_batch = || async {
+                assert!(
+                    detached::settle_and_deliver(
+                        &orch,
+                        db,
+                        "cohort",
+                        "succeeded",
+                        "cohort batch output"
+                    )
+                    .await
+                );
+                let answer = owned_wait::trigger(orch.clone(), db.clone(), first.clone())
+                    .await
+                    .unwrap();
+                resolve(&orch, db, &first, answer.as_str(), false)
+                    .await
+                    .unwrap();
+            };
+            let resolve_sibling = || resolve(&orch, db, &second, ELAPSED, false);
+            if batch_first {
+                resolve_batch().await;
+            } else {
+                resolve_sibling().await.unwrap();
+            }
+            if moved_past {
+                insert_foreign_successor(&orch, "complete").await;
+            }
+            if batch_first {
+                resolve_sibling().await.unwrap();
+            } else {
+                resolve_batch().await;
+            }
+            let pending = db
+                .query_one(
+                    "SELECT COUNT(*) FROM suppressed_wakes WHERE source_ref='cohort' AND delivered_at IS NULL",
+                    (),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pending, 0, "moved_past={moved_past}");
+            if moved_past {
+                let notices = durable_wait_notices(&orch).await;
+                assert_eq!(notices.len(), 1);
+                assert!(notices[0].0.contains("cohort batch output"));
+                assert!(notices[0].0.contains(ELAPSED));
+            } else {
+                assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
+            }
+        }
     }
     #[tokio::test]
     async fn the_first_call_to_settle_stands_down_without_a_successor() {
