@@ -3177,7 +3177,7 @@ mod turn_facts_tests {
     }
 
     #[tokio::test]
-    async fn a_broken_pointer_or_an_overlong_refused_chain_fails_visibly() {
+    async fn a_broken_pointer_fails_visibly_and_an_overlong_refused_chain_recovers() {
         let db = facts_db().await;
         db.write(|conn| {
             Box::pin(async move {
@@ -3221,8 +3221,22 @@ mod turn_facts_tests {
                     (predecessor.clone().unwrap(),),
                 )
                 .await?;
-                let error = turn_facts(conn, "overlong").await.expect_err("overlong").to_string();
-                assert!(error.contains("exceeds"), "{error}");
+                let facts = turn_facts(conn, "overlong").await?;
+                assert!(facts.work_state.is_none(), "{facts:?}");
+
+                conn.execute(
+                    "INSERT INTO turns(id,job_id,state,start_reason,sequence,created_at,updated_at,session_id)
+                     VALUES('overlong-work','overlong','complete','initial',-1,9,9,'overlong')",
+                    (),
+                )
+                .await?;
+                conn.execute(
+                    "UPDATE turns SET predecessor_id='overlong-work' WHERE id='overlong-0'",
+                    (),
+                )
+                .await?;
+                let facts = turn_facts(conn, "overlong").await?;
+                assert_eq!(facts.work_state, Some(TurnState::Complete), "{facts:?}");
                 Ok(())
             })
         })

@@ -377,19 +377,9 @@ async fn evaluate(
         .await?
         .filter(|hold| hold.kind == crate::orchestrator::wakes::HoldKind::Resume)
         .map(|hold| {
-            let description = if let Some(gate) = hold.resume_gate.as_deref() {
-                crate::messages::delivery::Hold::ProviderLimit {
-                    retry_not_before: hold.retry_not_before,
-                    gate: Some(
-                        crate::messages::delivery::ProviderLimitGate::from_resume_gate(gate),
-                    ),
-                }
-                .render()
-            } else {
-                crate::messages::delivery::Hold::no_supply(&hold)
-                    .expect("a resume hold is a supply hold")
-                    .render()
-            };
+            let description = crate::messages::delivery::Hold::no_supply(&hold)
+                .expect("a resume hold is a supply hold")
+                .render();
             let latest_cause =
                 serde_json::from_str::<Vec<serde_json::Value>>(&hold.launch_failures_json)
                     .ok()

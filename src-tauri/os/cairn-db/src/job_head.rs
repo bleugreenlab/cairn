@@ -35,7 +35,7 @@ pub async fn work_head_turn(
         None => return Ok(None),
     };
     let Some(mut current) = pointer else {
-        return legacy_work_head(cache, job_id).await;
+        return newest_unrefused_turn(cache, job_id).await;
     };
     let mut visited = HashSet::new();
     for _ in 0..WORK_HEAD_WALK_LIMIT {
@@ -79,9 +79,7 @@ pub async fn work_head_turn(
         };
         current = predecessor;
     }
-    Err(DbError::Row(format!(
-        "job {job_id}'s head walk exceeds {WORK_HEAD_WALK_LIMIT} refused launches"
-    )))
+    newest_unrefused_turn(cache, job_id).await
 }
 
 pub fn rests_after_work(status: &str) -> bool {
@@ -261,7 +259,10 @@ async fn silence_before_cut(
     Ok((progress > 0 && silent >= 0).then_some(silent))
 }
 
-async fn legacy_work_head(cache: &StatementCache<'_>, job_id: &str) -> DbResult<Option<WorkHead>> {
+async fn newest_unrefused_turn(
+    cache: &StatementCache<'_>,
+    job_id: &str,
+) -> DbResult<Option<WorkHead>> {
     let Some(row) = cache
         .first(
             "SELECT id, state, end_reason, COALESCE(ended_at, updated_at) FROM turns
@@ -280,4 +281,70 @@ async fn legacy_work_head(cache: &StatementCache<'_>, job_id: &str) -> DbResult<
         end_reason: row.opt_text(2)?,
         ended: row.opt_i64(3)?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::migrated_test_db;
+
+    const SEED: &str = "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w','W',1,1);
+         INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+           VALUES ('p','w','P','proj','/nonexistent',1,1);
+         INSERT INTO jobs(id, project_id, status, created_at, updated_at) VALUES ('job','p','idle',1,1);";
+
+    async fn head(db: &crate::storage::LocalDb) -> DbResult<Option<WorkHead>> {
+        db.read(|conn| Box::pin(async move { work_head_turn_conn(conn, "job").await }))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_refused_launch_streak_past_the_walk_limit_still_finds_the_work_turn() {
+        let db = migrated_test_db("job-head-long-streak").await;
+        let mut script = format!(
+            "{SEED}
+             INSERT INTO turns(id, session_id, job_id, sequence, state, end_reason, created_at, updated_at, ended_at)
+               VALUES ('work','s','job',0,'interrupted','watchdog_recovery',1,1,1);"
+        );
+        let streak = WORK_HEAD_WALK_LIMIT + 44;
+        for n in 1..=streak {
+            let predecessor = if n == 1 {
+                "work".to_string()
+            } else {
+                format!("r{}", n - 1)
+            };
+            script.push_str(&format!(
+                "INSERT INTO turns(id, session_id, job_id, sequence, predecessor_id, state, end_reason, created_at, updated_at)
+                   VALUES ('r{n}','s','job',{n},'{predecessor}','cancelled','launch_refused',{at},{at});",
+                at = n + 1
+            ));
+        }
+        script.push_str(&format!(
+            "UPDATE jobs SET current_turn_id = 'r{streak}' WHERE id = 'job';"
+        ));
+        db.execute_script(&script).await.unwrap();
+
+        let head = head(&db).await.unwrap().expect("the work turn");
+        assert_eq!(head.id, "work");
+        assert_eq!(head.end_reason.as_deref(), Some("watchdog_recovery"));
+    }
+
+    #[tokio::test]
+    async fn a_predecessor_cycle_is_still_an_error() {
+        let db = migrated_test_db("job-head-cycle").await;
+        db.execute_script(&format!(
+            "{SEED}
+             INSERT INTO turns(id, session_id, job_id, sequence, state, end_reason, created_at, updated_at)
+               VALUES ('a','s','job',1,'cancelled','launch_refused',1,1);
+             INSERT INTO turns(id, session_id, job_id, sequence, predecessor_id, state, end_reason, created_at, updated_at)
+               VALUES ('b','s','job',2,'a','cancelled','launch_refused',2,2);
+             UPDATE turns SET predecessor_id = 'b' WHERE id = 'a';
+             UPDATE jobs SET current_turn_id = 'b' WHERE id = 'job';"
+        ))
+        .await
+        .unwrap();
+
+        let error = head(&db).await.unwrap_err().to_string();
+        assert!(error.contains("cycle"), "{error}");
+    }
 }

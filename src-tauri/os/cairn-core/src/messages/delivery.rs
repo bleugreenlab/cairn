@@ -596,6 +596,12 @@ impl Hold {
         if !hold.kind.is_supply() {
             return None;
         }
+        if let Some(gate) = hold.resume_gate.as_deref() {
+            return Some(Hold::ProviderLimit {
+                retry_not_before: hold.retry_not_before,
+                gate: Some(ProviderLimitGate::from_resume_gate(gate)),
+            });
+        }
         if hold.is_queue_held() {
             return Some(Hold::Queue);
         }
@@ -1321,6 +1327,12 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
         }
     }
 
+    match releasable_supply_hold_sync(db, &job_id) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(declined(FlushDecline::SupplyHeld)),
+        Err(error) => return Err(declined(FlushDecline::Unknown(error))),
+    }
+
     let backoff = {
         let job_id = job_id.clone();
         let now = chrono::Utc::now().timestamp();
@@ -1431,6 +1443,18 @@ enum FlushDecline {
     NothingPending,
     AwaitsContinue,
     LaunchFailing,
+    SupplyHeld,
+}
+
+// WHY: a gated supply hold is never woken by provider_limits; explicit_continue_gate owns it so operator input can release it.
+fn releasable_supply_hold_sync(db: &LocalDb, job_id: &str) -> Result<Option<Hold>, String> {
+    let job_id = job_id.to_string();
+    run_db_blocking(move || async move {
+        Ok(crate::orchestrator::wakes::active_supply_hold(db, &job_id)
+            .await?
+            .filter(|hold| hold.releasable())
+            .and_then(|hold| Hold::no_supply(&hold)))
+    })
 }
 
 const LAUNCH_RETRY_FIRST_SECS: i64 = 60;
@@ -1455,7 +1479,8 @@ fn launch_retry_due(
 async fn launch_retry_waits(db: &LocalDb, job_id: &str, now: i64) -> Result<bool, String> {
     let heads = db
         .query_all(
-            "SELECT state = 'failed' AND started_at IS NULL AND failure_reason IS NOT NULL,
+            "SELECT (state = 'failed' AND started_at IS NULL AND failure_reason IS NOT NULL)
+                    OR (state = 'cancelled' AND COALESCE(end_reason, '') = 'launch_refused'),
                     COALESCE(ended_at, updated_at)
                FROM turns WHERE job_id = ?1
               ORDER BY created_at DESC, rowid DESC
@@ -1506,6 +1531,7 @@ impl FlushDecline {
             Self::NothingPending => "nothing_pending",
             Self::AwaitsContinue => "awaits_explicit_continue",
             Self::LaunchFailing => "launch_failing_backoff",
+            Self::SupplyHeld => "supply_held",
         }
     }
 }
@@ -1803,10 +1829,12 @@ async fn durations_alone_outstanding(
     Ok(open.len() <= durations)
 }
 
-fn queue_held_or(db: &LocalDb, job_id: &str, error: String) -> Result<NudgeOutcome, String> {
+fn held_or(db: &LocalDb, job_id: &str, error: String) -> Result<NudgeOutcome, String> {
     let job = job_id.to_string();
     match run_db_blocking(move || async move { Ok::<_, String>(describe_hold(db, &job).await) }) {
-        Ok(Some(Hold::Queue)) => Ok(NudgeOutcome::Held(Hold::Queue)),
+        Ok(Some(hold @ (Hold::Queue | Hold::NoSupply { .. } | Hold::ProviderLimit { .. }))) => {
+            Ok(NudgeOutcome::Held(hold))
+        }
         _ => Err(error),
     }
 }
@@ -1988,9 +2016,32 @@ fn nudge_unobserved(
     let flushed = if let Some(run_id) = live_run_id.or_else(|| latest_run_for_job(&db, job_id)) {
         match flush_on_idle(orch, &run_id, None) {
             Ok(flushed) => flushed,
-            Err(error) => return queue_held_or(&db, job_id, error),
+            Err(error) => return held_or(&db, job_id, error),
         }
     } else {
+        let refusal = run_db_blocking({
+            let job_id = job_id.to_string();
+            let db = db.clone();
+            move || async move { delivery_refusal(&db, &job_id).await }
+        });
+        match refusal {
+            Ok(None) => {}
+            Ok(Some(refusal)) => return Ok(NudgeOutcome::Refused(refusal)),
+            Err(error) => {
+                return Ok(NudgeOutcome::Declined(format!(
+                    "whether it can take a turn could not be read ({error})"
+                )))
+            }
+        }
+        match releasable_supply_hold_sync(&db, job_id) {
+            Ok(None) => {}
+            Ok(Some(hold)) => return Ok(NudgeOutcome::Held(hold)),
+            Err(error) => {
+                return Ok(NudgeOutcome::Declined(format!(
+                    "whether it is held for provider supply could not be read ({error})"
+                )))
+            }
+        }
         let unstarted = run_db_blocking({
             let job_id = job_id.to_string();
             let db = db.clone();
@@ -2047,7 +2098,7 @@ fn nudge_unobserved(
         if let Err(error) =
             crate::execution::jobs::continue_job_impl(cause, orch, job_id, None, None, None)
         {
-            return queue_held_or(
+            return held_or(
                 &db,
                 job_id,
                 format!("could not resume queued delivery: {error}"),
@@ -2061,7 +2112,9 @@ fn nudge_unobserved(
             NudgeOutcome::Declined("a newer turn heads the job and delivers what is queued".into())
         }
         FlushOutcome::Declined(FlushDecline::Refused(refusal)) => NudgeOutcome::Refused(refusal),
-        FlushOutcome::Declined(FlushDecline::SelfSuspended | FlushDecline::AwaitsContinue) => {
+        FlushOutcome::Declined(
+            FlushDecline::SelfSuspended | FlushDecline::AwaitsContinue | FlushDecline::SupplyHeld,
+        ) => {
             let job_id = job_id.to_string();
             match run_db_blocking(move || async move { Ok(describe_hold(&db, &job_id).await) }) {
                 Ok(Some(hold)) => NudgeOutcome::Held(hold),
@@ -2438,6 +2491,50 @@ mod tests {
         assert!(launch_retry_due(12, at, None, at + 1800));
         assert!(launch_retry_due(12, at, Some(at + 1), at + 2));
         assert!(launch_retry_due(0, at, None, at));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refused_and_failed_launches_back_off_alike() {
+        for (shape, state, end_reason) in [
+            ("failed", "failed", None),
+            ("refused", "cancelled", Some("launch_refused")),
+        ] {
+            let db = migrated_db().await;
+            seed_run(&db, "run-1", "job-1").await;
+            db.execute(
+                "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at, ended_at)
+                 VALUES ('t-old', 'sess', 'run-1', 'job-1', 1, 'cancelled', 'initial', 1, 1, 1)",
+                (),
+            )
+            .await
+            .unwrap();
+            for at in [10_i64, 20, 30] {
+                db.execute(
+                    "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, end_reason, failure_reason, start_reason, created_at, updated_at, ended_at)
+                     VALUES (?1, 'sess', 'run-1', 'job-1', ?2, ?3, ?4, 'account gone', 'initial', ?2, ?2, ?2)",
+                    params![format!("t-{at}"), at, state, end_reason],
+                )
+                .await
+                .unwrap();
+            }
+            assert!(
+                launch_retry_waits(&db, "job-1", 30 + 239).await.unwrap(),
+                "{shape}: three launch failures wait 240s"
+            );
+            assert!(!launch_retry_waits(&db, "job-1", 30 + 240).await.unwrap());
+
+            db.execute(
+                "INSERT INTO queued_messages (id, job_id, content, delivery, created_at, kind)
+                 VALUES ('q-new', 'job-1', 'new input', 'queue', 31, 'operator')",
+                (),
+            )
+            .await
+            .unwrap();
+            assert!(
+                !launch_retry_waits(&db, "job-1", 32).await.unwrap(),
+                "{shape}: input after the last failure retries at once"
+            );
+        }
     }
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
@@ -4167,6 +4264,172 @@ mod tests {
                 "{gate}: the operator's turn carries the agent's direct"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_active_supply_hold_owns_relaunch_until_it_resolves() {
+        for kind in ["resume", "launch"] {
+            let orch = test_orchestrator(migrated_db().await);
+            let db = orch.db.local.clone();
+            seed_thread_head(&db).await;
+            if kind == "launch" {
+                db.execute(
+                    "UPDATE jobs SET status = 'pending' WHERE id = 'job-thread'",
+                    (),
+                )
+                .await
+                .unwrap();
+            }
+            seed_supply_hold(&db, "job-thread", kind, Some("run-1"), Some("turn-1"), None).await;
+            crate::messages::queued::enqueue_async(
+                &db,
+                "job-thread",
+                "steer while held",
+                DeliveryUrgency::Steer,
+            )
+            .await
+            .unwrap();
+            let turns = "SELECT COUNT(*) FROM turns WHERE job_id = 'job-thread'";
+
+            let declined = collect_pending_for_flush(&db, "run-1")
+                .err()
+                .expect("a supply-held job is not flushed");
+            assert_eq!(declined.decline, FlushDecline::SupplyHeld, "{kind}");
+            let held = nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Steer).unwrap();
+            assert!(
+                matches!(held, NudgeOutcome::Held(Hold::NoSupply { .. })),
+                "{kind}: {held:?}"
+            );
+            assert_eq!(count(&db, turns).await, 1, "{kind}: nothing relaunched");
+
+            db.execute(
+                "UPDATE provider_limit_holds SET state = 'resolved', resolved_at = 2",
+                (),
+            )
+            .await
+            .unwrap();
+            assert!(collect_pending_for_flush(&db, "run-1").is_ok(), "{kind}");
+            if kind == "resume" {
+                assert_eq!(
+                    nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Queue).unwrap(),
+                    NudgeOutcome::Resumed,
+                    "a resolved hold resumes normally"
+                );
+                assert_eq!(count(&db, turns).await, 2);
+            }
+        }
+    }
+
+    async fn seed_supply_hold(
+        db: &LocalDb,
+        job_id: &str,
+        kind: &str,
+        run_id: Option<&str>,
+        turn_id: Option<&str>,
+        gate: Option<&str>,
+    ) {
+        db.execute(
+            "INSERT INTO provider_limit_holds
+               (id, job_id, run_id, turn_id, backend, boundary_source, kind, resume_gate, subject, created_at, updated_at)
+             VALUES ('hold-1', ?1, ?2, ?3, 'codex', 'unknown', ?4, ?5, 'its codex model', 1, 1)",
+            params![job_id, run_id, turn_id, kind, gate],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gated_supply_hold_holds_agent_input_and_yields_to_the_operator() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_thread_head(&db).await;
+        seed_supply_hold(
+            &db,
+            "job-thread",
+            "resume",
+            Some("run-1"),
+            Some("turn-1"),
+            Some(crate::orchestrator::wakes::RESUME_GATE_LAUNCH_FAILED),
+        )
+        .await;
+        let turns = "SELECT COUNT(*) FROM turns WHERE job_id = 'job-thread'";
+        seed_agent_direct(&db, "m-agent", "direct:m-agent").await;
+
+        let held = collect_pending_for_flush(&db, "run-1")
+            .err()
+            .expect("an agent's direct does not release a gated hold");
+        assert_eq!(held.decline, FlushDecline::AwaitsContinue);
+        let nudged = nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Steer).unwrap();
+        assert!(
+            matches!(
+                nudged,
+                NudgeOutcome::Held(Hold::ProviderLimit {
+                    gate: Some(ProviderLimitGate::LaunchFailed),
+                    ..
+                })
+            ),
+            "{nudged:?}"
+        );
+        assert_eq!(count(&db, turns).await, 1);
+
+        let relayed = crate::orchestrator::attention_push::direct_push_key(
+            "m-relay",
+            Some(cairn_attention::push::DirectTrigger::Operator("m-op")),
+        );
+        seed_agent_direct(&db, "m-relay", &relayed).await;
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Queue).unwrap(),
+            NudgeOutcome::Resumed,
+            "the operator's relayed input releases the gated hold"
+        );
+        assert_eq!(count(&db, turns).await, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_launch_held_job_without_a_run_is_not_launched_by_a_nudge() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('proj-1','default','P','proj','/tmp/p',1,1);
+             INSERT INTO jobs (id, project_id, node_name, uri_segment, status, created_at, updated_at)
+               VALUES ('job-new','proj-1','fresh','fresh','pending',1,1);
+             INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES('sess-new','job-new','codex','open',1,1,1);
+             UPDATE jobs SET current_session_id='sess-new' WHERE id='job-new';",
+        )
+        .await
+        .unwrap();
+        seed_supply_hold(&db, "job-new", "launch", None, None, None).await;
+        crate::messages::queued::enqueue_async(&db, "job-new", "go", DeliveryUrgency::Steer)
+            .await
+            .unwrap();
+
+        let held = nudge_job_for_urgency(&orch, "job-new", DeliveryUrgency::Steer).unwrap();
+        assert!(
+            matches!(held, NudgeOutcome::Held(Hold::NoSupply { .. })),
+            "{held:?}"
+        );
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM runs WHERE job_id='job-new'").await,
+            0
+        );
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM turns WHERE job_id='job-new'").await,
+            0
+        );
+
+        db.execute(
+            "UPDATE jobs SET status = 'cancelled' WHERE id = 'job-new'",
+            (),
+        )
+        .await
+        .unwrap();
+        let refused = nudge_job_for_urgency(&orch, "job-new", DeliveryUrgency::Steer).unwrap();
+        assert!(
+            matches!(refused, NudgeOutcome::Refused(_)),
+            "a refusal outranks a stale hold: {refused:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
