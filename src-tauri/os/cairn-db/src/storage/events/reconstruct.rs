@@ -504,6 +504,10 @@ async fn resolve_blob(
         }
     }
     let bytes = decompress(CODEC_ZSTD_V1, &local?).ok()?;
+    if content_hash(&bytes) != hash {
+        log::warn!("local archival blob for {hash} failed integrity check; treating as absent");
+        return None;
+    }
     String::from_utf8(bytes).ok()
 }
 
@@ -1631,6 +1635,19 @@ mod tests {
         quarantine().install_for(source, QuarantineSet::default());
         assert_eq!(outcomes(&reported), [Reconstruction::Withheld]);
         assert!(!reported[0].0.data.contains("sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn local_archival_blob_failing_its_hash_is_treated_as_absent() {
+        let original = "{\"content\":\"original\"}";
+        let hash = content_hash(original.as_bytes());
+        let intact = compress(original.as_bytes()).unwrap();
+        assert_eq!(
+            resolve_blob(&hash, Some(intact), None).await.as_deref(),
+            Some(original)
+        );
+        let corrupted = compress(b"{\"content\":\"tampered\"}").unwrap();
+        assert_eq!(resolve_blob(&hash, Some(corrupted), None).await, None);
     }
 
     struct RefusesBranch;

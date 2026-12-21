@@ -4,7 +4,13 @@ pub const CODEC_NONE: &str = "none";
 pub const CODEC_ZSTD_V1: &str = "zstd_v1";
 
 pub fn compress(data: &[u8]) -> Result<Vec<u8>, String> {
-    zstd::encode_all(data, ZSTD_LEVEL).map_err(|e| format!("zstd compression failed: {e}"))
+    use std::io::Write as _;
+
+    let fail = |e: std::io::Error| format!("zstd compression failed: {e}");
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL).map_err(fail)?;
+    encoder.include_checksum(true).map_err(fail)?;
+    encoder.write_all(data).map_err(fail)?;
+    encoder.finish().map_err(fail)
 }
 
 pub fn decompress(codec: &str, blob: &[u8]) -> Result<Vec<u8>, String> {
@@ -75,6 +81,61 @@ mod tests {
     #[test]
     fn none_marker_passes_bytes_through() {
         assert_eq!(decompress(CODEC_NONE, b"raw bytes").unwrap(), b"raw bytes");
+    }
+
+    fn sample() -> Vec<u8> {
+        "archived event payload with some repetition, "
+            .repeat(40)
+            .into_bytes()
+    }
+
+    fn decoded(blob: &[u8]) -> [Result<Vec<u8>, String>; 2] {
+        [
+            decompress(CODEC_ZSTD_V1, blob),
+            decompress_bounded(CODEC_ZSTD_V1, blob, 1 << 20),
+        ]
+    }
+
+    #[test]
+    fn bit_flips_never_decode_to_different_bytes() {
+        for original in [sample(), b"x".to_vec(), (0..=255u8).collect()] {
+            let blob = compress(&original).unwrap();
+            for at in 0..blob.len() {
+                for bit in 0..8 {
+                    let mut flipped = blob.clone();
+                    flipped[at] ^= 1 << bit;
+                    for out in decoded(&flipped).into_iter().flatten() {
+                        assert_eq!(out, original, "flip of bit {bit} at byte {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_flips_in_payload_and_checksum_are_rejected() {
+        let original = sample();
+        let blob = compress(&original).unwrap();
+        let header = 6;
+        for at in header..blob.len() {
+            for bit in 0..8 {
+                let mut flipped = blob.clone();
+                flipped[at] ^= 1 << bit;
+                for result in decoded(&flipped) {
+                    assert!(result.is_err(), "flip of bit {bit} at byte {at} decoded");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_checksumless_frames_still_decode() {
+        let original = sample();
+        let legacy = zstd::encode_all(original.as_slice(), ZSTD_LEVEL).unwrap();
+        assert_ne!(legacy, compress(&original).unwrap());
+        for result in decoded(&legacy) {
+            assert_eq!(result.unwrap(), original);
+        }
     }
 
     #[test]
