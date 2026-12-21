@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use cairn_common::requests::{
     ContributionAct, ContributionAuthorship, RequestAcceptance, RequestAttemptOutcome,
-    SegmentAuthor, SegmentPart, UpstreamContributionOpen,
+    UpstreamContributionOpen,
 };
 use cairn_db::storage::upstream_contribution_open as records;
 use cairn_vcs::foreign_push::{self, ForeignPush};
@@ -68,29 +68,7 @@ pub(crate) fn refuse_unready(open: &UpstreamContributionOpen) -> Result<(), Stri
     if open.title.trim().is_empty() {
         return Err("The pull request has no title yet; nothing was accepted".into());
     }
-    let missing: Vec<&str> = open
-        .authorship
-        .segments
-        .iter()
-        .filter_map(|segment| match &segment.part {
-            SegmentPart::Field {
-                name,
-                required: true,
-            } if segment.author.is_none() => Some(name.as_str()),
-            _ => None,
-        })
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "Write {} on the card before opening the pull request; nothing was accepted",
-            missing
-                .iter()
-                .map(|name| format!("`{name}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    Ok(())
+    super::prose::refuse_unwritten(&open.authorship, "opening the pull request")
 }
 
 pub(super) async fn project_repo(
@@ -538,59 +516,14 @@ async fn read_card(
             "observation": observation.map(|(_, number, _)| format!("cairn://p/{}/check-observations/{number}", repo.key)),
         }));
     }
-    let fields: Vec<render::Field> = policy
-        .human_fields
-        .iter()
-        .map(|field| render::Field {
-            name: field.name.clone(),
-            heading: field.anchor.heading.clone(),
-            required: field.required,
-        })
-        .collect();
-    let disclosure = (policy.links.ai_disclosure.required).then(|| render::Disclosure {
-        text: policy.links.ai_disclosure.text.clone(),
-        config_sha256: sha256_json(&policy),
-    });
-    let active: Vec<String> = request
-        .as_ref()
-        .map(|request| {
-            request
-                .requesters
-                .iter()
-                .filter(|c| c.active)
-                .map(|c| c.id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    let draft = match &canonical_id {
-        Some(id) => records::drafts(&orch.db.local, id)
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|draft| active.contains(&draft.contribution_id)),
-        None => None,
-    };
-    let supplies = match &canonical_id {
-        Some(id) => records::field_supplies(&orch.db.local, id)
-            .await
-            .map_err(|error| error.to_string())?,
-        None => Vec::new(),
-    };
-    let current = records::newest_fields(&supplies);
-    let values: BTreeMap<String, render::Value> = current
-        .iter()
-        .map(|(name, field)| {
-            (
-                name.clone(),
-                render::Value {
-                    event_id: field.event_id.clone(),
-                    text: field.field.text.clone(),
-                },
-            )
-        })
-        .collect();
+    let fields = super::prose::fields(&policy);
+    let disclosure = super::prose::disclosure(&policy);
+    let written = super::prose::written(orch, request_id).await?;
+    let current = written.current();
+    let values = written.values();
     let draft_flag = policy.draft;
-    let (title, body, author) = draft
+    let (title, body, author) = written
+        .draft
         .as_ref()
         .map(|d| (d.title.clone(), d.body.clone(), d.contribution_id.clone()))
         .unwrap_or_default();
@@ -629,59 +562,9 @@ async fn read_card(
             segments: rendered.segments.clone(),
         },
     };
-    let aliases = cairn_core_base::identity::display::principal_aliases(&orch.db.local).await;
-    let sections: Vec<Value> = rendered
-        .sections
-        .iter()
-        .map(|section| {
-            let supply = match &section.author {
-                Some(SegmentAuthor::Supply { event_id }) => {
-                    supplies.iter().find(|supply| supply.id == *event_id)
-                }
-                _ => None,
-            };
-            let supplied_by = supply.and_then(|supply| {
-                serde_json::from_str::<cairn_common::identity::PrincipalRef>(&supply.operator_json)
-                    .ok()
-            });
-            let appearance = supply.and_then(|supply| {
-                serde_json::from_str::<cairn_common::identity::AppearanceSnapshot>(
-                    &supply.appearance_json,
-                )
-                .ok()
-            });
-            let display = supplied_by
-                .as_ref()
-                .map(|principal| aliases.display(Some(principal), appearance.as_ref()));
-            json!({
-                "part": section.part,
-                "text": section.text,
-                "author": section.author,
-                "suppliedAt": supply.map(|supply| supply.created_at),
-                "suppliedBy": supplied_by,
-                "suppliedByDisplay": display,
-            })
-        })
-        .collect();
-    let field_rows: Vec<Value> = policy
-        .human_fields
-        .iter()
-        .map(|field| {
-            let value = current.get(&field.name);
-            json!({
-                "name": field.name,
-                "heading": field.anchor.heading,
-                "obtain": field.obtain,
-                "required": field.required,
-                "value": value.map(|v| v.field.text.clone()),
-                "suppliedAt": value.map(|v| v.supplied_at),
-                "agentDraft": (field.obtain
-                    == cairn_config::project_settings::ContributionObtain::OperatorConfirmsAgentDraft)
-                    .then(|| rendered.agent_drafts.get(&field.name).cloned())
-                    .flatten(),
-            })
-        })
-        .collect();
+    let sections =
+        super::prose::sections_document(orch, &rendered.sections, &written.supplies).await;
+    let field_rows = super::prose::field_rows(&policy, &current, &rendered.agent_drafts);
     let document = json!({
         "act": ContributionAct::Open.as_str(),
         "refs": {
@@ -858,17 +741,14 @@ fn unlike(pr: &HeadPr, accepted: &UpstreamContributionOpen) -> Option<String> {
         .to_string()
     } else if pr.title != accepted.title {
         "its title differs".to_string()
-    } else if render::sha256_hex(&lf_body(&pr.body)) != accepted.authorship.body_sha256 {
+    } else if render::sha256_hex(&super::prose::lf_body(&pr.body))
+        != accepted.authorship.body_sha256
+    {
         "its body differs".to_string()
     } else {
         return None;
     };
     Some(why)
-}
-
-// WHY: GitHub may hand a body back with CRLF line endings.
-fn lf_body(body: &str) -> String {
-    body.replace("\r\n", "\n")
 }
 
 fn ours<'a>(listed: &'a [HeadPr], accepted: &UpstreamContributionOpen) -> Option<&'a HeadPr> {
@@ -1330,7 +1210,7 @@ pub(crate) fn remaining_branch(owner: &str, branch: &str, sha: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_common::requests::BodySegment;
+    use cairn_common::requests::{BodySegment, SegmentAuthor, SegmentPart};
 
     fn accepted() -> UpstreamContributionOpen {
         UpstreamContributionOpen {

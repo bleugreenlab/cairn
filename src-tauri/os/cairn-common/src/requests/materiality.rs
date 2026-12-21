@@ -641,8 +641,43 @@ fn contribution_acceptance<W: Walk>(
         new_tree,
         refspec,
         prior_branch_head,
+        title,
+        body,
+        in_reply_to,
+        thread_root,
+        github_account_id,
     } = shown;
     let key = |name: &str| format!("upstream_contribution.{name}");
+    w.typed(
+        FactField::ContributionTarget,
+        &key("inReplyTo"),
+        in_reply_to,
+        &current.in_reply_to,
+    );
+    w.typed(
+        FactField::ContributionTarget,
+        &key("threadRoot"),
+        thread_root,
+        &current.thread_root,
+    );
+    w.typed(
+        FactField::ContributionProse,
+        &key("title"),
+        title,
+        &current.title,
+    );
+    w.typed(
+        FactField::ContributionProse,
+        &key("body"),
+        body,
+        &current.body,
+    );
+    w.typed(
+        FactField::ContributionAccount,
+        &key("githubAccountId"),
+        github_account_id,
+        &current.github_account_id,
+    );
     w.typed(
         FactField::ContributionTarget,
         &key("act"),
@@ -819,9 +854,8 @@ fn contribution_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
             "review" => FactField::ContributionReview,
             "refs" | "forkRef" | "upstreamMoved" => FactField::ContributionUpstream,
             "diff" | "provenance" => FactField::ContributionCommits,
-            "declaredChecks" | "compliance" | "account" | "requestedBy" => {
-                FactField::ContributionNotice
-            }
+            "declaredChecks" | "compliance" | "account" | "requestedBy" | "replyTo"
+            | "currentTitle" => FactField::ContributionNotice,
             "title" | "draft" | "finalBody" | "segments" | "fields" => FactField::ContributionProse,
             "checks" => {
                 checks(w, a, b);

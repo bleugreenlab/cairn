@@ -49,6 +49,8 @@ pub fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
         .map_err(|error| format!("Invalid request filing: {error}"))?;
     super::grant::lift_filing(&mut filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;
+    super::upstream_contribution::lift_filing(&mut filing)
+        .map_err(|error| format!("Invalid request filing: {error}"))?;
     adjustments.extend(cairn_common::secret_slot::lift_filing(&mut filing)?);
     let input = serde_json::from_value(filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;

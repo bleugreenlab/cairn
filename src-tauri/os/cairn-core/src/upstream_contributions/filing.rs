@@ -1276,6 +1276,7 @@ mod tests {
             head_repository: head.map(str::to_string),
             head_ref: "perf/x".into(),
             head_sha: "a".repeat(40),
+            body: String::new(),
         }
     }
 

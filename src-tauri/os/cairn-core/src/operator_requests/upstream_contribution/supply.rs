@@ -43,6 +43,16 @@ fn refuse_supplier(
     Ok(())
 }
 
+fn human_fields(
+    policy: cairn_config::project_settings::ContributionSettings,
+) -> Vec<(String, bool)> {
+    policy
+        .human_fields
+        .into_iter()
+        .map(|field| (field.name, field.required))
+        .collect()
+}
+
 pub async fn supply_fields(
     orch: &Orchestrator,
     input: SupplyInput,
@@ -54,13 +64,12 @@ pub async fn supply_fields(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("request {} does not exist", input.request_id))?;
+    const UNWRITABLE: &str = "only a card that opens a pull request, edits its body or replies \
+         on it takes operator-written fields";
     if request.kind != RequestKind::UpstreamContribution || request.state != RequestState::Open {
-        return Err("only an open pull request card takes operator-written fields".into());
+        return Err(UNWRITABLE.into());
     }
     let filing = crate::models::contribution_filing::decode(request.target.as_deref())?;
-    if filing.act != ContributionAct::Open {
-        return Err("only an open pull request card takes operator-written fields".into());
-    }
     if request.revision != input.revision
         || request.facts.as_ref().map(|facts| facts.version) != Some(input.facts_version)
     {
@@ -69,19 +78,45 @@ pub async fn supply_fields(
                 .into(),
         );
     }
-    let (repo, db) = super::open::project_repo(orch, &filing).await?;
-    let policy = super::open::settings(orch, &db, &filing, &repo)
-        .await?
-        .unwrap_or_default();
+    let declared: Vec<(String, bool)> = match filing.act {
+        ContributionAct::Open => {
+            let (repo, db) = super::open::project_repo(orch, &filing).await?;
+            human_fields(
+                super::open::settings(orch, &db, &filing, &repo)
+                    .await?
+                    .unwrap_or_default(),
+            )
+        }
+        ContributionAct::Update => {
+            let edits_body = request
+                .facts
+                .as_ref()
+                .and_then(|facts| facts.document.pointer("/upstreamContribution/body"))
+                .is_some();
+            if !edits_body {
+                return Err(format!("{UNWRITABLE}; this update does not edit the body"));
+            }
+            let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &filing.project_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let store = super::store_for(orch, &db, &filing.project_id).await?;
+            human_fields(
+                super::open::policy(orch, &db, &filing.project_id, &store)
+                    .await?
+                    .unwrap_or_default(),
+            )
+        }
+        ContributionAct::Comment => vec![(super::comment::REPLY_FIELD.to_string(), false)],
+        ContributionAct::Adopt => return Err(UNWRITABLE.into()),
+    };
     let mut fields = Vec::with_capacity(input.fields.len());
     for field in input.fields {
-        let declared = policy
-            .human_fields
+        let (_, required) = declared
             .iter()
-            .find(|declared| declared.name == field.name)
+            .find(|(name, _)| *name == field.name)
             .ok_or_else(|| {
                 format!(
-                    "`{}` is not a field this project's contribution block declares; nothing was saved",
+                    "`{}` is not a field this card takes; nothing was saved",
                     field.name
                 )
             })?;
@@ -94,7 +129,7 @@ pub async fn supply_fields(
                 field.name
             ));
         }
-        if field.text.trim().is_empty() && declared.required {
+        if field.text.trim().is_empty() && *required {
             return Err(format!(
                 "`{}` is required and cannot be emptied; nothing was saved",
                 field.name

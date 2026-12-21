@@ -123,8 +123,8 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("request_chains", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_attempt_carries", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("upstream_contribution_fork_pushes", "install-local evidence of what an accepted `open` act put on the fork; it guards this runner's replays and must not export or delete with project"),
-    ("upstream_contribution_drafts", "install-local: the agent's title and body an `open` request's acceptance rendered, keyed by request only; kept with the request, and must not export or delete with project"),
-    ("upstream_contribution_field_supplies", "install-local operator authorization evidence: the operator's field text, principal, appearance and verification an `open` acceptance names as authors, keyed by request only; must not export or delete with project"),
+    ("upstream_contribution_drafts", "install-local: the agent's title and body (or reply) an `open`, `update` or `comment` request's acceptance rendered, keyed by request only; kept with the request, and must not export or delete with project"),
+    ("upstream_contribution_field_supplies", "install-local operator authorization evidence: the operator's field text, principal, appearance and verification an `open`, `update` or `comment` acceptance names as authors, keyed by request only; must not export or delete with project"),
     (
         "ci_logs_cache",
         "its run_id is a GitHub Actions run id, not a Cairn run; a refetchable cache of CI logs",

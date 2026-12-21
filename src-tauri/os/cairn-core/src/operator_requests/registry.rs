@@ -331,6 +331,11 @@ pub(crate) fn act_digest(
                 new_tree,
                 refspec,
                 prior_branch_head,
+                title,
+                body,
+                in_reply_to,
+                thread_root,
+                github_account_id,
             } = act;
             encoder.field("contribution_act", act.as_str());
             encoder.field("upstream_full_name", upstream_full_name);
@@ -345,6 +350,27 @@ pub(crate) fn act_digest(
                 "prior_branch_head",
                 prior_branch_head.as_deref().unwrap_or(""),
             );
+            if let Some(title) = title {
+                encoder.field("title", title);
+            }
+            if let Some(body) = body {
+                encoder.field("body_sha256", &body.body_sha256);
+                let segments: Vec<String> = body
+                    .segments
+                    .iter()
+                    .map(|segment| serde_json::to_string(segment).unwrap_or_default())
+                    .collect();
+                encoder.sequence("body_segments", &segments);
+            }
+            if let Some(reply) = in_reply_to {
+                encoder.field("in_reply_to", &reply.key());
+            }
+            if let Some(root) = thread_root {
+                encoder.field("thread_root", &root.to_string());
+            }
+            if let Some(account) = github_account_id {
+                encoder.field("github_account_id", &account.to_string());
+            }
         }
         if let Some(fenced) = fenced {
             let (act, witness) = (&fenced.act, &fenced.witness);
@@ -395,6 +421,55 @@ mod tests {
             new_tree: Some("c".repeat(40)),
             refspec: Some(format!("{}:refs/heads/perf/x", "b".repeat(40))),
             prior_branch_head: Some("d".repeat(40)),
+            title: None,
+            body: None,
+            in_reply_to: None,
+            thread_root: None,
+            github_account_id: None,
+        }
+    }
+
+    #[test]
+    fn each_follow_up_field_binds_its_own_digest() {
+        use cairn_common::requests::{
+            ContributionAct, ContributionAuthorship, ReplyKind, ReplyTarget,
+        };
+        let kind = RequestKind::UpstreamContribution;
+        let digest =
+            |act: &UpstreamContributionAct| act_digest(kind, Some("t"), None, Some(act), None);
+        let mut comment = contribution();
+        comment.act = ContributionAct::Comment;
+        comment.new_head = None;
+        comment.new_tree = None;
+        comment.refspec = None;
+        comment.prior_branch_head = None;
+        comment.body = Some(ContributionAuthorship {
+            body_sha256: "1".repeat(64),
+            segments: vec![segment(
+                cairn_common::requests::SegmentPart::AgentPart,
+                None,
+            )],
+        });
+        comment.in_reply_to = Some(ReplyTarget {
+            kind: ReplyKind::ReviewComment,
+            id: 7,
+        });
+        comment.thread_root = Some(5);
+        comment.github_account_id = Some(42);
+        let mutations: Vec<fn(&mut UpstreamContributionAct)> = vec![
+            |a| a.title = Some("Retitled".into()),
+            |a| a.body.as_mut().unwrap().body_sha256 = "2".repeat(64),
+            |a| a.body.as_mut().unwrap().segments[0].sha256 = "3".repeat(64),
+            |a| a.in_reply_to.as_mut().unwrap().id = 8,
+            |a| a.in_reply_to.as_mut().unwrap().kind = ReplyKind::IssueComment,
+            |a| a.thread_root = Some(6),
+            |a| a.github_account_id = Some(43),
+            |a| a.body = None,
+        ];
+        for mutate in mutations {
+            let mut changed = comment.clone();
+            mutate(&mut changed);
+            assert_ne!(digest(&changed), digest(&comment), "{changed:?}");
         }
     }
 

@@ -137,11 +137,24 @@ pub struct FileOperatorRequest {
     /// `update` and nothing else; `adopt` is filed by Cairn when an execution
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act: Option<ContributionAct>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<ContributionDraft>,
     pub rationale: String,
     #[serde(default)]
     pub waiting: Vec<String>,
     #[serde(default)]
     pub requirements: RequestRequirements,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContributionDraft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestContribution {
@@ -812,6 +825,7 @@ pub enum ContributionAct {
     /// Fast-forward the PR's head branch on origin to the job's head.
     Update,
     Open,
+    Comment,
 }
 
 impl ContributionAct {
@@ -820,7 +834,39 @@ impl ContributionAct {
             Self::Adopt => "adopt",
             Self::Update => "update",
             Self::Open => "open",
+            Self::Comment => "comment",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyKind {
+    ReviewComment,
+    IssueComment,
+    Review,
+}
+
+impl ReplyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReviewComment => "review_comment",
+            Self::IssueComment => "issue_comment",
+            Self::Review => "review",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplyTarget {
+    pub kind: ReplyKind,
+    pub id: i64,
+}
+
+impl ReplyTarget {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.kind.as_str(), self.id)
     }
 }
 
@@ -831,8 +877,9 @@ impl std::str::FromStr for ContributionAct {
             "adopt" => Ok(Self::Adopt),
             "update" => Ok(Self::Update),
             "open" => Ok(Self::Open),
+            "comment" => Ok(Self::Comment),
             other => Err(format!(
-                "upstream_contribution has no act `{other}`; the acts are adopt, update and open"
+                "upstream_contribution has no act `{other}`; the acts are adopt, update, open and comment"
             )),
         }
     }
@@ -889,6 +936,7 @@ pub enum SegmentPart {
     Field { name: String, required: bool },
     AgentPart,
     Disclosure,
+    InReplyTo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -934,6 +982,16 @@ pub struct UpstreamContributionAct {
     /// continues, when the fork tip is still the head Cairn last pushed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_branch_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<ContributionAuthorship>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<ReplyTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_root: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_account_id: Option<i64>,
 }
 
 impl ActorFacts {

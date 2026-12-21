@@ -1393,6 +1393,7 @@ mod tests {
             FileOperatorRequest {
                 kind: RequestKind::CreateThread,
                 act: None,
+                draft: None,
                 target: None,
                 rationale: "a thread please".into(),
                 waiting: vec![],

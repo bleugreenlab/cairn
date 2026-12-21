@@ -116,6 +116,7 @@ fn filing(name: &str, origin: &str) -> FileOperatorRequest {
             "rotate": false,
         })),
         act: None,
+        draft: None,
         rationale: STORAGE_SETTINGS_RATIONALE.into(),
         waiting: Vec::new(),
         requirements: Default::default(),

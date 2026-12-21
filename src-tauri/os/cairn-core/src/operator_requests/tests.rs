@@ -260,6 +260,7 @@ fn input(kind: RequestKind, target: Option<&str>, rationale: &str) -> FileOperat
         kind,
         target: target.map(|target| serde_json::Value::String(target.into())),
         act: None,
+        draft: None,
         rationale: rationale.into(),
         waiting: vec!["cairn://p/project/1".into()],
         requirements: Default::default(),
@@ -10474,6 +10475,7 @@ mod secret_slot_supply {
                 kind: RequestKind::SecretSlot,
                 target: Some(target),
                 act: None,
+                draft: None,
                 rationale: STORAGE_SETTINGS_RATIONALE.into(),
                 waiting: vec![],
                 requirements: Default::default(),
@@ -12439,6 +12441,7 @@ async fn only_an_operator_origin_files_and_only_an_adopt() {
             base_ref: "main".into(),
         },
         branch: Some("agent/x".into()),
+        reply: None,
     })
     .unwrap();
     let mut contribution = input(RequestKind::UpstreamContribution, None, "push it");

@@ -695,6 +695,13 @@ async fn file_inner(
             input.kind.as_str()
         ));
     }
+    if input.draft.is_some() && input.kind != RequestKind::UpstreamContribution {
+        return Err(format!(
+            "`title`, `body` and `inReplyTo` belong to upstream_contribution; {} takes none",
+            input.kind.as_str()
+        ));
+    }
+    let draft = input.draft.clone();
     let filed_target = input.target.is_some();
     let adapter = consumer(orch, input.kind).await?;
     let Origin {
@@ -753,16 +760,27 @@ async fn file_inner(
         RequestKind::Grant => Some(grant::encode_act(
             &grant::freeze(orch, run_request()?, input.target.as_ref()).await?,
         )?),
-        RequestKind::UpstreamContribution => Some(match frozen {
-            Some(frozen) => frozen,
+        RequestKind::UpstreamContribution => Some(match &frozen {
+            Some(frozen) => frozen.clone(),
             None => {
-                upstream_contribution::freeze_update(orch, run_request()?, filed_target, input.act)
-                    .await?
+                upstream_contribution::freeze(
+                    orch,
+                    run_request()?,
+                    filed_target,
+                    input.act,
+                    draft.as_ref(),
+                )
+                .await?
             }
         }),
         kind => text_target(kind, input.target)?,
     };
-    let facts = adapter.facts(orch, None, target_text.as_deref()).await?;
+    let facts = match (input.kind, &frozen, target_text.as_deref()) {
+        (RequestKind::UpstreamContribution, None, Some(target)) => {
+            upstream_contribution::filing_facts(orch, target, draft.as_ref()).await?
+        }
+        _ => adapter.facts(orch, None, target_text.as_deref()).await?,
+    };
     let install = orch.anon_device_manager.device_id();
     let mut requirements = input.requirements;
     let mut adjustments = Vec::new();
@@ -982,6 +1000,17 @@ async fn file_inner(
             .await
             .map_err(|error| error.to_string())?;
     drop(filing_guard);
+    if let Some(draft) = draft.as_ref().filter(|_| frozen.is_none()) {
+        upstream_contribution::record_draft(orch, &filed, draft)
+            .await
+            .map_err(|error| {
+                format!(
+                    "{} was filed, but its drafted text could not be stored ({error}); withdraw \
+                     it and file again",
+                    filed.request.uri
+                )
+            })?;
+    }
     filed.request = require_request(orch, &filed.request.id).await?;
     filed.adjustments = adjustments;
     Ok(filed)
@@ -2062,6 +2091,9 @@ async fn check_snapshot(
             }
             if let Some(open) = &acceptance.upstream_contribution_open {
                 upstream_contribution::open::refuse_unready(open)?;
+            }
+            if let Some(act) = &acceptance.upstream_contribution {
+                upstream_contribution::refuse_unready(act)?;
             }
         }
         RequestKind::CreateThread => {

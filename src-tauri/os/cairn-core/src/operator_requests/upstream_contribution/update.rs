@@ -1,19 +1,27 @@
 use std::path::Path;
 use std::time::Duration;
 
-use cairn_common::requests::{ContributionAct, RequestAttemptOutcome, UpstreamContributionAct};
+use cairn_common::requests::{
+    ContributionAct, RequestAcceptance, RequestAttemptOutcome, UpstreamContributionAct,
+};
 use cairn_config::project_settings::IdentifierRule;
 use cairn_db::storage::upstream_contributions as rows;
 use cairn_vcs::foreign_push::{self, ForeignPush};
 use serde_json::{json, Value};
 
 use super::{
-    blocking, git, is_ancestor, pr_document, pr_refusal, read_pr, repo, settled, short, Filing,
-    Repo, CREDENTIAL_CARD, VISIBILITY,
+    blocking, git, is_ancestor, pr_document, pr_refusal, prose, read_pr, repo, settled, short,
+    Filing, Repo, CREDENTIAL_CARD, VISIBILITY,
 };
+use crate::github::cli::UpstreamRepo;
 use crate::operator_requests::registry::{ActorFacts, ConsumerReport};
 use crate::operator_requests::AcceptedRequestContext;
 use crate::orchestrator::Orchestrator;
+use crate::upstream_contributions::github::{self, UpstreamPr};
+use crate::upstream_contributions::render;
+
+const EDIT_VISIBILITY: &str =
+    "This edit changes the title or body of a pull request upstream's reviewers see.";
 
 const GITHUB_CONFIRM: Duration = Duration::from_secs(60);
 const GITHUB_POLL: Duration = Duration::from_secs(3);
@@ -41,7 +49,105 @@ async fn origin_tip(repo: &Repo, branch: &str) -> Result<String, String> {
     .ok_or_else(|| format!("origin ({}) no longer has `{branch}`", repo.origin))
 }
 
-pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorFacts, String> {
+pub(crate) struct Edits {
+    pub title: Option<String>,
+    pub body: Option<render::Rendered>,
+    pub account: Option<github::Account>,
+    pub document: serde_json::Map<String, Value>,
+}
+
+impl Edits {
+    fn any(&self) -> bool {
+        self.title.is_some() || self.body.is_some()
+    }
+}
+
+pub(crate) async fn edits(
+    orch: &Orchestrator,
+    written: &prose::Written,
+    filing: &Filing,
+    repo: &Repo,
+    pr: &UpstreamPr,
+) -> Result<Edits, String> {
+    let mut edits = Edits {
+        title: None,
+        body: None,
+        account: None,
+        document: Default::default(),
+    };
+    let Some(draft) = written.draft.as_ref() else {
+        return Ok(edits);
+    };
+    edits.title = Some(draft.title.trim().to_string()).filter(|title| !title.is_empty());
+    if !draft.body.trim().is_empty() {
+        let db = super::db(orch, filing).await?;
+        let policy = super::open::policy(orch, &db, &filing.project_id, &repo.store)
+            .await?
+            .unwrap_or_default();
+        let rendered = render::render(
+            &draft.body,
+            &draft.contribution_id,
+            &prose::fields(&policy),
+            &written.values(),
+            prose::disclosure(&policy).as_ref(),
+        )?;
+        let sections = prose::sections_document(orch, &rendered.sections, &written.supplies).await;
+        let fields = prose::field_rows(&policy, &written.current(), &rendered.agent_drafts);
+        edits
+            .document
+            .insert("finalBody".into(), json!(rendered.body));
+        edits.document.insert("segments".into(), json!(sections));
+        edits.document.insert("fields".into(), json!(fields));
+        edits.body = Some(rendered);
+    }
+    if !edits.any() {
+        return Ok(edits);
+    }
+    edits
+        .document
+        .insert("currentTitle".into(), json!(pr.title));
+    edits.document.insert("title".into(), json!(edits.title));
+    let account = github::operator_account(&UpstreamRepo::new(&repo.upstream)?).await?;
+    edits.document.insert(
+        "account".into(),
+        json!({"login": account.login, "id": account.id}),
+    );
+    edits.account = Some(account);
+    Ok(edits)
+}
+
+fn edits_stand(accepted: &UpstreamContributionAct, now: &Edits) -> Result<(), String> {
+    let sha = |body: Option<&String>| body.cloned();
+    if accepted.title != now.title
+        || sha(accepted.body.as_ref().map(|body| &body.body_sha256))
+            != sha(now.body.as_ref().map(|body| &body.body_sha256))
+    {
+        return Err("the title or body no longer renders to what was accepted".into());
+    }
+    if accepted.github_account_id != now.account.as_ref().map(|account| account.id) {
+        return Err("the GitHub account gh is signed in as changed".into());
+    }
+    if let Some(body) = &accepted.body {
+        prose::refuse_unwritten(body, "editing the pull request")?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn facts(
+    orch: &Orchestrator,
+    request_id: Option<&str>,
+    filing: &Filing,
+) -> Result<ActorFacts, String> {
+    let written = prose::written(orch, request_id).await?;
+    facts_from(orch, &written, request_id.is_some(), filing).await
+}
+
+pub(crate) async fn facts_from(
+    orch: &Orchestrator,
+    written: &prose::Written,
+    drafts_known: bool,
+    filing: &Filing,
+) -> Result<ActorFacts, String> {
     let repo = repo(orch, filing).await?;
     let db = super::db(orch, filing).await?;
     let id = &filing.contribution.contribution_id;
@@ -95,29 +201,111 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
         ));
     };
     let new_head = new_head.clone();
-    if new_head == expected_old {
+    let edits = edits(orch, written, filing, &repo, &pr).await?;
+    let pushes = new_head != expected_old;
+    if !pushes && !edits.any() && drafts_known {
         return Err(format!(
-            "this round's branch is at origin's tip {}: there is nothing to push",
+            "this round's branch is at origin's tip {}: there is nothing to push, and the \
+             request drafts no title or body to edit",
             short(&new_head)
         ));
     }
+    let (mut document, new_tree) = if pushes {
+        let (document, tree) = round_document(
+            orch,
+            &db,
+            filing,
+            &repo,
+            &row,
+            &pr,
+            &expected_old,
+            &new_head,
+            &job_branch,
+        )
+        .await?;
+        (document, Some(tree))
+    } else {
+        (
+            json!({
+                "act": ContributionAct::Update.as_str(),
+                "pr": pr_document(&pr, &repo.upstream),
+                "commits": [],
+                "commitCount": 0,
+                "notes": [EDIT_VISIBILITY],
+                "credential": CREDENTIAL_CARD,
+                "checks": [],
+            }),
+            None,
+        )
+    };
+    if let Value::Object(document) = &mut document {
+        document.extend(edits.document);
+    }
+    Ok(ActorFacts {
+        document,
+        running_version: None,
+        main_commit: None,
+        candidate_commit: None,
+        base_commit: None,
+        policy_project_id: None,
+        drain: None,
+        fenced_command: None,
+        upstream_contribution: Some(UpstreamContributionAct {
+            act: ContributionAct::Update,
+            upstream_full_name: repo.upstream.clone(),
+            pr_number: filing.contribution.pr_number,
+            origin_repository: repo.origin.clone(),
+            head_ref: filing.head_ref(),
+            expected_old,
+            refspec: pushes.then(|| refspec(&new_head, &branch)),
+            new_tree,
+            new_head: pushes.then_some(new_head),
+            prior_branch_head: None,
+            title: edits.title,
+            body: edits.body.as_ref().map(prose::authorship),
+            in_reply_to: None,
+            thread_root: None,
+            github_account_id: edits.account.map(|account| account.id),
+        }),
+        upstream_contribution_open: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn round_document(
+    orch: &Orchestrator,
+    db: &cairn_core_base::storage::LocalDb,
+    filing: &Filing,
+    repo: &Repo,
+    row: &rows::ContributionRow,
+    pr: &UpstreamPr,
+    expected_old: &str,
+    new_head: &str,
+    job_branch: &str,
+) -> Result<(Value, String), String> {
+    let id = &filing.contribution.contribution_id;
+    let branch = filing.contribution.head_ref.clone();
     let approval = crate::execution::review_verdicts::require_approval(
         &db,
         &repo.store,
         &filing.execution_id,
         &filing.project_id,
-        &job_branch,
-        &new_head,
+        job_branch,
+        new_head,
     )
     .await?;
     let upstream_tip =
         cairn_vcs::resolve_coordinate(&repo.store, &format!("{}@upstream", repo.upstream_default))
             .await
             .ok();
-    let rules = identifier_rules(orch, filing, &repo, &new_head).await?;
+    let rules = identifier_rules(orch, filing, repo, new_head).await?;
     let checkout = repo.checkout.clone();
     let shown = {
-        let (old, head, upstream) = (expected_old.clone(), new_head.clone(), upstream_tip.clone());
+        let (old, head, upstream) = (
+            expected_old.to_string(),
+            new_head.to_string(),
+            upstream_tip.clone(),
+        );
         let default = repo.upstream_default.clone();
         let key = repo.key.clone();
         let head_ref = branch.clone();
@@ -136,7 +324,7 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
         .await?
     };
     let grandfathered = (row.provenance == "imported"
-        && !rows::has_done_update(&db, id)
+        && !rows::has_done_update(db, id)
             .await
             .map_err(|error| error.to_string())?)
     .then(|| {
@@ -146,10 +334,10 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
             .unwrap_or_default()
     })
     .filter(|sentence| !sentence.is_empty());
-    let checks = checks_at(&db, &filing.project_id, &new_head).await;
+    let checks = checks_at(db, &filing.project_id, new_head).await;
     let document = json!({
         "act": ContributionAct::Update.as_str(),
-        "pr": pr_document(&pr, &repo.upstream),
+        "pr": pr_document(pr, &repo.upstream),
         "commits": shown.commits,
         "commitCount": shown.commit_count,
         "netDiff": shown.net_diff,
@@ -170,35 +358,13 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
             "reviewerNode": approval.reviewer_node,
         },
     });
-    Ok(ActorFacts {
-        document,
-        running_version: None,
-        main_commit: None,
-        candidate_commit: None,
-        base_commit: None,
-        policy_project_id: None,
-        drain: None,
-        fenced_command: None,
-        upstream_contribution: Some(UpstreamContributionAct {
-            act: ContributionAct::Update,
-            upstream_full_name: repo.upstream.clone(),
-            pr_number: filing.contribution.pr_number,
-            origin_repository: repo.origin.clone(),
-            head_ref: filing.head_ref(),
-            expected_old,
-            refspec: Some(refspec(&new_head, &branch)),
-            new_tree: Some(shown.new_tree),
-            new_head: Some(new_head),
-            prior_branch_head: None,
-        }),
-        upstream_contribution_open: None,
-    })
+    Ok((document, shown.new_tree))
 }
 
 fn unconfirmed_push(acts: &[rows::ContributionActRow]) -> Option<String> {
     acts.iter()
         .rev()
-        .find(|act| act.act == "update" && act.outcome.is_some())
+        .find(|act| act.act == "update" && act.new_head.is_some() && act.outcome.is_some())
         .filter(|act| act.outcome.as_deref() == Some("unconfirmed"))
         .and_then(|act| act.new_head.clone())
 }
@@ -584,8 +750,24 @@ pub mod recheck_pause {
     }
 }
 
+fn edits_bound(accepted: &UpstreamContributionAct) -> bool {
+    accepted.title.is_some() || accepted.body.is_some()
+}
+
+fn edited_as_bound(pr: &UpstreamPr, accepted: &UpstreamContributionAct) -> bool {
+    accepted
+        .title
+        .as_ref()
+        .is_none_or(|title| pr.title == *title)
+        && accepted
+            .body
+            .as_ref()
+            .is_none_or(|body| render::sha256_hex(&prose::lf_body(&pr.body)) == body.body_sha256)
+}
+
 pub(crate) async fn recheck(
     orch: &Orchestrator,
+    acceptance: &RequestAcceptance,
     filing: &Filing,
     accepted: &UpstreamContributionAct,
 ) -> Result<(), String> {
@@ -613,72 +795,174 @@ pub(crate) async fn recheck(
             short(&tip)
         ));
     }
+    if edits_bound(accepted) {
+        let request = acceptance
+            .request_ids
+            .first()
+            .ok_or("the acceptance names no request")?;
+        let written = prose::written(orch, Some(request)).await?;
+        let now = edits(orch, &written, filing, &repo, &pr).await?;
+        edits_stand(accepted, &now).map_err(|why| format!("{why}; {again}"))?;
+    }
     #[cfg(test)]
     recheck_pause::reached(&filing.execution_id).await;
-    still_approved(orch, filing, accepted).await
+    if accepted.new_head.is_some() {
+        still_approved(orch, filing, accepted).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn dispatch(
     orch: &Orchestrator,
+    acceptance: &RequestAcceptance,
     filing: &Filing,
     accepted: &UpstreamContributionAct,
 ) -> ConsumerReport {
-    let document = |extra: Value| {
-        let mut base = json!({"phase": "update", "pushedSha": accepted.new_head});
+    let document = |pushed: bool, extra: Value| {
+        let mut base = json!({"phase": "update", "pushedSha": accepted.new_head, "pushed": pushed});
         if let (Some(base), Value::Object(extra)) = (base.as_object_mut(), extra) {
             base.extend(extra);
         }
         base
     };
+    let failed = |why: String| {
+        settled(
+            RequestAttemptOutcome::Failed,
+            document(false, json!({"error": why})),
+        )
+    };
     let repo = match repo(orch, filing).await {
         Ok(repo) => repo,
-        Err(why) => {
-            return settled(
-                RequestAttemptOutcome::Failed,
-                document(json!({"error": format!("{why}; nothing was pushed")})),
-            )
+        Err(why) => return failed(format!("{why}; nothing was pushed")),
+    };
+    let edit = if edits_bound(accepted) {
+        let pr = match read_pr(&repo, filing).await {
+            Ok(pr) => pr,
+            Err(why) => return failed(format!("{why}; nothing was pushed or edited")),
+        };
+        let request = acceptance.request_ids.first().map(String::as_str);
+        let written = match prose::written(orch, request).await {
+            Ok(written) => written,
+            Err(why) => return failed(format!("{why}; nothing was pushed or edited")),
+        };
+        let now = match edits(orch, &written, filing, &repo, &pr).await {
+            Ok(now) => now,
+            Err(why) => return failed(format!("{why}; nothing was pushed or edited")),
+        };
+        if let Err(why) = edits_stand(accepted, &now) {
+            return failed(format!("{why}; nothing was pushed or edited"));
+        }
+        Some(now)
+    } else {
+        None
+    };
+    let pushed = match accepted.new_head.clone() {
+        None => false,
+        Some(new_head) => {
+            if let Err(why) = still_approved(orch, filing, accepted).await {
+                return failed(why);
+            }
+            let (checkout, branch) = (repo.checkout.clone(), filing.contribution.head_ref.clone());
+            let (old, upstream) = (accepted.expected_old.clone(), repo.upstream.clone());
+            let pushed = blocking("push", move || {
+                foreign_push::push_fast_forward_to_foreign_ref(
+                    &checkout, &new_head, &branch, &old, &upstream,
+                )
+            })
+            .await;
+            match pushed {
+                Ok(ForeignPush::Pushed) => true,
+                Ok(ForeignPush::Moved { observed }) => {
+                    return failed(format!(
+                        "origin's `{}` moved from {} to {} after acceptance; nothing was pushed. \
+                         The card is current; accept again",
+                        filing.contribution.head_ref,
+                        short(&accepted.expected_old),
+                        observed.as_deref().map(short).unwrap_or("<absent>")
+                    ))
+                }
+                Err(why) if why.contains("was refused") || why.contains("nothing was pushed") => {
+                    return failed(why)
+                }
+                Err(why) => {
+                    return settled(
+                        RequestAttemptOutcome::Inconclusive,
+                        document(false, json!({"error": why})),
+                    )
+                }
+            }
         }
     };
-    let Some(new_head) = accepted.new_head.clone() else {
-        return settled(
-            RequestAttemptOutcome::Failed,
-            document(json!({"error": "the accepted act names no head; nothing was pushed"})),
-        );
+    let Some(edit) = edit else {
+        return settled(RequestAttemptOutcome::Done, document(pushed, json!({})));
     };
-    if let Err(why) = still_approved(orch, filing, accepted).await {
-        return settled(
-            RequestAttemptOutcome::Failed,
-            document(json!({"error": why})),
-        );
-    }
-    let (checkout, branch) = (repo.checkout.clone(), filing.contribution.head_ref.clone());
-    let (old, upstream) = (accepted.expected_old.clone(), repo.upstream.clone());
-    let pushed = blocking("push", move || {
-        foreign_push::push_fast_forward_to_foreign_ref(
-            &checkout, &new_head, &branch, &old, &upstream,
+    let landed = if pushed {
+        format!(
+            "pushed {}, but ",
+            accepted.new_head.as_deref().map(short).unwrap_or_default()
         )
-    })
-    .await;
-    match pushed {
-        Ok(ForeignPush::Pushed) => settled(RequestAttemptOutcome::Done, document(json!({}))),
-        Ok(ForeignPush::Moved { observed }) => settled(
-            RequestAttemptOutcome::Failed,
-            document(json!({"error": format!(
-                "origin's `{}` moved from {} to {} after acceptance; nothing was pushed. The \
-                 card is current; accept again",
-                filing.contribution.head_ref,
-                short(&accepted.expected_old),
-                observed.as_deref().map(short).unwrap_or("<absent>")
-            )})),
+    } else {
+        String::new()
+    };
+    match edit_pr(&repo, filing, &edit).await {
+        Ok(()) => settled(
+            RequestAttemptOutcome::Done,
+            document(pushed, json!({"edited": true})),
         ),
-        Err(why) if why.contains("was refused") || why.contains("nothing was pushed") => settled(
+        Err(github::WriteError::Refused(why)) => settled(
             RequestAttemptOutcome::Failed,
-            document(json!({"error": why})),
+            document(
+                pushed,
+                json!({"edited": false, "error": format!("{landed}the title and body were not edited: {why}")}),
+            ),
         ),
-        Err(why) => settled(
+        Err(github::WriteError::Unknown(why)) => settled(
             RequestAttemptOutcome::Inconclusive,
-            document(json!({"error": why})),
+            document(
+                pushed,
+                json!({"error": format!("{landed}whether the title and body were edited is not known: {why}")}),
+            ),
         ),
+    }
+}
+
+async fn edit_pr(repo: &Repo, filing: &Filing, edit: &Edits) -> Result<(), github::WriteError> {
+    let mut fields = serde_json::Map::new();
+    if let Some(title) = &edit.title {
+        fields.insert("title".into(), json!(title));
+    }
+    if let Some(body) = &edit.body {
+        fields.insert("body".into(), json!(body.body));
+    }
+    let upstream = UpstreamRepo::new(&repo.upstream).map_err(github::WriteError::Refused)?;
+    let input = tempfile::NamedTempFile::new()
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, Value::Object(fields).to_string().as_bytes())
+                .map(|_| file)
+        })
+        .map_err(|error| {
+            github::WriteError::Refused(format!("the edit could not be staged ({error})"))
+        })?;
+    github::edit_pr(upstream.pr_edit(filing.contribution.pr_number, input.path())).await
+}
+
+fn confirmed_outcome(
+    reported: &RequestAttemptOutcome,
+    pushes: bool,
+    head_confirmed: bool,
+    edits: bool,
+    edit_confirmed: bool,
+) -> RequestAttemptOutcome {
+    match reported {
+        RequestAttemptOutcome::Done if edits && !edit_confirmed => {
+            RequestAttemptOutcome::Inconclusive
+        }
+        RequestAttemptOutcome::Inconclusive
+            if edits && edit_confirmed && (!pushes || head_confirmed) =>
+        {
+            RequestAttemptOutcome::Done
+        }
+        other => other.clone(),
     }
 }
 
@@ -689,9 +973,12 @@ enum Settled {
     AsReported,
 }
 
-fn settle(reported: &RequestAttemptOutcome, origin_at_head: bool) -> Settled {
+fn settle(reported: &RequestAttemptOutcome, pushed: bool, origin_at_head: bool) -> Settled {
     match reported {
         RequestAttemptOutcome::Done => Settled::Pushed,
+        RequestAttemptOutcome::Failed | RequestAttemptOutcome::Inconclusive if pushed => {
+            Settled::Pushed
+        }
         RequestAttemptOutcome::Inconclusive if origin_at_head => Settled::ObservedAtOrigin,
         _ => Settled::AsReported,
     }
@@ -704,52 +991,104 @@ pub(crate) async fn verify(
     accepted: &UpstreamContributionAct,
     mut report: ConsumerReport,
 ) -> Result<ConsumerReport, String> {
-    let new_head = accepted
-        .new_head
-        .clone()
-        .ok_or("the accepted act names no head")?;
     let repo = repo(orch, filing).await?;
-    let tip = origin_tip(&repo, &filing.contribution.head_ref).await.ok();
-    match settle(&report.outcome, tip.as_deref() == Some(new_head.as_str())) {
-        Settled::Pushed => {}
-        Settled::AsReported => return Ok(report),
-        Settled::ObservedAtOrigin => {
-            if let Value::Object(document) = &mut report.document {
-                document.insert("observedAtOrigin".into(), json!(new_head));
-                document.insert(
-                    "note".into(),
-                    json!(format!(
-                        "origin's `{}` holds {}; whether this act's push put it there is \
-                         not known",
-                        filing.contribution.head_ref,
-                        short(&new_head)
-                    )),
-                );
+    let pushed = report.document.get("pushed") == Some(&json!(true));
+    if let Some(new_head) = accepted.new_head.clone() {
+        let tip = origin_tip(&repo, &filing.contribution.head_ref).await.ok();
+        match settle(
+            &report.outcome,
+            pushed,
+            tip.as_deref() == Some(new_head.as_str()),
+        ) {
+            Settled::Pushed => {}
+            Settled::AsReported => return Ok(report),
+            Settled::ObservedAtOrigin => {
+                if let Value::Object(document) = &mut report.document {
+                    document.insert("observedAtOrigin".into(), json!(new_head));
+                    document.insert(
+                        "note".into(),
+                        json!(format!(
+                            "origin's `{}` holds {}; whether this act's push put it there is \
+                             not known",
+                            filing.contribution.head_ref,
+                            short(&new_head)
+                        )),
+                    );
+                }
+                return Ok(report);
             }
-            return Ok(report);
         }
+    } else if report.outcome == RequestAttemptOutcome::Failed {
+        return Ok(report);
     }
-    report.outcome = RequestAttemptOutcome::Done;
+    let edits = edits_bound(accepted);
+    let edit_attempted = edits && report.document.get("edited") != Some(&json!(false));
+    let pushes = accepted.new_head.is_some();
     let deadline = tokio::time::Instant::now() + GITHUB_CONFIRM;
     let mut pr_url = None;
-    let confirmed = loop {
+    let (head_confirmed, edit_confirmed) = loop {
+        let mut seen = (false, false);
         if let Ok(pr) = read_pr(&repo, filing).await {
             pr_url = Some(pr.url.clone());
-            if pr.head_sha == new_head {
-                break true;
+            seen = (
+                accepted
+                    .new_head
+                    .as_ref()
+                    .is_none_or(|head| pr.head_sha == *head),
+                edit_attempted && edited_as_bound(&pr, accepted),
+            );
+            if seen.0 && (seen.1 || !edit_attempted) {
+                break seen;
             }
         }
         if tokio::time::Instant::now() + GITHUB_POLL > deadline {
-            break false;
+            break seen;
         }
         tokio::time::sleep(GITHUB_POLL).await;
     };
+    report.outcome = confirmed_outcome(
+        &report.outcome,
+        pushes,
+        head_confirmed,
+        edits,
+        edit_confirmed,
+    );
     if let Value::Object(document) = &mut report.document {
-        document.insert("pushedSha".into(), json!(new_head));
         document.insert("prUrl".into(), json!(pr_url));
-        document.insert("githubConfirmed".into(), json!(confirmed));
-        document.remove("error");
+        if let Some(new_head) = &accepted.new_head {
+            document.insert("pushedSha".into(), json!(new_head));
+            document.insert("githubConfirmed".into(), json!(head_confirmed));
+        }
+        if edits {
+            document.insert("editConfirmed".into(), json!(edit_confirmed));
+        }
+        if report.outcome == RequestAttemptOutcome::Done {
+            document.remove("error");
+        } else if edit_attempted && !edit_confirmed && !document.contains_key("error") {
+            document.insert(
+                "error".into(),
+                json!("GitHub did not show the edited title and body in time; whether the edit landed is not known"),
+            );
+        }
     }
+    let outcome = match (pushes, head_confirmed, edit_confirmed) {
+        (true, true, _) | (false, _, true) => "done",
+        (true, false, _) => "unconfirmed",
+        (false, _, false) => return Ok(report),
+    };
+    let recorded = super::Recorded {
+        title_sha256: accepted
+            .title
+            .as_deref()
+            .filter(|_| edit_confirmed)
+            .map(render::sha256_hex),
+        body_sha256: accepted
+            .body
+            .as_ref()
+            .filter(|_| edit_confirmed)
+            .map(|body| body.body_sha256.clone()),
+        observed_github_actor: None,
+    };
     let db = super::db(orch, filing).await?;
     let acceptance = context.acceptance();
     super::journal(
@@ -757,22 +1096,25 @@ pub(crate) async fn verify(
         acceptance,
         filing,
         Some(accepted.expected_old.clone()),
-        Some(new_head.clone()),
-        if confirmed { "done" } else { "unconfirmed" },
+        accepted.new_head.clone(),
+        outcome,
+        recorded,
     )
     .await?;
-    let request_id = acceptance
-        .request_ids
-        .first()
-        .ok_or("the acceptance names no request")?;
-    rows::record_update(
-        &db,
-        &filing.contribution.contribution_id,
-        request_id,
-        confirmed.then_some(new_head.as_str()),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    if let Some(new_head) = &accepted.new_head {
+        let request_id = acceptance
+            .request_ids
+            .first()
+            .ok_or("the acceptance names no request")?;
+        rows::record_update(
+            &db,
+            &filing.contribution.contribution_id,
+            request_id,
+            head_confirmed.then_some(new_head.as_str()),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     Ok(report)
 }
 
@@ -867,12 +1209,49 @@ mod tests {
     #[test]
     fn only_an_acknowledged_push_is_attributed_to_the_act() {
         use RequestAttemptOutcome::{Done, Failed, Inconclusive};
-        assert_eq!(settle(&Failed, true), Settled::AsReported);
-        assert_eq!(settle(&Failed, false), Settled::AsReported);
-        assert_eq!(settle(&Inconclusive, true), Settled::ObservedAtOrigin);
-        assert_eq!(settle(&Inconclusive, false), Settled::AsReported);
-        assert_eq!(settle(&Done, true), Settled::Pushed);
-        assert_eq!(settle(&Done, false), Settled::Pushed);
+        assert_eq!(settle(&Failed, false, true), Settled::AsReported);
+        assert_eq!(settle(&Failed, false, false), Settled::AsReported);
+        assert_eq!(
+            settle(&Inconclusive, false, true),
+            Settled::ObservedAtOrigin
+        );
+        assert_eq!(settle(&Inconclusive, false, false), Settled::AsReported);
+        assert_eq!(settle(&Done, false, true), Settled::Pushed);
+        assert_eq!(settle(&Done, false, false), Settled::Pushed);
+        assert_eq!(settle(&Failed, true, true), Settled::Pushed);
+        assert_eq!(settle(&Inconclusive, true, false), Settled::Pushed);
+    }
+
+    #[test]
+    fn an_edit_is_done_only_once_github_shows_everything_it_binds() {
+        use RequestAttemptOutcome::{Done, Failed, Inconclusive};
+        assert_eq!(
+            confirmed_outcome(&Done, true, true, true, false),
+            Inconclusive
+        );
+        assert_eq!(
+            confirmed_outcome(&Done, false, true, true, false),
+            Inconclusive
+        );
+        assert_eq!(confirmed_outcome(&Done, true, true, true, true), Done);
+        assert_eq!(confirmed_outcome(&Done, true, false, false, false), Done);
+        assert_eq!(
+            confirmed_outcome(&Inconclusive, true, false, true, true),
+            Inconclusive
+        );
+        assert_eq!(
+            confirmed_outcome(&Inconclusive, true, true, true, true),
+            Done
+        );
+        assert_eq!(
+            confirmed_outcome(&Inconclusive, false, true, true, true),
+            Done
+        );
+        assert_eq!(
+            confirmed_outcome(&Inconclusive, true, true, false, false),
+            Inconclusive
+        );
+        assert_eq!(confirmed_outcome(&Failed, true, true, true, false), Failed);
     }
 
     #[test]
@@ -886,6 +1265,9 @@ mod tests {
             act: "update".into(),
             old_head: None,
             new_head: Some(head.into()),
+            title_sha256: None,
+            body_sha256: None,
+            in_reply_to: None,
             outcome: Some(outcome.into()),
             credential: None,
             observed_github_actor: None,

@@ -138,6 +138,12 @@ fn render(row: &ContributionRow, batch: &ActivityBatch) -> String {
             item.author, item.kind.as_str(), item.url, item.excerpt,
         ));
     }
-    message.push_str("\n\nFollow up through the `upstream_contribution` request. An update needs a recorded review approval of the exact head.");
+    message.push_str(
+        "\n\nFollow up by filing an `upstream_contribution` request. `act: \"update\"` pushes \
+         this round's head (which needs a recorded review approval of that exact head) and, with \
+         `title` or `body`, edits the pull request; a title or body alone edits without pushing. \
+         `act: \"comment\"` with `inReplyTo` set to one of the addresses above and the reply's \
+         `body` replies under that comment. Each is its own card the operator accepts.",
+    );
     message
 }

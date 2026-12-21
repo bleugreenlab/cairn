@@ -2075,14 +2075,14 @@ fn validate_open_acceptance(a: &RequestAcceptance) -> DbResult<()> {
     Ok(())
 }
 
-async fn check_open_authorship(
+async fn check_authorship(
     conn: &TrackedConnection,
     request_id: &str,
-    open: &UpstreamContributionOpen,
+    authorship: &cairn_common::requests::ContributionAuthorship,
 ) -> DbResult<()> {
     use super::upstream_contribution_open::{field_supplies_conn, newest_fields};
     let current = newest_fields(&field_supplies_conn(conn, request_id).await?);
-    for segment in &open.authorship.segments {
+    for segment in &authorship.segments {
         let SegmentPart::Field { name, required } = &segment.part else {
             continue;
         };
@@ -2191,6 +2191,46 @@ pub async fn supply_contribution_fields(
     .await
 }
 
+fn contribution_act_shaped(c: &cairn_common::requests::UpstreamContributionAct) -> bool {
+    use cairn_common::requests::{ContributionAct, ReplyKind};
+    let pushes = [&c.new_head, &c.new_tree, &c.refspec]
+        .iter()
+        .all(|field| field.as_deref().is_some_and(nonblank));
+    let pushes_nothing = c.new_head.is_none() && c.new_tree.is_none() && c.refspec.is_none();
+    let edits = c.title.is_some() || c.body.is_some();
+    let account = c.github_account_id.is_some_and(|id| id > 0);
+    let body_hashed = c.body.as_ref().is_none_or(|body| hex64(&body.body_sha256));
+    let unaddressed = c.in_reply_to.is_none() && c.thread_root.is_none();
+    body_hashed
+        && c.title.as_deref().is_none_or(nonblank)
+        && match c.act {
+            ContributionAct::Update => {
+                (pushes || (pushes_nothing && edits))
+                    && c.prior_branch_head.is_none()
+                    && unaddressed
+                    && edits == account
+                    && c.github_account_id.is_none_or(|id| id > 0)
+            }
+            ContributionAct::Comment => {
+                let threaded = match c.in_reply_to.as_ref().map(|reply| reply.kind) {
+                    Some(ReplyKind::ReviewComment) => c.thread_root.is_some_and(|id| id > 0),
+                    Some(ReplyKind::IssueComment | ReplyKind::Review) => c.thread_root.is_none(),
+                    None => false,
+                };
+                pushes_nothing
+                    && c.prior_branch_head.is_none()
+                    && c.title.is_none()
+                    && c.body.is_some()
+                    && c.in_reply_to.as_ref().is_some_and(|reply| reply.id > 0)
+                    && threaded
+                    && account
+            }
+            ContributionAct::Adopt | ContributionAct::Open => {
+                pushes_nothing && !edits && unaddressed && c.github_account_id.is_none()
+            }
+        }
+}
+
 fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
     operator(&a.operator, &a.appearance)?;
     if a.schema_version != 1
@@ -2255,12 +2295,7 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
                 .upstream_contribution
                 .as_ref()
                 .ok_or_else(|| error("missing upstream contribution act"))?;
-            let update = c.act == cairn_common::requests::ContributionAct::Update;
-            let pushes = [&c.new_head, &c.new_tree, &c.refspec]
-                .iter()
-                .all(|field| field.as_deref().is_some_and(nonblank));
-            let pushes_nothing =
-                c.new_head.is_none() && c.new_tree.is_none() && c.refspec.is_none();
+            let shaped = contribution_act_shaped(c);
             if a.target.as_ref().is_none_or(|s| !nonblank(s))
                 || !nonblank(&a.target_identity)
                 || [
@@ -2274,15 +2309,13 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
                 || c.pr_number <= 0
                 || !c.head_ref.starts_with("refs/heads/")
                 || c.origin_repository == c.upstream_full_name
-                || (update && !pushes)
-                || (!update && (!pushes_nothing))
-                || (update && c.prior_branch_head.is_some())
+                || !shaped
                 || a.drain.is_some()
                 || a.candidate_commit.is_some()
                 || a.fenced_command.is_some()
             {
                 return Err(error(
-                    "upstream_contribution acceptance requires its PR, origin ref, observed tip and, for update, the exact head, tree and refspec it pushes",
+                    "upstream_contribution acceptance requires its PR, origin ref and observed tip; an update binds the exact head, tree and refspec it pushes, the title and body it edits, or both, and the account for any edit; a comment binds the comment it answers, its body and the account, and pushes nothing",
                 ));
             }
         }
@@ -2985,7 +3018,14 @@ async fn accept_conn_with_claim(
         return Err(error("stale displayed facts"));
     }
     if let Some(open) = &a.upstream_contribution_open {
-        check_open_authorship(conn, first, open).await?;
+        check_authorship(conn, first, &open.authorship).await?;
+    }
+    if let Some(body) = a
+        .upstream_contribution
+        .as_ref()
+        .and_then(|act| act.body.as_ref())
+    {
+        check_authorship(conn, first, body).await?;
     }
     let unresolved=text(conn,"SELECT a.id FROM request_attempts a JOIN request_cohorts c ON c.id=a.cohort_id WHERE (a.state IN ('accepted','acting') OR (a.state='failed' AND a.settled=0)) AND c.workspace_id=?1 AND (c.coalescing_key=?2 OR c.id=?3) LIMIT 1",params![a.workspace_id.clone(),r.coalescing_key.clone(),a.cohort_id.clone()]).await?;
     if unresolved.is_some() {
@@ -5370,6 +5410,129 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn each_contribution_act_binds_only_its_own_shape() {
+        use cairn_common::requests::{
+            BodySegment, ContributionAct, ContributionAuthorship, ReplyKind, ReplyTarget,
+            SegmentPart, UpstreamContributionAct,
+        };
+        let body = || ContributionAuthorship {
+            body_sha256: "1".repeat(64),
+            segments: vec![BodySegment {
+                part: SegmentPart::AgentPart,
+                sha256: "2".repeat(64),
+                author: None,
+            }],
+        };
+        let push = UpstreamContributionAct {
+            act: ContributionAct::Update,
+            upstream_full_name: "jundot/omlx".into(),
+            pr_number: 5780,
+            origin_repository: "bleugreen/omlx".into(),
+            head_ref: "refs/heads/perf/x".into(),
+            expected_old: "a".repeat(40),
+            new_head: Some("b".repeat(40)),
+            new_tree: Some("c".repeat(40)),
+            refspec: Some(format!("{}:refs/heads/perf/x", "b".repeat(40))),
+            prior_branch_head: None,
+            title: None,
+            body: None,
+            in_reply_to: None,
+            thread_root: None,
+            github_account_id: None,
+        };
+        let push_and_edit = UpstreamContributionAct {
+            title: Some("Prefill, split".into()),
+            body: Some(body()),
+            github_account_id: Some(42),
+            ..push.clone()
+        };
+        let edit_only = UpstreamContributionAct {
+            new_head: None,
+            new_tree: None,
+            refspec: None,
+            ..push_and_edit.clone()
+        };
+        let reply = |kind, thread_root| UpstreamContributionAct {
+            act: ContributionAct::Comment,
+            title: None,
+            in_reply_to: Some(ReplyTarget { kind, id: 12 }),
+            thread_root,
+            ..edit_only.clone()
+        };
+        for (case, act) in [
+            ("a push", push.clone()),
+            ("a push with an edit", push_and_edit.clone()),
+            ("an edit alone", edit_only.clone()),
+            (
+                "a review-thread reply",
+                reply(ReplyKind::ReviewComment, Some(11)),
+            ),
+            ("a conversation reply", reply(ReplyKind::IssueComment, None)),
+            ("a reply to a review", reply(ReplyKind::Review, None)),
+        ] {
+            assert!(contribution_act_shaped(&act), "{case} is refused");
+        }
+        let mut partial_push = push.clone();
+        partial_push.refspec = None;
+        let mut nothing = edit_only.clone();
+        nothing.title = None;
+        nothing.body = None;
+        let mut edit_without_account = edit_only.clone();
+        edit_without_account.github_account_id = None;
+        let mut account_without_edit = push.clone();
+        account_without_edit.github_account_id = Some(42);
+        let mut update_with_reply = edit_only.clone();
+        update_with_reply.in_reply_to = Some(ReplyTarget {
+            kind: ReplyKind::IssueComment,
+            id: 3,
+        });
+        let mut unhashed = edit_only.clone();
+        unhashed.body.as_mut().unwrap().body_sha256 = "nothex".into();
+        let mut titled_reply = reply(ReplyKind::IssueComment, None);
+        titled_reply.title = Some("t".into());
+        let mut pushing_reply = reply(ReplyKind::IssueComment, None);
+        pushing_reply.new_head = push.new_head.clone();
+        pushing_reply.new_tree = push.new_tree.clone();
+        pushing_reply.refspec = push.refspec.clone();
+        let mut bodiless_reply = reply(ReplyKind::IssueComment, None);
+        bodiless_reply.body = None;
+        let mut adopt_with_edit = push_and_edit.clone();
+        adopt_with_edit.act = ContributionAct::Adopt;
+        adopt_with_edit.new_head = None;
+        adopt_with_edit.new_tree = None;
+        adopt_with_edit.refspec = None;
+        for (case, act) in [
+            ("a partial push", partial_push),
+            ("an update that neither pushes nor edits", nothing),
+            ("an edit naming no account", edit_without_account),
+            (
+                "a push naming an account it does not use",
+                account_without_edit,
+            ),
+            ("an update naming a reply", update_with_reply),
+            ("a body without a hash", unhashed),
+            (
+                "a review-thread reply without its root",
+                reply(ReplyKind::ReviewComment, None),
+            ),
+            (
+                "a conversation reply with a root",
+                reply(ReplyKind::IssueComment, Some(3)),
+            ),
+            (
+                "a reply to a review with a root",
+                reply(ReplyKind::Review, Some(3)),
+            ),
+            ("a titled reply", titled_reply),
+            ("a reply that pushes", pushing_reply),
+            ("a reply with no body", bodiless_reply),
+            ("an adopt that edits", adopt_with_edit),
+        ] {
+            assert!(!contribution_act_shaped(&act), "{case} is accepted");
+        }
+    }
+
     fn proof() -> (PrincipalRef, AppearanceSnapshot) {
         let p = PrincipalRef::Human {
             issuer: "https://example.test".into(),
@@ -5581,6 +5744,7 @@ mod tests {
                     base_ref: "main".into(),
                 }),
                 branch: None,
+                reply: None,
                 open: None,
             },
         )

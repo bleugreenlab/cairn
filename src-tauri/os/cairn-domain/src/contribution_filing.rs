@@ -1,4 +1,4 @@
-use cairn_common::requests::ContributionAct;
+use cairn_common::requests::{ContributionAct, ReplyTarget};
 use serde::{Deserialize, Serialize};
 
 use crate::ContributionTarget;
@@ -17,6 +17,8 @@ pub struct ContributionFiling {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<OpenTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<ReplyTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +45,9 @@ pub struct OpenSource {
 
 impl ContributionFiling {
     fn shaped(&self) -> bool {
+        if (self.act == ContributionAct::Comment) != self.reply.is_some() {
+            return false;
+        }
         match self.act {
             ContributionAct::Adopt => {
                 self.contribution.is_some() && self.open.is_none() && self.branch.is_none()
@@ -52,6 +57,9 @@ impl ContributionFiling {
             }
             ContributionAct::Open => {
                 self.contribution.is_none() && self.open.is_some() && self.branch.is_some()
+            }
+            ContributionAct::Comment => {
+                self.contribution.is_some() && self.open.is_none() && self.branch.is_none()
             }
         }
     }
@@ -79,7 +87,15 @@ pub fn decode(target: Option<&str>) -> Result<ContributionFiling, String> {
 }
 
 pub fn coalescing_key(filing: &ContributionFiling) -> String {
-    format!("{KIND}:{}:{}", filing.act.as_str(), filing.execution_id)
+    match &filing.reply {
+        Some(reply) => format!(
+            "{KIND}:{}:{}:{}",
+            filing.act.as_str(),
+            filing.execution_id,
+            reply.key()
+        ),
+        None => format!("{KIND}:{}:{}", filing.act.as_str(), filing.execution_id),
+    }
 }
 
 pub fn target_identity(filing: &ContributionFiling) -> String {
@@ -128,7 +144,44 @@ mod tests {
             contribution: None,
             branch: None,
             open: None,
+            reply: None,
         }
+    }
+
+    #[test]
+    fn a_comment_names_its_reply_and_coalesces_per_comment() {
+        use cairn_common::requests::ReplyKind;
+        let reply = |id| ReplyTarget {
+            kind: ReplyKind::ReviewComment,
+            id,
+        };
+        let comment = ContributionFiling {
+            contribution: Some(target()),
+            reply: Some(reply(7)),
+            ..filing(ContributionAct::Comment)
+        };
+        let encoded = encode(&comment).unwrap();
+        assert_eq!(decode(Some(&encoded)).unwrap(), comment);
+        assert_eq!(
+            coalescing_key(&comment),
+            "upstream_contribution:comment:e:review_comment:7"
+        );
+        let other = ContributionFiling {
+            reply: Some(reply(8)),
+            ..comment.clone()
+        };
+        assert_ne!(coalescing_key(&comment), coalescing_key(&other));
+        let unaddressed = ContributionFiling {
+            reply: None,
+            ..comment.clone()
+        };
+        assert!(encode(&unaddressed).is_err());
+        let update_with_reply = ContributionFiling {
+            act: ContributionAct::Update,
+            branch: Some("agent/x".into()),
+            ..comment
+        };
+        assert!(encode(&update_with_reply).is_err());
     }
 
     #[test]

@@ -747,6 +747,7 @@ mod tests {
             FileOperatorRequest {
                 kind: RequestKind::CreateBucket,
                 act: None,
+                draft: None,
                 target: None,
                 rationale: "a bucket please".into(),
                 waiting: vec![],

@@ -508,6 +508,7 @@ mod tests {
             FileOperatorRequest {
                 kind: RequestKind::SearchUpgrade,
                 act: None,
+                draft: None,
                 target: Some(json!(DbState::SEARCH_UPGRADE_TARGET)),
                 rationale: "upgrade search please".into(),
                 waiting: vec![],

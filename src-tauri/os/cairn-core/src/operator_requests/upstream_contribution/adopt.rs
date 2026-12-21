@@ -148,6 +148,11 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
             new_tree: None,
             refspec: None,
             prior_branch_head,
+            title: None,
+            body: None,
+            in_reply_to: None,
+            thread_root: None,
+            github_account_id: None,
         }),
         upstream_contribution_open: None,
     })
@@ -335,6 +340,7 @@ async fn verified(
         accepted.prior_branch_head.clone(),
         Some(accepted.expected_old.clone()),
         "done",
+        Default::default(),
     )
     .await
 }

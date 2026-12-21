@@ -1,5 +1,7 @@
 pub(crate) mod adopt;
+pub(crate) mod comment;
 pub(crate) mod open;
+pub(crate) mod prose;
 pub mod supply;
 pub(crate) mod update;
 
@@ -9,8 +11,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
-    ContributionAct, FileOperatorRequest, FiledOperatorRequest, RequestAcceptance, RequestKind,
-    UpstreamContributionAct,
+    ContributionAct, ContributionDraft, FileOperatorRequest, FiledOperatorRequest, ReplyTarget,
+    RequestAcceptance, RequestKind, UpstreamContributionAct,
 };
 use cairn_db::storage::upstream_contributions as rows;
 use serde_json::{json, Value};
@@ -45,6 +47,7 @@ pub(crate) struct Filing {
     pub execution_id: String,
     pub contribution: ContributionTarget,
     pub branch: Option<String>,
+    pub reply: Option<ReplyTarget>,
 }
 
 impl Filing {
@@ -59,6 +62,7 @@ impl Filing {
             execution_id: self.execution_id.clone(),
             contribution: Some(self.contribution.clone()),
             branch: self.branch.clone(),
+            reply: self.reply.clone(),
             open: None,
         }
     }
@@ -75,12 +79,16 @@ pub(crate) fn decode_any(target: Option<&str>) -> Result<stored::ContributionFil
 pub(crate) fn decode(target: Option<&str>) -> Result<Filing, String> {
     let filing = stored::decode(target)?;
     match (filing.act, filing.contribution) {
-        (ContributionAct::Adopt | ContributionAct::Update, Some(contribution)) => Ok(Filing {
+        (
+            ContributionAct::Adopt | ContributionAct::Update | ContributionAct::Comment,
+            Some(contribution),
+        ) => Ok(Filing {
             act: filing.act,
             project_id: filing.project_id,
             execution_id: filing.execution_id,
             contribution,
             branch: filing.branch,
+            reply: filing.reply,
         }),
         _ => Err("this upstream_contribution filing names no pull request".into()),
     }
@@ -112,11 +120,13 @@ pub(crate) async fn file_adopt(
         execution_id: execution_id.to_string(),
         contribution: contribution.clone(),
         branch: None,
+        reply: None,
     };
     let input = FileOperatorRequest {
         kind: RequestKind::UpstreamContribution,
         target: None,
         act: Some(ContributionAct::Adopt),
+        draft: None,
         rationale: format!(
             "Adopt {} for this round: start its agent branch at the fork tip of `{}` on {} and \
              merge upstream's default branch into it. Each round needs its own acceptance because \
@@ -132,11 +142,74 @@ pub(crate) async fn file_adopt(
     super::file_frozen(orch, filer, input, encode(&filing)?).await
 }
 
-pub(crate) async fn freeze_update(
+pub(crate) const DRAFT_KEYS: [&str; 3] = ["title", "body", "inReplyTo"];
+
+pub(crate) fn lift_filing(filing: &mut serde_json::Value) -> Result<(), String> {
+    let Some(object) = filing.as_object_mut() else {
+        return Ok(());
+    };
+    if object.get("kind").and_then(serde_json::Value::as_str) != Some(KIND) {
+        return Ok(());
+    }
+    let mut draft = serde_json::Map::new();
+    for key in DRAFT_KEYS {
+        if let Some(value) = object.remove(key) {
+            draft.insert(key.to_string(), value);
+        }
+    }
+    if !draft.is_empty() {
+        if object.contains_key("draft") {
+            return Err(
+                "name title, body and inReplyTo at the top level, not under `draft`".into(),
+            );
+        }
+        object.insert("draft".into(), serde_json::Value::Object(draft));
+    }
+    Ok(())
+}
+
+fn nonblank(text: &Option<String>) -> bool {
+    text.as_deref().is_some_and(|text| !text.trim().is_empty())
+}
+
+fn edits(draft: Option<&ContributionDraft>) -> bool {
+    draft.is_some_and(|draft| nonblank(&draft.title) || nonblank(&draft.body))
+}
+
+fn refuse_draft(act: ContributionAct, draft: Option<&ContributionDraft>) -> Result<(), String> {
+    let Some(draft) = draft else {
+        return match act {
+            ContributionAct::Comment => Err(
+                "act:\"comment\" requires `inReplyTo` (the GitHub address of the comment it \
+                 answers, as the activity message gives it) and the reply's `body`; nothing was \
+                 filed"
+                    .into(),
+            ),
+            _ => Ok(()),
+        };
+    };
+    match act {
+        ContributionAct::Update if draft.in_reply_to.is_some() => Err(
+            "`inReplyTo` belongs to act:\"comment\"; an update edits the PR's `title` and \
+             `body`; nothing was filed"
+                .into(),
+        ),
+        ContributionAct::Comment if draft.title.is_some() => {
+            Err("a comment has no `title`; nothing was filed".into())
+        }
+        ContributionAct::Comment if draft.in_reply_to.is_none() || !nonblank(&draft.body) => Err(
+            "act:\"comment\" requires `inReplyTo` and a nonblank `body`; nothing was filed".into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) async fn freeze(
     orch: &Orchestrator,
     request: &CallbackRequest,
     filed_target: bool,
     act: Option<ContributionAct>,
+    draft: Option<&ContributionDraft>,
 ) -> Result<String, String> {
     if filed_target {
         return Err(
@@ -145,26 +218,30 @@ pub(crate) async fn freeze_update(
                 .into(),
         );
     }
-    match act {
-        Some(ContributionAct::Update) => {}
-        Some(ContributionAct::Open) => {
-            return Err(
-                "`open` is filed by Cairn from a cut job's PR step and never by an agent; \
+    let act =
+        match act {
+            Some(act @ (ContributionAct::Update | ContributionAct::Comment)) => act,
+            Some(ContributionAct::Open) => {
+                return Err(
+                    "`open` is filed by Cairn from a cut job's PR step and never by an agent; \
                  nothing was filed"
-                    .into(),
-            )
-        }
-        Some(ContributionAct::Adopt) => {
-            return Err(
-                "`adopt` is filed by Cairn when an execution names a PR with \
+                        .into(),
+                )
+            }
+            Some(ContributionAct::Adopt) => {
+                return Err(
+                    "`adopt` is filed by Cairn when an execution names a PR with \
                  `execution.contribution`; a job files only act:\"update\"; nothing was filed"
+                        .into(),
+                )
+            }
+            None => return Err(
+                "upstream_contribution requires act:\"update\" or act:\"comment\"; nothing was \
+                 filed"
                     .into(),
-            )
-        }
-        None => {
-            return Err("upstream_contribution requires act:\"update\"; nothing was filed".into())
-        }
-    }
+            ),
+        };
+    refuse_draft(act, draft)?;
     let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
     let job = cairn_core_base::jobs::queries::get_job(&orch.db.local, &agent.job_id)
         .await
@@ -178,6 +255,28 @@ pub(crate) async fn freeze_update(
             .await
             .map_err(|error| error.to_string())?;
     let contribution = snapshot.contribution.ok_or(NOT_STEWARD)?;
+    if act == ContributionAct::Comment {
+        let url = draft
+            .and_then(|draft| draft.in_reply_to.as_deref())
+            .unwrap_or_default();
+        let reply = comment::parse_reply_url(
+            url,
+            &contribution.upstream_full_name,
+            contribution.pr_number,
+        )?;
+        let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &job.project_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        comment::recorded(&db, &contribution.contribution_id, &reply, url).await?;
+        return encode(&Filing {
+            act,
+            project_id: job.project_id,
+            execution_id,
+            contribution,
+            branch: None,
+            reply: Some(reply),
+        });
+    }
     let branch = job
         .branch
         .filter(|branch| !branch.trim().is_empty())
@@ -197,23 +296,97 @@ pub(crate) async fn freeze_update(
              filed"
         ));
     };
-    crate::execution::review_verdicts::require_approval(
-        &db,
-        &store,
-        &execution_id,
-        &job.project_id,
-        &branch,
-        head,
-    )
-    .await
-    .map_err(|why| format!("{why} Nothing was filed."))?;
+    if !edits(draft) {
+        crate::execution::review_verdicts::require_approval(
+            &db,
+            &store,
+            &execution_id,
+            &job.project_id,
+            &branch,
+            head,
+        )
+        .await
+        .map_err(|why| format!("{why} Nothing was filed."))?;
+    }
     encode(&Filing {
         act: ContributionAct::Update,
         project_id: job.project_id,
         execution_id,
         contribution,
         branch: Some(branch),
+        reply: None,
     })
+}
+
+pub(crate) async fn filing_facts(
+    orch: &Orchestrator,
+    target: &str,
+    draft: Option<&ContributionDraft>,
+) -> Result<cairn_common::requests::ActorFacts, String> {
+    let filing = decode(Some(target))?;
+    let written = prose::pending(draft);
+    let facts = match filing.act {
+        ContributionAct::Update => update::facts_from(orch, &written, true, &filing).await,
+        ContributionAct::Comment => comment::facts_from(orch, &written, &filing).await,
+        ContributionAct::Adopt | ContributionAct::Open => {
+            return Err("an agent files only act:\"update\" or act:\"comment\"".into())
+        }
+    };
+    facts.map_err(|why| format!("{why}; nothing was filed"))
+}
+
+pub(crate) fn refuse_unready(act: &UpstreamContributionAct) -> Result<(), String> {
+    let Some(body) = &act.body else {
+        return Ok(());
+    };
+    match act.act {
+        ContributionAct::Comment if !comment::says_something(&body.segments) => Err(
+            "The reply is empty: the agent's draft is gone and nothing is written on the card; \
+             nothing was accepted"
+                .into(),
+        ),
+        ContributionAct::Comment => Ok(()),
+        _ => prose::refuse_unwritten(body, "editing the pull request"),
+    }
+}
+
+pub(crate) async fn record_draft(
+    orch: &Orchestrator,
+    filed: &FiledOperatorRequest,
+    draft: &ContributionDraft,
+) -> Result<(), String> {
+    let scrub = |text: &Option<String>| {
+        let mut text = text.as_deref().unwrap_or_default().trim().to_string();
+        crate::security::Sanitizer::exact().text_in_place(&mut text);
+        text
+    };
+    let canonical = filed
+        .request
+        .member_request_ids
+        .first()
+        .cloned()
+        .unwrap_or_else(|| filed.request.id.clone());
+    cairn_db::storage::upstream_contribution_open::record_draft(
+        &orch.db.local,
+        &cairn_db::storage::upstream_contribution_open::Draft {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: canonical,
+            contribution_id: filed.contribution_id.clone(),
+            title: scrub(&draft.title),
+            body: scrub(&draft.body),
+            created_at: chrono::Utc::now().timestamp(),
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Err(error) = super::refresh_facts(orch, &filed.request.id).await {
+        log::warn!(
+            "upstream_contribution {}: the draft is recorded but the card's facts were not \
+             republished: {error}",
+            filed.request.id
+        );
+    }
+    Ok(())
 }
 
 pub(crate) struct Repo {
@@ -317,6 +490,7 @@ pub(crate) fn pr_refusal(pr: &UpstreamPr, filing: &Filing, repo: &Repo) -> Optio
             match filing.act {
                 ContributionAct::Adopt => "adopt",
                 ContributionAct::Update | ContributionAct::Open => "push",
+                ContributionAct::Comment => "reply to",
             }
         ));
     }
@@ -417,6 +591,7 @@ pub(crate) fn frozen(
         || act.upstream_full_name != filing.contribution.upstream_full_name
         || act.pr_number != filing.contribution.pr_number
         || act.head_ref != filing.head_ref()
+        || act.in_reply_to != filing.reply
     {
         return Err("The accepted act differs from the request's frozen filing".into());
     }
@@ -435,6 +610,13 @@ pub(crate) fn last_known_head(
         .or_else(|| row.imported_head_sha.clone())
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct Recorded {
+    pub title_sha256: Option<String>,
+    pub body_sha256: Option<String>,
+    pub observed_github_actor: Option<String>,
+}
+
 pub(crate) async fn journal(
     db: &LocalDb,
     acceptance: &RequestAcceptance,
@@ -442,6 +624,7 @@ pub(crate) async fn journal(
     old_head: Option<String>,
     new_head: Option<String>,
     outcome: &str,
+    recorded: Recorded,
 ) -> Result<(), String> {
     let request_id = acceptance
         .request_ids
@@ -458,17 +641,31 @@ pub(crate) async fn journal(
             act: filing.act.as_str().to_string(),
             old_head,
             new_head,
+            title_sha256: recorded.title_sha256,
+            body_sha256: recorded.body_sha256,
+            in_reply_to: filing.reply.as_ref().map(ReplyTarget::key),
             outcome: None,
-            credential: Some(CREDENTIAL.to_string()),
+            credential: Some(
+                match filing.act {
+                    ContributionAct::Comment => comment::CREDENTIAL,
+                    _ => CREDENTIAL,
+                }
+                .to_string(),
+            ),
             observed_github_actor: None,
             at_ms: chrono::Utc::now().timestamp_millis(),
         },
     )
     .await
     .map_err(|error| error.to_string())?;
-    rows::settle_act(db, request_id, outcome, None)
-        .await
-        .map_err(|error| error.to_string())
+    rows::settle_act(
+        db,
+        request_id,
+        outcome,
+        recorded.observed_github_actor.as_deref(),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
@@ -512,7 +709,8 @@ impl RequestConsumer for UpstreamContributionConsumer {
         let filing = decode(target)?;
         match filing.act {
             ContributionAct::Adopt => adopt::facts(orch, &filing).await,
-            _ => update::facts(orch, &filing).await,
+            ContributionAct::Comment => comment::facts(orch, request_id, &filing).await,
+            _ => update::facts(orch, request_id, &filing).await,
         }
     }
 
@@ -527,7 +725,8 @@ impl RequestConsumer for UpstreamContributionConsumer {
         let (filing, act) = frozen(acceptance)?;
         match filing.act {
             ContributionAct::Adopt => adopt::recheck(orch, &filing, act).await,
-            _ => update::recheck(orch, &filing, act).await,
+            ContributionAct::Comment => comment::recheck(orch, acceptance, &filing, act).await,
+            _ => update::recheck(orch, acceptance, &filing, act).await,
         }
     }
 
@@ -560,6 +759,7 @@ impl RequestConsumer for UpstreamContributionConsumer {
         let (filing, act) = frozen(context.acceptance())?;
         match filing.act {
             ContributionAct::Adopt => adopt::verify(orch, context, &filing, act, report).await,
+            ContributionAct::Comment => comment::verify(orch, context, &filing, act, report).await,
             _ => update::verify(orch, context, &filing, act, report).await,
         }
     }
@@ -577,9 +777,13 @@ impl RequestConsumer for UpstreamContributionConsumer {
         } else {
             let (filing, act) = frozen(context.acceptance())?;
             let act = act.clone();
+            let acceptance = context.acceptance();
             let report = match filing.act {
                 ContributionAct::Adopt => adopt::dispatch(orch, &filing, &act).await,
-                _ => update::dispatch(orch, &filing, &act).await,
+                ContributionAct::Comment => {
+                    comment::dispatch(orch, acceptance, &filing, &act).await
+                }
+                _ => update::dispatch(orch, acceptance, &filing, &act).await,
             };
             (filing.act, report)
         };
@@ -629,7 +833,55 @@ mod tests {
                 base_ref: "main".into(),
             },
             branch: (act == ContributionAct::Update).then(|| "agent/x".into()),
+            reply: None,
         }
+    }
+
+    #[test]
+    fn flat_draft_keys_lift_only_on_a_contribution_filing() {
+        let mut filing = json!({"kind": "upstream_contribution", "act": "comment",
+            "inReplyTo": "u", "body": "b", "rationale": "r"});
+        lift_filing(&mut filing).unwrap();
+        assert_eq!(filing["draft"], json!({"inReplyTo": "u", "body": "b"}));
+        assert!(filing.get("body").is_none());
+        let mut other = json!({"kind": "rebuild", "title": "t", "rationale": "r"});
+        lift_filing(&mut other).unwrap();
+        assert_eq!(other["title"], "t");
+        let mut both = json!({"kind": "upstream_contribution", "title": "t", "draft": {}});
+        assert!(lift_filing(&mut both).is_err());
+    }
+
+    #[test]
+    fn a_draft_fits_only_its_act() {
+        let draft =
+            |title: Option<&str>, body: Option<&str>, reply: Option<&str>| ContributionDraft {
+                title: title.map(str::to_string),
+                body: body.map(str::to_string),
+                in_reply_to: reply.map(str::to_string),
+            };
+        assert!(refuse_draft(ContributionAct::Update, None).is_ok());
+        assert!(refuse_draft(ContributionAct::Comment, None).is_err());
+        assert!(refuse_draft(ContributionAct::Update, Some(&draft(Some("t"), None, None))).is_ok());
+        assert!(refuse_draft(
+            ContributionAct::Update,
+            Some(&draft(None, Some("b"), Some("u")))
+        )
+        .is_err());
+        assert!(refuse_draft(
+            ContributionAct::Comment,
+            Some(&draft(None, Some("b"), Some("u")))
+        )
+        .is_ok());
+        assert!(refuse_draft(
+            ContributionAct::Comment,
+            Some(&draft(None, Some(" "), Some("u")))
+        )
+        .is_err());
+        assert!(refuse_draft(
+            ContributionAct::Comment,
+            Some(&draft(Some("t"), Some("b"), Some("u")))
+        )
+        .is_err());
     }
 
     fn repo() -> Repo {
@@ -657,6 +909,7 @@ mod tests {
             head_repository: Some("bleugreen/omlx".into()),
             head_ref: "perf/x".into(),
             head_sha: "a".repeat(40),
+            body: String::new(),
         }
     }
 
@@ -737,6 +990,9 @@ mod tests {
             act: "adopt".into(),
             old_head: None,
             new_head: Some(new.into()),
+            title_sha256: None,
+            body_sha256: None,
+            in_reply_to: None,
             outcome: outcome.map(str::to_string),
             credential: None,
             observed_github_actor: None,

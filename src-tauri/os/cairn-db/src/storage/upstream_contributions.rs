@@ -1080,6 +1080,9 @@ pub struct ContributionActRow {
     pub act: String,
     pub old_head: Option<String>,
     pub new_head: Option<String>,
+    pub title_sha256: Option<String>,
+    pub body_sha256: Option<String>,
+    pub in_reply_to: Option<String>,
     /// `done`, `unconfirmed` (an `update` origin took that GitHub has not yet
     /// shown on the PR), `failed` or `inconclusive`; `None` until it settles.
     pub outcome: Option<String>,
@@ -1091,7 +1094,8 @@ pub struct ContributionActRow {
 }
 
 const ACT_COLUMNS: &str = "id,contribution_id,request_id,acceptance_id,execution_id,act,\
-     old_head,new_head,outcome,credential,observed_github_actor,at_ms";
+     old_head,new_head,outcome,credential,observed_github_actor,at_ms,title_sha256,body_sha256,\
+     in_reply_to";
 
 fn act_row(r: &crate::turso::Row) -> DbResult<ContributionActRow> {
     Ok(ContributionActRow {
@@ -1107,6 +1111,9 @@ fn act_row(r: &crate::turso::Row) -> DbResult<ContributionActRow> {
         credential: r.opt_text(9)?,
         observed_github_actor: r.opt_text(10)?,
         at_ms: r.i64(11)?,
+        title_sha256: r.opt_text(12)?,
+        body_sha256: r.opt_text(13)?,
+        in_reply_to: r.opt_text(14)?,
     })
 }
 
@@ -1135,7 +1142,7 @@ pub async fn record_act(db: &LocalDb, act: &ContributionActRow) -> DbResult<()> 
     db.execute(
         format!(
             "INSERT INTO upstream_contribution_acts ({ACT_COLUMNS}) VALUES \
-             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(request_id) DO NOTHING"
+             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(request_id) DO NOTHING"
         ),
         params![
             act.id.clone(),
@@ -1149,7 +1156,10 @@ pub async fn record_act(db: &LocalDb, act: &ContributionActRow) -> DbResult<()> 
             act.outcome.clone(),
             act.credential.clone(),
             act.observed_github_actor.clone(),
-            act.at_ms
+            act.at_ms,
+            act.title_sha256.clone(),
+            act.body_sha256.clone(),
+            act.in_reply_to.clone()
         ],
     )
     .await?;
@@ -1192,10 +1202,42 @@ pub async fn acts(db: &LocalDb, contribution_id: &str) -> DbResult<Vec<Contribut
 /// on the PR. The first update of an imported PR carries the grandfathering
 /// sentence.
 pub async fn has_done_update(db: &LocalDb, contribution_id: &str) -> DbResult<bool> {
-    Ok(acts(db, contribution_id)
-        .await?
-        .iter()
-        .any(|act| act.act == "update" && act.outcome.as_deref() == Some("done")))
+    Ok(pushed_done(&acts(db, contribution_id).await?))
+}
+
+fn pushed_done(acts: &[ContributionActRow]) -> bool {
+    acts.iter().any(|act| {
+        act.act == "update" && act.new_head.is_some() && act.outcome.as_deref() == Some("done")
+    })
+}
+
+#[cfg(test)]
+mod pushed_done_tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_before_the_first_push_keeps_the_imported_pr_grandfathered() {
+        let act = |new_head: Option<&str>, outcome: &str| ContributionActRow {
+            id: "a".into(),
+            contribution_id: "c".into(),
+            request_id: "r".into(),
+            acceptance_id: None,
+            execution_id: None,
+            act: "update".into(),
+            old_head: Some("o".into()),
+            new_head: new_head.map(str::to_string),
+            title_sha256: Some("t".into()),
+            body_sha256: None,
+            in_reply_to: None,
+            outcome: Some(outcome.into()),
+            credential: None,
+            observed_github_actor: None,
+            at_ms: 0,
+        };
+        assert!(!pushed_done(&[act(None, "done")]));
+        assert!(!pushed_done(&[act(Some("h"), "unconfirmed")]));
+        assert!(pushed_done(&[act(None, "done"), act(Some("h"), "done")]));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

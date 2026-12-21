@@ -930,6 +930,7 @@ pub async fn file_open(
         execution_id: cut.execution_id.clone(),
         contribution: None,
         branch: Some(cut.branch.clone()),
+        reply: None,
         open: Some(OpenTarget {
             job_id: cut.job_id.clone(),
             issue_id: cut.issue_id.clone(),
@@ -958,6 +959,7 @@ pub async fn file_open(
         kind: cairn_common::requests::RequestKind::UpstreamContribution,
         target: None,
         act: Some(cairn_common::requests::ContributionAct::Open),
+        draft: None,
         rationale: format!(
             "Open a pull request on {} into `{}` from `{owner}:{head_branch}`, porting {}. Write \
              the fields the project reserves for you on the card; one acceptance then pushes the \

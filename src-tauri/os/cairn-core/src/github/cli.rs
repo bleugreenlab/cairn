@@ -113,6 +113,53 @@ impl UpstreamRepo {
         command
     }
 
+    pub(crate) fn comment_read(
+        &self,
+        number: i64,
+        reply: &cairn_common::requests::ReplyTarget,
+    ) -> Command {
+        use cairn_common::requests::ReplyKind;
+        let id = reply.id;
+        let path = match reply.kind {
+            ReplyKind::ReviewComment => format!("pulls/comments/{id}"),
+            ReplyKind::IssueComment => format!("issues/comments/{id}"),
+            ReplyKind::Review => format!("pulls/{number}/reviews/{id}"),
+        };
+        let mut command = self.read_command();
+        command.args(["api", &format!("repos/{}/{path}", self.full_name)]);
+        command
+    }
+
+    pub(crate) fn reply_post(
+        &self,
+        number: i64,
+        thread_root: Option<i64>,
+        input: &std::path::Path,
+    ) -> Command {
+        let path = match thread_root {
+            Some(root) => format!("pulls/{number}/comments/{root}/replies"),
+            None => format!("issues/{number}/comments"),
+        };
+        self.write_api("POST", &path, input)
+    }
+
+    pub(crate) fn pr_edit(&self, number: i64, input: &std::path::Path) -> Command {
+        self.write_api("PATCH", &format!("pulls/{number}"), input)
+    }
+
+    fn write_api(&self, method: &str, path: &str, input: &std::path::Path) -> Command {
+        let mut command = self.read_command();
+        command.args([
+            "api",
+            "--method",
+            method,
+            &format!("repos/{}/{path}", self.full_name),
+            "--input",
+        ]);
+        command.arg(input);
+        command
+    }
+
     fn paginated(&self, path: &str) -> Command {
         let mut command = self.read_command();
         command.args([
@@ -410,6 +457,35 @@ mod tests {
         assert_eq!(
             argv(&upstream.pr_read(5780)),
             ["api", "repos/jundot/omlx/pulls/5780"]
+        );
+        use cairn_common::requests::{ReplyKind, ReplyTarget};
+        let input = Path::new("/tmp/reply.json");
+        assert_eq!(
+            argv(&upstream.reply_post(5780, Some(11), input)),
+            [
+                "api",
+                "--method",
+                "POST",
+                "repos/jundot/omlx/pulls/5780/comments/11/replies",
+                "--input",
+                "/tmp/reply.json"
+            ]
+        );
+        assert_eq!(
+            argv(&upstream.reply_post(5780, None, input))[3],
+            "repos/jundot/omlx/issues/5780/comments"
+        );
+        assert_eq!(
+            argv(&upstream.pr_edit(5780, input))[..4],
+            ["api", "--method", "PATCH", "repos/jundot/omlx/pulls/5780"]
+        );
+        let review = ReplyTarget {
+            kind: ReplyKind::Review,
+            id: 9,
+        };
+        assert_eq!(
+            argv(&upstream.comment_read(5780, &review)),
+            ["api", "repos/jundot/omlx/pulls/5780/reviews/9"]
         );
         assert!(super::UpstreamRepo::new("{owner}/{repo}").is_err());
         assert!(super::UpstreamRepo::new("jundot").is_err());

@@ -29,6 +29,7 @@ pub(crate) struct UpstreamPr {
     pub head_repository: Option<String>,
     pub head_ref: String,
     pub head_sha: String,
+    pub body: String,
 }
 
 /// Why a read gave no answer: the value was fine, GitHub was not.
@@ -69,6 +70,8 @@ struct WirePr {
     closed_at: Option<String>,
     #[serde(default)]
     merge_commit_sha: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
     base: WireRef,
     head: WireRef,
 }
@@ -118,6 +121,7 @@ pub(crate) fn parse(json: &str) -> Result<UpstreamPr, String> {
         head_repository: wire.head.repo.map(|repo| repo.full_name),
         head_ref: wire.head.branch,
         head_sha: wire.head.sha,
+        body: wire.body.unwrap_or_default(),
     })
 }
 
@@ -283,6 +287,162 @@ pub(crate) async fn create_pr(command: std::process::Command) -> Result<(), Stri
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Comment {
+    pub id: i64,
+    pub author_id: i64,
+    pub author_login: String,
+    pub body: String,
+    pub url: String,
+    pub in_reply_to_id: Option<i64>,
+    pub parent: Option<String>,
+}
+
+impl Comment {
+    pub(crate) fn on(&self, upstream: &str, number: i64) -> bool {
+        self.parent.as_deref().is_some_and(|parent| {
+            let parent = parent.to_ascii_lowercase();
+            let repo = format!("/repos/{}/", upstream.to_ascii_lowercase());
+            parent.contains(&repo)
+                && (parent.ends_with(&format!("/pulls/{number}"))
+                    || parent.ends_with(&format!("/issues/{number}")))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WireComment {
+    id: i64,
+    user: Option<WireCommentUser>,
+    #[serde(default)]
+    body: Option<String>,
+    html_url: String,
+    #[serde(default)]
+    in_reply_to_id: Option<i64>,
+    #[serde(default)]
+    pull_request_url: Option<String>,
+    #[serde(default)]
+    issue_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireCommentUser {
+    id: i64,
+    login: String,
+}
+
+impl From<WireComment> for Comment {
+    fn from(wire: WireComment) -> Self {
+        let (author_id, author_login) = wire
+            .user
+            .map(|user| (user.id, user.login))
+            .unwrap_or((0, "ghost".into()));
+        Comment {
+            id: wire.id,
+            author_id,
+            author_login,
+            body: wire.body.unwrap_or_default(),
+            url: wire.html_url,
+            in_reply_to_id: wire.in_reply_to_id,
+            parent: wire.pull_request_url.or(wire.issue_url),
+        }
+    }
+}
+
+pub(crate) fn parse_comment(json: &[u8]) -> Result<Comment, String> {
+    serde_json::from_slice::<WireComment>(json)
+        .map(Comment::from)
+        .map_err(|error| format!("GitHub's comment is unreadable: {error}"))
+}
+
+pub(crate) fn parse_comment_pages(json: &[u8]) -> Result<Vec<Comment>, String> {
+    let mut comments = Vec::new();
+    for page in serde_json::Deserializer::from_slice(json).into_iter::<Vec<WireComment>>() {
+        comments.extend(
+            page.map_err(|error| format!("GitHub's comment listing is unreadable: {error}"))?
+                .into_iter()
+                .map(Comment::from),
+        );
+    }
+    Ok(comments)
+}
+
+pub(crate) async fn read_comment(
+    upstream: &UpstreamRepo,
+    number: i64,
+    reply: &cairn_common::requests::ReplyTarget,
+) -> Result<Comment, ReadError> {
+    let output = read(upstream.comment_read(number, reply)).await?;
+    parse_comment(&output).map_err(ReadError::Unreachable)
+}
+
+pub(crate) async fn thread_comments(
+    upstream: &UpstreamRepo,
+    number: i64,
+    review_thread: bool,
+) -> Result<Vec<Comment>, String> {
+    let command = if review_thread {
+        upstream.pr_review_comments(number)
+    } else {
+        upstream.issue_comments(number)
+    };
+    let output = read(command).await.map_err(|error| match error {
+        ReadError::Unreachable(why) => why,
+        ReadError::NotFound => format!("{}#{number} was not found on GitHub", upstream.full_name()),
+    })?;
+    parse_comment_pages(&output)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WriteError {
+    Refused(String),
+    Unknown(String),
+}
+
+impl WriteError {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            WriteError::Refused(why) | WriteError::Unknown(why) => why,
+        }
+    }
+}
+
+async fn write(command: std::process::Command, what: &str) -> Result<Vec<u8>, WriteError> {
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    match tokio::time::timeout(CREATE_DEADLINE, command.output()).await {
+        Err(_) => Err(WriteError::Unknown(format!(
+            "{what} gave no answer in {}s",
+            CREATE_DEADLINE.as_secs()
+        ))),
+        Ok(Err(error)) => Err(WriteError::Refused(format!("gh did not run: {error}"))),
+        Ok(Ok(output)) if output.status.success() => Ok(output.stdout),
+        Ok(Ok(output)) => {
+            let stderr: String = String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .chars()
+                .take(300)
+                .collect();
+            let refused = stderr.contains("HTTP 4");
+            let why = format!("{what} failed: {stderr}");
+            Err(if refused {
+                WriteError::Refused(why)
+            } else {
+                WriteError::Unknown(why)
+            })
+        }
+    }
+}
+
+pub(crate) async fn post_comment(command: std::process::Command) -> Result<Comment, WriteError> {
+    let output = write(command, "posting the reply").await?;
+    parse_comment(&output).map_err(WriteError::Unknown)
+}
+
+pub(crate) async fn edit_pr(command: std::process::Command) -> Result<(), WriteError> {
+    write(command, "editing the pull request").await.map(drop)
+}
+
 use cairn_db::storage::upstream_contributions::{ActivityItem, ActivityKind};
 
 #[derive(serde::Deserialize)]
@@ -445,6 +605,36 @@ mod tests {
             parse(&pr("closed", false, None)).unwrap().head_repository,
             None
         );
+    }
+
+    #[test]
+    fn a_comment_belongs_only_to_the_pull_request_it_names() {
+        let review = parse_comment(
+            serde_json::json!({
+                "id": 12, "in_reply_to_id": 11, "body": "Why?",
+                "html_url": "https://github.com/jundot/omlx/pull/5780#discussion_r12",
+                "user": {"id": 7, "login": "jundot"},
+                "pull_request_url": "https://api.github.com/repos/jundot/omlx/pulls/5780",
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(review.in_reply_to_id, Some(11));
+        assert!(review.on("jundot/omlx", 5780));
+        assert!(!review.on("jundot/omlx", 578));
+        assert!(!review.on("other/omlx", 5780));
+        let issue = parse_comment(
+            serde_json::json!({
+                "id": 3, "html_url": "https://github.com/jundot/omlx/pull/5780#issuecomment-3",
+                "user": null, "issue_url": "https://api.github.com/repos/jundot/omlx/issues/5780",
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(issue.on("jundot/omlx", 5780));
+        assert_eq!(issue.author_id, 0);
     }
 
     #[test]

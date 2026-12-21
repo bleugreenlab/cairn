@@ -319,6 +319,7 @@ async fn file_update(steward: &Steward) -> Result<OperatorRequest, String> {
             kind: RequestKind::UpstreamContribution,
             target: None,
             act: Some(ContributionAct::Update),
+            draft: None,
             rationale: "Push this round's work to the PR.".into(),
             waiting: vec![],
             requirements: Default::default(),
@@ -1112,7 +1113,13 @@ async fn a_withdrawal_during_the_claims_remote_reads_pushes_nothing() {
     assert_eq!(refs(&steward.origin), origin_before, "nothing was pushed");
 
     let (filing, act) = contribution::frozen(&accepted.attempts[0].acceptance).unwrap();
-    let report = contribution::update::dispatch(&steward.orch, &filing, act).await;
+    let report = contribution::update::dispatch(
+        &steward.orch,
+        &accepted.attempts[0].acceptance,
+        &filing,
+        act,
+    )
+    .await;
     assert_eq!(
         report.outcome,
         cairn_common::requests::RequestAttemptOutcome::Failed

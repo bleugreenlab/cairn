@@ -514,6 +514,9 @@ mod upstream_pr_tests {
             act: "update".into(),
             old_head: None,
             new_head: None,
+            title_sha256: None,
+            body_sha256: None,
+            in_reply_to: None,
             outcome: Some("done".into()),
             credential: None,
             observed_github_actor: None,
@@ -547,6 +550,9 @@ mod upstream_pr_tests {
         assert!(!section.contains("Unconfirmed"), "{section}");
         let unconfirmed = ContributionActRow {
             new_head: Some("c".repeat(40)),
+            title_sha256: None,
+            body_sha256: None,
+            in_reply_to: None,
             outcome: Some("unconfirmed".into()),
             ..act
         };
