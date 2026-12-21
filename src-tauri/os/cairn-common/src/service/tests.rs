@@ -275,7 +275,7 @@ fn enforced_bounds_reach_past_a_delegated_subgroup_to_the_tightest_ancestor() {
     };
     assert_eq!(
         read_enforced_bounds(root.path(), SUPERVISOR, None),
-        Some(unit_bounds.clone())
+        Some(unit_bounds)
     );
     for (file, body) in [
         ("memory.max", "2147483648\n"),
