@@ -12202,9 +12202,9 @@ fn a_selected_windows_publisher_loses_custody_when_a_live_peers_claim_expires() 
 
 fn check_windows_claim_expiry(probe_first: bool) {
     use cairn_common::executor_protocol::{
-        EffectivePublishIsolation, WindowsExecutorInventory, WindowsIsolationSample,
+        EffectivePublishIsolation, PeerProtocol, WindowsExecutorInventory, WindowsIsolationSample,
         WindowsOwnerGap, WindowsPrivilegeVerdict, WindowsProcessClaim, WindowsProcessInstance,
-        WINDOWS_ISOLATION_POLICY_VERSION,
+        WorkPolicyStatus, WINDOWS_ISOLATION_POLICY_VERSION,
     };
     use cairn_fleet::publishers::{effective_publish_isolation, WINDOWS_TOKEN_FRESH_MS};
     use std::time::{Duration, Instant};
@@ -12228,6 +12228,15 @@ fn check_windows_claim_expiry(probe_first: bool) {
     ] {
         let (_, mut entry) = super::testing::fleet_entry_at(id, "windows", 0, &[], now);
         entry.machine_role = role;
+        entry.peer_protocol = PeerProtocol::CURRENT;
+        entry.reconcile_work_policy();
+        assert!(entry.work_policy.as_mut().unwrap().acknowledge(
+            1,
+            WorkPolicyStatus::Applied {
+                max_cpu_cores: None,
+                priority_pending: false,
+            },
+        ));
         let capabilities = &mut Arc::make_mut(&mut entry.advertisement).capabilities;
         capabilities.windows_isolation = Some(WindowsIsolationSample {
             policy_version: WINDOWS_ISOLATION_POLICY_VERSION,
@@ -12302,19 +12311,11 @@ fn check_windows_claim_expiry(probe_first: bool) {
             .unwrap()
             .insert(id.into(), "host".into());
     }
-    let (generation, sender) = {
-        let connections = fleet.lock_connections();
-        (
-            connections["publisher"].generation,
-            connections["publisher"].sender.clone(),
-        )
-    };
     let request = publication_leg(true);
     let send = || {
+        let selected = selected_executor(&fleet.lock_connections()["publisher"]);
         fleet.runtime.send_new_admission(
-            "publisher",
-            generation,
-            &sender,
+            &selected,
             &request,
             false,
             ExecutorMessage::DrainModeRequest {

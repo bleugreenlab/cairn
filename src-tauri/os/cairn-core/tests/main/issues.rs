@@ -107,6 +107,7 @@ async fn update_dismiss_restore_and_backend_override_round_trip() {
             backend_override: Some(Some("gpt-5.3-codex".to_string())),
             label_ids: None,
         },
+        None,
     )
     .await
     .unwrap();
@@ -125,6 +126,7 @@ async fn update_dismiss_restore_and_backend_override_round_trip() {
             backend_override: Some(None),
             label_ids: None,
         },
+        None,
     )
     .await
     .unwrap();
