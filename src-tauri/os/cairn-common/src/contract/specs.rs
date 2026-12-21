@@ -1,12 +1,6 @@
-//! Reusable `KeySpec`/projection/related/cross-action constants shared by the
-//! `RESOURCE_CONTRACTS` table entries.
-
 use super::types::*;
 use cairn_uri::ResourceKind;
 
-// Reusable key specs. Notes carry value guidance (enumerations/defaults) only
-// where the key name + type + example don't already make the value obvious; an
-// empty note renders as just `key(type)`.
 pub(crate) const CONTENT: KeySpec = KeySpec::new("content", KeyType::Str, "");
 pub(crate) const CHANNEL_PROVIDER: KeySpec = KeySpec::new(
     "provider",
@@ -58,8 +52,6 @@ pub(crate) const CHANNEL_MESSAGE_REPLY_TO: KeySpec = KeySpec::new(
     KeyType::Str,
     "the id of an `in` or `out` message this conversation's view shows; sent as a native reply where the provider has one",
 );
-/// Direct recipients, including explicit cc on channel appends. Channel-side
-/// delivery itself remains a board write or an issue side-channel notice.
 pub(crate) const ESCALATE: KeySpec = KeySpec::new(
     "escalate",
     KeyType::Bool,
@@ -143,22 +135,16 @@ pub(crate) const REPL_DEPS: KeySpec = KeySpec::new(
     KeyType::Array(&KeyType::Str),
     "python-only: package names preloaded via uv (uv run --with)",
 );
-/// The selector a terminal or REPL create takes: `run`'s own, under the same
-/// honour-or-refuse rule.
 pub(crate) const RESIDENT_EXECUTOR: KeySpec = KeySpec::new(
     "executor",
     KeyType::Object,
     "{name} for one machine as cairn://executors lists it, or {os} for any machine on that platform, optionally with requiredToolchains (the selector run takes); a string naming exactly one platform or machine (\"linux\") means that object. Started there or refused naming what prevents it, such as a live terminal or REPL holding this job's environment on another machine; an idle environment on another machine moves, losing its uncommitted files. Omit to join the job's environment wherever it is. The reply and the page name the machine",
 );
-/// A home's placement default (cairn/5920), on the node, task and thread
-/// patches alike, so one sentence says what it is wherever it is advertised.
 pub(crate) const PLACEMENT_DEFAULT_EXECUTOR: KeySpec = KeySpec::new(
     "executor",
     KeyType::Object,
     "this home's placement default: {name} for one machine as cairn://executors lists it, or {os} for any machine on that platform, optionally with requiredToolchains (the selector run takes), or a string naming exactly one platform or machine (\"linux\"); null clears it. Its own run batches, terminals and REPLs created without an `executor` go there, the result says `(node default)`, and a machine that cannot serve refuses the work by name. A call-level `executor` overrides it; sub-agent tasks and check lanes never inherit it",
 );
-/// Whether recovery may run a terminal's command again (cairn/7082). Chosen at
-/// creation only; there is no patch.
 pub(crate) const TERMINAL_RESTART: KeySpec = KeySpec::new(
     "restart",
     KeyType::Str,
@@ -175,10 +161,6 @@ pub(crate) const BROWSER_URL: KeySpec = KeySpec::with_aliases(
     KeyType::Str,
     "navigate the browser to this URL",
 );
-/// The full browser patch action vocabulary. Advertised verbatim in
-/// [`BROWSER_ACTION`] and pinned against the set `apply_browser_action` actually
-/// handles by a cairn-core test, so the structured affordance can't silently
-/// under-advertise an action the dispatch really accepts.
 pub const BROWSER_ACTIONS: &[&str] = &[
     "back",
     "forward",
@@ -295,8 +277,6 @@ pub(crate) const REFERENCE_REFRESH: KeySpec = KeySpec::new(
     "when true, refresh the git reference after patching",
 );
 pub(crate) const TITLE: KeySpec = KeySpec::new("title", KeyType::Str, "");
-/// The executions-collection append's own keys, shared by the issue-create
-/// `execution` block.
 pub(crate) const EXECUTION_RECIPE: KeySpec = KeySpec::new(
     "recipe",
     KeyType::Str,
@@ -378,16 +358,11 @@ pub(crate) const EXECUTION: KeySpec = KeySpec::new(
     false,
 )
 .with_true_as_empty();
-/// `after:` gates, shared verbatim by the executions-collection append, the
-/// issue-create `execution` block, and the execution patch — one grammar,
-/// described once.
 pub(crate) const AFTER_GATES: KeySpec = KeySpec::new(
     "after",
     KeyType::Array(&KeyType::Object),
     "gate clause OBJECTS (never prose); the execution is filed HELD — no jobs, no slot — and starts by itself, exactly once, when every clause is satisfied. Facts: {fact:\"issue_resolution\",issue:URI,resolution?:\"merged\"|\"closed\"|\"done\"} (done: a report-ending issue's success; `merged` naming such an issue is filed as done, with an Adjusted line) · {fact:\"pr_state\",issue:URI,state?:\"open\"|\"merged\"|\"closed\"} · {fact:\"artifact_confirmed\",issue:URI,artifact?:TYPE} · {fact:\"check_verdict\",check:NAME,issue:URI,verdict?:\"passed\"|\"failed\"} · {fact:\"clock\",notBefore:RFC3339} · {fact:\"tenet_verdict\",tenet:\"cairn://p/PROJECT/tenets/N\",outcome:\"answered\"|\"ratified\"} (the operator's verdict on a tenet proposed through cairn://p/PROJECT/tenets; the only way to hold a filing on one) · {fact:\"criterion\",issue:URI,metric?:NAME,outcome:\"met\"|\"missed\"|\"answered\"} (an issue's success criterion: with metric, that one criterion's verdict; without, met when every live criterion is met, missed when any is, answered when all have a verdict, not enough data included). Request gates use {fact:\"request\",request:\"cairn://requests/N\",outcome:\"accepted\"|\"done\"}: both fields mandatory and scalar, always read from the private DB of this install even for team work. Accepted means historical acceptance membership; done means successful fulfillment, never merely a finished failed attempt. Other optional fields mean any when omitted, and an array means any of. A clause that can never come true leaves the execution held and wakes its filer; a wait cycle across issues is refused",
 );
-/// Ad-hoc launch deltas, shared verbatim by the executions-collection append and
-/// the issue-create `execution` block — one grammar, described once.
 pub(crate) const LAUNCH_OVERRIDES: KeySpec = KeySpec::new(
     "overrides",
     KeyType::Object,
@@ -398,7 +373,6 @@ pub(crate) const PARENT: KeySpec = KeySpec::new(
     KeyType::Str,
     "canonical issue URI (cairn://p/PROJECT/N) or thread URI (cairn://p/PROJECT/thread-name) of the parent: an issue parent also confers branch ancestry (the child branches from / PRs into it), a thread parent routes attention only; defaults to the thread the creating agent is acting for, and to unparented outside a thread",
 );
-/// An issue's success criteria (cairn/8651), on create and patch.
 pub(crate) const SUCCESS: KeySpec = KeySpec::with_aliases(
     "success",
     &["criteria", "success_criteria"],
@@ -446,8 +420,6 @@ pub(crate) const NODE_ACTION: KeySpec = KeySpec::new(
     KeyType::Str,
     "stop|defer|retry|merge|close|refresh|publish|withdraw — withdraw releases a matching merge-queue entry without closing the PR, before publication is admitted; defer (with until) holds the reminders a child node idle without handoff raises to its parent and, later, the operator; only a job off the node's own issue, or the operator, may defer it; retry starts a fresh publication attempt cycle on a failed `pr` action node only (published nodes use refresh); stop interrupts the node's active turn and parks the session warm (resumable, not a kill; cascades to child runs); merge|close|refresh|publish operate on the PR a `pr` action node produced; close abandons the attempt on the first call: it closes the PR, resolves its issue as closed (stopping the issue's live work) and retires the issue's branch, and the reply names the branch and head it retired; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing the work takes a successor issue; no route sets a PR aside while keeping its issue, because every close resolves it (mutually exclusive with confirmed)",
 );
-/// Dedicated to the attachment member, and deliberately not shared: no sibling
-/// contract can copy a durable object into a cell.
 pub(crate) const ATTACHMENT_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
@@ -558,9 +530,6 @@ pub(crate) const REBASE_FINGERPRINT: KeySpec = KeySpec::new(
 pub(crate) const UPDATES: KeySpec = KeySpec::new("updates", KeyType::Array(&KeyType::Object), "");
 pub(crate) const SKILL_NAME: KeySpec = KeySpec::new("name", KeyType::Str, "");
 
-/// Dedicated to the pack member: `install` materializes an available pack,
-/// `update` re-syncs an installed one. Deliberately not shared with
-/// `NODE_ACTION`, which no sibling contract can perform.
 pub(crate) const PACK_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
@@ -745,13 +714,11 @@ pub(crate) const AGENT_HOOKS: KeySpec = KeySpec::new(
     KeyType::Any,
     "lifecycle hook configuration, stored verbatim",
 );
-/// Superseded by `fence`, still read so existing agent definitions keep working.
 pub(crate) const AGENT_SANDBOX: KeySpec = KeySpec::new(
     "sandbox",
     KeyType::Str,
     "legacy, use fence: workspace-write | read-only | danger-full-access",
 );
-/// Superseded by `fence`, still read so existing agent definitions keep working.
 pub(crate) const AGENT_ON_ESCAPE: KeySpec = KeySpec::with_aliases(
     "onEscape",
     &["on_escape"],
@@ -778,7 +745,6 @@ pub(crate) const ACTION_OUTPUT_SCHEMA: KeySpec = KeySpec::with_aliases(
     "JSON Schema for the action output",
 );
 
-// --- external MCP server registry (cairn://mcp write CRUD) ---
 pub(crate) const MCP_NAME: KeySpec = KeySpec::new(
     "name",
     KeyType::Str,
@@ -811,8 +777,6 @@ pub(crate) const MCP_OAUTH: KeySpec = KeySpec::new(
     KeyType::Object,
     "non-secret OAuth block only: {clientId?, scopes?}; tokens and client secrets live in the keychain and are never set here",
 );
-/// Dedicated to the MCP server member: an operation on the calling run's
-/// connection, never a registry edit, so it shares nothing with the config keys.
 pub(crate) const MCP_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
@@ -824,7 +788,6 @@ pub(crate) const MCP_SCOPE: KeySpec = KeySpec::new(
     "workspace (default; ~/.cairn/settings.yaml, which waits for the operator's approval) | project (the run's .cairn/config.yaml, which does not)",
 );
 
-// --- fleet management (cairn://executors write) ---
 pub(crate) const EXECUTOR_HOST: KeySpec = KeySpec::new(
     "host",
     KeyType::Str,
@@ -949,16 +912,9 @@ pub(crate) const EXECUTOR_REMOVAL_CONFIRM: KeySpec = KeySpec::new(
     "remove even though the machine still counts work: what the counts describe is stranded and its lanes re-arm elsewhere",
 );
 
-// Empty mutation set, named for readability.
 pub(crate) const NO_MUTATIONS: &[MutationSpec] = &[];
 pub(crate) const NO_PROJECTIONS: &[ProjectionSpec] = &[];
 
-/// Browser reads accept a content format, a native screenshot, the page's
-/// captured runtime buffers (console/network), or its actionable elements
-/// (interactive). The screenshot/console/network/interactive facets are
-/// mutually exclusive; the screenshot is a host-native capture returned as an
-/// image block (works even on about:blank). Content reads page like any
-/// resource via ?offset/?limit.
 pub(crate) const BROWSER_READ_PROJECTIONS: &[ProjectionSpec] = &[
     ProjectionSpec {
         key: "format",
@@ -993,9 +949,6 @@ pub(crate) const BROWSER_READ_PROJECTIONS: &[ProjectionSpec] = &[
         values: "N — line-window size for content (a buffer/element cap for ?console/?network/?interactive)",
     },
 ];
-/// Terminal reads (node, task, and project scoped) share one parser,
-/// `parse_terminal_uri` in cairn-core; the universal offset/limit/grep view
-/// grammar rides alongside.
 pub(crate) const TERMINAL_PROJECTIONS: &[ProjectionSpec] = &[
     ProjectionSpec {
         key: "new",
@@ -1008,7 +961,6 @@ pub(crate) const TERMINAL_PROJECTIONS: &[ProjectionSpec] = &[
 ];
 pub(crate) const NO_RELATED: &[RelatedSpec] = &[];
 pub(crate) const NO_CROSS_ACTIONS: &[CrossActionSpec] = &[];
-// Shared read-query projections for the symbol resources (node- and project-scoped).
 pub(crate) const SYMBOLS_PROJECTIONS: &[ProjectionSpec] = &[
     ProjectionSpec {
         key: "op",
@@ -1019,8 +971,6 @@ pub(crate) const SYMBOLS_PROJECTIONS: &[ProjectionSpec] = &[
         values: "GLOB — scope navigation to a path subtree",
     },
 ];
-// A recipe is the `{recipe}` input to starting an execution; that `append`
-// mutation lives on the executions resource, so surface it as a cross-action.
 pub(crate) const RECIPE_CROSS_ACTIONS: &[CrossActionSpec] = &[CrossActionSpec {
     kind: ResourceKind::IssueExecutions,
     mode: ChangeMode::Append,
@@ -1082,8 +1032,6 @@ pub(crate) const ISSUE_COMMENTS_RELATED: &[RelatedSpec] = &[
         kind: ResourceKind::Issue,
         actions: false,
     },
-    // Surface the member's edit/delete in the collection's affordance block so a
-    // reader of /comments discovers how to act on a specific comment.
     RelatedSpec {
         label: "comment",
         kind: ResourceKind::IssueComment,
@@ -1133,7 +1081,6 @@ pub(crate) const TASK_MESSAGES_RELATED: &[RelatedSpec] = &[RelatedSpec {
     actions: true,
 }];
 
-// --- workspace settings (cairn://settings patch) ---
 pub(crate) const SETTINGS_MODELS: KeySpec = KeySpec::new(
     "models",
     KeyType::Object,
@@ -1304,7 +1251,6 @@ pub(crate) const SETTINGS_UPDATES: KeySpec = KeySpec::new(
     "desktop update channel, {channel: stable|dev}; dev installs builds of main",
 );
 
-// --- projects collection + project lifecycle ---
 pub(crate) const PROJECT_KEY: KeySpec =
     KeySpec::new("key", KeyType::Str, "uppercase project key (issue prefix)");
 pub(crate) const PROJECT_CREATE_NAME: KeySpec = KeySpec::new("name", KeyType::Str, "display name");
@@ -1345,7 +1291,6 @@ pub(crate) const PROJECT_REF_STORE_PRUNE: KeySpec = KeySpec::with_aliases(
     "true confirms this machine's ref-store prune (the one-time confirmation a store over the size thresholds needs before its first prune, so only with the operator's say-so); false opts the store out: measured, never pruned",
 );
 
-// --- project settings ---
 pub(crate) const PS_SETUP_COMMANDS: KeySpec = KeySpec::with_aliases(
     "setupCommands",
     &["setup_commands"],
@@ -1376,7 +1321,6 @@ pub(crate) const PS_REFERENCES: KeySpec = KeySpec::new(
     "{add[{name, git|path, description?, branch?}], remove[names], refresh[names]}; Workspace also accepts a complete reference array or null reset",
 );
 
-// --- posts ---
 pub(crate) const POST_CONTENT: KeySpec =
     KeySpec::new("content", KeyType::Str, "non-empty Markdown");
 pub(crate) const POST_TITLE: KeySpec =

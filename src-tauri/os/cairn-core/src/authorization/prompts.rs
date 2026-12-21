@@ -1,5 +1,3 @@
-//! Question persistence, withdrawal, forwarding, and answer delivery.
-
 use crate::agent_process::process::GoalPauseOwner;
 use crate::callback::types::{AskUserPayload, McpCallbackRequest, Question};
 use crate::models::question::{Closure, PromptAnswers, PromptResolution, QuestionAnswer};
@@ -24,31 +22,12 @@ use crate::runs::host_wait_successor::{
 };
 use cairn_core_base::handoff::WithdrawalCause;
 
-/// What the agent reads for a question that outlived the inline budget.
-///
-/// This is the whole agent-visible surface of a durably-suspended question, so
-/// it says what actually happened -- the call is continuing -- and never implies
-/// anyone declined it.
 pub(crate) const PROMPT_SUSPENDED_MARKER: &str =
     "Prompt suspended; resume will continue from the real response.";
 
-/// What an owned-loop backend reads for the same suspension.
 pub(crate) const PROMPT_SUSPENDED_OWNED_LOOP_MARKER: &str =
     "Prompt suspended; the run will resume when the user answers.";
 
-// ============================================================================
-// Handlers
-// ============================================================================
-
-/// Ask the user one or more questions.
-///
-/// Stores a prompt addressable at `.../questions/{segment}`. A blocking ask
-/// (`background` false, the default) yields the current turn and blocks until
-/// the user responds, resuming on the prompt_responses broadcast. A
-/// non-blocking ask (`background` true, the append's `blocking: false`)
-/// inserts the prompt and returns its URI immediately without yielding; the
-/// answer becomes observable later through the question's read, and its
-/// `?wait` long-poll.
 pub async fn ask_questions(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -67,9 +46,6 @@ pub async fn ask_questions(
     .await
 }
 
-/// What an ask carries beside its questions: the asker's `context`, the
-/// validated `moot_when` that closes it by itself, and `source`, the URI of a
-/// child thread's question this parent's question forwards upward.
 #[derive(Debug, Clone, Default)]
 pub struct AskExtras {
     pub context: Option<String>,
@@ -77,9 +53,6 @@ pub struct AskExtras {
     pub source: Option<String>,
 }
 
-/// The prompt a forward's `source` names. Only a canonical question address
-/// is read: the value is the asker's, and a home-relative one would resolve
-/// against nothing the payload says.
 async fn forward_source_prompt(orch: &Orchestrator, uri: &str) -> Result<String, String> {
     let not_a_question = || {
         format!(
@@ -104,12 +77,6 @@ async fn forward_source_prompt(orch: &Orchestrator, uri: &str) -> Result<String,
     Ok(prompt_id)
 }
 
-/// Check, inside the asking transaction, that `asker_job` may forward the
-/// question `source` (canonical `source_uri`) upward: it is still open, it was
-/// asked of the asker's own thread by one of its child threads, and no other
-/// forward of it is open. The first step writes the source row, so a
-/// concurrent answer or forward of it conflicts with this transaction instead
-/// of both committing on a stale read. `Ok(Err(refusal))` refuses the ask.
 async fn check_forward_conn(
     conn: &cairn_db::storage::TrackedConnection,
     asker_job: Option<&str>,
@@ -210,7 +177,6 @@ async fn asked_recipient_kind_conn(
     })
 }
 
-/// [`ask_questions`] with the ask's context and `moot_when`.
 pub async fn ask_questions_with(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -231,14 +197,6 @@ pub async fn ask_questions_with(
     .await
 }
 
-/// The question's canonical URI beneath its asker's home: a node's or thread's
-/// `.../questions/{segment}`, and a sub-agent task's nested under its parent
-/// (`.../{node}/task/{task}/questions/{segment}`), because the task's home
-/// already is. The creator's push key, the channel router's ask key and every
-/// reader's address are all built here, so they agree by construction rather
-/// than by each restating which job shapes nest. `None` when the home has no
-/// questions resource the parser resolves: a URI nothing resolves is worse
-/// than none.
 pub fn question_uri_under_home(home_uri: &str, segment: &str) -> Option<String> {
     let uri = format!("{home_uri}/questions/{segment}");
     let resource = cairn_uri::parse_uri(&uri)?;
@@ -249,8 +207,6 @@ pub fn question_uri_under_home(home_uri: &str, segment: &str) -> Option<String> 
     resolves.then_some(uri)
 }
 
-/// The first question's text on one line, cut short, for a framing that has
-/// to say which question without restating it.
 fn question_line(questions: &[Question]) -> Option<String> {
     const LIMIT: usize = 100;
     let line = questions.first()?.question.lines().next()?.trim();
@@ -263,8 +219,6 @@ fn question_line(questions: &[Question]) -> Option<String> {
     })
 }
 
-/// A resolution as the asker reads it when it reaches them as a message or a
-/// tool result: which question (its URI and first line), and how it closed.
 pub(crate) fn framed_resolution(
     address: Option<&str>,
     questions: &[Question],
@@ -308,17 +262,12 @@ pub(crate) fn framed_resolution(
     }
 }
 
-/// Who closed a question, as its asker is told: the agent whose home patched
-/// the question's resource, or the operator for every operator surface.
 fn closer_label(provenance: Option<&crate::turns::queries::ResolutionProvenance>) -> String {
     provenance
         .map(|p| answerer_label(p.surface, p.actor.as_deref(), p.provider.as_deref()))
         .unwrap_or_else(|| "the question's condition".to_string())
 }
 
-/// Create the ordinary Cairn question surface for input requested by an
-/// external MCP call. The durable MCP wait owns the answer, so this path never
-/// binds a provider tool use and never yields or resumes the asking agent turn.
 pub(crate) async fn ask_mcp_questions(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -352,8 +301,6 @@ async fn ask_questions_owned(
         payload.questions.len(),
         background
     );
-    // Every answer is keyed by its question's index, so a prompt with no
-    // questions could never be answered.
     if payload.questions.is_empty() {
         return "A questions append needs at least one question in payload.questions"
             .to_string()
@@ -373,33 +320,21 @@ async fn ask_questions_owned(
         None => None,
     };
 
-    // Resolve the run AND its owning database ONCE (CAIRN-2229, mirroring
-    // CAIRN-2227's prompt/permission response routing): a team run's rows — the
-    // prompt we insert, its yielded turn, the issue we recompute — live WHOLLY in
-    // the synced replica. Hardcoding `orch.db.local` here was the live
-    // `No run found with id '…~…'` bug: a team run is absent from the private DB,
-    // so this first lookup failed before a prompt could ever be stored. Routing
-    // is fail-closed (a closed replica errors, never a silent private read); a
-    // bare (local) run resolves to the private DB byte-for-byte unchanged.
+    // WHY: a team run's prompt, turn and issue rows live wholly in the synced
+    // replica, absent from the private database; routing fails closed.
     let (ctx, owning_db) = match run_context::lookup_run_routed(&orch.db, request).await {
         Ok(pair) => pair,
         Err(e) => return e.into(),
     };
 
-    // Look up the run and store prompt in DB
     let (run_id, prompt_id, uri_segment, question_uri, current_turn_id, owns_turn_loop) = {
-        // Owned-loop backends (OpenRouter) suspend the turn on a foreground
-        // question instead of inline-waiting and entering AwaitingHost.
         let owns_turn_loop = !background && orch.process_state.run_owns_turn_loop(&ctx.run_id);
 
         let now = chrono::Utc::now().timestamp() as i32;
         let prompt_id = ids::mint_child(&ctx.run_id);
         let questions_json = serde_json::to_string(&payload.questions).unwrap_or_default();
-        // Originating `write` tool_use id. Persisted so the slow-path (>45s)
-        // resume can attach a synthetic tool_result to the same Question call
-        // the fast path resolves inline. A non-blocking ask has already
-        // returned its own result, so its answer answers no open call: a stored
-        // `tool_use_id` is exactly the fact that one does.
+        // WHY: the slow-path resume attaches its synthetic tool_result to this id;
+        // a non-blocking ask's answer answers no open call, so it stores none.
         let request_tool_use_id = if mcp_wait_id.is_some() || background {
             None
         } else {
@@ -409,9 +344,8 @@ async fn ask_questions_owned(
         };
         let mcp_wait_id = mcp_wait_id.map(str::to_string);
 
-        // An MCP-owned question belongs to its durable wait, not to the agent's
-        // current turn. Leaving turn_id null is what prevents an independent
-        // prompt successor even if answer handling regresses.
+        // WHY: a null turn_id keeps an MCP-owned question from minting a prompt
+        // successor.
         let current_turn_id = if mcp_wait_id.is_some() {
             None
         } else {
@@ -430,7 +364,6 @@ async fn ask_questions_owned(
                 let extras = extras.clone();
                 let source = source.clone();
                 Box::pin(async move {
-                    // Stable per-node ordinal: count this node's existing prompts.
                     let mut count_rows = conn
                         .query(
                             "SELECT COUNT(*) FROM prompts p JOIN runs r ON p.run_id = r.id \
@@ -446,8 +379,6 @@ async fn ask_questions_owned(
                         + 1;
                     let uri_segment = format!("q-{}", ordinal);
 
-                    // The asking job scopes the prompt for the unique
-                    // (job_id, uri_segment) index; its home builds the URI.
                     let mut job_rows = conn
                         .query(
                             "SELECT r.job_id FROM runs r WHERE r.id = ?1",
@@ -519,8 +450,6 @@ async fn ask_questions_owned(
                         }
                     }
 
-                    // Every asker with a home has the question's address: a
-                    // thread's beneath its name, a node's beneath its coordinate.
                     let home_uri = match job_id.as_deref() {
                         Some(job_id) => {
                             cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id)
@@ -531,8 +460,6 @@ async fn ask_questions_owned(
                     let question_uri = home_uri
                         .as_deref()
                         .and_then(|home| question_uri_under_home(home, &uri_segment));
-                    // The condition commits with its question, so no sweep ever
-                    // sees a question whose moot_when is still to be written.
                     if let Some(moot_when) = extras.moot_when.as_ref() {
                         let Some(job_id) = job_id.as_deref() else {
                             return Err(DbError::internal(
@@ -551,7 +478,6 @@ async fn ask_questions_owned(
                         .await?;
                     }
 
-                    // Background prompts never yield the parent turn.
                     let yielded_turn = if !background {
                         if let Some(ref turn_id) = current_turn_id {
                             match yield_turn_for_host(conn, turn_id, TurnYieldReason::UserInput)
@@ -609,10 +535,7 @@ async fn ask_questions_owned(
                 return format!("Failed to store prompt: {}", e).into();
             }
         };
-        // The question exists now; waiting for its answer is not its effect.
         crate::callback::delivery::note_effect_landed(None, None);
-        // A child thread's question was owed to its parent with the prompt
-        // (tenet 1510); tell the parent now rather than at the next sweep.
         crate::notifications::parent_wakes::deliver_due_in(
             orch,
             &owning_db,
@@ -620,7 +543,6 @@ async fn ask_questions_owned(
         )
         .await;
         if extras.moot_when.is_some() {
-            // A clock clause moves the sweep's next due instant.
             crate::execution::gates::sweep::notify_gate_evidence_changed();
             let _ = services.emitter.emit(
                 "db-change",
@@ -632,20 +554,12 @@ async fn ask_questions_owned(
             );
         }
 
-        // Typed emit: the question is the actionable fact. Build the event
-        // with the full question payload inline so the watch long-poll returns
-        // it without a follow-up read. The detail URI is the question's own,
-        // so a sub-agent task's points at its nested, resolvable address.
         if let (Some(issue_id), Some(detail_uri)) =
             (question_issue_id.as_deref(), question_uri.clone())
         {
             if let Ok(issue_ctx) =
                 crate::orchestrator::attention::read_issue_for_attention(&owning_db, issue_id).await
             {
-                // Push the question to the issue's watchers (CAIRN-1887): a
-                // `wake` + `event` push keyed `question:{issue}`, ref'd to the
-                // prompt, excluding the asking node (it is self-suspended on its
-                // own question). The typed event below also reaches `cairn watch`.
                 let issue_uri = issue_ctx.issue_uri();
                 match crate::orchestrator::attention_delivery::push_to_issue_watchers(
                     &owning_db,
@@ -658,11 +572,6 @@ async fn ask_questions_owned(
                 )
                 .await
                 {
-                    // CAIRN-1889: actively resume each idle watcher so it wakes
-                    // now instead of only noticing the question when something
-                    // else happens to resume it. `nudge_job_for_urgency` is the
-                    // shared resume-ladder primitive (idle -> resume; busy or
-                    // self-suspended -> no-op).
                     Ok(recipients) => {
                         orch.notifier.emit_change("attention_pushes");
                         for recipient in &recipients {
@@ -693,13 +602,9 @@ async fn ask_questions_owned(
                 });
             }
         } else if let Some(issue_id) = question_issue_id.as_deref() {
-            // Fallback for the rare path where URI components are missing.
             orch.wake_for_issue(issue_id).await;
         }
 
-        // Yield the process for host interaction (foreground only). Owned-loop
-        // backends skip AwaitingHost so `should_resume` stays true at answer
-        // time; they suspend the turn from the owned loop instead.
         if !background && !owns_turn_loop {
             if let Some(ref turn_id) = current_turn_id {
                 orch.process_state.yield_for_host(&ctx.run_id, turn_id);
@@ -724,7 +629,6 @@ async fn ask_questions_owned(
         )
     };
 
-    // Emit events for frontend
     let prompt_change =
         crate::notify::prompt_db_change_for_id(&owning_db, &prompt_id, "insert").await;
     let _ = services.emitter.emit("db-change", prompt_change);
@@ -753,34 +657,25 @@ async fn ask_questions_owned(
         };
     }
 
-    // Emit run-paused event for frontend to show prompt UI
     let _ = services
         .emitter
         .emit("run-paused", serde_json::json!(&run_id));
 
-    // Owned-loop backends (OpenRouter) never inline-wait: there is no warm
-    // process, so a resume cold-restarts the turn regardless. Suspend now and let
-    // the answer drive a fresh resumed turn. The DB turn was already yielded above
-    // so a successor can form; we deliberately did not enter AwaitingHost, keeping
-    // `should_resume` true at answer time.
+    // WHY: owned-loop backends (OpenRouter) have no warm process to inline-wait on,
+    // and skipping AwaitingHost keeps should_resume true when the answer arrives.
     if owns_turn_loop {
         orch.process_state
             .request_suspend(&run_id, cairn_models::turn::SuspendKind::Prompt);
         return PROMPT_SUSPENDED_OWNED_LOOP_MARKER.to_string().into();
     }
 
-    // The suspension below parks only the exact turn yielded above, never
-    // whatever the process serves when the budget expires.
     let turn_owner = current_turn_id
         .as_deref()
         .and_then(|turn_id| orch.process_state.capture_turn_owner(&run_id, turn_id));
 
-    // Block waiting for user response (like the permission wait does)
     let mut rx = orch.prompt_responses.subscribe();
     let prompt_id_clone = prompt_id.clone();
 
-    // Keep a short inline fast-path, then durably suspend the run before the
-    // surrounding callback/session budget expires.
     let result = tokio::time::timeout(
         cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET,
         async {
@@ -790,13 +685,11 @@ async fn ask_questions_owned(
                         if resp_prompt_id == prompt_id_clone {
                             return Ok(answered);
                         }
-                        // Not our prompt, keep waiting
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         return Err("Channel closed");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Missed some messages, keep going
                         continue;
                     }
                 }
@@ -807,9 +700,8 @@ async fn ask_questions_owned(
 
     match result {
         Ok(Ok(answered)) => {
-            // The answer minted its `prompt_response` successor (pending) before
-            // it broadcast; the inline waiter is the one owner that starts it,
-            // because this process continues the provider turn.
+            // WHY: the answer minted this successor pending before it broadcast; the
+            // inline waiter alone starts it because this process continues the turn.
             if let Some(ref pred_turn_id) = current_turn_id {
                 if let Err(error) = start_inline_host_wait_successor(
                     orch,
@@ -839,15 +731,11 @@ async fn ask_questions_owned(
             }
             let _ = &question_uri;
 
-            // Run stays Live — no status change needed on prompt response.
-            // The successor turn handles the semantic state change.
-
             let changed_issue = match issue_id_for_run(&owning_db, &run_id).await {
                 Ok(Some(issue_id)) => {
                     if let Err(e) = recompute_issue_status_for_issue(&owning_db, &issue_id).await {
                         log::warn!("Failed to recompute issue status {}: {}", issue_id, e);
                     }
-                    // Answer recorded — attention likely cleared; wake `watch`.
                     orch.wake_for_issue(&issue_id).await;
                     crate::issues::crud::get(&owning_db, &issue_id)
                         .await
@@ -906,17 +794,8 @@ async fn ask_questions_owned(
 pub struct PromptAnswerOutcome {
     pub duplicate: bool,
     pub response: String,
-    /// `answered`, `handled` or `moot`: the resolution this call recorded, or
-    /// for a duplicate the one already recorded.
     pub form: &'static str,
-    /// The question had been withdrawn when this answer reached it: what the
-    /// answer surface shows instead of an acknowledgement. Nothing was
-    /// recorded, replayed, or resumed.
     pub withdrawn: Option<String>,
-    /// How the answer reached the asking job, reported apart from the answer
-    /// itself: the answer is recorded whatever this says. `None` when no
-    /// delivery was needed -- an inline waiter took it, a durable MCP wait owns
-    /// it, or it was a duplicate.
     pub continuation: Option<HostWaitContinuation>,
 }
 
@@ -931,9 +810,6 @@ impl PromptAnswerOutcome {
         }
     }
 
-    /// What an answer surface says about a recorded, non-duplicate answer to
-    /// question `segment`. The answer is always reported as applied; how it
-    /// reached the job is said beside it, never in place of it.
     pub fn answered_summary(&self, segment: &str) -> String {
         let done = match self.form {
             "handled" => format!("Marked question {segment} handled"),
@@ -958,7 +834,6 @@ impl PromptAnswerOutcome {
         }
     }
 
-    /// What an answer surface says about a duplicate: which resolution won.
     pub fn duplicate_summary(&self, segment: &str) -> String {
         match self.form {
             "handled" => format!("Question {segment} was already marked handled"),
@@ -968,8 +843,6 @@ impl PromptAnswerOutcome {
     }
 }
 
-/// What every answer surface says to an answer that arrived after its question
-/// was withdrawn. Mirrors the permission wording.
 pub fn withdrawn_question_notice(cause: Option<WithdrawalCause>) -> String {
     let cause = cause
         .map(WithdrawalCause::sentence)
@@ -980,9 +853,6 @@ pub fn withdrawn_question_notice(cause: Option<WithdrawalCause>) -> String {
     )
 }
 
-/// The notification-center entry for a prompt just inserted for `job_id` on
-/// `turn_id`: waiting on the operator while that turn is the job's current one
-/// and not cancelled and the job is live, or, `background`, while the job is.
 async fn record_question_asked_conn(
     conn: &cairn_db::storage::TrackedConnection,
     prompt_id: &str,
@@ -1030,11 +900,6 @@ async fn record_question_asked_conn(
     Ok(())
 }
 
-/// Withdraw a pending question: it stops being pending everywhere, a later
-/// answer is refused with `cause` rather than recorded, and every open forward
-/// of it closes as moot ([`moot_open_forwards_conn`]). Reports whether this
-/// call withdrew it (an answered or already-withdrawn row is left alone) and
-/// the forwards it mooted, for the caller to deliver once this commits.
 pub(crate) async fn withdraw_prompt_conn(
     conn: &cairn_db::storage::TrackedConnection,
     prompt_id: &str,
@@ -1080,12 +945,6 @@ pub(crate) async fn withdraw_prompt_conn(
     Ok((true, forwards))
 }
 
-/// Withdraw every pending blocking question raised on one of `job_id`'s
-/// turns, mooting each one's open forwards as [`withdraw_prompt_conn`] does. A
-/// question owned by an MCP wait has no turn and is left to that wait; a
-/// non-blocking question belongs to the job rather than the turn, so stopping
-/// the work leaves it (and any forward of it) open for whoever continues the
-/// job. Reports how many it withdrew and the forwards to deliver.
 pub async fn withdraw_job_prompts_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1137,8 +996,6 @@ fn withdrawal_cause_text(cause: WithdrawalCause) -> DbResult<String> {
         .ok_or_else(|| DbError::internal("withdrawal cause did not serialize to a string"))
 }
 
-/// The withdrawal recorded on a question: `None` when it is not withdrawn,
-/// `Some(None)` when it is but the cause cannot be read.
 async fn prompt_withdrawal_conn(
     conn: &cairn_db::storage::TrackedConnection,
     prompt_id: &str,
@@ -1158,10 +1015,8 @@ async fn prompt_withdrawal_conn(
     Ok(Some(cause))
 }
 
-/// What recording an answer did.
 enum PromptRecord {
     Recorded(Box<PromptResume>),
-    /// The question was withdrawn first; nothing was written.
     Withdrawn(Option<WithdrawalCause>),
 }
 
@@ -1171,24 +1026,15 @@ struct PromptResume {
     mcp_wait_id: Option<String>,
     session_id: Option<String>,
     predecessor_turn_id: Option<String>,
-    /// What the answer did to the asking turn's lineage, decided in the
-    /// transaction that recorded it. `None` for a duplicate, an MCP-owned
-    /// question, a question with no asking turn, or a non-blocking question whose
-    /// turn another wait holds.
     successor: Option<HostWaitSuccessor>,
     job_id: Option<String>,
     issue_id: Option<String>,
-    /// Set only for a blocking ask: the call the answer is the result of.
     tool_use_id: Option<String>,
     duplicate: bool,
-    /// The ask did not suspend its turn, so no inline waiter is ever this answer's.
     background: bool,
-    /// The answer committed with a queued row for the asker, delivered this way.
     boundary_delivery: Option<crate::messages::queued::Delivery>,
-    /// For a duplicate, the resolution already recorded.
     recorded: Option<String>,
     question_uri: Option<String>,
-    /// What the asker reads: [`framed_resolution`].
     framed: String,
 }
 
@@ -1198,9 +1044,6 @@ struct PromptAnswerPayload {
     answers: Option<Vec<PromptAnswerEntry>>,
 }
 
-/// An `answers[]` element. A bare string is accepted as shorthand for a
-/// free-form answer at its array position, matching the leniency of the
-/// single-question `answer` shorthand.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum PromptAnswerEntry {
@@ -1209,8 +1052,6 @@ enum PromptAnswerEntry {
 }
 
 impl PromptAnswerEntry {
-    /// Resolve into a concrete item, using the array `position` as the index
-    /// for the bare-string shorthand.
     fn into_item(self, position: usize) -> PromptAnswerItem {
         match self {
             PromptAnswerEntry::Text(text) => PromptAnswerItem {
@@ -1234,8 +1075,6 @@ struct PromptAnswerItem {
     text: Option<String>,
 }
 
-/// `payload.<key>` as a resolution flag: `true` asks for it; absent, null or
-/// `false` does not.
 fn resolution_flag(payload: &Value, key: &str) -> Result<bool, String> {
     match payload.get(key) {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
@@ -1244,8 +1083,6 @@ fn resolution_flag(payload: &Value, key: &str) -> Result<bool, String> {
     }
 }
 
-/// Normalize a resolution payload: an answer (`answer` or `answers[]`),
-/// `{handled:true, note?}`, or `{moot:true, note?}`. Exactly one form.
 pub(crate) fn normalize_prompt_resolution_payload(
     questions: &[Question],
     payload: &Value,
@@ -1293,8 +1130,6 @@ pub(crate) fn normalize_prompt_resolution_payload(
     normalize_prompt_answer_payload(questions, &payload).map(PromptResolution::Answered)
 }
 
-/// Resolve alternate answer spellings before validation, retaining every byte
-/// of rationale text. A prompt-level note is unambiguous only for one answer.
 pub fn canonical_prompt_answer_payload(
     payload: &Value,
 ) -> Result<(Value, Vec<cairn_common::adjustment::Adjustment>), String> {
@@ -1359,10 +1194,6 @@ fn parse_prompt_questions(questions_json: &str) -> Result<Vec<Question>, String>
         .map_err(|e| format!("stored prompt questions are invalid: {e}"))
 }
 
-/// Normalize an answer payload into one answer per question. `answers[]` items
-/// are validated against their question's options; the `answer` shorthand is
-/// typed text, parsed against the prompt's question count. Answer text is kept
-/// byte for byte.
 fn normalize_prompt_answer_payload(
     questions: &[Question],
     payload: &Value,
@@ -1388,8 +1219,6 @@ fn normalize_prompt_answer_payload(
     let mut collected = Vec::with_capacity(answers.len());
     for (position, entry) in answers.into_iter().enumerate() {
         let item = entry.into_item(position);
-        // An index with no question has nothing to validate against; it is
-        // carried through so `PromptAnswers::new` refuses it by name.
         let answer = match questions.get(item.index) {
             Some(question) => {
                 if let Some(header) = item.header.as_deref() {
@@ -1510,8 +1339,6 @@ fn validate_selection(question: &Question, selection: &str) -> Result<(), String
     }
 }
 
-/// Test-local answer without a model callback identity. Resource patches use
-/// the authenticated caller and explicit provenance instead.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn answer_node_question(
     orch: &Orchestrator,
@@ -1539,9 +1366,6 @@ pub async fn answer_node_question(
     .await
 }
 
-/// Resolve a question addressed by its node coordinate (and, for a sub-agent
-/// task's, the task beneath that node) to its prompt, its normalized
-/// resolution, and the asking job's canonical home URI.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_node_question(
     orch: &Orchestrator,
@@ -1594,10 +1418,6 @@ pub async fn answer_node_question_with_provenance(
     resolve_prompt(orch, &prompt_id, resolution, Some(provenance)).await
 }
 
-/// Resolve a prompt by id from a resolution payload (`answer`, `answers[]`,
-/// `handled:true` or `moot:true`), the shape every answer surface sends.
-/// Normalized against the prompt's own questions, read from the database that
-/// owns it.
 pub async fn answer_prompt_payload(
     orch: &Orchestrator,
     prompt_id: &str,
@@ -1627,14 +1447,6 @@ pub async fn answer_prompt_id(
     .await
 }
 
-/// The one record-and-deliver path for every way a question closes: an
-/// answer, the operator's handled or moot, and a `moot_when` coming true.
-///
-/// A resolution with provenance came from a surface, and goes through the
-/// ask-resolution ledger that arbitrates between surfaces. One without (a
-/// condition's moot) has no surface to arbitrate: the prompt's own
-/// compare-and-set (`response IS NULL AND withdrawn_at IS NULL`) is its
-/// exactly-once guarantee, and losing it reports a duplicate.
 pub async fn resolve_prompt(
     orch: &Orchestrator,
     prompt_id: &str,
@@ -1645,7 +1457,6 @@ pub async fn resolve_prompt(
     resolve_prompt_impl(orch, prompt_id, resolution, provenance, use_gate).await
 }
 
-/// A ledger winner's domain action, run by the surface that leased it.
 pub async fn resolve_prompt_domain(
     orch: &Orchestrator,
     prompt_id: &str,
@@ -1655,7 +1466,6 @@ pub async fn resolve_prompt_domain(
     resolve_prompt_impl(orch, prompt_id, resolution, Some(provenance), false).await
 }
 
-/// A prompt's questions, as stored when it was asked.
 pub(crate) async fn load_prompt_questions_conn(
     conn: &cairn_db::storage::TrackedConnection,
     prompt_id: &str,
@@ -1697,10 +1507,8 @@ fn check_answers_fit(answers: &PromptAnswers, questions: &[Question]) -> Result<
     }
 }
 
-/// The prompt facts a resolution is checked against before anything records.
 struct PromptGate {
     questions: Vec<Question>,
-    /// Already resolved, by any path: its stored response.
     resolved: Option<String>,
     mcp_owned: bool,
 }
@@ -1730,9 +1538,6 @@ async fn prompt_gate_conn(
     }))
 }
 
-/// Refuse a resolution that cannot apply to these questions: answers that do
-/// not cover them, or a closure on an MCP tool's input request, which only a
-/// value answers.
 fn check_resolution_fits(
     resolution: &PromptResolution,
     questions: &[Question],
@@ -1748,7 +1553,6 @@ fn check_resolution_fits(
     }
 }
 
-/// What a duplicate resolution reports: the one already recorded.
 fn already_resolved(stored: &str, questions: &[Question]) -> PromptAnswerOutcome {
     let recorded = PromptAnswers::decode_stored(stored);
     PromptAnswerOutcome {
@@ -1771,10 +1575,6 @@ async fn resolve_prompt_impl(
         let gate_db = cairn_core_base::routing::owning_db_for_prompt(&orch.db, prompt_id)
             .await
             .map_err(|error| error.to_string())?;
-        // Ahead of the claim: a withdrawn question has no winner to record, and
-        // claiming one would leave the ledger naming an answer nothing took. A
-        // question already resolved (by a condition, which claims no ledger
-        // row) reports what resolved it rather than a winner nothing ran.
         let gate = gate_db
             .read(|conn| {
                 let prompt_id = prompt_id.to_string();
@@ -1808,14 +1608,9 @@ async fn resolve_prompt_impl(
             crate::channels::ledger::AskClaim::Won(winner) => (winner, false),
             crate::channels::ledger::AskClaim::Existing(winner) => (winner, true),
         };
-        // The ledger holds the stored form. A winner claimed before answers
-        // were stored by index reads back as legacy text.
         let winning = PromptAnswers::decode_stored(&winner.answer);
         let winning_response = winning.render(&questions);
         let winning_form = winning.form();
-        // The claim winner and the domain-action lease winner are independent.
-        // Always execute with the persisted claim winner's identity, even when
-        // this caller acquired the lease after losing the claim.
         let winning_provenance = winner.resolution_provenance()?;
         let now = chrono::Utc::now().timestamp_millis();
         let Some(lease) =
@@ -1829,8 +1624,6 @@ async fn resolve_prompt_impl(
                 continuation: None,
             });
         };
-        // A legacy winner still to run was typed text, so the typed-input
-        // parser recovers it; one it cannot read is an ordinary action failure.
         let result = match winning.into_resolution(questions.len()) {
             Ok(winning) => {
                 Box::pin(resolve_prompt_impl(
@@ -1848,9 +1641,6 @@ async fn resolve_prompt_impl(
         };
         return match result {
             Ok(outcome) if outcome.withdrawn.is_some() => Ok(outcome),
-            // The winner lost the prompt's own compare-and-set to a resolution
-            // that needs no ledger (a condition's moot): the receipt names
-            // what is recorded, not what the winner asked for.
             Ok(mut outcome) if outcome.duplicate => {
                 crate::channels::ledger::finalize_ask_resolution(
                     &gate_db,
@@ -1886,13 +1676,8 @@ async fn resolve_prompt_impl(
             }
         };
     }
-    // Resolve the owning database ONCE (fail-closed, CAIRN-2227): a team
-    // execution's `prompts` row — with the successor turn and issue-status
-    // recompute `record_prompt_response_conn` performs in the same write — lives
-    // wholly in the synced replica. Writing the private DB instead would no-op
-    // against an absent row and the run would never resume. The resume mechanics
-    // (store_tool_result_event_with_turn / continue_job_impl) self-route by
-    // run/job; wake/emit side effects stay host-local.
+    // WHY: a team execution's prompt row lives in the synced replica; writing the
+    // private database would no-op against an absent row and never resume the run.
     let owning_db = cairn_core_base::routing::owning_db_for_prompt(&orch.db, prompt_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -1943,8 +1728,6 @@ async fn resolve_prompt_impl(
                             return Ok((withdrawn, MootedForwards::default()))
                         }
                     };
-                    // A condition's moot has no surface: its provenance is the
-                    // condition named in the resolution itself.
                     if let (false, Some(provenance)) = (result.duplicate, provenance.as_ref()) {
                         let surface = provenance.surface_name();
                         conn.execute(
@@ -1952,9 +1735,6 @@ async fn resolve_prompt_impl(
                             params![prompt_id.as_str(), provenance.id.as_str(), surface, provenance.provider.as_deref(), provenance.conversation.as_deref(), provenance.actor.as_deref()],
                         ).await?;
                     }
-                    // A parent's forward of this question has nothing left to
-                    // ask once it is resolved, so it closes with it, in this
-                    // transaction (tenet 1510).
                     let forwards = if result.duplicate {
                         MootedForwards::default()
                     } else {
@@ -1996,32 +1776,22 @@ async fn resolve_prompt_impl(
     Ok(outcome)
 }
 
-/// Who a forward's parent is told closed it when the question it forwards
-/// ended without anyone resolving it.
 const ENDED_BY_CAIRN: &str = "Cairn";
 
-/// How a question a parent forwarded upward stopped needing the operator.
 #[derive(Clone, Copy)]
 pub(crate) enum SourceEnding<'a> {
-    /// Answered or closed directly; `rendered` is what its asker got.
     Resolved {
         resolution: &'a PromptResolution,
         rendered: &'a str,
     },
-    /// Withdrawn before anyone answered it.
     Withdrawn(WithdrawalCause),
-    /// The child thread that asked it was closed. The question itself stays
-    /// open with the parent, which may answer it once the child reopens.
     ThreadClosed,
-    /// The child thread that asked it was deleted, and the question with it.
     ThreadDeleted,
-    /// A move of the child thread that asked it handed it to the reader `to`,
-    /// so raising it is no longer the old parent's to do.
-    HandedOver { to: &'a str },
+    HandedOver {
+        to: &'a str,
+    },
 }
 
-/// A parent's forward closed as moot, committed and still to be delivered to
-/// the parent.
 struct MootedForward {
     prompt_id: String,
     resolution: PromptResolution,
@@ -2030,8 +1800,6 @@ struct MootedForward {
     resume: Box<PromptResume>,
 }
 
-/// Forwards [`moot_open_forwards_conn`] closed in a transaction. Their parents
-/// are told only by [`MootedForwards::deliver`] after that transaction commits.
 #[must_use = "a mooted forward's parent is told only when it is delivered after the commit"]
 #[derive(Default)]
 pub struct MootedForwards(Vec<MootedForward>);
@@ -2053,15 +1821,12 @@ impl MootedForwards {
         self.0.extend(more.0);
     }
 
-    /// Each mooted forward's own address, where its job has one.
     pub(crate) fn uris(&self) -> impl Iterator<Item = &str> {
         self.0
             .iter()
             .filter_map(|forward| forward.resume.question_uri.as_deref())
     }
 
-    /// Tell each forward's parent, through the path any closure of its own
-    /// question takes. The closures are committed, so nothing here fails them.
     pub async fn deliver(self, orch: &Orchestrator, owning_db: &cairn_core_base::storage::LocalDb) {
         for forward in self.0 {
             deliver_resolution(
@@ -2079,12 +1844,6 @@ impl MootedForwards {
     }
 }
 
-/// The one place a question's ending reaches the forwards of it: close as
-/// moot, in the transaction that ends `source`, every open question that
-/// forwards it upward, with a note naming `source` and how it ended. Each is
-/// recorded through [`record_prompt_response_conn`] like any closure, so the
-/// parent is told of it as of any resolution of its own question, once; a
-/// forward already answered or withdrawn is left as it is.
 async fn moot_open_forwards_conn(
     conn: &cairn_db::storage::TrackedConnection,
     source: &str,
@@ -2157,8 +1916,6 @@ async fn moot_open_forwards_conn(
             now,
             process_state,
             &None,
-            // The note says what became of the source, including a closed
-            // child's question still waiting on the parent.
             ForwardReminder::Never,
         )
         .await?;
@@ -2177,12 +1934,6 @@ async fn moot_open_forwards_conn(
     Ok(MootedForwards(mooted))
 }
 
-/// Close as moot every open forward of a question `thread_id`'s session asked,
-/// because the thread was closed: the operator need not answer for a dormant
-/// child. The child's questions themselves stay open with its parent, as a
-/// closed thread keeps everything else, so reopening it restores them and the
-/// parent may forward one again. Tasks beneath a closed thread keep running,
-/// so their questions keep their forwards.
 pub(crate) async fn moot_forwards_of_closed_thread(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
@@ -2220,11 +1971,6 @@ pub(crate) async fn moot_forwards_of_closed_thread(
     }
 }
 
-/// Close as moot, in the transaction that deletes child thread `thread_id`,
-/// every open forward of a question any of its jobs asked: the deletion takes
-/// the questions with it. The caller delivers what this returns once that
-/// transaction commits. A top-level thread's deletion takes its children and
-/// its own forwards of their questions with it, so there is nothing to moot.
 pub(crate) async fn moot_forwards_of_deleted_thread_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -2242,9 +1988,6 @@ pub(crate) async fn moot_forwards_of_deleted_thread_conn(
     .await
 }
 
-/// Close as moot, in the transaction of a thread move that handed the open
-/// question `source` to the reader `new_reader`, every forward of it the old
-/// parent opened.
 pub(crate) async fn moot_forwards_of_handed_question_conn(
     conn: &cairn_db::storage::TrackedConnection,
     source: &str,
@@ -2263,8 +2006,6 @@ pub(crate) async fn moot_forwards_of_handed_question_conn(
     .await
 }
 
-/// Moot the open forwards of every open question asked by a job of
-/// `thread_id` that `job_predicate` (over `jobs j`) admits.
 async fn moot_forwards_of_thread_jobs_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -2304,10 +2045,6 @@ async fn moot_forwards_of_thread_jobs_conn(
     Ok(forwards)
 }
 
-/// Deliver a resolution [`record_prompt_response_conn`] committed: hand it to
-/// an inline waiter, announce what changed, and continue or queue it for the
-/// asker whose turn has ended. The resolution is committed either way, so
-/// nothing here fails it.
 #[allow(clippy::too_many_arguments)]
 async fn deliver_resolution(
     orch: &Orchestrator,
@@ -2332,10 +2069,8 @@ async fn deliver_resolution(
         uri: resume.question_uri.clone(),
     };
     let response = rendered;
-    // Read after the commit and immediately before the broadcast, so an inline
-    // budget expiring during the commit cannot leave an answer that believes a
-    // waiter took it. Read after the send instead, the waiter's own wakeup would
-    // look like a durable suspend and the answer would be resumed a second time.
+    // WHY: read after the commit and before the broadcast; read after the send, the
+    // waiter's own wakeup would look like a durable suspend and resume twice.
     let inline_waiter_was_present = question_has_inline_waiter(
         &orch.process_state,
         resume.background,
@@ -2350,7 +2085,6 @@ async fn deliver_resolution(
     }
 
     if let Some(ref issue_id) = resume.issue_id {
-        // Answer recorded — attention likely cleared. Re-read and wake watch.
         orch.wake_for_issue(issue_id).await;
     }
 
@@ -2361,8 +2095,6 @@ async fn deliver_resolution(
             .flatten(),
         None => None,
     };
-    // Scoped from the prompt's own job rather than the issue, so a thread's
-    // question (no issue) still names its project and job.
     let prompt_change =
         crate::notify::prompt_db_change_for_id(owning_db, prompt_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", prompt_change);
@@ -2383,9 +2115,8 @@ async fn deliver_resolution(
     let run_change = crate::notify::run_db_change_for_id(owning_db, &resume.run_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", run_change);
 
-    // The committed answer is level-triggered persisted state. The singleton
-    // scheduler observes it through the prompt-owner query; answer handling must
-    // not create a second, per-wait drive mechanism.
+    // WHY: the singleton scheduler observes a committed answer through the
+    // prompt-owner query; answer handling must not add a per-wait drive.
     if resume.mcp_wait_id.is_some() {
         return PromptAnswerOutcome {
             duplicate: resume.duplicate,
@@ -2396,11 +2127,6 @@ async fn deliver_resolution(
         };
     }
 
-    // A row committed with the answer only needs announcing.
-    //
-    // Slow path otherwise: no inline waiter was present before the answer was
-    // broadcast, so the asking turn has ended and the job is continued from the
-    // stored answer. The answer is committed either way, so nothing below fails it.
     if let Some(delivery) = resume.boundary_delivery {
         announce_queued_answer(orch, owning_db, resume.job_id.as_deref(), delivery).await;
     }
@@ -2422,7 +2148,6 @@ async fn deliver_resolution(
         _ => None,
     };
     if !resume.duplicate {
-        // An open moot_when on this question latches cleared on the next pass.
         crate::execution::gates::sweep::notify_gate_evidence_changed();
     }
 
@@ -2435,10 +2160,6 @@ async fn deliver_resolution(
     }
 }
 
-/// Whether an inline waiter is this question's own. `is_awaiting_host` says only
-/// that some wait on the turn has one, and a non-blocking ask never does: a
-/// process it finds in `AwaitingHost` is waiting on a permission or a sibling
-/// question, and nothing there will take this answer.
 fn question_has_inline_waiter(
     process_state: &crate::agent_process::process::AgentProcessState,
     background: bool,
@@ -2448,9 +2169,6 @@ fn question_has_inline_waiter(
     !background && process_state.is_awaiting_host(run_id, turn_id)
 }
 
-/// Whether another wait holds this turn and has not answered yet. A non-blocking
-/// ask never yields its turn, so a yielded one was yielded by something else; a
-/// successor means that something has already moved on.
 async fn turn_held_by_another_wait_conn(
     conn: &cairn_db::storage::TrackedConnection,
     turn_id: &str,
@@ -2465,10 +2183,6 @@ async fn turn_held_by_another_wait_conn(
     Ok(rows.next().await?.is_some())
 }
 
-/// Tell the surfaces watching a job that its answer row committed. A waking row's
-/// nudge is for a turn that ended since the answer classified it as open: a live
-/// turn ignores it and takes the row at its next boundary, while an idle job is
-/// resumed and claims the row. It runs off this task because a resume may launch.
 async fn announce_queued_answer(
     orch: &Orchestrator,
     owning_db: &cairn_core_base::storage::LocalDb,
@@ -2482,7 +2196,6 @@ async fn announce_queued_answer(
         "db-change",
         serde_json::json!({"table": "queued_messages", "action": "update"}),
     );
-    // Each answer is its own catch-up occurrence; nothing re-announces one.
     let occurrence = uuid::Uuid::new_v4().to_string();
     if let Err(error) = crate::orchestrator::attention_delivery::create_catchup_pushes_for_job(
         owning_db,
@@ -2498,6 +2211,7 @@ async fn announce_queued_answer(
     }
     let orch = orch.clone();
     let job_id = job_id.to_string();
+    // WHY: a resume may launch a process, so it runs off this task.
     std::thread::spawn(move || {
         if let Err(error) =
             crate::messages::delivery::nudge_job_for_urgency(&orch, &job_id, delivery)
@@ -2507,11 +2221,6 @@ async fn announce_queued_answer(
     });
 }
 
-/// Queue an answer whose inline call lost its continuation for the asking
-/// job's next boundary, once, under the prompt's id: nothing else carries it,
-/// because the pending successor it minted was unwound. Answers the sentence
-/// that ends the lost call's reply, which carries the answer itself when the
-/// job could not be told.
 pub(crate) async fn queue_lost_answer(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
@@ -2587,15 +2296,6 @@ pub(crate) async fn queue_question_resolution(
     Ok(())
 }
 
-/// Deliver an answer to a job whose asking turn has ended: into the answer's
-/// own `prompt_response` successor when it has one, or through the job's queue
-/// when the job is busy or something else (a steer, a follow-up) already
-/// continued the asking turn.
-///
-/// A blocking ask's answer is the result of the call still waiting on it, so it
-/// is stored in place as that call's synthetic `tool_result` and drives the
-/// successor as the rendered answer alone. Anything else reaches the agent as a
-/// message, framed so it does not read as a stray user turn.
 async fn resume_answered_question(
     orch: &Orchestrator,
     owning_db: &cairn_core_base::storage::LocalDb,
@@ -2638,10 +2338,6 @@ async fn resume_answered_question(
             ) {
                 Ok(()) => true,
                 Err(error) => {
-                    // The answer and successor are already durable. Continuing
-                    // with a visible user event keeps the answer in front of
-                    // the agent, and OpenRouter history normalization supplies
-                    // the missing result.
                     log::warn!(
                         "Failed to persist synthetic prompt tool_result for run {} and call {}: \
                          {}. Resuming with a user event",
@@ -2697,8 +2393,6 @@ async fn resume_answered_question(
     }
 }
 
-/// One question as the operator's surfaces render it, by its canonical URI
-/// or its prompt id: state, questions, context, `moot_when` and resolution.
 pub async fn get_question(
     orch: &Orchestrator,
     uri: Option<&str>,
@@ -2713,10 +2407,6 @@ pub async fn get_question(
     orch.resources().question_view(orch, reference).await
 }
 
-/// The asker takes its own question back (`{withdraw:true}`). Only a run of
-/// the asking job may; anyone else closes it with `moot:true`. Nobody is
-/// woken, the operator's entry resolves, and an open `moot_when` latches
-/// cleared on the next sweep. Returns the reply line.
 #[allow(clippy::too_many_arguments)]
 pub async fn withdraw_node_question(
     orch: &Orchestrator,
@@ -2828,17 +2518,13 @@ async fn lookup_prompt_for_node_question(
     let project_key = project_key.to_string();
     let node_segment = node_segment.to_string();
     let task_segment = task_segment.map(str::to_string);
-    // How a refusal names the asker: `node` or `node/task/task`.
     let asker = match task_segment.as_deref() {
         Some(task) => format!("{node_segment}/task/{task}"),
         None => node_segment.clone(),
     };
     let prompt_segment = prompt_segment.to_string();
-    // Route the node-URI answer path by project (CAIRN-2229): a team issue's
-    // prompt row lives in the synced replica, so resolving the prompt id from its
-    // node coordinates must read the replica, not the private DB — a private read
-    // raises `question not found` and the answer never reaches the routed,
-    // fail-closed `answer_prompt_id`. A local project resolves to the private DB.
+    // WHY: a team issue's prompt row lives in the synced replica, so resolving it
+    // from node coordinates must read there.
     let db = orch.db.for_project(&project_key).await;
     db.read(|conn| {
             let project_key = project_key.clone();
@@ -2886,9 +2572,6 @@ async fn lookup_prompt_for_node_question(
                             "question {prompt_segment} not found for {project_key}-{issue_number}/{exec_seq}/{asker}"
                         ))
                     })?;
-                // The job's canonical home, resolved through the same
-                // owner-aware walk that just found it, so provenance can name
-                // the node rather than the coordinate it was addressed by.
                 let home_uri =
                     cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?;
                 Ok((prompt_id, questions, home_uri))
@@ -2898,10 +2581,6 @@ async fn lookup_prompt_for_node_question(
         .map_err(|e| e.to_string())
 }
 
-/// What a parent reads beside the resolution of its forward while the child's
-/// question it forwards is still open: the answer reached the parent, not the
-/// child, and the child waits on the parent's own words. `None` once the
-/// child's question is resolved or withdrawn.
 async fn forward_reminder_conn(
     conn: &cairn_db::storage::TrackedConnection,
     source: &str,
@@ -2925,7 +2604,6 @@ async fn forward_reminder_conn(
     }))
 }
 
-/// A question's canonical URI under its asker's home, when it has one.
 async fn prompt_uri_conn(
     conn: &cairn_db::storage::TrackedConnection,
     prompt_id: &str,
@@ -2953,8 +2631,6 @@ async fn prompt_uri_conn(
     })
 }
 
-/// Whether a forward's resolution reminds its parent that the child's question
-/// it forwards still waits on the parent's own answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ForwardReminder {
     IfSourceOpen,
@@ -2974,13 +2650,9 @@ async fn record_prompt_response_conn(
     provenance: &Option<crate::turns::queries::ResolutionProvenance>,
     reminder: ForwardReminder,
 ) -> DbResult<PromptRecord> {
-    // First, before an MCP continuation can claim the answer: a withdrawn
-    // question takes no answer from any path.
     if let Some(cause) = prompt_withdrawal_conn(conn, prompt_id).await? {
         return Ok(PromptRecord::Withdrawn(cause));
     }
-    // Only an answer feeds an MCP tool's input; a closure was refused before
-    // this transaction for an MCP-owned question.
     let mcp_claim = match resolution {
         PromptResolution::Answered(answers) => {
             crate::runs::mcp_continuation::record_and_claim_answer_conn(
@@ -3080,14 +2752,9 @@ async fn record_prompt_response_conn(
                 .await?;
     }
 
-    // The answer and its successor commit together: a reader never sees an
-    // answered question whose continuation is undecided. The minter classifies
-    // rather than fails, so an open asking turn, a busy job, or a steer that
-    // already continued the turn can never roll the answer back.
     let answer_owns_delivery = mcp_wait_id.is_none() && !duplicate;
-    // A non-blocking question is no part of what holds its turn, so it never
-    // mints on a turn another wait is holding: that wait's answer would then find
-    // a stranger's successor and lose its own continuation.
+    // WHY: minting on a turn another wait holds would leave that wait's answer
+    // finding a stranger's successor and losing its own continuation.
     let held_by_another_wait = match predecessor_turn_id.as_deref() {
         Some(predecessor) if answer_owns_delivery && background => {
             turn_held_by_another_wait_conn(conn, predecessor).await?
@@ -3104,8 +2771,6 @@ async fn record_prompt_response_conn(
             )
             .await?
             {
-                // A sibling blocking question's successor is that answer's to
-                // start, and its inline waiter may be about to.
                 HostWaitSuccessor::Successor {
                     turn_id,
                     inserted: false,
@@ -3117,9 +2782,6 @@ async fn record_prompt_response_conn(
         _ => None,
     };
 
-    // When nothing resumes and no waiter takes the answer, the asker hears it from
-    // a queued row, committed here beside the answer so that anyone reading the
-    // answer can also see the delivery.
     use crate::messages::queued::Delivery;
     let boundary_delivery = match (&successor, job_id.as_deref()) {
         (None, Some(_)) if held_by_another_wait => Some(Delivery::Passive),

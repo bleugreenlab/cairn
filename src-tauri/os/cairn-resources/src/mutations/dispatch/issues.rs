@@ -1,5 +1,3 @@
-//! Issue and comment resource mutation dispatch, relocated from dispatch.rs.
-
 use super::super::{
     build_failure, payload_non_empty_str, payload_str, payload_trimmed_non_empty_str, payload_value,
 };
@@ -15,8 +13,6 @@ use cairn_core::issues::filing_receipt;
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 use cairn_uri::CairnResource;
 
-/// The `success` key (or a spelling with only its meaning) of an issue
-/// create or patch, parsed; `None` when the payload names none.
 fn parse_success(
     index: usize,
     item: &ChangeItem,
@@ -86,9 +82,6 @@ pub(super) async fn dispatch(
                     ));
                 }
             }
-            // The same shape gate the patch path takes, so "what may parent an
-            // issue" reads identically whether the issue is being created under
-            // a parent or adopted by one later.
             let parent = if let Some(parent) = payload.get("parent") {
                 let Some(parent) = parent
                     .as_str()
@@ -142,7 +135,6 @@ pub(super) async fn dispatch(
                     orch, request,
                 )
                 .await;
-                // The `adopt` request is filed for the run filing the issue.
                 if let Some(contribution) = spec.contribution.as_mut() {
                     contribution.filer = request.clone();
                 }
@@ -167,8 +159,6 @@ pub(super) async fn dispatch(
                         )
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
-                        // A preview may read the PR on GitHub, and writes
-                        // nothing: no row, no execution, no request.
                         let adopts = match &spec.contribution {
                             Some(contribution) => {
                                 let checked = cairn_core::upstream_contributions::filing::check(
@@ -192,7 +182,6 @@ pub(super) async fn dispatch(
                             }
                             None => String::new(),
                         };
-                        // A preview reads the store, and writes nothing.
                         let ports = match &spec.cut {
                             Some(named) => {
                                 let resolved = cairn_core::upstream_contributions::cut::resolve(
@@ -212,8 +201,6 @@ pub(super) async fn dispatch(
                                 )
                                 .await
                                 .map_err(|error| build_failure(index, item, error))?;
-                                // The launch the create would make, overrides
-                                // and branch target applied.
                                 cairn_core::internal::execution::filing::check_create_launch(
                                     orch,
                                     &resolved.project_id,
@@ -287,11 +274,6 @@ pub(super) async fn dispatch(
                     labels,
                     execution,
                     parent,
-                    // The calling run identifies the node filing this child, so
-                    // a child issue records the node that spawned it
-                    // (`docs/wakes.md`, "Child attention follows the spawning
-                    // node"). Without this the child has no owner to route its
-                    // questions, reviews, and messages back to.
                     request.run_id.clone(),
                     authorship,
                     buckets,
@@ -345,8 +327,6 @@ pub(super) async fn dispatch(
                 }
                 summary
             };
-            // Checked before the create, so what is left to fail here is the
-            // database; the issue stands either way and the reply says so.
             let summary = match success.filter(|success| !success.value.is_empty()) {
                 None => summary,
                 Some(success) => {
@@ -398,8 +378,6 @@ pub(super) async fn dispatch(
             if dry_run {
                 format!("Would edit comment {comment_seq} on issue {project}/{number}")
             } else {
-                // Route to the owning project's database (CAIRN-2132); a local
-                // project resolves to the private DB, a shared one to its replica.
                 let db = orch.db.for_project(project).await;
                 let comment_id =
                     resolve_issue_comment_id(&db, index, item, project, *number, *comment_seq)
@@ -493,9 +471,6 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
             }
-            // `status` is the resolution the UI's IssueMenu sets. Only the two
-            // settable resolutions are accepted here: `backlog` is a derived
-            // state, not a value a user sets, so it is rejected like any other.
             let status = match payload.get("status") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(value) => {
@@ -515,8 +490,6 @@ pub(super) async fn dispatch(
                 }
             };
             let duplicate_of = parse_duplicate_of(index, item, payload, project, &mut adjustments)?;
-            // `duplicate_of` closes the issue: sent alone it can mean nothing
-            // else, and beside any other resolution it contradicts itself.
             let status = match (status, duplicate_of) {
                 (None, Some(_)) => {
                     adjustments.push(cairn_common::adjustment::Adjustment::new(
@@ -538,11 +511,6 @@ pub(super) async fn dispatch(
                 }
                 (status, _) => status,
             };
-            // Re-parenting: absent leaves the parent untouched, null/empty
-            // orphans the issue, a string adopts it under that canonical issue
-            // or thread URI. Only the URI's shape is decided here; which edge it
-            // names, plus existence, same-project, and cycle checks, happen in
-            // the txn through the same resolver the create path uses.
             let parent = match payload.get("parent") {
                 None => None,
                 Some(serde_json::Value::Null) => Some(None),
@@ -563,9 +531,6 @@ pub(super) async fn dispatch(
                     }
                 }
             };
-            // `done` on an issue whose report still waits on its gate confirms
-            // that report first, as the caller, so the resolution records it;
-            // a caller who may not confirm is refused with who may.
             let confirmed_report = match status.as_deref() {
                 Some("done") => confirm_report_for_done(orch, request, project, *number, dry_run)
                     .await
@@ -638,8 +603,6 @@ pub(super) async fn dispatch(
                 }
                 adjustment::with_summary(summary, &adjustments)
             } else {
-                // Criteria first: a patch that also resolves the issue freezes
-                // what it just filed, never the other way round.
                 let criteria = match success {
                     Some(success) => {
                         let lines = cairn_core::issues::criteria::apply(
@@ -673,10 +636,6 @@ pub(super) async fn dispatch(
                     ),
                     None => None,
                 };
-                // Inserted description text is normalized as a whole description
-                // is, so the stored result matches what a full resend would store.
-                // An edit naming no field is normalized too: it lands in the
-                // description unless only the title contains old_string.
                 if let Some(edit) = text_edit
                     .as_mut()
                     .filter(|edit| edit.field != Some(issues::IssueTextField::Title))
@@ -788,8 +747,6 @@ pub(super) async fn dispatch(
                     }
                     reply.push_str(&lines);
                 }
-                // `confirm` is a retired key the dispatcher still accepts; the
-                // reply says it was ignored rather than drop it without a word.
                 if payload.get("confirm").is_some() {
                     reply.push_str(
                         "\n`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.",
@@ -803,9 +760,6 @@ pub(super) async fn dispatch(
             }
         }
         (CairnResource::Issue { project, number }, ChangeMode::Delete) => {
-            // Resolve against the owning DB (CAIRN-2181): a team project's issue
-            // row lives in its team replica, so the lookup must route there or a
-            // team-project delete would falsely report "not found".
             let owning_db = orch.db.for_project(project).await;
             let issue_id = cairn_core::issues::relations::issue_id_for_project_number(
                 &owning_db, project, *number,
@@ -847,9 +801,6 @@ pub(super) async fn dispatch(
 const COMMENTS_APPEND: &str =
     "a new comment is an append to the issue itself; /comments holds the stored ones";
 
-/// An append to an issue's `/comments` asks for a new comment, which is an
-/// append to the issue: the issue it means and the `Adjusted:` line saying so,
-/// or `None` for any other write.
 type BucketAttachment = (String, Option<cairn_common::bucket_place::BucketMode>);
 
 fn parse_bucket_attachments(
@@ -926,11 +877,6 @@ async fn endorsement_issue(
         .ok_or_else(|| format!("Issue {project}/{number} not found"))
 }
 
-/// The issue number of `project` a patch's `duplicate_of` names (or its
-/// aliases `duplicateOf` and `duplicate`): an issue address, `PROJECT/N`, or a
-/// bare `N` or `#N` read as an issue of this project. An alias or a bare
-/// number is taken as meant and the reply says so; an issue of another
-/// project is refused, since a duplicate names one of its own.
 fn parse_duplicate_of(
     index: usize,
     item: &ChangeItem,
@@ -1060,14 +1006,6 @@ fn parse_string_array_field(
     Ok(Some(parsed))
 }
 
-/// Parse an issue patch's in-place text edit: `{old_string, new_string,
-/// replace_all?, field?}`, where `field` is `description` or `title`. With no
-/// `field`, the description takes the edit when it contains old_string, and
-/// otherwise the title when only it does. It cannot share an item with a whole
-/// value for the field it edits, since the two would disagree about what that
-/// field ends up holding; other keys (`labels`, `status`, the other field)
-/// combine freely, and a whole title leaves the description as the only field
-/// a field-less edit can mean.
 fn parse_issue_text_edit(
     index: usize,
     item: &ChangeItem,
@@ -1128,9 +1066,6 @@ fn parse_issue_text_edit(
     }))
 }
 
-/// Resolve a per-issue comment `seq` to its stable comment id, mapping a missing
-/// issue or comment to a clean not-found failure. The member URI embeds the
-/// issue number, so a seq that belongs to a different issue is rejected too.
 async fn resolve_issue_comment_id(
     db: &cairn_core_base::storage::LocalDb,
     index: usize,
@@ -1155,14 +1090,6 @@ async fn resolve_issue_comment_id(
         })
 }
 
-/// Parse the optional `execution` key on an issue-create payload into a
-/// create+start spec. Absent or null -> None (create only). `true` is an
-/// empty spec: start, with Cairn choosing the recipe. Otherwise it must be an
-/// object whose `recipe`, if set, is a string.
-/// Confirm the report waiting on `project/number`'s gate, as the run this
-/// request authenticated as, ahead of resolving the issue done. `None` when no
-/// report waits. A resource write never carries operator authority, so outside
-/// a run the confirmation is refused and names who may confirm.
 async fn confirm_report_for_done(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1190,9 +1117,6 @@ async fn confirm_report_for_done(
     .map_err(|error| error.to_string())
 }
 
-/// The keys an issue filing's `execution` object takes, as the contract
-/// declares them. The unknown-key gate, the shape refusal and the affordance
-/// all read this one list.
 fn execution_keys() -> Vec<&'static cairn_common::contract::KeySpec> {
     cairn_core::internal::resource_support::payload_keys::candidate_specs(
         cairn_uri::ResourceKind::ProjectIssues,
@@ -1206,9 +1130,6 @@ fn execution_keys() -> Vec<&'static cairn_common::contract::KeySpec> {
     .collect()
 }
 
-/// The keys inside an issue filing's `execution` the contract does not declare,
-/// refused: one dropped silently would start the work without the gate, branch
-/// or overrides the caller meant. `place` is left to its own refusal.
 fn unknown_execution_keys_refusal(
     execution: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<String> {
@@ -1331,7 +1252,6 @@ fn parse_create_execution_spec(
                             format!("payload.execution.contribution {error}"),
                         )
                     })?,
-                    // The dispatch names the filing run once the spec is parsed.
                     filer: Default::default(),
                 },
             ),
@@ -1349,8 +1269,6 @@ fn parse_create_execution_spec(
         overrides_filed: obj.get("overrides").cloned(),
         overrides: super::executions::parse_launch_overrides(index, item, Some(value)).map_err(
             |mut failure| {
-                // The key is `execution.overrides` here, not the top-level
-                // `overrides` the collection append takes.
                 failure.error = failure
                     .error
                     .replace("payload.overrides", "payload.execution.overrides");
@@ -1401,9 +1319,6 @@ mod tests {
         .build()
     }
 
-    /// The shape refusal names exactly the declared `execution` keys, the
-    /// parser reads every one of them (a wrong-typed value is refused naming
-    /// it), and a key outside them is refused before anything is parsed.
     #[test]
     fn create_execution_reads_exactly_the_declared_keys() {
         let parse = |execution: serde_json::Value| {
@@ -1426,7 +1341,6 @@ mod tests {
         );
         for spec in &declared {
             let mut execution = serde_json::Map::new();
-            // `contribution` reads a bare PR number, so 7 is a value it takes.
             let wrong = match spec.key {
                 "contribution" => serde_json::json!(true),
                 _ => serde_json::json!(7),

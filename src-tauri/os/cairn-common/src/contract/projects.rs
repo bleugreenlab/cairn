@@ -1,8 +1,3 @@
-//! Project & workspace resource contracts.
-//!
-//! Verbatim `ResourceContract` table entries, assembled into
-//! `RESOURCE_CONTRACTS` by the module facade in table order.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
@@ -18,7 +13,6 @@ pub(crate) const PROJECT_IMAGE_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[STORED_OBJECT_REMOVAL],
 };
 
-/// Removing a stored object, by either spelling of its address.
 const STORED_OBJECT_REMOVAL: MutationSpec = MutationSpec {
     mode: ChangeMode::Delete,
     required: &[REMOVAL_REASON],

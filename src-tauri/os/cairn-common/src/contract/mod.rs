@@ -1,18 +1,3 @@
-//! Single-source resource contract table.
-//!
-//! Every Cairn resource is described once here: its URI template, read-side
-//! description and query projections, and its supported `write` mutations
-//! (mode + required/optional payload keys + a copy-paste example). Every other
-//! surface — the MCP `write` dispatcher's gate, the affordance blocks rendered
-//! on read, and the advertised resource templates — is a projection of this
-//! table.
-//!
-//! Adding a mutable resource is two edits: a table entry here and a dispatch
-//! arm in `cairn-resources`. The `contract_mutations_all_have_dispatch_arms` parity
-//! test in `cairn-resources` (`mutations/dispatch.rs`) pins the two
-//! together so neither can drift without failing CI — it must live there, not
-//! here, because `cairn-common` cannot see `CairnResource` or the dispatcher.
-
 mod buckets;
 mod events;
 mod globals;
@@ -49,24 +34,16 @@ pub use types::*;
 
 use cairn_uri::ResourceKind;
 
-/// Look up the contract for a kind.
 pub fn contract_for(kind: ResourceKind) -> Option<&'static ResourceContract> {
     RESOURCE_CONTRACTS
         .iter()
         .find(|contract| contract.kind == kind)
 }
 
-/// Look up the mutation spec for a `(kind, mode)` pair. `None` means the
-/// dispatcher must reject the mutation.
 pub fn mutation_spec(kind: ResourceKind, mode: ChangeMode) -> Option<&'static MutationSpec> {
     contract_for(kind).and_then(|contract| contract.mutation(mode))
 }
 
-/// Every resource that is also a `run` target, with the named arguments it
-/// takes. Rendered into the kind's affordance actions and into `cairn://help`.
-/// `cairn-core`'s `every_run_target_resolves_to_its_own_spec` pins each entry
-/// to a run-dispatch arm, as `contract_mutations_all_have_dispatch_arms` pins
-/// mutations.
 pub const RUN_TARGETS: &[RunTargetSpec] = &[
     models::MODELS_DECIDE_RUN_TARGET,
     models::MODELS_EMBED_RUN_TARGET,
@@ -75,16 +52,10 @@ pub const RUN_TARGETS: &[RunTargetSpec] = &[
     models::MODELS_SPEAK_RUN_TARGET,
 ];
 
-/// The run target `kind` is, if it is one.
 pub fn run_target_for(kind: ResourceKind) -> Option<&'static RunTargetSpec> {
     RUN_TARGETS.iter().find(|target| target.kind == kind)
 }
 
-/// Whether a write of `mode` to `kind` can wait for the operator: some
-/// mutation of that mode declares [`Authority::OperatorApproval`]. A mode is
-/// gated when any payload of it can ask; its `when` names which.
-/// `item_authorities` asserts (in debug builds) that every request it raises
-/// targets a gated mode.
 pub fn is_operator_gated(kind: ResourceKind, mode: ChangeMode) -> bool {
     contract_for(kind).is_some_and(|contract| {
         contract.mutations.iter().any(|spec| {
@@ -92,10 +63,6 @@ pub fn is_operator_gated(kind: ResourceKind, mode: ChangeMode) -> bool {
         })
     })
 }
-
-// ============================================================================
-// The table
-// ============================================================================
 
 pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     globals::DB_CONTRACT,
@@ -364,8 +331,6 @@ mod tests {
     use super::specs::SUBAGENT_TYPE;
     use super::*;
 
-    /// A run target's example is what an agent copies: it must address the
-    /// target's own URI, as a `run` call, naming every required argument.
     #[test]
     fn every_run_target_example_is_a_run_of_its_own_uri_naming_its_required_keys() {
         for target in RUN_TARGETS {
@@ -423,9 +388,6 @@ mod tests {
         }
     }
 
-    /// An authority clause lives in the field, never in the label, so the
-    /// short form's label is the act alone; and a gated action's `when`
-    /// continues its label as a clause.
     #[test]
     fn authority_clauses_live_in_the_field() {
         for contract in RESOURCE_CONTRACTS {
@@ -462,10 +424,6 @@ mod tests {
         assert_eq!(RESOURCE_CONTRACTS.len(), ResourceKind::ALL.len());
     }
 
-    /// Every required key a mutation advertises must appear (by canonical name or
-    /// an alias) in its copy-paste `example`, so copying the example verbatim
-    /// produces a write that clears the required-key gate. Guards against the
-    /// affordance example drifting from the schema it documents (CAIRN #170).
     #[test]
     fn every_mutation_example_names_its_required_keys() {
         for contract in RESOURCE_CONTRACTS {
@@ -483,10 +441,7 @@ mod tests {
         }
     }
 
-    /// The first change demonstrates this mutation; later changes can target
-    /// other resources (the branch example also patches a file). Validate that
-    /// primary payload against this contract, not unrelated changes' schemas.
-    fn example_payload_keys(example: &str) -> Vec<String> {
+    fn first_payload_keys(example: &str) -> Vec<String> {
         let Some((_, payload)) = example.split_once("payload:{") else {
             return Vec::new();
         };
@@ -539,23 +494,14 @@ mod tests {
 
     #[test]
     fn example_keys_belong_to_the_primary_mutation() {
-        // Unknown keys on the primary payload still reach the contract guard;
-        // nested values, escaped quotes and a sibling file change do not.
         assert_eq!(
-            example_payload_keys(
+            first_payload_keys(
                 r#"write({changes:[{payload:{title:"雪 \" }",pr:{body:"..."},unknown:true}},{payload:{old_string:"old",new_string:"new"}}]})"#
             ),
             ["title", "pr", "unknown"]
         );
     }
 
-    /// Every key a mutation ADVERTISES in its copy-paste example must be a key
-    /// that mutation ACCEPTS. The example is what an agent copies and the
-    /// declared keys are what the write gate enforces, so a key in one and not
-    /// the other is an affordance that teaches a payload the gate then rejects.
-    ///
-    /// Artifact examples describe the generic fallback; other schema-resolved
-    /// resources have no static payload shape to validate here.
     #[test]
     fn every_example_key_is_a_declared_key() {
         for contract in RESOURCE_CONTRACTS {
@@ -569,7 +515,7 @@ mod tests {
             }
             for spec in contract.mutations {
                 for example in spec.example.split(" | ") {
-                    for key in example_payload_keys(example) {
+                    for key in first_payload_keys(example) {
                         assert!(
                             spec.accepts_key(&key),
                             "{:?} {} example advertises `{key}`, which the mutation does not accept: {}",

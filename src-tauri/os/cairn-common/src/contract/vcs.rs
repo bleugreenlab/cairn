@@ -1,10 +1,3 @@
-//! Store-served source-control contracts: `cairn://p/{project}/vcs/{op}`.
-//!
-//! Every operation answers from the project's jj store and Git object
-//! database with no checkout, no subprocess, and no store lock. Revision keys
-//! accept what `?branch=` accepts: a branch name, a commit or change id, a node
-//! URI, or `main` for the project's default branch.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;

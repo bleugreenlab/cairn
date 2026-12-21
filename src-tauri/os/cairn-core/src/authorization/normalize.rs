@@ -1,17 +1,3 @@
-//! Turning a resolved mutation target into a canonical [`AuthorityScope`].
-//!
-//! Normalization always runs on the target the mutation actually resolved to —
-//! the settings key being written, the registry key of the MCP server being
-//! edited — never on display text, a summary, or anything an agent authored.
-//! That is what makes the scope name mean the same thing to the prompt, to the
-//! grant, and to the re-check immediately before persistence.
-//!
-//! Each request that can raise a card also names its act ([`ActDigest`]), the
-//! resolved content a `Once` grant binds to. The digest is taken over the
-//! inputs both check points derive the request from, the change item and the
-//! target it resolved to, and never over live state that could move between
-//! them, so the gate and the pre-persist re-check name the same act.
-
 use cairn_common::authorization::{
     ActDigest, AuthorityAction, AuthorityMutation, AuthorityPlace, AuthorityRequest,
     AuthorityScope, McpConfigFingerprint, ToolKind,
@@ -20,19 +6,11 @@ use serde_json::Value;
 
 use crate::callback::types::ChangeItem;
 
-/// The one local workspace. Multi-workspace resolution, when it exists, belongs
-/// here rather than at each call site.
 pub use cairn_core_base::labels::crud::DEFAULT_WORKSPACE_ID as WORKSPACE_ID;
 
-/// A target that cannot be named as a place at all.
-///
-/// This is distinct from "not allowed": there is no scope to approve, so no
-/// grant could ever apply. The caller turns it into
-/// [`cairn_common::authorization::AuthorityPolicy::Forbidden`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnnameableTarget(pub String);
 
-/// Canonicalize a settings section key.
 fn canonical_section(section: &str) -> Result<String, UnnameableTarget> {
     let trimmed = section.trim();
     if trimmed.is_empty() {
@@ -43,11 +21,8 @@ fn canonical_section(section: &str) -> Result<String, UnnameableTarget> {
     Ok(trimmed.to_string())
 }
 
-/// Canonicalize an MCP server name to its registry key.
-///
-/// The registry is keyed by this exact string, so the canonical form is the
-/// trimmed name and nothing more: lowercasing or slugifying it here would name
-/// a place that does not correspond to any real entry.
+// WHY: the registry is keyed by the exact trimmed name; lowercasing or slugifying
+// would name a place that matches no real entry.
 fn canonical_server(server: &str) -> Result<String, UnnameableTarget> {
     let trimmed = server.trim();
     if trimmed.is_empty() {
@@ -58,7 +33,6 @@ fn canonical_server(server: &str) -> Result<String, UnnameableTarget> {
     Ok(trimmed.to_string())
 }
 
-/// `cairn://settings` patch on one section → `WorkspaceSettings(…) + Write`.
 pub fn workspace_settings_write(
     workspace_id: &str,
     section: &str,
@@ -72,7 +46,6 @@ pub fn workspace_settings_write(
         AuthorityAction::Write,
     );
     let summary = format!("change workspace settings section '{section}'");
-    // A settings patch always edits an existing document section in place.
     Ok(AuthorityRequest::new(
         scope,
         AuthorityMutation::Update,
@@ -80,15 +53,6 @@ pub fn workspace_settings_write(
     ))
 }
 
-/// One section of a `cairn://settings` patch, naming the act: the value the
-/// patch writes to that section. Each section is its own request, so a Once
-/// approval of one section's value covers neither another value for it nor
-/// another section.
-///
-/// The value is the section's payload as written, an edit list for the
-/// list-shaped sections, rather than the section as it would stand afterwards:
-/// the resultant state reads the live store, which can move between the gate
-/// and the re-check, while the payload is the same at both.
 pub fn workspace_settings_section_write(
     workspace_id: &str,
     section: &str,
@@ -103,9 +67,6 @@ pub fn workspace_settings_section_write(
     Ok(request.with_act(act))
 }
 
-/// The act a change item performs, for a carrier whose authority is the item
-/// as a whole: its target, its mode, and its payload. `kind` separates the
-/// carriers that use it.
 pub fn change_item_act(kind: &str, item: &ChangeItem) -> ActDigest {
     ActDigest::of(kind, |encoder| {
         encoder.field("target", item.target.trim());
@@ -117,13 +78,6 @@ pub fn change_item_act(kind: &str, item: &ChangeItem) -> ActDigest {
     })
 }
 
-/// Removing a stored object → `Resource(its attachments/{n} address) + Write`,
-/// a `Delete`.
-///
-/// `images/{n}` and `attachments/{n}` spell one record, so the place is always
-/// the general spelling and a grant for either covers both. The act binds the
-/// reason and whether shared references go too, so a once approval covers
-/// exactly the removal the operator read and no other.
 pub fn stored_content_removal(
     attachment_uri: &str,
     reason: &str,
@@ -157,16 +111,6 @@ pub fn stored_content_removal(
     }))
 }
 
-/// Writing Cairn's inference records (`cairn://inference` replace, or a patch
-/// that upserts or removes) → the same `WorkspaceSettings(inference) + Write`
-/// place a `cairn://settings` `inference` patch reaches.
-///
-/// Both say what this workspace's inference machines run, and a profile's
-/// start and stop commands are shell its head machine runs as its account.
-/// Authority is keyed to the place reached rather than the carrier, so a grant
-/// for either door covers the other.
-///
-/// The act is the change item that writes the records.
 pub fn inference_records_write(workspace_id: &str, item: &ChangeItem) -> AuthorityRequest {
     let scope = AuthorityScope::new(
         AuthorityPlace::WorkspaceSettings {
@@ -184,18 +128,6 @@ pub fn inference_records_write(workspace_id: &str, item: &ChangeItem) -> Authori
     .with_act(change_item_act("inference.records", item))
 }
 
-/// Workspace `cairn://mcp` create/patch/delete → `Tool(…, McpServer, …) + Write`.
-///
-/// Enabling or disabling a server is a reconfiguration of an existing entry, so
-/// it normalizes to `Update` like any other patch: the operator approving
-/// "reconfigure linear" is approving exactly that.
-///
-/// `fingerprint` is the identity of the configuration that would result, and it
-/// is required rather than optional. The scope names the registry entry, which
-/// is the same place whatever is configured there; without the fingerprint an
-/// approval would cover any future command registered under that name. Callers
-/// compute it from the validated resultant config — not from the request
-/// payload — so the gate and the pre-persist re-check name the same thing.
 pub fn workspace_mcp_write(
     workspace_id: &str,
     server: &str,
@@ -216,9 +148,6 @@ pub fn workspace_mcp_write(
         AuthorityMutation::Update => format!("reconfigure workspace MCP server '{server}'"),
         AuthorityMutation::Delete => format!("remove workspace MCP server '{server}'"),
     };
-    // The resultant configuration already names the act, mutation and server
-    // included; the act digest carries it so a Once grant binds the same way
-    // every other kind's does.
     let act = ActDigest::of("mcp.write", |encoder| {
         encoder.field("workspace", workspace_id);
         encoder.field("server", &server);
@@ -235,15 +164,6 @@ pub fn workspace_mcp_write(
         .with_act(act))
 }
 
-/// Starting a subscription sign-in through `cairn://models/accounts` → the same
-/// `WorkspaceSettings(accounts) + Write` place a `cairn://settings` `accounts`
-/// patch reaches.
-///
-/// A sign-in writes the credential store that section writes, and authority is
-/// keyed to the place reached rather than the carrier, so one store has one
-/// scope: a grant for either door covers the other, subject to its mutation
-/// constraint. A new account is a `Create`; re-authenticating one is an
-/// `Update`.
 pub fn provider_sign_in(
     workspace_id: &str,
     provider: cairn_models::accounts::RoutedProvider,
@@ -291,14 +211,6 @@ fn provider_name(provider: cairn_models::accounts::RoutedProvider) -> &'static s
     }
 }
 
-/// Spending one of a subscription account's usage-reset credits through
-/// `cairn://models/accounts` → `ExternalAccount(provider, account) + Write`.
-///
-/// The place is the account at its provider, not the `accounts` settings
-/// section: a reset writes nothing in Cairn's credential store, and keying it
-/// there would let a grant to sign an account in also spend its resets. Each
-/// account is its own place, so approving a reset on one never covers another.
-/// `account_id` is the workspace account id the write resolved to.
 pub fn usage_reset_spend(
     provider: cairn_models::accounts::RoutedProvider,
     account_id: &str,
@@ -324,9 +236,6 @@ pub fn usage_reset_spend(
     }))
 }
 
-/// The authority a branch's catch-up mode write crosses. The act digest binds
-/// exactly what is set (mode, declared review paths, review mark as written),
-/// so approving one setting never covers another.
 pub fn branch_catch_up_request(
     project_id: &str,
     bookmark: &str,
@@ -366,7 +275,6 @@ pub fn branch_catch_up_request(
     }))
 }
 
-/// `a`, `a and b`, `a, b and c`.
 pub fn join_and(items: &[String]) -> String {
     match items {
         [] => String::new(),
@@ -379,8 +287,6 @@ pub fn join_and(items: &[String]) -> String {
 mod tests {
     use super::*;
 
-    /// A stand-in configuration identity for the normalization tests, which are
-    /// about naming a place rather than about what a digest covers.
     fn fingerprint(digest: &str) -> McpConfigFingerprint {
         McpConfigFingerprint {
             algorithm: "sha256".to_string(),
@@ -400,9 +306,6 @@ mod tests {
     fn normalization_is_deterministic_for_the_same_target() {
         let a = mcp("linear", AuthorityMutation::Update).unwrap();
         let b = mcp("  linear  ", AuthorityMutation::Delete).unwrap();
-        // Same place and action regardless of surrounding whitespace or which
-        // mutation is being performed — the mutation narrows a grant, it does
-        // not change what is being written to.
         assert_eq!(a.scope, b.scope);
         assert_eq!(
             a.scope.shorthand(),
@@ -427,7 +330,6 @@ mod tests {
         assert!(workspace_settings_write("default", "").is_err());
     }
 
-    /// Two doors onto one credential store name one place.
     #[test]
     fn a_sign_in_reaches_the_settings_accounts_place() {
         use cairn_models::accounts::RoutedProvider;
@@ -445,8 +347,6 @@ mod tests {
         assert!(again.summary.contains("acc_1"), "{}", again.summary);
     }
 
-    /// Every request that can raise a card names its act, and two different
-    /// acts at one place never share one.
     #[test]
     fn every_carded_request_names_its_act() {
         use cairn_models::accounts::RoutedProvider;
@@ -493,8 +393,6 @@ mod tests {
         assert_ne!(first, second);
     }
 
-    /// A reset is spent at its account, never at the credential store a
-    /// sign-in writes, and one account's place is not another's.
     #[test]
     fn a_usage_reset_reaches_its_own_account_and_says_it_is_final() {
         use cairn_models::accounts::RoutedProvider;
@@ -508,8 +406,6 @@ mod tests {
     }
 }
 
-/// Normalize a command for matching: read through a whole-line shell launcher
-/// ([`cairn_common::shell_words::command_for_classification`]), then collapse whitespace.
 pub fn normalize_command(cmd: &str) -> String {
     cairn_common::shell_words::command_for_classification(cmd)
         .split_whitespace()

@@ -1,11 +1,8 @@
-//! Authority to answer is separate from the authority an allow would delegate.
 use super::*;
 use cairn_common::authorization::{
     AuthorityAction, AuthorityAudience, AuthorityPlace, AuthorityPrincipal, AuthorityScope,
 };
 
-/// Called before the first-answer claim and again when executing a recovered
-/// winner. Persisted edges, not URI prefixes or payload claims, confer ancestry.
 pub(super) async fn authorize(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -91,8 +88,7 @@ async fn permission_uri(db: &LocalDb, request_id: &str) -> Result<String, String
                     }
                 }
             }
-            // Old unowned prompts have no node address. The journal still names
-            // their stored row in request_uri and the refusal summary.
+            // WHY: prompts raised before ownership was recorded have no node address.
             Ok("cairn://db".to_string())
         })
     })
@@ -107,8 +103,6 @@ async fn check_agent(
     answer: &PermissionAnswer,
     check_effect: bool,
 ) -> Result<(), String> {
-    // A recovered resource winner carries the principal written by the
-    // authenticated resource door. A channel's sender text is never such proof.
     let recovered;
     let principal = if let Some((principal, _)) = answer.decision_attribution() {
         principal
@@ -153,11 +147,6 @@ async fn check_agent(
     Ok(())
 }
 
-/// Whether `answering_job` is in the strict ancestor lineage of the job that
-/// raised `request_id`. Job edges are persisted parentage; an issue's parent
-/// edges (`parent_issue_id`, `parent_thread_id`) count as they stand now,
-/// however they were made. The issue's filing job is an ancestor only while it
-/// sits on the issue's current parent issue.
 pub(crate) async fn is_ancestor(
     db: &LocalDb,
     request_id: &str,
@@ -224,11 +213,8 @@ pub(crate) async fn is_ancestor(
     .map_err(|error| error.to_string())
 }
 
-/// Whether an ancestor's allow stays within its own effective grants. Only a
-/// fence crossing is delegable. A tool prompt is the operator's to answer: every
-/// agent holds exactly the three Cairn verbs, and no backend raises a tool
-/// prompt for them (Claude allow-lists them, Codex auto-accepts their
-/// elicitations), so any tool a prompt names is outside every ancestor's grants.
+// WHY: a tool prompt is the operator's alone: no backend raises one for the three
+// Cairn verbs (Claude allow-lists them, Codex auto-accepts their elicitations).
 async fn owns_effect(
     orch: &Orchestrator,
     record: &PermissionRequestRecord,
@@ -246,7 +232,6 @@ async fn owns_effect(
     match crate::authorization::fence::fence_policy_for_run(orch, run_id).await? {
         Fence::Allow => Ok(true),
         Fence::Deny => Ok(false),
-        // The answering run's own session's grant, not any session's.
         Fence::Ask => Ok(match detail.session_key() {
             Some(key) => super::containment_grants::session_for_run(orch, run_id)
                 .await

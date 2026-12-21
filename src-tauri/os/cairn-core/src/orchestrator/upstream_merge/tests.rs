@@ -31,8 +31,8 @@ async fn upstream_sync_futures_stay_small() {
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::SearchIndex;
 
-    // This bounds future state, not total stack use. Each debug poll frame
-    // pays about twice the sum of the child futures it awaits inline.
+    // WHY: measured; these bound future state, not total stack use, and each debug
+    // poll frame pays about twice the sum of the child futures it awaits inline.
     const SYNC_STATE: usize = 8 * 1024;
     const ISSUE_CREATION_STATE: usize = 12 * 1024;
     fn check(name: &str, limit: usize, future: impl std::future::Future) {

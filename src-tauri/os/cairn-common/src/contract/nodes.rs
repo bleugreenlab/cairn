@@ -1,8 +1,3 @@
-//! Node resource contracts.
-//!
-//! Verbatim `ResourceContract` table entries, assembled into
-//! `RESOURCE_CONTRACTS` by the module facade in table order.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
@@ -208,9 +203,6 @@ pub(crate) const NODE_CHAT_EVENT_CONTRACT: ResourceContract = ResourceContract {
     mutations: NO_MUTATIONS,
 };
 
-/// Label of the node-artifact `patch` mutation. Affordance renderers and
-/// tests in other crates match this text exactly, so they reference the
-/// constant rather than repeating the literal.
 pub const ARTIFACT_PATCH_LABEL: &str = "edit, confirm, or defer this artifact";
 
 pub(crate) const NODE_ARTIFACT_CONTRACT: ResourceContract =

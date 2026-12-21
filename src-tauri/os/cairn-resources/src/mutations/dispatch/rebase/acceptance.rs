@@ -1,15 +1,9 @@
-//! Accept native rebuild publication without erasing newer replay obligations.
-//!
-//! A descendant held behind this branch's conflict session has nothing
-//! recorded here to retire: the hold is read from the session itself
-//! (`preparation::held_by_parent_conflict`), so superseding the session is
-//! what releases every descendant.
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 use std::path::Path;
 
-// Include the session and request coordinates, not merely a
-// second-resolution timestamp: a fresh conflict may replace a row in one second.
+// WHY: a fresh conflict may replace a row within one second, so the generation
+// carries the session and request coordinates, not only the timestamp.
 const GENERATION: &str = "json_array(i.updated_at, i.diagnostic_version,
     i.conflict_condition, i.base_commit, i.ours_commit, i.theirs_commit,
     i.conflicted_tip, i.incoming_pr_number, i.incoming_issue, i.incoming_base_branch,
@@ -84,8 +78,8 @@ struct Owner {
     parent_branch: Option<String>,
 }
 
-/// Capture while holding the store writer, before the native call. No database
-/// transaction spans native work or Git export.
+// WHY: captured under the store writer before the native call; no database
+// transaction may span native work or Git export.
 pub(super) struct Snapshot {
     items: Vec<Item>,
     owners: Vec<Owner>,
@@ -200,9 +194,6 @@ impl Snapshot {
             rebuilt_tip,
             "accept rebuilt branch metadata",
         )?;
-        // Original obligations are superseded by the attested rebuild, even
-        // after their old destination was rewritten away. Newer obligations
-        // bound to the rebuilt head cannot inherit that original-tip authority.
         let original = |tip: Option<&str>| {
             tip.is_some_and(|tip| {
                 cairn_core_base::jj::revset_descends_from(jj, store, previous_tip, tip)
@@ -261,8 +252,6 @@ impl Snapshot {
                 }
                 for retirement in &covered {
                     let item = &retirement.item;
-                    // Supersession withdraws only captured old authority, never a
-                    // descendant's receipt or a request installed after capture.
                     conn.execute(
                         "UPDATE jj_reconcile_items SET
                            resolution_state=CASE WHEN ?4 THEN ?7 ELSE resolution_state END,
@@ -295,10 +284,8 @@ impl Snapshot {
                         return Err(DbError::Row("rebuild owner generation changed; retry the same request".into()));
                     }
                 }
-                // The accepted native head is the branch's published head even
-                // if the Git export below fails, so every open PR on the branch
-                // is projected with it in the acceptance transaction, scoped as
-                // `merge_requests::queries::synchronize_accepted_branch_head`.
+                // WHY: the accepted head is published even if the Git export fails, so open
+                // PRs take it here, scoped as `merge_requests::queries::synchronize_accepted_branch_head`.
                 conn.execute(
                     "UPDATE merge_requests SET head_sha=?1
                      WHERE project_id=?2 AND source_branch=?3 AND status='open'",

@@ -1,4 +1,3 @@
-//! Install-local operator intent; acceptance is deliberately not a resource mutation.
 use super::specs::{NO_CROSS_ACTIONS, NO_RELATED};
 use super::types::*;
 use cairn_uri::ResourceKind;
@@ -82,8 +81,6 @@ mod tests {
     use super::*;
     use crate::requests::RequestKind;
 
-    /// The kind list is typed by hand, so every kind the filing record parses
-    /// must appear in both places the affordance names kinds.
     #[test]
     fn the_affordance_names_every_kind_and_the_run_request_shape() {
         let projected = REQUESTS_CONTRACT
@@ -102,8 +99,6 @@ mod tests {
         assert!(append.optional.iter().any(|key| key.key == "waiting"));
         assert!(append.example.contains("kind:\"fenced_command\",command:"));
         assert!(append.optional.iter().any(|key| key.key == "slot"));
-        // An `update` names its act and nothing else: no key names a ref,
-        // head or PR, so the payload cannot choose what is pushed.
         let act = append.optional.iter().find(|key| key.key == "act").unwrap();
         assert!(format!("{act:?}").contains("update"), "{act:?}");
         for key in ["ref", "head", "headRef", "newHead", "pr", "refspec"] {

@@ -1,12 +1,3 @@
-//! Who a run is, as a grant holder matches it.
-//!
-//! [`holder_facts_conn`] is the one derivation of [`HolderFacts`]: the run's
-//! project, the thread it acts for, and the issue it belongs to with that
-//! issue's resolution and nearest thread ancestor. Every fact is read from
-//! storage when the run asks, never from anything the run wrote, so a grant
-//! held by an issue stops covering it the moment the issue resolves, moves to
-//! another thread, or its delegating thread closes, whichever path changed it.
-
 use cairn_common::standing_grant::{HolderFacts, HolderIssue, ParentThread};
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
@@ -15,8 +6,6 @@ use crate::models::IssueStatus;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, RowExt};
 
-/// The facts a holder is matched against for `run_id`, or `None` for a run
-/// with no row or no project.
 pub async fn holder_facts_conn(
     conn: &TrackedConnection,
     run_id: &str,
@@ -56,11 +45,6 @@ pub async fn holder_facts_conn(
     }))
 }
 
-/// An issue's resolution and nearest thread ancestor, as a holder reads them.
-///
-/// Resolved means [`IssueStatus::is_finished`], the same predicate as the SQL
-/// `cairn_db::resolved_issue_statuses_sql!`. A status this build cannot read
-/// counts as resolved, so an unknown state never extends a grant.
 pub async fn issue_facts_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult<HolderIssue> {
     let mut rows = conn
         .query("SELECT status FROM issues WHERE id = ?1", params![issue_id])
@@ -87,7 +71,6 @@ pub async fn issue_facts_conn(conn: &TrackedConnection, issue_id: &str) -> DbRes
     })
 }
 
-/// Whether a thread exists and is active.
 pub async fn thread_is_active_conn(conn: &TrackedConnection, thread_id: &str) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -101,7 +84,6 @@ pub async fn thread_is_active_conn(conn: &TrackedConnection, thread_id: &str) ->
     })
 }
 
-/// [`holder_facts_conn`] for a run, read from whichever database holds it.
 pub async fn holder_facts_for_run(
     orch: &Orchestrator,
     run_id: &str,
@@ -123,8 +105,6 @@ pub async fn holder_facts_for_run(
 mod tests {
     use super::*;
 
-    /// Every status, listed through an exhaustive match so a new variant
-    /// fails to compile here until it is classified.
     fn every_status() -> Vec<IssueStatus> {
         use IssueStatus::*;
         let all = vec![
@@ -139,8 +119,6 @@ mod tests {
         all
     }
 
-    /// The holder's resolution and the SQL every live-grant query filters on
-    /// are one predicate.
     #[test]
     fn resolution_is_one_predicate_in_rust_and_sql() {
         let sql = cairn_db::resolved_issue_statuses_sql!();

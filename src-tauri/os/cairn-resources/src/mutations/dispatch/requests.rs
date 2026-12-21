@@ -1,13 +1,9 @@
-//! Filing and withdrawal carry the live authenticated callback into the service.
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
-/// The filing of an append that does not wait. A waiting one is a blocking
-/// append and never reaches this dispatcher, so a `wait` that resolves true
-/// here means the call was routed around its wait.
 fn file_input(
     payload: &serde_json::Value,
 ) -> Result<cairn_core::operator_requests::wait::ParsedFiling, String> {
@@ -53,8 +49,8 @@ pub(super) async fn dispatch(
         .payload
         .as_ref()
         .ok_or_else(|| build_failure(index, item, "Request mutation requires payload"))?;
-    // Filing derives live target requirements and origin inside one service.
-    // A preview must never create a contribution to obtain that validation.
+    // WHY: filing validates live target requirements inside the service that
+    // creates the contribution, so a preview cannot validate without filing.
     if dry_run {
         return Err(build_failure(
             index,
@@ -146,8 +142,6 @@ mod tests {
         }
         assert!(refuse_field_supply(&json!({"withdraw": true})).is_ok());
     }
-    /// An `update` is filed by naming the act alone: no ref, head or PR key
-    /// exists to name them, so the record refuses each.
     #[test]
     fn a_contribution_update_names_only_its_act() {
         let filed = file_input(
@@ -200,16 +194,8 @@ mod tests {
         );
         assert!(file_input(&json!({"kind":"rebuild","rationale":"r"})).is_ok());
         file_input(&json!({"kind":"rebuild","rationale":"r","wait":"yes"})).unwrap_err();
-        // A waiting filing reaching this dispatcher files nothing.
         assert!(file_input(&json!({"kind":"fenced_command","rationale":"r"})).is_err());
     }
-    /// The ready-to-file payload a denial offers passes the append's payload
-    /// key guard untouched and parses as a filing, with `wait` absent, true or
-    /// false. A contract that did not declare `wait` refused it at the guard,
-    /// before the filing parser that accepts it was reached.
-    ///
-    /// The same holds for the offer with no sandbox, whose `sandbox:"none"`
-    /// the contract declares and the filing parses into the target.
     #[test]
     fn the_offered_payload_is_accepted_by_the_append_path_with_or_without_wait() {
         for unsandboxed in [false, true] {
@@ -256,7 +242,6 @@ mod tests {
         }
     }
 
-    /// The `sandbox` the filing path lifts into a payload's target.
     fn parsed_sandbox(payload: &serde_json::Value) -> Option<serde_json::Value> {
         let parsed = cairn_core::operator_requests::wait::split_filing(payload).unwrap();
         parsed

@@ -1,21 +1,7 @@
-/**
- * Default Action Definitions
- *
- * The canonical list of all keyboard shortcuts in the application.
- * These are the defaults that can be customized by users.
- */
-
 import type { ActionDefinition } from "./types";
 import { keySequence, keybind } from "./types";
 
-/**
- * All default actions organized by category.
- * Action IDs follow the pattern: category.action (e.g., 'issue.create', 'nav.nextIssue')
- */
 export const actionManifest = [
-  // ============================================================================
-  // GLOBAL ACTIONS
-  // ============================================================================
   {
     id: "view.toggleSidebar",
     label: "Toggle sidebar",
@@ -24,9 +10,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("b", "meta")),
     alternativeSequences: [keySequence(keybind("b", "ctrl"))],
   },
-  // ============================================================================
-  // ISSUE LIST VIEW
-  // ============================================================================
   {
     id: "issue.focusNext",
     repeatable: true,
@@ -59,9 +42,6 @@ export const actionManifest = [
     keywords: ["voice", "dictation", "microphone", "speech"],
   },
 
-  // ============================================================================
-  // ISSUE DETAIL VIEW (OVERVIEW - no job selected)
-  // ============================================================================
   {
     id: "issue.setStatus",
     label: "Set issue status",
@@ -77,9 +57,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("e", "meta")),
   },
 
-  // ============================================================================
-  // ISSUE DETAIL VIEW (JOB SELECTED)
-  // ============================================================================
   {
     id: "job.previousFacet",
     repeatable: true,
@@ -113,9 +90,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("ArrowRight", "shift")),
   },
 
-  // ============================================================================
-  // WORKSPACE PANE FOCUS (every pane leaf across both split tiers)
-  // ============================================================================
   {
     id: "workspace.focusPaneUp",
     repeatable: true,
@@ -133,9 +107,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("ArrowDown")),
   },
 
-  // ============================================================================
-  // SIDEBAR NAVIGATION (navigates active/waiting issues across all projects)
-  // ============================================================================
   {
     id: "sidebar.previousIssue",
     repeatable: true,
@@ -153,9 +124,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("j")),
   },
 
-  // ============================================================================
-  // TAB ACTIONS
-  // ============================================================================
   {
     id: "tab.close",
     label: "Close current tab or pane",
@@ -171,9 +139,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("Backspace", "meta", "shift")),
   },
 
-  // ============================================================================
-  // CHAT NAVIGATION
-  // ============================================================================
   {
     id: "chat.jumpToTop",
     label: "Jump to top of chat",
@@ -196,9 +161,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("Backspace", "ctrl", "shift")),
   },
 
-  // ============================================================================
-  // G-PREFIX NAVIGATION (vim-style go-to)
-  // ============================================================================
   {
     id: "go.issues",
     label: "Go to issues list",
@@ -235,9 +197,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("g"), keybind("f")),
   },
 
-  // ============================================================================
-  // PROJECT NAVIGATION
-  // ============================================================================
   {
     id: "project.previous",
     label: "Previous project",
@@ -253,9 +212,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("]", "meta")),
   },
 
-  // ============================================================================
-  // JOB ACTIONS
-  // ============================================================================
   {
     id: "job.openActions",
     label: "Open job actions",
@@ -264,9 +220,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("t", "meta")),
   },
 
-  // ============================================================================
-  // PROJECT TERMINAL ACTIONS
-  // ============================================================================
   {
     id: "projectTerminal.newTerminal",
     label: "New project terminal",
@@ -292,9 +245,6 @@ export const actionManifest = [
     alternativeSequences: [keySequence(keybind("ArrowDown", "ctrl"))],
   },
 
-  // ============================================================================
-  // EXECUTION ACTIONS
-  // ============================================================================
   {
     id: "execution.expand",
     label: "Expand execution form",
@@ -325,9 +275,6 @@ export const actionManifest = [
     alternativeSequences: [keySequence(keybind("Enter", "ctrl"))],
   },
 
-  // ============================================================================
-  // GLOBAL ACTIONS
-  // ============================================================================
   {
     id: "issue.create",
     label: "Create new issue",
@@ -372,9 +319,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("a", "meta", "shift")),
   },
 
-  // ============================================================================
-  // NOTIFICATION CENTER (while its panel is open)
-  // ============================================================================
   {
     id: "notifications.next",
     repeatable: true,
@@ -408,5 +352,4 @@ export const actionManifest = [
 
 ] as const satisfies readonly ActionDefinition[];
 
-/** Stable-order compatibility alias. */
 export const defaultActions = actionManifest;

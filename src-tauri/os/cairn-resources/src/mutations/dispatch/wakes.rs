@@ -1,5 +1,3 @@
-//! Node wake subscription resource mutation dispatch, relocated from dispatch.rs.
-
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -751,8 +749,6 @@ async fn resolve_request_watch(
     })
 }
 
-/// Refuse in a preview exactly what apply refuses: every stored-subscription
-/// write resolves its normalized filter through `WakeSource::from_parts`.
 fn validate_wake_source(
     index: usize,
     item: &ChangeItem,
@@ -813,9 +809,6 @@ async fn normalize_checks_filter(
     Ok(filter)
 }
 
-/// The check request a checks wake's ref names, when it names one
-/// (`cairn://p/<project>/check-requests/<n>`). A request address that names no
-/// request is refused, naming it.
 async fn addressed_check_request(
     orch: &Orchestrator,
     index: usize,
@@ -928,12 +921,6 @@ pub(super) fn normalize_posts_filter(
     Ok(filter)
 }
 
-/// Compile the agent-facing `kind:"rebuild"` watch to the `fact` subscription
-/// it is stored as, `{fact: runner_booted, contains, project}`, so mute,
-/// unmute, and unsubscribe address the row subscribe wrote: by the full id it
-/// stores, the short form subscribe was given, or a revision still naming it
-/// (`address_rebuild_clause`). The target rides in `contains`; a `ref` is
-/// refused rather than read as one.
 async fn normalize_rebuild_filter(
     orch: &Orchestrator,
     index: usize,
@@ -967,8 +954,6 @@ async fn normalize_rebuild_filter(
     Ok(filter)
 }
 
-/// A rebuild wake's `contains`, as written; a `ref` is refused rather than
-/// read as one.
 fn rebuild_contains<'a>(
     index: usize,
     item: &ChangeItem,
@@ -991,9 +976,6 @@ fn rebuild_contains<'a>(
     })
 }
 
-/// Subscribe a one-shot `kind:"rebuild"` wake: resume this node at the first
-/// runner boot whose source commit contains the target, or now when the
-/// current boot already does.
 #[allow(clippy::too_many_arguments)]
 async fn subscribe_rebuild_wake(
     orch: &Orchestrator,
@@ -1045,23 +1027,12 @@ async fn subscribe_rebuild_wake(
 pub(super) struct WakeFilterPayload {
     pub(super) kind: String,
     pub(super) reference: Option<String>,
-    /// Generic kinds and posts on subscribe and mute; posts only on unmute and
-    /// unsubscribe. Refused on terminal, checks, rebuild, and `until`.
     pub(super) fact_kinds: Option<Vec<String>>,
-    /// Terminal subscribe only: `"exit"` (default) or `"output"`; on unsubscribe
-    /// only as `"output"` beside a phrase. `kind:"process"` with `on` or a
-    /// phrase is read as terminal.
     pub(super) on: Option<String>,
-    /// Terminal output subscribe and unsubscribe only: the literal phrase to
-    /// watch for, or the one output watch to remove.
     pub(super) phrase: Option<String>,
-    /// Only ever set to be REFUSED: a checks wake watches a whole node, and
-    /// accepting a suite silently would subscribe to something other than what
-    /// was asked for.
+    // WHY: parsed only to be refused; a checks wake watches a whole node.
     pub(super) suite: Option<String>,
-    /// Rebuild filters only: the commit or issue a boot must contain.
     pub(super) contains: Option<String>,
-    /// What the parse boundary rewrote on the way in, for the reply.
     pub(super) adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
 
@@ -1132,8 +1103,6 @@ fn refuse_measure_toggle(
     }
 }
 
-/// A `measure` payload as written, before its source, SQL and issue are
-/// resolved against the store.
 struct MeasureCreate {
     at: Option<String>,
     after: Option<String>,
@@ -1192,9 +1161,6 @@ fn parse_measure_create(
     })
 }
 
-/// Resolve and validate a measure filing: its due time, canonical source,
-/// statement and issue, refused now with the reason rather than when it
-/// comes due.
 async fn resolve_measure(
     orch: &Orchestrator,
     index: usize,
@@ -1311,9 +1277,6 @@ fn parse_home_wake_reference(
     let kind = match obj.get("kind").and_then(serde_json::Value::as_str) {
         Some("schedule") => HomeWakeKind::Schedule,
         Some("measure") => HomeWakeKind::Measure,
-        // A thread's SQL condition is named by its id. A Cairn URI names the
-        // source of a `condition` subscription row instead (what the checks
-        // alias stores), which the subscription path addresses.
         Some("condition")
             if !obj
                 .get("ref")
@@ -1421,8 +1384,6 @@ pub(super) fn parse_wake_filter(
             ));
         }
     }
-    // An omitted ref is a meaningful selector (a standing peer watch, every row
-    // of a kind), so a malformed one is refused rather than read as omitted.
     let reference = match obj
         .get("ref")
         .or_else(|| obj.get("sourceRef"))
@@ -1548,8 +1509,6 @@ pub(super) fn parse_wake_filter(
     )
 }
 
-/// The spellings of one logical filter key, canonical first. Only one may be
-/// written: reading the first would silently discard the others.
 const WAKE_FILTER_ALIASES: &[&[&str]] = &[
     &["kind", "sourceKind", "source_kind"],
     &["ref", "sourceRef", "source_ref"],
@@ -1558,9 +1517,6 @@ const WAKE_FILTER_ALIASES: &[&[&str]] = &[
 
 const MALFORMED_REF: &str = "must be a non-empty string; omit ref to name no single source";
 
-/// Every key a wake filter accepts, in every spelling. Anything else is
-/// refused by name, so a misspelled key never subscribes to something other
-/// than what was asked for.
 const WAKE_FILTER_KEYS: &[&str] = &[
     "kind",
     "sourceKind",
@@ -1577,8 +1533,6 @@ const WAKE_FILTER_KEYS: &[&str] = &[
     "contains",
 ];
 
-/// Which optional filter keys the request carried, whatever their values: a key
-/// that is present but unused by its kind is refused, not dropped.
 #[derive(Clone, Copy)]
 struct PresentFilterKeys {
     fact_kinds: bool,
@@ -1591,16 +1545,6 @@ struct PresentFilterKeys {
 const PROCESS_PHRASE_IS_TERMINAL_OUTPUT: &str =
     "a phrase watches a terminal's output, so a process watch with one is that terminal watch";
 
-/// The one rule every wake verb shares at the parse boundary: each optional key
-/// applies to some kinds and verbs, and anywhere else it is refused naming the
-/// key, the kind, and the form that does apply.
-///
-/// It sees the kind as the agent wrote it, before the posts, checks, and
-/// rebuild aliases compile to their stored kinds. The one rewrite it makes is
-/// `kind:"process"` with `phrase` or `on` on subscribe or unsubscribe, which is
-/// read as the `kind:"terminal"` watch it can only mean: the terminal path then
-/// resolves the ref (refusing one that names no terminal) and stores the same
-/// one-shot output row a terminal subscribe stores.
 fn apply_filter_key_rules(
     index: usize,
     item: &ChangeItem,
@@ -1632,7 +1576,6 @@ fn apply_filter_key_rules(
             ));
     }
 
-    // A phrase is only ever watched on output, so it implies on:"output".
     if filter.kind == "terminal" && present.phrase && !present.on {
         filter.on = Some("output".to_string());
     }
@@ -1721,17 +1664,6 @@ fn apply_filter_key_rules(
     Ok(filter)
 }
 
-/// Subscribe an agent-facing `kind:"checks"` wake: resume this node when the
-/// referenced node's project check lanes stop moving, or when the referenced
-/// check request reaches a terminal state.
-///
-/// The elective, turn-boundary half of `run.waitFor {kind:"checks"}`. It is the
-/// only one of the two that can watch the subscriber's OWN node, and that is the
-/// point: a node's turn-end wave is armed by its turn ENDING, so "wake me when
-/// my own lanes settle" is expressible here and structurally impossible as an
-/// inline wait. On a check request it is how anyone but the requester (whose
-/// filing already armed this) follows one, such as a thread following a
-/// request its builder filed.
 #[allow(clippy::too_many_arguments)]
 async fn subscribe_checks_wake(
     orch: &Orchestrator,
@@ -1816,11 +1748,6 @@ async fn subscribe_checks_wake(
     }
 }
 
-/// Subscribe an agent-facing `kind:"terminal"` wake. Normalizes to the internal
-/// `process` source with a `terminal_exit` fact kind and one-shot semantics,
-/// validates the terminal exists in the scope its ref names (see
-/// `mcp::handlers::terminal_ref`), and fires immediately when the terminal has
-/// already exited.
 #[allow(clippy::too_many_arguments)]
 async fn subscribe_terminal_wake(
     orch: &Orchestrator,
@@ -1893,8 +1820,6 @@ async fn subscribe_terminal_wake(
     }
 }
 
-/// Subscribe a one-shot terminal-**exit** wake: resume the node when the terminal
-/// finishes (fires immediately if it already exited).
 #[allow(clippy::too_many_arguments)]
 async fn subscribe_terminal_exit_wake(
     orch: &Orchestrator,
@@ -1932,10 +1857,6 @@ async fn subscribe_terminal_exit_wake(
     }
 }
 
-/// Subscribe a one-shot terminal-**output** phrase wake: resume the node when a
-/// literal phrase appears in the running terminal's output. The subscription
-/// also fires on terminal exit, so a process that dies before printing the
-/// phrase still wakes the waiting agent. Only meaningful on a running terminal.
 #[allow(clippy::too_many_arguments)]
 async fn subscribe_terminal_output_wake(
     orch: &Orchestrator,
@@ -2002,10 +1923,8 @@ async fn subscribe_terminal_output_wake(
     }
 }
 
-/// A subscription's state is part of who holds an ask: muting or unsubscribing
-/// a watcher hands its outstanding asks back to the operator, and the channel
-/// gate sources learn of it only through this frame. Without it a mute waited
-/// out the gate sources' reconcile horizon.
+// WHY: channel gate sources learn that a mute or unsubscribe handed asks back to
+// the operator only through this frame.
 fn announce_subscription_change(orch: &Orchestrator) {
     orch.notifier.emit_change("wake_subscriptions");
 }

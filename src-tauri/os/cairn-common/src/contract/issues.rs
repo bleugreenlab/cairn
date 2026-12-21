@@ -1,8 +1,3 @@
-//! Issue resource contracts.
-//!
-//! Verbatim `ResourceContract` table entries, assembled into
-//! `RESOURCE_CONTRACTS` by the module facade in table order.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
@@ -234,8 +229,6 @@ pub(crate) const THREAD_DB_CONTRACT: ResourceContract = ResourceContract {
     }],
 };
 
-/// Row-collection read keys, shared by a thread table and an application table
-/// so the two stores keep one read grammar.
 pub(crate) const DB_TABLE_PROJECTIONS: &[ProjectionSpec] = &[
     ProjectionSpec {
         key: "where",
@@ -340,11 +333,9 @@ pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::Thread,
     uri_template: "cairn://p/{project}/{name}",
     name: "Thread",
-    // The descendants are named here rather than as `related` links because a
-    // link renders the TARGET contract's uri_template, and every one of these
-    // resolves to a node-family kind whose template spells an issue coordinate a
-    // thread does not have. Reading any of these addresses returns that family's
-    // own affordance block, so this line only has to say the addresses exist.
+    // WHY: the descendants are named in prose, not as `related` links: a link
+    // renders its target's uri_template, and these node-family templates spell
+    // an issue coordinate a thread does not have.
     description: "A first-class thread overview: its live children (unresolved, most recently active first, with live detail) and a count of resolved ones (merged, closed, done) with the address that lists them, then those same children's branches' literal head/base and bounded ahead/behind counts (≥ means capped; unresolved ancestry is unknown). Reading never prepares branches or acquires a checkout. Its session owns the same job-scoped resources an execution node does, addressed beneath the thread name: /chat, /queue (this thread's slice of the run queue; reorder at cairn:@/queue), /todos, /tasks, /task/{task}, /messages, /wakes, /questions, /permissions, /terminal/{slug}, /browser, /repl/{slug}, /calls, /progress, /symbols, /db, /pages, /services, /checks (the check requests it filed; append one with {suite, revision}, the revision required). The session has no branch. Branch-shaped resources (diff, changed, rebase) do not apply to the thread session itself.",
     read_projections: &[ProjectionSpec {
         key: "children",
@@ -643,9 +634,6 @@ pub(crate) const ISSUE_COMMENT_CONTRACT: ResourceContract =
 mod tests {
     use super::*;
 
-    /// The key lists written into the execution-start prose are the declared
-    /// keys, in declared order; the dispatch tests pin that the parser reads
-    /// exactly those keys.
     #[test]
     fn execution_start_prose_names_exactly_the_declared_keys() {
         let nested = EXECUTION.nested.expect("execution declares its keys");

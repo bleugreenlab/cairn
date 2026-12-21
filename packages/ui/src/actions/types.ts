@@ -5,10 +5,8 @@ export interface KeyStroke {
   modifiers: Modifier[];
 }
 
-/** An ordered list of strokes. Empty is reserved for a disabled customization. */
 export type KeySequence = readonly KeyStroke[];
 
-/** @deprecated Use KeyStroke. */
 export type Keybind = KeyStroke;
 
 export type ActionCategory = "navigation" | "actions" | "focus" | "chat";
@@ -33,9 +31,7 @@ export interface ActionDefinition {
   keywords?: readonly string[];
   editable?: true;
   repeatable?: true;
-  /** Reserve this app action before editor handlers, including in editable fields. */
   reserveBeforeTarget?: true;
-  /** @deprecated Sequences now encode prefixes explicitly. */
   isGPrefixAction?: false;
 }
 
@@ -54,7 +50,6 @@ export interface ResolvedAction {
   definition: ActionDefinition;
   sequence: KeySequence;
   alternativeSequences: readonly KeySequence[];
-  /** Compatibility projection for one-stroke consumers during dispatcher migration. */
   keybind: KeyStroke;
   alternativeKeybinds: KeyStroke[];
   isCustomized: boolean;
@@ -116,7 +111,7 @@ export function eventToStroke(event: KeyboardEvent): KeyStroke {
   if (event.metaKey) modifiers.push("meta");
   if (event.ctrlKey) modifiers.push("ctrl");
   if (event.altKey) modifiers.push("alt");
-  // Shift is implicit for punctuation KeyboardEvent.key values.
+  // WHY: KeyboardEvent.key already reports punctuation in its shifted form.
   if (event.shiftKey && !SHIFTED_PUNCTUATION.has(event.key)) modifiers.push("shift");
   return normalizeStroke({ key: event.key, modifiers });
 }
@@ -137,7 +132,6 @@ function formatKey(key: string): string {
   return names[normalizeKey(key)] ?? key.toUpperCase();
 }
 
-/** A modifier's label as the platform writes it: `⌥` on macOS, `Alt` elsewhere. */
 export function formatModifier(modifier: Modifier, platform: Platform = detectPlatform()): string {
   const labels: Record<Modifier, string> = platform === "macos"
     ? { meta: "⌘", ctrl: "⌃", alt: "⌥", shift: "⇧" }
@@ -157,7 +151,6 @@ export function formatSequence(sequence: KeySequence, platform: Platform = detec
   return sequence.map((stroke) => formatStroke(stroke, platform)).join(" ");
 }
 
-/** @deprecated Use formatSequence. */
 export function formatKeybind(bind: KeyStroke, _legacyPrefix?: boolean): string {
   return formatStroke(bind);
 }

@@ -1,8 +1,3 @@
-//! The durable fact log: every minted route fact as one row, newest first.
-//! Read-only; rows are minted by producers and settled by the fact log worker.
-//! Beside it, the project's ingress endpoints: the minted publishers whose
-//! events become `ingress` rows, and the deliveries those rows point at.
-
 use super::specs::{NO_CROSS_ACTIONS, NO_MUTATIONS, NO_PROJECTIONS, NO_RELATED};
 use super::types::*;
 use cairn_uri::ResourceKind;

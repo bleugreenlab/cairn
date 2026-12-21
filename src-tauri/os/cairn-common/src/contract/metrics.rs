@@ -1,9 +1,3 @@
-//! Project metric contracts (cairn/8648, tenet 1509): the project's
-//! `cairn:@/metrics` collection and its items, a thread's
-//! `cairn:~/metrics` view of the metrics it owns, and a node's
-//! `cairn:~/metrics`, which explains that a node owns none. The service is
-//! cairn-core `orchestrator::wakes::metrics`; `docs/metrics.md` is the design.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;

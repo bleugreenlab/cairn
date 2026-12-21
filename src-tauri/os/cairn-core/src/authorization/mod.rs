@@ -1,32 +1,3 @@
-//! The authorization service: one matcher, two boundary adapters.
-//!
-//! Everything an authorization decision needs passes through here —
-//! normalization, policy classification, grant matching, atomic once
-//! consumption, grant issue/revoke/list, and the decision journal. There is
-//! deliberately no second path: a caller that wants to know whether something
-//! is allowed asks [`gate`] or [`authorize`], and nothing else reads the grant
-//! tables.
-//!
-//! # Two check points, one matcher
-//!
-//! [`gate`] runs after a mutation's target has been resolved and validated but
-//! before any side effect, so that a suspend for approval leaves no partial
-//! batch behind. [`authorize`] runs immediately before the mutation persists,
-//! re-matching against live state and atomically consuming a once-grant. The
-//! second call is not redundant: between the two a grant can expire, be
-//! revoked, or be consumed by a concurrent authorization, and the thing that
-//! must be authorized is the write that actually happens.
-//!
-//! # Relationship to the fence
-//!
-//! This service replaced the gate that used to stand in front of workspace
-//! settings and workspace MCP writes. That gate borrowed the fence's host-path
-//! machinery to express an authority concern — it prompted about
-//! `~/.cairn/settings.yaml` as a path when the real question was whether every
-//! future agent should gain a capability. The fence still owns genuine
-//! containment (kernel sandbox denials, sensitive host reads, writes escaping
-//! the project namespace); it no longer stands in for authority.
-
 pub mod attachment_removal;
 pub mod authority_prompt;
 pub mod buckets;
@@ -61,23 +32,14 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub use normalize::WORKSPACE_ID;
 
-/// Who is asking, in which database, bound to which live anchors.
-///
-/// Resolved once per verb call and threaded to every check in that call, so the
-/// gate and the pre-persist re-check cannot disagree about who the actor is.
 #[derive(Debug, Clone)]
 pub struct AuthorityActor {
-    /// Who is asking. Journaling and authority prompts resolve run identity
-    /// through this principal; the grant matcher reads its own anchors from
-    /// `context` instead.
     pub principal: AuthorityPrincipal,
     pub audience: AuthorityAudience,
     pub context: AuthorityContext,
-    /// Always the private database. Grants are this install's own authorization
-    /// state and are never replicated (see `0166_authority_grants.sql`), so the
-    /// mint, the check, the listing, and revocation all address the same rows.
-    /// Routing this to a team replica the way run-owned rows are routed is what
-    /// would make a grant enforceable but invisible and unrevocable.
+    // WHY: always the private database; grants are never replicated
+    // (0166_authority_grants.sql), so a team-replica route would make a grant
+    // enforceable but invisible and unrevocable.
     pub db: Arc<LocalDb>,
 }
 
@@ -85,15 +47,6 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Resolve the acting principal, audience, and live lifetime anchors for a verb
-/// request.
-///
-/// Returns `None` when the request carries no resolvable run identity. A caller
-/// must treat that as "no authority to adjudicate this" and refuse, rather than
-/// proceeding unauthenticated.
-///
-/// A request with a row-write origin resolves to the verified actor acting
-/// through its instrument, never to a run: see [`row_write_actor`].
 pub async fn resolve_actor(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -101,9 +54,6 @@ pub async fn resolve_actor(
     if let Some(origin) = request.row_write_origin() {
         return Some(row_write_actor(orch, origin));
     }
-    // The run's own rows may live in a team replica, so identity is resolved
-    // through the router; the grants are not, so they are read from the private
-    // database.
     let (ctx, run_db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
         .await
         .ok()?;
@@ -134,11 +84,6 @@ pub async fn resolve_actor(
     })
 }
 
-/// The principal a store-authoring mutation (a Workspace project config commit)
-/// is attributed to, taken only from the request's authenticated context: the
-/// verified actor behind an operator's row write, or the calling agent's node
-/// and run. A request carrying neither is refused rather than attributed to
-/// this installation, and payload-supplied author text is never consulted.
 pub async fn mutation_principal(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -168,13 +113,6 @@ pub async fn mutation_principal(
     Ok(principal)
 }
 
-/// The actor behind an operator's row write: the verified principal, acting
-/// through its instrument (a page version, or the database browser), with no
-/// run and no lifetime anchors.
-///
-/// It has no anchors on purpose. An instrument carries no turn or session to
-/// bind a grant to, and [`adjudicate`] refuses every approval boundary to an
-/// instrument outright, so no grant of any lifetime ever answers for one.
 pub fn row_write_actor(orch: &Orchestrator, origin: &RowWriteOrigin) -> AuthorityActor {
     let instrument = match &origin.instrument {
         RowWriteInstrument::Page { page, version } => AuthorityInstrument::Page {
@@ -207,9 +145,6 @@ pub fn row_write_actor(orch: &Orchestrator, origin: &RowWriteOrigin) -> Authorit
     }
 }
 
-/// The actor behind a served-API request: the authenticated client's External
-/// principal, with no run and no anchors. Only a standing grant bound to that
-/// principal answers for it.
 pub fn served_api_actor(
     db: Arc<LocalDb>,
     client: cairn_common::identity::PrincipalRef,
@@ -229,14 +164,6 @@ pub fn served_api_actor(
     }
 }
 
-/// Whether a served-API client may spend `scope` (a remote provider's account):
-/// allowed by a live standing grant bound to the client, else refused pending
-/// the operator's grant. Policy is not consulted: using an account's credential
-/// is direct for Cairn's own runs, and the served API asks a narrower question,
-/// whether the operator granted this client remote use at all.
-///
-/// Not journaled here; the caller decides which outcomes reach the journal
-/// ([`journal_served_api_decision`]).
 pub async fn served_api_use(
     actor: &AuthorityActor,
     scope: &AuthorityScope,
@@ -244,16 +171,11 @@ pub async fn served_api_use(
     client_grant(actor, scope, AuthorityReason::ServedApiRemoteUse).await
 }
 
-/// Whether a live standing grant bound to `actor`'s principal covers `scope`,
-/// answered under `reason`. The one question every served-API client check
-/// asks: a client holds exactly what the operator granted it, and policy is
-/// not consulted, since no client act is ordinary work.
 pub async fn client_grant(
     actor: &AuthorityActor,
     scope: &AuthorityScope,
     reason: AuthorityReason,
 ) -> Result<AuthorityDecision, String> {
-    // A slot is used only through `slot_use`; no client holds one.
     if matches!(scope.place, AuthorityPlace::SecretSlot { .. }) {
         return Ok(AuthorityDecision::Forbidden(AuthorityReason::SecretSlotUse));
     }
@@ -277,24 +199,6 @@ pub async fn client_grant(
         .unwrap_or(AuthorityDecision::ApprovalRequired(reason)))
 }
 
-/// Whether a consumer may use a secret slot: allowed only by a live standing
-/// grant bound to no actor whose `SlotBinding` names exactly the consumer,
-/// audience and generation in `request`'s facts (the structural floor in
-/// `AuthorityConstraintSet::covers` refuses any grant without one).
-///
-/// The sole reader of slot grants. Policy classifies every slot place
-/// `Forbidden`, which is what every generic path (evaluation, approval cards,
-/// served-API client grants) answers; this function does not consult that
-/// classification, and it never returns `Direct` or `ApprovalRequired`.
-///
-/// Both outcomes are journaled under `principal`, whoever caused the use (a
-/// run, a verified invoker, or this installation's orchestrator), recorded as
-/// provenance only: it is never part of the binding.
-///
-/// A storage backend's use carries `record`, its purpose and operation. For
-/// such a use a journal append that fails is this call's error, so the use is
-/// refused rather than made unrecorded; any other use's failed append is
-/// logged.
 pub async fn slot_use(
     db: &Arc<LocalDb>,
     request: &AuthorityRequest,
@@ -313,10 +217,6 @@ pub async fn slot_use(
     Ok(decision)
 }
 
-/// Journal one decision about a secret slot under `principal`, with what a
-/// storage backend's use records beside it, decided at `decided_at`: an
-/// opening or act row, a closed window, or a refusal. The decision actor and
-/// appearance are the cited grant's, as on every slot row.
 pub(crate) async fn journal_slot(
     db: &LocalDb,
     request: &AuthorityRequest,
@@ -378,10 +278,6 @@ fn slot_context() -> AuthorityContext {
     }
 }
 
-/// [`slot_use`]'s decision, unjournaled: what is asked by a readiness probe or
-/// a card's presence fact, which use nothing. The one reader of slot grants.
-/// It must never precede an unseal: an unseal is admitted only through
-/// [`slot_use`], which journals the decision.
 pub(crate) async fn slot_grant(
     db: &LocalDb,
     request: &AuthorityRequest,
@@ -406,13 +302,10 @@ pub(crate) async fn slot_grant(
             grant_id: grant.id,
             reason,
         })
-        // A refusal, never a prompt: nothing about a slot use is answered by
-        // approving the use. Only a new supply on a card binds a consumer.
         .unwrap_or(AuthorityDecision::Forbidden(reason));
     Ok(decision)
 }
 
-/// Journal one served-API remote-use decision, with the client's appearance.
 pub async fn journal_served_api_decision(
     actor: &AuthorityActor,
     scope: &AuthorityScope,
@@ -448,12 +341,6 @@ pub async fn journal_served_api_decision(
     }
 }
 
-/// Journal one dev-instance launch connection against what admitted it: the
-/// issuer of a launch ticket, or `None` for the operator's own credential. A
-/// ticket issued to a run-less terminal is attributed to the run that created the
-/// terminal, if one did, and the row names the terminal. A launch starts a process
-/// under the user's account with no run transcript to record it, so this is where
-/// it is attributed. A failure is logged and never fails the launch.
 pub async fn journal_dev_instance_launch(
     orch: &Orchestrator,
     ticket_issuer: Option<&crate::dev_instances::launch_ticket::Issuer>,
@@ -527,13 +414,6 @@ pub async fn journal_dev_instance_launch(
     }
 }
 
-/// Journal an act the operator performed directly, through a credential-proven
-/// door rather than a run's grant.
-///
-/// Such an act has no run transcript recording it, so this row is what
-/// attributes it: the operator as principal and decision actor, the scope, and
-/// the summary. Answers with the row id so the act's own record can cite it.
-/// Failure propagates so an irreversible act cannot proceed without its record.
 pub async fn journal_operator_act(
     db: &LocalDb,
     request: &AuthorityRequest,
@@ -566,13 +446,6 @@ pub async fn journal_operator_act(
     store::append_event(db, event).await
 }
 
-/// Journal a change to a project's library trust: the operator trusting the
-/// project, confirming a definition's authority, or revoking trust, or the
-/// runner clearing trust because the project's checkout moved.
-///
-/// `actor` is whoever caused the change. A clear the runner found on its own,
-/// with no request to attribute it to, is journaled with no actor rather than
-/// not at all. A failure is logged, never propagated.
 pub async fn journal_project_library_act(
     db: &LocalDb,
     project_id: &str,
@@ -591,9 +464,6 @@ pub async fn journal_project_library_act(
         summary: summary.clone(),
         outcome: AuthorityDecision::Direct.as_str().to_string(),
         reason: AuthorityReason::ProjectLibraryTrust.as_str().to_string(),
-        // The actor is the event's principal. The journal's decision-actor
-        // columns take an actor only with the appearance that proved it, which
-        // the trust acts do not carry.
         principal: AuthorityPrincipal {
             actor,
             ..Default::default()
@@ -620,26 +490,13 @@ pub async fn journal_project_library_act(
     }
 }
 
-/// One row an instrument-carried act wrote: what happened, to which table, and
-/// the row it names.
 #[derive(Debug, Clone)]
 pub struct InstrumentedWrite {
     pub mutation: AuthorityMutation,
-    /// The canonical collection the row belongs to (`.../db/<table>`).
     pub collection: String,
-    /// The row URI, or a description when the row has none.
     pub summary: String,
 }
 
-/// Journal what an actor wrote through an instrument.
-///
-/// A row write is direct work by policy, and direct work is otherwise never
-/// journaled. An act carried by an instrument is the exception: its principal
-/// is not a run, so no run's transcript records who made it, and the journal
-/// is the one durable place that attributes it (actor, appearance, and the
-/// instrument in the principal). One event per row, so each carries its own
-/// mutation. Journaling failures are logged, never propagated, as for every
-/// other journal entry.
 pub async fn journal_instrumented_write(
     actor: &AuthorityActor,
     appearance: &AppearanceSnapshot,
@@ -679,30 +536,19 @@ pub async fn journal_instrumented_write(
     }
 }
 
-/// The turn a `Turn` grant is compared against.
-///
-/// This reads `jobs.current_turn_id` rather than the in-memory process state,
-/// and the distinction is load-bearing. When an approval arrives after the
-/// inline wait budget the run has durably suspended: the successor turn is
-/// created as a database row and `jobs.current_turn_id` is moved to it, but
-/// nothing updates `process_state` before the verb is re-dispatched. Reading the
-/// process would compare against the turn the run suspended FROM, so a `Turn`
-/// grant would never authorize the very write it was minted for — the operator
-/// would click "this turn" and be re-prompted. The durable row is the value that
-/// is correct on both the inline and the suspended path.
+// WHY: reads jobs.current_turn_id, not process_state: a durably suspended run's
+// successor turn moves only the row, so the process would refuse a Turn grant.
 pub(crate) async fn current_turn_for_run(
     orch: &Orchestrator,
     run_db: &LocalDb,
     run_id: &str,
 ) -> Option<String> {
-    // A run with no owning job (a project-level chat) has no durable turn; fall
-    // back to the live process so those runs can still hold a turn grant.
+    // WHY: a run with no owning job (a project-level chat) has no durable turn.
     durable_turn_for_run(run_db, run_id)
         .await
         .or_else(|| orch.process_state.get_current_turn_id(run_id))
 }
 
-/// The turn recorded on the run's owning job.
 async fn durable_turn_for_run(run_db: &LocalDb, run_id: &str) -> Option<String> {
     let run_id = run_id.to_string();
     run_db
@@ -749,12 +595,6 @@ async fn session_id_for_run(db: &LocalDb, run_id: &str) -> Option<String> {
     .flatten()
 }
 
-/// Classify a request and look for an active matching grant, without consuming
-/// anything.
-///
-/// A prompt or a refusal IS the outcome of this attempt, so those are journaled
-/// here. An allow is not: the allow only becomes a fact when [`authorize`]
-/// admits the write that actually persists.
 pub async fn gate(
     actor: &AuthorityActor,
     request: &AuthorityRequest,
@@ -766,8 +606,6 @@ pub async fn gate(
     Ok(decision)
 }
 
-/// The final check, immediately before the mutation persists. Atomically
-/// consumes a once-grant and journals the outcome.
 pub async fn authorize(
     actor: &AuthorityActor,
     request: &AuthorityRequest,
@@ -777,9 +615,6 @@ pub async fn authorize(
         .map(|(decision, _)| decision)
 }
 
-/// [`authorize`], also answering with the id of the decision row it journaled
-/// (none for direct work, which is never journaled), so a record of what the
-/// authorized act then did can cite the decision that allowed it.
 pub async fn authorize_recorded(
     actor: &AuthorityActor,
     request: &AuthorityRequest,
@@ -794,17 +629,9 @@ async fn adjudicate(
     request: &AuthorityRequest,
     consume: bool,
 ) -> Result<AuthorityDecision, String> {
-    // Structural invariants first: a Forbidden classification is not something a
-    // grant can override, so it must be settled before any grant is read.
     match policy::classify(&request.scope, request.owned_by_holder()) {
         AuthorityPolicy::Forbidden(reason) => Ok(AuthorityDecision::Forbidden(reason)),
-        // Ordinary work: no grant lookup, no journal entry. Keeping this path
-        // free of authorization bookkeeping is what stops the model from
-        // taxing every project edit.
         AuthorityPolicy::Direct => Ok(AuthorityDecision::Direct),
-        // An instrument holds no authority of its own, and the actor behind it
-        // did not ask for this boundary: the page's code did. No grant answers
-        // for it and no prompt is raised; the boundary is simply closed to it.
         AuthorityPolicy::RequiresApproval(reason) if actor.principal.instrument.is_some() => {
             Ok(AuthorityDecision::Forbidden(reason))
         }
@@ -822,8 +649,6 @@ async fn adjudicate(
                 if !grant.matches(request, &actor.context, at) {
                     continue;
                 }
-                // A delegated grant answers only while every grant it was
-                // delegated from is live.
                 if !grant.provenance.delegated_from.is_empty()
                     && !store::sources_live(&actor.db, &grant, at)
                         .await
@@ -832,9 +657,6 @@ async fn adjudicate(
                     continue;
                 }
                 if consume && matches!(grant.lifetime, AuthorityLifetime::Once { .. }) {
-                    // Whoever wins this UPDATE owns the single use. A loser
-                    // keeps scanning: another grant may still cover the
-                    // request, and if none does the operator is asked again.
                     let won = store::consume_grant(&actor.db, &grant.id, at)
                         .await
                         .map_err(|e| format!("could not consume authority grant: {e}"))?;
@@ -852,9 +674,6 @@ async fn adjudicate(
     }
 }
 
-/// Append a decision to the journal. Journaling must never be the reason a
-/// legitimate mutation fails, so a write failure is logged rather than
-/// propagated — but a missing row is a real gap, so it is logged at warn.
 async fn journal(
     actor: &AuthorityActor,
     request: &AuthorityRequest,
@@ -909,50 +728,26 @@ async fn journal(
     }
 }
 
-// ============================================================================
-// Issue, revoke, list
-// ============================================================================
-
-/// Everything an operator's approval decides, resolved into a grant.
-///
-/// The caller supplies the lifetime the operator chose; the anchors come from
-/// context here, never from the caller, so no surface can mint a grant anchored
-/// to a turn or session it does not belong to.
 #[derive(Debug, Clone)]
 pub struct GrantIssue {
     pub request: AuthorityRequest,
     pub principal: AuthorityPrincipal,
     pub audience: AuthorityAudience,
     pub lifetime: AuthorityLifetimeKind,
-    /// Anchor for a `Once` lifetime: the permission request being answered.
     pub request_id: Option<String>,
-    /// Anchor for a `Turn` lifetime. This is the turn the agent will CONTINUE
-    /// in, not the one it was suspended from: an approval that expired the
-    /// instant the agent resumed would never authorize anything.
     pub turn_id: Option<String>,
-    /// Anchor for a `Session` lifetime.
     pub session_id: Option<String>,
     pub expires_at: Option<i64>,
     pub provenance: AuthorityProvenance,
-    /// Typed narrowings. A grant with none covers its whole scope.
     pub constraints: AuthorityConstraintSet,
 }
 
-/// Mint and persist a grant.
-///
-/// A lifetime whose anchor cannot be resolved is an error rather than a silent
-/// downgrade: quietly turning an unanchorable `Session` approval into a
-/// `Standing` one would hand the operator far more than they agreed to, and
-/// quietly turning it into `Once` would strand the run at the same prompt.
 pub async fn issue_grant(db: &LocalDb, issue: GrantIssue) -> Result<AuthorityGrant, String> {
     let grant = build_grant(issue)?;
     persist_grant(db, &grant).await?;
     Ok(grant)
 }
 
-/// An independent card's single use belongs to its resolver, not to a future
-/// tool call. Record it already spent so even a crash before the move cannot
-/// leave authority another call could pick up.
 pub(crate) async fn spend_queue_move_approval(
     actor: &AuthorityActor,
     issue: GrantIssue,
@@ -1033,8 +828,6 @@ async fn persist_grant(db: &LocalDb, grant: &AuthorityGrant) -> Result<(), Strin
         .map_err(|e| format!("could not record authority grant: {e}"))
 }
 
-/// Revoke a grant. Takes effect on the next authorization check — there is no
-/// cached copy anywhere, because every check reads the grant rows fresh.
 pub async fn revoke_grant(
     db: &LocalDb,
     grant_id: &str,
@@ -1075,8 +868,6 @@ pub async fn recent_decisions(
         .map_err(|e| format!("could not read authorization decisions: {e}"))
 }
 
-/// The operator-facing sentence for a refusal, naming the scope so the message
-/// says what would need approving rather than just that something failed.
 pub fn refusal_message(request: &AuthorityRequest, reason: AuthorityReason) -> String {
     match reason {
         AuthorityReason::StructurallyInvalid => format!(
@@ -1097,10 +888,6 @@ mod tests {
     use super::*;
     use cairn_common::authorization::{AuthorityConstraint, AuthorityMutation, AuthorityReason};
 
-    /// An actor is a plain value, so the whole decision loop is exercisable
-    /// against a real database without standing up an orchestrator. That is
-    /// deliberate: the matcher is the part that must be right, and it should be
-    /// testable without the machinery around it.
     async fn actor(name: &str) -> AuthorityActor {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         AuthorityActor {
@@ -1123,9 +910,6 @@ mod tests {
         }
     }
 
-    /// A stand-in configuration identity. Real ones come from
-    /// `fingerprint_mcp_config`; these tests only need two digests that differ
-    /// when the configuration differs.
     fn fingerprint(digest: &str) -> cairn_common::authorization::McpConfigFingerprint {
         cairn_common::authorization::McpConfigFingerprint {
             algorithm: "sha256".to_string(),
@@ -1149,8 +933,6 @@ mod tests {
     fn issue(request: &AuthorityRequest, lifetime: AuthorityLifetimeKind) -> GrantIssue {
         GrantIssue {
             request: request.clone(),
-            // An anchored grant is bound to the run it was minted for, so the
-            // fixture has to mint as the run that will later ask.
             principal: AuthorityPrincipal {
                 node_uri: Some("cairn://p/cairn/1/1/builder".to_string()),
                 run_id: Some("run-1".to_string()),
@@ -1167,9 +949,6 @@ mod tests {
                 issuer: "operator_prompt".to_string(),
                 ..Default::default()
             },
-            // The same derivation `mint_authority_grant` uses. A fixture that
-            // minted less than the real path does would test a grant the system
-            // never issues.
             constraints: AuthorityConstraintSet::for_approval(
                 request,
                 request.bind_act().as_ref(),
@@ -1183,8 +962,6 @@ mod tests {
         normalize::workspace_settings_section_write(WORKSPACE_ID, "models", &value).unwrap()
     }
 
-    /// A card shows one value; Once spends only on that value, and a different
-    /// value by the same run is asked about afresh.
     #[tokio::test]
     async fn a_once_grant_for_one_settings_value_does_not_cover_another() {
         let actor = actor("authz-once-value.db").await;
@@ -1202,12 +979,9 @@ mod tests {
             authorize(&actor, &other).await.unwrap(),
             AuthorityDecision::ApprovalRequired(AuthorityReason::WorkspaceSettingsCapability)
         );
-        // The different value did not spend it: the shown value still lands.
         assert!(authorize(&actor, &shown).await.unwrap().is_allowed());
     }
 
-    /// The same for an MCP write: a Once approval of one configuration is not
-    /// spent by another configuration under the same name and mutation.
     #[tokio::test]
     async fn a_once_grant_for_one_mcp_configuration_does_not_cover_another() {
         let actor = actor("authz-once-mcp.db").await;
@@ -1220,8 +994,6 @@ mod tests {
         assert!(authorize(&actor, &shown).await.unwrap().is_allowed());
     }
 
-    /// A Once grant persisted before the act binding existed carries no
-    /// `ExactAct`. It covers nothing, so the operator is asked again.
     #[tokio::test]
     async fn a_once_grant_that_binds_no_act_is_asked_about_again() {
         let actor = actor("authz-once-legacy.db").await;
@@ -1238,9 +1010,6 @@ mod tests {
         );
     }
 
-    /// A Once grant whose act binding the scrub migration blanked, stored the
-    /// way that migration leaves it, still loads and authorizes nothing, not
-    /// even the act it was minted for.
     #[tokio::test]
     async fn a_once_grant_with_a_scrubbed_act_binding_is_asked_about_again() {
         let actor = actor("authz-once-scrubbed.db").await;
@@ -1265,8 +1034,6 @@ mod tests {
         );
     }
 
-    /// Standing means "this kind of act": it is minted without an act binding
-    /// and covers every value written to its section.
     #[tokio::test]
     async fn a_standing_grant_covers_every_value_of_its_section() {
         let actor = actor("authz-standing-value.db").await;
@@ -1282,14 +1049,6 @@ mod tests {
         }
     }
 
-    /// The turn a `Turn` grant is compared against must come from the durable
-    /// row, not the live process.
-    ///
-    /// This is the regression for the suspended-approval path: `ensure_successor_turn`
-    /// moves `jobs.current_turn_id` to the successor and never touches
-    /// `process_state`, so an authorization that read the process would compare
-    /// against the turn the run suspended FROM and refuse the very write the
-    /// operator approved "for this turn".
     #[tokio::test]
     async fn the_turn_anchor_comes_from_the_durable_row() {
         let db = cairn_core_base::storage::migrated_test_db("authz-turn-anchor.db").await;
@@ -1321,8 +1080,6 @@ mod tests {
                     (),
                 )
                 .await?;
-                // The successor turn is recorded on the job exactly as
-                // `ensure_successor_turn` records it on the suspended path.
                 conn.execute(
                     "UPDATE jobs SET current_turn_id = 'turn-successor' WHERE id = 'j'",
                     (),
@@ -1344,7 +1101,6 @@ mod tests {
     #[tokio::test]
     async fn ordinary_work_is_direct_and_leaves_no_authorization_trace() {
         let actor = actor("authz-direct.db").await;
-        // A project-scoped place is not a boundary in v1.
         let project = AuthorityRequest::new(
             cairn_common::authorization::AuthorityScope::new(
                 cairn_common::authorization::AuthorityPlace::Project {
@@ -1363,7 +1119,6 @@ mod tests {
             authorize(&actor, &project).await.unwrap(),
             AuthorityDecision::Direct
         );
-        // Direct work must not pay for authorization bookkeeping.
         assert!(recent_decisions(&actor.db, 10).await.unwrap().is_empty());
     }
 
@@ -1376,7 +1131,6 @@ mod tests {
             gate(&actor, &request).await.unwrap(),
             AuthorityDecision::ApprovalRequired(AuthorityReason::WorkspaceToolCapability)
         );
-        // The prompt is journaled with its stable reason and cites no grant.
         let prompted = recent_decisions(&actor.db, 10).await.unwrap();
         assert_eq!(prompted.len(), 1);
         assert_eq!(prompted[0].outcome, "approval_required");
@@ -1416,7 +1170,6 @@ mod tests {
         grant_issue.provenance.appearance_snapshot = Some(appearance_snapshot.clone());
         let grant = issue_grant(&actor.db, grant_issue).await.unwrap();
 
-        // Standing authority is reusable, and every allow cites the grant.
         for _ in 0..2 {
             let decision = authorize(&actor, &request).await.unwrap();
             assert_eq!(
@@ -1440,8 +1193,6 @@ mod tests {
             .all(|event| event.appearance_snapshot.as_ref() == Some(&appearance_snapshot)));
     }
 
-    /// An instrument holds no authority: even a standing grant for the exact
-    /// scope does not answer for a page write, and no prompt is raised.
     #[tokio::test]
     async fn an_instrument_never_crosses_a_boundary_even_with_a_standing_grant() {
         let mut actor = actor("authz-instrument.db").await;
@@ -1471,8 +1222,6 @@ mod tests {
         }
     }
 
-    /// Stored principals predate `actor` and `instrument`, and keep decoding;
-    /// a principal without them serializes exactly as before.
     #[test]
     fn principal_json_round_trips_with_and_without_the_typed_actor() {
         let legacy =
@@ -1533,12 +1282,9 @@ mod tests {
             .await
             .unwrap();
 
-        // The gate peeks without spending it, so deciding whether to prompt does
-        // not consume the operator's single use.
         assert!(gate(&actor, &request).await.unwrap().is_allowed());
         assert!(gate(&actor, &request).await.unwrap().is_allowed());
 
-        // The pre-persist check is what spends it.
         assert!(authorize(&actor, &request).await.unwrap().is_allowed());
         assert_eq!(
             authorize(&actor, &request).await.unwrap(),
@@ -1583,7 +1329,6 @@ mod tests {
     #[tokio::test]
     async fn a_grant_authorizes_only_the_mutation_the_operator_was_shown() {
         let actor = actor("authz-narrow.db").await;
-        // Approving "reconfigure linear" must not also approve deleting it.
         let reconfigure = mcp_request("linear", AuthorityMutation::Update);
         issue_grant(
             &actor.db,
@@ -1630,7 +1375,6 @@ mod tests {
             AuthorityDecision::Direct
         );
 
-        // An unclassified section fails closed rather than defaulting to direct.
         let unknown = normalize::workspace_settings_write(WORKSPACE_ID, "futureThing").unwrap();
         assert_eq!(
             gate(&actor, &unknown).await.unwrap(),
@@ -1645,7 +1389,6 @@ mod tests {
         let actor = actor("authz-expiry.db").await;
         let request = mcp_request("linear", AuthorityMutation::Update);
         let mut spec = issue(&request, AuthorityLifetimeKind::Standing);
-        // Already past by the time it is written.
         spec.expires_at = Some(1);
         issue_grant(&actor.db, spec).await.unwrap();
 
@@ -1661,8 +1404,6 @@ mod tests {
         let request = mcp_request("linear", AuthorityMutation::Update);
         let mut spec = issue(&request, AuthorityLifetimeKind::Session);
         spec.session_id = None;
-        // Quietly widening this to standing would hand over far more than the
-        // operator agreed to; quietly narrowing it would strand the run.
         assert!(issue_grant(&actor.db, spec).await.is_err());
     }
 }

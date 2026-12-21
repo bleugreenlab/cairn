@@ -1,9 +1,3 @@
-//! Page resource contracts.
-//!
-//! A page is a small sandboxed app a thread owns: a versioned `page` artifact
-//! stored as `pages/<name>`, rendered as a facet of its thread, whose only I/O
-//! is the bridge its frame talks to. A page written on an issue node is a draft
-//! that renders on that node and never reaches the project index.
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;

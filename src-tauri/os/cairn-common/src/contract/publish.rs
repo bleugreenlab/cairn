@@ -1,8 +1,3 @@
-//! The publish action and publication ledger (cairn/5962).
-//!
-//! One resource is both: appending `{action:"start"}` asks for a publication,
-//! and reading it lists publications newest first. Each publication is a grid
-//! of targets by legs, a row per (target, leg), and each leg has a log.
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;

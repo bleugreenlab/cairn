@@ -1,20 +1,3 @@
-//! Authority over thread-owned buckets: what a thread holds at a bucket
-//! place, and how it hands some of that to its own child issues.
-//!
-//! The owning thread holds read and write on its buckets with no grant
-//! (`policy::classify`). Any other run holds what a live grant gives it. A
-//! thread may delegate to an issue whose nearest thread ancestor is itself, up
-//! to its own access at the place and never more, with no operator card: the
-//! parent edge, the granting thread and the cap are all read here from
-//! storage, and what the caller asks for is only checked against them. Wider
-//! access is the recipient's to ask the operator for.
-//!
-//! A delegated grant holds `GrantHolder::Issue { under_thread }`, so it stops
-//! covering at match time when the issue resolves, moves away from the
-//! thread, or the thread closes. The hooks here and in the issue and thread
-//! transactions make that ending visible: lapsed, with a reason, and
-//! journaled.
-
 use cairn_common::authorization::{
     AuthorityAudience, AuthorityConstraint, AuthorityConstraintSet, AuthorityContext,
     AuthorityGrant, AuthorityLifetime, AuthorityPrincipal, AuthorityProvenance, AuthorityRequest,
@@ -32,7 +15,6 @@ use super::WORKSPACE_ID;
 use cairn_core_base::run_context::AuthenticatedAgent;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// What minted a delegated grant.
 pub const DELEGATION_ISSUER: &str = "thread_delegation";
 
 fn now() -> i64 {
@@ -292,9 +274,6 @@ async fn place_address(run_db: &LocalDb, grants_db: &LocalDb, place: &BucketPlac
     }
 }
 
-/// What `facts` may do at `place`: everything for the owning thread, and
-/// otherwise each act a live standing grant covers. Also the ids of the
-/// grants that formed it, so a delegation from it ends when they do.
 pub async fn effective_access(
     grants_db: &LocalDb,
     facts: &HolderFacts,
@@ -615,8 +594,6 @@ pub async fn detach(
     .map_err(|error| error.to_string())
 }
 
-/// Revoke a grant this thread delegated, attributed to `revoker`. Only a run
-/// of the delegating thread may; the grant's own holder cannot.
 pub async fn revoke_delegated(
     run_db: &LocalDb,
     grants_db: &LocalDb,
@@ -651,9 +628,6 @@ pub async fn revoke_delegated(
     .map_err(|error| error.to_string())
 }
 
-/// After `issue_id`'s parent edge changed, in the same transaction: lapse
-/// every grant a thread delegated to it or to an issue beneath it that the
-/// thread no longer parents (`reparented`).
 pub async fn lapse_reparented_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -715,7 +689,6 @@ pub async fn lapse_reparented_conn(
     Ok(())
 }
 
-/// In an issue's resolving transaction: lapse every grant its runs hold.
 pub async fn lapse_for_resolved_issue_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -732,8 +705,6 @@ pub async fn lapse_for_resolved_issue_conn(
     Ok(())
 }
 
-/// In a thread's closing transaction: lapse every grant it delegated.
-/// Reopening the thread revives none of them.
 pub async fn lapse_for_closed_thread_conn(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -872,7 +843,6 @@ mod tests {
                 );
             }
         }
-        // A run of another project is refused before any request exists.
         let mut foreign = facts_for(&db, "r-other").await.unwrap();
         foreign.project_id = "elsewhere".into();
         assert!(
@@ -915,7 +885,6 @@ mod tests {
                 );
             }
         }
-        // Segment containment: a sibling that shares a prefix is not covered.
         assert_eq!(
             ask(&db, "r-child", &place(&["database"]), BucketAct::Read).await,
             needs_grant()
@@ -924,12 +893,10 @@ mod tests {
             ask(&db, "r-child", &place(&[]), BucketAct::Read).await,
             needs_grant()
         );
-        // The issue that is not this thread's child holds nothing.
         assert_eq!(
             ask(&db, "r-stranger", &place(&["data"]), BucketAct::Read).await,
             needs_grant()
         );
-        // The act is the node's own; the thread is the decision actor.
         let write = grants
             .iter()
             .find(|grant| grant.scope.action == cairn_common::authorization::AuthorityAction::Write)
@@ -983,7 +950,6 @@ mod tests {
     async fn delegation_is_capped_and_only_to_a_child_from_an_open_thread() {
         let db = fixture("bucket-delegate-refusals").await;
         let at = place(&["data"]);
-        // Not to an issue another thread parents.
         let error = delegate(
             &db,
             &db,
@@ -995,7 +961,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("own child issues"), "{error}");
-        // Not from an issue's node.
         let error = delegate(
             &db,
             &db,
@@ -1008,8 +973,6 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("acts for no thread"), "{error}");
 
-        // A thread holding only a standing read on the owner's bucket hands
-        // on a read, never a write.
         let source = AuthorityGrant {
             id: "g-ro".into(),
             scope: at.scope(cairn_common::authorization::AuthorityAction::Read),
@@ -1062,7 +1025,6 @@ mod tests {
             ask(&db, "r-stranger", &place(&["data", "f"]), BucketAct::Read).await,
             AuthorityDecision::AllowedByGrant { .. }
         ));
-        // Revoking the source ends what was delegated from it.
         store::revoke_grant(&db, "g-ro", Some("operator"), 2)
             .await
             .unwrap();
@@ -1078,7 +1040,6 @@ mod tests {
             needs_grant()
         );
 
-        // A closed thread delegates nothing.
         db.execute(
             "UPDATE threads SET status = 'closed' WHERE id = 't-owner'",
             (),
@@ -1123,10 +1084,6 @@ mod tests {
         }
     }
 
-    /// A revocation that commits while a delegation is being recorded cannot
-    /// leave the delegated grant usable: the delegation claims its sources in
-    /// its own transaction, and a delegated grant answers only while every
-    /// source is live.
     #[tokio::test]
     async fn a_delegation_never_outlives_its_source_whichever_commits_first() {
         let db = fixture("bucket-source-race").await;
@@ -1144,8 +1101,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // The revocation committed after the delegation read its cap, so its
-        // cascade found nothing to end; the matcher still refuses.
         db.execute(
             "UPDATE authority_grants SET revoked_at = 2 WHERE id = 'g-ro'",
             (),
@@ -1163,8 +1118,6 @@ mod tests {
             needs_grant()
         );
 
-        // Recording a delegation from a source that is no longer live writes
-        // nothing.
         let mut child = thread_read("g-child", &at);
         child.constraints = AuthorityConstraintSet::new(vec![AuthorityConstraint::Holder {
             holder: GrantHolder::Issue {
@@ -1186,7 +1139,6 @@ mod tests {
         assert!(store::delegate_grants(&db, delegation, 3).await.is_err());
         assert!(store::get_grant(&db, "g-child").await.unwrap().is_none());
 
-        // Two live delegations at one key cannot both stand.
         store::insert_grant(&db, &thread_read("g-ro2", &at))
             .await
             .unwrap();
@@ -1218,7 +1170,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // At match time, before any hook: the issue's own status decides.
         db.execute(
             "UPDATE issues SET status = 'closed' WHERE id = 'i-child'",
             (),
@@ -1314,7 +1265,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // The grandchild's nearest thread is the owner too, through its parent.
         let sub = delegate(
             &db,
             &db,
@@ -1335,7 +1285,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Refused at match time before the hook runs.
         assert_eq!(
             ask(&db, "r-child", &place(&[]), BucketAct::Read).await,
             needs_grant()

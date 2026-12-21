@@ -1,8 +1,3 @@
-//! Node/task coordination resource contracts.
-//!
-//! Verbatim `ResourceContract` table entries, assembled into
-//! `RESOURCE_CONTRACTS` by the module facade in table order.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
@@ -44,8 +39,6 @@ pub(crate) const JOB_TODOS_CONTRACT: ResourceContract =
         ],
     };
 
-/// Filing a check request: one suite (or several) on this node's head or a
-/// named revision. Shared by a node's, a task's and a thread's checks.
 const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
     mode: ChangeMode::Append,
     required: &[],
@@ -303,14 +296,11 @@ pub(crate) const NODE_CALLS_CONTRACT: ResourceContract = ResourceContract {
     }],
 };
 
-/// A questions collection's read keys, the same at a node and a thread.
 const QUESTIONS_PROJECTIONS: &[ProjectionSpec] = &[ProjectionSpec {
     key: "state",
     values: "open | lapsed | answered | handled | moot | withdrawn: only questions in that state",
 }];
 
-/// Asking: one act, whose example is home-relative, so a node's and a
-/// thread's questions collections offer it identically.
 const ASK_QUESTION: MutationSpec = MutationSpec {
             mode: ChangeMode::Append,
             required: &[QUESTIONS],
@@ -351,8 +341,6 @@ const ASK_QUESTION: MutationSpec = MutationSpec {
             example: "write({changes:[{target:\"cairn:~/questions\",mode:\"append\",payload:{questions:[{question:\"...\",options:[{label:\"...\",description:\"...\"}],multiSelect:false}]}}]})",
         };
 
-/// What answering one question accepts, at a node and a thread alike; only
-/// the example's address differs.
 const ANSWER_QUESTION_KEYS: &[KeySpec] = &[
     ANSWER,
     ANSWERS,
@@ -394,7 +382,7 @@ pub(crate) const NODE_QUESTION_CONTRACT: ResourceContract =
                 optional: ANSWER_QUESTION_KEYS,
                 authority: Authority::Anyone,
                 label: ANSWER_QUESTION_LABEL,
-                example: "write({changes:[{target:\"cairn://p/PROJ/1/1/planner/questions/q-1\",mode:\"patch\",payload:{answers:[{index:0,selection:\"Option A\"},{index:1,text:\"free-form answer\"}]}}]})", // single-question shorthand: payload:{answer:\"Option 1\"}
+                example: "write({changes:[{target:\"cairn://p/PROJ/1/1/planner/questions/q-1\",mode:\"patch\",payload:{answers:[{index:0,selection:\"Option A\"},{index:1,text:\"free-form answer\"}]}}]})",
             },
             MutationSpec {
                 mode: ChangeMode::Append,
@@ -407,8 +395,6 @@ pub(crate) const NODE_QUESTION_CONTRACT: ResourceContract =
         ],
     };
 
-/// A thread session's questions. `{name}` is the thread's path: `topic`, or
-/// `parent/child` for a child thread.
 pub(crate) const THREAD_QUESTIONS_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::ThreadQuestions,
@@ -437,7 +423,7 @@ pub(crate) const THREAD_QUESTION_CONTRACT: ResourceContract =
                 optional: ANSWER_QUESTION_KEYS,
                 authority: Authority::Anyone,
                 label: ANSWER_QUESTION_LABEL,
-                example: "write({changes:[{target:\"cairn://p/PROJ/topic/latency/questions/q-1\",mode:\"patch\",payload:{answers:[{index:0,selection:\"Option A\"},{index:1,text:\"free-form answer\"}]}}]})", // single-question shorthand: payload:{answer:\"Option 1\"}
+                example: "write({changes:[{target:\"cairn://p/PROJ/topic/latency/questions/q-1\",mode:\"patch\",payload:{answers:[{index:0,selection:\"Option A\"},{index:1,text:\"free-form answer\"}]}}]})",
             },
             MutationSpec {
                 mode: ChangeMode::Append,
@@ -487,8 +473,6 @@ pub(crate) const NODE_PERMISSION_CONTRACT: ResourceContract =
         }],
     };
 
-/// A sub-agent task's questions read and answer exactly as a node's do; only the
-/// address differs, so the projections and mutations are the node contract's.
 pub(crate) const TASK_QUESTIONS_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::TaskQuestions,

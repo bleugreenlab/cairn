@@ -1,14 +1,3 @@
-//! The cairn-inference facet's resources: `cairn://inference/*`.
-//!
-//! Every record is Cairn's own and the operator writes it at the index: the
-//! whole inventory replaced, or records added, replaced and removed by a
-//! patch, each validated as a whole. Records mirrored from bginf before it
-//! retired are adopted there too. Which model runs is placement's: a pool
-//! patch sets a detected pool's warm model and idle window and pins or
-//! releases a model there; a requests append asks for a model. One
-//! deployment's own resource starts or stops it by hand. Nothing here powers a
-//! machine.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;

@@ -1,14 +1,3 @@
-//! Write-side dispatcher for `cairn://` resource mutations.
-//!
-//! `dispatch_resource_change` gates each `(resource, mode)` pair against the
-//! contract table, then routes it to the owning resource-family submodule under
-//! `dispatch/`. Each family module re-matches its own arms verbatim and returns
-//! `Ok(None)` for pairs it does not own, so the chain below preserves the
-//! original single-`match` dispatch order and rejection paths. The contract
-//! gate, `append_payload`, and `wants_return_content` stay here as shared
-//! infrastructure; per-family payload parsing and arm bodies live in the
-//! submodules.
-
 mod actions;
 mod agents;
 mod artifacts;
@@ -111,15 +100,12 @@ use cairn_platform::stack::off_frame;
 use cairn_uri::CairnResource;
 use cairn_uri::ResourceKind;
 
-/// Who a resource write acts for: the verified desktop operator, or the run's
-/// job and that job's home URI.
 pub(super) enum Writer {
     Operator,
     Run { job_id: String, home: String },
 }
 
 impl Writer {
-    /// The principal a write names in what it records and answers.
     pub(super) fn principal(&self) -> &str {
         match self {
             Self::Operator => "operator",
@@ -145,10 +131,8 @@ pub(super) async fn writer(
     })
 }
 
-/// Who a pull-request merge or close journals as its actor: the verified
-/// desktop operator, or the authenticated run's home. `None` when the request
-/// is neither; the CLI's `_cairn_origin` stamp is never evidence of the
-/// operator, since an agent's own shell runs the CLI too.
+// WHY: the CLI's `_cairn_origin` stamp is never evidence of the operator, since
+// an agent's own shell runs the CLI too.
 pub(super) async fn resolution_attribution(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -166,8 +150,6 @@ fn append_payload(index: usize, item: &ChangeItem) -> ResourceMutationResult<&se
         .ok_or_else(|| build_failure(index, item, "mode=append requires payload"))
 }
 
-/// Build the "unsupported mutation" rejection by enumerating the resource's
-/// valid mutations from the contract table.
 fn render_unsupported(kind: ResourceKind, mode: ChangeMode) -> String {
     let mut out = format!(
         "Unsupported resource mutation: mode '{}' is not valid for this resource.",
@@ -191,9 +173,6 @@ fn render_unsupported(kind: ResourceKind, mode: ChangeMode) -> String {
     out
 }
 
-/// Build the "missing required key" rejection: the absent keys, every key
-/// the mutation accepts (typed, with notes), the example, and where the full
-/// contract reads.
 fn render_missing_keys(spec: &MutationSpec, missing: &[&str], full_ref: &str) -> String {
     let accepted = spec
         .accepted_keys_display()
@@ -207,8 +186,6 @@ fn render_missing_keys(spec: &MutationSpec, missing: &[&str], full_ref: &str) ->
     )
 }
 
-/// Collect the required keys (by canonical name) absent from the payload.
-/// Aliases count as present; an empty `required` set never reports a miss.
 fn missing_required_keys<'a>(
     spec: &'a MutationSpec,
     payload: Option<&serde_json::Value>,
@@ -227,9 +204,6 @@ fn missing_required_keys<'a>(
         .collect()
 }
 
-/// Build the "unknown payload key" rejection naming the offending keys and
-/// enumerating what the mutation does accept, mirroring the missing-key
-/// rejection so one round trip teaches the correct payload.
 fn render_unknown_keys(spec: &MutationSpec, unknown: &[&str], full_ref: &str) -> String {
     let accepted = match spec.accepted_keys_display() {
         Some(keys) => format!("Accepted keys: {keys}."),
@@ -257,14 +231,6 @@ fn render_unknown_keys(spec: &MutationSpec, unknown: &[&str], full_ref: &str) ->
     )
 }
 
-/// Collect the top-level payload keys the spec neither requires nor accepts.
-/// Aliases count as known, mirroring `missing_required_keys`, and so do the
-/// mutation's [`retired_noop_keys`]. A non-object or absent payload
-/// contributes no keys.
-///
-/// Only the top level is checked: the contract enumerates a mutation's payload
-/// shape, while the interior of a nested value (`{snapshot:{...}}`, a todo item,
-/// a settings sub-object) stays the handler's to validate.
 fn unknown_payload_keys<'a>(
     spec: &MutationSpec,
     retired: &[&str],
@@ -281,15 +247,6 @@ fn unknown_payload_keys<'a>(
         .unwrap_or_default()
 }
 
-/// Table-authoritative gate: confirm the (kind, mode) pair is supported, then
-/// shallow-check the payload's top-level keys against the contract in both
-/// directions — required keys must be present, and every key present must be
-/// one the mutation declares. Deep validation happens in the dispatch arm
-/// afterwards.
-///
-/// Rejecting unknown keys is what keeps a caller error from becoming phantom
-/// success: before this, a mistyped or unsupported key was silently dropped and
-/// the write reported as delivered (CAIRN #4136).
 pub(super) fn gate_resource_change(
     index: usize,
     item: &ChangeItem,
@@ -347,8 +304,6 @@ pub(super) fn gate_resource_change(
     let retired = retired_noop_keys(kind, item.mode);
     let payload = item.payload.as_ref();
 
-    // Track the closest near-miss so a rejection quotes the shape the caller was
-    // evidently reaching for rather than whichever one happens to be first.
     let mut closest: Option<(usize, &'static MutationSpec, Vec<&str>, Vec<&str>)> = None;
     for spec in &candidates {
         let missing = missing_required_keys(spec, payload);
@@ -367,8 +322,6 @@ pub(super) fn gate_resource_change(
     }
 
     let (_, spec, missing, unknown) = closest.expect("candidates is non-empty");
-    // A missing required key is reported ahead of an unknown one: it is the more
-    // fundamental error, and naming it first keeps the correction ordered.
     let full_ref =
         cairn_core::internal::resource_support::payload_keys::full_contract_ref(kind, &item.target);
     let mut error = if missing.is_empty() {
@@ -410,10 +363,6 @@ fn with_issue_message_hint(kind: ResourceKind, item: &ChangeItem, mut error: Str
     error
 }
 
-/// The resource's mutations under every other mode. Named after a refusal whose
-/// payload carries none of the quoted mutation's required keys, since such a
-/// payload was most likely meant for one of these (`{action:"stop"}` appended
-/// to a node is the node's stop patch).
 fn render_other_modes(kind: ResourceKind, mode: ChangeMode) -> String {
     let Some(contract) = contract_for(kind) else {
         return String::new();
@@ -435,9 +384,6 @@ fn render_other_modes(kind: ResourceKind, mode: ChangeMode) -> String {
 
 use cairn_common::adjustment::Adjustment;
 
-/// Resolve every resource payload to the one form it can mean, before a batch
-/// performs any effects. An item that has no such form is left as sent and
-/// returned as its failure, so the write refuses that item alone.
 pub(crate) async fn normalize_resource_payloads(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -472,13 +418,6 @@ pub(crate) async fn normalize_resource_payloads(
     (adjustments, failures)
 }
 
-/// A string `payload.executor` (`"linux"`, `"bginf-studio"`) on a mutation
-/// whose contract declares a selector object there, read against this runner's
-/// fleet as the selector it names: the item to dispatch in its place, with the
-/// adjustment its summary reports. `None` leaves the item as sent, including
-/// an object or `null` and every `executor` declared as something else (a
-/// fenced command's machine name). A string that names no one platform or
-/// machine refuses this item alone, where an invalid selector object would.
 fn executor_shorthand(
     orch: &Orchestrator,
     index: usize,
@@ -512,8 +451,6 @@ fn executor_shorthand(
     }
 }
 
-/// Whether `kind`'s `mode` writes take a placement selector object under
-/// `executor`, which is what a string there is read as.
 fn declares_selector(kind: ResourceKind, mode: ChangeMode) -> bool {
     candidate_specs(kind, mode)
         .iter()
@@ -521,7 +458,6 @@ fn declares_selector(kind: ResourceKind, mode: ChangeMode) -> bool {
         .any(|key| key.key == "executor" && matches!(key.ty, KeyType::Object))
 }
 
-/// Every resource whose writes choose a model through `models`, the allotment.
 const ALLOTMENT_KINDS: &[ResourceKind] = &[
     ResourceKind::NodeTasks,
     ResourceKind::NodeCalls,
@@ -535,11 +471,6 @@ const ALLOTMENT_KINDS: &[ResourceKind] = &[
     ResourceKind::ProjectResponse,
 ];
 
-/// The refusal for a write that still names a model key `models` retired.
-///
-/// The contract no longer declares these keys, so without this the gate would
-/// refuse them as merely unknown; a caller still sending `tier` believes it is
-/// choosing a model, and is told what replaced it instead.
 fn retired_model_keys_refusal(
     kind: ResourceKind,
     payload: Option<&serde_json::Value>,
@@ -560,8 +491,6 @@ fn retired_model_keys_refusal(
     }
 }
 
-/// Name the payload shapes a rejection did not quote, so a caller who aimed at
-/// the other one is not told to fix the wrong thing.
 fn render_alternatives(candidates: &[&'static MutationSpec], quoted: &MutationSpec) -> String {
     let mut out = String::from(" This mode also accepts a different payload shape:");
     for spec in candidates {
@@ -578,13 +507,6 @@ fn render_alternatives(candidates: &[&'static MutationSpec], quoted: &MutationSp
     out
 }
 
-/// Single dispatcher for resource-target mutations. `dry_run` selects between
-/// computing a preview summary (no side effects) and executing the mutation.
-///
-/// Gate-first: the contract table decides whether a `(kind, mode)` pair is
-/// routable before any typed parser runs. A rejection here enumerates the
-/// resource's valid mutations; the typed arms below still perform deep
-/// validation.
 pub async fn dispatch_resource_change(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -595,10 +517,8 @@ pub async fn dispatch_resource_change(
     dispatch_resource_change_under_store(orch, request, index, item, dry_run, None).await
 }
 
-/// [`dispatch_resource_change`] for a caller that holds the store guard of the
-/// project it is writing, as a write batch with file targets does. A resource
-/// that writes a declared-base relationship on that store runs under `held_store`
-/// rather than re-acquiring the non-reentrant lock.
+// WHY: a file-bearing write batch already holds this project's non-reentrant
+// store lock, which a declared-base write must use rather than re-acquire.
 pub async fn dispatch_resource_change_under_store(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -614,8 +534,6 @@ pub async fn dispatch_resource_change_under_store(
         Some((issue, note)) => (issue, Some(note)),
         None => (resource, None),
     };
-    // An artifact `replace` is carried out as the create it means, so it meets
-    // the gate and the writer as that create.
     let replaced_item = artifacts::replace_as_new_version(index, item, &resource)?;
     let replaced = replaced_item.is_some();
     let item = replaced_item.as_ref().unwrap_or(item);
@@ -634,11 +552,6 @@ pub async fn dispatch_resource_change_under_store(
             .map_err(|error| build_failure(index, item, error))?;
     }
 
-    // Optional structured echo of the post-mutation state, surfaced to UI
-    // renderers via the change result. Set by the issue, todos, and pack arms,
-    // and as `{tenet: <uri>}` by every door that proposes a tenet (a tenets
-    // append, an executions append, an issue create's execution block) so the
-    // transcript finds the proposal without parsing the summary.
     let mut applied_data: Option<serde_json::Value> = None;
     let mut deferred_pr_sync = None;
     let mut resume_gate = None;
@@ -975,11 +888,6 @@ pub async fn dispatch_resource_change_under_store(
             ),
         ));
     };
-    // Browser writes can opt into an inline post-action page read via
-    // `?return_content=true` on the target URI, halving the round-trip for a
-    // "navigate/click then read". Browser-scoped and best-effort: the mutation
-    // already applied, so a render failure rides along as appended text rather
-    // than failing the change.
     let summary = if !dry_run
         && wants_return_content(&item.target)
         && matches!(
@@ -1027,10 +935,7 @@ pub async fn dispatch_resource_change_under_store(
     })
 }
 
-/// Whether a browser write target opted into an inline post-action page read
-/// via `?return_content=true` on the target URI. The mutation path parses the
-/// resource without its query string, so the flag is read off the raw target.
-/// `return_content`, `return_content=true`, and `return_content=1` all enable it.
+// WHY: the resource parser drops the query string, so the flag is read off the raw target.
 fn wants_return_content(target: &str) -> bool {
     target
         .split_once('?')

@@ -144,8 +144,6 @@ impl Fixture {
             grandchild,
             base,
         };
-        // The child's session records an obsolete parent the current base no
-        // longer carries.
         assert!(!cairn_core_base::jj::revset_descends_from(
             &f.jj,
             &f.store,
@@ -262,12 +260,6 @@ impl Fixture {
     }
 }
 
-/// Rebuild reads the branch's one hold source: a branch whose immediate parent
-/// has an open conflict session is refused, preview included, and nothing it
-/// owns moves; once the parent's session is no longer open the same read
-/// releases it with nothing recorded to clean up. Accepting the parent's own
-/// rebuild then projects its new head onto every open PR on that branch,
-/// whichever job owns the PR, and leaves settled or other-branch PRs alone.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn rebuild_refuses_a_branch_held_behind_its_parents_open_conflict_session() {
@@ -319,7 +311,6 @@ async fn rebuild_refuses_a_branch_held_behind_its_parents_open_conflict_session(
         "action":"rebuild", "source_commit":f.source, "source_base":cut,
         "source_base_reason":"fixture child mint", "expected_tip":f.flagged,
     });
-    // Export failure is reported after acceptance and still carries the head.
     if let Err(error) = f.rebuild_node("child", rebuild, false).await {
         assert!(error.contains("Metadata accepted"), "{error}");
     }

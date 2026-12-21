@@ -1,16 +1,3 @@
-//! The cairn-models facet's resources: `cairn://models/*`.
-//!
-//! Reads render what Settings → Providers and Analytics show for the
-//! workspace; nothing here reveals a credential value. The writes are a
-//! session's stop and the accounts' sign-in, usage-refresh, plan and reset
-//! actions. Starting a sign-in crosses the
-//! `workspace/default/settings/accounts:write` boundary, the place
-//! `cairn://settings` `accounts` writes reach.
-//!
-//! Sessions are started and messaged through the doors that already exist for
-//! them (a delegated task, a home's messages), which the sessions affordances
-//! name as cross-actions rather than duplicate.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
@@ -87,7 +74,6 @@ const MODELS_SIGN_IN_CODE: KeySpec = KeySpec::new(
     "with submit_code: the code#state string Claude's sign-in page shows on its manual path",
 );
 
-/// The one `requirements` key every model door takes.
 const MODELS_REQUIREMENTS: KeySpec = KeySpec::new(
     "requirements",
     KeyType::Object,

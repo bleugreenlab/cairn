@@ -1,24 +1,14 @@
-//! The search resources: ranked full-text and read-only SQL over one corpus.
-//!
-//! The description is the feature's whole reference, since the affordance
-//! block and `cairn://help` render it: the scopes, both views' columns, the
-//! kind vocabulary, `hits()`, the lazy-column rules and every bound.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
 use serde::{Deserialize, Serialize};
 
-/// The verified text projection a lexical search matches instead of the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthoredSearch {
     Operator,
 }
 
-/// The `kind` filter's help: the public kinds of `SearchContentType` in its
-/// order. `cairn-common` cannot see that enumeration, so cairn-core's
-/// `the_kind_help_lists_every_public_kind` holds this text to it.
 pub const SEARCH_KIND_VALUES: &str =
     "comma list of issue, comment, artifact, chat_turn, message, post, tenet, thread_row, help, file, skill, agent, recipe, workflow, response, route";
 

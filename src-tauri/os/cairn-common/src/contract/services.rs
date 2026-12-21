@@ -1,10 +1,3 @@
-//! Service resource contracts.
-//!
-//! A service is a supervised process. A project declares one under
-//! `.cairn/services/<name>/` on its base branch; a thread writes one at
-//! `cairn:~/services/<name>` the way it writes a page. Either way its resource
-//! is also the acting home of its runs, and appending to it calls it, the way
-//! appending to a terminal sends it input.
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;

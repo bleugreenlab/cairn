@@ -1,15 +1,9 @@
-//! Operator-authorized removal of durable attachments.
-
 use cairn_core_base::attachments::{
     removal_preflight, remove_attachment, AttachmentError, RemovalOutcome, RemovalRequest,
 };
 use cairn_core_base::storage::LocalDb;
 use cairn_uri::{build_project_attachment_uri, AttachmentRef, AttachmentScopeRef};
 
-/// The operator's own removal, through a credential-proven door: journaled as
-/// the operator's act in the private database's authorization journal, then
-/// performed with the tombstone citing that journal row. An agent never comes
-/// here; it removes through the write path's operator approval.
 #[allow(clippy::too_many_arguments)]
 pub async fn remove_as_operator(
     db: &LocalDb,

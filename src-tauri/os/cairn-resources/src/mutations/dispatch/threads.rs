@@ -1,5 +1,3 @@
-//! First-class thread resource mutations.
-
 use super::super::{build_failure, payload_non_empty_str};
 use super::append_payload;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -13,9 +11,6 @@ use crate::db_rows;
 use cairn_core::internal::resource_support::sql_rows::PayloadUse;
 use cairn_core::internal::resource_support::sql_rows::TableShape;
 
-/// A thread payload's `model`: an atomic `{backend, model}` selection, or a
-/// bare model name that carries no provider (an empty backend, which
-/// [`cairn_core::threads::crud::create_with_admission`] reads as none named).
 fn thread_model_selection(
     value: &serde_json::Value,
 ) -> Result<cairn_core::models::ModelSelection, String> {
@@ -176,7 +171,6 @@ async fn owning_thread_id(
     .map_err(|error| error.to_string())
 }
 
-/// Ownership remains unchanged; an issue grant admits only typed row writes.
 async fn thread_write_scope(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -243,12 +237,6 @@ async fn thread_write_scope(
     Err(thread_db_refusal(project, home, issue_number))
 }
 
-/// The thread a write acts in, from exactly one source: an operator's row
-/// write acts for the one thread its typed origin names (a page's owner, or the
-/// thread the database browser is showing; only Rust sets it, and it never
-/// looks for a run), a project service's call acts for the thread its
-/// delegation names (a service's own standing run acts for none), and any other
-/// run acts in its own thread.
 async fn acting_thread_id(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -277,8 +265,6 @@ async fn acting_thread_id(
     run_thread_id(orch, request).await
 }
 
-/// The thread that owns the asking run's own job, resolved from the run's
-/// context (never from anything the request body says).
 pub(super) async fn run_thread_id(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -292,8 +278,6 @@ pub(super) async fn run_thread_id(
         .flatten()
 }
 
-/// The canonical home of the run's own thread, including a task spawned by
-/// its session. An issue's parent thread is deliberately not an acting thread.
 pub(super) async fn run_thread_home(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -312,8 +296,6 @@ pub(super) async fn run_thread_home(
     Some(cairn_uri::build_thread_uri(&project, &home))
 }
 
-/// A child thread's line to its parent (tenet 1510): both addresses, and what
-/// delivering to the parent needs.
 pub(super) struct ReportingLine {
     pub(super) child: String,
     pub(super) parent: String,
@@ -322,10 +304,6 @@ pub(super) struct ReportingLine {
 }
 
 impl ReportingLine {
-    /// Deliver `content` to the parent as a message from the asking run,
-    /// through the one funnel every agent's append to a thread takes, so it
-    /// wakes the parent as a peer message and carries the child's provenance.
-    /// Returns the message's canonical URI.
     pub(super) async fn send_to_parent(
         &self,
         orch: &Orchestrator,
@@ -361,24 +339,12 @@ impl ReportingLine {
 
 #[cfg(test)]
 thread_local! {
-    /// Makes the reporting-line read fail, so a test can show that a read
-    /// error refuses the write instead of routing it to the operator.
     pub(super) static REPORTING_LINE_READ_FAILS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
-/// When the asking run is a child thread's session or one of its tasks
-/// (tenet 1510): its line to its parent. A child reports to its parent, so the
-/// acts that reach the operator on a top-level thread's behalf (a
-/// `cairn://operator` claim, a tenet proposal) are carried to the parent as a
-/// message instead.
-///
-/// This chooses between two recipients, so it never falls to the more
-/// privileged one on an error: `Ok(None)` only when the run is proven not to
-/// report to a parent (no run, or a job whose reporting line, read by the one
-/// walk `cairn_db::lineage::reporting_line_conn` that also routes questions
-/// and failures, is the operator's), and any failed read is an `Err` that
-/// refuses the write with nothing sent.
+// WHY: this chooses between two recipients, so a failed read refuses the write
+// rather than falling to the operator, the more privileged one.
 pub(super) async fn child_reporting_line(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -433,7 +399,6 @@ pub(super) async fn child_reporting_line(
     }))
 }
 
-/// The thread a write acts for, by id and name, if it acts for one.
 pub(super) async fn acting_thread(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -441,9 +406,6 @@ pub(super) async fn acting_thread(
 ) -> Option<(String, String)> {
     let (db, project_id) = project_id(orch, project).await.ok()?;
     let acting = acting_thread_id(orch, request, project, &db, &project_id).await?;
-    // The asking thread may live in another project (a thread in A moving B's
-    // queued issues), so its name is looked up wherever the thread is, not in
-    // the target's list. The id is what a grant matches; the name is display.
     let mut name = None;
     for db in orch.db.all_dbs().await {
         if let Ok(Some(found)) = db
@@ -458,10 +420,6 @@ pub(super) async fn acting_thread(
     Some((acting, name))
 }
 
-/// The thread a write acts for, by id and name, only when that thread belongs
-/// to `project` itself. Membership is checked by id in the project's own
-/// database: a thread of another project that happens to share a name never
-/// qualifies.
 pub(super) async fn acting_thread_in_project(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -480,10 +438,8 @@ pub(super) async fn acting_thread_in_project(
     Some((acting, name))
 }
 
-/// Issue `number` of `project`'s semantic parent, as its row stands now.
 pub(super) struct IssueParents {
     pub(super) has_issue_parent: bool,
-    /// The parent thread's name, when the issue hangs from a thread.
     pub(super) thread: Option<String>,
 }
 
@@ -493,8 +449,6 @@ impl IssueParents {
     }
 }
 
-/// [`IssueParents`] of issue `number`, or `None` when there is no such issue
-/// (the filing's own resolution reports that).
 pub(super) async fn issue_parents(
     orch: &Orchestrator,
     project: &str,
@@ -519,8 +473,8 @@ pub(super) async fn issue_parents(
             };
             use cairn_core_base::storage::RowExt;
             let has_issue_parent = row.opt_text(0)?.is_some();
-            // A thread edge whose thread row is unreadable still counts as a
-            // parent: adoption must never paper over an existing edge.
+            // WHY: an unreadable thread row still counts as a parent, so adoption
+            // never papers over an existing edge.
             let thread = match (row.opt_text(1)?, row.opt_text(2)?) {
                 (Some(_), Some(name)) => Some(name),
                 (Some(id), None) => Some(id),
@@ -536,7 +490,6 @@ pub(super) async fn issue_parents(
     .map_err(|error| error.to_string())
 }
 
-/// A structured row write's payload: a column map, absent meaning empty.
 fn row_payload(item: &ChangeItem) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     match item.payload.as_ref() {
         None | Some(serde_json::Value::Null) => Ok(serde_json::Map::new()),
@@ -545,9 +498,7 @@ fn row_payload(item: &ChangeItem) -> Result<serde_json::Map<String, serde_json::
     }
 }
 
-/// The query a structured write's target carries. The resource parser drops
-/// it, so it is read off the raw target, the way the browser's
-/// `return_content` is.
+// WHY: the resource parser drops the query string, so it is read off the raw target.
 fn target_query(item: &ChangeItem) -> Result<Vec<cairn_common::query::QueryParam>, String> {
     item.target
         .split_once('?')
@@ -556,9 +507,6 @@ fn target_query(item: &ChangeItem) -> Result<Vec<cairn_common::query::QueryParam
         .map(Option::unwrap_or_default)
 }
 
-/// A row write that takes no query refuses one rather than ignoring it: a
-/// `where=` on an append or a row URI would otherwise read as a filter that
-/// did nothing.
 fn refuse_target_query(item: &ChangeItem, form: &str) -> Result<(), String> {
     if target_query(item)?.is_empty() {
         Ok(())
@@ -569,8 +517,6 @@ fn refuse_target_query(item: &ChangeItem, form: &str) -> Result<(), String> {
     }
 }
 
-/// The live shape of the table a structured write names, from the owning
-/// thread's store.
 async fn write_target_shape(scope: &WriteScope, table: &str) -> Result<TableShape, String> {
     let root = scope.db_root();
     if table == cairn_uri::RESERVED_TABLE_SEGMENT {
@@ -698,7 +644,7 @@ async fn mutate_db_grant(
                         "`{table}` is Cairn-owned; a grant never permits writes to Cairn-owned tables"
                     )));
                 }
-                // Revocation must work even after an owner drops the table.
+                // WHY: revocation must work even after an owner drops the table.
                 if granting {
                     let shape = write_target_shape(scope, table)
                         .await
@@ -769,10 +715,6 @@ async fn mutate_db_grant(
         Ok(format!("Revoked {to} row writes on {table_names} of {uri}"))
     }
 }
-
-// A thread has exactly one identifier: `name`. A payload still naming the
-// retired `title` is refused by the contract gate, whose rejection enumerates
-// the accepted keys and so points at `name` — no local check needed.
 
 pub(super) async fn dispatch(
     orch: &Orchestrator,
@@ -889,7 +831,6 @@ pub(super) async fn dispatch(
             } else {
                 RowKey::Unaddressed
             };
-            // An upsert may only update, so it is left to the store's cap.
             let room = if headlines::is_headlines(table) && !append.upsert {
                 headlines::make_room(&orch.db.local, &scope, append.rows.len())
                     .await
@@ -900,8 +841,6 @@ pub(super) async fn dispatch(
             let retiring = room.statements.len();
             let mut adjustments = append.adjustments.clone();
             adjustments.extend(room.adjustments);
-            // A bulk append is one `apply_write`, so its rows commit or roll
-            // back together, with any retirement that made room for them.
             let inserts = db_rows::append_sql(&shape, &append)
                 .map_err(|error| build_failure(index, item, error))?;
             let count = inserts.len();
@@ -997,8 +936,6 @@ pub(super) async fn dispatch(
             };
             let params = target_query(item).map_err(|error| build_failure(index, item, error))?;
             let payload = row_payload(item).map_err(|error| build_failure(index, item, error))?;
-            // A parent's acknowledgement of its child's headlines writes no row
-            // of the child's store, so it is not the owner's row write below.
             if mode == ChangeMode::Patch
                 && headlines::is_headlines(table)
                 && payload.contains_key("seen")
@@ -1250,9 +1187,6 @@ pub(super) async fn dispatch(
             .await
             .map(Some);
         }
-        // An agent asking for a top-level thread files a request; the thread
-        // exists only once the operator accepts it (tenet 1527). The operator
-        // creates threads directly through the app.
         (CairnResource::ProjectThreads { project }, ChangeMode::Append) => {
             let payload = append_payload(index, item)?;
             let name = payload_non_empty_str(payload, "name", &[])
@@ -1300,8 +1234,6 @@ pub(super) async fn dispatch(
             .await
             .map(Some);
         }
-        // The thread itself, top-level or a child. Dispatch delegated the
-        // address first, so a child arrives as its own home.
         (_, mode @ (ChangeMode::Patch | ChangeMode::Delete)) => {
             let Some((project, home)) = cairn_uri::thread_root(resource) else {
                 return Ok(None);
@@ -1438,12 +1370,6 @@ pub(super) async fn dispatch(
                             }
                         };
                     }
-                    // The placement default is the thread's, keyed by its id, so
-                    // it rides beside any metadata change and a rename leaves it
-                    // where it was.
-                    // Validated (and a name resolved) before anything is
-                    // written, like every other key here: a refused patch
-                    // applies none of its keys.
                     let placement_default = match payload.get("executor") {
                         Some(value) => Some(
                             cairn_core::internal::fleet::placement_default::prepare_patch(
@@ -1511,12 +1437,8 @@ pub(super) async fn dispatch(
                     let patched = if dry_run {
                         format!("Would patch thread {project}/{name}")
                     } else {
-                        // One update operation, the same one the desktop command
-                        // builds. The resource boundary validates and resolves
-                        // names; persistence — metadata, definition, status, and
-                        // the session establishment they imply — belongs to
-                        // `crud::update` alone, so an agent-side patch and a
-                        // desktop edit cannot reach different end states.
+                        // WHY: persistence belongs to `crud::update` alone, the operation the
+                        // desktop command builds, so agent and desktop edits cannot diverge.
                         let outcome = cairn_core::threads::crud::update_with_lifecycle(
                             orch,
                             &db,
@@ -1599,13 +1521,6 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
-/// Move a thread in the tree (tenet 1510): a patch of `{parent, name?}` on the
-/// thread's root, `parent` a top-level thread's URI to move under or `null` to
-/// make it top-level. The verified desktop operator moves any thread; a
-/// thread's session or its tasks move only its own child, to the top level
-/// or under another top-level thread. The move itself, its validation and
-/// that authority against the live tree are one transaction in
-/// [`cairn_core::threads::moves::move_thread`].
 #[allow(clippy::too_many_arguments)]
 async fn move_thread(
     orch: &Orchestrator,
@@ -1709,19 +1624,6 @@ async fn move_thread(
     Ok(moved.summary())
 }
 
-/// Ask the operator for a child thread beneath the top-level thread at
-/// `home` (tenets 1510, 1527): an append of `{name, jurisdiction,
-/// definition?, model?}` to `cairn://p/P/{parent}/threads` files a
-/// `create_thread` request, and the child exists only once the operator
-/// accepts it. The child is then a thread like any other (its own session,
-/// record, database and facilities, through the same birth), with a charter
-/// its parent writes inside its own.
-///
-/// Only a write positively resolved to the parent may ask (its session, a
-/// task it spawned, or a service call it delegated); every other writer,
-/// including one acting for no thread, is refused, so the operator asks the
-/// parent. A child cannot have children, so a child home has no `threads` collection
-/// at all (the address refuses it).
 #[allow(clippy::too_many_arguments)]
 async fn create_child_thread(
     orch: &Orchestrator,
@@ -1741,8 +1643,6 @@ async fn create_child_thread(
             "the payload is an object: {name, jurisdiction, definition?, model?}",
         ));
     };
-    // A thread's charter is its jurisdiction (tenet 1464): the one meaning
-    // `charter` can have here.
     let mut adjustments = Vec::new();
     if let Some(charter) = keys.remove("charter") {
         if keys.contains_key("jurisdiction") {
@@ -1777,7 +1677,7 @@ async fn create_child_thread(
         .ok_or_else(|| build_failure(index, item, "payload.name is required"))?;
     cairn_uri::thread_name::validate_child_thread_name(name)
         .map_err(|e| build_failure(index, item, e))?;
-    // The charter exactly as sent: the operator reads every byte of it.
+    // WHY: stored exactly as sent; the operator reads every byte of the charter.
     let jurisdiction = payload
         .get("jurisdiction")
         .and_then(|v| v.as_str())
@@ -1808,11 +1708,8 @@ async fn create_child_thread(
     let parent = thread_by_home(&db, &project_id, home)
         .await
         .map_err(|e| build_failure(index, item, e))?;
-    // Only the parent thread itself (its session, a task it spawned, or a
-    // service call delegated by it) creates its children, and only on positive
-    // proof: a write that resolves to no acting thread is refused, because a
-    // resource write cannot prove it comes from the operator (see `grants.rs`)
-    // and an issue agent or a standing service run resolves to none either.
+    // WHY: only positive proof admits: a resource write cannot prove it comes from
+    // the operator, and issue agents and standing service runs resolve to no thread.
     let parent_uri = cairn_uri::build_thread_uri(project, home);
     match acting_thread(orch, request, project).await {
         Some((acting, _)) if acting == parent.id => {}
@@ -1839,8 +1736,6 @@ async fn create_child_thread(
         cairn_core::operator_requests::create_thread::ThreadAsk {
             project_key: project.to_string(),
             parent: Some(cairn_uri::ThreadHome::top(parent.name.clone())),
-            // The thread just authorized as the asker, by id: never whichever
-            // thread holds that name by the time the ask is frozen.
             parent_id: Some(parent.id.clone()),
             name: name.to_string(),
             charter: jurisdiction.to_string(),
@@ -1854,11 +1749,6 @@ async fn create_child_thread(
     .await
 }
 
-/// File the request a thread collection append makes (tenet 1527): freeze
-/// the ask, file it without waiting, and answer in the one sentence the role
-/// prompt and docs use, with the request URI as data. Nothing about the
-/// thread exists until the operator accepts; a preview reads but writes
-/// nothing.
 #[allow(clippy::too_many_arguments)]
 async fn file_thread_request(
     orch: &Orchestrator,

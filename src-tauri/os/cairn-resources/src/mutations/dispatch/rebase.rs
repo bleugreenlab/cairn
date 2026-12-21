@@ -1,37 +1,3 @@
-//! The store-side actions on `cairn:~/rebase`.
-//!
-//! An agent's slot is a plain git worktree whose refs are downstream exports of
-//! the runner's private jj store, so nothing done there can move a branch's
-//! ancestry. This is the sanctioned request: it enqueues durable reconcile work
-//! and returns. No jj runs in the agent's slot, and there is deliberately no
-//! git/jj escape hatch beside it — the shared store stays the single authority on
-//! ancestry.
-//!
-//! `dismiss-acceptance` is the one repair for an `unknown` row of the
-//! acceptance journal (`orchestrator/base_advance/preparation.rs`), which
-//! otherwise refuses every writer of the branch forever. It is the owning
-//! node's to send, names the row, the branch's literal head and a reason, and
-//! retires the row without accepting anything: the journal's own helper does
-//! every check under the branch's reservation and the store lock, and nothing
-//! moves, exports, publishes or wakes.
-//!
-//! Two more actions concern the branch's catch-up mode (see
-//! `orchestrator::catch_up`). `catch-up-mode` sets or clears it, and is the
-//! operator's to approve: [`rebase_authority`] names the authority ahead of any
-//! side effect, the write handler raises the operator's card, and the dispatch
-//! re-derives the same request and consumes the grant just before it acts.
-//! `mark-reviewed` moves the owner's review mark forward and is direct: the
-//! operator decides which paths need review, the owner says what it has read.
-//!
-//! `rebuild` recovers a flagged branch onto its current base from coordinates
-//! its owner attests: the last clean source commit, the original cut and why
-//! it is one, and the flagged tip observed. It refuses while a run batch can
-//! still publish to the branch, and while the branch is held behind its
-//! parent's open conflict session. That hold is read from the parent's live
-//! session through `preparation::held_by_parent_conflict`, the one source of
-//! the rule; rebuild keeps no hold of its own. Accepting a rebuild retires only
-//! the obligations the rebuilt head discharges (`acceptance`).
-
 use std::path::Path;
 
 use super::super::{build_failure, payload_non_empty_str, target_resource_for_request};
@@ -45,35 +11,23 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
-/// What a `cairn:~/rebase` patch asks for, judged from its payload alone.
 #[derive(Debug, PartialEq, Eq)]
 enum RebaseAction<'a> {
     Replay {
         fingerprint: Option<&'a str>,
         take_committed_tip: bool,
         drop_incoming_reason: Option<&'a str>,
-        /// Cancel the run batch holding the branch at the mutation boundary
-        /// first, so the replay is not held behind it.
         cancel_holding_batch: bool,
     },
     FastForwardFromOrigin {
         base: bool,
     },
-    /// Combine this node's branch with origin's diverged copy in one
-    /// two-parent merge, pushed to origin as a fast-forward and then taken
-    /// into the store (`base_advance::merge_origin_into_branch`).
     MergeOrigin,
-    /// The bounded managed retry of a recovery fence's targeted repair
-    /// (`orchestrator/branch_recovery.rs`), brought forward.
     Repair,
-    /// Run the branch's newest declared regeneration again at its head
-    /// (`orchestrator/base_advance/regenerate.rs`).
     Regenerate,
     DismissAcceptance(Dismissal<'a>),
 }
 
-/// The coordinates a dismissal must name. The journal's helper re-checks all
-/// of them under the lock; this only refuses what can never be right.
 #[derive(Debug, PartialEq, Eq)]
 struct Dismissal<'a> {
     acceptance_id: &'a str,
@@ -98,8 +52,6 @@ fn present_key<'k>(payload: &serde_json::Value, keys: &[&'k str]) -> Option<&'k 
         .find(|key| payload.get(key).is_some_and(|value| !value.is_null()))
 }
 
-/// A full commit id in the spelling the journal stores: SHA-1 or SHA-256 hex,
-/// lower case. A prefix could name a different commit tomorrow.
 fn is_full_commit_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
         && value
@@ -146,7 +98,6 @@ fn parse_rebase_action(payload: &serde_json::Value) -> Result<RebaseAction<'_>, 
         return Ok(RebaseAction::Regenerate);
     }
     if action == "repair" {
-        // A repair retries the fence's recorded repair and nothing else.
         if let Some(key) = present_key(payload, &REPLAY_AND_FAST_FORWARD_KEYS) {
             return Err(format!(
                 "payload.{key} does not apply to action:'repair', which only retries the \
@@ -175,10 +126,6 @@ fn parse_rebase_action(payload: &serde_json::Value) -> Result<RebaseAction<'_>, 
     if resolution.is_some_and(|value| value != "take-committed-tip") {
         return Err("payload.resolution must be 'take-committed-tip' when provided".to_string());
     }
-    // The documented escape from the loss guard. It only means anything
-    // alongside the resolution whose whole-file restore does the dropping, so a
-    // request carrying it without one is confused about what it is asking for
-    // and is told so rather than obeyed.
     let drop_incoming_reason = payload_non_empty_str(payload, "drop_incoming_reason", &[]);
     if drop_incoming_reason.is_some() && resolution.is_none() {
         return Err("payload.drop_incoming_reason only applies to \
@@ -201,8 +148,6 @@ fn parse_rebase_action(payload: &serde_json::Value) -> Result<RebaseAction<'_>, 
 }
 
 fn parse_dismissal(payload: &serde_json::Value) -> Result<Dismissal<'_>, String> {
-    // A dismissal replays, resolves and fast-forwards nothing, so a key from
-    // those actions means the caller is asking for two things at once.
     if let Some(key) = present_key(payload, &REPLAY_AND_FAST_FORWARD_KEYS) {
         return Err(format!(
             "payload.{key} does not apply to action:'dismiss-acceptance', which replays, \
@@ -243,11 +188,8 @@ fn parse_dismissal(payload: &serde_json::Value) -> Result<Dismissal<'_>, String>
     })
 }
 
-/// Only the node that owns the branch may dismiss its debt or publish a merge
-/// onto it: the agent closest to the work, or a task it delegated (which runs
-/// under the same job). A foreign node, or a request from no run at all, is
-/// refused; there is no separate operator path here. `act` names the request
-/// in the refusal ("dismissing an acceptance").
+// WHY: deliberately no operator path; only the owning node or its tasks may
+// dismiss the branch's debt or publish a merge onto it.
 async fn authorize_branch_owner(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -353,11 +295,6 @@ async fn dismiss_acceptance(
     })
 }
 
-/// The `cairn:~/rebase` page's account of what the branch still owes the
-/// acceptance journal, and the repair for an `unknown` row. `head` is the
-/// branch's literal head from the page's pinned view, `None` when it cannot be
-/// read; the page then shows no expected head rather than a stale or guessed
-/// one. Empty when nothing is owed.
 pub(crate) fn acceptance_debt_section(
     debt: &Result<Vec<AcceptanceDebt>, String>,
     head: Option<&str>,
@@ -428,7 +365,6 @@ pub(crate) fn acceptance_debt_section(
     out
 }
 
-/// A parsed `catch-up-mode` payload.
 struct CatchUpSetting {
     mode: String,
     review_paths: Vec<String>,
@@ -475,8 +411,6 @@ fn parse_catch_up_setting(payload: &serde_json::Value) -> Result<CatchUpSetting,
     })
 }
 
-/// The authority a `catch-up-mode` write crosses, for `authorization::prepare`:
-/// `None` unless the change is that action on a node's rebase page.
 pub(crate) async fn rebase_authority(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -509,11 +443,6 @@ pub(crate) async fn rebase_authority(
     )
 }
 
-/// A `catch-up-mode` request resolved as far as it can be without the
-/// operator. For mode:'merge', `reviewed_through` is the commit the review
-/// mark lands on, already proven to be a base-branch commit, and `authority`
-/// names that commit: the operator approves a mark, not a spelling whose
-/// meaning could move while the card waits.
 struct CatchUpRequest {
     setting: CatchUpSetting,
     project_id: String,
@@ -522,18 +451,11 @@ struct CatchUpRequest {
     authority: cairn_common::authorization::AuthorityRequest,
 }
 
-/// Why a `catch-up-mode` request cannot proceed: `Invalid` when it cannot be
-/// read, `Refused` when no approval could make it succeed.
 enum CatchUpRefusal {
     Invalid(String),
     Refused(String),
 }
 
-/// Prepare and dispatch both derive the request here, so they name the same
-/// one. Every check that needs no privilege runs here, including resolving
-/// the review mark in the store, and preparation turns a failure into a
-/// refusal ahead of any card: no approval is spent on a request that could
-/// not succeed.
 async fn resolve_catch_up(
     orch: &Orchestrator,
     project: &str,
@@ -608,10 +530,6 @@ async fn resolve_catch_up(
     })
 }
 
-/// The commit a merge-mode review mark lands on: `revision` when given,
-/// proven to be a base-branch commit, or else the one merge base of the
-/// branch and its resolved base. Several merge bases name no one mark, so the
-/// caller must choose.
 async fn review_mark(
     orch: &Orchestrator,
     store: &std::path::Path,
@@ -649,8 +567,6 @@ async fn review_mark(
     .map_err(|error| format!("review mark worker failed: {error}"))?
 }
 
-/// Who is writing: the run's node home, or `operator` for a write no run makes.
-/// A run may write only for its own node.
 async fn writer(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -666,11 +582,6 @@ async fn writer(
     }
 }
 
-/// Cancel the run batch holding `branch` at the mutation boundary, for a
-/// replay that would otherwise defer behind it: that batch is validating a
-/// tip the replay supersedes. The branch's owner or the operator only, as for
-/// any rebase-state change. A batch already publishing is left to finish; its
-/// commit stands and the replay carries it.
 async fn cancel_holding(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -707,13 +618,6 @@ async fn cancel_holding(
     ))
 }
 
-/// The commit `revision` names, proven to lie in the branch base's history.
-///
-/// The landing gate is the mark's one reader, and it measures what the base
-/// changed from the mark to the tip it lands on, so the mark has to be
-/// a base-branch commit and nothing more. The branch need not contain it:
-/// an owner reviews the base's incoming commits before a merge catch-up
-/// brings them in, and the landing refusal names the target tip to mark.
 fn base_branch_commit(
     jj: &cairn_core_base::jj::JjEnv,
     store: &std::path::Path,
@@ -761,15 +665,7 @@ async fn set_catch_up_mode(
     payload: &serde_json::Value,
     dry_run: bool,
 ) -> Result<String, String> {
-    // Branches cut from this one are unaffected by its mode, finished or live:
-    // every consumer keys on the merge-mode bookmark itself, and a child is
-    // reconciled under its own name, so it still rebases onto this branch's
-    // tip, merge commit or not.
     let (project, number, exec_seq, node_id) = resource;
-    // Resolved again here, before the grant is consumed: a branch that moved
-    // while the card waited is refused without spending the approval, and a
-    // default mark that moved names a different act, which the grant does not
-    // cover.
     let CatchUpRequest {
         setting,
         project_id,
@@ -916,7 +812,6 @@ async fn mark_reviewed(
 
 mod acceptance;
 
-/// The payload keys only `rebuild` reads.
 const REBUILD_KEYS: [&str; 4] = [
     "source_commit",
     "source_base",
@@ -1077,8 +972,8 @@ async fn rebuild(
             batch.hold_clause()
         ));
     }
-    // Read under the store lock, where a parent's session is opened or
-    // settled, so the answer cannot change before the native call below.
+    // WHY: read under the store lock, where a parent's session opens or settles, so
+    // the answer holds through the native call below.
     if let Some(hold) =
         cairn_core::internal::orchestrator::base_advance::preparation::held_by_parent_conflict(
             &db, &store, &branch, &base,
@@ -1152,8 +1047,6 @@ pub(super) async fn dispatch(
     if !replay {
         return result;
     }
-    // Validation, cancellation and preview can finish before the replay
-    // service is called. Only that service can mint a request.
     let unminted = |text: String| {
         if text.starts_with("replay_request_id:")
             || text.starts_with("No replay request was minted;")
@@ -1244,9 +1137,8 @@ async fn dispatch_action(
                 parse_rebase_action(payload).map_err(|error| build_failure(index, item, error))?;
 
             let db = orch.db.for_project(project).await;
-            // Read, then release: the origin fetch and the replay below both
-            // wait on the store lock, which this same write batch may hold, so
-            // nothing here may keep a read open across them (cairn/5502).
+            // WHY: read, then release: the origin fetch and replay below wait on the
+            // store lock this same write batch may hold.
             let rows = crate::NodeRebaseRows::read(&db, project, *number, *exec_seq, node_id)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -1487,8 +1379,6 @@ mod tests {
     #[tokio::test]
     async fn rebuild_dispatch_denies_inherited_and_default_branches_before_store_access() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("rebuild-inherited.db").await);
-        // Child workflows have node addresses despite their delegation parent;
-        // ordinary child jobs resolve only through task addresses.
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
                VALUES ('proj-1','default','Project','proj','/repo','main',1,1);
@@ -1579,8 +1469,6 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:?}").contains("default branch"), "{error:?}");
 
-        // A recipe inherit node has no delegation parent to trigger the earlier
-        // shortcut; its frozen branch policy must independently deny rebuild.
         db.execute_script(
             "UPDATE jobs SET parent_job_id=NULL, branch='agent/parent', base_branch='main' WHERE id='child';",
         )
@@ -1599,8 +1487,6 @@ mod tests {
         name: &str,
     ) -> (Arc<cairn_core_base::storage::LocalDb>, Orchestrator) {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
-        // `agent/one` is an issue parent: every job ever cut from it is still
-        // in `jobs`, as 4113's 295 finished children are.
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
                VALUES ('proj-1', 'default', 'Project', 'proj', '/repo', 'main', 1, 1);
@@ -1662,11 +1548,6 @@ mod tests {
         }
     }
 
-    /// A real project store for the catch-up mode: `agent/one`, the builder's
-    /// branch, one commit past `base`, and `main` one commit past `base` on its
-    /// own line (`main_ahead`, which changes `src/a.rs` and which the branch
-    /// does not contain). The builder has a live run, `run-1`, that can ask
-    /// for the operator's card.
     struct CatchUpStore {
         db: Arc<cairn_core_base::storage::LocalDb>,
         orch: Orchestrator,
@@ -1706,8 +1587,6 @@ mod tests {
         let base = cairn_core_base::jj::bookmark_commit(&jj, &store, "main").unwrap();
         let branch_tip = cairn_core_base::jj::bookmark_commit(&jj, &store, "agent/one").unwrap();
         assert_ne!(base, branch_tip);
-        // `main` then moves one commit on, touching a review path, and the
-        // branch does not contain it: what a merge catch-up would bring in.
         let next = workspaces.path().join("next");
         cairn_core_base::jj::add_workspace(&jj, &store, &next, "agent/next", "main", None).unwrap();
         std::fs::create_dir_all(next.join("src")).unwrap();
@@ -1731,7 +1610,6 @@ mod tests {
 
         let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         let repo_sql = repo.path().to_string_lossy().replace('\'', "''");
-        // The builder's agent asks: its fence is what lets the write raise a card.
         let snapshot = serde_json::json!({
             "recipe": {
                 "id": "recipe-default", "name": "Recipe", "description": null,
@@ -1838,10 +1716,6 @@ mod tests {
         }])
     }
 
-    /// A review mark is a base-branch commit, the base the landing gate
-    /// measures from. A branch-only commit, or a name that resolves to
-    /// nothing, is never one whatever the operator approves, so the write is
-    /// refused while the batch is prepared and no card reaches the operator.
     #[tokio::test]
     async fn a_review_mark_outside_the_default_branch_is_refused_before_any_card() {
         let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
@@ -1852,9 +1726,6 @@ mod tests {
         assert_eq!(s.permission_requests().await, 0);
     }
 
-    /// Drive a `catch-up-mode` write marking `mark` through the real write
-    /// handler: exactly one card, naming the resolved commit, and nothing set
-    /// until the operator's approval sets the mode with that mark.
     async fn approve_catch_up(s: &CatchUpStore, mark: &str) {
         use cairn_core::internal::authorization::permission::{
             resolve_permission_request, testing::desktop_approval, PermissionAnswer,
@@ -1906,7 +1777,6 @@ mod tests {
         .unwrap();
         let mut result = write.await.unwrap();
         if result.contains("suspended pending authority approval") {
-            // The run parked on the card; its resume re-drives the batch.
             result = cairn_mcp::handlers::write::handle_write(&s.orch, &request).await;
         }
         assert!(result.contains("now catches up by merge"), "{result}");
@@ -1916,8 +1786,6 @@ mod tests {
         assert_eq!(s.permission_requests().await, 1, "still the one card");
     }
 
-    /// The commit a refusal or note tells the owner to mark: its
-    /// `through:"…"`, taken verbatim.
     fn instructed_mark(message: &str) -> String {
         let start = message
             .find("through:\"")
@@ -1935,7 +1803,6 @@ mod tests {
         }])
     }
 
-    /// The operator's merge mode on `agent/one`, reviewed through `base`.
     async fn merge_mode(
         s: &CatchUpStore,
     ) -> cairn_core::internal::orchestrator::catch_up::CatchUpMode {
@@ -1955,8 +1822,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Follow `message`'s mark-reviewed instruction verbatim as the owner, and
-    /// require it to succeed and move the mark to `expected`.
     async fn follow_mark_instruction(s: &CatchUpStore, message: &str, expected: &str) {
         let through = instructed_mark(message);
         assert_eq!(through, expected, "{message}");
@@ -1965,10 +1830,6 @@ mod tests {
         assert_eq!(s.mode().await.unwrap().reviewed_through, expected);
     }
 
-    /// cairn/7414: the landing gate refuses a merge whose base changed a
-    /// review path since the mark, and tells the owner to mark through the
-    /// target tip, a commit the branch does not contain. Followed verbatim,
-    /// that instruction succeeds and the gate then passes.
     #[tokio::test]
     async fn the_landing_refusals_mark_reviewed_instruction_succeeds_as_written() {
         let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
@@ -2002,7 +1863,6 @@ mod tests {
         .expect("the reviewed base no longer blocks the landing");
     }
 
-    /// Each review instruction names the declared parent, not main.
     #[tokio::test]
     async fn the_merge_notes_mark_reviewed_instruction_succeeds_as_written() {
         let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
@@ -2010,7 +1870,6 @@ mod tests {
         };
         let s = catch_up_store(&bin, "catch-up-parent-instruction.db").await;
         let jj = cairn_core_base::jj::environment(&s.orch.jj_binary_path, &s.orch.config_dir);
-        // The parent and main have independent incoming changes after the cut.
         let parent_ws = s._dirs[2].path().join("parent");
         cairn_core_base::jj::add_workspace(
             &jj,
@@ -2117,9 +1976,6 @@ mod tests {
         approve_catch_up(&s, &parent_tip).await;
     }
 
-    /// 4113's case: a branch other jobs were cut from asks for the mode. It is
-    /// a question for the operator, never a refusal, whether those children
-    /// are long finished or still running.
     #[tokio::test]
     async fn catch_up_mode_is_open_to_a_branch_other_work_was_cut_from() {
         let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
@@ -2145,7 +2001,6 @@ mod tests {
                         "{}",
                         authority.summary
                     );
-                    // With no reviewed_through, the mark is the one merge base.
                     assert!(authority.summary.contains(&s.base), "{}", authority.summary);
                 }
                 other => {
@@ -2158,16 +2013,12 @@ mod tests {
                 .unwrap();
         }
 
-        // Accepted still means subject to authority: with no run to ask for it,
-        // nothing is set.
         dispatch(orch, &request, 0, &item, false, &resource)
             .await
             .unwrap_err();
         assert!(s.mode().await.is_none());
     }
 
-    /// The default branch can never take the mode, so it is refused while the
-    /// batch is prepared, before any approval card could be raised for it.
     #[tokio::test]
     async fn catch_up_mode_refuses_the_default_branch_before_any_card() {
         let (db, orch) = catch_up_fixture("catch-up-default.db").await;

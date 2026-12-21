@@ -1,8 +1,3 @@
-//! Task resource contracts.
-//!
-//! Verbatim `ResourceContract` table entries, assembled into
-//! `RESOURCE_CONTRACTS` by the module facade in table order.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;

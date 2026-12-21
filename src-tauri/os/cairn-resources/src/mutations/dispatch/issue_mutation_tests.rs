@@ -169,8 +169,6 @@ async fn a_direct_message_to_a_merged_issues_agent_lands_on_the_issue_log() {
     );
 }
 
-/// Seed the `builder` node of a fresh issue as `job-checks`, optionally as a
-/// thread's home, and return its wakes URI, its checks URI, and the issue number.
 async fn seed_checks_node(orch: &Orchestrator, thread_home: bool) -> (String, String, i32) {
     let (issue_id, number) = seed_issue(orch).await;
     orch.db
@@ -392,7 +390,6 @@ async fn request_watch_delivers_one_redacted_notice_before_or_after_settlement()
         }
         withdraw_unrelated_run_request(&orch.db.local, &filed, 2).await;
         if !subscribe_first {
-            // The transition outbox has already drained when the watch is armed.
             drain_request_outbox(&orch).await.unwrap();
             apply(&orch, &subscribe).await.unwrap();
         }
@@ -494,10 +491,6 @@ async fn request_watch_follows_thread_session_rotation() {
     );
 }
 
-/// `subscribe`, `mute`, `unmute` and `unsubscribe` all resolve the `checks`
-/// alias to the one stored `condition` row, so a pending checks wake can be
-/// cancelled and a checks mute removed, and the read advertises that. Nothing
-/// derives a checks watch, so unsubscribing with no row records no opt-out.
 #[tokio::test]
 async fn checks_unsubscribe_is_advertised_and_reaches_the_stored_row() {
     let orch = seeded_orch().await;
@@ -602,9 +595,6 @@ async fn checks_unsubscribe_is_advertised_and_reaches_the_stored_row() {
     );
 }
 
-/// On a thread home, a `condition` whose ref is a checks URI once reached the
-/// SQL-condition table by id, deleted nothing, and reported success with the
-/// wake still armed. It now reaches the subscription row the checks alias stored.
 #[tokio::test]
 async fn condition_unsubscribe_by_checks_uri_on_a_thread_reaches_the_stored_row() {
     let orch = seeded_orch().await;
@@ -640,8 +630,6 @@ async fn condition_unsubscribe_by_checks_uri_on_a_thread_reaches_the_stored_row(
     );
 }
 
-/// A preview refuses exactly what apply refuses, for every stored-subscription
-/// write, and refusing writes nothing.
 #[tokio::test]
 async fn wake_previews_refuse_what_apply_refuses() {
     let orch = seeded_orch().await;
@@ -681,7 +669,6 @@ async fn wake_previews_refuse_what_apply_refuses() {
     }
 }
 
-/// Create a `CAIRN` project plus one issue; returns the issue id and number.
 async fn seed_issue(orch: &Orchestrator) -> (String, i32) {
     let clock = RealClock;
     let repo_path = tempfile::tempdir()
@@ -756,9 +743,6 @@ async fn seed_comment(
     .unwrap()
 }
 
-/// The label refs an issue write carries are a vocabulary the write may extend:
-/// naming a label nobody has created yet creates it rather than failing the
-/// whole change (CAIRN-3100).
 #[tokio::test]
 async fn creating_an_issue_with_an_unknown_label_creates_the_label() {
     let orch = seeded_orch().await;
@@ -815,8 +799,6 @@ async fn patching_an_issue_with_an_unknown_label_creates_the_label() {
         vec!["execution-fabric", "urgent"]
     );
 
-    // Re-attaching by the slug of a label created from prose reuses that label
-    // instead of minting a second row for the same words.
     let item = change_item(
         &format!("cairn://p/cairn/{number}"),
         ChangeMode::Patch,
@@ -832,9 +814,6 @@ async fn patching_an_issue_with_an_unknown_label_creates_the_label() {
     );
 }
 
-/// Incident ownership labels carry a full test id, so names in one module share
-/// a slug prefix longer than the id cap. Each must still be its own label, and
-/// the issue must carry and render every one.
 #[tokio::test]
 async fn patching_labels_whose_names_share_a_long_slug_prefix_attaches_each() {
     let orch = seeded_orch().await;
@@ -898,7 +877,6 @@ async fn read_collection_lists_comments_with_seq_source_and_content() {
         .unwrap();
     assert!(rendered.contains("first comment"));
     assert!(rendered.contains("second comment"));
-    // The raw UUID must NOT be surfaced as the comment identifier.
     assert!(!rendered.contains(&c1.id), "uuid leaked into: {rendered}");
 }
 
@@ -981,9 +959,6 @@ async fn issue_uri_append_still_creates_a_comment() {
     assert_eq!(listed[0].content, "a fresh comment");
 }
 
-/// A resource write carries no operator credential, so a pack that ships a
-/// native machine service cannot be put in place through `cairn://packs`; the
-/// refusal names Library › Browse, where the operator does it.
 #[tokio::test]
 async fn the_packs_resource_refuses_to_install_a_machine_service() {
     let orch = seeded_orch().await;
@@ -1042,8 +1017,6 @@ pub(super) async fn apply(
         .map(|change| change.summary)
 }
 
-/// Apply a change as if it came from `run_id`, so re-parenting records the
-/// caller's root job in `parent_job_id`.
 pub(super) async fn apply_as_run(
     orch: &Orchestrator,
     item: &ChangeItem,
@@ -1065,7 +1038,6 @@ pub(super) async fn apply_as_run(
         .map(|change| change.summary)
 }
 
-/// Create an extra issue in `project_id`; returns (issue id, number).
 pub(super) async fn add_issue(orch: &Orchestrator, project_id: &str, title: &str) -> (String, i32) {
     let issue = issue_crud::create(
         &orch.db.local,
@@ -1112,8 +1084,6 @@ pub(super) async fn parent_thread_id_of(orch: &Orchestrator, issue_id: &str) -> 
         .parent_thread_id
 }
 
-/// Seed a thread in `project_id`; returns its id. `migrated_from` gives it the
-/// issue number the thread cutover vacated, which stays a valid address for it.
 async fn add_thread(
     orch: &Orchestrator,
     project_id: &str,
@@ -1142,8 +1112,6 @@ async fn add_thread(
     id
 }
 
-/// The node recorded as having filed this issue, which is null for every issue
-/// nobody filed under an issue parent.
 async fn parent_job_id_of(orch: &Orchestrator, issue_id: &str) -> Option<String> {
     orch.db
         .local
@@ -1158,9 +1126,6 @@ async fn parent_job_id_of(orch: &Orchestrator, issue_id: &str) -> Option<String>
         .flatten()
 }
 
-/// Seed a thread in `project_id` together with its session job and a live run
-/// on that session — the shape an agent actually holds a thread in. Returns
-/// (thread id, session job id, run id).
 pub(super) async fn seed_thread_session_run(
     orch: &Orchestrator,
     project_id: &str,
@@ -1182,8 +1147,6 @@ pub(super) async fn seed_thread_session_run(
     (thread_id, session, run_id)
 }
 
-/// Append an issue to `CAIRN`'s collection as `run_id` would, carrying `parent`
-/// only when one is given. Returns the created issue's id and number.
 async fn create_issue_as_run(
     orch: &Orchestrator,
     run_id: &str,
@@ -1220,8 +1183,6 @@ async fn create_issue_as_run(
     found.pop().unwrap()
 }
 
-/// The branch a child would inherit from its current parent, straight from the
-/// resolver every execution launch consults.
 async fn parent_branch_of(orch: &Orchestrator, issue_id: &str) -> Option<String> {
     let issue_id = issue_id.to_string();
     orch.db
@@ -1236,7 +1197,6 @@ async fn parent_branch_of(orch: &Orchestrator, issue_id: &str) -> Option<String>
         .unwrap()
 }
 
-/// Run a SQL statement against the local db in a test.
 pub(super) async fn exec_sql(orch: &Orchestrator, sql: String) {
     orch.db
         .local
@@ -1251,7 +1211,6 @@ pub(super) async fn exec_sql(orch: &Orchestrator, sql: String) {
         .unwrap();
 }
 
-/// Read a single run's status string.
 async fn run_status_for(orch: &Orchestrator, run_id: &str) -> Option<String> {
     let run_id = run_id.to_string();
     orch.db
@@ -1269,14 +1228,9 @@ async fn run_status_for(orch: &Orchestrator, run_id: &str) -> Option<String> {
         .unwrap()
 }
 
-/// Seed a `CAIRN` project + issue + execution (seq 1) + agent job
-/// A REPL create and the node and task placement defaults read a named string
-/// as its object through dispatch: each previews exactly what the object does
-/// plus one shorthand note, and a name no machine answers to is refused.
 #[tokio::test]
 async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
     let orch = seeded_orch().await;
-    // A named machine both selector forms can reach.
     let _link = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
     let (number, _job, run_id) = seed_running_node(&orch).await;
     exec_sql(
@@ -1354,8 +1308,6 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
         );
     }
 
-    // Applied, a node or task default stores the canonical selector, the same
-    // one its object form stores.
     use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
     for (target, job) in [
         (node.clone(), "job-stop"),
@@ -1408,10 +1360,6 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
         assert_eq!(stored[0].name.as_deref(), Some("exec-a"), "{target}");
     }
 
-    // Applied, a REPL create hands `create_repl` the selector its object gives,
-    // and both spellings meet the same refusal there. This fixture's node has
-    // no committed head, so that refusal is the environment acquisition's,
-    // which comes after the selector is parsed and before resident placement.
     let mut refusals = Vec::new();
     for executor in [
         serde_json::json!("windows"),
@@ -1443,12 +1391,8 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
     );
 }
 
-/// (uri_segment `builder`) + a `live` run. Returns (issue number, job id,
-/// run id).
 pub(super) async fn seed_running_node(orch: &Orchestrator) -> (i32, String, String) {
     let (issue_id, number) = seed_issue(orch).await;
-    // The project created by seed_issue keys on CAIRN; recover its id from
-    // the issue so the execution/job/run FKs all resolve.
     let issue_id_for_lookup = issue_id.clone();
     let project_id = orch
         .db
@@ -1508,9 +1452,6 @@ async fn node_patch_stop_interrupts_live_run() {
         Some(serde_json::json!({"action": "stop"})),
     );
     apply(&orch, &item).await.unwrap();
-    // With no live backend process registered, stop's warm-park fallback
-    // finalizes the stale live run off the active set, so it is no longer
-    // 'live' — evidence the stop path actually ran against the resolved run.
     let status = run_status_for(&orch, &run_id).await;
     assert_ne!(
         status.as_deref(),
@@ -1519,9 +1460,6 @@ async fn node_patch_stop_interrupts_live_run() {
     );
 }
 
-/// Give the seeded node's run a live process and a session pinned to an
-/// account, as a Claude node mid-turn has: the account is on the session row
-/// and in the facts its launch registered.
 async fn seed_live_session(orch: &Orchestrator, job_id: &str, run_id: &str) {
     exec_sql(
         orch,
@@ -1568,7 +1506,6 @@ async fn a_live_node_is_a_session_seen_through_the_models_facet() {
     assert_eq!(session.backend_session_id.as_deref(), Some("sess-stop"));
     assert_eq!(session.started_at, Some(5));
     assert_eq!(session.host, "local");
-    // Starting, not yet idle: busy.
     assert_eq!(session.state, SessionState::Busy);
     let node = session.node_uri.as_deref().expect("resolves to its node");
     assert!(node.ends_with(&format!("/{number}/1/builder")), "{node}");
@@ -1615,8 +1552,6 @@ async fn stopping_a_session_is_stopping_its_node() {
     let (_, session_run, session_job, session_attached) =
         stopped(|_| "cairn://models/sessions/sess-stop".to_string()).await;
 
-    // One stop, two addresses: the run, the job, and the process attachment
-    // all end where a node stop leaves them.
     assert_eq!(session_run, node_run);
     assert_eq!(session_job, node_job);
     assert_eq!(session_attached, node_attached);
@@ -1635,9 +1570,6 @@ async fn stopping_an_unknown_session_points_at_the_live_list() {
 
 #[tokio::test]
 async fn node_patch_merge_without_pr_still_errors() {
-    // Reordering stop before the PR gate must not regress the PR-action
-    // path: merge/close/refresh on a node with no merge_requests row still
-    // returns the 'no PR yet' error.
     let orch = seeded_orch().await;
     let (number, _job_id, _run_id) = seed_running_node(&orch).await;
     let item = change_item(
@@ -1660,7 +1592,6 @@ async fn node_patch_stop_dry_run_describes_without_stopping() {
     dispatch_resource_change(&orch, &request(), 0, &item, true)
         .await
         .unwrap();
-    // A dry run leaves the run untouched.
     assert_eq!(
         run_status_for(&orch, &run_id).await.as_deref(),
         Some("live")
@@ -1677,7 +1608,6 @@ async fn patch_status_closed_resolves_issue() {
         Some(serde_json::json!({"status": "closed"})),
     );
     let summary = apply(&orch, &item).await.unwrap();
-    // With nothing live and no branch, the reply is the status alone.
     assert_eq!(
         summary,
         format!("Patched issue cairn/{number} (status=closed)")
@@ -1708,7 +1638,6 @@ async fn patch_status_merged_resolves_issue() {
     assert!(issue.merged_at.is_some());
 }
 
-/// Read an issue by its project-scoped number.
 async fn issue_by_number(orch: &Orchestrator, number: i32) -> cairn_core::models::Issue {
     let id = orch
         .db
@@ -1727,7 +1656,6 @@ async fn issue_by_number(orch: &Orchestrator, number: i32) -> cairn_core::models
     issue_crud::get(&orch.db.local, &id).await.unwrap().unwrap()
 }
 
-/// A running node and a queued one beside it.
 async fn seed_running_and_queued(orch: &Orchestrator) -> (i32, String) {
     let (number, _job_id, run_id) = seed_running_node(orch).await;
     exec_sql(
@@ -1749,8 +1677,6 @@ async fn job_status_for(orch: &Orchestrator, job_id: &'static str) -> Option<Str
         .unwrap()
 }
 
-/// Live work does not hold a resolution back: the first write stops what is
-/// running, cancels what never started, and its reply names both.
 #[tokio::test]
 async fn patch_status_closed_with_live_work_resolves_and_reports_it() {
     let orch = seeded_orch().await;
@@ -1796,8 +1722,6 @@ async fn patch_status_closed_with_live_work_resolves_and_reports_it() {
     );
 }
 
-/// `confirm` is a retired key: a caller still sending it gets exactly what a
-/// caller without it gets, whatever its value.
 #[tokio::test]
 async fn a_payload_still_carrying_confirm_behaves_as_one_without_it() {
     for confirm in [serde_json::json!(true), serde_json::json!(false)] {
@@ -1830,8 +1754,6 @@ async fn a_payload_still_carrying_confirm_behaves_as_one_without_it() {
         );
     }
 
-    // Without a resolution it changes nothing either: the rest of the write
-    // applies as written.
     let orch = seeded_orch().await;
     let (_issue_id, number) = seed_issue(&orch).await;
     let item = change_item(
@@ -1845,7 +1767,6 @@ async fn a_payload_still_carrying_confirm_behaves_as_one_without_it() {
     );
     assert_eq!(issue_by_number(&orch, number).await.title, "Renamed");
 
-    // Without the key, the line is absent.
     let item = change_item(
         &format!("cairn://p/cairn/{number}"),
         ChangeMode::Patch,
@@ -1857,9 +1778,6 @@ async fn a_payload_still_carrying_confirm_behaves_as_one_without_it() {
 
 const CONFIRM_IGNORED: &str = "`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.";
 
-/// A refusal has to be true of the whole write. A combined patch that renames
-/// the issue and marks it merged over an open PR must leave the title alone,
-/// or a caller retrying "the same write" repeats the rename.
 #[tokio::test]
 async fn a_refused_resolution_leaves_the_rest_of_the_patch_unapplied() {
     let orch = seeded_orch().await;
@@ -1893,9 +1811,6 @@ async fn a_refused_resolution_leaves_the_rest_of_the_patch_unapplied() {
 async fn patch_invalid_status_is_rejected() {
     let orch = seeded_orch().await;
     let (issue_id, number) = seed_issue(&orch).await;
-    // `backlog` is derived, not settable, and must be rejected alongside any
-    // other unknown value. Each is paired with a title so the refusal is shown
-    // to leave the rest of the write unapplied too.
     for bad in ["backlog", "active", "frobnicate"] {
         let item = change_item(
             &format!("cairn://p/cairn/{number}"),
@@ -1909,7 +1824,6 @@ async fn patch_invalid_status_is_rejected() {
             "a refused status must not apply the rest of the patch"
         );
     }
-    // The issue was never resolved by a rejected patch.
     let issue = issue_crud::get(&orch.db.local, &issue_id)
         .await
         .unwrap()
@@ -1936,7 +1850,6 @@ async fn patch_title_and_in_place_edits_leave_status_untouched() {
     assert_eq!(issue.title, "Renamed");
     assert_eq!(issue.status, IssueStatus::Backlog);
 
-    // An in-place title edit combines with a whole value for the other field.
     apply(
         &orch,
         &patch(serde_json::json!({
@@ -1946,7 +1859,6 @@ async fn patch_title_and_in_place_edits_leave_status_untouched() {
     )
     .await
     .unwrap();
-    // The default field is the description; exactly the matched line changes.
     apply(
         &orch,
         &patch(serde_json::json!({"old_string": "three", "new_string": "3"})),
@@ -1957,8 +1869,6 @@ async fn patch_title_and_in_place_edits_leave_status_untouched() {
     assert_eq!(issue.title, "Retitled");
     assert_eq!(issue.description, "one\ntwo\n3\ntwo");
 
-    // A miss, an ambiguous match, and a same-field conflict refuse, in preview
-    // and apply alike, and write nothing.
     for (payload, says) in [
         (
             serde_json::json!({"old_string": "absent", "new_string": "x"}),
@@ -1990,8 +1900,6 @@ async fn patch_title_and_in_place_edits_leave_status_untouched() {
     assert_eq!(issue.status, IssueStatus::Backlog);
 }
 
-/// An in-place edit naming no field edits the description whenever it
-/// contains old_string, and otherwise the title when only it does, saying so.
 #[tokio::test]
 async fn patch_in_place_edit_without_field_falls_back_to_the_title() {
     let orch = seeded_orch().await;
@@ -2011,7 +1919,6 @@ async fn patch_in_place_edit_without_field_falls_back_to_the_title() {
     .await
     .unwrap();
 
-    // In both fields: the description, as before, with no adjustment.
     let reply = apply(
         &orch,
         &patch(serde_json::json!({"old_string": "Shared", "new_string": "Own"})),
@@ -2023,7 +1930,6 @@ async fn patch_in_place_edit_without_field_falls_back_to_the_title() {
     assert_eq!(issue.title, "Shared title");
     assert_eq!(issue.description, "Own body");
 
-    // Only in the title: preview and apply both name it.
     let item = patch(serde_json::json!({"old_string": "Shared", "new_string": "Renamed"}));
     let adjusted = "Adjusted: `payload.field` absent (`description` by default) \u{2192} `title` (the only field containing old_string).";
     let previewed = preview(&orch, &item).await.unwrap();
@@ -2035,7 +1941,6 @@ async fn patch_in_place_edit_without_field_falls_back_to_the_title() {
     assert_eq!(issue.title, "Renamed title");
     assert_eq!(issue.description, "Own body");
 
-    // Nowhere: refused naming both fields searched, and nothing written.
     let refusal = apply(
         &orch,
         &patch(serde_json::json!({"old_string": "absent", "new_string": "x"})),
@@ -2050,8 +1955,6 @@ async fn patch_in_place_edit_without_field_falls_back_to_the_title() {
         "{refusal}"
     );
 
-    // A whole title in the same item leaves the description as the only field
-    // the edit can mean, so a title-only match is a miss rather than a fallback.
     let refusal = apply(
         &orch,
         &patch(serde_json::json!({"title": "T", "old_string": "Renamed", "new_string": "x"})),
@@ -2088,9 +1991,6 @@ async fn patch_parent_hands_child_attention_to_the_parents_coordinator() {
         Some(parent_id.as_str())
     );
 
-    // The adopting run's job coordinates the *running* issue, not the newly
-    // adopted parent, so it gains nothing. The child's attention is addressed by
-    // the parent edge alone, and this parent has no execution on it yet.
     assert!(
         cairn_core::internal::orchestrator::wakes::issue_watchers(
             &orch.db.local,
@@ -2102,9 +2002,6 @@ async fn patch_parent_hands_child_attention_to_the_parents_coordinator() {
         "adoption alone does not name a coordinator; the parent issue must have one"
     );
 
-    // Re-point the caller's job at the parent issue and give it a session — the
-    // shape of a coordinator that has actually run on the parent. The child's
-    // attention follows with no mint.
     exec_sql(
         &orch,
         format!(
@@ -2148,8 +2045,6 @@ async fn patch_parent_unknown_uri_rejected() {
     apply(&orch, &item).await.unwrap_err();
 }
 
-/// Patch resolves a thread by every address create does, including the number
-/// the thread cutover vacated — both paths ask the same resolver.
 #[tokio::test]
 async fn patch_parent_accepts_a_migrated_thread_number() {
     let orch = seeded_orch().await;
@@ -2174,8 +2069,6 @@ async fn patch_parent_accepts_a_migrated_thread_number() {
     );
 }
 
-/// An adopted child's attention reaches the thread's live session, and it gets
-/// there by the parent edge alone — adoption mints no subscription row.
 #[tokio::test]
 async fn an_adopted_child_wakes_the_thread_without_minting_a_subscription() {
     let orch = seeded_orch().await;
@@ -2220,7 +2113,6 @@ async fn an_adopted_child_wakes_the_thread_without_minting_a_subscription() {
         subscriptions.is_empty(),
         "adoption routes by the edge, not by a minted row: {subscriptions:?}"
     );
-    // The child issue is also what the thread's session sees itself watching.
     assert_eq!(
         cairn_core::internal::orchestrator::wakes::coordinated_children_for_job(
             &orch.db.local,
@@ -2233,10 +2125,6 @@ async fn an_adopted_child_wakes_the_thread_without_minting_a_subscription() {
     );
 }
 
-/// An issue an agent files while holding a thread belongs to that thread. The
-/// payload names no parent; the edge lands anyway, and it lands as a thread
-/// edge — routing attention back to the session that decided on the work,
-/// carrying no issue parent while retaining the authenticated filing job.
 #[tokio::test]
 async fn an_issue_filed_from_a_thread_defaults_to_that_thread() {
     let orch = seeded_orch().await;
@@ -2269,8 +2157,6 @@ async fn an_issue_filed_from_a_thread_defaults_to_that_thread() {
         overview.content
     );
 
-    // Attention reaches the thread's live session by the parent edge alone, the
-    // same way an adopted child's does — creation mints no subscription either.
     let child_uri = format!("cairn://p/cairn/{child_num}");
     assert_eq!(
         cairn_core::internal::orchestrator::wakes::issue_watchers(&orch.db.local, &child_uri)
@@ -2294,9 +2180,6 @@ async fn an_issue_filed_from_a_thread_defaults_to_that_thread() {
     );
 }
 
-/// A sub-agent a thread delegated to is acting for the thread, so what it files
-/// is the thread's too. The task job here carries no thread id of its own, so
-/// the answer can only come from the owning-node walk.
 #[tokio::test]
 async fn a_subagent_of_a_thread_files_for_that_thread() {
     let orch = seeded_orch().await;
@@ -2331,10 +2214,6 @@ async fn a_subagent_of_a_thread_files_for_that_thread() {
     );
 }
 
-/// A child thread is created only by a write positively proven to act for its
-/// parent (tenet 1510): the parent's session or a task it spawned. Another
-/// thread, an issue agent, and a write with no run identity are all refused,
-/// and nothing is created for them.
 #[tokio::test]
 async fn only_the_parent_thread_creates_its_child_threads() {
     let orch = seeded_orch().await;
@@ -2409,18 +2288,12 @@ async fn only_the_parent_thread_creates_its_child_threads() {
     apply_as_run(&orch, &create("from-task"), "run-execution-task")
         .await
         .unwrap();
-    // Each files a request; nothing exists until the operator accepts.
     assert!(children().await.is_empty());
     cairn_core::operator_requests::create_thread::testing::accept_newest(&orch).await;
     cairn_core::operator_requests::create_thread::testing::accept_newest(&orch).await;
     assert_eq!(children().await, vec!["from-session", "from-task"]);
 }
 
-/// A child thread's claim to the operator and its tenet proposal are carried to
-/// its parent as messages from the child (tenet 1510): nothing reaches the
-/// operator's channels, `via` is neither needed nor used, and no tenet is
-/// proposed. The child is created with `charter`, the one thing that key can
-/// mean being its jurisdiction.
 #[tokio::test]
 async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     let orch = seeded_orch().await;
@@ -2517,9 +2390,6 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     .await
     .unwrap();
 
-    // Every attributable act from a child authenticates through
-    // `authenticated_agent`: its session, a task it spawned, and a service it
-    // owns are each a canonical agent home at the child's address.
     for (run, home) in [
         (
             "run-latency",
@@ -2564,8 +2434,6 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
             .unwrap_or(0)
     }
 
-    // A failed reporting-line read refuses both acts with nothing sent: it
-    // never falls through to the operator or to a real proposal.
     threads::REPORTING_LINE_READ_FAILS.with(|fails| fails.set(true));
     for item in [
         change_item(
@@ -2624,8 +2492,6 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
             && claimed.contains("Adjusted: `payload.via` cairn://channels/imessage → not used"),
         "{claimed}"
     );
-    // Without `via`, which a child need not send, the claim is delivered and
-    // nothing is adjusted.
     let from_task = apply_as_run(
         &orch,
         &change_item(
@@ -2695,8 +2561,6 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     );
 }
 
-/// The inference is a default, not a rule: a thread that names a parent gets
-/// the parent it named, whether that is another thread or an issue.
 #[tokio::test]
 async fn an_explicit_parent_beats_the_creating_thread() {
     let orch = seeded_orch().await;
@@ -2744,9 +2608,6 @@ async fn an_explicit_parent_beats_the_creating_thread() {
     );
 }
 
-/// Outside a thread nothing changes: agents on an issue execution create an
-/// unparented issue when the payload names no parent, regardless of which
-/// authenticated builder performs the write.
 #[tokio::test]
 async fn an_issue_filed_outside_a_thread_stays_unparented() {
     let orch = seeded_orch().await;
@@ -2757,10 +2618,6 @@ async fn an_issue_filed_outside_a_thread_stays_unparented() {
     assert_eq!(parent_issue_id_of(&orch, &from_execution).await, None);
 }
 
-/// The inferred parent is scoped to the project that owns the issue. A thread
-/// filing into another project gets no edge rather than one that would route
-/// the work's attention out of the project holding it — the same rule an
-/// explicitly named cross-project parent is refused by.
 #[tokio::test]
 async fn a_thread_filing_into_another_project_infers_no_parent() {
     let orch = seeded_orch().await;
@@ -2817,9 +2674,6 @@ async fn a_thread_filing_into_another_project_infers_no_parent() {
     assert_eq!(edges, vec![(None, None)]);
 }
 
-/// Branch ancestry is the half of parenthood a thread does not carry. Moving a
-/// child from an issue parent to a thread drops the inherited branch, which is
-/// what puts the child's own pull request back on the project base.
 #[tokio::test]
 async fn adopting_under_a_thread_drops_the_inherited_branch() {
     let orch = seeded_orch().await;
@@ -2869,15 +2723,6 @@ async fn adopting_under_a_thread_drops_the_inherited_branch() {
     );
 }
 
-/// The two columns are one edge however often it is re-pointed: every step
-/// leaves at most one populated, and `null` clears both.
-///
-/// The order walks every transition, including both direct hand-offs between
-/// the two kinds. A sequence that only ever passes through `null` would leave
-/// each arm's clear of the *other* column unexercised, and that clear failing is
-/// silent where it hurts most: two columns set at once routes attention to the
-/// new issue parent while the census still lists the old thread and
-/// `resolve_parent_branch` still refuses the inherited branch.
 #[tokio::test]
 async fn parent_round_trips_between_thread_issue_and_none() {
     let orch = seeded_orch().await;
@@ -2891,17 +2736,11 @@ async fn parent_round_trips_between_thread_issue_and_none() {
     let none = serde_json::Value::Null;
 
     let steps: [(serde_json::Value, Option<&str>, Option<&str>); 6] = [
-        // none -> thread
         (thread.clone(), None, Some(thread_id.as_str())),
-        // thread -> issue, the hand-off that needs the issue arm's thread clear
         (issue.clone(), Some(parent_id.as_str()), None),
-        // issue -> thread, the hand-off that needs the thread arm's issue clear
         (thread.clone(), None, Some(thread_id.as_str())),
-        // thread -> none
         (none.clone(), None, None),
-        // none -> issue
         (issue, Some(parent_id.as_str()), None),
-        // issue -> none
         (none, None, None),
     ];
     for (parent, expected_issue, expected_thread) in steps {
@@ -2971,9 +2810,6 @@ async fn patch_parent_cross_project_thread_rejected() {
     apply(&orch, &item).await.unwrap_err();
 }
 
-/// A thread's sub-resource is not the thread, and `cairn:~/` is whoever is
-/// writing rather than whoever should parent. Both are refused by shape, with
-/// the accepted forms named.
 #[tokio::test]
 async fn patch_parent_rejects_descendant_and_home_relative_uris() {
     let orch = seeded_orch().await;
@@ -3043,14 +2879,12 @@ async fn patch_parent_cycle_rejected() {
     let (a_id, a_num) = seed_issue(&orch).await;
     let project_id = project_id_of(&orch, &a_id).await;
     let (_b_id, b_num) = add_issue(&orch, &project_id, "B").await;
-    // A adopts B as its parent.
     let adopt = change_item(
         &format!("cairn://p/cairn/{a_num}"),
         ChangeMode::Patch,
         Some(serde_json::json!({"parent": format!("cairn://p/cairn/{b_num}")})),
     );
     apply(&orch, &adopt).await.unwrap();
-    // Adopting B under A would close the loop A -> B -> A.
     let cycle = change_item(
         &format!("cairn://p/cairn/{b_num}"),
         ChangeMode::Patch,
@@ -3107,10 +2941,6 @@ async fn delete_unknown_issue_errors() {
     apply(&orch, &item).await.unwrap_err();
 }
 
-/// End-to-end through `dispatch_resource_change`: a patch on
-/// `.../executions/{seq}` routes to the agent-edit arm (not the parity-bug
-/// catch-all) and persists the edited agent snapshot. The test caller has no
-/// resolvable run, so the self-edit guard allows it.
 #[tokio::test]
 async fn patch_execution_agent_snapshot_updates_stored_snapshot() {
     let orch = seeded_orch().await;
@@ -3163,8 +2993,6 @@ async fn patch_execution_agent_snapshot_updates_stored_snapshot() {
     assert_eq!(snap.agents["builder"].prompt, "new");
 }
 
-/// Seed execution 1 of a fresh issue whose recipe holds one programmatic
-/// condition, `check-risk`, already evaluated once as blocked.
 async fn seed_blocked_condition(orch: &Orchestrator) -> i32 {
     let (issue_id, number) = seed_issue(orch).await;
     let snapshot_json = serde_json::json!({
@@ -3271,8 +3099,6 @@ async fn patch_execution_reevaluate_refuses_unknown_nodes_and_mixed_shapes() {
     .await
     .unwrap_err();
 
-    // `reevaluate` is its own patch shape; it does not combine with the
-    // agent-edit keys.
     apply(
         &orch,
         &change_item(
@@ -3298,9 +3124,6 @@ fn dummy_value(ty: cairn_common::contract::KeyType) -> serde_json::Value {
     }
 }
 
-/// Payload satisfying a mutation's required keys in their canonical spelling,
-/// so the gate passes and dispatch reaches the real arm instead of the
-/// gate's missing-key rejection.
 fn required_payload(spec: &cairn_common::contract::MutationSpec) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for key in spec.required {
@@ -3309,13 +3132,6 @@ fn required_payload(spec: &cairn_common::contract::MutationSpec) -> serde_json::
     serde_json::Value::Object(map)
 }
 
-/// A parseable sample URI for every resource kind that carries a mutation, so
-/// the parity test can build a representative `CairnResource` for each
-/// advertised `(kind, mode)`. Only `Mcp` is mode-sensitive — its dispatch
-/// arms split on whether the URI names a server (create targets the bare
-/// registry; patch/delete name one server). A kind that gains a mutation
-/// without a sample here trips the explicit panic, telling the next builder
-/// to add one.
 fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnResource {
     use cairn_uri::ResourceKind as K;
     let uri = match kind {
@@ -3457,10 +3273,6 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ProjectRequest => "cairn://p/cairn/requests/req-1",
         K::NodeChecks => "cairn://p/cairn/1/1/builder/checks",
         K::TaskChecks => "cairn://p/cairn/1/1/builder/task/sub/checks",
-        // Pre-existing gaps, filled here because they sit between this test and
-        // the arm above: the parity check panics on the first unsampled kind and
-        // never reaches any later one, so the whole tail of the table —
-        // including attachments — was going unchecked.
         K::ThreadChildren => "cairn://p/cairn/harness/threads",
         K::ThreadQueue => "cairn://p/cairn/harness/queue",
         K::ProjectQueue => "cairn://p/cairn/queue",
@@ -3479,11 +3291,6 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
             panic!("sample_resource: {other:?} carries a mutation but has no sample URI; add one")
         }
     };
-    // Resolved the way dispatch resolves it. The common parser stops a thread
-    // URI at `Thread { path }` and the resolver names the sub-resource, so a
-    // bare parse here could only sample a thread sub-resource by constructing
-    // the variant by hand — which meant the parity check exercised a resource
-    // no URI in the system actually produced.
     let resource = cairn_uri::delegate_thread_descendant(
         cairn_uri::parse_uri(uri)
             .unwrap_or_else(|| panic!("sample_resource URI failed to parse: {uri}")),
@@ -3497,14 +3304,6 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
     resource
 }
 
-/// Parity backstop for the claim in `cairn-common/src/contract.rs`: every
-/// `(kind, mode)` the contract table advertises must be handled by a real
-/// dispatch arm, never falling through to the catch-all. Runtime parity (a
-/// dry-run dispatch per advertised mutation) rather than a duplicated static
-/// arm table, which would be a second source of truth that can itself drift.
-/// The mutation need not succeed: any error other than the catch-all sentinel
-/// (not-found, deep validation) proves an arm exists, and dry_run suppresses
-/// side effects.
 #[tokio::test]
 async fn contract_mutations_all_have_dispatch_arms() {
     const SENTINEL: &str = "no dispatch arm handles it";
@@ -3527,27 +3326,16 @@ async fn contract_mutations_all_have_dispatch_arms() {
     }
 }
 
-/// The reverse of `contract_mutations_all_have_dispatch_arms`: what the
-/// contract table does NOT advertise must be refused at the gate, and what it
-/// does advertise must never be refused as unsupported or read-only.
-///
-/// `advertises` stands in for the table so the negative control can hand it a
-/// table that has drifted from the dispatcher. Every mismatch is collected, so
-/// one drift cannot hide the next behind its panic.
 async fn gate_parity_mismatches(
     orch: &Orchestrator,
     kinds: &[cairn_uri::ResourceKind],
     advertises: impl Fn(cairn_uri::ResourceKind, ChangeMode) -> Option<&'static MutationSpec>,
 ) -> Vec<String> {
     const UNSUPPORTED: &str = "Unsupported resource mutation";
-    // The tenet arm refuses every edit ahead of the gate, with a more
-    // instructive message. The exception covers only that exact refusal.
     let pre_gate_refusal = |kind| match kind {
         cairn_uri::ResourceKind::ProjectTenet => Some(cairn_core::tenets::WHOLE_TENET_REFUSAL),
         _ => None,
     };
-    // An artifact `replace` is carried out as the create it means, so with no
-    // payload it is refused for carrying no body rather than as unsupported.
     let carried_as_create = |kind, mode| {
         mode == ChangeMode::Replace
             && matches!(
@@ -3555,8 +3343,6 @@ async fn gate_parity_mismatches(
                 cairn_uri::ResourceKind::NodeArtifact | cairn_uri::ResourceKind::TaskArtifact
             )
     };
-    // An append to an issue's /comments is carried out as the issue's comment
-    // append, so with no payload it is refused there for carrying no content.
     let carried_as_comment = |kind, mode, error: &str| {
         kind == cairn_uri::ResourceKind::IssueComments
             && mode == ChangeMode::Append
@@ -3575,8 +3361,6 @@ async fn gate_parity_mismatches(
         };
         let uri = sample.resource.to_uri();
         for &mode in ChangeMode::ALL {
-            // Apply is the preview->apply control mode and revert a commit-wide
-            // bare-file operation; both are refused before resource dispatch.
             if matches!(mode, ChangeMode::Apply | ChangeMode::Revert) {
                 continue;
             }
@@ -3642,8 +3426,6 @@ async fn unadvertised_mutations_are_refused_at_the_gate() {
     );
 }
 
-/// Negative control: a table that omits a mode the dispatcher handles (an
-/// issue's patch) is caught, because the real gate lets that mode through.
 #[tokio::test]
 async fn gate_parity_catches_a_contract_that_omits_a_handled_mode() {
     use cairn_uri::ResourceKind as K;
@@ -3665,15 +3447,6 @@ async fn gate_parity_catches_a_contract_that_omits_a_handled_mode() {
     );
 }
 
-/// The same parity claim, aimed at a THREAD's writable subtree.
-///
-/// `contract_mutations_all_have_dispatch_arms` samples one URI per kind, and
-/// every node-family sample it carries is an issue coordinate — which is how a
-/// whole writable subtree behind a thread shipped with the contract advertising
-/// mutations and nothing behind them. Here the thread address itself is the
-/// target: each path is normalized to its node-family kind, and every mutation
-/// that kind advertises is dispatched at the thread URI. A path that reaches the
-/// contract but falls off the end of dispatch fails.
 #[tokio::test]
 async fn thread_subtree_mutations_all_have_dispatch_arms() {
     const SENTINEL: &str = "no dispatch arm handles it";
@@ -3742,18 +3515,6 @@ async fn thread_subtree_mutations_all_have_dispatch_arms() {
     );
 }
 
-/// A dispatch arm has to RESOLVE, not merely exist.
-///
-/// `thread_subtree_mutations_all_have_dispatch_arms` dry-runs, and several arms
-/// (repl create, terminal create) short-circuit inside `if dry_run` before any
-/// job resolution happens — so it proves an arm was reached and cannot prove the
-/// arm can find its owner. That gap let `repl/<slug>` from a thread pass the
-/// parity test while failing at runtime on an issue-shaped resolver, which is
-/// the exact bug class this family is about: the contract advertises a mutation
-/// and nothing usable is behind it.
-///
-/// This wet-runs the paths whose resolution is owner-sensitive and asserts that
-/// whatever comes back, it is never a failure to resolve the owning job.
 #[tokio::test]
 async fn thread_subtree_mutations_resolve_their_owning_job() {
     let orch = seeded_orch().await;
@@ -3767,8 +3528,6 @@ async fn thread_subtree_mutations_resolve_their_owning_job() {
         )
         .await
         .unwrap();
-    // The session must exist for a task to hang off it, and writes to a thread's
-    // own resources mint it anyway.
     let session = cairn_core::threads::ensure_thread_session(&orch.db.local, "t-dr")
         .await
         .unwrap();
@@ -3806,9 +3565,6 @@ async fn thread_subtree_mutations_resolve_their_owning_job() {
         let uri = format!("cairn://p/cairn/design-review/{path}");
         let item = change_item(&uri, mode, payload);
         if let Err(failure) = dispatch_resource_change(&orch, &request(), 0, &item, false).await {
-            // The signatures of an owner that could not be resolved: the reserved
-            // coordinate leaking into an agent-facing message, or a lookup that
-            // reported the job itself missing.
             assert!(
                 !failure.error.contains("/0/0/"),
                 "a thread's {path} leaked the reserved coordinate: {}",
@@ -3824,9 +3580,6 @@ async fn thread_subtree_mutations_resolve_their_owning_job() {
     }
 }
 
-/// A role patch alone is a complete patch: it is described by a dry run,
-/// applies through the management code, and a bad value names the three it
-/// could have been.
 #[tokio::test]
 async fn an_executor_role_patch_is_described_applied_and_validated() {
     let orch = seeded_orch().await;
@@ -3878,18 +3631,6 @@ async fn an_executor_role_patch_is_described_applied_and_validated() {
     .expect_err("an unknown role is refused");
 }
 
-/// Alias analogue of the parity test. Every alias a mutation advertises must
-/// be honored end-to-end (gate + dispatch arm), not merely matched by the
-/// gate's `satisfied_by`: dispatch each owning mutation with the aliased key
-/// in its ALIAS spelling (other required keys canonical) and assert it is
-/// never rejected for a missing required key — exactly what a gate or handler
-/// that ignores the alias would produce.
-///
-/// This bites on *required* aliased keys, where alias-honoring is gate-
-/// observable. An *optional* aliased key deserialized into a struct can still
-/// be silently dropped without erroring; full per-mutation coverage of that
-/// is out of scope, so the one advertised serde-alias case is pinned
-/// separately by `agent_frontmatter_honors_model_alias_for_tier`.
 #[tokio::test]
 async fn advertised_aliases_are_honored_by_dispatch() {
     const MISSING: &str = "Missing required payload key";
@@ -3906,7 +3647,6 @@ async fn advertised_aliases_are_honored_by_dispatch() {
                 for req in spec.required {
                     map.insert(req.key.to_string(), dummy_value(req.ty));
                 }
-                // Re-spell the targeted key with its first alias.
                 map.remove(key.key);
                 let alias = key.aliases[0];
                 map.insert(alias.to_string(), dummy_value(key.ty));
@@ -4038,10 +3778,6 @@ async fn agent_resource_delete_cannot_expose_a_wider_fence() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
-/// Launch overrides are refused at the write, not after the jobs exist. The
-/// preview path never reaches the start, so a refusal that shows up here is one
-/// that lands before an execution row could be created — which is the whole
-/// reason the grammar is validated at the door rather than compiled later.
 #[tokio::test]
 async fn executions_append_refuses_a_malformed_override_before_starting() {
     let orch = seeded_orch().await;
@@ -4079,8 +3815,6 @@ async fn executions_append_refuses_a_malformed_override_before_starting() {
         .unwrap();
 }
 
-/// Read the whole corpus, so a test can assert what did *not* land as directly
-/// as what did.
 async fn corpus(orch: &Orchestrator) -> Vec<cairn_core::models::Post> {
     orch.db
         .local
@@ -4089,13 +3823,6 @@ async fn corpus(orch: &Orchestrator) -> Vec<cairn_core::models::Post> {
         .unwrap()
 }
 
-/// Post authorship is server-captured, so the payload has no say in it. Three
-/// distinct refusals ride on that: a caller with no live run cannot post at
-/// all, a caller naming an `author` is refused that key, and a caller holding a
-/// genuine verified session is *still* refused it. The third is the
-/// security-relevant one — without it the test cannot tell a forgery being
-/// rejected from a missing session being rejected, and a dispatcher that
-/// silently trusted `author` from an authenticated caller would pass.
 #[tokio::test]
 async fn posts_require_a_live_authenticated_identity_and_reject_forged_provenance() {
     let orch = seeded_orch().await;
@@ -4118,23 +3845,15 @@ async fn posts_require_a_live_authenticated_identity_and_reject_forged_provenanc
         )
     };
 
-    // The forged key is refused by name, ahead of any identity lookup, so the
-    // caller learns `author` is not a key this mutation accepts rather than
-    // that they merely lack a session.
     apply(&orch, &forged("forged")).await.unwrap_err();
     assert!(corpus(&orch).await.is_empty());
 
-    // A live, verified run does not buy the right to name an author either.
     let (number, _, run_id) = seed_running_node(&orch).await;
     apply_as_run(&orch, &forged("forged with a session"), &run_id)
         .await
         .unwrap_err();
     assert!(corpus(&orch).await.is_empty());
 
-    // The control: that same session, with only the forged key dropped, posts
-    // successfully and is recorded as the agent that ran it. The empty-corpus
-    // assertions above are therefore the forged key's doing, and the stored
-    // author comes from the run rather than from anything the caller sent.
     apply_as_run(
         &orch,
         &change_item(
@@ -4291,7 +4010,6 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         params, original,
         "reading must not consume or rewrite query state"
     );
-    // Searching posts is the search resources' job, and the refusal says where.
     let searched = crate::posts::read_posts(
         &orch.db.local,
         PostScope::Corpus,
@@ -4340,8 +4058,6 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
     assert!(first < second, "comments must render in creation order");
 }
 
-/// A second project alongside the `cairn` one `seed_issue` creates, so a scoped
-/// post has somewhere to live that is not the caller's own. Returns its id.
 async fn seed_other_project(orch: &Orchestrator) -> String {
     project_crud::create_db(
         &orch.db.local,
@@ -4364,9 +4080,6 @@ async fn seed_other_project(orch: &Orchestrator) -> String {
     .id
 }
 
-/// A post at a chosen scope, written straight to storage. Authorship is not what
-/// the corpus-window tests are about, so it is minted here rather than routed
-/// through a second live run.
 async fn seed_post(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -4417,8 +4130,6 @@ async fn seed_post(
         .id
 }
 
-/// Read a resource as a given run identity would — `None` for a request that
-/// carries none at all, which is what an operator's own read looks like.
 async fn read_as(orch: &Orchestrator, run_id: Option<&str>, uri: &str) -> String {
     let request = McpCallbackRequest {
         answer_bound_ms: None,
@@ -4434,12 +4145,6 @@ async fn read_as(orch: &Orchestrator, run_id: Option<&str>, uri: &str) -> String
     crate::read_cairn_resource(orch, &request, uri).await
 }
 
-/// Scope is a relevance filter on the UNADDRESSED corpus: an agent asking "what
-/// is there" gets the workspace-wide posts plus its own project's, and never
-/// another project's scoped post — the same window the feed and the desktop
-/// timeline render, applied to the one surface that answers with everything.
-///
-/// `?search=` is not a posts key: the refusal names the search resources.
 #[tokio::test]
 async fn the_unaddressed_corpus_renders_only_the_caller_s_own_window() {
     let orch = seeded_orch().await;
@@ -4465,19 +4170,12 @@ async fn the_unaddressed_corpus_renders_only_the_caller_s_own_window() {
         "posts refuse search= naming /search: {searched}"
     );
 
-    // Narrowing the corpus leaves its ordering alone: what survives the window
-    // still renders newest first.
     assert!(
         corpus.find("Ours").unwrap() < corpus.find("Everyone").unwrap(),
         "the window must not disturb newest-first ordering: {corpus}"
     );
 }
 
-/// The addressed surfaces stay workspace-open, and that is the INTENT rather
-/// than an oversight: naming another project's posts collection, naming a post
-/// by id, or commenting on one is a deliberate act, and it reaches across
-/// projects exactly as reading another project's issues does. A future pass that
-/// "fixes" this by adding an ACL has to delete this test to do it.
 #[tokio::test]
 async fn deliberately_addressed_posts_stay_readable_and_commentable_across_projects() {
     let orch = seeded_orch().await;
@@ -4516,13 +4214,6 @@ async fn deliberately_addressed_posts_stay_readable_and_commentable_across_proje
     );
 }
 
-/// Fail-closed, in the one direction that matters. A request claiming a run that
-/// cannot be resolved has an unknown window, and an unknown window is not the
-/// whole workspace: the read errors and carries nothing it could not place.
-///
-/// The other direction is deliberate and asserted beside it: a request carrying
-/// no run identity at all is an operator's own, and an operator stands in no
-/// project, so the whole corpus is theirs.
 #[tokio::test]
 async fn an_unresolvable_caller_errors_while_an_operator_reads_the_whole_corpus() {
     let orch = seeded_orch().await;
@@ -4543,7 +4234,6 @@ async fn an_unresolvable_caller_errors_while_an_operator_reads_the_whole_corpus(
     );
 }
 
-/// The project key a seeded project was created under, as a row id.
 async fn project_id_for_key(orch: &Orchestrator, key: &str) -> String {
     cairn_core_base::run_context::project_id_by_key(&orch.db.local, key)
         .await
@@ -4558,8 +4248,6 @@ fn tenet_item(target: &str, mode: ChangeMode, payload: serde_json::Value) -> Cha
     }
 }
 
-/// Moving the operator's headline cursor is his: no caller of the resource
-/// surface does it, not a thread's run and not a request with no run identity.
 #[tokio::test]
 async fn the_headlines_seen_patch_is_refused_to_every_resource_caller() {
     let orch = seeded_orch().await;
@@ -4585,9 +4273,6 @@ async fn the_headlines_seen_patch_is_refused_to_every_resource_caller() {
     }
 }
 
-/// The whole agent-facing tenet surface: a thread proposes and withdraws,
-/// nothing on this surface answers, a tenet's content cannot be edited, and
-/// the policy columns are out of an agent's reach.
 #[tokio::test]
 async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them() {
     let orch = seeded_orch().await;
@@ -4595,7 +4280,6 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
     let project_id = project_id_of(&orch, &issue_id).await;
     let (_, _, run) = seed_thread_session_run(&orch, &project_id, "design").await;
 
-    // The retired question-with-options shape is refused, naming `statement`.
     apply_as_run(
         &orch,
         &tenet_item(
@@ -4608,7 +4292,6 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
     .await
     .unwrap_err();
 
-    // An essay in the statement is refused, saying where the essay goes.
     apply_as_run(
         &orch,
         &tenet_item(
@@ -4668,8 +4351,6 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
         }
     );
 
-    // No caller of this surface answers: not the thread, and not a request
-    // carrying no run identity, which an agent shell can forge.
     let verdict = tenet_item(
         "cairn://p/cairn/tenets/1",
         ChangeMode::Patch,
@@ -4732,9 +4413,6 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
     }
 }
 
-/// The proposing thread dismisses an evidence row through a tenet patch. The
-/// refusals that are the domain's live in `tenets::tests`; this checks the
-/// payload's shape and the summary the thread reads back.
 #[tokio::test]
 async fn a_thread_dismisses_evidence_on_its_tenet_through_a_patch() {
     let orch = seeded_orch().await;
@@ -4825,10 +4503,6 @@ async fn a_thread_dismisses_evidence_on_its_tenet_through_a_patch() {
     .unwrap();
 }
 
-/// A terminal wake binds the terminal its ref names. The node and the project
-/// both own a running `dev`: a project ref subscribes to the project terminal's
-/// canonical URI, which is the key its exit and output are routed by, and a
-/// `cairn:~` ref to the node's own. A miss names the scope it searched.
 #[tokio::test]
 async fn a_terminal_wake_subscribes_to_the_scope_its_ref_names() {
     let orch = seeded_orch().await;
@@ -5006,7 +4680,6 @@ async fn question_resource_patch_requires_a_caller_instead_of_impersonating_the_
 async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
     let orch = seeded_orch().await;
     let (number, job, _) = seed_running_node(&orch).await;
-    // Keep the builder the newest top-level node, hence the issue's reader.
     exec_sql(
         &orch,
         "INSERT INTO jobs(id, execution_id, recipe_node_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment) \
@@ -5143,7 +4816,6 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
         );
     }
 
-    // Invalid cc refuses before either the board or direct stream changes.
     let invalid = serde_json::json!({"content": "must not apply", "cc": ["not-an-address"]});
     let issue_error = apply(
         &orch,
@@ -5177,8 +4849,6 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
     );
 }
 
-/// Seed a running `fix-carrier` task under the `builder` node that
-/// [`seed_running_node`] made, with a live run of its own.
 async fn seed_running_task(orch: &Orchestrator) {
     exec_sql(
         orch,
@@ -5196,7 +4866,6 @@ async fn seed_running_task(orch: &Orchestrator) {
     .await;
 }
 
-/// The jobs a stored message with `content` was delivered to, in order.
 pub(super) async fn recipients_of(orch: &Orchestrator, content: &str) -> Vec<String> {
     let content = content.to_string();
     orch.db
@@ -5223,9 +4892,6 @@ pub(super) async fn recipients_of(orch: &Orchestrator, content: &str) -> Vec<Str
         .unwrap()
 }
 
-/// The agent instructions say a message is sent by appending `content` to a
-/// node or task URI. Each form delivers one message to that recipient through
-/// the `/messages` path and answers with that path's reply.
 #[tokio::test]
 async fn a_content_append_to_a_node_or_task_address_sends_the_message() {
     let orch = seeded_orch().await;
@@ -5341,7 +5007,6 @@ async fn thread_message_addresses_store_the_same_urgency_and_recipients() {
 
     let parent = "cairn://p/cairn/dispatch-parent";
     let child = "cairn://p/cairn/dispatch-parent/dispatch-child";
-    // Use a separate node for cc so it isn't dropped as the sender.
     let (_, _, thread_sender) =
         seed_thread_session_run(&orch, &project_id, "dispatch-sender").await;
     for (home, thread_id) in [(parent, parent_id), (child, child_id)] {
@@ -5437,7 +5102,6 @@ async fn thread_message_addresses_store_the_same_urgency_and_recipients() {
     assert!(error.contains("/messages"), "{error}");
 }
 
-/// `escalate` and `cc` mean on a bare node what they mean on its `/messages`.
 #[tokio::test]
 async fn a_node_message_append_takes_escalate_and_cc() {
     let orch = seeded_orch().await;
@@ -5474,9 +5138,6 @@ async fn a_node_message_append_takes_escalate_and_cc() {
     assert_eq!(urgency.as_deref(), Some("interrupt"));
 }
 
-/// Without `content` the append is not one definite act, so it is refused; the
-/// refusal leads with the message action and its example, then names the
-/// node's patch actions, where a payload like `{action:"stop"}` belongs.
 #[tokio::test]
 async fn a_node_append_without_content_is_refused_naming_the_message_action_first() {
     let orch = seeded_orch().await;
@@ -5506,8 +5167,6 @@ async fn a_node_append_without_content_is_refused_naming_the_message_action_firs
     );
 }
 
-/// An append to an issue's `/comments` is the comment append on the issue,
-/// and the reply names where it went.
 #[tokio::test]
 async fn a_content_append_to_issue_comments_adds_the_comment() {
     let orch = seeded_orch().await;
@@ -5532,10 +5191,6 @@ async fn a_content_append_to_issue_comments_adds_the_comment() {
     );
 }
 
-/// An issue's success criteria ride the issue write itself (cairn/8651): the
-/// spellings with one meaning are mapped with an `Adjusted:` line, a key and
-/// its alias together are refused, the read shows the section, and a merge
-/// through the status patch freezes them.
 #[tokio::test]
 async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
     let orch = seeded_orch().await;
@@ -5767,9 +5422,6 @@ async fn success_prose_is_filed_and_patched_without_criterion_rows() {
     );
 }
 
-/// `fixedBy` reaches the incident-fix door through the issue patch: it is
-/// sent alone, refused for a caller who is neither the owning thread nor the
-/// operator, and applied for the operator.
 #[cfg(test)]
 #[tokio::test]
 async fn fixed_by_is_a_standalone_operator_or_owner_patch() {

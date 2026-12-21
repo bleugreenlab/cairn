@@ -1,4 +1,3 @@
-//! The operator as a recipient: `cairn://operator` and its messages.
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
@@ -13,10 +12,9 @@ pub(crate) const OPERATOR_CONTRACT: ResourceContract = ResourceContract {
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
-        // `via` is required of every sender but a child thread, whose claim
-        // goes to its parent and names no channel (tenet 1510). Who is
-        // sending is known only once the run is authenticated, so the send
-        // itself requires it, not this static contract.
+        // WHY: `via` is required of every sender but a child thread, whose claim
+        // goes to its parent; the sender is known only once the run is
+        // authenticated, so the send enforces it, not this static contract.
         required: &[OPERATOR_CONTENT],
         optional: &[OPERATOR_VIA, OPERATOR_DEFAULT, OPERATOR_HEADLINE],
         authority: Authority::Anyone,

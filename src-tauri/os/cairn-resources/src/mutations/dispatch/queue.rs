@@ -1,5 +1,3 @@
-//! Queue acts retain the operator approval boundary and are restricted to the
-//! authenticated asking thread's own slice.
 use super::super::{build_failure, target_resource_for_request};
 use cairn_common::authorization::{
     ActDigest, AuthorityAction, AuthorityDecision, AuthorityMutation, AuthorityPlace,
@@ -14,21 +12,14 @@ use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core_base::storage::RowExt;
 use cairn_uri::CairnResource;
 
-/// The thread asking for a queue act.
 pub(crate) struct Asker {
     pub thread_id: String,
     pub thread_name: String,
 }
 
-/// Why no thread can ask.
 enum NoAsker {
-    /// No run, or a page: the write handler's own refusals apply, and the
-    /// operator's path is Settings → Queue.
     Unauthenticated,
-    /// A run that acts for no thread.
     NoThread,
-    /// A project service's run, even one acting for a thread: unattended
-    /// code, which the card ("alpha asks") does not describe.
     Service,
 }
 
@@ -39,9 +30,6 @@ const SERVICE: &str = "Refused: a project service may not ask for queue acts, ev
      a thread. The operator's card says a thread asked, and a grant to that thread does not \
      cover unattended code moving or starting work on a loop. Nothing changed.";
 
-/// Why `request` cannot ask for a queue act as a thread, whichever thread it
-/// would resolve to: no run (a page's row write included), or a project
-/// service's run.
 fn excluded(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<NoAsker> {
     let no_run = request
         .run_id
@@ -51,9 +39,8 @@ fn excluded(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<NoAsker
     if no_run || request.row_write_origin().is_some() {
         return Some(NoAsker::Unauthenticated);
     }
-    // Checked before the thread resolves: a delegated service run would
-    // otherwise resolve to the thread it acts for and match that thread's
-    // grant. Excluded on security's ruling (cairn/5942).
+    // WHY: checked before the thread resolves, or a delegated service run would
+    // resolve to the thread it acts for and match that thread's grant.
     if request
         .run_id
         .as_deref()
@@ -64,9 +51,6 @@ fn excluded(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<NoAsker
     None
 }
 
-/// The thread a queue grant would bind for `request`, by id: what holds an
-/// `ActingThread` grant when it is revoked (cairn/5998). The same exclusions
-/// as [`asker`], then the run's own job's thread.
 pub(crate) async fn asking_thread_id(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -94,25 +78,16 @@ async fn asker(
         .ok_or(NoAsker::NoThread)
 }
 
-/// Where a move asks to go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MoveTo {
-    /// A one-based place in the order a queue read shows.
     Position(usize),
-    /// `"front"`: the earliest of the thread's own positions that takes no seat.
     Front,
-    /// `takeSeat:"<execution or issue>"`: a direct swap with that own running
-    /// entry, as written until resolved to its execution id.
     Swap(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Act {
-    /// `take_seat` permits the move to cost other entries their seats.
-    Move {
-        to: MoveTo,
-        take_seat: bool,
-    },
+    Move { to: MoveTo, take_seat: bool },
     Park,
     Unpark,
     Unpin(Vec<String>),
@@ -133,8 +108,6 @@ const EXECUTION_FORMS: &str = "execution takes the execution's URI \
      (cairn://p/PROJECT/N/executions/SEQ), its issue (cairn://p/PROJECT/N or PROJECT/N) when that \
      issue has exactly one execution in the queue, or the execution's id.";
 
-/// How a queue action's `execution` was written. Each form names one
-/// execution; only the raw id needs no lookup.
 #[derive(Debug, PartialEq, Eq)]
 enum Named {
     Id(String),
@@ -170,8 +143,6 @@ impl Named {
                 )),
             };
         }
-        // `PROJECT/N`, the short issue reference every reply prints. A raw id
-        // never contains a slash.
         if let Some((project, number)) = text.split_once('/') {
             if let Some(number) = number.parse::<i32>().ok().filter(|n| *n > 0) {
                 if !project.is_empty() && !project.contains(['/', ':']) {
@@ -186,9 +157,6 @@ impl Named {
     }
 }
 
-/// The execution `text` names, and the `Adjusted:` line saying how a form other
-/// than the raw id was read. An issue means its one execution in the queue;
-/// with none or several there is nothing single to act on, so it is refused.
 async fn resolve(
     orch: &Orchestrator,
     state: &queue::QueueState,
@@ -259,8 +227,6 @@ async fn resolve(
     }
 }
 
-/// The address an execution is named by in replies and on the operator's
-/// card: its canonical URI, which an agent can recognise and name again.
 async fn execution_name(orch: &Orchestrator, id: &str) -> String {
     for db in orch.db.all_dbs().await {
         let found = db
@@ -281,7 +247,6 @@ async fn execution_name(orch: &Orchestrator, id: &str) -> String {
     format!("execution {id}")
 }
 
-/// An issue as replies name it, `project/number`, wherever it lives.
 async fn issue_ref(orch: &Orchestrator, issue_id: &str) -> String {
     for db in orch.db.all_dbs().await {
         let found = db
@@ -301,7 +266,6 @@ async fn issue_ref(orch: &Orchestrator, issue_id: &str) -> String {
     format!("issue {issue_id}")
 }
 
-/// Each seat holder's issue as replies name it.
 async fn holder_refs(
     orch: &Orchestrator,
     holders: &[queue::SeatHolder],
@@ -313,9 +277,6 @@ async fn holder_refs(
     out
 }
 
-/// The refusal of a move that would cost other entries their seats: who would
-/// pay and what each is doing, the front of the mover's line, and the two ways
-/// to take a seat on purpose.
 fn seat_refusal(
     issue: &str,
     position: usize,
@@ -372,8 +333,6 @@ fn seat_refusal(
     text
 }
 
-/// The positions a reply offers after an own move: the front of the line, and
-/// what each seat-taking position would cost.
 async fn positions_note(orch: &Orchestrator, positions: Option<&queue::SlicePositions>) -> String {
     let Some(positions) = positions else {
         return String::new();
@@ -403,7 +362,6 @@ async fn positions_note(orch: &Orchestrator, positions: Option<&queue::SlicePosi
     note
 }
 
-/// The refusal of a swap whose named entry holds no seat of the thread's own.
 async fn swap_refusal(orch: &Orchestrator, named: &str, seats: &[queue::SeatHolder]) -> String {
     let named = execution_name(orch, named).await;
     let seats = holder_refs(orch, seats).await;
@@ -425,7 +383,6 @@ async fn swap_refusal(orch: &Orchestrator, named: &str, seats: &[queue::SeatHold
     )
 }
 
-/// A thread's name wherever it lives, or its id when no database has it.
 async fn thread_name(orch: &Orchestrator, thread_id: &str) -> String {
     for db in orch.db.all_dbs().await {
         if let Ok(Some(name)) = db
@@ -451,7 +408,6 @@ async fn owner_of(orch: &Orchestrator, item: &queue::QueueItem) -> QueueMoveOwne
     }
 }
 
-/// `which belongs to devops`, as replies say it.
 fn belongs(owner: &QueueMoveOwner) -> String {
     match owner.thread_id {
         Some(_) => format!("which belongs to {}", owner.thread_name),
@@ -459,7 +415,6 @@ fn belongs(owner: &QueueMoveOwner) -> String {
     }
 }
 
-/// Who can do for the asker what it may not do itself.
 fn who_can(owner: &QueueMoveOwner) -> String {
     match owner.thread_id {
         Some(_) => format!("the {} thread or the operator", owner.thread_name),
@@ -571,9 +526,6 @@ fn parse(payload: &serde_json::Value) -> Result<(Vec<String>, Act), String> {
     Ok((vec![id], act))
 }
 
-/// Whether a move asks the operator for its exact position when that position
-/// needs approval. Without it, an own entry's move never asks: it takes the
-/// nearest position that needs no approval, and says so.
 fn asks_operator(payload: &serde_json::Value) -> bool {
     payload
         .get("move")
@@ -582,9 +534,6 @@ fn asks_operator(payload: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
-/// A queue act as the operator would approve it: the authority it needs, the
-/// executions it names, the act, the `Adjusted:` line, and, for a move of an
-/// entry outside the asker's slice, the thread that entry belongs to.
 type QueueAct = (
     AuthorityRequest,
     Vec<String>,
@@ -685,8 +634,6 @@ async fn request_for(
                     belongs(&foreign),
                 ));
             }
-            // A move of another thread's entry is asked of the operator;
-            // park, unpark and unpin stay the owner's own acts.
             if !matches!(act, Act::Move { .. }) {
                 return Err(format!(
                     "Refused: {}, {}, is not in your thread's slice, and a thread may {} only \
@@ -770,7 +717,6 @@ async fn request_for(
             to: MoveTo::Position(position),
             ..
         } => queue::move_digest(&ids[0], *position),
-        // Own-slice only: never asked of the operator, so never granted.
         Act::Move { to, .. } => ActDigest::of("queue.move", |encoder| {
             let mut named = ids.clone();
             if let MoveTo::Swap(holder) = to {
@@ -800,8 +746,6 @@ async fn request_for(
     } = act
     {
         let mut preview = queue::move_preview(&db, &state, &ids[0], position).await?;
-        // The preview names the entry's own thread as the asker, which holds
-        // only for an own entry; for another thread's, it names both.
         if let Some(owner) = &owner {
             preview.asking_thread = asker.thread_name.clone();
             preview.owner_thread = Some(owner.thread_name.clone());
@@ -827,10 +771,7 @@ pub(crate) async fn queue_authority(
     };
     let payload = item.payload.as_ref()?;
     Some(match request_for(orch, request, &project, payload).await {
-        // Another thread's entry: never an own-slice move, whatever it passes.
         Ok((authority, _, Act::Move { .. }, _, Some(_))) => Prepared::Authority(authority),
-        // The front of the thread's own line, or a swap with its own seated
-        // entry: an own-slice move that never needs approval.
         Ok((
             _,
             _,
@@ -851,15 +792,11 @@ pub(crate) async fn queue_authority(
             _,
             None,
         )) => {
-            // An own entry's move asks only when it says so; otherwise the
-            // door moves it, to the position or the nearest free one.
             if !asks_operator(payload) {
                 return None;
             }
             let state = queue::read(orch).await.ok()?;
             let subject = state.item(&ids[0])?;
-            // `position` is a shown place: an own-slice move when it is one of
-            // the subject thread's free positions in this project.
             if let Some(destination) = state
                 .free_positions(|item| item.thread_id == subject.thread_id)
                 .contains(&position)
@@ -872,8 +809,6 @@ pub(crate) async fn queue_authority(
                 })
                 .flatten()
             {
-                // A thread can parent work in several projects. Direct moves
-                // share both the target project's identity and the thread.
                 let db = orch.db.for_project(&project).await;
                 let target_project = cairn_core_base::run_context::project_id_by_key(&db, &project)
                     .await
@@ -899,9 +834,6 @@ pub(crate) async fn queue_authority(
     })
 }
 
-/// The final check before a queue act persists, answering with the decision
-/// that admitted it: the grant this consumes may differ from the one the gate
-/// saw, and only the admitting grant says whether a move may claim.
 async fn authorize(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -969,8 +901,6 @@ pub(super) async fn dispatch(
         Some(owner),
     ) = (&act, owner)
     {
-        // Another thread's entry. Nothing moves until the operator approves
-        // this exact act once: the asker has no own slot to hold meanwhile.
         let position = *position;
         let name = execution_name(orch, &ids[0]).await;
         let issue = authority
@@ -988,9 +918,6 @@ pub(super) async fn dispatch(
                 )))
             }
             AuthorityDecision::ApprovalRequired(reason) => reason,
-            // Only the operator's single-use approval of this exact act
-            // covers a queue move. It is applied as the owner's slice, so the
-            // protection check confirms the entry is still the owner's.
             AuthorityDecision::Direct | AuthorityDecision::AllowedByGrant { .. } => {
                 authorize(orch, request, &authority).await.map_err(fail)?;
                 let change = queue::apply_override_with_delta(
@@ -1174,8 +1101,6 @@ pub(super) async fn dispatch(
                 )))
             }
             AuthorityDecision::ApprovalRequired(reason) => {
-                // Authority-free reordering is enforced again using fresh project
-                // and thread facts while holding the queue lock, not this snapshot.
                 if request
                     .payload
                     .get("atomic")
@@ -1190,8 +1115,6 @@ pub(super) async fn dispatch(
                     )));
                 }
                 if !asks_operator(payload) {
-                    // Not asked for: the nearest position that needs no
-                    // approval, said plainly, and nothing filed.
                     let change = match queue::move_within_slice(
                         orch,
                         queue_actor,
@@ -1207,8 +1130,6 @@ pub(super) async fn dispatch(
                         refused => return Err(fail(refuse(refused).await)),
                     };
                     let free = change.retargeted.unwrap_or(position);
-                    // A substitute never does more than the move asked: without
-                    // takeSeat it takes no seat.
                     let nearest = if take_seat {
                         "the nearest position that needs none"
                     } else {
@@ -1249,8 +1170,8 @@ pub(super) async fn dispatch(
                     "target": item.target, "mode":"patch",
                     "payload":{"move":{"execution":ids[0],"position":position}}
                 }],"atomic":true});
-                // Every ask owns a distinct tool identity, independent of the
-                // provider call whose result has already been delivered.
+                // WHY: each ask owns a distinct tool identity, independent of the
+                // provider call whose result was already delivered.
                 isolated.tool_use_id = Some(uuid::Uuid::new_v4().to_string());
                 let ask = authority::queue_move_ask(&actor, isolated, &authority, reason);
                 let change = match queue::move_within_slice(
@@ -1294,7 +1215,6 @@ pub(super) async fn dispatch(
             execution_id: ids[0].clone(),
             position,
         },
-        // Front and swap moves always return from the own-slice branch above.
         Act::Move { .. } => return Err(fail("Queue move could not be applied.".into())),
         Act::Park => Mutation::Park {
             execution_id: ids[0].clone(),
@@ -1572,8 +1492,6 @@ mod runtime_tests {
             )
             .await
             .unwrap();
-            // The interleaved line is full: a working foreign incumbent and
-            // a foreign PR waiter. Neither own entry holds a seat to trade.
             seed_job(db, "foreign", "foreign-worker", "running").await;
             seed_job(db, "foreign-two", "foreign-review", "complete").await;
             db.execute_script(
@@ -1609,8 +1527,6 @@ mod runtime_tests {
                 origin: None,
                 callback_id: None,
             };
-            // Shown order is foreign, foreign-two (the seated waiter), a, b:
-            // place 3 shows the thread's own `a`, so this is an own trade.
             let result = write::handle_write(&orch, &request).await;
             let result: Value = serde_json::from_str(&result).unwrap();
             assert!(result.get("failures").is_none(), "{result}");
@@ -1638,7 +1554,6 @@ mod runtime_tests {
                 Some(0)
             );
 
-            // A noninteractive run is refused before any fallback mutation.
             snapshot["agents"]["builder"]["fence"] = "deny".into();
             db.execute(
                 "UPDATE executions SET snapshot=?1 WHERE id='a'",
@@ -1675,8 +1590,6 @@ mod runtime_tests {
             .unwrap();
 
             if scenario == "refused" {
-                // Force filing to fail inside the transaction after planning a
-                // real fallback. No reorder or protection evidence may survive.
                 let authn = cairn_core::authorization::resolve_actor(&orch, &request)
                     .await
                     .unwrap();
@@ -1734,10 +1647,6 @@ mod runtime_tests {
                 );
             }
 
-            // A foreign target asked for with askOperator files an ask, but
-            // neither its own call nor the unrelated second item is held. The
-            // fallback permutes only own slots, to the nearest free position:
-            // b's place 3, or for a move down past the end a's own place 4.
             request.tool_use_id = Some("ask-and-edit".into());
             let requested = match scenario {
                 "ahead" => 2,
@@ -1759,8 +1668,6 @@ mod runtime_tests {
             assert_eq!(result["applied"].as_array().unwrap().len(), 2, "{result}");
             let summary = result["applied"][0]["summary"].as_str().unwrap();
             assert!(
-                // The receipt names where the list shows it: below both
-                // foreign seats, though its stored rank is 2.
                 summary.contains(&format!(
                     "Moved to position {interim}, 1st in line for a seat"
                 )) && summary.contains(&format!("to position {requested}")),
@@ -1953,8 +1860,6 @@ mod runtime_tests {
                     expected
                 );
             } else {
-                // A refusal's read may reconcile a closed member, but an
-                // approval skipped here must not perform any queue write.
                 assert_eq!(rows, rows_before, "{scenario}");
             }
             let response = db
@@ -2049,8 +1954,6 @@ mod runtime_tests {
                 assert!(response.contains("approved this move once"), "{response}");
             }
             if matches!(scenario, "own-slot" | "advance" | "session" | "standing") {
-                // Restore a foreign target and submit the identical act from
-                // the same run. A leftover Once grant would bypass the card.
                 queue::move_to(&orch, "foreign", 1).await.unwrap();
                 request.payload = json!({"changes":[move_payload]});
                 request.tool_use_id = Some("identical-cross-thread-retry".into());
@@ -2080,9 +1983,6 @@ mod runtime_tests {
             assert!(!granted_reply.contains("asks"), "{granted_reply}");
             queue::move_to(&orch, "foreign", 1).await.unwrap();
 
-            // Exercise the same boundary with atomic:true: the ordinary
-            // permission wait expires on the paused clock, without any fallback
-            // move or unrelated second-item effect being committed.
             let before_order: Vec<_> = queue::stored_rows(db)
                 .await
                 .unwrap()
@@ -2127,12 +2027,6 @@ mod runtime_tests {
         }
     }
 
-    /// A move of another thread's entry files one independent card naming the
-    /// owner and moves nothing. Approved, it applies the exact move once as the
-    /// owner's slice, claiming a waiter's seat, and tells the owning thread one
-    /// passive line; denied, nothing moves and the asker hears where the entry
-    /// stands. Parking another's entry, and asking from a noninteractive run,
-    /// stay refused naming the owner.
     #[tokio::test(start_paused = true)]
     async fn a_move_of_another_threads_entry_asks_once_and_applies_only_on_approval() {
         use cairn_core::internal::authorization::{authority_prompt as authority, permission};
@@ -2187,8 +2081,6 @@ mod runtime_tests {
             )
             .await
             .unwrap();
-            // A full line of two: devops's working entry and its PR waiter.
-            // `c` is devops's too, ready to run but below the line.
             seed_job(db, "foreign", "foreign-worker", "running").await;
             seed_job(db, "foreign-two", "foreign-review", "complete").await;
             seed_job(db, "c", "c-work", "pending").await;
@@ -2233,7 +2125,6 @@ mod runtime_tests {
                 callback_id: None,
             };
 
-            // Parking another thread's entry stays refused, naming whose.
             let error = apply(&orch, &request, json!({"park":{"execution":"c"}}))
                 .await
                 .unwrap_err()
@@ -2244,7 +2135,6 @@ mod runtime_tests {
                 "{error}"
             );
 
-            // A noninteractive run cannot ask, and is told whose entry it is.
             request.tool_use_id = Some("noninteractive-foreign".into());
             request.payload = json!({"changes":[{"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"c","position":1}}}]});
             let refused: Value =
@@ -2262,7 +2152,6 @@ mod runtime_tests {
             .await
             .unwrap();
 
-            // The ask: one card, nothing moved, the reply says so.
             request.tool_use_id = Some("foreign-ask".into());
             let result: Value =
                 serde_json::from_str(&write::handle_write(&orch, &request).await).unwrap();
@@ -2298,7 +2187,6 @@ mod runtime_tests {
             assert_eq!(preview.owner_thread.as_deref(), Some("devops"));
             assert_eq!((preview.issue_ref.as_str(), preview.to), ("p/5", 1));
 
-            // Answered "Always": a queue card still approves its act once.
             let answer = || {
                 permission::PermissionAnswer::from_operator(
                     if approve {
@@ -2330,8 +2218,6 @@ mod runtime_tests {
             };
             if approve {
                 assert_eq!(order().await[0], "c");
-                // The approved act claims a seat, taken from the waiter, not
-                // from running work (tenet 1519).
                 let seated = queue::read(&orch).await.unwrap();
                 assert!(seated.runs("c") && seated.runs("foreign") && !seated.runs("foreign-two"));
                 assert_eq!(count("SELECT COUNT(*) FROM queue_overrides").await, 1);
@@ -2350,7 +2236,6 @@ mod runtime_tests {
                     notice.contains("Queue move approved: the entry is now at position 1."),
                     "{notice}"
                 );
-                // The owner hears it once, passively, with who asked.
                 assert_eq!(pushes_to_owner().await, 1);
                 let (line, wake) = db
                     .query_opt(
@@ -2376,7 +2261,6 @@ mod runtime_tests {
                 assert_eq!(pushes_to_owner().await, 0);
             }
 
-            // A second answer has no effect: the move applied at most once.
             let overrides = count("SELECT COUNT(*) FROM queue_overrides").await;
             assert!(
                 permission::resolve_permission_request(&orch, &ask_id, answer())
@@ -2390,7 +2274,6 @@ mod runtime_tests {
             );
             assert_eq!(pushes_to_owner().await, i64::from(approve));
 
-            // The approval was spent: another move of the entry asks again.
             request.tool_use_id = Some("foreign-ask-again".into());
             request.payload = json!({"changes":[{"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"c","position":2}}}]});
             let order_before = order().await;
@@ -2410,11 +2293,6 @@ mod runtime_tests {
         }
     }
 
-    /// The filing reply's best position without approval and the move's own
-    /// decision are one computation: a move to the hinted position, on an
-    /// unchanged queue, applies without asking anyone. A move to a position
-    /// that needs approval, sent without askOperator, takes the nearest one
-    /// that needs none, names it, and files nothing with the operator.
     #[tokio::test]
     async fn the_filing_hint_needs_no_approval_and_a_move_past_it_asks_no_one() {
         let orch = crate::test_support::test_orchestrator(
@@ -2437,8 +2315,6 @@ mod runtime_tests {
         )
         .await
         .unwrap();
-        // One seat, held by the other thread's working entry; both own
-        // entries want one and wait in line behind it.
         seed_job(db, "foreign", "foreign-worker", "running").await;
         seed_job(db, "sibling", "sibling-job", "pending").await;
         seed_job(db, "subject", "asking", "pending").await;
@@ -2512,8 +2388,6 @@ mod runtime_tests {
         assert_eq!(order().await, ["foreign", "subject", "sibling"]);
         assert_eq!(asks().await, Some(0));
 
-        // Position 1 is the other thread's: the sibling takes position 2,
-        // the nearest that needs no approval, and the reply says how to ask.
         let reply = apply(
             &orch,
             &request,
@@ -2534,7 +2408,6 @@ mod runtime_tests {
         assert_eq!(order().await, ["foreign", "sibling", "subject"]);
         assert_eq!(asks().await, Some(0));
 
-        // Already at the nearest free position: nothing moves or is asked.
         let overrides = db
             .query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
             .await
@@ -2561,10 +2434,6 @@ mod runtime_tests {
         );
     }
 
-    /// One thread's running `r` (p/1, seat 1), another thread's running `f`
-    /// (p/2, seat 2), then the first thread's waiting `w` (p/3) and `w2` (p/4).
-    /// Two seats. The asking run is `r`'s, in a thread that may ask the
-    /// operator.
     async fn seat_queue(name: &str) -> (Orchestrator, McpCallbackRequest) {
         let orch = crate::test_support::test_orchestrator(
             cairn_core_base::storage::migrated_test_db(&format!("{name}.db")).await,
@@ -2655,10 +2524,6 @@ mod runtime_tests {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
     }
 
-    /// A move never costs another entry its seat unless it says takeSeat. A
-    /// move to a position held by the thread's own running entry is refused
-    /// and changes nothing; with takeSeat:true it takes the seat and records
-    /// the loss as deliberate; takeSeat naming the entry swaps the two.
     #[tokio::test]
     async fn an_own_move_takes_a_running_seat_only_with_take_seat() {
         let (orch, request) = seat_queue("queue-seat-refused").await;
@@ -2689,7 +2554,6 @@ mod runtime_tests {
         );
         assert!(queue::read(&orch).await.unwrap().runs("r"));
 
-        // From further back the refusal points at the front of the line.
         let error = apply(
             &orch,
             &request,
@@ -2703,7 +2567,6 @@ mod runtime_tests {
             "{error}"
         );
 
-        // On purpose: the seat changes hands and the receipt names whose.
         let reply = apply(
             &orch,
             &request,
@@ -2729,9 +2592,6 @@ mod runtime_tests {
             Some("own_seat_taken")
         );
 
-        // A swap names the entry that gives way; that entry takes the
-        // mover's slot. One that holds no seat of the thread's is refused,
-        // naming the ones that do.
         let (orch, request) = seat_queue("queue-seat-swap").await;
         let db = &orch.db.local;
         let error = apply(
@@ -2772,17 +2632,10 @@ mod runtime_tests {
         );
     }
 
-    /// A position that needs approval, sent without askOperator, takes the
-    /// nearest position that needs none and takes no seat, though the nearest
-    /// free one is a running seat; the reply offers the front and what each
-    /// seat would cost. `"front"` and the filing hint's front agree, and an
-    /// askOperator move holds a seat-free position while it waits.
     #[tokio::test]
     async fn a_substitute_or_front_position_never_takes_a_seat() {
         let (orch, request) = seat_queue("queue-seat-nearest").await;
         let db = &orch.db.local;
-        // An unpinned entry already at the front: nothing is written or
-        // pinned, and the reply says so.
         let before = queue::stored_rows(db).await.unwrap();
         let reply = apply(
             &orch,
@@ -2818,8 +2671,6 @@ mod runtime_tests {
             filed.filing_line()
         );
 
-        // Position 2 is the other thread's. The nearest free position is 1,
-        // p/1's running seat; the move takes 3 instead and asks no one.
         let reply = apply(
             &orch,
             &request,
@@ -2848,7 +2699,6 @@ mod runtime_tests {
         );
         assert_eq!(count(db, "SELECT COUNT(*) FROM queue_seat_losses").await, 0);
 
-        // "front" on an entry already there moves nothing.
         let reply = apply(
             &orch,
             &request,
@@ -2862,8 +2712,6 @@ mod runtime_tests {
             "{reply}"
         );
 
-        // "front" from the back: ahead of every own waiting entry, behind
-        // the own seat, nothing stopped, nothing asked, and pinned.
         let reply = apply(
             &orch,
             &request,
@@ -2889,7 +2737,6 @@ mod runtime_tests {
             1
         );
 
-        // askOperator: one ask, and meanwhile a position that takes no seat.
         let (orch, request) = seat_queue("queue-seat-ask").await;
         let db = &orch.db.local;
         let reply = apply(
@@ -2919,9 +2766,6 @@ mod runtime_tests {
         assert_eq!(count(db, "SELECT COUNT(*) FROM queue_seat_losses").await, 0);
     }
 
-    /// `execution` takes the execution's URI or its issue as well as the raw
-    /// id. An issue means its one queued execution and is refused when that is
-    /// not exactly one; a URI or issue reply names how it was read.
     #[tokio::test]
     async fn queue_actions_name_an_execution_by_uri_issue_or_raw_id() {
         let orch = crate::test_support::test_orchestrator(
@@ -2973,8 +2817,6 @@ mod runtime_tests {
             async move { queue::read(&orch).await.unwrap().item(id).unwrap().parked }
         };
 
-        // A grant binds the resolved execution, so one issued for the raw id
-        // covers every form that names the same execution and position.
         grant(
             &orch,
             &request,
@@ -2990,7 +2832,6 @@ mod runtime_tests {
         grant(&orch, &request, &json!({"park":{"execution":"a"}})).await;
         grant(&orch, &request, &json!({"unpark":{"execution":"a"}})).await;
 
-        // The execution's canonical URI.
         let reply = apply(
             &orch,
             &request,
@@ -3005,14 +2846,12 @@ mod runtime_tests {
             ),
             "{reply}"
         );
-        // Waiting with nothing due, b shows below the working entry a.
         assert!(
             reply.contains("Moved to position 2") && reply.contains("no approval needed"),
             "{reply}"
         );
         assert!(rank("b").await < rank("a").await);
 
-        // The issue's URI and its short reference, each its one queued execution.
         for issue in ["cairn://p/p/1", "p/1"] {
             let reply = apply(
                 &orch,
@@ -3031,7 +2870,6 @@ mod runtime_tests {
             assert!(rank("a").await < rank("b").await);
         }
 
-        // The raw id, unchanged: no Adjusted line.
         let reply = apply(
             &orch,
             &request,
@@ -3046,7 +2884,6 @@ mod runtime_tests {
         );
         assert!(rank("b").await < rank("a").await);
 
-        // A sibling action: park by issue, unpark by execution URI.
         let reply = apply(&orch, &request, json!({"park":{"execution":"p/1"}}))
             .await
             .unwrap()
@@ -3077,7 +2914,6 @@ mod runtime_tests {
         };
         let before = overrides().await;
 
-        // An issue with no execution in the queue, for move and for park.
         for payload in [
             json!({"move":{"execution":"cairn://p/p/3","position":1}}),
             json!({"park":{"execution":"p/3"}}),
@@ -3088,7 +2924,6 @@ mod runtime_tests {
                 "{error}"
             );
         }
-        // An execution URI that addresses nothing.
         let error = apply(
             &orch,
             &request,
@@ -3103,7 +2938,6 @@ mod runtime_tests {
         );
         assert_eq!(overrides().await, before, "a refusal changes nothing");
 
-        // An issue with two executions in the queue is refused, naming both.
         db.execute_script(
             "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,lifecycle,released_at)
                VALUES('b-peer','recipe-default','i-b','p','running',1,2,'pending',1);",
@@ -3156,7 +2990,6 @@ mod runtime_tests {
         ).await.unwrap();
         let request = McpCallbackRequest {
             answer_bound_ms: None,
-            // Deliberately forged display context: the run's job owns authority.
             thread_id: Some("queue-dispatch-other".into()),
             cwd: "/tmp".into(),
             run_id: Some("r-asking".into()),
@@ -3167,7 +3000,6 @@ mod runtime_tests {
             callback_id: None,
         };
         queue::read(&orch).await.unwrap();
-        // The visible reason follows only this execution's current membership.
         db.execute_script(
             "INSERT INTO queue_placements(id,execution_id,membership_id,status,reason)
              SELECT 'resource-applied','a',membership_id,'applied','Ranked by pairwise v1'
@@ -3246,7 +3078,6 @@ mod runtime_tests {
                 .as_deref(),
             Some("Ranked by pairwise v1")
         );
-        // Another thread's entry may not be parked; the refusal names whose.
         let foreign = json!({"park":{"execution":"foreign"}});
         let error = apply(&orch, &request, foreign).await.unwrap_err();
         assert!(
@@ -3263,7 +3094,6 @@ mod runtime_tests {
             Some(0)
         );
 
-        // Put A before B without assuming the baseline's tie-breaking order.
         let move_a = json!({"move":{"execution":"a","position":1}});
         grant(&orch, &request, &move_a).await;
         apply(&orch, &request, move_a).await.unwrap();
@@ -3355,7 +3185,6 @@ mod runtime_tests {
             .error
             .contains("found 0"));
 
-        // Two current protected memberships of one issue must not be guessed at.
         db.execute_script(
             "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,lifecycle,released_at)
                VALUES('b-peer','recipe-default','i-b','p','running',1,2,'pending',1);",
@@ -3382,7 +3211,6 @@ mod runtime_tests {
             before
         );
 
-        // A prepared approval is not ownership: dispatch resolves the new parent.
         let move_peer = json!({"move":{"execution":"b-peer","position":2}});
         grant(&orch, &request, &move_peer).await;
         let stale_actor = cairn_core::internal::execution::placement::protection::Actor {
@@ -3410,8 +3238,6 @@ mod runtime_tests {
         )
         .await
         .unwrap();
-        // Bypass dispatch with authority captured before reparenting: the shared
-        // primitive must refresh ownership under its queue lock before any write.
         use cairn_core::internal::execution::placement::protection::Mutation;
         for mutation in [
             Mutation::Move {

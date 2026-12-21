@@ -1,8 +1,3 @@
-//! Branch preview contracts: a node's `cairn:~/preview`, an issue's
-//! `cairn://p/{project}/{number}/preview`, and the project's
-//! `cairn:@/previews`. The service behind them is cairn-core
-//! `previews::lifecycle`; `docs/previews.md` is the design.
-
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
