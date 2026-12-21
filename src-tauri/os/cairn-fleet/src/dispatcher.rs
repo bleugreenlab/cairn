@@ -285,6 +285,7 @@ pub struct Unpinned {
     /// The home's room fit it, but only clamped below its measured demand,
     /// while `executor_id` runs it whole.
     pub home_clamped: bool,
+    pub home_deferred: bool,
 }
 
 impl Effects {
@@ -992,18 +993,26 @@ impl Dispatcher {
             .as_ref()
             .and_then(|home| entry.waiting.candidates.get(home).map(|c| (home, c)));
         let home_need = home.map(|(_, candidate)| candidate.need.clone());
-        let home_clamped = home.is_some_and(|(home, candidate)| {
-            candidate.key.clamped
-                && self
-                    .shortfall(entry_id, home, now_unix_ms)
+        let home_key = home
+            .filter(|(home, _)| {
+                self.shortfall(entry_id, home, now_unix_ms)
                     .is_some_and(|fit| fit.is_ok())
-        });
+            })
+            .map(|(_, candidate)| candidate.key)
+            .unwrap_or_default();
+        let target_key = entry
+            .waiting
+            .candidates
+            .get(executor_id)
+            .map(|candidate| candidate.key)
+            .unwrap_or_default();
         let mut effects = self.withdraw(entry_id, now_unix_ms, admit);
         effects.unpinned.push(Unpinned {
             entry_id: entry_id.to_string(),
             executor_id: executor_id.to_string(),
             home_need,
-            home_clamped,
+            home_clamped: home_key.clamped && !target_key.clamped && !target_key.deferred,
+            home_deferred: home_key.deferred && !target_key.deferred,
         });
         effects
     }
@@ -2870,19 +2879,21 @@ impl Dispatcher {
                 .then(b.2.cmp(&a.2))
                 .then(a.3.cmp(&b.3))
         });
-        // A warmth-pinned entry goes to its home whenever the home fits,
-        // unless the home could run it only clamped below its measured
-        // demand while another fitting machine runs it whole. A home that
-        // has not announced room cannot take it on this pass either, so it
-        // gets no opening grace: warmth never makes fitting room wait.
+        // A warmth-pinned entry tries its home right after the machines safer
+        // for it than the home (undeferred, then unclamped) and before every
+        // other. A home that has not announced room cannot take it on this
+        // pass either, so it gets no opening grace: warmth never makes
+        // fitting room wait.
         if let Some(home) = entry.waiting.warm_home.clone() {
-            let whole_elsewhere = fitting.iter().any(|fit| fit.3 != home && !fit.0 .2);
-            if let Some(at) = fitting
-                .iter()
-                .position(|fit| fit.3 == home && !(fit.0 .2 && whole_elsewhere))
-            {
-                let fit = fitting.remove(at);
-                fitting.insert(0, fit);
+            let safety = |fit: &Fitting| (fit.0 .0, fit.0 .2);
+            if let Some(at) = fitting.iter().position(|fit| fit.3 == home) {
+                let home_fit = fitting.remove(at);
+                let at_home = safety(&home_fit);
+                let (mut ordered, rest): (Vec<Fitting>, Vec<Fitting>) =
+                    fitting.into_iter().partition(|fit| safety(fit) < at_home);
+                ordered.push(home_fit);
+                ordered.extend(rest);
+                fitting = ordered;
             }
         }
         for (_, _, _, executor_id, generation, seq, need) in fitting {
@@ -3491,7 +3502,7 @@ impl Dispatcher {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cairn_common::executor_protocol::{
         Allowance, CellCommandClass, CompileSlots, DiskRoom, MemoryRoom, ResourceReservation,
@@ -3600,7 +3611,7 @@ mod tests {
         }
     }
 
-    fn room(cores: u64, memory_gib: u64) -> AnnouncedRoom {
+    pub(crate) fn room(cores: u64, memory_gib: u64) -> AnnouncedRoom {
         AnnouncedRoom {
             slots: CompileSlots::of(u32::try_from(cores).unwrap()),
             compiling: 0,
@@ -3633,7 +3644,7 @@ mod tests {
         }
     }
 
-    fn need(cores: u32, memory_gib: u64) -> Need {
+    pub(crate) fn need(cores: u32, memory_gib: u64) -> Need {
         Need::of(
             &ResourceReservation {
                 memory_bytes: memory_gib * GIB,
@@ -5735,6 +5746,91 @@ mod tests {
             CLAMPED,
         );
         assert_eq!(assigned_to(&d.enqueue(entry, 0, &mut yes())), [("e0", "a")]);
+    }
+
+    #[test]
+    fn a_deferred_warm_home_releases_to_an_undeferred_peer_unless_deferral_is_everywhere() {
+        let mut d = homes(room(8, 64), room(8, 64));
+        let entry = keyed(warm(0, &["a", "b"], &need(1, 8), "a"), "a", DEFERRED);
+        let effects = d.enqueue(entry, 0, &mut yes());
+        assert!(effects.assigned.is_empty(), "{effects:?}");
+        assert_eq!(released_to(&effects), [("e0", "b")]);
+        assert!(effects.unpinned[0].home_deferred);
+        assert!(!effects.unpinned[0].home_clamped);
+
+        let mut d = homes(room(8, 64), room(8, 64));
+        let entry = keyed(
+            keyed(warm(0, &["a", "b"], &need(1, 8), "a"), "a", DEFERRED),
+            "b",
+            CLAMPED,
+        );
+        assert_eq!(released_to(&d.enqueue(entry, 0, &mut yes())), [("e0", "b")]);
+
+        let mut d = homes(room(8, 64), room(8, 64));
+        let entry = keyed(
+            keyed(warm(0, &["a", "b"], &need(1, 8), "a"), "a", DEFERRED),
+            "b",
+            DEFERRED,
+        );
+        let effects = d.enqueue(entry, 0, &mut yes());
+        assert_eq!(assigned_to(&effects), [("e0", "a")]);
+        assert!(effects.unpinned.is_empty());
+    }
+
+    #[test]
+    fn a_turned_away_safer_peer_leaves_the_warm_home_ahead_of_equally_deferred_ones() {
+        let mut d = Dispatcher::default();
+        for (id, room) in [("a", room(8, 64)), ("b", room(8, 64)), ("c", room(8, 128))] {
+            d.attach(id, 1);
+            d.set_room(id, 1, 1, room, 0, &mut yes());
+        }
+        let entry = keyed(
+            keyed(warm(0, &["a", "b", "c"], &need(1, 8), "a"), "a", DEFERRED),
+            "c",
+            DEFERRED,
+        );
+        let effects = d.enqueue(entry, 0, &mut refuses("b"));
+        assert_eq!(assigned_to(&effects), [("e0", "a")], "{effects:?}");
+        assert!(effects.unpinned.is_empty());
+    }
+
+    #[test]
+    fn a_release_names_the_home_deferred_or_clamped_only_when_the_target_is_not() {
+        let released = |home: HardKey, peer: HardKey| {
+            let mut d = homes(room(8, 64), room(8, 64));
+            let entry = keyed(
+                keyed(warm(0, &["a", "b"], &need(1, 8), "a"), "a", home),
+                "b",
+                peer,
+            );
+            let effects = d.enqueue(entry, 0, &mut refuses("a"));
+            assert_eq!(released_to(&effects), [("e0", "b")]);
+            let unpinned = &effects.unpinned[0];
+            (unpinned.home_deferred, unpinned.home_clamped)
+        };
+        let both = HardKey {
+            deferred: true,
+            clamped: true,
+            ..HardKey::default()
+        };
+        assert_eq!(released(DEFERRED, DEFERRED), (false, false));
+        assert_eq!(released(CLAMPED, CLAMPED), (false, false));
+        assert_eq!(released(CLAMPED, DEFERRED), (false, false));
+        assert_eq!(released(both, CLAMPED), (true, false));
+        assert_eq!(released(both, HardKey::default()), (true, true));
+    }
+
+    #[test]
+    fn a_clamped_warm_home_keeps_its_entry_over_a_deferred_peer() {
+        let mut d = homes(room(8, 64), room(8, 64));
+        let entry = keyed(
+            keyed(warm(0, &["a", "b"], &need(1, 8), "a"), "a", CLAMPED),
+            "b",
+            DEFERRED,
+        );
+        let effects = d.enqueue(entry, 0, &mut yes());
+        assert_eq!(assigned_to(&effects), [("e0", "a")]);
+        assert!(effects.unpinned.is_empty());
     }
 
     #[test]

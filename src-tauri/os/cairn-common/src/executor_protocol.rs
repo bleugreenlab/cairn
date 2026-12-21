@@ -12703,6 +12703,12 @@ pub struct LearnedResourceEstimate {
 /// The colocated runner names the resource-profile module by its own crate path
 /// rather than through the fleet module's re-import. Nothing it sends changes, so
 /// an older executor sees the same messages.
+///
+/// The runner releases a warmth-pinned request from a home that is deferred for
+/// a class prior when an undeferred machine fits, and words that release as the
+/// home's single-process misfit. Both happen in the runner's placement before
+/// anything is offered; a released request reaches its machine as the ordinary
+/// unpinned attempt every executor already runs.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 216;
 
 #[cfg(test)]

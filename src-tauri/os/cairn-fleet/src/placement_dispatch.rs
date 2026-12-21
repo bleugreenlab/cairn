@@ -342,18 +342,47 @@ fn home_shortfall(
         }
         None => {}
     }
-    HomeShortfall::Unavailable(match (core.room(home), release.home_need.as_ref()) {
+    let deferred = pending
+        .resolved
+        .get(home)
+        .filter(|_| release.home_deferred)
+        .and_then(|resolved| {
+            match crate::connection::process_fit(&resolved.process_evidence, machine)? {
+                crate::placement_facts::ProcessFit::Deferred(misfit) => Some(misfit),
+                _ => None,
+            }
+        });
+    HomeShortfall::Unavailable(home_room_sentence(
+        &name,
+        release.home_need.as_ref(),
+        deferred.as_ref(),
+        core.room(home).map(|(_, _, left)| left),
+    ))
+}
+
+fn home_room_sentence(
+    name: &str,
+    need: Option<&Need>,
+    deferred: Option<&cairn_common::executor_protocol::ProcessMisfit>,
+    left: Option<&AnnouncedRoom>,
+) -> String {
+    match (left, need) {
         (None, _) => format!("{name} has announced no room since it attached"),
-        (Some((_, _, left)), Some(need)) => match cairn_common::executor_protocol::fits(left, need)
-        {
+        (Some(left), Some(need)) => match cairn_common::executor_protocol::fits(left, need) {
             Err(short) => format!(
                 "no room on {name} fits it: needs {}",
                 describe_room_short(&short, need, left)
             ),
-            Ok(()) => format!("{name} turned it away on this pass"),
+            Ok(()) => match deferred {
+                Some(misfit) => format!(
+                    "{name} is too small for this work's class prior, so it takes the work only when no larger machine can: the work {}",
+                    misfit.describe()
+                ),
+                None => format!("{name} turned it away on this pass"),
+            },
         },
         (Some(_), None) => format!("{name} cannot take it now"),
-    })
+    }
 }
 
 /// A host-pressure condition in a few words.
@@ -3598,6 +3627,55 @@ mod tests {
     use cairn_common::executor_protocol::{
         CellCommandClass, ExecutorSelector, PinBasis, PlacementMobility,
     };
+
+    #[test]
+    fn a_deferred_home_release_names_the_class_prior_against_the_home_capacity() {
+        use cairn_common::executor_protocol::{HomeShortfall, ProcessDemandBasis, ProcessMisfit};
+        const GIB: u64 = 1 << 30;
+        let misfit = ProcessMisfit {
+            process_bytes: 33 * GIB,
+            measured_bytes: Some(26 * GIB),
+            process_name: Some("rustc".into()),
+            suite: Some("class:cargoCheck".into()),
+            measured_on: Some("bbs".into()),
+            measured_here: false,
+            capacity_bytes: 6 * GIB,
+            total_bytes: 12 * GIB,
+            standing_bytes: Some(6 * GIB),
+            bound_bytes: None,
+            crowded_kills: None,
+            basis: ProcessDemandBasis::ClassPrior {
+                platform: None,
+                compiles: None,
+            },
+        };
+        use crate::dispatcher::tests::{need, room};
+        let work = need(1, 4);
+        let fits = room(8, 64);
+        let sentence = home_room_sentence("bgsrv-ub", Some(&work), Some(&misfit), Some(&fits));
+        assert_eq!(
+            sentence,
+            format!(
+                "bgsrv-ub is too small for this work's class prior, so it takes the work only when no larger machine can: the work {}",
+                misfit.describe()
+            )
+        );
+        assert_eq!(
+            home_room_sentence("bgsrv-ub", Some(&work), None, Some(&fits)),
+            "bgsrv-ub turned it away on this pass"
+        );
+        assert!(
+            home_room_sentence("bgsrv-ub", Some(&work), Some(&misfit), Some(&room(8, 2)))
+                .starts_with("no room on bgsrv-ub fits it")
+        );
+        assert_eq!(
+            home_room_sentence("bgsrv-ub", Some(&work), Some(&misfit), None),
+            "bgsrv-ub has announced no room since it attached"
+        );
+        let note = HomeShortfall::Unavailable(sentence.clone());
+        assert_eq!(note.label(), "unavailable");
+        assert_eq!(note.describe(), sentence);
+    }
 
     #[test]
     fn preview_shaped_request_requires_a_binding_compile_pin() {
