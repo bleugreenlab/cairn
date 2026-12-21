@@ -129,9 +129,11 @@ impl ModelPrice {
 const FABLE: ModelPrice = ModelPrice::new(10.0, 1.0, 12.50, 50.0);
 const FABLE_5_1: ModelPrice = ModelPrice::new(10.0, 0.25, 12.50, 50.0);
 const FABLE_5_2: ModelPrice = ModelPrice::new(8.0, 0.20, 10.0, 40.0);
+const OPUS_5_6: ModelPrice = ModelPrice::new(4.0, 0.20, 5.0, 20.0);
 const OPUS_5_5: ModelPrice = ModelPrice::new(4.0, 0.20, 5.0, 20.0);
 const OPUS_4_5: ModelPrice = ModelPrice::new(5.0, 0.50, 6.25, 25.0);
 const OPUS_LEGACY: ModelPrice = ModelPrice::new(15.0, 1.50, 18.75, 75.0);
+const SONNET_5_6: ModelPrice = ModelPrice::new(2.0, 0.10, 2.50, 10.0);
 const SONNET_5_5: ModelPrice = ModelPrice::new(2.0, 0.10, 2.50, 10.0);
 const SONNET_5: ModelPrice = ModelPrice::new(2.0, 0.20, 2.50, 10.0);
 const SONNET_4: ModelPrice = ModelPrice::new(3.0, 0.30, 3.75, 15.0);
@@ -154,8 +156,8 @@ const GPT_5_4_MINI: ModelPrice = ModelPrice::new(0.75, 0.075, 0.75, 4.50);
 
 pub(crate) const ALIAS_GENERATIONS: [(&str, &str); 4] = [
     ("haiku", "claude-haiku-5-5"),
-    ("sonnet", "claude-sonnet-5-5"),
-    ("opus", "claude-opus-5-5"),
+    ("sonnet", "claude-sonnet-5-6"),
+    ("opus", "claude-opus-5-6"),
     ("fable", "claude-fable-5-2"),
 ];
 
@@ -176,6 +178,7 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ("claude-fable-5", FABLE),
     ("claude-fable-5.1", FABLE_5_1),
     ("claude-fable-5.2", FABLE_5_2),
+    ("claude-opus-5.6", OPUS_5_6),
     ("claude-opus-5.5", OPUS_5_5),
     ("claude-opus-4.5", OPUS_4_5),
     ("claude-opus-4.6", OPUS_4_5),
@@ -184,6 +187,7 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ("claude-opus-5", OPUS_4_5),
     ("claude-opus-4", OPUS_LEGACY),
     ("claude-opus-4.1", OPUS_LEGACY),
+    ("claude-sonnet-5.6", SONNET_5_6),
     ("claude-sonnet-5.5", SONNET_5_5),
     ("claude-sonnet-4", SONNET_4),
     ("claude-sonnet-4.5", SONNET_4),
@@ -424,9 +428,17 @@ mod tests {
     #[test]
     fn aliases_are_backend_independent_and_normalized() {
         for backend in ["claude", "openrouter"] {
-            for model in ["opus", "  OPUS[1M]  "] {
-                assert_eq!(price_for(backend, Some(model)), Some(OPUS_5_5));
+            for model in ["opus", "  OPUS[1M]  ", "claude-opus-5-6"] {
+                assert_eq!(price_for(backend, Some(model)), Some(OPUS_5_6));
             }
+            for model in ["sonnet", "claude-sonnet-5-6"] {
+                assert_eq!(price_for(backend, Some(model)), Some(SONNET_5_6));
+            }
+            assert_eq!(price_for(backend, Some("claude-opus-5-5")), Some(OPUS_5_5));
+            assert_eq!(
+                price_for(backend, Some("claude-sonnet-5-5")),
+                Some(SONNET_5_5)
+            );
             assert_eq!(
                 price_for(backend, Some("claude-sonnet-4-5-20250929")),
                 Some(SONNET_4)
@@ -435,6 +447,10 @@ mod tests {
         assert_eq!(
             price_for("openrouter", Some("anthropic/claude-opus-4.6")),
             Some(OPUS_4_5)
+        );
+        assert_eq!(
+            price_for("openrouter", Some("anthropic/claude-sonnet-5.6")),
+            Some(SONNET_5_6)
         );
     }
 

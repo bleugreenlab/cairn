@@ -537,10 +537,19 @@ mod tests {
         for (native, canonical) in [
             ("claude-haiku-5-5", "claude-haiku-5.5"),
             ("claude-sonnet-5-5", "claude-sonnet-5.5"),
+            ("claude-sonnet-5-6", "claude-sonnet-5.6"),
+            ("claude-opus-5-5", "claude-opus-5.5"),
+            ("claude-opus-5-6", "claude-opus-5.6"),
             ("claude-fable-5", "claude-fable-5"),
             ("claude-opus-5", "claude-opus-5"),
         ] {
             assert_eq!(offer("claude", native, None), Some(canonical));
+        }
+        for canonical in ["claude-opus-5.6", "claude-sonnet-5.6"] {
+            assert_eq!(
+                for_offer("openrouter", &format!("anthropic/{canonical}"), None),
+                Some(canonical)
+            );
         }
         assert_eq!(
             offer("openrouter", "deepseek/deepseek-v4-flash-vision-exp", None),
