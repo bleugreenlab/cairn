@@ -89,19 +89,66 @@ mod tests {
         assert_eq!(console_command("x").get_program(), "x");
     }
 
+    #[derive(Debug, PartialEq)]
+    struct Probe {
+        visible_window: bool,
+        console_pids: Vec<u32>,
+        priority_class: u32,
+    }
+
+    // WHY: under --nocapture libtest can print `test <name> ... ` without a
+    // newline before the test body runs, so the marker may sit mid-line.
+    fn parse_probe_stdout(stdout: &str) -> Probe {
+        let line = stdout
+            .lines()
+            .find_map(|line| line.split_once("CAIRN_SPAWN_PROBE ").map(|(_, rest)| rest))
+            .unwrap_or_else(|| panic!("no probe line in {stdout}"));
+        let field = |name: &str| {
+            line.split(' ')
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+                .unwrap_or_default()
+        };
+        Probe {
+            visible_window: field("visible") == "true",
+            console_pids: field("pids")
+                .split(',')
+                .filter_map(|pid| pid.parse().ok())
+                .collect(),
+            priority_class: field("priority").parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn probe_stdout_parses_at_line_start_and_after_libtest_prefix() {
+        for prefix in ["", "test spawn::tests::windows::console_probe ... "] {
+            for (visible, pids, console_pids) in [
+                (false, "15332", vec![15332]),
+                (true, "15332,42", vec![15332, 42]),
+                (false, "", vec![]),
+            ] {
+                let stdout = format!(
+                    "\nrunning 1 test\n{prefix}CAIRN_SPAWN_PROBE visible={visible} priority=16384 pids={pids}\nok\n"
+                );
+                assert_eq!(
+                    parse_probe_stdout(&stdout),
+                    Probe {
+                        visible_window: visible,
+                        console_pids,
+                        priority_class: BELOW_NORMAL_PRIORITY_CLASS,
+                    },
+                    "{stdout}"
+                );
+            }
+        }
+    }
+
     #[cfg(windows)]
     mod windows {
         use super::super::*;
-        use super::BELOW_NORMAL_PRIORITY_CLASS;
+        use super::{parse_probe_stdout, Probe, BELOW_NORMAL_PRIORITY_CLASS};
         use std::process::Stdio;
 
         const PROBE_ENV: &str = "CAIRN_SPAWN_CONSOLE_PROBE";
-
-        struct Probe {
-            visible_window: bool,
-            console_pids: Vec<u32>,
-            priority_class: u32,
-        }
 
         #[test]
         fn console_probe() {
@@ -122,7 +169,7 @@ mod tests {
             };
             let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
             println!(
-                "CAIRN_SPAWN_PROBE visible={visible} priority={priority} pids={}",
+                "\nCAIRN_SPAWN_PROBE visible={visible} priority={priority} pids={}",
                 pids.join(",")
             );
         }
@@ -142,25 +189,7 @@ mod tests {
 
         fn parse(output: std::process::Output) -> Probe {
             assert!(output.status.success(), "probe failed: {output:?}");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let line = stdout
-                .lines()
-                .find_map(|line| line.strip_prefix("CAIRN_SPAWN_PROBE "))
-                .unwrap_or_else(|| panic!("no probe line in {stdout}"));
-            let field = |name: &str| {
-                line.split(' ')
-                    .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
-                    .unwrap_or_default()
-                    .to_string()
-            };
-            Probe {
-                visible_window: field("visible") == "true",
-                console_pids: field("pids")
-                    .split(',')
-                    .filter_map(|pid| pid.parse().ok())
-                    .collect(),
-                priority_class: field("priority").parse().unwrap(),
-            }
+            parse_probe_stdout(&String::from_utf8_lossy(&output.stdout))
         }
 
         fn assert_silent(probe: &Probe) {
