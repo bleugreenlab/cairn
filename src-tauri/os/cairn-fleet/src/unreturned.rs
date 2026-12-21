@@ -1,52 +1,19 @@
-//! A machine that did not return from a self-update.
-//!
-//! The rolling self-update ([`super::rollout`]) directs an emptied machine to
-//! install the build this runner serves and awaits its return. Past
-//! [`super::rollout::RETURN_BUDGET_MS`] it concludes the update stranded the
-//! machine and halts that build. That conclusion is an incident (an artifact
-//! the machine cannot run or fetch leaves it dark), and this module is what
-//! makes it one rather than a journal row nobody reads:
-//!
-//! - **The page names it.** The machine's enrolment record carries an
-//!   [`UnreturnedUpdate`] from the conclusion until the machine attaches, and
-//!   [`describe`] is the one sentence every surface says it in, distinct from
-//!   the executor's own parting `executor updating to build …` (true for the
-//!   seconds of a restart) and from an ordinary absence (a sleeping laptop).
-//! - **The runner tries its bootstrap once.** The conclusion is queued as an
-//!   [`UpdateRecovery`] for whatever holds the machine's ssh bootstrap, which
-//!   restarts the daemon once, bounded, and records what it found. One attempt
-//!   per directed build: the rollout halts the build at the conclusion, so the
-//!   machine is never directed there or concluded again, and after the attempt
-//!   it is the operator's to bring back.
-//! - **The fleet's owner hears.** The outcome is minted as one
-//!   [`EXECUTOR_UPDATE_UNRETURNED`] fact per machine and build, so a thread
-//!   holding a standing trigger on that source is woken once per stranding,
-//!   with the build, when it was directed, when the machine was last seen, and
-//!   what the restart found.
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use cairn_common::executor_protocol::{UnreturnedUpdate, UpdateRestart};
 use serde_json::Value;
 
-/// The fact source a stranded self-update is minted on.
 pub const EXECUTOR_UPDATE_UNRETURNED: &str = "executor_update_unreturned";
 
-/// One stranding, as the holder of the machine's bootstrap needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateRecovery {
     pub executor_id: String,
-    /// The machine's public name.
     pub name: String,
     pub last_seen_unix_ms: Option<u64>,
-    /// The conclusion; its `restart` is filled in by whoever attempts one.
     pub update: UnreturnedUpdate,
 }
 
-/// Strandings waiting for the bootstrap holder, and the signal that one
-/// arrived. A runner with no bootstrap holder leaves them queued, which costs
-/// one entry per machine and build.
 #[derive(Debug, Default)]
 pub struct UpdateRecoveries {
     pending: Mutex<Vec<UpdateRecovery>>,
@@ -56,7 +23,7 @@ pub struct UpdateRecoveries {
 impl UpdateRecoveries {
     pub fn push(&self, recovery: UpdateRecovery) {
         self.pending.lock().unwrap().push(recovery);
-        // `notify_one` keeps a permit when nobody waits yet, so a stranding
+        // WHY: `notify_one` keeps a permit when nobody waits yet, so a stranding
         // concluded between two of the holder's drains is not missed.
         self.arrived.notify_one();
     }
@@ -70,8 +37,6 @@ impl UpdateRecoveries {
     }
 }
 
-/// A span as `cairn://executors` words an age: milliseconds, seconds, minutes,
-/// then hours, each followed by `ago`.
 fn ago(ms: u64) -> String {
     let seconds = ms / 1_000;
     let minutes = seconds / 60;
@@ -86,7 +51,6 @@ fn ago(ms: u64) -> String {
     }
 }
 
-/// A unix-millisecond instant as a UTC wall-clock time, to the minute.
 fn clock(unix_ms: u64) -> String {
     i64::try_from(unix_ms)
         .ok()
@@ -95,9 +59,6 @@ fn clock(unix_ms: u64) -> String {
         .unwrap_or_else(|| format!("{unix_ms} ms"))
 }
 
-/// The condition in one line, the same on every surface that names it:
-/// `did not return from the self-update to <build> directed at <time>; last
-/// seen <age> ago`, then the restart's outcome once one was attempted.
 pub fn describe(
     update: &UnreturnedUpdate,
     last_seen_unix_ms: Option<u64>,
@@ -119,7 +80,6 @@ pub fn describe(
     line
 }
 
-/// `restart attempted at <time>: <outcome>`, or that it is still running.
 pub fn restart_text(restart: &UpdateRestart) -> String {
     format!(
         "restart attempted at {}: {}",
@@ -159,7 +119,6 @@ pub fn fact_fields(recovery: &UpdateRecovery) -> BTreeMap<String, Value> {
 mod tests {
     use super::*;
 
-    /// 2026-11-03 02:51:55 UTC, the bgsrv-win directive.
     const DIRECTED: u64 = 1_793_674_315_000;
 
     fn unreturned(restart: Option<UpdateRestart>) -> UnreturnedUpdate {

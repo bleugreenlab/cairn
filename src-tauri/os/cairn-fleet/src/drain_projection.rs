@@ -13,25 +13,17 @@ use std::{
     sync::Arc,
 };
 
-/// One executor link's snapshot count, read by the fleet.
-/// Counts restart with each link generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotReceipt {
     pub generation: u64,
     pub received: u64,
 }
 
-/// One active lease as placement reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseView {
     pub lease: ExecutorLease,
-    /// The holder job and every descendant task job, as last refreshed. A task
-    /// spawned since waits on the lease (as `Leased`) until the next tick.
     pub family: HashSet<String>,
-    /// Whether the holder has been warned that the lease is about to expire.
     pub warned: bool,
-    /// The machine's link generation and report count when the hold took
-    /// effect; quiet is judged only on reports made after it.
     pub baseline: Option<SnapshotReceipt>,
 }
 
@@ -49,7 +41,6 @@ impl LeaseView {
     }
 }
 
-/// Whether work of `class` attributed to `jobs` is the lease holder's own.
 pub fn admits(view: &LeaseView, class: PlacementWorkClass, jobs: [Option<&str>; 2]) -> bool {
     !class.is_check_lane() && jobs.iter().flatten().any(|job| view.family.contains(*job))
 }
@@ -62,7 +53,6 @@ pub fn rejection(view: &LeaseView) -> PlacementRejectionReason {
     }
 }
 
-/// Exact capability for releasing one temporary admission fence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionFenceToken {
     executor_id: String,
@@ -77,22 +67,16 @@ pub struct DrainProjection<const START_OPEN: bool> {
     owned_records: HashMap<String, Vec<DrainRecord>>,
     committed_drains: DrainState,
     fences: HashMap<String, (AdmissionFenceToken, DrainBlocker)>,
-    /// Active whole-machine leases by executor id.
     pub leases: HashMap<String, Arc<LeaseView>>,
     pub capacity_leases: HashMap<String, Arc<LeaseView>>,
     capacity_reservations: HashMap<String, CapacityReservation>,
-    /// Set while the runner reads leases back after a restart; admission
-    /// stays closed meanwhile, as before the settings load.
     pub leases_loading: bool,
-    /// When each lease last admitted its holder's work, by lease id, so the
-    /// lease tick renews a lease whose holder ran something between ticks.
     pub lease_admissions: HashMap<String, u64>,
 }
 
 impl<const START_OPEN: bool> Default for DrainProjection<START_OPEN> {
     fn default() -> Self {
         Self {
-            // Unit fixtures intentionally start empty; production starts closed.
             initialized: START_OPEN,
             initialization_error: None,
             records: HashMap::new(),
@@ -145,7 +129,6 @@ impl<const START_OPEN: bool> DrainProjection<START_OPEN> {
         let blockers = self.blockers(executor_id);
         let refusing = refusing(&blockers, resident);
         if !refusing.is_empty() {
-            // Only self-update holds refuse it: the work waits for the update.
             let reason = if refusing.iter().all(|row| {
                 row.admission_effect == ExecutorDrainAdmissionEffect::RefuseNewEnvironments
             }) {
@@ -170,8 +153,8 @@ impl<const START_OPEN: bool> DrainProjection<START_OPEN> {
                 blockers,
             }));
         }
-        // A lease is enforced here too, under the same lock its publication
-        // takes, so an offer figured before the lease cannot slip past it.
+        // WHY: enforced under the lock lease publication takes, so an offer
+        // figured before the lease cannot slip past it.
         let mut holder_admission = None;
         if let Some(view) = self.leases.get(executor_id) {
             if admits(
@@ -247,10 +230,6 @@ impl<const START_OPEN: bool> DrainProjection<START_OPEN> {
             .collect()
     }
 
-    /// Record that lease `lease_id`, due to expire at `expires_ms`, admitted its
-    /// holder's work at `at`. Only an admission before the deadline is kept: a
-    /// lease stays projected past its deadline until the next tick, and a
-    /// later send must not overwrite the admission that still renews it.
     pub fn note_lease_admission(&mut self, lease_id: String, expires_ms: u64, at: u64) {
         if at < expires_ms {
             let latest = self.lease_admissions.entry(lease_id).or_insert(at);

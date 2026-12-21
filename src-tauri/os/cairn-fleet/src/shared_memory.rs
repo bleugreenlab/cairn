@@ -24,10 +24,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             return;
         }
         for projection in projections {
-            // Whether the hour is warm decides only which ambient figure the
-            // ceiling sets aside, never whether obligations are reconciled:
-            // every member's identity, census and inventory is validated here
-            // during warm-up and after gaps alike, so charges stay tracked.
             let mut unmatched = 0_u64;
             let mut latest_service_deductions = 0_u64;
             let mut valid = true;
@@ -226,18 +222,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
-/// Memory a shared group's commitment ceiling sets aside as not Cairn's.
-///
-/// A warm hour supplies the reconciled hourly standing. Until then, or after a
-/// gap, the ceiling falls back to the largest member's raw account-local
-/// standing: each member's raw figure is the host's use less only its own
-/// work, so every one of them already covers the ambient peak it sampled and
-/// the largest covers them all. It also counts sibling work, which the ledger
-/// charges again, so the fallback over-constrains while a sibling has been
-/// busy within its raw window; it never under-counts. The reconciled peak
-/// since warm-up began joins it, and the fresh current residual bounds both.
-/// A member without a raw figure or a group without a fresh aligned residual
-/// gives no ceiling, and the group holds.
 fn shared_ambient_bytes(
     projection: &crate::host_memory::Projection,
     raw_member_standing: Option<u64>,
@@ -261,7 +245,6 @@ pub fn supported_shared_account(
 }
 
 impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
-    /// Hydration configures groups before the first health or placement event.
     pub fn configure_shared_memory_groups(
         &self,
         groups: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -276,8 +259,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             .tracks_executor(executor)
     }
 
-    /// Caller authenticates the current link and validates fresh domain/UID and
-    /// committed-prefix metadata before this independent admission-free path.
     #[allow(clippy::too_many_arguments)]
     pub fn process_shared_settlement_prefix(
         &self,
@@ -362,7 +343,8 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             .tracking_required(executor)
     }
 
-    /// Clone under placement only; release the guard before taking connections.
+    // WHY: lock order: clone under placement only, and release that guard
+    // before taking connections.
     pub fn shared_memory_settlement_ack(
         &self,
         executor: &str,
@@ -387,7 +369,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             .headroom_released(entry_id, executor_id, generation);
     }
 
-    /// A truthful, queue-validated refusal before grant, unlike timeout routing.
     pub fn shared_offer_refused(&self, entry_id: &str, executor_id: &str, generation: u64) {
         let mut placing = self.lock_placing();
         let Some(id) = placing
@@ -398,15 +379,13 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             return;
         };
         if placing.core.reserved_on(entry_id) == Some(executor_id) {
-            // The executor retains this designated hold after refusing its offer.
+            // WHY: the executor retains this designated hold after refusing its offer.
             placing.core.shared_memory.set_headroom(id, true);
         } else {
             placing.core.shared_memory.resolve(id);
         }
     }
 
-    /// Result or causally witnessed absence for this physical execution attempt.
-    /// Disconnect, local timeout and cancellation requests must never call this.
     pub fn shared_attempt_ended(&self, key: &(String, String), executor_id: &str, generation: u64) {
         let mut placing = self.lock_placing();
         let ids: Vec<u64> = placing
@@ -456,8 +435,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         history.observe_census(id, account_uid, sample, now);
     }
 
-    /// Durable exits must be acknowledged even while standing is warming or a
-    /// process census has a gap; acknowledgment does not open admission.
     fn observe_shared_settlements(&self, entry: &ExecutorConnectionState, now: u64) {
         let Some(sample) = &entry.health.host.shared_memory else {
             return;

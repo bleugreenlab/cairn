@@ -1,31 +1,11 @@
-//! Model pools: the GPU machines one model can be split across, derived from
-//! what each machine reports about its own RDMA ports.
-//!
-//! Nothing here is configured. A pool is what the machines' reports say is
-//! physically joined, so a machine that is cabled, addressed and reporting is
-//! in a pool, and one that is not stays on its own. The rule leans toward
-//! caution: a link needs both of its ends to report it, so a machine that
-//! reports nothing (an older executor, or a reader that failed) can never be
-//! pulled into a pool by a neighbour's claim.
-//!
-//! Placement reads the result through [`Fleet::detected_pools`]; the executors
-//! resource renders it.
-
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use cairn_common::executor_protocol::HostHealth;
 use serde::{Deserialize, Serialize};
 
-/// The rate, in gigabits per second, at or above which an active RDMA link
-/// joins two machines into one pool. It is the floor at which splitting one
-/// model's tensors across machines is worth it: below it, the traffic between
-/// the halves costs more than the second machine's memory and compute give
-/// back. One fleet constant until a recipe needs a different number.
 pub const FAST_LINK_FLOOR_GBPS: u32 = 100;
 
-/// A pool's name: its members' machine names, sorted and joined with `+`
-/// (`bginf-sp1+bginf-sp2`). A pool of one is named by its machine.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PoolKey(pub String);
@@ -39,11 +19,7 @@ impl std::fmt::Display for PoolKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolMember {
-    /// The machine's public name, the one a placement request accepts.
     pub machine: String,
-    /// This member's address on the subnet that joins it to the pool: the
-    /// lowest such subnet when several do, so every member of a directly
-    /// cabled pair names the same one. `None` in a pool of one.
     pub link_address: Option<IpAddr>,
 }
 
@@ -51,21 +27,16 @@ pub struct PoolMember {
 #[serde(rename_all = "camelCase")]
 pub struct Pool {
     pub key: PoolKey,
-    /// Sorted by machine name.
     pub members: Vec<PoolMember>,
-    /// The slowest link joining the members, in gigabits per second. `None`
-    /// for a pool of one.
     pub rate_gbps: Option<u32>,
 }
 
-/// An IPv4 subnet, ordered by network address and then prefix length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Subnet {
     network: u32,
     prefix: u32,
 }
 
-/// One fast, active port's place on a subnet.
 #[derive(Debug, Clone, Copy)]
 struct Endpoint {
     subnet: Subnet,
@@ -73,16 +44,12 @@ struct Endpoint {
     rate_gbps: u32,
 }
 
-/// What joins two machines: the best of the links between them, and the
-/// lowest subnet any of those links is on.
 #[derive(Debug, Clone, Copy)]
 struct Join {
     rate_gbps: u32,
     subnet: Subnet,
 }
 
-/// `10.0.1.1/24` as an address and its subnet. Anything else is not an
-/// address this derivation can match, and is skipped.
 fn parse_cidr(text: &str) -> Option<(Ipv4Addr, Subnet)> {
     let (address, prefix) = text.split_once('/')?;
     let address: Ipv4Addr = address.parse().ok()?;
@@ -100,8 +67,6 @@ fn parse_cidr(text: &str) -> Option<(Ipv4Addr, Subnet)> {
     ))
 }
 
-/// Every address on a port fast enough to join a pool and active now. A
-/// reading that is a gap has none: the machine stays on its own.
 fn fast_endpoints(health: &HostHealth) -> Vec<Endpoint> {
     health
         .interconnects
@@ -153,14 +118,6 @@ fn root(parent: &mut [usize], mut node: usize) -> usize {
     node
 }
 
-/// The model pools `machines` form, sorted by key.
-///
-/// A machine is a candidate when it reports at least one GPU. Two candidates
-/// are joined when both report an active RDMA port of at least
-/// [`FAST_LINK_FLOOR_GBPS`] with addresses on one IPv4 subnet. A pool is a
-/// connected component of those joins, and a candidate with none is a pool of
-/// one. A machine reporting no GPU is in no pool. Where a name appears twice,
-/// its last report is the one read.
 pub fn derive_pools<'a>(
     machines: impl IntoIterator<Item = (&'a str, &'a HostHealth)>,
 ) -> Vec<Pool> {
@@ -235,7 +192,6 @@ pub fn derive_pools<'a>(
 }
 
 impl PoolKey {
-    /// The key of the pool `machines` form.
     pub fn of<'a>(machines: impl IntoIterator<Item = &'a str>) -> Self {
         let mut names: Vec<&str> = machines.into_iter().collect();
         names.sort_unstable();
@@ -255,7 +211,6 @@ impl From<&str> for PoolKey {
 }
 
 impl Pool {
-    /// A pool of one machine, as a GPU machine with no fast link is.
     pub fn of_one(machine: &str) -> Self {
         Self {
             key: PoolKey::of([machine]),
@@ -313,7 +268,6 @@ pub mod tests {
         }
     }
 
-    /// A machine with one GPU and exactly `ports`.
     pub fn gpu_machine(ports: Vec<Interconnect>) -> HostHealth {
         HostHealth {
             gpus: Measurement::measured(1, vec![gb10()]),
@@ -322,8 +276,6 @@ pub mod tests {
         }
     }
 
-    /// A Spark as it reads: four 200 Gb/s RoCE ports, each its own
-    /// point-to-point /24 to its twin, this machine at `.host`.
     pub fn spark(host: u8) -> HostHealth {
         gpu_machine(
             [3, 1, 4, 2]
@@ -353,9 +305,6 @@ pub mod tests {
         }
     }
 
-    /// The fleet the gate for cairn/5728 reads: the Sparks join over their
-    /// cables at the lowest shared subnet; bbs reports no RDMA port and fedora
-    /// an executor too old to report any; the Mac has no GPU worth a pool.
     #[test]
     fn the_sparks_pair_and_every_other_gpu_machine_stands_alone() {
         let (sp1, sp2) = (spark(1), spark(2));
@@ -409,8 +358,6 @@ pub mod tests {
         );
     }
 
-    /// A chain joins end to end through its middle, and the pool runs at the
-    /// pace of its slowest link.
     #[test]
     fn a_chain_is_one_pool_at_its_slowest_link() {
         let a = gpu_machine(vec![port(400, true, "10.0.1.1/24")]);

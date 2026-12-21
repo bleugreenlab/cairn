@@ -16,7 +16,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Consecutive refusals of one machine on the same pair of protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtocolRefusalRun {
     expected: u32,
@@ -49,9 +48,6 @@ impl ProtocolRefusalRun {
         }
     }
 
-    /// The stranding this run amounts to: a refusal is stranding exactly when
-    /// the runner has resolved the machine's target and has nothing to serve.
-    /// A target not yet resolved claims nothing either way.
     pub fn stranding(
         self,
         target: &str,
@@ -73,7 +69,6 @@ impl ProtocolRefusalRun {
     }
 }
 
-/// The artifact target an enrolled machine's platform runs.
 pub fn enrolled_artifact_target(os: &str, arch: &str) -> Option<&'static str> {
     cairn_common::executor_protocol::RemotePlatform::from_os_arch(
         &os.to_ascii_lowercase(),
@@ -82,8 +77,6 @@ pub fn enrolled_artifact_target(os: &str, arch: &str) -> Option<&'static str> {
     .map(cairn_common::executor_protocol::RemotePlatform::target)
 }
 
-/// One generation's most recent process telemetry, waiting for that generation
-/// to end so it can be stamped onto the transition that ended it.
 #[derive(Debug, Clone)]
 pub struct GenerationProcessReport {
     pub generation: u64,
@@ -93,13 +86,6 @@ pub struct GenerationProcessReport {
 
 pub const REMOTE_CONNECTION_TIMELINE_LIMIT: usize = 32;
 
-/// What the runner knows about an enrolled machine independently of whether it
-/// is attached: who it is, and the account of the last time the runner tried to
-/// bring it up.
-///
-/// This outlives every connection to the machine on purpose. A record that only
-/// existed while the link was up could not describe a link that is down, which
-/// is the state the fleet most needs described.
 #[derive(Debug, Clone)]
 pub struct EnrolledRemoteRecord {
     pub name: String,
@@ -108,20 +94,13 @@ pub struct EnrolledRemoteRecord {
     pub arch: String,
     pub link: RemoteLinkState,
     pub last_attempt: Option<RemoteAttachAttempt>,
-    /// See [`cairn_common::executor_protocol::EnrolledRemote::retired`].
     pub retired: Vec<String>,
     pub last_seen_unix_ms: Option<u64>,
     pub connection_timeline: VecDeque<RemoteConnectionTransition>,
-    /// The most recent process telemetry any generation of this machine has
-    /// reported. Held here rather than on the connection because a connection
-    /// that has ended cannot describe how big it was when it ended, which is
-    /// the one moment worth describing.
+    // WHY: held on the enrollment rather than the connection, because a kill
+    // destroys the connection and with it the size that got it killed.
     pub last_process_report: Option<GenerationProcessReport>,
-    /// The run of protocol refusals this machine is in, if its last dial was
-    /// refused on protocol. Cleared when it attaches.
     pub protocol_refusal: Option<ProtocolRefusalRun>,
-    /// The self-update this machine was directed to and did not return from
-    /// (see [`unreturned`]). Cleared when it attaches.
     pub unreturned_update: Option<cairn_common::executor_protocol::UnreturnedUpdate>,
 }
 
@@ -197,11 +176,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         values
     }
 
-    /// Record that an enrolled machine dialled in speaking `received` and was
-    /// refused for not speaking `expected`, and answer whether that leaves it
-    /// stranded: refused, and with no artifact this runner could repair it
-    /// with. `None` for a machine this runner has not enrolled, and for one a
-    /// self-update can still repair (or whose target is not yet resolved).
     pub fn record_protocol_refusal(
         &self,
         executor_id: &str,
@@ -235,10 +209,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         }
     }
 
-    /// Record that this machine, directed to install `build_id`, did not
-    /// return: on its enrolment record, where the fleet page reads it, and in
-    /// the queue its bootstrap holder restarts it from. `false` for a machine
-    /// this runner has not enrolled, which has no record or bootstrap.
     pub fn conclude_unreturned_update(
         &self,
         executor_id: &str,
@@ -269,21 +239,14 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         true
     }
 
-    /// The strandings queued since the last call, for the holder of the
-    /// machines' bootstrap.
     pub fn take_update_recoveries(&self) -> Vec<unreturned::UpdateRecovery> {
         self.update_recoveries.take()
     }
 
-    /// Signalled whenever a stranding is queued.
     pub fn update_recovery_arrived(&self) -> Arc<tokio::sync::Notify> {
         self.update_recoveries.arrived()
     }
 
-    /// Record the restart made for a machine that did not return from the
-    /// update to `build_id`, on its page and in the runner journal. `false`
-    /// when the machine no longer stands unreturned from that build: it
-    /// attached meanwhile, or it was removed.
     pub fn record_update_restart(
         &self,
         executor_id: &str,
@@ -316,28 +279,12 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         recorded
     }
 
-    /// Keep the last reported label across disconnects, without making it a
-    /// placement alias. Call under the connection lock to order advertisements.
     pub fn remember_remote_advertised_name(&self, executor_id: &str, name: &str) {
         if let Some(record) = self.enrolled_remotes.lock().unwrap().get_mut(executor_id) {
             record.last_reported_name = Some(name.to_owned());
         }
     }
 
-    /// Remember how big a machine's executor process was the last time the
-    /// generation now reporting said anything.
-    ///
-    /// Kept on the enrollment record rather than the connection because the
-    /// connection is exactly what a kill destroys. An executor's own memory
-    /// readings live in its process and reach the runner on a heartbeat, so a
-    /// process killed for its size takes the measurement of that size with it,
-    /// and the machine that comes back reports a fresh process from nothing.
-    /// The runner is a different process on a different machine: holding the
-    /// last sample here costs the remote machine nothing, asks nothing of a
-    /// dying process, and survives every way one can end.
-    ///
-    /// Generations only advance, so an older generation's late report is
-    /// refused rather than allowed to overwrite a newer one's.
     pub fn note_generation_process_telemetry(
         &self,
         executor_id: &str,

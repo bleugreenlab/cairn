@@ -1,25 +1,3 @@
-//! Machines that could not prepare a project's cells.
-//!
-//! Every cell for a project runs the project's setup commands before its first
-//! command, so a host toolchain the setup runs that the machine does not have
-//! fails every batch of that project placed there, whatever the batch was. The
-//! executor reports it only on host evidence (a bare-named toolchain its own
-//! PATH cannot resolve); a missing branch-owned script never lands here. The
-//! placement gate that predicts this from advertised toolchains
-//! (`setup_toolchain_deficiency` in the fleet) only sees programs the fleet
-//! has a toolchain for; this is the after-the-fact half, for everything else.
-//!
-//! A refusal is scoped to (executor, project) — the machine stays eligible
-//! for every other project — to the project's setup identity (a changed setup
-//! is not refused on it), and to the machine's probe-derived environment
-//! identity: a re-attach advertising different evidence drops it, identical
-//! evidence keeps it (a reconnect is not a repair), and an operator's
-//! `repaired` clears the machine's refusals outright.
-//!
-//! Durable writes go through one ordered writer (see `FleetRuntime::attach_preparation_store`)
-//! so a repair can never be overtaken by an earlier recording, and startup
-//! hydration never restores a row memory has since recorded or forgotten.
-
 use cairn_common::executor_protocol::{
     PlacementRejection, PlacementRejectionReason, ProjectPlacementRequirements, RepositoryLocator,
 };
@@ -28,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
-/// One durable change, applied by the writer in the order it was made.
 enum PreparationWrite {
     Record {
         executor_id: String,
@@ -38,22 +15,12 @@ enum PreparationWrite {
         executor_id: String,
         projects: Option<Vec<String>>,
     },
-    /// Answered once every write enqueued before it has been applied: `Err`
-    /// names the first write since the previous barrier that failed, so a
-    /// caller never reads a failed write as durable.
     Barrier(oneshot::Sender<Result<(), String>>),
 }
 
-/// The runner's refusals, the record of what changed them since the store
-/// was read, and the ordered writer that persists them — under one lock, so
-/// the order memory changes in is the order the store is written in.
 #[derive(Default)]
 pub struct PreparationRefusals {
-    /// By executor id, then project id.
     pub held: HashMap<String, HashMap<String, PreparationRefusal>>,
-    /// `(executor, Some(project))` recorded or forgotten, or `(executor, None)`
-    /// cleared outright, since the store attached. Hydration never restores a
-    /// row for any of these: memory has a newer answer than the store's.
     touched: HashSet<(String, Option<String>)>,
     writer: Option<mpsc::UnboundedSender<PreparationWrite>>,
 }
@@ -106,7 +73,6 @@ impl PreparationRefusals {
         });
     }
 
-    /// Forget a machine's refusals: all of them, or only the named projects.
     pub fn forget(&mut self, executor_id: &str, projects: Option<Vec<String>>) {
         match &projects {
             None => {
@@ -130,9 +96,6 @@ impl PreparationRefusals {
         });
     }
 
-    /// A receiver answered once everything enqueued so far has been applied,
-    /// `Ok(None)` when there is no store, and `Err` when the store's writer
-    /// has stopped — which is not the same as having no store.
     pub fn barrier(&self) -> Result<Option<oneshot::Receiver<Result<(), String>>>, String> {
         let Some(writer) = &self.writer else {
             return Ok(None);
@@ -144,7 +107,6 @@ impl PreparationRefusals {
             .map_err(|_| "the preparation refusal store's writer has stopped".to_string())
     }
 
-    /// Adopt the store's rows, except where memory has moved on since.
     pub fn hydrate(&mut self, rows: Vec<(String, PreparationRefusal)>) {
         for (executor_id, refusal) in rows {
             let cleared = self.touched.contains(&(executor_id.clone(), None));
@@ -193,7 +155,6 @@ pub fn start_writer(
     );
 }
 
-/// Apply writes in order until the fleet drops its sender.
 async fn apply_writes(db: &LocalDb, mut writes: mpsc::UnboundedReceiver<PreparationWrite>) {
     let mut failed: Option<String> = None;
     while let Some(write) = writes.recv().await {
@@ -218,24 +179,17 @@ async fn apply_writes(db: &LocalDb, mut writes: mpsc::UnboundedReceiver<Preparat
     }
 }
 
-/// One machine's recorded failure to prepare one project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparationRefusal {
     pub project_id: String,
-    /// The machine's environment identity when this was recorded.
     pub environment_identity: String,
-    /// The project's setup identity it failed under.
     pub setup_identity: String,
-    /// The setup command that failed.
     pub command: String,
-    /// The host program it could not find.
     pub program: String,
-    /// The preparation diagnostic as the machine reported it.
     pub diagnostic: String,
     pub recorded_at_unix_ms: u64,
 }
 
-/// Every recorded refusal, by executor id.
 pub async fn load_all(db: &LocalDb) -> Result<Vec<(String, PreparationRefusal)>, String> {
     db.query_all(
         "SELECT executor_id, project_id, environment_identity, setup_identity, command, program,
@@ -261,7 +215,6 @@ pub async fn load_all(db: &LocalDb) -> Result<Vec<(String, PreparationRefusal)>,
     .map_err(|error| format!("load executor preparation refusals: {error}"))
 }
 
-/// Record (or replace) one machine's refusal for one project.
 pub async fn record(
     db: &LocalDb,
     executor_id: &str,
@@ -295,7 +248,6 @@ pub async fn record(
     .map_err(|error| format!("record executor preparation refusal: {error}"))
 }
 
-/// Forget one machine's refusals: all of them, or only the named projects.
 async fn forget(
     db: &LocalDb,
     executor_id: &str,
@@ -327,9 +279,6 @@ async fn forget(
         .map_err(|error| format!("forget executor preparation refusals: {error}"))
 }
 
-/// Whether a cell over this repository runs the project's setup commands. An
-/// existing checkout is a live tree the executor never prepares, and scratch
-/// work has no project; neither is held to what preparation needs.
 pub fn runs_project_setup(repository: &RepositoryLocator) -> bool {
     matches!(
         repository,
@@ -337,15 +286,6 @@ pub fn runs_project_setup(repository: &RepositoryLocator) -> bool {
     )
 }
 
-/// Whether a machine's recorded preparation refusal applies to work running
-/// the setup `requirements` were derived from: the one definition placement
-/// and the executors page both read. A refusal speaks only for the setup it
-/// was recorded under, so one this runner cannot match does not exclude the
-/// machine, whether the setup changed or this runner has not resolved the
-/// project's setup since it started (an empty identity). Placement proceeds
-/// there, and a fault still present refuses again and is recorded under the
-/// identity then known; an unmatched refusal that excluded would need an
-/// operator's `repaired` to lift.
 pub fn refusal_applies(
     refusal: &PreparationRefusal,
     requirements: &ProjectPlacementRequirements,
@@ -362,9 +302,6 @@ pub fn refused(refusal: &PreparationRefusal) -> PlacementRejectionReason {
     }
 }
 
-/// Whether a rejection is about the machine being unable to prepare or build
-/// the project's work: structural for that machine and project, and not
-/// relieved by waiting.
 pub fn is_preparation_rejection(reason: &PlacementRejectionReason) -> bool {
     matches!(
         reason,
@@ -374,8 +311,6 @@ pub fn is_preparation_rejection(reason: &PlacementRejectionReason) -> bool {
     )
 }
 
-/// The machines that cannot prepare this project, as one trailing sentence,
-/// or nothing. Leads with a space so a caller can splice it in.
 pub fn describe_preparation_rejections(rejected: &[PlacementRejection]) -> String {
     let rows: Vec<String> = rejected
         .iter()
@@ -448,8 +383,6 @@ mod tests {
     }
 }
 
-/// The machine's recorded refusal for this project, if it applies to work
-/// over `repository` running the setup `requirements` were derived from.
 pub fn applicable_refusal<'e>(
     refusals: &'e HashMap<String, PreparationRefusal>,
     project_id: &str,

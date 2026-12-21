@@ -1,5 +1,3 @@
-//! Serialized by the dispatcher's existing mutex. No sample or room frame
-//! acknowledges a reservation: only a definitive obligation ending releases it.
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,12 +100,6 @@ pub struct Obligation {
     pub granted: bool,
 }
 
-/// The caller validates host identity, every member's freshness and complete
-/// recovery of queue, resident and non-batch obligations before supplying this.
-/// Ceiling is total minus max(historical standing, fresh ambient). The canonical
-/// Need floor is checked at offer time, never added to the lifetime charge.
-/// Unassociated occupancy (including the daemon) is additive, never an aggregate
-/// credit against reservations. Associated occupancy belongs on each obligation.
 #[derive(Debug, Clone)]
 pub struct SharedBudget {
     pub ceiling_bytes: u64,
@@ -134,8 +126,6 @@ pub struct SharedRoomLedger {
 }
 
 impl SharedRoomLedger {
-    /// Membership edits invalidate evidence, not debts. Removed/re-enrolled
-    /// members keep their unresolved obligations; configuration cannot erase work.
     pub fn configure(
         &mut self,
         groups: BTreeMap<String, BTreeSet<String>>,
@@ -157,9 +147,6 @@ impl SharedRoomLedger {
         Ok(())
     }
 
-    /// Caller proves authenticated host-level identity and the new connection's
-    /// kernel boot. A daemon restart is not such proof. Fence old link generations
-    /// before calling: no old-boot claim may still be granted after this event.
     pub fn confirm_host_boot(
         &mut self,
         executor: &str,
@@ -225,10 +212,6 @@ impl SharedRoomLedger {
         Ok(())
     }
 
-    /// Caller validates completeness, freshness, domain and actual-use samples.
-    /// Same-incarnation absence ends inventory-origin rows. Across daemon
-    /// incarnations, authority-backed adoption or durable verified settlement
-    /// receipts must cover every old inventory key before opening recovery.
     #[allow(clippy::too_many_arguments)]
     pub fn reconcile_inventory(
         &mut self,
@@ -389,8 +372,6 @@ impl SharedRoomLedger {
         }
         let mut associated_ids = BTreeSet::new();
         for row in rows {
-            // Durable producer lineage, not RPC response delivery, transfers a
-            // logical acquisition into its single physical lifetime obligation.
             if !row.acquisitions.is_empty() {
                 let existing = self
                     .obligations
@@ -493,9 +474,6 @@ impl SharedRoomLedger {
                     None
                 }
             };
-            // Inventory can precede Claim on the runner's receive path. Once
-            // exact grant evidence arrives, converge both views onto the runner
-            // charge rather than preserving a duplicate physical obligation.
             let prior_reservation = existing
                 .and_then(|id| self.obligations.get(&id))
                 .map_or(0, |o| o.reservation_bytes);
@@ -580,9 +558,6 @@ impl SharedRoomLedger {
         Ok(())
     }
 
-    /// Accept a scoped, committed receipt prefix even while admission/history or
-    /// the pool inventory is incomplete. Caller validates authenticated UID,
-    /// host/boot, freshness, and that Some(journal_id) attests a durable prefix.
     pub fn accept_settlement_prefix(
         &mut self,
         executor: &str,
@@ -665,8 +640,6 @@ impl SharedRoomLedger {
                 settled_ids.insert(id);
             }
         }
-        // Do not acknowledge ambiguous live lineage: the prefix is one atomic
-        // proof boundary for physical and acquisition identities together.
         for acquisition in &present_acquisitions {
             self.acquisition_obligation(executor, generation, acquisition)?;
         }
@@ -725,8 +698,6 @@ impl SharedRoomLedger {
         {
             return Err("daemon epoch history budget exceeded");
         }
-        // Physical receipts end physical debt; typed terminal acquisition
-        // receipts independently end only their uniquely proven logical grant.
         self.obligations.retain(|id, o| {
             !settled_ids.contains(id)
                 && (o.executor_id != executor
@@ -814,7 +785,6 @@ impl SharedRoomLedger {
         }
     }
 
-    /// Called only after complete causal reconstruction of pre-runner work.
     pub fn recover(&mut self, group: &str) {
         if self.groups.contains_key(group) {
             self.recovered.insert(group.to_owned());
@@ -872,10 +842,6 @@ impl SharedRoomLedger {
         self.obligations.values()
     }
 
-    /// Definitive matching completion, refusal-before-grant or acknowledged exit
-    /// only. A timeout, cancel request, disconnect or newer sample is not proof.
-    /// The unique grant sender proves no grant was queued for this exact ID.
-    /// A retained designated hold remains owed until release acknowledgment.
     pub fn abandon_ungranted(&mut self, id: u64) -> bool {
         if self
             .obligations
@@ -892,8 +858,6 @@ impl SharedRoomLedger {
         self.obligations.remove(&id).is_some()
     }
 
-    /// Bound once before an offer can reach a producer. A reused designated
-    /// hold preserves its identity; a later retry obligation gets a new token.
     pub fn bind_grant_id(&mut self, id: u64, grant_id: String) {
         if let Some(o) = self.obligations.get_mut(&id) {
             o.grant_id.get_or_insert(grant_id);
@@ -1025,8 +989,6 @@ impl SharedRoomLedger {
         )
     }
 
-    /// Returns None for an ungrouped executor, Err when the group must hold.
-    /// Called before emitting any assignment while the dispatcher mutex is held.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn charge(
         &mut self,
@@ -1218,7 +1180,6 @@ mod tests {
             let mut l = ledger();
             let first = l.charge("one", a, 1, 60, false, 0).unwrap().unwrap();
             assert!(l.charge("two", b, 1, 40, false, 0).is_err());
-            // Newer host/room evidence never absorbs a full-lifetime debt.
             l.refresh(
                 "host",
                 SharedBudget {
@@ -1229,8 +1190,8 @@ mod tests {
                 },
             );
             assert!(l.charge("two", b, 1, 41, false, 0).is_err());
-            assert!(l.resolve(first)); // definitive refusal before grant
-            assert!(!l.resolve(first)); // duplicate/late release
+            assert!(l.resolve(first));
+            assert!(!l.resolve(first));
             assert!(l.charge("two", b, 1, 90, false, 0).is_ok());
         }
     }
@@ -1241,15 +1202,13 @@ mod tests {
         let held = l.charge("one", "a", 1, 30, true, 0).unwrap();
         assert_eq!(l.charge("one", "a", 1, 30, false, 0).unwrap(), held);
         let held = held.unwrap();
-        // Claim and uncertain cancellation retain the charge. A physical retry
-        // is a separate obligation even with the same queue identity.
         let retry = l.charge("one", "a", 1, 30, false, 0).unwrap().unwrap();
         assert_ne!(held, retry);
         assert!(l.observe_actual(held, 50));
         assert!(!l.can_charge("pending", "b", 1, 11, 0));
-        assert!(l.observe_actual(held, 0)); // reservation never shrinks
+        assert!(l.observe_actual(held, 0));
         assert!(l.can_charge("pending", "b", 1, 30, 0));
-        assert!(l.resolve(held)); // acknowledged exit
+        assert!(l.resolve(held));
         assert!(l.obligations().any(|o| o.id == retry));
     }
 
@@ -1265,7 +1224,6 @@ mod tests {
             Ok(None)
         );
         assert!(l.obligations().any(|o| o.id == id));
-        // Disconnect/reconfigure/reconnect cannot remove an unresolved debt.
         l.configure(BTreeMap::new()).unwrap();
         l.configure(BTreeMap::from([(
             "host".into(),
@@ -1297,7 +1255,7 @@ mod tests {
         l.release_headroom("one", "a", 1);
         let next = l.charge("one", "a", 1, 30, true, 0).unwrap().unwrap();
         assert_ne!(next, hold);
-        l.headroom_released("one", "a", 1); // ambiguous old ack
+        l.headroom_released("one", "a", 1);
         assert_eq!(l.obligations().count(), 2);
         assert_eq!(l.matching("one", "a", 1), None);
         assert_eq!(l.matching("one", "a", 2), None);
@@ -1383,7 +1341,6 @@ mod tests {
         running.entry_id = Some("entry".into());
         running.request_id = Some("request".into());
         running.attempt_id = Some("attempt".into());
-        // Before runner grant, matching metadata is insufficient.
         l.reconcile_inventory("a", 1, "daemon", 1, &[running.clone()], &[], &[])
             .unwrap();
         assert_eq!(l.obligations().count(), 2);
@@ -1394,7 +1351,7 @@ mod tests {
             .unwrap();
         assert_eq!(l.obligations().count(), 1);
         assert_eq!(l.obligations().next().unwrap().actual_bytes, 50);
-        running.actual_bytes = 60; // fresh usage joined onto the same inventory
+        running.actual_bytes = 60;
         l.reconcile_inventory("a", 1, "daemon", 3, &[running.clone()], &[], &[])
             .unwrap();
         assert_eq!(l.obligations().next().unwrap().actual_bytes, 60);
@@ -1420,8 +1377,6 @@ mod tests {
             .unwrap();
         assert_eq!(l.obligations().count(), 2);
         l.mark_granted("entry", "a", 1);
-        // Running command rows leave the claim ticket behind, but retain the
-        // stable physical request/attempt identity after entry_id disappears.
         running.entry_id = None;
         running.reservation_bytes = 20;
         l.reconcile_inventory("a", 1, "daemon", 2, &[running], &[], &[])
@@ -1471,7 +1426,7 @@ mod tests {
 
     #[test]
     fn offer_floor_is_a_maximum_not_extra_reserve_or_lifetime_charge() {
-        let mut l = ledger(); // 100 ceiling minus 10 unmatched
+        let mut l = ledger();
         assert!(l.can_offer("large", "a", 1, 90, 90, false, 0));
         assert!(!l.can_offer("small", "a", 1, 1, 91, false, 0));
         let hold = l.charge("held", "a", 1, 40, true, 0).unwrap().unwrap();
@@ -1515,7 +1470,7 @@ mod tests {
         assert_eq!(l.obligations().count(), 2);
         l.confirm_host_boot("a", "host", "boot-two", 2).unwrap();
         assert!(!l.obligations().any(|o| o.id == offered));
-        assert!(!l.can_charge("new", "b", 1, 1, 0)); // rebuild group evidence
+        assert!(!l.can_charge("new", "b", 1, 1, 0));
         l.reconcile_inventory("a", 2, "daemon-two", 1, &[], &[], &[])
             .unwrap();
         l.recover("host");
@@ -1586,7 +1541,7 @@ mod tests {
             &settled,
         )
         .unwrap();
-        assert_eq!(l.obligations().count(), 2); // receipt replay is idempotent
+        assert_eq!(l.obligations().count(), 2);
         l.confirm_host_boot("a", "host", "boot", 3).unwrap();
         assert!(l
             .reconcile_inventory("a", 3, "old", 99, &[row("residency", 5, 0)], &adopted, &[])
@@ -1622,7 +1577,6 @@ mod tests {
             )
             .is_err());
         assert_eq!(l.obligations().cloned().collect::<Vec<_>>(), before);
-        // A failed frame/confirmed-host retry cannot advance the accepted cursor.
         l.confirm_host_boot("a", "host", "boot", 2).unwrap();
         l.reconcile_inventory(
             "a",
@@ -1724,7 +1678,7 @@ mod tests {
         l.configure(BTreeMap::new()).unwrap();
         assert!(l.accepted_settlement_ack("a", 2).is_none());
         assert!(!l.tracking_required("a"));
-        assert!(l.tracks_executor("a")); // finish prefix GC after removal
+        assert!(l.tracks_executor("a"));
         prefix.inventory_sequence = 2;
         prefix.settled_keys = &[];
         l.accept_settlement_prefix("a", 2, &prefix).unwrap();
@@ -1769,7 +1723,6 @@ mod tests {
         assert!(l
             .reconcile_inventory("a", 1, "daemon", 3, &[row("resident", 20, 20)], &[], &[])
             .is_err());
-        // Producer GC after acknowledgment must not allow delayed resurrection.
         prefix.inventory_sequence = 4;
         prefix.settled_keys = &[];
         l.accept_settlement_prefix("a", 1, &prefix).unwrap();
@@ -1778,7 +1731,7 @@ mod tests {
             .is_err());
         l.reconcile_inventory("a", 1, "daemon", 4, &[], &[], &[])
             .unwrap();
-        assert!(!l.can_charge("new", "b", 1, 1, 0)); // evidence, not capacity relief
+        assert!(!l.can_charge("new", "b", 1, 1, 0));
     }
 
     #[test]
@@ -1835,12 +1788,12 @@ mod tests {
         let old = l.charge("entry", "a", 1, 20, false, 0).unwrap().unwrap();
         l.mark_granted("entry", "a", 1);
         let retry = l.charge("entry", "a", 1, 20, false, 0).unwrap().unwrap();
-        assert!(l.abandon_ungranted(retry)); // cancellation before grant or send rejection
+        assert!(l.abandon_ungranted(retry));
         assert_eq!(l.obligations().map(|o| o.id).collect::<Vec<_>>(), [old]);
         let hold = l.charge("held", "b", 1, 20, true, 0).unwrap().unwrap();
-        assert!(!l.abandon_ungranted(hold)); // Requeued retained designated hold
-        l.mark_granted("held", "b", 1); // same hold becomes a claimed allocation
-        assert!(l.abandon_ungranted(hold)); // its grant was definitively never queued
+        assert!(!l.abandon_ungranted(hold));
+        l.mark_granted("held", "b", 1);
+        assert!(l.abandon_ungranted(hold));
         assert!(l.obligations().any(|o| o.id == old));
     }
 
@@ -1900,7 +1853,7 @@ mod tests {
         assert!(!l.obligations.contains_key(&second));
         assert_eq!(l.obligations().count(), 1);
         assert_eq!(l.obligations().next().unwrap().reservation_bytes, 40);
-        l.mark_granted("first", "a", 1); // delayed Claim/State is not a new charge
+        l.mark_granted("first", "a", 1);
         l.reconcile_inventory("a", 1, "daemon", 1, &[footprint], &[], &[])
             .unwrap();
         assert_eq!(l.obligations().count(), 1);
@@ -1933,9 +1886,9 @@ mod tests {
             1
         );
         prefix.inventory_sequence = 2;
-        prefix.settled_acquisitions = &[]; // producer GC after ACK
+        prefix.settled_acquisitions = &[];
         l.accept_settlement_prefix("a", 1, &prefix).unwrap();
-        l.mark_granted("first", "a", 1); // delayed response path has no binding authority
+        l.mark_granted("first", "a", 1);
         assert_eq!(l.obligations().count(), 0);
         let mut stale = row("residency-cell", 40, 40);
         stale.acquisitions = terminal.to_vec();
@@ -1973,7 +1926,6 @@ mod tests {
             .reconcile_inventory("a", 2, "daemon", 1, &[footprint], &[], &[])
             .is_err());
         assert_eq!(l.obligations().count(), 2);
-        // Empty inventory/Failed RPC is not a certified cleanup of a grant.
         l.reconcile_inventory("a", 2, "daemon", 2, &[], &[], &[])
             .unwrap();
         assert_eq!(l.obligations().count(), 2);
@@ -2010,11 +1962,11 @@ mod tests {
         l.accept_settlement_prefix("a", 1, &prefix).unwrap();
         assert!(l.obligations.contains_key(&retry));
         prefix.inventory_sequence = 2;
-        prefix.through_sequence = 2; // unrelated new receipt advances watermark
+        prefix.through_sequence = 2;
         l.accept_settlement_prefix("a", 1, &prefix).unwrap();
         assert!(l.obligations.contains_key(&retry));
         prefix.inventory_sequence = 3;
-        prefix.settled_acquisitions = &[]; // old receipt garbage collected
+        prefix.settled_acquisitions = &[];
         l.accept_settlement_prefix("a", 1, &prefix).unwrap();
         prefix.inventory_sequence = 4;
         let new_terminal = [retry_identity];

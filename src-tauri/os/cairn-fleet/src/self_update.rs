@@ -32,16 +32,6 @@ fn resident_noun(kind: Option<&ResidentProcessKind>) -> String {
     }
 }
 
-/// The message for the owner and, for a terminal, the line for its own
-/// transcript.
-///
-/// What happens to a terminal after the restart is measured, not assumed:
-/// the directive ends the executor's link before it stops its residents, so
-/// no exit reaches the runner, and the returning executor reports the process
-/// under a new cell epoch, which the runner settles as lost. Cairn does not
-/// start such a terminal again, and the text says so. Whether a REPL or a dev
-/// instance is started again belongs to its own lifecycle, so their text
-/// claims neither.
 pub fn notice_text(notice: &OwnerNotice, uri: Option<&str>) -> (String, Option<String>) {
     let kind = notice.resident.address.kind.as_ref();
     let noun = resident_noun(kind);
@@ -97,9 +87,6 @@ pub fn notice_text(notice: &OwnerNotice, uri: Option<&str>) -> (String, Option<S
     }
 }
 
-/// What a `waitFor` parked on a terminal answers when its machine's restart is
-/// announced or begins: the notice itself, as a sentence the agent reads as
-/// news rather than as its wait failing.
 pub fn terminal_wait_cycling_result(notice: &OwnerNotice, slug: &str, message: &str) -> String {
     match notice.kind {
         NoticeKind::Announced {
@@ -132,11 +119,6 @@ fn self_update_reason(hold: &SelfUpdateDrain) -> String {
     )
 }
 
-/// Whether [`apply_required_drains`] would leave `records` untouched and
-/// return `tokens` again: one remembered token per required hold, each naming
-/// a committed record of the same owner, generation, reason and principal
-/// (the impose no-op condition), and no other self-update record of this boot
-/// standing anywhere. Anything else takes the full serialized write.
 pub fn holds_exact(
     records: &HashMap<String, Vec<cairn_config::drain::DrainRecord>>,
     required: &[SelfUpdateDrain],
@@ -181,8 +163,6 @@ pub fn holds_exact(
     })
 }
 
-/// A new runner has no applied rollout turns. Retire only exact prior-boot
-/// self-update tokens before resuming; other runtime kinds are not ours.
 pub fn recover_orphans(config: &mut FleetConfig, boot_id: &str) -> Result<(), String> {
     for (executor_id, records) in config.drain_records_executor_ids() {
         for record in records {
@@ -210,8 +190,6 @@ pub fn apply_required_drains(
     now_unix_ms: i64,
     tokens: &HashMap<String, RuntimeDrainToken>,
 ) -> Result<HashMap<String, RuntimeDrainToken>, String> {
-    // Compare every remembered token before making any change. In particular,
-    // replacement of this runtime's own record is not permission to clear it.
     for token in tokens.values() {
         let current = config
             .drains

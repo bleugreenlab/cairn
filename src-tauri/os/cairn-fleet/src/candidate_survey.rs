@@ -67,8 +67,6 @@ impl From<PlacementFailure> for String {
     }
 }
 
-/// A request that could be placed nowhere, carrying the same candidate
-/// evaluation a successful placement would have.
 #[derive(Debug)]
 pub struct RefusedPlacement {
     pub decision: PlacementDecision,
@@ -106,23 +104,12 @@ pub fn refused_placement(
     }
 }
 
-/// The machines that survived the structural filters, and the ones that did not
-/// with the reason each was passed over.
 #[derive(Clone)]
 pub struct CandidateSurvey<'a, T> {
     pub usable: Vec<&'a T>,
     pub rejected: Vec<PlacementRejection>,
 }
 
-/// The machines among `ordered` that satisfy the scope's nested-Seatbelt
-/// requirement outright and could take the work: structurally eligible, or
-/// away only for something that ends on its own (a decline, an update, a
-/// provisioning turn). Empty when the scope requires nothing of the kind.
-///
-/// While any is named, a Mac that is merely [`NestedSandboxFit::Waivable`]
-/// takes none of this work: a lane never runs without the capability while a
-/// machine with it could have run it. A capable machine an operator drained,
-/// or one the work's own selector excludes, does not hold the fallback back.
 pub fn nested_sandbox_preference<T: SurveyMachine>(
     ordered: &[&T],
     scope: PlacementScope<'_>,
@@ -146,13 +133,6 @@ pub fn nested_sandbox_preference<T: SurveyMachine>(
         .collect()
 }
 
-/// Every machine that could structurally take this work, and every one that
-/// could not with the reason.
-///
-/// It answers what placement owes at once rather than at a horizon: whether
-/// targeted work has anything usable, and whether work that cannot move has a
-/// home that could ever take it. A request waiting for an executor to attach
-/// surveys an empty fleet.
 pub fn survey<'a, T: SurveyMachine>(
     mut ordered: Vec<&'a T>,
     detached: impl IntoIterator<Item = PlacementRejection>,
@@ -167,8 +147,6 @@ pub fn survey<'a, T: SurveyMachine>(
     let immobile = request.pinned_executor_id.is_some()
         || (!targeted && !request.placement_mobility.may_spill());
 
-    // Deterministic order in, deterministic rejections out: an operator reading
-    // two decisions about the same fleet must not see the machines reshuffle.
     ordered.sort_by(|a, b| a.executor_id().cmp(b.executor_id()));
     let nests_elsewhere = nested_sandbox_preference(&ordered, scope, now_unix_ms);
 
@@ -186,9 +164,6 @@ pub fn survey<'a, T: SurveyMachine>(
                 })
             })
             .map(|reason| match reason {
-                // The floor recovers by itself, and work tied to this machine
-                // has nowhere else to go: refusing it protects nothing and
-                // loses the verdict, so it is a hold to wait out.
                 PlacementRejectionReason::PipeDegraded { assessment }
                     if immobile && is_immobile_home(entry.executor_id()) =>
                 {
@@ -211,10 +186,6 @@ pub fn survey<'a, T: SurveyMachine>(
         }
     }
     rejected.extend(detached);
-    // A capable machine that has said "not yet" is something to wait for, so
-    // neither immediate refusal below applies while one stands. Work tied to
-    // one machine waits only on that machine's answer, and a home that said
-    // it could never take the work is not a "not yet".
     let home_row = immobile
         .then(|| {
             rejected
@@ -229,30 +200,13 @@ pub fn survey<'a, T: SurveyMachine>(
             .any(|rejection| waits_on_machine(&rejection.reason)),
     };
 
-    // A caller that named a machine or a platform is owed an immediate answer
-    // naming what exists. An untargeted request with nothing usable is instead
-    // waiting for its own executor to attach, which its horizon already bounds.
     if usable.is_empty() && targeted && !awaiting_decliner {
         return Err(PlacementFailure {
             diagnostic: no_matching_executor(&rejected),
             rejected,
         });
     }
-    // Waiting is the right answer for a mobile request that trust left with
-    // nothing: a machine on a platform this verdict counts from may still
-    // attach, and the horizon bounds how long that hope lasts. It is the wrong
-    // answer for a request that cannot move at all, because its one possible
-    // machine is attached right now and its platform will not change while the
-    // horizon runs down. That combination is a contradiction between what the
-    // check declared and the cadence it runs at, and saying so immediately is
-    // the difference between a legible config error and a suite that silently
-    // stalls out its horizon on every commit.
     if usable.is_empty() && !request.placement_mobility.may_spill() && !awaiting_decliner {
-        // Only the machine the work is tied to can answer for it. Every other
-        // row is a machine it was never going to use, and quoting the first of
-        // those by id told a lane held on the runner's Mac that it could not
-        // leave bbs (cairn/7220). A home with no row (not attached) is waited
-        // for like any untargeted request's executor.
         if let Some(diagnostic) = rejected
             .iter()
             .find(|rejection| is_immobile_home(&rejection.executor_id))
@@ -267,9 +221,6 @@ pub fn survey<'a, T: SurveyMachine>(
     Ok(CandidateSurvey { usable, rejected })
 }
 
-/// The immediate refusal owed to work that cannot leave `home`, when the
-/// home's own reason is one time does not change: waiting would only run out
-/// the horizon on it. `None` leaves the request to wait as it otherwise would.
 fn immobile_home_refusal(request: &CellRequest, home: &PlacementRejection) -> Option<String> {
     let name = &home.executor_name;
     let reason = home.reason.describe();
@@ -292,8 +243,6 @@ fn immobile_home_refusal(request: &CellRequest, home: &PlacementRejection) -> Op
         PlacementRejectionReason::FenceUnavailable { .. } => Some(format!(
             "this request cannot leave {name}, and {name} {reason}. Nothing was run. Read cairn://executors/{name} for its fence."
         )),
-        // Only an operator ends this drain, and only a new link a closed or
-        // expired one; neither is a wait with an end.
         PlacementRejectionReason::Drained
         | PlacementRejectionReason::ConnectionClosed
         | PlacementRejectionReason::AbsenceExpired { .. } => Some(format!(
@@ -303,8 +252,6 @@ fn immobile_home_refusal(request: &CellRequest, home: &PlacementRejection) -> Op
     }
 }
 
-/// A machine's own decline that says it could never take the work, whatever
-/// its load: not a "not yet" to wait on for work that cannot go elsewhere.
 fn declined_for_good(reason: &PlacementRejectionReason) -> bool {
     matches!(
         reason,
@@ -315,8 +262,6 @@ fn declined_for_good(reason: &PlacementRejectionReason) -> bool {
     )
 }
 
-/// The refusal for work that can only run on the machine holding the runner's
-/// checkout, whose platform is not one this verdict counts from.
 fn untrusted_verdict_platform_diagnostic(
     request: &CellRequest,
     rejection: &PlacementRejection,

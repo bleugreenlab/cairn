@@ -7,21 +7,12 @@ use cairn_db::storage::executor_leases::{
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-/// How long a lease stands without renewal unless its acquire asks otherwise.
 pub const DEFAULT_TTL_MINUTES: u64 = 30;
-/// The longest a lease may stand without renewal.
 pub const MAX_TTL_MINUTES: u64 = 240;
-/// The least a lease rehydrated across a restart has left, so its holder has
-/// time to notice the restart and renew.
 pub const RESTART_GRACE_MS: u64 = 10 * 60_000;
-/// How long before expiry the holder is warned.
 pub const EXPIRY_WARNING_MS: u64 = 5 * 60_000;
-/// How often a lease's holder activity renews it, at most.
 pub const ACTIVITY_RENEWAL_MS: u64 = 60_000;
-/// How often the lease tick runs.
 pub const TICK: Duration = Duration::from_secs(3);
-/// How long an acquire waits for the lease to turn active before it answers
-/// `quiescing`.
 pub const ACQUIRE_HOLD: Duration = Duration::from_secs(110);
 
 pub fn ttl_ms(minutes: Option<u64>) -> Result<u64, String> {
@@ -34,7 +25,6 @@ pub fn ttl_ms(minutes: Option<u64>) -> Result<u64, String> {
     Ok(minutes * 60_000)
 }
 
-/// What an acquire asks for. Every holder fact is derived from `holder_job_id`.
 #[derive(Debug, Clone)]
 pub struct AcquireRequest {
     pub executor_id: String,
@@ -46,11 +36,9 @@ pub struct AcquireRequest {
     pub grant_id: Option<String>,
 }
 
-/// What an acquire came to.
 #[derive(Debug, Clone)]
 pub enum Acquired {
     New(Arc<LeaseView>),
-    /// The caller's family already holds the machine; nothing changed.
     Already(Arc<LeaseView>),
 }
 
@@ -78,19 +66,13 @@ pub fn last_ttl_ms(lease: &ExecutorLease) -> u64 {
         .max(60_000)
 }
 
-/// Every lease transition, durable and projected, happens under this lock:
-/// a renewal, a release, an acquire and a tick never interleave, and each
-/// reads the lease as the last transition left it. Taken before the inference
-/// `INVENTORY` lock and the models book, never after.
+// WHY: taken before the inference `INVENTORY` lock and the models book, never after.
 static TRANSITIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Hold every lease transition off while a machine is removed: from the check
-/// that it is not leased until its enrollment is revoked, no acquire commits.
 pub async fn hold_transitions() -> tokio::sync::MutexGuard<'static, ()> {
     TRANSITIONS.lock().await
 }
 
-/// What a tick does about a lease's expiry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpiryStep {
     Renew,
@@ -98,10 +80,6 @@ pub enum ExpiryStep {
     Keep,
 }
 
-/// Activity is credited before expiry is decided: holder work admitted or
-/// running before the deadline renews the lease even when the first tick to
-/// see it comes after the deadline. Otherwise activity renews at most once
-/// per [`ACTIVITY_RENEWAL_MS`].
 pub fn expiry_step(holder_active: bool, now: u64, lease: &ExecutorLease) -> ExpiryStep {
     let expires_ms = u64::try_from(lease.expires_at_ms).unwrap_or(0);
     let renewed_ms = u64::try_from(lease.renewed_at_ms).unwrap_or(0);
@@ -128,7 +106,6 @@ impl Unquiet {
     }
 }
 
-/// The batches on the machine that are not the holder's, in words.
 pub fn foreign_batches(
     executing: &[ExecutingCellRequest],
     now: u64,
@@ -161,16 +138,10 @@ pub fn reports_after_hold(baseline: Option<SnapshotReceipt>, current: SnapshotRe
         Some(baseline) if baseline.generation == current.generation => {
             current.received >= baseline.received + 2
         }
-        // A link that came up since the hold reports from scratch.
         _ => current.received >= 1,
     }
 }
 
-/// Whether running work is the holder's own: attributed to its family and
-/// not a check lane. A check lane never rides the lease, even one a holder
-/// job started before it acquired, so it is judged here as placement
-/// judges it: by its cell's check priority, or by the class its queue
-/// entry was placed under.
 pub fn holder_runs(
     view: &LeaseView,
     request: &ExecutingCellRequest,
@@ -193,10 +164,8 @@ pub fn holder_runs(
     !check_priority && !check_class
 }
 
-/// The deepest task nesting the holder family follows.
 const MAX_FAMILY_DEPTH: usize = 64;
 
-/// Who holds a lease, derived from the acquiring job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
     pub job_id: String,
@@ -206,7 +175,6 @@ pub struct Holder {
     pub thread_id: Option<String>,
 }
 
-/// The holder facts of `job_id`, read from its row.
 pub async fn holder_of_job(db: &LocalDb, job_id: &str) -> Result<Holder, String> {
     let row = db
         .query_opt(
@@ -235,8 +203,6 @@ pub async fn holder_of_job(db: &LocalDb, job_id: &str) -> Result<Holder, String>
     })
 }
 
-/// Whether `job_id` is still live: it exists and has not completed, failed or
-/// been cancelled.
 pub async fn holder_live(db: &LocalDb, job_id: &str) -> Result<bool, String> {
     let status = db
         .query_opt(
@@ -254,8 +220,6 @@ pub async fn holder_live(db: &LocalDb, job_id: &str) -> Result<bool, String> {
         .is_some_and(|status| !status.is_terminal()))
 }
 
-/// The holder facts of the run asking, read from its own job: never from
-/// anything the run wrote.
 pub async fn asker_of_run(db: &LocalDb, run_id: &str) -> Result<Holder, String> {
     let job_id = cairn_core_base::jobs::queries::job_id_for_run(db, run_id)
         .await
@@ -299,7 +263,6 @@ pub async fn job_for_node_uri(db: &LocalDb, uri: &str) -> Option<String> {
     .flatten()
 }
 
-/// The holder job and every job descended from it through `parent_job_id`.
 pub async fn family_of(db: &LocalDb, holder_job_id: &str) -> Result<HashSet<String>, String> {
     let mut family = HashSet::from([holder_job_id.to_string()]);
     let mut frontier = vec![holder_job_id.to_string()];
@@ -352,10 +315,6 @@ pub trait LeaseMaintenance: Sync {
     async fn restore_inference_hold(&self, lease: &ExecutorLease);
 }
 
-/// One lease's tick, on the machine's lease as it stands: release it if its
-/// holder ended or it expired, refresh its family, renew it for holder
-/// activity, warn before expiry, and keep its state matched to whether the
-/// machine is quiet.
 async fn tick_one(host: &impl LeaseMaintenance, executor_id: &str, now: u64) -> Result<(), String> {
     let _transition = hold_transitions().await;
     let Some(view) = host.active_lease(executor_id) else {
@@ -413,15 +372,12 @@ async fn tick_one(host: &impl LeaseMaintenance, executor_id: &str, now: u64) -> 
             .await
             .map_err(|error| format!("renew the lease: {error}"))?
         {
-            // Released meanwhile; its release published its own withdrawal.
             return Ok(());
         }
         next.lease.renewed_at_ms = now as i64;
         next.lease.expires_at_ms = (now + ttl) as i64;
         next.warned = false;
     } else if step == ExpiryStep::Expire {
-        // Conditional on the expiry still having passed: a renewal that
-        // committed first wins.
         if let Some(released) = store::expire(db, &view.lease.id, now as i64)
             .await
             .map_err(|error| format!("expire the lease: {error}"))?
@@ -467,8 +423,6 @@ async fn tick_one(host: &impl LeaseMaintenance, executor_id: &str, now: u64) -> 
                 )
                 .await;
         }
-        // Quiet is not assumed to last: a machine that stops showing it,
-        // or a link that drops, is quiescing again until it shows it anew.
         (LeaseState::Active, false)
             if store::mark_quiescing(db, &next.lease.id)
                 .await
@@ -487,7 +441,6 @@ async fn tick_one(host: &impl LeaseMaintenance, executor_id: &str, now: u64) -> 
     Ok(())
 }
 
-/// Tick every active lease once.
 pub async fn tick(host: &impl LeaseMaintenance) {
     let now = crate::unix_time_ms();
     for view in host.active_leases() {
@@ -500,10 +453,6 @@ pub async fn tick(host: &impl LeaseMaintenance) {
     }
 }
 
-/// Read every unreleased lease back after a restart, before admission opens
-/// and before the first inference pass: a lease whose holder has ended is
-/// released as an orphan, and the rest stand with at least
-/// [`RESTART_GRACE_MS`] left, quiescing until the machine shows it is quiet.
 pub async fn rehydrate(host: &impl LeaseMaintenance) -> Result<(), String> {
     let _transition = hold_transitions().await;
     let db = host.db();
@@ -566,19 +515,13 @@ pub async fn rehydrate(host: &impl LeaseMaintenance) -> Result<(), String> {
     Ok(())
 }
 
-/// What became of a lease while its acquire waited for it to turn active.
 #[derive(Debug, Clone)]
 pub enum Awaited {
-    /// The lease stands, active or still quiescing at the end of the wait.
     Standing(Arc<LeaseView>),
-    /// The lease ended during the wait, with the cause its record names.
     Ended(Option<ReleaseCause>),
-    /// The lease ended during the wait and another took the machine.
     Replaced(Arc<LeaseView>),
 }
 
-/// Wait up to `hold` for lease `lease_id` on the machine to turn active,
-/// ticking it meanwhile so the answer does not wait on the next tick.
 pub async fn await_active(
     host: &impl LeaseMaintenance,
     executor_id: &str,
@@ -608,8 +551,6 @@ pub async fn await_active(
     }
 }
 
-/// Extend lease `lease_id` to now plus `ttl_minutes` (or the TTL it was last
-/// renewed with).
 pub async fn renew(
     host: &impl LeaseMaintenance,
     executor_id: &str,
@@ -645,10 +586,6 @@ pub async fn renew(
         .ok_or_else(|| "the lease was released as it was renewed".to_string())
 }
 
-/// End lease `lease_id`. `None` when it was already released: exactly one
-/// release wins. Every release updates the row, then the projection, lifts
-/// inference placement's hold, wakes the work it held, journals a runner
-/// event and, unless the holder released it, tells the holder.
 pub async fn release(
     host: &impl LeaseMaintenance,
     lease_id: &str,
@@ -705,7 +642,6 @@ pub async fn release_for_workspace_teardown(
     Ok(())
 }
 
-/// Everything a release owes after its row changed, under [`TRANSITIONS`].
 async fn finish_release(
     host: &impl LeaseMaintenance,
     released: &ExecutorLease,
@@ -738,8 +674,6 @@ async fn finish_release(
     }
 }
 
-/// Release every lease `job_id` holds, as its holder ended. Called at the
-/// job's settlement; the tick catches any terminal status it misses.
 pub async fn release_for_holder(host: &impl LeaseMaintenance, job_id: &str) {
     for view in host.active_leases() {
         if matches!(view.lease.scope, LeaseScope::Whole) && view.lease.holder_job_id == job_id {
@@ -752,11 +686,6 @@ pub async fn release_for_holder(host: &impl LeaseMaintenance, job_id: &str) {
     }
 }
 
-/// Acquire a lease on one machine. The authority gate has already passed.
-/// Inference placement's hold is taken before the row is written, so a pin or
-/// a running verification refuses the acquire with nothing written. The
-/// lease starts `quiescing`: its placement hold stands at once, and the tick
-/// moves it to `active` once nothing but the holder runs there.
 pub async fn acquire(
     host: &impl LeaseMaintenance,
     request: AcquireRequest,
@@ -764,8 +693,8 @@ pub async fn acquire(
     let ttl = ttl_ms(request.ttl_minutes)?;
     let db = host.db();
     let _transition = hold_transitions().await;
-    // Removal holds this lock from its lease check to its commit, so a machine
-    // still enrolled here stays enrolled until this lease is published.
+    // WHY: removal holds TRANSITIONS from its lease check to its commit, so a
+    // machine enrolled here stays enrolled until this lease is published.
     if !host.is_enrolled(&request.executor_id) {
         return Err(format!(
             "{} is no longer enrolled; nothing was leased",
@@ -823,9 +752,8 @@ pub async fn acquire(
         release_cause: None,
         released_by_principal: None,
     };
-    // A verification claim holds this lock across its lease check and its
-    // running row's insert; holding it here across the hold and the insert
-    // makes the two exclude each other.
+    // WHY: a verification claim holds this lock across its lease check and
+    // its running row's insert; holding it here too makes the two exclusive.
     let inventory = host.lock_inference_inventory().await;
     host.hold_inference(&lease, now as i64)
         .await
@@ -851,8 +779,6 @@ pub async fn acquire(
         }
     }
     host.record_transition(&lease, "acquired", Some(&request.principal));
-    // Published with the machine's current report count: quiet is judged only
-    // on reports made after the hold took effect.
     host.publish_lease(LeaseView {
         baseline: host.snapshot_receipt(&lease.executor_id),
         lease,

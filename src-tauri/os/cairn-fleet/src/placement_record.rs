@@ -77,15 +77,6 @@ pub fn placement_decision(
     }
 }
 
-/// What makes two placement decisions for one queue entry materially the same,
-/// as one string: the outcome's kind, the machine it chose, and each machine
-/// passed over with its reason's signature (see
-/// [`placement_rejection_signature`]) and the drains holding it. `extra`
-/// carries material facts the decision does not, such as a wait's room line.
-///
-/// Forecasts, readings and prose are left out: they change on every pass
-/// without the situation changing. So is the binding chain: each binding step
-/// is journaled as its own state row.
 pub fn decision_signature(decision: &PlacementDecision, extra: &[(String, String)]) -> String {
     let outcome = match &decision.outcome {
         PlacementOutcome::Selected(selection) => format!("selected:{}", selection.executor_id),
@@ -115,10 +106,6 @@ pub fn decision_signature(decision: &PlacementDecision, extra: &[(String, String
     format!("{outcome}|{parts:?}")
 }
 
-/// What makes two rejections of one machine for one request "the same" for
-/// the log: the reason's kind, and for a decline the machine's own reason.
-/// The figures inside (silence, free bytes, ages) move on every pass and are
-/// not part of it.
 pub fn placement_rejection_signature(reason: &PlacementRejectionReason) -> String {
     let kind = match reason {
         PlacementRejectionReason::Reconnecting { returns_by_unix_ms } => {
@@ -155,8 +142,6 @@ pub fn placement_rejection_signature(reason: &PlacementRejectionReason) -> Strin
         PlacementRejectionReason::UntrustedVerdictPlatform { .. } => "untrustedVerdictPlatform",
         PlacementRejectionReason::Drained => "drained",
         PlacementRejectionReason::Leased { lease_id, .. } => return format!("leased:{lease_id}"),
-        // The bound's minute is part of the verdict: a bound that moves is
-        // news to a parked request, so its wait is recorded afresh.
         PlacementRejectionReason::UpdatePending { returns_by_unix_ms } => {
             return match returns_by_unix_ms {
                 Some(at) => format!("updatePending:{}", at / 60_000),
@@ -198,8 +183,6 @@ pub fn executor_unavailable(diagnostic: String) -> CellOutcome {
     }
 }
 
-/// The answer a request gets when this runner withdraws it because the runner
-/// itself is shutting down.
 pub fn runner_stopping(stopped_at_unix_ms: u64, diagnostic: String) -> CellOutcome {
     CellOutcome::Unavailable {
         reason: CellUnavailableReason::RunnerStopping { stopped_at_unix_ms },
@@ -213,7 +196,6 @@ pub struct PlacementReplayInputs {
     pub hard_key: HardKeyFacts,
 }
 
-/// What a request is tied to, when anything: its pin, or its selector.
 #[derive(Clone, Debug, Default)]
 pub struct RequestTarget {
     pinned_executor_id: Option<String>,
@@ -232,13 +214,6 @@ impl RequestTarget {
     }
 }
 
-/// Whether the machine `executor_id`, refused for `reason`, is one a request
-/// tied to `target` could have run on: its pin, or a machine its selector
-/// names, judged against the machine itself rather than the refusal's reason,
-/// since a role or fence refusal takes precedence over the selector's. An
-/// untargeted request could have run on any of them. Only those bear on a
-/// refusal of work the caller tied to a machine; every other machine would
-/// only say it is not that one.
 fn bears_on_target(
     target: &RequestTarget,
     executor_id: &str,
@@ -254,10 +229,6 @@ fn bears_on_target(
     matches_attached(executor_id, selector).unwrap_or_else(|| !reason.excluded_by_request())
 }
 
-/// The ids of the machines among `rows` that a request tied to `target` could
-/// not have run on ([`bears_on_target`]), judged on `connections`: the
-/// snapshot the refusal is decided on, never a later read, in which a machine
-/// that has since detached would be judged by its reason alone.
 pub fn outside_target<'a>(
     target: &RequestTarget,
     rows: impl IntoIterator<Item = &'a PlacementRejection>,
@@ -269,8 +240,6 @@ pub fn outside_target<'a>(
         .collect()
 }
 
-/// `rejected` as a refusal carries them, each marked when its machine is in
-/// `outside` ([`outside_target`]).
 pub fn refusal_rows(
     rejected: &[PlacementRejection],
     outside: &std::collections::BTreeSet<String>,
@@ -284,7 +253,6 @@ pub fn refusal_rows(
         .collect()
 }
 
-/// The drain blockers `rows` carry, as trailing sentences.
 pub fn describe_drain_blockers<'a>(rows: impl Iterator<Item = &'a PlacementRejection>) -> String {
     rows.filter(|row| !row.drain_blockers.is_empty())
         .map(|row| {
@@ -301,12 +269,6 @@ pub fn describe_drain_blockers<'a>(rows: impl Iterator<Item = &'a PlacementRejec
         .collect()
 }
 
-/// The refusal owed at a request's horizon, from the rows its decision
-/// records.
-///
-/// Work tied to a machine (pinned, or a selector) is told only that machine's
-/// rows: what it was waiting on there, in the account's words. The fleet's
-/// inventory answers a different question and stays on cairn://executors.
 pub fn horizon_outcome(
     request: &CellRequest,
     rejected: &[PlacementRejection],
@@ -363,10 +325,6 @@ pub fn horizon_outcome(
             describe_drain_blockers(rejected.iter())
         );
         if !request.verdict_platforms.is_empty() {
-            // Trust is why nothing here was usable, so trust is what the
-            // diagnostic has to name. An operator reading "no executor
-            // became usable" beside a fleet of idle machines would have no
-            // way to tell that they were passed over deliberately.
             format!(
                 "no executor on {} — the platform(s) this verdict counts from — became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state.",
                 request.verdict_platforms.join(", ")

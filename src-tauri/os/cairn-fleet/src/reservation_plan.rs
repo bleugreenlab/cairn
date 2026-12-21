@@ -11,51 +11,23 @@ use cairn_common::executor_protocol::{
 };
 use std::{collections::HashMap, sync::Arc};
 
-/// What a request would cost, resolved per candidate machine before any machine
-/// is chosen.
-///
-/// Resource profiles are keyed by executor context (class, OS, architecture,
-/// toolchains), so "what does this cost" has a different answer on every
-/// candidate, and placement cannot rank on fit without asking each of them. This
-/// splits that into two pure stages: derive the estimates, then rank. Nothing
-/// here touches admission state; reserving capacity remains the executor's.
 pub struct ReservationPlan {
     pub db: Arc<cairn_db::storage::LocalDb>,
-    /// What the batch's items stated about their admission (cairn/8888),
-    /// applied over the fully resolved reservation and never in place of it.
     pub admission: Option<StatedBatchAdmission>,
     pub command_class: cairn_common::executor_protocol::CellCommandClass,
-    /// Each batch item's identity, index-aligned with the items (`None` for
-    /// an item that has none), empty for a single-command request. Learning
-    /// zips it against the items' outcomes by position, so it must never drop
-    /// an item.
     pub batch_identities: Vec<Option<CommandResourceIdentity>>,
     pub request_identity: Option<CommandResourceIdentity>,
-    /// Present when the caller declared its own concurrency demand, which covers
-    /// concurrency and nothing else.
     pub declared_concurrency: Option<u32>,
-    /// False when the caller stated a complete reservation placement must not
-    /// overrule.
     pub resolves: bool,
     pub stated: ResourceReservation,
-    /// How many items run at once: a parallel batch's item count, otherwise 1.
     pub parallel_width: u32,
-    /// The suite a single-command request's evidence is learned under.
     pub suite: Option<String>,
-    /// Each member's evidence keys, in batch order.
     pub batch_suites: Vec<BatchSuite>,
-    /// Every profile scope this request's needs are read from: its identities,
-    /// its suites, and their projects.
     needs_scopes: Vec<String>,
-    /// What this request needs on each machine context, worked out when the
-    /// context was first asked about and again only when a profile write
-    /// names one of `needs_scopes`.
     needs: std::sync::Mutex<HashMap<String, WorkedOutNeeds>>,
-    /// Needs worked out since the last [`Self::take_needs_worked_out`].
     needs_worked_out: std::sync::atomic::AtomicU64,
 }
 
-/// One machine context's needs for a request, and what they were derived from.
 struct WorkedOutNeeds {
     capabilities: ExecutorCapabilities,
     standing_units: u32,
@@ -80,33 +52,15 @@ impl ReservationPlan {
         Self::with_compile_closures(db, request, batch, &[])
     }
 
-    /// [`Self::new`] for a batch whose items' memory classes its submitter
-    /// proved (`narrow_compile`), index-aligned with the batch's items. An
-    /// item with no identity of its own that compiles the project's Rust and
-    /// is proved narrow is placed, and learned, under its class's narrow
-    /// suite; every other item, and every item past `compile_closures`, under
-    /// the suite it always had.
     pub fn with_compile_closures(
         db: Arc<cairn_db::storage::LocalDb>,
         request: &CellRequest,
         batch: Option<&ProcessBatch>,
         compile_closures: &[CompileClosure],
     ) -> Self {
-        // A submitter can honestly declare its CONCURRENCY demand -- it knows
-        // whether its command drives its own machine-wide job server -- while
-        // still knowing nothing about memory or disk, which are learned per
-        // command identity from observed runs. Treat a declaration as covering
-        // only concurrency: resolve the learned profile exactly as for an
-        // undeclared request, then re-apply the declaration over the result.
-        // Without this, declaring demand would silently opt a command out of
-        // every memory and disk estimate the fleet had learned about it.
         let declared_concurrency = (request.resource_reservation.source
             == ResourceReservationSource::Declared)
             .then_some(request.resource_reservation.concurrency_units);
-        // The one place a batch item's identity is decided: the submitter's,
-        // else one minted for an ad-hoc classified command, so an agent's
-        // `cargo test -p small` or `bun run typecheck` is learned as itself
-        // rather than as its class.
         let batch_suites: Vec<_> = batch
             .map(|batch| {
                 batch
@@ -115,8 +69,6 @@ impl ReservationPlan {
                     .enumerate()
                     .map(|(index, item)| {
                         let command = item.classified_command();
-                        // Raised to what its caller stated; inline code is
-                        // classified by its program alone.
                         let class = item.command_class();
                         let stated_class = item.stated_admission.and_then(|stated| stated.class);
                         let closure = if item.command_resource_identity.is_none()
@@ -138,9 +90,6 @@ impl ReservationPlan {
                                 .or_else(|| match stated_class {
                                     Some(stated) => resource_profiles::stated_identity(
                                         &request.project_id,
-                                        // The whole workload, not the classified text: an
-                                        // inline body in argv is cut from that, and two
-                                        // bodies are two commands.
                                         &item_command(item),
                                         item.stdin.as_deref(),
                                         stated,
@@ -226,27 +175,19 @@ impl ReservationPlan {
         }
     }
 
-    /// How many (context, request) needs were worked out since this was last
-    /// asked, which is the number of times a parked request cost the profile
-    /// store anything.
     pub fn take_needs_worked_out(&self) -> u64 {
         self.needs_worked_out
             .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// What this request's needs on every machine are derived from now; a
-    /// write that moves it means they may have changed.
     pub fn needs_stamp(&self) -> profile_reads::NeedsStamp {
         profile_reads::needs_stamp(&self.db, &self.needs_scopes)
     }
 
-    /// The batch items' identities, skipping items that have none.
     pub fn known_batch_identities(&self) -> impl Iterator<Item = &CommandResourceIdentity> {
         self.batch_identities.iter().flatten()
     }
 
-    /// The largest single process this work is known to hold on `context`'s
-    /// platform, and its largest unattributed peak: a batch's heaviest item.
     pub async fn process_evidence(
         &self,
         context: &resource_profiles::ProfileContext,
@@ -262,8 +203,6 @@ impl ReservationPlan {
             )
             .await;
         }
-        // Folded from the first item rather than from empty evidence, which
-        // has no test phase and would take every batch's away.
         let mut evidence: Option<resource_profiles::ProcessEvidence> = None;
         for BatchSuite {
             identity,
@@ -304,13 +243,6 @@ impl ReservationPlan {
         }
     }
 
-    /// What this work would be charged on one machine, and how long it would
-    /// take there.
-    ///
-    /// Warmth is a per-candidate fact, so the duration half of this answer can
-    /// differ between machines even where the reservation half does not: the
-    /// same suite against a populated target directory and against an empty one
-    /// is exactly the difference this ranking turns on.
     pub async fn resolve_for(
         &self,
         request: &CellRequest,
@@ -321,16 +253,6 @@ impl ReservationPlan {
         duration_context: resource_profiles::DurationContext,
     ) -> resource_profiles::ResolvedResourceProfile {
         let context = Self::context_for(device_id, executor_id, capabilities);
-        // The needs are a function of the request, the machine's context and
-        // size and standing occupants, and what the profile store has learned about the request's
-        // identities and suites. None of those changes between two passes
-        // unless a writer says so, so a pass that finds the stamp unchanged
-        // reads nothing. Only the duration depends on the pass (it is
-        // warmth-keyed and ranking alone reads it), so it is read fresh.
-        //
-        // Rows nothing here wrote (retention's pruning) are not noticed: a
-        // request parked past a prune keeps the larger evidence it was queued
-        // under, which is the safe side of the error.
         let stamp = profile_reads::needs_stamp(&self.db, &self.needs_scopes);
         let held = self
             .needs
@@ -381,16 +303,6 @@ impl ReservationPlan {
         self.needs.lock().unwrap().len()
     }
 
-    /// [`Self::resolve_for`]'s figures, read from the profile store.
-    ///
-    /// A compile's figure is its learned memory at this machine's compile
-    /// slot width ([`ResolvedResourceProfile::charge_measured_peak`]), priced
-    /// once, and it asks one slot's width of cores (cairn/7303). A batch's
-    /// figure is derived here and nowhere else: a sequential group runs one
-    /// member at a time at that one width, so it is its heaviest member's
-    /// figure; a parallel one is charged for its items at once. A member's
-    /// figure is its own context's, so a wave's figure is the same whichever
-    /// pass or placement path asks.
     async fn work_out_needs(
         &self,
         request: &CellRequest,
@@ -405,20 +317,8 @@ impl ReservationPlan {
             standing_units,
         )
         .width;
-        // A compile asks at least one compile slot's width of cores, as the
-        // machine judges it after standing occupants, so the reservation it is charged and
-        // releases is the one it was judged by. A compile that declared the
-        // whole machine (an exclusive check) keeps it.
         let compile = self.command_class.is_compile_class();
         if !self.resolves {
-            // A caller-stated reservation is not a caller-stated duration. The
-            // prediction still comes from this machine's own history, because a
-            // submitter that knows its own memory demand still knows nothing
-            // about how fast any particular host is.
-            //
-            // Whether one process fits is the machine's size, which no
-            // caller's statement changes, and what the work was measured to
-            // hold is charged whatever it states.
             let process_evidence = self.process_evidence(&context).await;
             let mut reservation = self.stated.clone();
             if let Some(units) = self.declared_concurrency {
@@ -432,8 +332,6 @@ impl ReservationPlan {
                 learned_estimate: request.learned_estimate.clone(),
                 rationale: resource_profiles::declared_rationale(&context, self.stated.clone()),
                 duration: self.predict_duration(&context, duration_context).await,
-                // A stated reservation is the caller's own number, not a
-                // measurement this machine's cap could be hiding.
                 memory_fit: MemoryFit::Unknown,
                 memory_fit_demand_bytes: None,
                 memory_fit_floor_bytes: None,
@@ -445,12 +343,6 @@ impl ReservationPlan {
             }
             return resolved;
         }
-        // Whether the caller declared concurrency is decided here, before the
-        // learned lookup, because the two answers must both survive onto the
-        // record. Replacing one explanation with the other is how a
-        // caller-declared whole-machine charge came to read as "learned from 1
-        // observation, fell back because belowConfidenceFloor" (CAIRN-3345):
-        // the learning it named cannot produce a concurrency number at all.
         let prior = resource_profiles::cold_start_prior(self.command_class, capabilities);
         let mut resolved = if self.batch_suites.is_empty()
             || (self.parallel_width > 1 && self.known_batch_identities().next().is_none())
@@ -475,12 +367,8 @@ impl ReservationPlan {
             )
             .await
         };
-        // The executor runs a parallel batch as many items at a time as it was
-        // charged units for, so a parallel batch is charged one item's units for
-        // every item running beside the others. Charging its heaviest item alone,
-        // which is right for a sequential batch, runs a parallel one item by item.
-        // The machine's admission budget caps it, past which the items run in
-        // waves rather than the batch never fitting at all.
+        // WHY: the executor runs a parallel batch as many items at a time as it
+        // was charged units for, so each concurrent item is charged.
         if self.parallel_width > 1 {
             resolved.reservation.concurrency_units = clamp_declared_concurrency(
                 resolved
@@ -491,11 +379,6 @@ impl ReservationPlan {
                 capabilities,
             );
         }
-        // Whole-machine demand is declared as saturation because the submitter
-        // cannot know which executor would be chosen. Clamp it to this executor's
-        // capacity: a reservation larger than the host's budget can never fit, so
-        // leaving it unclamped would queue the request until its deadline rather
-        // than running it.
         if let Some(units) = self.declared_concurrency {
             let clamped = clamp_declared_concurrency(units, capabilities);
             resolved.reservation.concurrency_units = clamped;
@@ -510,16 +393,12 @@ impl ReservationPlan {
             resolved.charge_measured_peak(capabilities.memory_budget_bytes, slot_width);
             resolved.charge_class_prior(prior_share_ceiling(capabilities));
         }
-        // Last, over everything resolution found: learned, fleet, prior, kill
-        // floor and measured peak. Never as a `Declared` reservation, which
-        // would skip that evidence.
         if let Some(admission) = &self.admission {
             admission.apply(&mut resolved);
         }
         resolved
     }
 
-    /// The duration half alone, for the paths that do not resolve a reservation.
     pub async fn predict_duration(
         &self,
         context: &resource_profiles::ProfileContext,
@@ -539,12 +418,6 @@ impl ReservationPlan {
         self.predict_batch_duration(context, duration_context).await
     }
 
-    /// A batch's predicted run time is the SUM of its items, not the maximum.
-    ///
-    /// The items run one after another in the same cell, so the caller waits for
-    /// all of them. This is the one place where duration and reservation compose
-    /// in opposite directions: a batch is CHARGED for its heaviest item, because
-    /// that is the peak it must fit under, and TAKES as long as all of them.
     pub async fn predict_batch_duration(
         &self,
         context: &resource_profiles::ProfileContext,
@@ -565,10 +438,6 @@ impl ReservationPlan {
                 None => item,
                 Some(mut running) => {
                     running.predicted_ms = running.predicted_ms.saturating_add(item.predicted_ms);
-                    // A sum is only as measured as its least-measured leg, and
-                    // only as confident as its thinnest one. Anything else would
-                    // let one well-observed item dress up a batch nothing else
-                    // in it has been seen doing.
                     if !item.is_learned() {
                         running.source = item.source;
                         running.fallback = item.fallback;
@@ -605,11 +474,7 @@ impl ReservationPlan {
     ) -> resource_profiles::ResolvedResourceProfile {
         let mut reservation = ResourceReservation::default();
         let mut learned_estimates = Vec::with_capacity(self.batch_identities.len());
-        // No item has spoken yet, so there is no rationale to seed: an unconsulted
-        // batch must not carry a stand-in explanation that could survive as one.
         let mut rationale: Option<ReservationRationale> = None;
-        // The batch must fit its heaviest item, so the item measured furthest
-        // past the cap is the one that says this machine cannot hold it.
         let mut unreadable_memory = Vec::new();
         let mut memory_fits = Vec::with_capacity(self.batch_suites.len());
         let mut memory_fit_demand_bytes = None;
@@ -684,8 +549,6 @@ impl ReservationPlan {
                 | (_, ResourceReservationSource::Learned) => ResourceReservationSource::Learned,
                 _ => ResourceReservationSource::Unmeasured,
             };
-            // The batch is charged for its heaviest item, so that is the item
-            // whose rationale explains the number.
             if rationale.is_none() || item.reservation.memory_bytes >= reservation.memory_bytes {
                 rationale = Some(item.rationale.clone());
             }
@@ -702,9 +565,6 @@ impl ReservationPlan {
         let mut memory_fit = MemoryFit::of_batch(memory_fits);
         let mut evidence = process_evidence.unwrap_or_default();
         if self.parallel_width == 1 {
-            // One member runs at a time, at this machine's one slot width, so
-            // the group needs what its heaviest member needs: that member's
-            // figure is the group's, with the largest disk and units of any.
             if let Some(heaviest) = members
                 .iter()
                 .max_by_key(|member| member.memory_charge_bytes())
@@ -715,9 +575,6 @@ impl ReservationPlan {
                     ..heaviest.clone()
                 };
             }
-            // A later member may compile autonomously. Without re-admission a
-            // current member's test phase cannot release a later member's
-            // charge.
             if members.len() > 1 {
                 reservation.test_phase = None;
                 evidence.test_phase = None;

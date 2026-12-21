@@ -2,7 +2,6 @@ use cairn_common::executor_protocol::{
     CellRequest, DrainBlocker, ExecutorDrainAdmissionEffect, ExecutorMessage, PlacementWorkClass,
 };
 
-/// The strictest effect among standing holds, `None` when nothing stands.
 pub fn effective_effect(blockers: &[DrainBlocker]) -> Option<ExecutorDrainAdmissionEffect> {
     if blockers.is_empty() {
         None
@@ -16,16 +15,10 @@ pub fn effective_effect(blockers: &[DrainBlocker]) -> Option<ExecutorDrainAdmiss
     }
 }
 
-/// The executor's own `DrainModeRequest` boolean. Only a hold refusing all new
-/// admission sets it: the executor cannot tell resident work from new, so a
-/// self-update hold alone is enforced by runner placement and leaves it false.
 pub fn protocol_refusal(blockers: &[DrainBlocker]) -> bool {
     effective_effect(blockers) == Some(ExecutorDrainAdmissionEffect::RefuseAllNewAdmission)
 }
 
-/// Whether work placed on this machine runs in an environment already resident
-/// there: a residency pin to it, for anything but a check lane. A check lane
-/// builds its own cell, so it is a new environment even when pinned.
 pub fn resident_scope(pinned_here: bool, work_class: PlacementWorkClass) -> bool {
     pinned_here && !work_class.is_check_lane()
 }
@@ -37,8 +30,6 @@ pub fn resident_work(request: &CellRequest, executor_id: &str) -> bool {
     )
 }
 
-/// The standing holds that refuse this work. A `refuse_new_environments` hold
-/// admits resident work; every other hold refuses everything new.
 pub fn refusing(blockers: &[DrainBlocker], resident: bool) -> Vec<DrainBlocker> {
     blockers
         .iter()
@@ -50,7 +41,6 @@ pub fn refusing(blockers: &[DrainBlocker], resident: bool) -> Vec<DrainBlocker> 
         .collect()
 }
 
-/// Counts the same complete JSON value the link encoder sends, without copying assets.
 #[derive(Default)]
 pub struct FrameByteCount(pub usize);
 
@@ -70,14 +60,13 @@ impl std::io::Write for FrameByteCount {
 
 pub fn serialized_frame_bytes(value: &impl serde::Serialize) -> Result<usize, String> {
     let mut count = FrameByteCount::default();
-    // Do not include serializer errors: a custom serializer may expose input.
+    // WHY: serializer errors are withheld because a custom serializer may expose input.
     serde_json::to_writer(&mut count, value).map_err(|_| {
         "cannot measure launch frame; serialization or byte counting failed".to_string()
     })?;
     Ok(count.0)
 }
 
-/// Escaped, bounded display only; never copy a whole untrusted path to truncate it.
 fn launch_asset_path(path: &str) -> String {
     let mut display = String::new();
     for character in path.chars() {
@@ -132,8 +121,6 @@ pub fn validate_launch_frame_limit(message: &ExecutorMessage, limit: usize) -> R
     ))
 }
 
-/// Preflight the final immutable launch before granting authority or binding relays.
-/// The common send gate repeats this outside fleet locks to enforce the invariant.
 pub fn validate_launch_frame(message: &ExecutorMessage) -> Result<(), String> {
     validate_launch_frame_limit(
         message,

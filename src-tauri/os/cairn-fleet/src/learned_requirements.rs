@@ -1,40 +1,19 @@
-//! Machine capabilities a project's work turned out to need.
-//!
-//! A project can declare what it needs of a machine (`requires:` in its
-//! `.cairn/config.yaml`), but it rarely knows until a machine without the
-//! capability fails its work. A check whose git dependency fetch failed for
-//! want of a credential is that failure: the classifier stores it as
-//! infrastructure and names the capability it implies, and the runner records
-//! it here, so later placement requires the capability whether or not the
-//! project declares it. Placement still gates only on a machine that measured
-//! itself without the capability; an unmeasured machine is not refused.
-//!
-//! The record is sticky. Its only effect is to keep the project off machines
-//! that cannot fetch its dependencies, and `cairn://executors` shows it with
-//! its evidence.
-
 use cairn_common::executor_protocol::ProjectCapability;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// One capability a project was seen to need, and the run that showed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LearnedRequirement {
     pub project_id: String,
     pub capability: ProjectCapability,
-    /// The repository the failing fetch named, when it named one.
     pub evidence_repository: Option<String>,
-    /// The machine the most recent such failure ran on.
     pub executor_id: String,
-    /// The check observation that most recently showed it.
     pub observation_id: String,
     pub first_learned_at_ms: u64,
     pub last_seen_at_ms: u64,
 }
 
-/// The runner's learned requirements: memory placement reads synchronously,
-/// written through to the database once the store attaches.
 #[derive(Clone, Default)]
 pub struct LearnedRequirements {
     by_project: Arc<Mutex<HashMap<String, BTreeMap<ProjectCapability, LearnedRequirement>>>>,
@@ -42,7 +21,6 @@ pub struct LearnedRequirements {
 }
 
 impl LearnedRequirements {
-    /// The capabilities `project_id` has been learned to need.
     pub fn capabilities(&self, project_id: &str) -> Vec<ProjectCapability> {
         self.by_project
             .lock()
@@ -52,7 +30,6 @@ impl LearnedRequirements {
             .unwrap_or_default()
     }
 
-    /// Every learned requirement, by project then capability.
     pub fn all(&self) -> Vec<LearnedRequirement> {
         let by_project = self.by_project.lock().unwrap();
         let mut all: Vec<LearnedRequirement> = by_project
@@ -80,9 +57,6 @@ impl LearnedRequirements {
         );
     }
 
-    /// Adopt what the database holds and write every later learning through
-    /// to it. A requirement learned in memory before this read keeps its
-    /// newer evidence.
     pub async fn attach(&self, db: Arc<LocalDb>) -> Result<(), String> {
         let rows = load_all(&db).await?;
         {
@@ -96,7 +70,6 @@ impl LearnedRequirements {
             }
         }
         let _ = self.db.set(db.clone());
-        // Whatever memory learned before the store attached, it now holds.
         let pending = self.all();
         for requirement in &pending {
             record(&db, requirement).await?;
@@ -104,9 +77,6 @@ impl LearnedRequirements {
         Ok(())
     }
 
-    /// Record that `project_id` needs `capability`, as `observation_id` on
-    /// `executor_id` showed. Placement reads it at once; the database write
-    /// follows when the store is attached.
     pub async fn learn(
         &self,
         project_id: &str,
@@ -146,8 +116,6 @@ impl LearnedRequirements {
     }
 }
 
-/// Every stored requirement this build knows the name of. A row naming a
-/// capability only a newer build knows is left in the table and skipped here.
 pub async fn load_all(db: &LocalDb) -> Result<Vec<LearnedRequirement>, String> {
     let rows = db
         .query_all(
@@ -195,8 +163,6 @@ pub async fn load_all(db: &LocalDb) -> Result<Vec<LearnedRequirement>, String> {
         .collect())
 }
 
-/// Insert a requirement, or refresh its evidence. The first learning's time
-/// is kept, and a refresh that names no repository keeps the one on record.
 pub async fn record(db: &LocalDb, requirement: &LearnedRequirement) -> Result<(), String> {
     db.execute(
         "INSERT INTO project_learned_requirements
@@ -312,8 +278,6 @@ mod tests {
         let db =
             Arc::new(cairn_core_base::storage::migrated_test_db("learned-requirements.db").await);
         let learned = LearnedRequirements::default();
-        // Learned before the store attached: memory holds it, and the attach
-        // writes it through.
         learned
             .learn(
                 TM,
@@ -330,8 +294,6 @@ mod tests {
             [ProjectCapability::GithubCredential]
         );
         learned.attach(db.clone()).await.unwrap();
-        // A later failure that names no repository refreshes the evidence and
-        // keeps the repository and the first time on record.
         learned
             .learn(
                 TM,

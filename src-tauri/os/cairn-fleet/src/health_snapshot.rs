@@ -55,9 +55,6 @@ pub fn executor_health_snapshot(
         inventory: input.health.inventory.clone(),
         connection_generation: input.generation,
         applied_policy: input.health.applied_policy.clone(),
-        // One fact with two witnesses: the drain this runner is holding, and
-        // the one the executor reports. A machine that has not yet been told
-        // about a drain is still drained, so the surfaces read the union.
         drain_mode: input.drained || input.health.drain_mode,
         role: input.machine_role,
         publish_kinds: if input.machine_role == MachineRole::PublishOnly {
@@ -65,8 +62,6 @@ pub fn executor_health_snapshot(
         } else {
             Vec::new()
         },
-        // Live usage is joined here, from this connection's own current host
-        // health, and never cached on the residents placement compares.
         model_residents: input
             .model_residents
             .iter()
@@ -99,16 +94,11 @@ pub fn executor_health_snapshot(
     }
 }
 
-/// Link health from heartbeat age alone, the one rule both the health snapshot
-/// and the telemetry frame report.
 pub fn executor_link_status(
     link_clock: &link_clock::LinkClock,
     advertisement: &ExecutorAdvertisement,
     captured_at_unix_ms: u64,
 ) -> ExecutorHealthStatus {
-    // The same judgement placement makes. Its fallback evidence, for a link no
-    // reader has stamped, is the age of the executor's own last beat, which is
-    // what this status has always shown.
     match link_clock.judge(
         link_clock::monotonic_now_ns(),
         captured_at_unix_ms.saturating_sub(advertisement.observed_at_unix_ms),
@@ -121,23 +111,9 @@ pub fn executor_link_status(
     }
 }
 
-/// How old an engine sample may be before a resident's live usage reads as
-/// not measured: three sampler periods, the age at which the machine's own
-/// readings read blind.
 pub const ENGINE_USAGE_STALE_AFTER_MS: u64 =
     cairn_common::executor_protocol::MACHINE_SAMPLE_BLIND_AFTER_MS;
 
-/// What `resident`'s engines on the machine whose health is `host` are using
-/// now, joined by the exact engine names its rank assignment gives this
-/// machine. `None` from an executor that reports no engine usage at all.
-///
-/// Read when a health snapshot is built, never stored on the residents
-/// placement caches, so a new sample changes what a reader sees without ever
-/// reading as a changed resident. One rank is its record as sent. Several
-/// ranks on one machine are summed only where every rank was measured over
-/// the same window, each figure on its own; a missing, duplicated or stale
-/// rank withholds every sum and says which. GPU utilisation is never summed:
-/// it stays on each process.
 pub fn resident_live_usage(
     resident: &MachineModelResident,
     host: &cairn_common::executor_protocol::HostHealth,
@@ -203,7 +179,6 @@ pub fn resident_live_usage(
     if let [only] = found.as_slice() {
         return Some(only.usage.clone());
     }
-    // Several local ranks: each figure summed only where every rank has it.
     fn sum(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
         values.sum()
     }

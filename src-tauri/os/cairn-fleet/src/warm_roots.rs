@@ -1,41 +1,20 @@
-//! The runner's copy of one machine's warm roots: the commits whose complete
-//! object closure the machine holds, by repository.
-//!
-//! Set whole from the link's Hello and moved by each `WarmRootsChanged` the
-//! executor sends after it. Placement reads it twice: whether the machine
-//! already holds the exact commit a request names, and which roots it can
-//! offer as haves when a sync onto it is priced.
-
 use std::sync::Arc;
 
 use cairn_common::executor_protocol::{
     RepositoryIdentity, WarmRepositoryRoots, WarmRootChange, WarmRootInventory,
 };
 
-/// One machine's warm roots as of `revision`. Every repository's commits are
-/// sorted and deduplicated, so membership is a binary search and the haves a
-/// sync is priced with need no sorting.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WarmRootSet {
     revision: u64,
-    /// A handful of repositories per machine, so a scan beats a map. Each
-    /// list is shared so a change to one repository copies only the others'
-    /// pointers.
     repositories: Vec<(RepositoryIdentity, Arc<[String]>)>,
 }
 
-/// What applying one change did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarmRootApply {
     Applied,
-    /// The change is no newer than the set: a frame an earlier link left
-    /// queued behind the Hello that superseded it.
     Stale,
-    /// A delta against a revision this set is not at. The set is unchanged.
-    BaseMismatch {
-        held: u64,
-        base: u64,
-    },
+    BaseMismatch { held: u64, base: u64 },
 }
 
 impl WarmRootSet {
@@ -67,7 +46,6 @@ impl WarmRootSet {
             .map(|(_, commits)| commits)
     }
 
-    /// Move the set to `revision` by `change`, or say why it did not move.
     pub fn apply(&mut self, revision: u64, change: WarmRootChange) -> WarmRootApply {
         if revision <= self.revision {
             return WarmRootApply::Stale;
@@ -86,7 +64,7 @@ impl WarmRootSet {
                     };
                 }
                 for group in removed {
-                    // The wire does not promise order, so sort before searching.
+                    // WHY: the wire does not promise order.
                     let mut gone = group.commits;
                     gone.sort_unstable();
                     self.edit(group.repository, |held| {
@@ -111,8 +89,6 @@ impl WarmRootSet {
         }
     }
 
-    /// Rewrite one repository's list through `edit`, keeping it sorted and
-    /// deduplicated and dropping it once empty.
     fn edit(&mut self, repository: RepositoryIdentity, edit: impl FnOnce(&mut Vec<String>)) {
         let position = self
             .repositories

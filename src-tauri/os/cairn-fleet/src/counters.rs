@@ -1,21 +1,9 @@
-//! What placing queued work costs this runner, counted where the work is done.
-//!
-//! Placement's cost is a rate: how often a waiting request re-judges the
-//! fleet, and how many machines each judgment reads. The counters make that
-//! rate observable without a profiler, on `cairn://executors` and in a log
-//! line once a minute, so a change to how waiting is paced can be compared
-//! before and after on the same terms.
-//!
-//! Every count is monotonic for the life of the process and costs one relaxed
-//! atomic add where it is taken. Nothing here decides anything.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::unix_time_ms;
 
-/// How often the counters are logged, and the window the page's rate reads.
 const MINUTE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -30,24 +18,14 @@ pub struct FleetCounters {
     last_minute: Mutex<Option<CountedWindow>>,
 }
 
-/// The counts at one instant, or their growth over a window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlacementCounts {
-    /// Matches the dispatcher ran: a walk of one machine's announced room,
-    /// or one entry matched against the rooms.
     pub placement_passes: u64,
-    /// Fits evaluated, summed over those matches.
     pub fit_evaluations: u64,
-    /// Offers that reached a machine.
     pub offers: u64,
-    /// Offers a machine refused.
     pub refusals: u64,
-    /// Offers that carried a headroom authorization for aged work.
     pub reservations: u64,
-    /// Times a queued request's needs on one machine were read from the
-    /// profile store, rather than reused.
     pub needs_worked_out: u64,
-    /// Room frames received from the fleet (cairn/7303).
     pub announcements: u64,
 }
 
@@ -69,7 +47,6 @@ impl PlacementCounts {
     }
 }
 
-/// What the counters grew by over one window ending at a known instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CountedWindow {
     pub ended_at_unix_ms: u64,
@@ -78,7 +55,6 @@ pub struct CountedWindow {
 }
 
 impl CountedWindow {
-    /// `count` per second over this window.
     pub fn per_second(&self, count: u64) -> f64 {
         if self.window_ms == 0 {
             return 0.0;
@@ -105,8 +81,6 @@ impl CountedWindow {
 }
 
 impl FleetCounters {
-    /// What the dispatcher did: `passes` matches (a walk of one machine's
-    /// room, or one entry placed), `fit_evaluations` fits evaluated in them.
     pub fn placement_work(&self, passes: u64, fit_evaluations: u64) {
         if passes > 0 {
             self.placement_passes.fetch_add(passes, Ordering::Relaxed);
@@ -117,7 +91,6 @@ impl FleetCounters {
         }
     }
 
-    /// An offer reached a machine; `reserving` when it authorized headroom.
     pub fn offer(&self, reserving: bool) {
         self.offers.fetch_add(1, Ordering::Relaxed);
         if reserving {
@@ -125,17 +98,14 @@ impl FleetCounters {
         }
     }
 
-    /// A machine refused an offer.
     pub fn refusal(&self) {
         self.refusals.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A machine announced its room.
     pub fn announcement(&self) {
         self.announcements.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// `count` needs were read from the profile store for a waiting request.
     pub fn needs_worked_out(&self, count: u64) {
         if count > 0 {
             self.needs_worked_out.fetch_add(count, Ordering::Relaxed);
@@ -154,7 +124,6 @@ impl FleetCounters {
         }
     }
 
-    /// The latest whole minute the log closed, if one has.
     pub fn last_minute(&self) -> Option<CountedWindow> {
         *self.last_minute.lock().unwrap()
     }
@@ -164,9 +133,6 @@ impl FleetCounters {
     }
 }
 
-/// Log the counters' growth once a minute, and keep that minute for the page.
-///
-/// Holds the counters weakly, so the task ends with the fleet that owns them.
 pub fn spawn_minute_log(counters: &Arc<FleetCounters>) {
     let counters = Arc::downgrade(counters);
     cairn_common::task::spawn_onto(

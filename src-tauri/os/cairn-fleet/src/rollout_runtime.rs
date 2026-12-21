@@ -12,19 +12,10 @@ use cairn_common::executor_protocol::{
 use std::collections::HashMap;
 
 impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
-    /// One pass of the rolling self-update (see [`rollout`]): stamp the holds
-    /// placement reads (the machine updating and the one draining), send the
-    /// directive once the machine whose turn it is has emptied, and journal
-    /// what changed.
-    ///
-    /// Each lock is taken alone. The queue and the pending-residency map are
-    /// read between two acquisitions of the connection table rather than
-    /// under it, and the rollout decides between them, so no lock here is ever
-    /// held across another.
-    ///
-    /// Returns the notices residents' owners are owed, which the caller
-    /// delivers: telling an owner reaches the database and the messaging
-    /// path, neither of which this pass may hold a lock across.
+    // WHY: under the `pass` serializer, each fleet lock is taken alone and none
+    // is held across another; owner notices are returned for the caller to
+    // deliver because delivery reaches the database and messaging, which no
+    // fleet lock may be held across.
     pub fn advance_self_update_rollout(
         &self,
         now_unix_ms: u64,
@@ -55,12 +46,8 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         }
         for (candidate, retained) in candidates.iter_mut().zip(&retained) {
             let bound = self.queue.identities_bound_to(&candidate.executor_id);
-            // A terminal result remains delivery debt until its durable
-            // disposition authorizes ACK, even after the execution queue ends.
             let mut bound = bound;
             bound.extend(claims(&candidate.executor_id));
-            // Unless the machine holds that result on disk: its restart
-            // replays it, so the debt survives the update and holds no drain.
             bound.retain(|identity| !retained.contains(identity));
             join_runner_work(
                 &mut candidate.work,
@@ -73,8 +60,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         }
         let mut proposed = self.self_update.lock().unwrap().clone();
         let step = proposed.advance(&candidates, &artifacts, now_unix_ms);
-        // No connection or rollout lock crosses persistence. A failed commit
-        // leaves both the applied schedule and its existing holds untouched.
+        // WHY: no connection or rollout lock crosses persistence.
         persist(&proposed.required_drains())?;
         let refusal_events = proposed.record_committed_drains(unix_time_ms().max(now_unix_ms));
         *self.self_update.lock().unwrap() = proposed;
@@ -103,8 +89,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                     })
             })
         };
-        // Placement waits on a machine being emptied for its update, so the
-        // hold's end is what offers it the waiting work.
         if released {
             self.connection_ready.notify_waiters();
             placement_changed();
@@ -146,8 +130,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         Ok(step.notices)
     }
 
-    /// Record what delivering one resident's notice came to, so the machine's
-    /// page says whether its owner was told.
     pub fn note_resident_notice(
         &self,
         notice: &rollout::OwnerNotice,
@@ -162,8 +144,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         );
     }
 
-    /// Fill each self-update refusal with when its machine is expected back,
-    /// so a parked request can say when its candidate returns.
     pub fn stamp_update_bounds(&self, rejected: &mut [PlacementRejection]) {
         if !rejected.iter().any(|rejection| {
             matches!(
@@ -185,9 +165,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         }
     }
 
-    /// The build each attached executor should be running: the one the
-    /// supervisor launched for the colocated executor, and the one this runner
-    /// serves for each remote's target.
     pub fn expected_build_ids(
         &self,
         connections: &HashMap<String, ExecutorConnectionState>,
@@ -205,7 +182,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
-/// The published artifact target a machine runs, from what it advertises.
 pub fn executor_artifact_target(entry: &ExecutorConnectionState) -> Option<&'static str> {
     let capabilities = &entry.advertisement.capabilities;
     cairn_common::executor_protocol::RemotePlatform::from_os_arch(
@@ -215,12 +191,9 @@ pub fn executor_artifact_target(entry: &ExecutorConnectionState) -> Option<&'sta
     .map(cairn_common::executor_protocol::RemotePlatform::target)
 }
 
-/// The frame that sends a machine whose turn has come to install the served
-/// build. It is the same turn either way, taken only once the machine is
-/// empty; only the frame depends on the machine's protocol. A current
-/// executor accepts `UpdateDirected` only for a build of its own version, so
-/// an older one is sent `ProtocolIncompatible`, which every deployed executor
-/// answers by replacing itself from the manifest it names.
+// WHY: a current executor accepts `UpdateDirected` only for a build of its own
+// protocol version; every deployed older executor answers `ProtocolIncompatible`
+// by replacing itself from the manifest it names.
 fn directive_frame(
     entry: &ExecutorConnectionState,
     directive: &rollout::Directive,
@@ -240,9 +213,6 @@ fn directive_frame(
     }
 }
 
-/// A remote as the self-update rollout reads it. `work` and `services` are
-/// filled in by the rollout pass, which alone can read the runner's queue for
-/// it; a status read needs neither.
 pub fn rollout_candidate(entry: &ExecutorConnectionState, now_unix_ms: u64) -> rollout::Candidate {
     rollout::Candidate {
         executor_id: entry.identity.executor_id.clone(),

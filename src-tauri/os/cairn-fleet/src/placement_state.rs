@@ -15,17 +15,10 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// What a waiting entry's own task is told.
 #[derive(Debug)]
 pub enum Delivery {
-    /// Offer the entry to this machine.
     Assigned(Assignment),
-    /// The entry's horizon arrived while it waited: what each machine was
-    /// doing with it then, worked out before the dispatcher let it go, for
-    /// the refusal's record.
     Expired(Vec<PlacementRejection>),
-    /// The entry was pinned to its home only for warmth, its home could not
-    /// take it, and `executor_id` can: it has left the dispatcher.
     Released {
         home: String,
         executor_id: String,
@@ -34,9 +27,6 @@ pub enum Delivery {
     },
 }
 
-/// The form a warmth-pinned request is figured and admitted in: its pin
-/// lifted and free to move, so every machine that could take it is a
-/// candidate it may be released to. `None` for any other request.
 pub fn release_form(request: &CellRequest) -> Option<CellRequest> {
     request.pinned_executor_id.as_ref()?;
     if !cairn_common::executor_protocol::PinBasis::is_warmth(request.pin_basis.as_ref()) {
@@ -49,8 +39,6 @@ pub fn release_form(request: &CellRequest) -> Option<CellRequest> {
     Some(released)
 }
 
-/// One waiting entry's side of the dispatcher: what `admit` and the offer
-/// read, and where its assignments go.
 pub struct Pending {
     pub restart_dependent: bool,
     pub restart: Option<RestartFigures>,
@@ -59,49 +47,23 @@ pub struct Pending {
     pub interactive: bool,
     pub execution_residency: Option<ResidencyFence>,
     pub hosted_work: Option<HostedWork>,
-    /// The profile resolved on each candidate machine: what an offer there
-    /// charges.
     pub resolved: HashMap<String, resource_profiles::ResolvedResourceProfile>,
-    /// What the needs were worked out from; a profile write that moves it
-    /// works them out again.
     pub stamp: Option<profile_reads::NeedsStamp>,
-    /// Machines whose size can never hold one process of this work (a
-    /// memory-kill exclusion among them), as last figured. They are named in
-    /// the why-queued account and in the decision records.
     pub excluded: Vec<PlacementRejection>,
-    /// The machine the request is pinned to only for warmth
-    /// ([`crate::dispatcher::Waiting::warm_home`]).
     pub warm_home: Option<String>,
     pub deliveries: mpsc::UnboundedSender<Delivery>,
 }
 
-/// The dispatcher and the runner state its decisions are carried out with.
 pub struct PlacementState<H> {
     pub core: Dispatcher,
     pub pending: HashMap<String, Pending>,
-    /// Each attached machine's placement facts as last figured, so a post
-    /// that changes none of them figures nothing.
     pub facts: HashMap<String, u64>,
-    /// Machines `admit` turned a fitting entry away from (a stale link, a
-    /// pipe floor, a model resident's room). Nothing the dispatcher holds
-    /// changes when those clear, so the machine's next post walks it once.
     pub admit_refused: HashSet<String>,
-    /// When each attached machine's current link was made, for the account
-    /// of a machine that has announced no room since.
     pub attached_at: HashMap<String, u64>,
-    /// The rows of entries the deadline task is about to expire, worked out
-    /// while they were still waiting, handed over with the expiry.
     pub expiring: HashMap<String, Vec<PlacementRejection>>,
-    /// Stamps each seat read under this lock, in the order they were read,
-    /// so the queue's copy, published after the lock is dropped, never takes
-    /// an older read over a newer one ([`crate::queue::ExecutionQueue::set_seat`]).
     pub seat_reads: u64,
     pub candidate_capture: Option<Arc<Mutex<Vec<String>>>>,
-    /// Test-only: run once inside `figure`, after it has read the connection
-    /// table and before it works anything out, so a test can attach a
-    /// machine in exactly that window.
     pub after_snapshot: Option<H>,
-    /// Test-only: the deadline task panics the next time a deadline fires.
     pub panic_at_deadline: bool,
 }
 

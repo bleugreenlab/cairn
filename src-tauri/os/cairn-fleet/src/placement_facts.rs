@@ -1,31 +1,16 @@
-//! Frozen memory-safety facts over captured evidence and machine figures.
-//! Live selection and deterministic replay share this classification; dispatcher
-//! policy decides how to order candidates without changing the facts.
 use super::dispatcher::HardKey;
 use crate::process_evidence;
 use cairn_common::executor_protocol::PlacementRejectionReason;
 use cairn_common::executor_protocol::{memory_reservation_cap, MemoryCeiling};
 
-/// Whether this machine can ever hold the work's measured memory demand.
-///
-/// Three answers, because two of them are evidence and one is not. A missing
-/// measurement, or a machine that states no budget, is `Unknown`, and it is
-/// never read as either of the others: treating an absent ceiling as proof a
-/// machine can hold the work is how a smaller, colder machine would be named
-/// the safe alternative to one measurably too small.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MemoryFit {
     #[default]
     Unknown,
-    /// A measured demand fits under this machine's reservation cap.
     Holds,
-    /// A measured demand this machine's cap will never reach: the clamp as a
-    /// fact.
     Exceeds(MemoryCeiling),
 }
 
-/// The planning clamp over raw measured demand and an independent kill floor.
-/// A floor can establish a ceiling but never lowers a measured demand.
 pub fn memory_fit_clamped(demand: Option<u64>, floor: Option<u64>, budget: Option<u64>) -> bool {
     MemoryFit::of(demand.max(floor), budget).ceiling().is_some()
 }
@@ -54,31 +39,13 @@ impl MemoryFit {
     }
 }
 
-/// What the single-process fit concluded on one machine, when it concluded
-/// anything but "fits".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessFit {
-    /// Not offered the work: a filter, never a clamp.
     Refused(PlacementRejectionReason),
-    /// The fit would have refused, but one of its premises does not hold
-    /// here; offered at its reservation, with the refusal on the record.
     Waived(cairn_common::executor_protocol::ProcessFitWaiver),
-    /// The demand is a class prior, not a measurement of the work, and this
-    /// machine cannot give one process that much: offered only when no
-    /// machine that can is selectable.
     Deferred(cairn_common::executor_protocol::ProcessMisfit),
 }
 
-/// Process fit over the machine's numbers: its total, its standing use,
-/// its memory budget, its profile context (`device:executor`), and whether
-/// its kernel kills for memory.
-///
-/// A named misfit refuses on a kernel that would kill it when measured
-/// (here or elsewhere) or when a class prior is backed by a proved heavy
-/// closure. The proof establishes that the work is heavy, not how heavy.
-/// An unproved prior defers: the machine is offered the work last rather
-/// than never. Without a memory killer or a named process, a misfit is
-/// waived and kept for the record.
 pub fn judge_process_evidence(
     evidence: &process_evidence::ProcessEvidence,
     total_bytes: u64,
@@ -118,8 +85,6 @@ pub fn judge_process_evidence(
     }))
 }
 
-/// One measured demand against the machine's numbers, whatever the platform:
-/// the misfit the fit would name, or `None` when the process fits.
 pub fn judge_process_fit(
     demand: &process_evidence::ProcessDemand,
     total_bytes: u64,
@@ -163,13 +128,8 @@ pub fn judge_process_fit(
     })
 }
 
-/// What a machine can give one process: its total less its standing use,
-/// or, from an executor that posts no standing use, its reservation cap; and
-/// never more than the memory bound its executor's service unit enforces,
-/// past which the kernel kills a cell's process whatever the machine has
-/// free (cairn/6994). A 15.4 GiB machine whose executor is bound at 11.25 GiB
-/// cannot finish a 21.6 GiB rustc, and saying 13 GiB would admit one that
-/// cannot fit there and is killed.
+// WHY: capped at the executor service unit's memory bound, past which the
+// kernel kills a cell's process whatever the machine has free.
 pub fn single_process_capacity(
     total_bytes: u64,
     standing_bytes: Option<u64>,
@@ -184,11 +144,6 @@ pub fn single_process_capacity(
     bound_bytes.map_or(room, |bound| room.min(bound))
 }
 
-/// Where `machine` stands on the dispatcher's memory-safety order for work
-/// resolved there as `resolved`: deferred on a class prior it cannot give
-/// one process, its single-process capacity for a Rust compile nothing has
-/// measured, and clamped below a measured demand. Work resolved against no
-/// profile is equal everywhere.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HardKeyFacts {
@@ -228,9 +183,6 @@ pub struct HardKeyInputs<'a> {
     pub memory_fit_floor_bytes: Option<u64>,
 }
 
-/// Memory-safety ordering over resolved evidence and captured machine facts.
-/// Missing total memory leaves process fit and process capacity unknown, as in
-/// live selection; an absent profile leaves every machine equal.
 pub fn candidate_hard_key(
     evidence: Option<&process_evidence::ProcessEvidence>,
     input: HardKeyInputs<'_>,
@@ -273,8 +225,6 @@ use cairn_common::executor_protocol::{
     ExecutorCapabilities, ReservationFallback, ReservationRationale, ResourceReservation,
 };
 
-/// The rationale for a reservation placement did not resolve, because the caller
-/// stated one and nothing overruled it.
 pub fn unresolved_rationale(stated: &ResourceReservation) -> ReservationRationale {
     ReservationRationale {
         stated_admission: None,
@@ -295,11 +245,6 @@ pub fn unresolved_rationale(stated: &ResourceReservation) -> ReservationRational
     }
 }
 
-/// The most a prior may charge on a machine with `capabilities`: the
-/// single-request share of its memory budget, and of the bound its
-/// executor's service unit enforces where it reports one, whichever is less.
-/// A prior charged to the bound itself could never be admitted, since the
-/// executor's own working set sits under the same bound.
 pub fn prior_share_ceiling(capabilities: &ExecutorCapabilities) -> Option<u64> {
     let budget = capabilities.memory_budget_bytes.map(memory_reservation_cap);
     let bound = capabilities

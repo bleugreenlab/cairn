@@ -1,11 +1,3 @@
-//! Durable absence incidents. Detection is evidence about a runner link, never
-//! proof that a host is off and never authority to settle its work.
-//!
-//! One hour allows over nine times the slowest observed sub-hour first attach
-//! in 212 samples across 27 runner starts (398,077 ms). Nonreturns are excluded.
-//! The journal is retained for only fourteen days; this projection keeps the
-//! last facts independently.
-
 use std::collections::HashMap;
 
 use cairn_db::turso::params;
@@ -54,8 +46,6 @@ pub struct State {
     pub credential_expiry_ms: Option<u64>,
     pub blocked: Vec<String>,
     observed_ms: u64,
-    // A current attachment is stronger than journal edges that arrive late.
-    // Stamp while holding the connection-table lock, not at sweep start.
     #[serde(default)]
     attached_observed_ms: u64,
     #[serde(default)]
@@ -199,8 +189,6 @@ impl State {
                         .as_ref()
                         .is_none_or(|attach| event.at_ms >= attach.at_ms)
                 {
-                    // Missing facts on a newer generation are unknown, not the
-                    // previous generation's build or route.
                     self.build = event
                         .detail
                         .get("executor_build_id")
@@ -233,8 +221,6 @@ impl State {
                             .unwrap_or_else(|| "detach cause not recorded".into()),
                     ));
                 }
-                // Transport records detach before waiting for ingest teardown.
-                // Presence of that SAME generation is not evidence of recovery.
                 let same_observed_link = event.link.is_some() && event.link == self.attached_link;
                 let superseded_by_attach = self
                     .last_attach
@@ -244,7 +230,6 @@ impl State {
                     && (event.at_ms > self.attached_observed_ms || same_observed_link)
                 {
                     if let Some(episode) = &mut self.episode {
-                        // The writer can lag the first absent observation.
                         if !episode.start_known {
                             episode.since_ms = event.at_ms;
                             episode.start_known = true;
@@ -481,7 +466,6 @@ mod tests {
         });
         a.event("a", attach, &mut notices);
         assert_eq!(a.update.as_ref().unwrap().at_ms, 55);
-        // A delayed Hello report cannot roll back a newer rollout fact.
         a.update.as_mut().unwrap().at_ms = 60;
         let mut delayed = edge("delayed-hello", "executor_attached", 90);
         delayed.detail["last_update"] = serde_json::json!({
@@ -547,7 +531,6 @@ mod tests {
         a.cleared.as_ref().unwrap();
         assert!(b.episode.as_ref().unwrap().opened);
         notices.clear();
-        // A brief attach between monitor ticks still ends the old episode.
         a.event(
             "a",
             edge("detach-again", "executor_detached", DAY + 400),
@@ -568,8 +551,6 @@ mod tests {
         assert_eq!(episode.since_ms, 50);
         assert!(episode.start_known);
 
-        // The initial inventory is only enumeration. A later current presence
-        // reading wins over a detach seen during the asynchronous reads.
         a.attached_link = Some(LinkIdentity {
             incarnation: "runner-a".into(),
             generation: 2,
@@ -582,7 +563,6 @@ mod tests {
         a.observe("a", true, DAY + 700, &mut notices);
         let key = a.episode.as_ref().unwrap().key.clone();
         notices.clear();
-        // Neither late edge can resurrect the old absence or clear the new one.
         a.event(
             "a",
             edge("late-detach", "executor_detached", DAY + 550),
@@ -596,7 +576,6 @@ mod tests {
         assert_eq!(a.episode.as_ref().unwrap().key, key);
         assert_eq!(a.build.as_ref().unwrap().value, "new-inspection-build");
         assert!(notices.is_empty());
-        // A genuinely newer brief return must still clear an open episode.
         a.observe("a", true, DAY + HOUR + 700, &mut notices);
         notices.clear();
         a.event(
@@ -614,8 +593,6 @@ mod tests {
         assert_eq!(a.episode.as_ref().unwrap().since_ms, DAY + HOUR + 900);
         assert!(a.incident_line(DAY + HOUR + 900, None).is_none());
 
-        // A detach may precede removal from the connection table while ingest
-        // drains. A timestamp alone must not misclassify that as a return.
         let link = LinkIdentity {
             incarnation: "runner-a".into(),
             generation: 1,
@@ -647,8 +624,6 @@ mod tests {
         tearing_down.attached_link = Some(next_runner_same_generation);
         tearing_down.observe("t", false, HOUR + 1100, &mut notices);
         assert!(tearing_down.incident_line(HOUR + 1100, None).is_none());
-        // A newer durable attach also supersedes old-generation teardown,
-        // even if no current inspection ever sampled that brief return.
         tearing_down.event(
             "t",
             edge("new-durable-attach", "executor_attached", 2 * HOUR),
@@ -684,8 +659,6 @@ mod tests {
         ))
         .await
         .unwrap();
-        // Exercise only the observation columns read here, without a runner,
-        // project fixture or full migration chain.
         db.execute_script(
             "CREATE TABLE check_result_observations(id TEXT PRIMARY KEY,check_name TEXT,verdict TEXT,ran_at INTEGER,commit_sha TEXT,failure_kind TEXT,executor_id TEXT);
              INSERT INTO check_result_observations VALUES('lane-old','unit','passed',10,'old',NULL,'a');
@@ -707,7 +680,6 @@ mod tests {
         assert!(state.lane.as_ref().unwrap().source.ends_with("lane-last"));
         state.observe("a", true, HOUR + 100, &mut notices);
         save(&db, "a", &state, &notices).await.unwrap();
-        // Retrying an ambiguously delivered transition cannot insert it twice.
         save(&db, "a", &state, &notices).await.unwrap();
         db.execute("DELETE FROM runner_events", ()).await.unwrap();
         drop(db);

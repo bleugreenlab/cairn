@@ -1,12 +1,3 @@
-//! The fleet's recent load: each machine's readings on the sample cadence, and
-//! what each running command and resident process is using now.
-//!
-//! Fed only by [`MachineSample`]s, which an executor publishes from its CPU
-//! sampler without touching pool state (cairn/5600), so the history keeps
-//! moving while a machine's refresh pass is stuck. The ring belongs to the
-//! runner and is keyed by executor identity rather than by link, so a reconnect
-//! does not restart a machine's graph.
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use cairn_common::executor_protocol::{
@@ -15,21 +6,15 @@ use cairn_common::executor_protocol::{
 use cairn_common::wire_vocabulary::{Measurement, MeasurementGap, MeasurementReading};
 use serde::Serialize;
 
-/// Points kept per machine: ten minutes at the five-second sample.
+// WHY: ten minutes at the executor's five-second sample cadence.
 pub const FLEET_LOAD_CAPACITY: usize = 120;
 
-/// One machine reading, as fractions of the whole. `None` on an axis is a
-/// reading the machine did not have at that instant, which a graph draws as a
-/// break rather than a drop to zero.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetLoadPoint {
-    /// When the readings were measured, not when the frame carrying them
-    /// arrived.
     pub at_unix_ms: u64,
     pub cpu: Option<f64>,
     pub memory: Option<f64>,
-    /// Linux PSI `full` over sixty seconds, as a fraction of wall time.
     pub memory_stall: Option<f64>,
     pub io_stall: Option<f64>,
 }
@@ -46,9 +31,6 @@ fn fraction(value: f64) -> Option<f64> {
 }
 
 impl FleetLoadPoint {
-    /// The point `sample` describes, or `None` for a sample that has measured
-    /// neither CPU nor memory yet: a stamp of zero is the never-sampled
-    /// default, not an instant.
     pub fn of_sample(sample: &MachineSample) -> Option<Self> {
         let at_unix_ms = sample
             .cpu
@@ -73,16 +55,12 @@ impl FleetLoadPoint {
     }
 }
 
-/// One machine's recent points, oldest first, never more than
-/// [`FLEET_LOAD_CAPACITY`].
 #[derive(Debug, Clone, Default)]
 pub struct LoadRing {
     points: VecDeque<FleetLoadPoint>,
 }
 
 impl LoadRing {
-    /// Append `point` unless it is no newer than the last one, and say whether
-    /// it was. A repeated stamp is the same reading carried again.
     pub fn record(&mut self, point: FleetLoadPoint) -> bool {
         if self
             .points
@@ -106,9 +84,6 @@ impl LoadRing {
     }
 }
 
-/// Where a series' points come from. Every ring here is fed by the sample
-/// frame; `heartbeat` is the desktop's own fallback for an executor that sends
-/// none, and is never produced by the runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FleetLoadCadence {
@@ -122,24 +97,17 @@ pub struct FleetLoadSeries {
     pub cadence: FleetLoadCadence,
 }
 
-/// What `get_fleet_load` answers: every machine with a ring, by executor id.
 pub type FleetLoad = BTreeMap<String, FleetLoadSeries>;
 
-/// The `fleet-load-sample` event: one machine's newest sample, for a surface
-/// to append without refetching the substrate snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetLoadSampleEvent {
     pub executor_id: String,
-    /// Absent when the sample repeated the last point's stamp.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point: Option<FleetLoadPoint>,
-    /// What each running command attempt and resident process is using, or
-    /// the named reason the machine cannot say.
     pub live_usage: Measurement<Vec<LiveUsage>>,
 }
 
-/// The latest live usage a connection's samples brought, by subject.
 #[derive(Debug, Clone, Default)]
 pub struct LiveUsageIndex {
     measured_at_unix_ms: u64,
@@ -148,9 +116,6 @@ pub struct LiveUsageIndex {
 }
 
 impl LiveUsageIndex {
-    /// Replace the index with `reading` if it was taken after the one held. A
-    /// gap clears it: a machine that cannot say what its work uses has no
-    /// current reading of it, however recent the last one was.
     pub fn adopt(&mut self, reading: &Measurement<Vec<LiveUsage>>) -> bool {
         if reading.measured_at_unix_ms <= self.measured_at_unix_ms {
             return false;
@@ -168,8 +133,6 @@ impl LiveUsageIndex {
         true
     }
 
-    /// Why there is no current reading, when there is none: the gap the last
-    /// sample named, or [`MeasurementGap::NotSampled`] before any sample.
     pub fn gap(&self) -> Option<MeasurementGap> {
         if self.measured_at_unix_ms == 0 {
             return Some(MeasurementGap::NotSampled);
@@ -201,8 +164,6 @@ impl LiveUsageIndex {
         self.by_subject.get(subject).copied()
     }
 
-    /// Fill `live_usage` on every executing request and resident process in
-    /// `snapshot` this index has a reading for.
     pub fn join_onto(&self, snapshot: &mut FleetSnapshot) {
         if self.by_subject.is_empty() {
             return;

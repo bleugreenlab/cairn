@@ -18,10 +18,6 @@ pub struct LinkState {
     pub opt_out_sent: bool,
     pub proof_jkt: Option<String>,
     pub mirror: Option<Mirror>,
-    /// This link was assigned as a mirror at some point in its generation.
-    /// Opt-out takes `mirror`, ending routes and replication, but the revoked
-    /// mirror then flushes the outcomes of grants it was already serving; its
-    /// authenticated reports are journaled until the generation ends.
     pub drains_reports: bool,
 }
 

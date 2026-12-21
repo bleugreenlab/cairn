@@ -17,10 +17,6 @@ use cairn_common::executor_protocol::{ExecutorMessage, PlacementRejectionReason}
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The last look at one pair before it is assigned: the runner's own
-/// eligibility read again now, and the room model residents hold. A machine
-/// refused only for a resident's room, with measured demand, is noted for
-/// the model pass, which may evict an idle resident there.
 fn admit_pair(
     (connections, groups): (
         &HashMap<String, ExecutorConnectionState>,
@@ -37,8 +33,6 @@ fn admit_pair(
     else {
         return false;
     };
-    // A warmth-pinned entry may be released to any machine that could take
-    // it with the pin lifted; its home is judged the same way.
     let released = pending
         .warm_home
         .as_ref()
@@ -73,8 +67,6 @@ fn admit_pair(
         .map_or(&pending.request.resource_reservation, |resolved| {
             &resolved.reservation
         });
-    // The last look: an executor that predates a feature the work needs is
-    // turned away here as in its candidate status.
     if peer_protocol_rejection(machine.peer_protocol, scope).is_some() {
         refused_on.push(executor_id.to_string());
         return false;
@@ -99,9 +91,6 @@ fn admit_pair(
     }
 }
 
-/// Carry out a decision: each assignment to its entry's task, each expiry,
-/// each released hold to its machine. The entries whose task has gone, for
-/// the caller to withdraw from the dispatcher.
 fn carry_out<H>(
     connections: &HashMap<String, ExecutorConnectionState>,
     placing: &mut PlacementState<H>,
@@ -133,7 +122,6 @@ fn carry_out<H>(
                 .is_ok()
         });
         if !delivered {
-            // The assignment never reached a sender: definitive no-offer proof.
             if let Some(id) = charge_id {
                 abandon_shared_assignment(&mut placing.core, id);
             }
@@ -182,7 +170,6 @@ fn carry_out<H>(
     gone
 }
 
-/// Run one dispatcher mutator with `admit` reading `connections`.
 fn decide<H>(
     connections: &HashMap<String, ExecutorConnectionState>,
     groups: &std::collections::BTreeMap<String, String>,
@@ -223,7 +210,6 @@ fn release_headroom(
     }
 }
 
-/// The admit closure every mutator is handed.
 pub type Admit<'a> = &'a mut dyn FnMut(&str, &str) -> bool;
 
 pub fn abandon_shared_assignment(core: &mut Dispatcher, id: u64) {
@@ -239,9 +225,8 @@ pub fn abandon_shared_assignment(core: &mut Dispatcher, id: u64) {
 }
 
 impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
-    /// Run one dispatcher mutator under the placement lock, with `admit`
-    /// reading `connections`, and carry out what it decided. The caller holds
-    /// the connection lock, which comes first.
+    // WHY: lock order: the caller takes the connection lock, then the placement
+    // lock, and both come before `windows_publish_hosts`, taken here.
     pub fn dispatch_locked(
         &self,
         connections: &HashMap<String, ExecutorConnectionState>,
@@ -263,9 +248,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             act,
         );
         loop {
-            // An entry assigned after its task had gone was never offered:
-            // it leaves, giving back what its assignment took. It has no
-            // task to be assigned to again, so this ends.
             let gone = carry_out(connections, placing, effects);
             if gone.is_empty() {
                 break;
@@ -302,8 +284,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
-/// Why a warmth-pinned entry's home could not take it on the pass that
-/// released it, in the words its account row would have used.
 fn home_shortfall(
     connections: &HashMap<String, ExecutorConnectionState>,
     core: &Dispatcher,
@@ -385,7 +365,6 @@ fn home_room_sentence(
     }
 }
 
-/// A host-pressure condition in a few words.
 fn condition_words(condition: &HostPressureCondition) -> String {
     match condition {
         HostPressureCondition::MemoryAvailable { .. } => "memory available".into(),
@@ -453,14 +432,10 @@ pub fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom)
                 ));
             }
             if parts.is_empty() {
-                // A shortfall judged against another room than this one.
                 parts.push("capacity this room now has".into());
             }
             parts.join("; ")
         }
-        // `fits` words a compile held behind a lane that runs alone as a
-        // memory shortfall whose floor counts that lane's charge; the hold,
-        // not the memory figures, is what the request waits on.
         RoomShort::Memory(HostPressureCondition::MemoryAvailable {
             alone_beside: Some(hold),
             ..
@@ -513,7 +488,6 @@ pub fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom)
     }
 }
 
-/// A drained machine, named by what holds it from new admission.
 pub fn drain_sentence(
     name: &str,
     blockers: &[cairn_common::executor_protocol::DrainBlocker],
@@ -540,8 +514,6 @@ pub fn drain_sentence(
     format!("{name} held from new admission: {}", held.join(", "))
 }
 
-/// A rejection only the machine's drain makes: an operator or the update
-/// rollout lifts it, and the machine is then what it was before.
 pub fn away_for_now(reason: &PlacementRejectionReason) -> bool {
     matches!(
         reason,
@@ -567,8 +539,6 @@ fn pinned_interactive_compile(
     })
 }
 
-/// Whether `request` is a lane that needs a nested Seatbelt write, whose
-/// eligible Macs depend on one another ([`crate::candidate_survey::nested_sandbox_preference`]).
 pub fn needs_nesting(request: &CellRequest) -> bool {
     request
         .executor
@@ -577,8 +547,6 @@ pub fn needs_nesting(request: &CellRequest) -> bool {
 }
 
 impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
-    /// A truthful refusal or uncertain timeout routes locally, but only the
-    /// separate causal hooks above may release a shared lifetime charge.
     pub fn dispatcher_declined(
         &self,
         entry_id: &str,
@@ -595,8 +563,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         );
     }
 
-    /// An offer came back that the machine never heard: the entry waits again
-    /// as it stands, and the room the offer took is given back.
     pub fn dispatcher_requeued(&self, entry_id: &str, refused: impl FnOnce(Vec<String>)) {
         let connections = self.connections.lock();
         let mut placing = self.lock_placing();
@@ -607,16 +573,12 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         );
     }
 
-    /// The entries `executor_id`'s link `generation` was asked to hold room
-    /// for ([`Dispatcher::reserved_on_link`]).
     pub fn reserved_on_link(&self, executor_id: &str, generation: u64) -> Vec<String> {
         self.lock_placing()
             .core
             .reserved_on_link(executor_id, generation)
     }
 
-    /// A machine claimed the entry: it leaves the dispatcher, and room held
-    /// for it elsewhere is released.
     pub fn dispatcher_claimed(
         &self,
         entry_id: &str,
@@ -633,14 +595,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         );
     }
 
-    /// A machine announced its room. The caller holds the connection lock.
-    ///
-    /// Each room closure that holds a waiting entry there is journaled
-    /// against it ([`crate::queue::ExecutionQueue::journal_room_closures`]).
-    /// When `admit` last turned work away there, the frame takes the place of
-    /// the post that would have walked the machine again
-    /// (`machine_facts_posted`), so a frame repeating its figures,
-    /// which matches nothing of itself, walks it.
+    // WHY: lock order: the caller holds the connection lock.
     pub fn dispatcher_room(
         &self,
         connections: &HashMap<String, ExecutorConnectionState>,
@@ -690,9 +645,8 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             .core
             .room(executor_id)
             .is_none_or(|(_, held, _)| held.slots != room.slots);
-        // Learned tree figures and the charged reservation are priced at a
-        // slot width. Do not offer a figure from the previous width while
-        // its off-lock refresh is in flight.
+        // WHY: figures are priced at a slot width; never offer one from the
+        // previous width while its off-lock refresh is in flight.
         let repricing: Vec<_> = if slots_moved {
             placing
                 .pending
@@ -735,14 +689,11 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             })
             .collect();
         drop(placing);
-        // After the room is accepted, so a probe woken by this reads it.
         room_changed();
         self.queue.journal_room_closures(&holds, unix_time_ms());
         needs_refigure
     }
 
-    /// A machine's link was made. It has no room until it announces; what
-    /// each waiting entry needs there is worked out now.
     pub fn dispatcher_attached(
         &self,
         executor_id: &str,
@@ -777,8 +728,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         }
     }
 
-    /// A machine's link ended: entries holding room there look elsewhere,
-    /// and its offers, back in the queue, wait again.
     pub fn dispatcher_detached(
         &self,
         executor_id: &str,
@@ -802,7 +751,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 effects
             }),
         );
-        // A Mac that could nest leaving may let a floored one take a lane.
         let nesting = placing
             .pending
             .values()

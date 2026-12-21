@@ -6,15 +6,6 @@ use cairn_common::executor_protocol::{
 use cairn_common::pipe_health::PipeFloorWork;
 use cairn_common::wire_vocabulary::CellAdmissionKind;
 
-/// What a fresh home will run, priced only to choose its machine: a machine
-/// whose capacity after its standing residents cannot fit this is never
-/// chosen or held for the home, while the home's own reservation stays at no
-/// unit so a resting cell is never charged one. Runner-side and never on the
-/// wire.
-///
-/// Built from what is known before the home exists: a batch's command class
-/// and its caller's stated admission. A learned per-machine estimate is not
-/// used, because resolving one needs a placement plan the acquisition lacks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostedWork {
     pub reservation: cairn_common::executor_protocol::ResourceReservation,
@@ -22,7 +13,6 @@ pub struct HostedWork {
 }
 
 impl HostedWork {
-    /// One unit of unclassified work: what any home hosts at the least.
     pub fn floor() -> Self {
         Self {
             reservation: cairn_common::executor_protocol::ResourceReservation {
@@ -35,8 +25,6 @@ impl HostedWork {
         }
     }
 
-    /// A batch's hosted work: its class (already raised by any stated
-    /// class), and its caller's stated memory floor and exclusive hold.
     pub fn of_batch(
         command_class: cairn_common::executor_protocol::CellCommandClass,
         stated: Option<&cairn_common::executor_protocol::StatedAdmission>,
@@ -56,9 +44,6 @@ impl HostedWork {
         hosted
     }
 
-    /// What a spill-eligible acquisition priced by `prices` hosts: at least
-    /// one unit, whatever the caller said. `None` for an acquisition that is
-    /// not spill-eligible, which goes where its pin or colocation says.
     pub fn of_acquisition(hosted_work: Option<&Self>, placement: &CellRequest) -> Option<Self> {
         if placement.placement_mobility != PlacementMobility::SpillEligible {
             return None;
@@ -69,13 +54,9 @@ impl HostedWork {
     }
 }
 
-/// Resolved facts needed to assemble a candidate without I/O or a clock.
-/// Eligibility and profile lookup precede this boundary; restart forecasting
-/// may subsequently demote the assembled preference.
 pub struct CandidateInputs<'a> {
     pub reservation: &'a ResourceReservation,
     pub command_class: CellCommandClass,
-    /// The kind the machine will judge the offer as, already judged against its peer.
     pub admission_kind: CellAdmissionKind,
     pub interactive: bool,
     pub work: PipeFloorWork,
@@ -91,12 +72,9 @@ pub struct CandidateInputs<'a> {
     pub publication: bool,
     pub work_class: PlacementWorkClass,
     pub machine_role: MachineRole,
-    /// What a fresh home acquired by the entry hosts ([`HostedWork`]).
     pub hosted: Option<&'a HostedWork>,
 }
 
-/// The common admission need and initial preference policy for a resolved
-/// request-machine pair, shared by live placement and deterministic replay.
 pub fn assemble_candidate(input: CandidateInputs<'_>) -> Candidate {
     Candidate {
         need: Need::of(
@@ -118,8 +96,6 @@ pub fn assemble_candidate(input: CandidateInputs<'_>) -> Candidate {
         key: input.key,
         away: input.away,
         idle_fallback: input.idle_fallback,
-        // Judged as the hosted work's own command, never as interactive: an
-        // interactive need that compiles nothing fits before capacity is read.
         hosted: input.hosted.map(|hosted| {
             Need::of(
                 &hosted.reservation,

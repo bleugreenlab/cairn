@@ -1,21 +1,6 @@
-//! Operator-declared machine repairs.
-//!
-//! Most repairs a machine needs are visible in its own attach-time probes: fix a
-//! toolchain, restart the executor, and the measured facts it advertises change
-//! — which is what re-arms every check its old state had suppressed. Some
-//! repairs no probe can see: a corrupt sccache directory cleared, a helper
-//! binary replaced, a permission fixed. This is where an operator says so.
-//!
-//! The epoch is a counter rather than an instant because what matters is only
-//! that it MOVES: it is one component of a machine's repair identity, and a
-//! changed identity is what hands every check suppressed on that machine a fresh
-//! budget.
-
 use cairn_core_base::storage::{LocalDb, RowExt};
 use std::collections::HashMap;
 
-/// Every machine's current repair epoch, by executor id. A machine with no row
-/// has never been declared repaired and reads as `0`.
 pub async fn repair_epochs(db: &LocalDb) -> HashMap<String, i64> {
     db.query_all(
         "SELECT executor_id, repair_epoch FROM executor_repairs",
@@ -28,7 +13,6 @@ pub async fn repair_epochs(db: &LocalDb) -> HashMap<String, i64> {
     .collect()
 }
 
-/// One machine's repair epoch and when it was last declared repaired.
 pub async fn last_repair(db: &LocalDb, executor_id: &str) -> Option<(i64, i64)> {
     db.query_all(
         "SELECT repair_epoch, repaired_at FROM executor_repairs WHERE executor_id = ?1",
@@ -41,16 +25,11 @@ pub async fn last_repair(db: &LocalDb, executor_id: &str) -> Option<(i64, i64)> 
     .next()
 }
 
-/// Declare a machine repaired, returning its new epoch.
-///
-/// Deliberately unfenced: it takes no expected generation, for the same reason
-/// draining does not. Requiring a live connection made that control unusable at
-/// exactly the moment it mattered (CAIRN-4360), and the same holds here — an
-/// operator who has just fixed a machine may well be about to restart its
-/// executor, and must be able to say so either way.
-/// The out-of-memory kills a repaired machine is no longer held to.
 pub use super::resource_profiles::forget_kills_on;
 
+// WHY: deliberately unfenced, like draining: an operator who has just fixed a
+// machine may be about to restart its executor and must be able to say so
+// without a live connection.
 pub async fn mark_repaired(db: &LocalDb, executor_id: &str) -> Result<i64, String> {
     let now = chrono::Utc::now().timestamp();
     db.execute(

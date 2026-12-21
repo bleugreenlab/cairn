@@ -1,14 +1,3 @@
-//! Which in-flight pure-verdict execution a new request may share.
-//!
-//! Coalescing hands one execution's outcome to every request asking the same
-//! question. Content identity ([`CheckResultIdentity`]) settles that the
-//! question is the same; it says nothing about where the answer may come from.
-//! A request that demands a platform or a machine counts only an answer
-//! produced under that demand, so it may join an execution only when every
-//! placement that execution's leader can take is one the request would itself
-//! accept. Otherwise it leads its own execution beside the first, which is why
-//! an execution is addressed by its leader as well as its content.
-
 use crate::seat;
 use cairn_common::wire_vocabulary::CellPriority;
 use std::{
@@ -27,7 +16,6 @@ use cairn_common::executor_protocol::{
 use super::RequestIdentity;
 use cairn_domain::CheckResultIdentity;
 
-/// One in-flight execution: the content it answers and the request leading it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CoalescingKey {
     pub result: CheckResultIdentity,
@@ -40,19 +28,12 @@ impl CoalescingKey {
     }
 }
 
-/// The placement clauses a request was submitted with, as coalescing reads
-/// them. Every clause is one placement treats as hard, so an execution placed
-/// under a weaker set may land somewhere the request would have refused.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementDemand {
-    /// Lowercased platform families whose answer counts. Empty counts any.
     verdict_platforms: BTreeSet<String>,
     selector: Option<ExecutorSelector>,
     pinned_executor_id: Option<String>,
     avoided_executor_ids: BTreeSet<String>,
-    /// A merge-queue lane's cell key. A merge-queue lane keeps an execution
-    /// of its own: it carries its own cell pin and admission, and no other
-    /// consumer's withdrawal may take it down (tenet 1547).
     merge_queue_lane: Option<String>,
 }
 
@@ -83,15 +64,6 @@ impl PlacementDemand {
         }
     }
 
-    /// Whether every placement an execution submitted under `self` may take is
-    /// one `wanted` also accepts.
-    ///
-    /// Judged from the leader's demand, never from where it happened to land:
-    /// a subscriber may join before its leader is placed, and a leader that
-    /// asked for anywhere is not bound to the platform a stricter subscriber
-    /// needs. So a request with no demand joins anything, `os=linux` joins a
-    /// leader that also demanded linux, and `os=macos` never joins a leader
-    /// that may run on linux.
     pub fn meets(&self, wanted: &PlacementDemand) -> bool {
         let platforms = wanted.verdict_platforms.is_empty()
             || (!self.verdict_platforms.is_empty()
@@ -111,10 +83,6 @@ impl PlacementDemand {
     }
 }
 
-/// Whether a machine `held` admits is necessarily one `wanted` admits.
-///
-/// Conservative where the answer needs the fleet: a leader that named a machine
-/// does not meet a demand stated as an `os`, even when that machine runs it.
 fn selector_meets(held: &ExecutorSelector, wanted: &ExecutorSelector) -> bool {
     let name = wanted.name.as_deref().is_none_or(|wanted| {
         held.name
@@ -178,7 +146,6 @@ mod tests {
             !demand(&["macos", "linux"], None).meets(&macos),
             "a leader trusting two platforms may land on the one macos does not count"
         );
-        // A configured trust set is met by a leader narrowed inside it.
         assert!(linux.meets(&demand(&["macos", "linux"], None)));
     }
 
@@ -230,36 +197,21 @@ pub struct CoalescedSubscriber<D> {
     pub waiter: oneshot::Sender<D>,
     pub priority: CellPriority,
     pub requesting_job_id: Option<String>,
-    /// This request's own seat ([`seat::CheckSeat::seat`]). The execution
-    /// waits in the seat of all its subscribers together ([`seat::Seat::of_all`]).
     pub seat: seat::Seat,
 }
 
-/// One shared execution. Its leader is the request its key names.
 pub struct InFlightExecution<D, P> {
-    /// What the leader was submitted to satisfy, which bounds who may join.
     pub demand: PlacementDemand,
     pub subscribers: HashMap<RequestIdentity, CoalescedSubscriber<D>>,
     pub publication: P,
 }
 
-/// Every coalesced execution in flight, and which one each subscriber waits on.
-///
-/// Keyed by content AND leader: one content identity may have several
-/// executions in flight at once when their placement demands are incompatible,
-/// such as one lane demanded on linux and another on macos.
 pub struct InFlightRegistry<D, P> {
     pub by_key: HashMap<CoalescingKey, InFlightExecution<D, P>>,
     pub subscriber_keys: HashMap<RequestIdentity, CoalescingKey>,
 }
 
 impl<D, P: PublicationForRequest> InFlightRegistry<D, P> {
-    /// Admit `identity` as a subscriber to `result`: onto an execution whose
-    /// leader's demand meets `demand`, or onto a new one `leader` leads.
-    /// Returns the execution's key and whether it was opened by this call.
-    ///
-    /// An execution with the same demand is preferred over a merely stricter
-    /// one, so that the join is deterministic when several qualify.
     pub fn admit(
         &mut self,
         result: CheckResultIdentity,
@@ -291,8 +243,6 @@ impl<D, P: PublicationForRequest> InFlightRegistry<D, P> {
         (key, false)
     }
 
-    /// The seat of the execution `leader` leads: that of every request it
-    /// answers together ([`seat::Seat::of_all`]). `None` when it leads none.
     pub fn leader_seat(&self, leader: &RequestIdentity) -> Option<seat::Seat> {
         let (_, execution) = self.by_key.iter().find(|(key, _)| &key.leader == leader)?;
         seat::Seat::of_all(
@@ -303,7 +253,6 @@ impl<D, P: PublicationForRequest> InFlightRegistry<D, P> {
         )
     }
 
-    /// Open the execution `key` names, indexing each of `subscribers` to it.
     pub fn open(
         &mut self,
         key: CoalescingKey,
@@ -413,9 +362,6 @@ pub trait PublicationForRequest {
 pub struct PublicationCoordination<G> {
     state: Arc<PublicationState>,
     consumer: Option<Arc<G>>,
-    /// The result came back from a durable write request, whose own driver
-    /// delivers that request's consumer of the lane. Whoever records it again
-    /// (the write wave) is not a consumer of the lane and delivers nothing.
     delivered_by_request: bool,
 }
 
@@ -425,9 +371,6 @@ struct PublicationState {
     request_identity: std::sync::OnceLock<RequestIdentity>,
     claimed: AtomicBool,
     published: AtomicBool,
-    /// What the publisher recorded, so every coalesced sibling can name the same
-    /// observation. Written before `published` is set and read after it is
-    /// observed, so the release/acquire pair also publishes this value.
     observation: std::sync::Mutex<Option<cairn_domain::RecordedCheckObservation>>,
     notify: Notify,
 }
@@ -439,9 +382,6 @@ pub struct PublicationGuard<G> {
 
 pub enum PublicationRole<G> {
     Publisher(PublicationGuard<G>),
-    /// A sibling already recorded this verdict, and named the observation it
-    /// wrote. `None` means it recorded nothing — the write failed, and the
-    /// verdict stands without a durable row behind it.
     Published(Option<cairn_domain::RecordedCheckObservation>),
 }
 
@@ -530,8 +470,6 @@ impl<G> PublicationCoordination<G> {
 }
 
 impl<G> PublicationGuard<G> {
-    /// Declare this verdict recorded, naming the observation written for it so a
-    /// coalesced sibling reports the same row rather than none.
     pub fn published(mut self, observation: Option<cairn_domain::RecordedCheckObservation>) {
         *self.coordination.state.observation.lock().unwrap() = observation;
         self.coordination

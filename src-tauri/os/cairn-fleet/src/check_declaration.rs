@@ -1,6 +1,3 @@
-/// Which of a check's two learned resource profiles a run is placed by
-/// (`narrowMemoryClass` in docs/checks.md). Heavy is the check's own profile
-/// and every run's default; narrow is proven per run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MemoryClass {
@@ -18,14 +15,8 @@ impl MemoryClass {
     }
 }
 
-/// The line prefix the executor writes a check's result file under.
 pub const RESULT_ARTIFACT_JSON_MARKER: &str = "CAIRN_CHECK_RESULT_JSON=";
 
-/// The structured result a runner script handed back through the executor, as
-/// the last `CAIRN_CHECK_RESULT_JSON=` line of the output, when it decodes to a
-/// schema this coordinator understands. The executor appends that line itself,
-/// after the child exits, so the last one is the executor's and an earlier one
-/// is something the command printed.
 pub fn structured_artifact(output: &str) -> Option<serde_json::Value> {
     let json = output
         .lines()
@@ -35,12 +26,6 @@ pub fn structured_artifact(output: &str) -> Option<serde_json::Value> {
     (value.get("schemaVersion")?.as_u64()? == 1).then_some(value)
 }
 
-/// Whether the runner declared that this run selected nothing to check.
-///
-/// True only for a structured result whose `selection` is `"empty"`, whichever
-/// runner wrote it. A missing or malformed result is not a declaration, so it
-/// answers false: absence of evidence about the selection is not evidence that
-/// nothing ran.
 pub fn declared_empty_selection(output: &str) -> bool {
     structured_artifact(output)
         .and_then(|value| {
@@ -52,9 +37,6 @@ pub fn declared_empty_selection(output: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The memory class the runner declared it compiled (`memoryClass` in its
-/// result file), which decides the profile a configured check's run teaches.
-/// `None` when the result is missing, malformed, or makes no declaration.
 pub fn declared_memory_class(output: &str) -> Option<MemoryClass> {
     match structured_artifact(output)?.get("memoryClass")?.as_str()? {
         "narrow" => Some(MemoryClass::Narrow),
@@ -70,15 +52,6 @@ use cairn_common::{
 use cairn_config::project_settings::CheckCommand;
 use sha2::{Digest, Sha256};
 
-/// How much of a suite a check request asks to run.
-///
-/// The default is the change's own selection: a request on a branch revision
-/// plans what that branch's review lane would run, against the merge-base of
-/// the judged commit with its integration target, and runs only that. A
-/// revision its target already contains has no change to select from, so it
-/// runs the whole suite, as does a request that names `Full`. The planner's
-/// own widening (a check whose inputs the change misses, a placeholder it
-/// cannot narrow) still lands on the whole suite, by the plan's decision.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RequestedSelection {
@@ -88,8 +61,6 @@ pub enum RequestedSelection {
 }
 
 impl RequestedSelection {
-    /// The stored form: `None` for the default, so a row filed before the
-    /// column existed reads as the default it was filed under.
     pub fn stored(self) -> Option<&'static str> {
         match self {
             Self::Related => None,
@@ -144,9 +115,6 @@ pub fn configured_check_resource_key(name: &str, check: &CheckCommand) -> String
     }
     format!("{:x}", hasher.finalize())
 }
-/// The placement class a check batch of this priority is. One answer, read by
-/// the request this module builds and by every caller that asks placement's
-/// eligibility question before a request exists.
 pub fn check_placement_work_class(
     priority: CellPriority,
 ) -> cairn_common::executor_protocol::PlacementWorkClass {
@@ -158,7 +126,6 @@ pub fn check_placement_work_class(
     }
 }
 
-/// The admission class of combined work, independent of request construction.
 pub fn heaviest_command_class(
     classes: impl IntoIterator<Item = CellCommandClass>,
 ) -> CellCommandClass {
@@ -179,7 +146,6 @@ pub fn heaviest_command_class(
         .unwrap_or_default()
 }
 
-/// What an ad-hoc Rust compile's crate graph proves about its memory class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileClosure {
     Narrow,
@@ -196,7 +162,6 @@ impl CompileClosure {
     }
 }
 
-/// The command line a batch item runs, as placement classifies and keys it.
 pub fn item_command(item: &cairn_common::executor_protocol::ProcessBatchItem) -> String {
     std::iter::once(item.program.as_str())
         .chain(item.args.iter().map(String::as_str))

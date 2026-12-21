@@ -1,48 +1,24 @@
-//! How each real completion of a command ended on each machine: completed,
-//! stalled, timed out or killed.
-//!
-//! Duration profiles learn only from work that succeeded (a lane that died 30
-//! minutes in is not a sample of how long the lane takes), so this is the one
-//! record of a machine whose lanes keep dying the same way. Placement does not
-//! read it: the runner assigns work to the first machine with room, and ranks
-//! nothing.
-
 use cairn_common::executor_protocol::{CommandResourceIdentity, CommandStop};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use std::sync::Arc;
 
-/// How long a row is kept at all. Longer than the horizon only so a reader of
-/// the table can see what aged out.
 const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
-/// How one real completion ended, as far as the machine's reliability goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandOutcome {
-    /// The command ended itself with an exit code, red or green. A red is a
-    /// verdict about the code, not about the machine.
     Completed,
-    /// The executor's silence stop ended it.
     Stalled,
-    /// It ran past its budget.
     TimedOut,
-    /// A signal ended it: a kernel OOM kill, an external SIGKILL. Not a
-    /// verdict about the code, and not evidence the machine works either.
     Killed { signal: Option<i32> },
 }
 
-/// The signal the kernel's out-of-memory killer sends, on every unix.
 const SIGKILL: i32 = 9;
 
 impl CommandOutcome {
-    /// Classify a completion, or `None` when it says nothing about the machine:
-    /// a cancelled command was withdrawn, and a lane that selected nothing did
-    /// no work.
-    ///
-    /// A signal death arrives two ways. The executor reports no exit code when
-    /// the command's own process died by signal. A `bun run`/cargo wrapper
-    /// whose child was killed exits 128 + the signal instead, and 137 (SIGKILL)
-    /// and 143 (SIGTERM) are the two a reaper sends.
+    // WHY: a `bun run` or cargo wrapper whose child was killed exits 128 plus
+    // the signal instead of reporting the signal, and 137 (SIGKILL) and 143
+    // (SIGTERM) are the two a reaper sends.
     pub fn classify(
         exit_code: Option<i32>,
         timed_out: bool,
@@ -50,13 +26,8 @@ impl CommandOutcome {
         selected_nothing: bool,
     ) -> Option<Self> {
         match stop {
-            // Withdrawn, or ended because its executor was stopping: neither
-            // says anything about the machine.
             Some(CommandStop::Cancelled | CommandStop::ExecutorStopping { .. }) => return None,
             Some(CommandStop::Silent { .. }) => return Some(Self::Stalled),
-            // The kernel SIGKILLed part of the tree for want of memory on this
-            // machine: the same signal death a wrapper reports as 137, so the
-            // same signature, whatever the leader then exited with.
             Some(CommandStop::OomKilled { .. }) => {
                 return Some(Self::Killed {
                     signal: Some(SIGKILL),
@@ -86,7 +57,6 @@ impl CommandOutcome {
         }
     }
 
-    /// The name two failures must share to count as the same failure.
     fn signature(&self) -> Option<String> {
         match self {
             Self::Completed => None,
@@ -100,8 +70,6 @@ impl CommandOutcome {
     }
 }
 
-/// Record one completion of `identity` on `executor_id`, pruning rows past
-/// retention in the same write.
 pub async fn record(
     db: Arc<LocalDb>,
     identity: &CommandResourceIdentity,

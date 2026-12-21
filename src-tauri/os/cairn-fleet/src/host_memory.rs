@@ -1,8 +1,3 @@
-//! Sampled host residual history. Boot-time slots align independently started
-//! daemons; receipt time anchors freshness, never alignment.
-//!
-//! A complete census is still not an atomic ownership observation. In
-//! particular, ownership can change between two reads with identical endpoints.
 use cairn_common::executor_protocol::{
     SharedMemoryObservation, SharedMemoryTransient, SHARED_MEMORY_CGROUP_BASIS,
     SHARED_MEMORY_REPLAY_DEPTH,
@@ -13,8 +8,8 @@ pub const PERIOD_MS: u64 = 5_000;
 pub const SKEW_MS: u64 = 1_000;
 pub const STALE_MS: u64 = 2 * PERIOD_MS;
 const WINDOW_MS: u64 = 60 * 60 * 1_000;
-/// Room for a member that runs a whole replay ahead of a sibling whose
-/// carrier is about to deliver the same slots from its own replay.
+// WHY: one member can run a whole replay ahead of a sibling whose carrier is
+// about to deliver the same slots from its own replay.
 const RING_LIMIT: usize = 2 * SHARED_MEMORY_REPLAY_DEPTH;
 
 fn slot_of(received: &Received) -> u64 {
@@ -38,7 +33,6 @@ pub fn elapsed_ms() -> u64 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observation {
-    /// Validated host hash, boot identity, and host-level memory source.
     pub domain: String,
     pub incarnation: String,
     pub account_uid: u32,
@@ -47,7 +41,6 @@ pub struct Observation {
     pub end_ms: u64,
     pub total_bytes: u64,
     pub used_bytes: u64,
-    /// Includes the daemon, once.
     pub attributed_bytes: u64,
     pub complete: bool,
     pub cgroup: Option<cairn_common::executor_protocol::SharedMemoryCgroup>,
@@ -70,7 +63,6 @@ struct Member {
 #[derive(Default, Debug)]
 struct Group {
     members: BTreeMap<String, Member>,
-    /// (boot-relative slot, residual). Bounded to one hour.
     history: VecDeque<(u64, u64)>,
     first_slot: Option<u64>,
     joined_slot: Option<u64>,
@@ -93,7 +85,6 @@ pub struct Projection {
     pub fallback_reason: Option<String>,
     pub total_bytes: Option<u64>,
     pub current_residual_bytes: Option<u64>,
-    /// The largest residual since coverage last began, warm or not.
     pub observed_peak_bytes: Option<u64>,
     pub owned_bytes: Option<u64>,
     pub current_service_deduction_bytes: u64,
@@ -148,10 +139,6 @@ impl Group {
         }
     }
 
-    /// `gap` names why an incomplete census is one. `frame_end_ms` is the
-    /// newest end the posting frame carried: a member's clock anchor is taken
-    /// from it, not from the oldest replayed census, which would understate
-    /// the member's boot clock at receipt by the whole replay.
     fn observe(
         &mut self,
         id: &str,
@@ -198,9 +185,6 @@ impl Group {
         }
         if !observation.complete && !host_only {
             self.invalidate(gap.unwrap_or("a member census is incomplete or incompatible"));
-            // Remembered, so the replay re-posting it is a no-op rather than a
-            // second reset; the member reads as not fresh until a complete
-            // census follows it.
             self.members.get_mut(id).unwrap().last = Some(Received {
                 observation,
                 at_ms: now,
@@ -228,8 +212,6 @@ impl Group {
                 .is_some_and(|t| t != observation.total_bytes)
         {
             self.invalidate("configured members disagree on host, boot, memory source, or total");
-            // Preserve the original epoch so conflicting members cannot alternate
-            // between supplying two independently valid histories.
             return;
         }
         if self.members.iter().any(|(other, member)| {
@@ -279,9 +261,6 @@ impl Group {
         self.join(now);
     }
 
-    /// Consume, oldest first, every slot all members' rings now hold. A
-    /// replay can complete several slots at once, and each is consumed
-    /// exactly once, in order.
     fn join(&mut self, now: u64) {
         while let Some(slot) = self.next_common_slot() {
             if !self.consume(slot, now) {
@@ -305,7 +284,6 @@ impl Group {
             })
     }
 
-    /// Answers whether history may go on consuming later slots.
     fn consume(&mut self, slot: u64, now: u64) -> bool {
         let selected: Vec<_> = self
             .members
@@ -491,8 +469,6 @@ impl History {
         }
     }
 
-    /// One census, straight in: what [`Self::observe_census`] does for each
-    /// it carries.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn observe(&mut self, member: &str, observation: Observation, now: u64) {
         let end = observation.end_ms;
@@ -505,10 +481,6 @@ impl History {
         }
     }
 
-    /// Ingest the census a member posted: its replayed predecessors, then the
-    /// newest, oldest first. Every path that carries a member's health posts
-    /// it again, so a census already ingested, complete or not, is a no-op by
-    /// sequence. `account_uid` is the posted census's, already verified.
     pub fn observe_census(
         &mut self,
         member: &str,
@@ -818,7 +790,6 @@ mod tests {
             .contains("incomplete"));
     }
 
-    /// A census as the collector publishes it, for `slot`'s boundary.
     fn test_cgroup(uid: u32) -> cairn_common::executor_protocol::SharedMemoryCgroup {
         cairn_common::executor_protocol::SharedMemoryCgroup {
             device: 1,
@@ -1042,7 +1013,6 @@ mod tests {
                     next.gap = Some("permission denied".into());
                 }
                 log.publish(next);
-                // Every carrier of the member's health posts the frame again.
                 for _ in 0..2 {
                     h.observe_census(id, uid, &log.latest().unwrap(), at + 20);
                 }
@@ -1055,19 +1025,9 @@ mod tests {
             coverage[10].fallback_reason.as_deref(),
             Some("permission denied")
         );
-        // Slots 12 and 13 replay the gap; it must not wipe what followed it.
         assert_eq!(coverage[13].coverage_ms, 2 * PERIOD_MS);
     }
 
-    /// The whole delivery path, deterministically, for an hour and a quarter:
-    /// each member's collector publishes on its own boot-clock slot with
-    /// jittered wake-up and census time, and its carrier is the machine
-    /// sampler's tokio interval under `MissedTickBehavior::Delay`, whose phase
-    /// is independent of the collector's and moves whenever a tick is polled
-    /// more than 5 ms late. Every frame crosses the wire as JSON, is merged as
-    /// the runner merges it, and is ingested as `observe_shared_memory`
-    /// ingests it, twice, as the runner's several carriers of one member's
-    /// health do. The runner's clock runs at its own rate.
     mod delivery {
         use super::*;
         use cairn_common::executor_protocol::{
@@ -1079,7 +1039,6 @@ mod tests {
         const BASE: u64 = 10 * GIB;
         const PEAK: u64 = 12 * GIB;
         const PEAK_SLOT: u64 = 40 * 60 * 1_000 / PERIOD_MS;
-        /// tokio's own lateness tolerance before a missed tick is rescheduled.
         const TOKIO_LATE_MS: u64 = 5;
 
         struct Rng(u64);
@@ -1099,16 +1058,12 @@ mod tests {
         struct Profile {
             name: &'static str,
             seed: u64,
-            /// Each carrier's first tick on the host clock.
             phases: [u64; 2],
             collector_wake_ms: (u64, u64),
             census_ms: (u64, u64),
-            /// Per-mille chance a tick is polled late, and by how much.
             late_per_mille: u64,
             late_ms: (u64, u64),
             runner_ppm: i64,
-            /// Whether the reviewed carrier, the newest census alone at each
-            /// sampler tick, breaks the hour.
             reviewed_breaks: bool,
         }
 
@@ -1125,8 +1080,6 @@ mod tests {
             report: ExecutorSubstrateReport,
         }
 
-        /// Read the published census onto the link, in order behind the
-        /// frames already on it.
         fn send(e: &mut Executor, now: u64, replay: bool, rng: &mut Rng) {
             let mut shared_memory = e.log.latest();
             if !replay {
@@ -1152,8 +1105,6 @@ mod tests {
             }
         }
 
-        /// The host's sibling work alternates between the two accounts every
-        /// ten minutes; the residual outside both is 10 GiB, once 12.
         fn host(slot: u64) -> ([u64; 2], u64) {
             let own = if (slot / 120).is_multiple_of(2) {
                 [60 * GIB, GIB]
@@ -1184,9 +1135,6 @@ mod tests {
             standing: Option<u64>,
         }
 
-        /// `shipped` is this carrier: each census forwarded as it is
-        /// published, with its replay, besides every tick. Otherwise the
-        /// reviewed one: the newest census alone, at each tick.
         fn deliver(profile: &Profile, shipped: bool) -> Outcome {
             let mut rng = Rng(profile.seed);
             let mut h = history();
@@ -1212,7 +1160,6 @@ mod tests {
             };
             let mut outcome = Outcome::default();
             let mut coverage = 0;
-            // Until both collectors have published, history has nothing to lose.
             let mut joined = false;
             let mut check = |h: &mut History, host: u64, outcome: &mut Outcome| {
                 let p = h.projection("general", runner(host)).unwrap();
@@ -1234,8 +1181,6 @@ mod tests {
             };
             let mut tick = 1_000;
             loop {
-                // The earliest pending event: 0 publish, 1 carrier tick or
-                // read, 2 arrival, 3 forward.
                 let mut next = (tick, usize::MAX, 0);
                 for (i, e) in executors.iter().enumerate() {
                     for (at, kind) in [
@@ -1257,7 +1202,6 @@ mod tests {
                     return outcome;
                 }
                 if i == usize::MAX {
-                    // The runner's own projection tick ages history.
                     h.projections(runner(now));
                     check(&mut h, now, &mut outcome);
                     tick += 1_000;
@@ -1273,8 +1217,6 @@ mod tests {
                         e.log.publish(observation);
                         e.next_slot += 1;
                         if shipped {
-                            // The sampler task forwards it once it is back
-                            // at its select, under the same scheduling.
                             let free = e.read_at.unwrap_or(now).max(now);
                             e.forward_at = Some(free + lateness(profile, &mut rng));
                         }

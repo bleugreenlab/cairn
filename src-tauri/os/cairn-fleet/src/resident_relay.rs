@@ -1,43 +1,3 @@
-//! The runner's half of the resident-process relay: one context per terminal,
-//! REPL, workflow runtime, or service process placed on a machine other than
-//! the runner's.
-//!
-//! A resident process on a remote cannot reach the runner's loopback callback,
-//! so its executor serves a local URL for that one process and forwards what
-//! arrives there over the authenticated link, with the process's identity and
-//! the credential it presented. The executor proves which process called; the
-//! context here decides what that process may do. The two halves meet on the
-//! relay id, a random routing name minted for one start of one process.
-//!
-//! A context lives as long as its process. It is registered before the start is
-//! sent, bound to the executor link the start went out on, and learns the
-//! process generation from the start's answer, because the executor assigns
-//! generations. It is revoked when the process exits or is stopped, when its
-//! residency is released, and when another process starts at its key. A link
-//! that closes only *detaches* it: the executor re-announces its live relays as
-//! the first frame of the next link ([`ResidentRelays::reattach`]), and a
-//! context it does not announce is revoked then. Contexts are not persisted, so
-//! a runner restart ends every one; a relayed call after that is refused as
-//! unknown and its process has to be restarted (cairn/5562 follow-up A).
-//!
-//! Two kinds of authority, because the two kinds of resident authenticate
-//! differently:
-//!
-//! - A terminal or REPL presents a per-process capability the runner minted and
-//!   keeps only the SHA-256 of. A job's (a node's, task's or thread's) speaks
-//!   for that job: the
-//!   call is marked as that job's process and the dispatcher resolves the run
-//!   it acts as on every call, so it outlives the turn that created it. A
-//!   project's speaks for no run.
-//! - A project service presents run bearers that change with every call. Each
-//!   is bound to the relay audience of the executor the
-//!   service runs on, and the run it verifies to must belong to this
-//!   incarnation of this service.
-//!
-//! Either way the request is then held to its run by
-//! [`cairn_core_base::callback_binding::bind_request_to_run`], the same rule the HTTP
-//! callback applies to a bearer.
-
 use crate::callback_sink::{CallbackSink, ServiceIncarnation, VerifiedServiceRun};
 use std::collections::HashMap;
 
@@ -53,47 +13,30 @@ use cairn_common::wire_vocabulary::ResidentRelayId;
 
 use cairn_common::protocol::CallbackRequest;
 
-/// What a relayed resident process is allowed to present, and for whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ResidentRelayAuthority {
-    /// A terminal or REPL: the digest of the capability in its environment,
-    /// and the run it speaks for. `None` for a process no run created, whose
-    /// calls may name neither a run nor a thread.
     RunCapability {
         run_id: Option<String>,
         capability_digest: [u8; 32],
     },
-    /// A node's or task's terminal or REPL: the digest of the capability in
-    /// its environment, and the job it speaks for. Its calls are marked
-    /// [`cairn_common::protocol::DispatchOrigin::RelayedJobProcess`] and carry
-    /// no run from here; `dispatch::resolve_job_process_request` resolves one.
     JobCapability {
         job_id: String,
         capability_digest: [u8; 32],
     },
-    /// One incarnation of a project service.
     ServiceBearers(ServiceIncarnation),
 }
 
 struct ResidentRelayContext {
     executor_id: String,
-    /// The connection generation of the link the process's start went out on,
-    /// or of the link that re-announced it. `None` between links.
     binding: Option<u64>,
     holder: ResidencyHolder,
     process_key: String,
-    /// Learned from the start's answer, or from the first call when that
-    /// answer has not been processed yet.
     process_generation: Option<u64>,
-    /// An exit observed before the generation was learned.
     exited_generation: Option<u64>,
     authority: ResidentRelayAuthority,
-    /// Unregisters the capability from output scrubbing when the context
-    /// ends. Held, never read.
     _capability: Option<cairn_common::security::registry::SecretGuard<'static>>,
 }
 
-/// One relayed call, as its executor described it.
 pub struct ResidentRelayCall<'a> {
     pub relay_id: &'a ResidentRelayId,
     pub holder: &'a ResidencyHolder,
@@ -102,7 +45,6 @@ pub struct ResidentRelayCall<'a> {
     pub authorization: &'a RelayAuthorization,
 }
 
-/// Every live resident relay this runner holds.
 #[derive(Default)]
 pub struct ResidentRelays {
     contexts: HashMap<ResidentRelayId, ResidentRelayContext>,
@@ -145,22 +87,12 @@ fn register_capability(
     }
 }
 
-/// A capability minted for a terminal or REPL, and the relay grant that
-/// carries its calls.
 pub struct MintedResidentRelay {
     pub grant: ResidentRelayGrant,
-    /// The per-process capability, sent in the start's `CAIRN_MCP_SECRET` (the
-    /// executor strips it there on unix and attaches it on the lineage socket);
-    /// `None` for a service, which presents its run bearers instead.
     pub capability: Option<String>,
 }
 
 impl ResidentRelays {
-    /// Open a context for a process about to start on `executor_id` at
-    /// `process_key`, ending any context an earlier start left there.
-    ///
-    /// `run_id` is the run a terminal or REPL speaks for; `service` names the
-    /// incarnation a service's bearers must belong to. Exactly one applies.
     pub fn register(
         &mut self,
         executor_id: &str,
@@ -220,7 +152,6 @@ impl ResidentRelays {
         }
     }
 
-    /// Bind a context to the link its start is being sent on.
     pub fn bind(
         &mut self,
         relay_id: &ResidentRelayId,
@@ -242,7 +173,6 @@ impl ResidentRelays {
         Ok(())
     }
 
-    /// Record the generation the executor assigned the process's start.
     pub fn learn_generation(&mut self, relay_id: &ResidentRelayId, generation: u64) {
         let exited = match self.contexts.get_mut(relay_id) {
             Some(context) => {
@@ -260,19 +190,16 @@ impl ResidentRelays {
         self.contexts.remove(relay_id);
     }
 
-    /// End the context of whatever runs, or ran, at `process_key`.
     pub fn revoke_process(&mut self, holder: &ResidencyHolder, process_key: &str) {
         self.contexts.retain(|_, context| {
             !(context.holder == *holder && context.process_key == process_key)
         });
     }
 
-    /// End every context in a released residency.
     pub fn revoke_holder(&mut self, holder: &ResidencyHolder) {
         self.contexts.retain(|_, context| context.holder != *holder);
     }
 
-    /// A process exited: end its context.
     pub fn process_exited(
         &mut self,
         executor_id: &str,
@@ -289,8 +216,6 @@ impl ResidentRelays {
             }
             match context.process_generation {
                 Some(known) => known != generation,
-                // The start's answer has not been read yet. Kept, with the
-                // exit remembered, so learning that generation ends it.
                 None => {
                     context.exited_generation = Some(generation);
                     true
@@ -299,8 +224,6 @@ impl ResidentRelays {
         });
     }
 
-    /// The link these contexts were bound to closed. They wait for the
-    /// executor's next link to re-announce them.
     pub fn detach(&mut self, executor_id: &str, generation: u64) {
         for context in self.contexts.values_mut() {
             if context.executor_id == executor_id && context.binding == Some(generation) {
@@ -309,14 +232,6 @@ impl ResidentRelays {
         }
     }
 
-    /// An executor opened link `generation` naming the relays it still serves.
-    ///
-    /// An announced relay this runner holds for that executor, at the same
-    /// process, is bound to the new link. A held relay that was waiting for a
-    /// link and was not announced is gone from the executor and is revoked.
-    /// One already bound to this link was started on it after the executor
-    /// composed the announcement, and is kept. An announced relay this runner
-    /// does not hold is ignored: its calls are refused as unknown.
     pub fn reattach(&mut self, executor_id: &str, generation: u64, relays: &[RelayIdentity]) {
         let mut announced = std::collections::HashSet::new();
         for relay in relays {
@@ -352,15 +267,8 @@ impl ResidentRelays {
         });
     }
 
-    /// Decide one relayed call. On success `request.run_id` names the run the
-    /// call is dispatched as, except for a job's process, whose call is marked
-    /// as that job's and whose run the dispatcher resolves.
-    ///
-    /// Every origin set here is set from the context, never from the request:
-    /// a request's own `origin` never deserializes, and this overwrites it.
-    ///
-    /// `verify_service` verifies a service's bearer against an audience and
-    /// says which incarnation its run belongs to.
+    // WHY: a request's own `origin` never deserializes; every origin is set
+    // here from the context.
     pub fn authorize(
         &mut self,
         executor_id: &str,
@@ -430,7 +338,6 @@ impl ResidentRelays {
                         "this credential is not the one this process was started with".into(),
                     );
                 }
-                // Only a pool credential resolves a thread.
                 request.thread_id = None;
                 request.origin = Some(cairn_common::protocol::DispatchOrigin::RelayedJobProcess(
                     cairn_common::protocol::RelayedJobProcess {
@@ -492,9 +399,6 @@ impl ResidentRelays {
         }
     }
 
-    /// Whether the process behind this relay is, as far as this runner can tell,
-    /// still running. A context waiting for its executor's next link, or holding
-    /// an exit it has not matched to a generation yet, counts as ended.
     pub fn is_live(&self, relay_id: &ResidentRelayId) -> bool {
         self.contexts
             .get(relay_id)
@@ -511,7 +415,6 @@ impl ResidentRelays {
         self.contexts.len()
     }
 
-    /// The relay this runner holds for the process at `process_key`, if any.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn relay_of_process(
         &self,
@@ -525,23 +428,12 @@ impl ResidentRelays {
     }
 }
 
-/// Who a new relay context will authorize.
 pub enum RegisteredAuthority {
-    /// A process that speaks for one fixed run (a workflow runtime), or for
-    /// none (a project terminal).
-    Run {
-        run_id: Option<String>,
-    },
-    /// A node's or task's terminal or REPL, which speaks for its job.
-    Job {
-        job_id: String,
-    },
+    Run { run_id: Option<String> },
+    Job { job_id: String },
     Service(ServiceIncarnation),
 }
 
-/// Authorize one relayed resident call against the fleet's contexts and the host's
-/// service bearers. On success `request.run_id` is the run the call
-/// is dispatched as.
 pub fn authorize_resident_relay(
     relays: &mut ResidentRelays,
     sink: &dyn CallbackSink,
@@ -587,7 +479,6 @@ mod tests {
         Err("no services here".into())
     }
 
-    /// A terminal's relay, started and answered at generation 4 on link 7.
     fn started_terminal(relays: &mut ResidentRelays) -> (ResidentRelayId, String) {
         let minted = relays.register(
             "machine-b",
@@ -879,10 +770,6 @@ mod tests {
         assert_eq!(relays.len(), 0);
     }
 
-    /// A node's terminal speaks for its job. Its relay marks the call as that
-    /// job's process from the context alone, sets no run (the dispatcher
-    /// resolves one), keeps the run it claims for the dispatcher to check, and
-    /// drops any thread the caller named.
     #[test]
     fn a_job_terminal_is_marked_as_its_jobs_process_from_its_context() {
         let holder = ResidencyHolder::Job {
@@ -1074,8 +961,6 @@ mod tests {
             match token {
                 "standing" => verified("run-standing", incarnation(2), true),
                 "delegated" => verified("run-call", incarnation(2), false),
-                // A call retried on this incarnation after an earlier one
-                // failed keeps the delegation minted for the earlier one.
                 "retried" => verified("run-retried", incarnation(1), false),
                 "previous" => verified("run-old", incarnation(1), true),
                 "other" => verified(

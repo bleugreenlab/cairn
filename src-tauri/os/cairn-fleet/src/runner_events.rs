@@ -1,34 +1,3 @@
-//! The runner's own lifecycle facts, as rows.
-//!
-//! A log line is evidence that something was emitted; a row is what the runner
-//! concluded. This module is the one sink for the second kind of fact about the
-//! runner itself: its runtime stalling, executor generations attaching and
-//! ending, colocated link resets, listener restages. Each is recorded once, at
-//! the point the runner decided it, beside the log line that already says so.
-//!
-//! Three properties hold, and each is load-bearing:
-//!
-//! - **Recording never waits.** [`RunnerEvents::record`] is a `try_send` into a
-//!   bounded channel. It is called from async supervisor code, from the
-//!   watchdog's plain observer thread, and from `Fleet` paths holding a
-//!   `std::sync::Mutex`, so it must never await, never block, and never hold a
-//!   lock across I/O. When the channel is full the event is counted, not
-//!   queued, and the count becomes a row.
-//! - **The writer does not share the runner's runtime.** It is an OS thread with
-//!   its own current-thread runtime, so the row for a runtime stall lands while
-//!   the stall is still in progress. A writer spawned onto the stalled runtime
-//!   would write the stall's row only once the stall had ended, which is too
-//!   late to be the evidence it exists to be.
-//! - **The table says what cleared it.** Retention prunes by age and by count;
-//!   every prune and every dropped batch writes a `journal_gap` row naming how
-//!   many rows and why, so a reader can always ask the table about its own
-//!   holes.
-//!
-//! Generations restart at 1 with every runner process, so each process opens
-//! with a `runner_started` row. That row is what keeps
-//! [`LANES_LOST_TO_GENERATION_END_SQL`] from matching a lane to a
-//! same-numbered generation of an earlier process.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{
@@ -46,30 +15,20 @@ use cairn_common::deliberate_exits::{DeliberateExit, DeliberateExitKind};
 
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// Rows older than this are pruned.
 pub const RETENTION_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
-/// At most this many rows are kept. During the 10-19 stall storm the runner
-/// logged a stall every few seconds, roughly 30,000 rows a day, so this binds
-/// at about a week in a storm and the age bound binds otherwise.
+// WHY: a stall storm logged about 30,000 rows a day, so this binds at about a
+// week in a storm and the age bound binds otherwise.
 pub const RETENTION_ROWS: u64 = 200_000;
 
 const CHANNEL_CAPACITY: usize = 4_096;
-/// Events recorded before a journal is attached, which in production is the
-/// moment between the fleet being built and the orchestrator attaching it, and
-/// in tests is every event a `Fleet::default()` records.
 const PRE_ATTACH_CAPACITY: usize = 256;
-/// A batch is whatever is already queued, up to this many. The writer never
-/// waits to fill one: rows held back to batch are rows an abrupt exit loses,
-/// and under load batches form on their own while a write is in flight.
 const BATCH_MAX: usize = 256;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
-/// A stall's cause names every worker thread and what it was doing; bounded so
-/// one pathological line cannot make a row the size of a log file.
 const CAUSE_MAX_BYTES: usize = 4_096;
 
-/// The vocabulary of `runner_events.kind`. The table carries no CHECK on it;
-/// this enum is the one place the strings are defined.
+// WHY: `runner_events.kind` has no CHECK constraint; this enum is the one
+// definition of its strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunnerEventKind {
     RunnerStarted,
@@ -78,18 +37,10 @@ pub enum RunnerEventKind {
     RuntimeRecovered,
     DatabaseWriteStalled,
     DatabaseWriteRecovered,
-    /// The runner restarted itself because its write path stayed wedged. The
-    /// dying process cannot write it, so its successor imports it from the
-    /// deliberate-exit ledger, stamped with the detection time.
     DatabaseWriteSelfRestart,
-    /// The write path was wedged and the runner would not restart itself:
-    /// inside the window after the last self-restart, an unreadable ledger,
-    /// or no proof that a service manager would start it again.
     DatabaseWriteSelfRestartDeclined,
     ExecutorAttached,
     ExecutorDrainChanged,
-    /// A whole-machine lease was acquired, turned active, was rehydrated or
-    /// ended; the detail names the lease, holder, acting principal and grant.
     ExecutorLeaseChanged,
     ExecutorReachProbed,
     ExecutorAttachRefused,
@@ -97,65 +48,26 @@ pub enum RunnerEventKind {
     ExecutorDetached,
     ExecutorLinkReset,
     ExecutorSubstrateFailed,
-    /// A step of the rolling self-update of a build-skewed remote; the detail
-    /// names the phase and the build.
     ExecutorSelfUpdate,
     ListenerRestaged,
     ListenerAckMismatch,
     TransportOutage,
     JournalGap,
     MemoryEvidenceUnreadable,
-    /// One retention evictor pass: its line as the cause, and its end, rows,
-    /// duration and per-rule rows, bytes and write times as the detail, with
-    /// why each failed fold failed and the fold streak after the pass.
     RetentionPass,
-    /// One checkpoint-cadence pass that attempted a fold: its line as the
-    /// cause, and the same fold keys a `retention_pass` row carries.
     CheckpointPass,
-    /// Folds the log needed kept failing, or the log stayed too big with none
-    /// succeeding (`FoldHealthSnapshot::failing`). Recorded, never acted on.
     DatabaseFoldsFailing,
-    /// The first fold to succeed after `database_folds_failing`.
     DatabaseFoldsRecovered,
-    /// An operator's press on a request card was answered `changed`: the
-    /// detail names the request, its kind and the fields that moved.
     OperatorRequestAcceptChanged,
-    /// An operator's press on a request card was refused; the cause is the
-    /// refusal shown.
     OperatorRequestAcceptRefused,
-    /// The installed runner made a new preview seed (`previews::refresh`):
-    /// rows, bytes, copy time against its budget, and the load at the copy's
-    /// start and end.
     PreviewSeedRefreshed,
-    /// A preview seed refresh failed for a reason other than a gate; the
-    /// detail names the cause (`budget` or `window`), the report, and how much
-    /// of the previous seed's bytes the copy had made.
     PreviewSeedFailed,
-    /// An issue's terminal resolution finished settling: when the fact that
-    /// asked for it happened, when its row recorded, when the settlement
-    /// ended, how much live work it found, and each phase's duration.
     IssueResolutionSettled,
-    /// An executor completed an ordinary byte-floor episode: how many bound
-    /// residents it exposed and how many it stopped without write evidence.
     ResidentFloorEpisode,
-    /// A rebuild or desktop update settled: `via` (`rebuild` or `update`),
-    /// the versions, the outcome, and the migrations it applied that the
-    /// operator was not shown first.
     AppVersionChanged,
-    /// A run request was answered with a `cairn://` read and nothing was
-    /// filed; the detail names the requester and the read.
     FencedCommandServedByRead,
-    /// A run request the filer's own `run` would already run was carried out
-    /// through it and nothing was filed; the detail names the requester, the
-    /// posture, the executor, whether the call waited, and whether the run
-    /// detached.
     FencedCommandRanDirectly,
-    /// A turn-end tail took at least `SLOW_TAIL_MS` from its turn's settle to
-    /// its end: its total, queue wait, each step's duration and its outcome.
     TurnEndTailSlow,
-    /// One Claude transcript retention pass: its line as the cause, and the
-    /// bytes the stores hold after it (`held_bytes`), what it kept by why and
-    /// what it removed by close reason as the detail.
     ClaudeTranscriptRetention,
 }
 
@@ -245,21 +157,16 @@ impl RunnerEventKind {
     }
 }
 
-/// One fact, captured where it was decided.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunnerEvent {
     pub kind: RunnerEventKind,
-    /// When the fact happened, stamped at the site rather than at write time:
-    /// a stall's row may be written seconds later and must still say when.
     pub occurred_at_ms: u64,
     pub executor_id: Option<String>,
     pub generation: Option<u64>,
-    /// The diagnostic sentence the matching log line carries.
     pub cause: Option<String>,
     pub detail: Value,
 }
 
-/// Capacity known from Hello, not a measurement of currently free room.
 pub fn capacity_snapshot(
     capabilities: &cairn_common::executor_protocol::ExecutorCapabilities,
     role: cairn_common::executor_protocol::MachineRole,
@@ -273,7 +180,6 @@ pub fn capacity_snapshot(
         "role": role,
         "logicalCores": capabilities.logical_cores,
         "concurrencyLimit": concurrency,
-        // Hello carries a planning budget but no physical memory measurement.
         "totalMemoryBytes": Value::Null,
         "memoryBudgetBytes": capabilities.memory_budget_bytes,
         "compileSlots": cairn_common::executor_protocol::CompileSlots::of(concurrency).slots,
@@ -437,18 +343,12 @@ fn bounded_cause(cause: &str) -> String {
     format!("{}…", &cause[..end])
 }
 
-/// What the sink and its writer share. The writer holds only this, never the
-/// sender, so dropping every [`RunnerEvents`] closes the channel and the
-/// writer exits, releasing the database.
 #[derive(Default)]
 struct Shared {
     reach: Mutex<HashMap<String, ReachHistory>>,
     forgotten_reach: Mutex<HashSet<String>>,
     reach_revision: AtomicU64,
-    /// Events refused because the channel was full (or, before attach, pushed
-    /// out of the ring), not yet accounted for by a `journal_gap` row.
     dropped: AtomicU64,
-    /// Events whose write failed, not yet accounted for by a `journal_gap` row.
     write_failed: AtomicU64,
     last_error: Mutex<Option<String>>,
 }
@@ -461,7 +361,6 @@ impl Shared {
 
 enum Message {
     Event(RunnerEvent),
-    /// Answered once every message sent before it has been written.
     Flush(SyncSender<()>),
 }
 
@@ -474,19 +373,12 @@ struct Inner {
     unreadable_queries: Mutex<HashSet<String>>,
     mode: Mutex<Mode>,
     shared: Arc<Shared>,
-    /// When this sink, and so this runner incarnation, came into being. The
-    /// `runner_started` row is stamped with it rather than with the attach
-    /// time, so no event of this incarnation can predate its own start.
     created_at_ms: u64,
     restart_history: std::sync::OnceLock<(Arc<LocalDb>, u64)>,
     restart_bound: tokio::sync::OnceCell<u64>,
-    /// The deliberate-exit ledger entries imported at attach. `None` reads
-    /// the ledger this process loaded at boot; a test stages its own.
     deliberate_exits: Mutex<Option<Vec<DeliberateExit>>>,
 }
 
-/// The one sink for runner lifecycle facts. Cheap to clone; every clone feeds
-/// the same journal.
 #[derive(Clone)]
 pub struct RunnerEvents {
     inner: Arc<Inner>,
@@ -508,11 +400,9 @@ impl Default for RunnerEvents {
     }
 }
 
-/// The writer's health, for the page footer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JournalState {
     pub attached: bool,
-    /// Events dropped and not yet recorded as a gap row.
     pub dropped: u64,
     pub last_error: Option<String>,
 }
@@ -533,8 +423,6 @@ impl Default for Retention {
 }
 
 impl RunnerEvents {
-    /// Read the boot's fixed history once, off the placement lock. Include our
-    /// start even when the journal writer has not stored it yet.
     pub async fn placement_restart_bound(&self) -> u64 {
         let Some((db, attached_at)) = self.inner.restart_history.get() else {
             return RESTART_BOUND_CEILING_MS;
@@ -550,8 +438,6 @@ impl RunnerEvents {
         }).await
     }
 
-    /// A broken query is a boot-scoped fault, not one event per placement,
-    /// identity, suite, or machine. Restarting permits one fresh announcement.
     pub fn memory_evidence_unreadable(
         &self,
         failure: &cairn_common::executor_protocol::MemoryEvidenceFailure,
@@ -581,9 +467,6 @@ impl RunnerEvents {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Queue only newly reported complete episodes on this link. Reconnection
-    /// and a runner restart replay retained ones, so readers deduplicate by
-    /// executor and episode id; the link generation does not identify one.
     pub fn record_resident_floor_episodes(
         &self,
         executor_id: &str,
@@ -621,7 +504,6 @@ impl RunnerEvents {
         }
     }
 
-    /// Record one fact. Never blocks, never awaits.
     pub fn record(&self, event: RunnerEvent) {
         if let Some((executor_id, report)) = reach_report(&event) {
             let mut cache = self
@@ -690,7 +572,6 @@ impl RunnerEvents {
             .cloned()
     }
 
-    /// The bootstrap result is history even when enrollment cannot proceed.
     pub fn record_reach_probe(&self, executor_id: &str, verdicts: &[ReachVerdict]) {
         let report = ReachReport {
             candidates: verdicts
@@ -710,8 +591,6 @@ impl RunnerEvents {
         );
     }
 
-    /// The events recorded so far on a sink with no journal, oldest first.
-    /// Empty once a journal is attached, whose rows are the record from then.
     pub fn recent(&self) -> Vec<RunnerEvent> {
         match &*self.mode() {
             Mode::Unattached(ring) => ring.iter().cloned().collect(),
@@ -719,9 +598,6 @@ impl RunnerEvents {
         }
     }
 
-    /// Wait, for at most `timeout`, until everything recorded so far is
-    /// written. Blocks the caller: only for a process about to end, which has
-    /// nothing left to lose by waiting and its last row to lose by not.
     pub fn flush(&self, timeout: Duration) -> bool {
         let sender = match &*self.mode() {
             Mode::Unattached(_) => return true,
@@ -762,8 +638,6 @@ impl RunnerEvents {
         }
     }
 
-    /// Start the journal: write `runner_started`, then everything recorded
-    /// before now, then every later event as it arrives.
     pub fn attach_journal(&self, db: Arc<LocalDb>, runner_incarnation: &str) -> Result<(), String> {
         let _ = self
             .inner
@@ -811,8 +685,6 @@ impl RunnerEvents {
         )
     }
 
-    /// Stage the ledger entries the next attach imports, in place of the
-    /// ledger this process loaded at boot.
     #[cfg(test)]
     fn stage_deliberate_exits(&self, entries: Vec<DeliberateExit>) {
         *self
@@ -822,7 +694,6 @@ impl RunnerEvents {
             .unwrap_or_else(|p| p.into_inner()) = Some(entries);
     }
 
-    /// Switch to the channel, handing back what the ring held.
     fn install(&self, sender: SyncSender<Message>) -> Result<Vec<RunnerEvent>, String> {
         let mut mode = self.mode();
         match &mut *mode {
@@ -912,9 +783,6 @@ impl Writer {
         let started_at = initial
             .first()
             .map_or_else(crate::unix_time_ms, |event| event.occurred_at_ms);
-        // A self-restarting runner could not write its own row: every slot was
-        // parked. Its ledger entry is that row, imported once by whichever
-        // successor first finds it missing.
         let mut imported = match self.runtime.block_on(deliberate_exit_imports(
             &self.db,
             &self.deliberate_exits,
@@ -926,8 +794,8 @@ impl Writer {
                 Vec::new()
             }
         };
-        // Read before queued transitions or retention can hide the previous
-        // incarnation's last edge. Keep all startup I/O off the runner runtime.
+        // WHY: read before queued transitions or retention can hide the previous
+        // incarnation's last edge, and on this runtime, never the runner's.
         match self.runtime.block_on(database_write_restart_recovery(
             &self.db,
             &self.runner_incarnation,
@@ -971,8 +839,6 @@ impl Writer {
                     Message::Event(event) => events.push(event),
                     Message::Flush(ack) => acks.push(ack),
                 }
-                // A flush is waited on: answer it with this batch. Everything
-                // sent before it is already here.
                 if !acks.is_empty() || events.len() >= BATCH_MAX {
                     break;
                 }
@@ -993,8 +859,6 @@ impl Writer {
         }
     }
 
-    /// Write one batch as one transaction, with a gap row for anything dropped
-    /// or lost since the last write, then answer the batch's flushes.
     fn write(&mut self, mut events: Vec<RunnerEvent>, acks: Vec<SyncSender<()>>) {
         let recorded = events.len() as u64;
         let dropped = self.shared.dropped.swap(0, Ordering::Relaxed);
@@ -1021,9 +885,6 @@ impl Writer {
                         .unwrap_or_else(|p| p.into_inner()) = None;
                 }
                 Err(error) => {
-                    // Recorded, not thrown: the fleet keeps working, and what
-                    // is lost is explanation, not correctness. The losses are
-                    // counted so the next write that succeeds says so.
                     self.shared.dropped.fetch_add(dropped, Ordering::Relaxed);
                     self.shared
                         .write_failed
@@ -1130,11 +991,6 @@ impl Writer {
     }
 }
 
-/// The last persisted edge defines whether a stall is still open. Ordering by
-/// id breaks same-millisecond ties in the same way as journal readers.
-///
-/// A stall ended by a self-restart says so: the earliest ledger self-restart
-/// at or after the stall is the one that ended it.
 async fn database_write_restart_recovery(
     db: &LocalDb,
     runner_incarnation: &str,
@@ -1196,9 +1052,6 @@ async fn database_write_restart_recovery(
     ))
 }
 
-/// The `database_write_self_restart` rows the ledger holds and the journal
-/// does not yet, matched on `restart_id`, so a ledger read on every boot
-/// imports each restart exactly once.
 async fn deliberate_exit_imports(
     db: &LocalDb,
     deliberate_exits: &[DeliberateExit],
@@ -1258,8 +1111,8 @@ async fn insert_events(
     runner_incarnation: &str,
     events: &[RunnerEvent],
 ) -> DbResult<()> {
-    // Ids are minted once, outside the transaction closure, so a retried
-    // transaction writes the same rows rather than new ones.
+    // WHY: ids are minted outside the transaction closure so a retried
+    // transaction writes the same rows.
     let rows: Vec<EventRow> = events
         .iter()
         .map(|event| EventRow {
@@ -1297,9 +1150,6 @@ async fn insert_events(
                         row.generation,
                         row.cause.as_deref(),
                         row.detail_json.as_str(),
-                        // Inside the write closure: a queued row has acquired
-                        // its pooled slot, rather than merely been detected.
-                        // A lower bound only: INSERT and COMMIT have not finished.
                         crate::unix_time_ms() as i64,
                     ),
                 )
@@ -1311,7 +1161,6 @@ async fn insert_events(
     .await
 }
 
-/// Prune by age, then by count, and record each prune that removed anything.
 async fn sweep_and_record(
     db: &LocalDb,
     runner_incarnation: &str,
@@ -1320,9 +1169,8 @@ async fn sweep_and_record(
 ) -> DbResult<()> {
     let mut gaps = Vec::new();
     let age_horizon = now_ms.saturating_sub(retention.max_age_ms) as i64;
-    // A one-shot measure reads a complete fourteen-day adoption cohort
-    // after that window closes. Its two small event kinds survive journal
-    // storms and have margin for a delayed observation.
+    // WHY: a one-shot measure reads a complete fourteen-day adoption cohort
+    // after that window closes, so these two kinds outlive the age bound.
     let adoption_horizon = now_ms.saturating_sub(30 * 24 * 60 * 60 * 1_000) as i64;
     let aged = db
         .execute(
@@ -1335,7 +1183,6 @@ async fn sweep_and_record(
     if aged > 0 {
         gaps.push(journal_gap("pruned_age", aged, Some(age_horizon as u64)));
     }
-    // The newest row beyond the cap; it and everything older go.
     let boundary = db
         .query_opt(
             "SELECT occurred_at_ms, id FROM runner_events
@@ -1364,30 +1211,9 @@ async fn sweep_and_record(
     insert_events(db, runner_incarnation, &gaps).await
 }
 
-/// For each generation end at or after `?1` (unix ms), how many check
-/// observations on that executor generation ended as infrastructure failures
-/// because of it.
-///
-/// A generation ends once, but can leave two rows: a colocated reset is an
-/// `executor_link_reset` stamped when the supervisor decided it, followed by
-/// the `executor_detached` its route records once the socket notices. Each
-/// lane is credited to the first end row of its generation in that runner
-/// incarnation, so a death window adds up once, and to the row that precedes
-/// the lanes it killed rather than one that may land after them.
-///
-/// An observation counts when it was written at or after that end, started at
-/// or before it, and started in the same runner incarnation as the end: no
-/// `runner_started` row lies between its start and the end. That clause is
-/// what keeps a generation number reused by a later runner process from
-/// matching. A lane whose machine vanished has no executor-side start (the
-/// executor never reported one), so its start is `ran_at - duration_ms`, the
-/// coordinator's own span for the lane. An observation with no generation is
-/// never attributed. Both `ran_at` and the event times are unix milliseconds.
-///
-/// Attribution semantics are documented in `0274_runner_events.sql`.
-/// The earlier-end probe pins the executor index because the planner otherwise
-/// chooses a kind-only seek over every machine's generation ends. Its explicit
-/// upper time bound is implied by the tie-break clause, but enables a range seek.
+// WHY: the earlier-end probe pins the executor index because the planner
+// otherwise seeks every machine's generation ends by kind; its redundant upper
+// time bound enables a range seek.
 pub const LANES_LOST_TO_GENERATION_END_SQL: &str = "\
 SELECT e.id, COUNT(o.id) AS lanes_lost
 FROM check_result_observations o
@@ -1418,7 +1244,6 @@ WHERE o.failure_kind = 'infrastructure'
              OR (f.occurred_at_ms = e.occurred_at_ms AND f.id < e.id)))
 GROUP BY e.id";
 
-/// One stored row, as the page reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredRunnerEvent {
     pub id: String,
@@ -1430,7 +1255,6 @@ pub struct StoredRunnerEvent {
     pub detail: Value,
 }
 
-/// Machines refused on one protocol mismatch within the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolRefusals {
     pub expected: i64,
@@ -1438,17 +1262,12 @@ pub struct ProtocolRefusals {
     pub machines: u64,
 }
 
-/// What the executors page shows of the journal: one window of rows and the
-/// facts that say what the table no longer holds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunnerEventsWindow {
     pub since_ms: u64,
-    /// Newest first, at most [`RECENT_EVENTS_SHOWN`].
     pub recent: Vec<StoredRunnerEvent>,
-    /// Every row in the window, counted by kind, most frequent first.
     pub counts: Vec<(String, u64)>,
     pub protocol_refusals: Vec<ProtocolRefusals>,
-    /// By event id: check lanes that ended on the generation that event ended.
     pub lanes_lost: HashMap<String, u64>,
     pub oldest_retained_ms: Option<u64>,
     pub last_gap: Option<StoredRunnerEvent>,
@@ -1547,17 +1366,9 @@ pub async fn load_window(db: &LocalDb, since_ms: u64) -> DbResult<RunnerEventsWi
     })
 }
 
-/// The longest a main-cadence lane may be expected to run before placement
-/// treats the runner's next restart as likely to end it on the colocated
-/// executor, whatever the restart history says.
 pub const RESTART_BOUND_CEILING_MS: u64 = 60 * 60 * 1_000;
-/// How far back the restart interval is measured.
 pub const RESTART_INTERVAL_WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
-/// The restart bound placement weighs a long main-cadence lane against: the
-/// shorter of [`RESTART_BOUND_CEILING_MS`] and the median interval between
-/// successive runner starts. Fewer than two starts have no interval, and the
-/// ceiling stands.
 pub fn restart_bound_ms(starts_ms: &[u64]) -> u64 {
     let mut starts = starts_ms.to_vec();
     starts.sort_unstable();
@@ -1576,9 +1387,6 @@ pub fn restart_bound_ms(starts_ms: &[u64]) -> u64 {
     median.min(RESTART_BOUND_CEILING_MS)
 }
 
-/// [`restart_bound_ms`] over every `runner_started` row in the last
-/// [`RESTART_INTERVAL_WINDOW_MS`], with this incarnation's own start, which
-/// its writer may not have stored yet.
 pub async fn load_restart_bound(db: &LocalDb, now_ms: u64, started_at_ms: u64) -> DbResult<u64> {
     let since = now_ms.saturating_sub(RESTART_INTERVAL_WINDOW_MS) as i64;
     let mut starts = db
@@ -1610,7 +1418,6 @@ mod tests {
         Arc::new(runtime.block_on(cairn_core_base::storage::migrated_test_db(name)))
     }
 
-    /// `(kind, executor_id, generation, detail)` in the order rows were stored.
     fn stored(
         runtime: &tokio::runtime::Runtime,
         db: &LocalDb,
@@ -1658,9 +1465,7 @@ mod tests {
         first.attach_journal(db.clone(), "boot-1").unwrap();
         first.record(reach_event(10, "wss://wired/executor", true, true));
         first.record(reach_event(20, "wss://tailnet/executor", false, true));
-        // An open TCP socket without authenticated TLS is not an answering route.
         first.record(reach_event(30, "wss://impostor/executor", false, false));
-        // A peer with no optional report must not erase the last report.
         first.record(
             RunnerEvent::new(RunnerEventKind::ExecutorAttached)
                 .at(40)
@@ -1680,7 +1485,6 @@ mod tests {
         drop(first);
 
         let restarted = RunnerEvents::default();
-        // A pre-journal attach races hydration: union both, keep the newer report.
         restarted.record(reach_event(50, "wss://new/executor", true, true));
         restarted.attach_journal(db.clone(), "boot-2").unwrap();
         assert!(restarted.flush(Duration::from_secs(10)));
@@ -1703,7 +1507,6 @@ mod tests {
         let runtime = runtime();
         let db = test_db(&runtime, "runner_reach_checkpoint.db");
         let events = RunnerEvents::default();
-        // Deliberately keep the one-slot queue full with no event consumer.
         let (sender, _receiver) = sync_channel(1);
         events.install(sender).unwrap();
         events.record(reach_event(10, "wss://wired/executor", true, true));
@@ -1755,7 +1558,6 @@ mod tests {
             vec![("machine".into(), expected)]
         );
 
-        // A new sink hydrates from durable rows, not the overflowed event queue.
         let restarted = RunnerEvents::default();
         restarted.attach_journal(db.clone(), "boot-next").unwrap();
         assert!(restarted.flush(Duration::from_secs(10)));
@@ -1893,7 +1695,6 @@ mod tests {
             .unwrap();
         assert_eq!(kept, [9_300, 9_400, 9_500]);
 
-        // A sweep with nothing to remove leaves no trace of itself.
         let before = stored(&runtime, &db).len();
         let roomy = Retention {
             max_age_ms: u64::MAX,
@@ -1977,9 +1778,6 @@ mod tests {
                 (),
             ))
             .unwrap();
-        // A previous runner process, whose fedora also reached generation 5.
-        // Its lane started then and was written late, after this process's
-        // detach: only the incarnation boundary keeps it out.
         seed_observation(
             &runtime,
             &db,
@@ -1989,8 +1787,6 @@ mod tests {
             20_700,
             19_200,
         );
-        // This process: one lane lost when generation 5 ended. Its machine
-        // never reported a start, as a lost lane's never does.
         seed_observation(
             &runtime,
             &db,
@@ -2023,8 +1819,6 @@ mod tests {
         assert_eq!(window.oldest_retained_ms, Some(1_000));
         assert_eq!(window.last_gap, None);
 
-        // Without the boundary, the earlier process's lane would be blamed
-        // on this one's generation 5.
         runtime
             .block_on(db.execute(
                 "DELETE FROM runner_events WHERE kind = 'runner_started' AND occurred_at_ms = 10000",
@@ -2045,9 +1839,6 @@ mod tests {
             .unwrap();
     }
 
-    /// The colocated shape: the reset is decided, the lanes it abandoned are
-    /// written while the child is retired, and only then does the route notice
-    /// the dead socket. The lanes belong to the reset, once.
     #[test]
     fn a_colocated_reset_is_credited_once_with_the_lanes_written_after_it() {
         let runtime = runtime();
@@ -2126,9 +1917,6 @@ mod tests {
         );
     }
 
-    /// The SQL registered as `execution.unattributed-resident-floor-stop-rate`.
-    /// Kept here so a change to the journaled shape fails this test instead
-    /// of silently turning the metric into `n = 0`.
     const UNATTRIBUTED_RESIDENT_FLOOR_STOP_RATE_SQL: &str = r#"WITH reported AS (
   SELECT executor_id,
          json_extract(detail_json, '$.episodeId') AS episode_id,
@@ -2237,8 +2025,6 @@ FROM episodes"#;
         );
 
         events.attach_journal(db.clone(), "runner-1").unwrap();
-        // A new link has no prior report, so it journals every retained
-        // episode again; the rate must count each once per executor.
         events.record_resident_floor_episodes("box", 4, None, Some(&report));
         events.record_resident_floor_episodes("other", 1, None, Some(&other));
         events.record_resident_floor_episodes("box", 5, None, Some(&conflicting));
@@ -2249,9 +2035,6 @@ FROM episodes"#;
             .count();
         assert_eq!(journaled, 10);
 
-        // Counted: box scope:2 (4, 2) and other scope:2 (3, 1). scope:1 ended
-        // two days ago, scope:6 is dated past now, and box scope:3 was
-        // retransmitted with different counts, so neither half is trusted.
         assert_eq!(rate(&runtime, &db), [(3.0 / 7.0, 7)]);
     }
 
@@ -2321,8 +2104,6 @@ FROM episodes"#;
         assert_eq!(rows[2].1.as_deref(), Some("colocated"));
         assert_eq!(rows[2].2, Some(1));
         assert_eq!(rows[2].3["capacity"], capacity);
-        // The incarnation's opening row predates everything it recorded, so
-        // ordering by time keeps those events inside this incarnation.
         let times = runtime
             .block_on(db.query_all(
                 "SELECT occurred_at_ms FROM runner_events ORDER BY rowid",
@@ -2416,9 +2197,6 @@ FROM episodes"#;
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteRecovered));
     }
 
-    /// A fold episode's rows, recorded while the write path may be slow, say
-    /// when their write began as the write-path rows do; a pass row does not
-    /// need to.
     #[test]
     fn fold_episode_rows_say_when_their_write_began() {
         let runtime = runtime();
@@ -2448,10 +2226,6 @@ FROM episodes"#;
         assert!(!stamped("checkpoint_pass"));
     }
 
-    /// A self-restarting runner leaves its row in the ledger because every
-    /// write slot is parked. Its successor imports exactly one row stamped
-    /// with the detection time, ahead of pairing the open stall, which then
-    /// says the restart was the runner's own; later boots import nothing more.
     #[test]
     fn a_ledger_self_restart_is_imported_once_and_closes_the_stall() {
         let runtime = runtime();
@@ -2552,7 +2326,6 @@ FROM episodes"#;
     fn database_write_restart_precedes_preattach_stall_and_retention() {
         let runtime = runtime();
         let db = test_db(&runtime, "database_write_startup_order.db");
-        // Deliberately beyond retention: startup must inspect before sweeping.
         runtime
             .block_on(insert_events(
                 &db,
@@ -2561,7 +2334,6 @@ FROM episodes"#;
             ))
             .unwrap();
         let events = RunnerEvents::default();
-        // Explicit time makes this ordering independent of wall-clock resolution.
         events.record(
             RunnerEvent::new(RunnerEventKind::DatabaseWriteStalled).at(events.inner.created_at_ms),
         );
