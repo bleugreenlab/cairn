@@ -1,42 +1,19 @@
-//! The post-batch commit barrier: enforce the worktree==HEAD invariant.
-
 use cairn_vcs::PublicationIdentity;
 
-/// Outcome of the post-batch commit barrier.
 pub(crate) struct CommitBarrierOutcome {
-    /// Text to append to the run output (may be empty).
     pub message: String,
-    /// Whether the worktree was mutated (committed or restored) so the caller
-    /// should emit a `worktree-changed` event.
     pub worktree_changed: bool,
-    /// Whether a real commit (or amend) landed. True only when the seal
-    /// succeeded — not on a restore, a clean no-op, or a missing commit_msg.
-    /// Part of the barrier's result contract, asserted by the commit-hygiene
-    /// tests, and read by `handle_run` to gate the synchronous when:write check
-    /// runner on an actually-sealed commit.
     pub committed: bool,
 }
 
-/// Why the barrier leaves an ambient checkout as the batch left it: a revert
-/// would take every uncommitted change with it, not just this batch's, and
-/// none of these checkouts is Cairn's to roll back.
 const LEFT_IN_PLACE_NOTE: &str = "the changes were left in place, because Cairn never reverts \
      this checkout: a revert would take every uncommitted change with it, not just this run's. \
      Review them (`git status`) and commit or discard them yourself.";
 
-/// The request field an agent sets to commit deliberate literal conflict
-/// markers from a `run` batch.
 pub(crate) const MARKER_ESCAPE_KEY: &str = "conflict_markers_reason";
 
-/// Every conflict-marker line in the COMPLETE current content of the files this
-/// batch is about to seal.
-///
-/// The paths come from the captured working-copy patch, but the content is read
-/// back off disk rather than out of the patch's added lines. That is the whole
-/// point: the dangerous shape is a marker the batch did not itself author — a
-/// materialized conflict a script edited around, or a generated file that
-/// inherited one — and a patch-scoped scan waves both through. A file the patch
-/// names but that no longer exists (a deletion) simply contributes nothing.
+// WHY: Content is read back off disk, not from the patch's added lines: a marker the batch
+// did not author (a materialized conflict, an inherited generated file) slips past a patch scan.
 fn working_tree_conflict_markers(
     checkout_path: &std::path::Path,
     patch: Option<&str>,
@@ -56,21 +33,15 @@ fn working_tree_conflict_markers(
         .flatten()
         .collect()
 }
-/// The commit a batch landed, as its reply states it.
 pub(super) struct CommittedChanges<'a> {
     pub sha: &'a str,
-    /// Aggregate `(additions, deletions)`, omitted when zero.
     pub stat: Option<(i32, i32)>,
-    /// Whether any item failed, which the line must not dress as success.
     pub item_failed: bool,
-    /// Fragments that follow the stat, each set off by ` — `.
     pub notes: Vec<String>,
 }
 
-/// The one rendering of a landed commit, shared by the ambient seal and the
-/// managed publication outcomes. The stat sits outside the `(<sha>)` parens and
-/// both markers end in `Committed changes (`, so `run_commit_sha` and the
-/// frontend's sha and stat extractors read either form.
+// WHY: `run_commit_sha` and the frontend's sha and stat extractors anchor on
+// `Committed changes (<sha>)`, with the stat outside the parens.
 pub(super) fn committed_changes_line(committed: CommittedChanges<'_>) -> String {
     use cairn_core_base::git::commit_report::{COMMITTED_DESPITE_FAILURE_MARKER, COMMITTED_MARKER};
 
@@ -92,9 +63,6 @@ pub(super) fn committed_changes_line(committed: CommittedChanges<'_>) -> String 
     line
 }
 
-/// Aggregate `(additions, deletions)` across a captured working-copy patch. The
-/// commit barrier appends this to the committed-changes message so the run's
-/// commit row can show lines-changed the way a write's file rows do.
 pub(super) fn aggregate_diff_stat(patch: &str) -> (i32, i32) {
     cairn_core_base::jj::parse_git_patch(patch)
         .iter()
@@ -103,17 +71,6 @@ pub(super) fn aggregate_diff_stat(patch: &str) -> (i32, i32) {
         })
 }
 
-/// Settle an ambient `run` batch's physical checkout: commit it, or report what
-/// the batch left behind.
-///
-/// It touches the checkout only through `vcs` and returns the user-facing
-/// message plus whether a commit landed, so it is testable without an
-/// `Orchestrator`. It never rolls the checkout back; see [`LEFT_IN_PLACE_NOTE`].
-///
-/// - `Some(msg)`: commit the checkout if dirty, even on partial item failure. A
-///   refused or failed commit leaves the checkout exactly as it was.
-/// - `None`: when the whole batch succeeded and left new changes, warn that they
-///   were left in place.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_commit_barrier(
     vcs: &dyn cairn_core_base::git::worktree_vcs::WorktreeVcs,
@@ -129,16 +86,10 @@ pub(crate) fn run_commit_barrier(
 
     match commit_msg {
         Some(commit_msg) => {
-            // Commit even when some items failed: a partial-success batch must
-            // not silently leave the successful items' changes behind.
             if !matches!(vcs.is_dirty(checkout_path), Ok(false)) {
-                // Captured BEFORE the seal empties `@`, so a successful commit
-                // can report its line counts.
+                // WHY: Captured before the seal empties `@`, so the commit can report its line counts.
                 let patch = vcs.capture_patch(checkout_path);
 
-                // The durable boundary for conflict scaffolding, on the carrier
-                // where markers genuinely sit on disk. A refusal leaves the tree
-                // exactly as it is, mid-resolution markers included.
                 let marker_hits = working_tree_conflict_markers(checkout_path, patch.as_deref());
                 if !marker_hits.is_empty() {
                     match marker_escape {
@@ -182,10 +133,6 @@ pub(crate) fn run_commit_barrier(
                 match vcs.seal_all(checkout_path, commit_msg, author) {
                     Ok(commit_result) => {
                         committed = true;
-                        // An amend converted to a child commit (its target is
-                        // shared with a sibling bookmark) is surfaced, so the
-                        // agent's `^` intent visibly landed as a new commit
-                        // rather than a rewrite of shared history.
                         let notes = commit_result
                             .pr_number
                             .map(|pr| format!("updated PR#{pr}"))
@@ -200,14 +147,11 @@ pub(crate) fn run_commit_barrier(
                         }));
                     }
                     Err(e) if e.contains("nothing to commit") => {
-                        // Tree was (or became) clean; already equals HEAD.
                         log::info!("run commit_msg given but nothing to commit: {}", e);
                     }
                     Err(e)
                         if cairn_core_base::git::worktree_vcs::is_cairn_residence_refusal(&e) =>
                     {
-                        // Refused before jj ran: nothing in the checkout or the
-                        // shared store moved.
                         message.push_str(&format!("\u{26a0}\u{fe0f} {e}"));
                     }
                     Err(e) => message.push_str(&format!(
@@ -217,8 +161,6 @@ pub(crate) fn run_commit_barrier(
             }
         }
         None => {
-            // Gated on `all_ok`: a failed batch's own error is the headline, and
-            // the hygiene warning must not mask it.
             if let (true, Some(before)) = (all_ok, before) {
                 match vcs.changed_since(checkout_path, before) {
                     Ok(true) => message.push_str(&format!(
@@ -227,8 +169,6 @@ pub(crate) fn run_commit_barrier(
                     Err(e) if cairn_core_base::git::worktree_vcs::is_cairn_residence_refusal(&e) => {
                         message.push_str(&format!("\u{26a0}\u{fe0f} {e}"));
                     }
-                    // Detection is advisory: an unreadable checkout produces no
-                    // warning rather than a failed run.
                     Ok(false) | Err(_) => {}
                 }
             }
@@ -248,29 +188,19 @@ mod commit_barrier_tests {
     use cairn_core_base::git::worktree_vcs::{FakeVcs, VcsSnapshot};
     use std::path::Path;
 
-    // The barrier touches the VCS only through the `WorktreeVcs` seam, so a
-    // FakeVcs double covers its commit/restore/no-op control flow deterministically
-    // and without a VCS binary. The worktree path is never dereferenced.
     fn wt() -> &'static Path {
         Path::new("/tmp/fake-worktree")
     }
 
-    /// A patch naming `path`, enough for the barrier to learn which files to
-    /// re-read off disk. The barrier scans CONTENT, never this text.
     fn patch_naming(path: &str) -> String {
         format!(
             "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n"
         )
     }
 
-    /// The conflicted file an agent is mid-resolution on.
     const CONFLICTED: &str =
         "fn main() {\n<<<<<<< HEAD\n    ours();\n=======\n    theirs();\n>>>>>>> main\n}\n";
 
-    /// The load-bearing property of CAIRN-3197 as it now stands: markers may sit
-    /// in a working tree, and may never be sealed. The refusal must ALSO leave
-    /// the tree alone — discarding here would destroy the resolution the markers
-    /// belong to, which is strictly worse than refusing the commit.
     #[test]
     fn marker_bearing_files_cannot_be_sealed_and_are_left_on_disk() {
         let dir = tempfile::tempdir().unwrap();
@@ -301,8 +231,6 @@ mod commit_barrier_tests {
         );
     }
 
-    /// A clean tree seals exactly as before. The guard costs a re-read of the
-    /// batch's own changed files and nothing else.
     #[test]
     fn marker_free_content_seals_normally() {
         let dir = tempfile::tempdir().unwrap();
@@ -315,9 +243,6 @@ mod commit_barrier_tests {
         assert!(out.committed);
     }
 
-    /// The escape exists for literal markers in docs and fixtures. It commits,
-    /// and it is never silent: the reason and the affected files ride out on the
-    /// result so a reader of the transcript sees what landed and why.
     #[test]
     fn the_reason_bearing_escape_commits_and_is_audited() {
         let dir = tempfile::tempdir().unwrap();
@@ -340,8 +265,6 @@ mod commit_barrier_tests {
         assert!(out.committed);
     }
 
-    /// A deleted file the patch still names contributes nothing rather than
-    /// erroring: the guard must not turn an unreadable path into a refusal.
     #[test]
     fn a_path_that_no_longer_exists_is_not_a_refusal() {
         let dir = tempfile::tempdir().unwrap();
@@ -355,9 +278,6 @@ mod commit_barrier_tests {
 
     #[test]
     fn commit_msg_commits_dirty_worktree_even_on_partial_failure() {
-        // Some(msg) + dirty: a partial-success batch (all_ok=false) still seals
-        // its dirt rather than stranding the successful items' changes, and
-        // names the commit under a warning rather than a success mark.
         let vcs = FakeVcs::new()
             .dirty(Ok(true))
             .capture(Some(patch_naming("x.rs")));
@@ -381,8 +301,6 @@ mod commit_barrier_tests {
         assert_eq!(out.message, "\u{2713} Committed changes (abc123) +1/-1");
     }
 
-    /// A failed batch that leaves nothing, or whose seal is refused, never
-    /// claims a commit.
     #[test]
     fn a_failed_batch_without_a_seal_claims_no_commit() {
         let clean = FakeVcs::new().dirty(Ok(false));
@@ -406,8 +324,6 @@ mod commit_barrier_tests {
         );
     }
 
-    /// A timed-out item with a usable delta is a failed item like any other:
-    /// the stat and an amend note keep their places after the warning.
     #[test]
     fn the_failure_line_keeps_stat_and_notes() {
         let line = committed_changes_line(CommittedChanges {
@@ -428,10 +344,6 @@ mod commit_barrier_tests {
 
     #[test]
     fn commit_message_carries_aggregate_diff_stat() {
-        // A successful seal annotates the committed-changes line with the sealed
-        // commit's aggregate `+adds/-dels`, kept outside the `(sha)` parens. This
-        // is what the run's commit-msg row parses back out to render lines-changed
-        // like a write's file rows.
         let patch =
             "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n";
         let vcs = FakeVcs::new()
@@ -439,8 +351,6 @@ mod commit_barrier_tests {
             .capture(Some(patch.to_string()));
         let out = run_commit_barrier(&vcs, wt(), Some("edit x"), true, None, None, None);
         assert!(out.committed);
-        // The stat sits after the sha's closing paren so `run_commit_sha` and the
-        // frontend hash parser (both anchored on `(<sha>)`) still work.
         assert!(
             out.message.contains(") +2/-1"),
             "message must carry the aggregate stat after the sha: {}",
@@ -457,8 +367,6 @@ mod commit_barrier_tests {
         assert!(!out.committed, "a clean no-op must not set committed");
     }
 
-    /// A failed seal is reported and the checkout is left exactly as it was,
-    /// whatever the failure; the barrier never claims a restore.
     #[test]
     #[allow(clippy::single_element_loop)]
     fn a_failed_seal_is_reported_and_left_in_place() {
@@ -473,8 +381,6 @@ mod commit_barrier_tests {
         }
     }
 
-    /// No commit_msg and new changes: the run is warned, and nothing is
-    /// reverted.
     #[test]
     fn none_commit_msg_warns_about_new_changes_and_leaves_them() {
         let before = VcsSnapshot("entry".to_string());

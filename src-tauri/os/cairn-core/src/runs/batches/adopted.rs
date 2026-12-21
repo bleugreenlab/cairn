@@ -1,33 +1,3 @@
-//! Results a runner process adopts for `run` batches an earlier one started.
-//!
-//! An executor retains every result it sends until the runner acknowledges it,
-//! and sends all of them again at the start of each new link session. A runner
-//! process that restarted holds no in-memory binding for work its predecessor
-//! granted, so the fleet offers such a result here instead of settling it
-//! ([`cairn_fleet::execution_lifetime::UnboundResult`]). Three rules govern what follows.
-//!
-//! - **Acknowledge only a durable outcome.** A result nothing durable claims
-//!   (no pending `agent_waits` run-batch wait, no running `run_batch_detached`
-//!   row) is acknowledged as soon as that is read. A claimed result is recorded
-//!   as an adopted row and acknowledged only once its driver has recorded the
-//!   settled outcome, because the acknowledgement also ends its machine's pin
-//!   on the batch's delta, and the driver may still need that delta uploaded
-//!   again. When the rows cannot be read, nothing is acknowledged. A result
-//!   never acknowledged is sent again; one acknowledged early is lost.
-//! - **Settle exactly once.** One driver claims each adopted row by a
-//!   compare-and-set on its state and this process's incarnation, publishes the
-//!   batch's commit through the ordinary [`super::settlement::settle_adopted_result`] path,
-//!   records the composed result, and delivers it through the wait's own
-//!   exactly-once resolution or the detached row's. A row a dead process left
-//!   mid-publication is claimed again, and publication finds a landing that
-//!   process made by the key it recorded in the store's operation log.
-//! - **Judge by evidence, never by the restart.** A wait nothing here can hear
-//!   stays parked until its machine says what became of the batch
-//!   ([`judge_unheard`]). Only after [`RELEASE_AFTER`] of this process's own
-//!   uptime with a machine still unaccounted for is the call released, into a
-//!   detached row whose branch hold stands and which the batch's result still
-//!   settles when its machine returns.
-
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,28 +12,18 @@ use cairn_fleet::execution_lifetime::{RequestReport, UnboundResult};
 
 use super::{detached, PersistedSettlement, PlacedOn};
 
-/// How long into this process's own uptime a wait whose machine has not
-/// reported is held parked before its call is released (tenet 973: a judge
-/// cannot measure silence for the time it was not running).
 pub(crate) const RELEASE_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// How long a driver waits for a machine to re-upload a delta.
 const REAUTHORIZE_BOUND: Duration = Duration::from_secs(120);
 
-/// How far before its durable row was written a batch's landing is looked
-/// for. The row is written before the batch settles, so this only absorbs
-/// clock skew between the store's operation log and the database.
+// WHY: The row is written before the batch settles, so this window only absorbs
+// clock skew between the store's operation log and the database.
 const PUBLICATION_LOOKBACK_MS: i64 = 10 * 60 * 1000;
 
-/// This runner process's adoption state.
 pub(crate) struct AdoptionState {
-    /// Distinct per orchestrator, so a row claimed by any other value was
-    /// claimed by a process that has ended.
     incarnation: String,
     booted: Mutex<Instant>,
-    /// Results whose rows could not be read yet, retried each sweep.
     undecided: Mutex<Vec<UnboundResult>>,
-    /// Requests a driver in this process is settling now.
     driving: Mutex<HashSet<String>>,
 }
 
@@ -79,12 +39,10 @@ impl Default for AdoptionState {
 }
 
 impl AdoptionState {
-    /// How long this runner process has been up.
     fn uptime(&self) -> Duration {
         self.booted.lock().unwrap().elapsed()
     }
 
-    /// Pretend this process has been up `by` longer than it has.
     #[cfg(test)]
     pub(crate) fn backdate_for_test(&self, by: Duration) {
         let mut booted = self.booted.lock().unwrap();
@@ -92,8 +50,6 @@ impl AdoptionState {
     }
 }
 
-/// Start taking the fleet's unbound results. Everything that arrived before
-/// this was held, unacknowledged, and is decided now.
 pub(crate) fn start(orch: &Orchestrator) {
     let (sink, mut results) = tokio::sync::mpsc::unbounded_channel::<UnboundResult>();
     orch.fleet.install_unbound_result_sink(sink);
@@ -105,23 +61,16 @@ pub(crate) fn start(orch: &Orchestrator) {
     });
 }
 
-/// What a durable row says about a batch whose result arrived unbound.
 struct Claim {
     job_id: String,
-    /// When the row was written, which bounds the publication lookup.
     created_ms: i64,
     commits: bool,
     settlement: Option<PersistedSettlement>,
 }
 
-/// The unsettled durable row that claims `request_id`, if one does: a pending
-/// run-batch wait, else a running detached row. A wait already `resolving`
-/// holds its answer and is not claimed: that answer is what reaches the call.
-/// Nothing claims a batch already settled lost, even while its wait is still
-/// pending (a cancel writes the loss before it resumes the call): that batch's
-/// branch was released, so its result is reported, never published.
-/// Read through `idx_agent_waits_pending_run_batch`, whose predicate this
-/// spells exactly.
+// WHY: The wait query spells `idx_agent_waits_pending_run_batch`'s predicate exactly. A
+// cancel writes a batch's loss before it resumes the call, so a lost batch's wait can still
+// read pending; its result is reported, never published.
 async fn claim_of(
     c: &cairn_db::storage::TrackedConnection,
     request_id: &str,
@@ -136,8 +85,8 @@ async fn claim_of(
         return Ok(None);
     }
     drop(rows);
-    // A pending inline wait may still carry its filing-time snapshot. The
-    // canonical row was rebound before Granted, so it owns restart publication.
+    // WHY: A pending inline wait may still carry its filing-time snapshot; the canonical row
+    // was rebound before Granted, so it owns restart publication.
     let mut rows = c.query(
         "SELECT job_id,created_ms,commits,settlement_json FROM run_batch_detached WHERE request_id=?1 AND state='running'",
         params![request_id],
@@ -191,22 +140,14 @@ async fn read_claim(db: &LocalDb, request_id: &str) -> Result<Option<Claim>, Str
     .map_err(|error| error.to_string())
 }
 
-/// What [`adopt`] decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Adoption {
-    /// A durable row claims the batch; the result is recorded, and its driver
-    /// acknowledges it once the settled outcome is recorded too.
     Adopted,
-    /// A cadence claim owns it; its existing recorder will acknowledge it.
     HeldForCheckLane,
-    /// Nothing durable claims it; it is acknowledged and dropped, by name.
     Unclaimed,
-    /// The rows could not be read; nothing is acknowledged.
     Undecided,
 }
 
-/// Decide what an unbound result is for and record that durably. Only an
-/// unclaimed result is acknowledged here; see the module's first rule.
 pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoption {
     let UnboundResult {
         executor_id,
@@ -215,8 +156,8 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
         attempt_id,
         ..
     } = result.clone();
-    // Check claims precede run-batch claims: an unavailable store cannot be
-    // interpreted as permission to discard the executor's retained result.
+    // WHY: Check claims precede run-batch claims, and an unreadable store never permits
+    // discarding the executor's retained result.
     match cairn_core_base::storage::check_lane_adoptions::lookup(
         &orch.db.local,
         &request_id,
@@ -263,8 +204,6 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
                     .fleet
                     .is_check_adoption_reloaded(&(request_id.clone(), attempt_id.clone()))
             {
-                // A recovered read cannot resurrect a claim the fleet failed
-                // to preload. Use the same loss and repair path as boot.
                 if let Err(error) = crate::execution::checks_main::try_lose_adoption(
                     orch,
                     &claim,
@@ -281,11 +220,6 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
                     .send_result_ack(&executor_id, &request_id, &attempt_id);
                 return Adoption::Unclaimed;
             }
-            // No live consumer is left (every one withdrew, or the request
-            // that owned it was settled and deleted), but the run completed at
-            // the sealed coordinates its recording contract names. Record it
-            // from that contract; the claim then finishes and the result is
-            // acknowledged.
             if checks.is_empty()
                 && orch
                     .fleet
@@ -338,8 +272,6 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
         }
         Ok(None) => {}
     }
-    // A batch this process placed is its own path's to settle; its binding is
-    // gone because that path already settled or abandoned this attempt.
     if detached::placed_here(&request_id) {
         log::info!(
             "result of request {request_id} attempt {attempt_id} from {machine} arrived after this runner settled its attempt; acknowledged without effect"
@@ -408,8 +340,6 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
                 log::info!(
                     "adopted the result of request {request_id} attempt {attempt_id} from {machine} (row {state}), which a batch this runner did not start still waits for"
                 );
-                // A resend whose earlier acknowledgement was lost. A row not
-                // yet delivered is acknowledged by its driver.
                 if state == "delivered" {
                     orch.fleet
                         .send_result_ack(&executor_id, &request_id, &attempt_id);
@@ -430,12 +360,8 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
         orch.adoption.undecided.lock().unwrap().push(result);
         return Adoption::Undecided;
     }
-    // A batch already settled lost has told its job that its branch is free,
-    // so its result is reported and never published.
     let late = late_report_of(&detached::handle_for(orch, &request_id).await, &result);
     for db in orch.db.all_dbs().await {
-        // A receipt-only inline call may have lost its waiter on restart.
-        // Its authenticated terminal result still settles the exact writer.
         settle_captures(orch, &db, &request_id, &attempt_id, &result.outcome).await;
         match detached::report_late(orch, &db, &request_id, &late, &result.outcome).await {
             Ok(true) => {
@@ -460,8 +386,6 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
     Adoption::Unclaimed
 }
 
-/// What a result that arrives for a lost batch reports: its verdict as the
-/// batch's own settlement would state it, and the commit it sealed.
 fn late_report_of(handle: &str, result: &UnboundResult) -> detached::LateReport {
     let (_, verdict) =
         super::settlement::compose_adopted_result(handle, &result.outcome, &result.machine, None);
@@ -481,7 +405,6 @@ fn late_report_of(handle: &str, result: &UnboundResult) -> detached::LateReport 
     }
 }
 
-/// One `run_batch_adopted_outcomes` row a driver works.
 pub struct AdoptedRow {
     pub request_id: String,
     pub attempt_id: String,
@@ -506,9 +429,6 @@ fn adopted_row(row: &cairn_db::turso::Row) -> DbResult<AdoptedRow> {
     })
 }
 
-/// Whether an adopted, undelivered result exists for this request. A caller
-/// that cannot read this must not judge the batch: its driver may be
-/// publishing it.
 pub(crate) async fn has_open_adoption(db: &LocalDb, request_id: &str) -> DbResult<bool> {
     Ok(db
         .query_opt(
@@ -520,7 +440,6 @@ pub(crate) async fn has_open_adoption(db: &LocalDb, request_id: &str) -> DbResul
         .is_some())
 }
 
-/// Settle every adopted result of one request, exactly once.
 pub(crate) async fn drive(orch: &Orchestrator, request_id: &str) {
     if !orch
         .adoption
@@ -553,10 +472,7 @@ pub(crate) async fn drive(orch: &Orchestrator, request_id: &str) {
     }
 }
 
-/// Why a driver stopped short of a settlement.
 enum Interrupted {
-    /// Try again later from `received`: the machine's link is down, or the
-    /// database refused a write.
     Retry(String),
 }
 
@@ -617,16 +533,11 @@ async fn drive_row(orch: &Orchestrator, db: &Arc<LocalDb>, row: AdoptedRow) {
     let recorded = record_settlement(db, &row, &incarnation, &text).await;
     let mut text = text;
     match recorded {
-        // The outcome is durable, so its machine may let the result and its
-        // delta go.
         Ok(Some(report)) => {
             text = report;
             orch.fleet
                 .send_result_ack(&row.executor_id, &row.request_id, &row.attempt_id);
         }
-        // Delivered anyway, unacknowledged: the result is in hand, its machine
-        // keeps it, and a re-drive finds any landing this made by its key
-        // rather than landing it twice.
         Ok(_) => log::warn!(
             "adopted request {} was claimed away while it settled",
             row.request_id
@@ -639,9 +550,8 @@ async fn drive_row(orch: &Orchestrator, db: &Arc<LocalDb>, row: AdoptedRow) {
     deliver(orch, db, &row, &verdict, &text).await;
 }
 
-/// Seal the report and its first late cancel in one write. Publication may
-/// have awaited a delta or store after reading its claim; that snapshot cannot
-/// supply the note. Once sealed, later cancels do not rewrite the report.
+// WHY: Publication may have awaited a delta or store after reading its claim, so the first
+// late cancel's note is sealed in this same write rather than taken from that snapshot.
 pub async fn record_settlement(
     db: &LocalDb,
     row: &AdoptedRow,
@@ -686,7 +596,6 @@ pub async fn record_settlement(
     }).await
 }
 
-/// Publish and compose one adopted result.
 async fn settle(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -701,8 +610,6 @@ async fn settle(
     settle_captures(orch, db, &row.request_id, &row.attempt_id, &outcome).await;
     let handle = detached::handle_for(orch, &row.request_id).await;
     let Some(claim) = claim else {
-        // Settled by another path while this was adopted (an operator stop, a
-        // compaction): compose it for the record, deliver it to nothing.
         return Ok(super::settlement::compose_adopted_result(
             &handle,
             &outcome,
@@ -746,7 +653,6 @@ async fn settle(
     .await)
 }
 
-/// A durable never-claimed outcome can clean up only pending writers.
 pub(super) async fn settle_never_dispatched_captures(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -763,8 +669,6 @@ pub(super) async fn settle_never_dispatched_captures(
     .await;
 }
 
-/// Seal the local relay for a request gone from inventory or whose holder
-/// is no longer enrolled. Neither case reports an exit verdict.
 pub(super) async fn settle_gone_captures(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -783,7 +687,10 @@ pub(super) async fn settle_gone_captures(
         orch,
         db,
         request_id,
-        CaptureProof::Gone(holder),
+        holder.map_or(
+            CaptureProof::GoneFromEveryInventory,
+            CaptureProof::GoneFromHolder,
+        ),
         "interrupted",
         note,
     )
@@ -810,8 +717,8 @@ pub(super) async fn settle_completion_captures(
 enum CaptureProof<'a> {
     Pending,
     Completion(&'a str),
-    // None means that every eligible executor has reported its inventory.
-    Gone(Option<&'a str>),
+    GoneFromHolder(&'a str),
+    GoneFromEveryInventory,
 }
 
 async fn seal_unreported_captures(
@@ -837,10 +744,9 @@ async fn seal_unreported_captures(
         match (proof, attempt.as_deref()) {
             (CaptureProof::Pending, Some(_)) => continue,
             (CaptureProof::Completion(expected), found) if found != Some(expected) => continue,
-            (CaptureProof::Gone(Some(holder)), Some(attempt_id)) => {
-                // A newer placement can name a different host from an older
-                // grant that never answered. Only the recorded holder of this
-                // writer's own attempt can prove it gone.
+            (CaptureProof::GoneFromHolder(holder), Some(attempt_id)) => {
+                // WHY: A newer placement can name a different host than an older grant that never
+                // answered; only the recorded holder of this writer's own attempt can prove it gone.
                 let elected = orch
                     .db
                     .local
@@ -933,10 +839,6 @@ async fn settle_captures(
     }
 }
 
-/// Make an adopted outcome's sealed delta publishable from this process: its
-/// staged upload died with the process that received it, so the machine is
-/// asked to upload it again under its current link. The inner `Err` is the
-/// reason it cannot be published, for the precise report.
 async fn recover_delta(
     orch: &Orchestrator,
     settlement: &PersistedSettlement,
@@ -1021,8 +923,6 @@ async fn recover_delta(
     }
 }
 
-/// Hand a settled result to the wait or the detached row that claims it,
-/// through each one's own exactly-once path, then mark the row delivered.
 async fn deliver(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -1042,11 +942,6 @@ async fn deliver(
     }
 }
 
-/// The one door a batch's result takes to whatever still waits for it when
-/// the process that started the batch is gone: a parked wait is resolved
-/// (and diverted to a notice if its turn has moved on), and a detached row
-/// is settled with its notice. Both are compare-and-set, so a second
-/// delivery changes nothing.
 pub(crate) async fn deliver_batch_result(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1056,8 +951,6 @@ pub(crate) async fn deliver_batch_result(
 ) {
     match durable_suspend::pending_run_batch_wait(db, request_id).await {
         Ok(Some(record)) => {
-            // The batch's envelope is gone by now; its verdict is what
-            // survives of whether an item failed.
             let is_error = verdict != detached::SUCCEEDED_VERDICT;
             durable_suspend::drive_resolution(
                 orch,
@@ -1076,16 +969,12 @@ pub(crate) async fn deliver_batch_result(
     }
 }
 
-/// What a host batch's call is told after a restart: it ran inside Cairn.
-/// Each restart text takes the batch's `batches/{n}` handle.
 pub(crate) fn host_restart_text(handle: &str) -> String {
     format!(
         "Cairn restarted while this batch was running inside Cairn itself, and the batch ended with it. Nothing of it survives; re-run it if the work still matters. Lifecycle: `{handle}`."
     )
 }
 
-/// What a batch on the colocated executor is told after a restart: that
-/// executor stops with Cairn (tenet 316).
 pub(crate) fn local_restart_text(handle: &str, commits: bool) -> String {
     format!(
         "Cairn restarted while this batch was running on `local`, this machine's own executor, which stops with Cairn. Its result did not survive.{} Lifecycle: `{handle}`.",
@@ -1097,8 +986,6 @@ pub(crate) fn local_restart_text(handle: &str, commits: bool) -> String {
     )
 }
 
-/// What a batch no reporting machine holds is told. `placed_on` is the
-/// machine that claimed it, when one is known: its report alone decided.
 pub(crate) fn lost_text(handle: &str, placed_on: Option<&PlacedOn>, commits: bool) -> String {
     let (who, placed) = match placed_on {
         Some(placed) => (
@@ -1117,9 +1004,6 @@ pub(crate) fn lost_text(handle: &str, placed_on: Option<&PlacedOn>, commits: boo
     )
 }
 
-/// What a parked call is told when it is released because a machine that
-/// could hold its batch has not reported within [`RELEASE_AFTER`] of this
-/// process's start.
 pub(crate) fn release_text(handle: &str, machines: &[String], commits: bool) -> String {
     let away = match machines {
         [] => "a machine has not reported".to_string(),
@@ -1137,11 +1021,6 @@ pub(crate) fn release_text(handle: &str, machines: &[String], commits: bool) -> 
     )
 }
 
-/// Settle a parked wait with a text of this process's own: resolve it, then
-/// settle the detached row a resolution diverted it into, exactly as a live
-/// resolver does. Every such text says the batch ended without its result
-/// (lost, cancelled, or gone with a restart), so the call answers as a failed
-/// tool result, as a batch the call heard end that way would.
 pub(crate) async fn resolve_wait(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1167,10 +1046,6 @@ pub(crate) async fn resolve_wait(
     .await;
 }
 
-/// Release a parked call whose machine has not reported: its batch becomes a
-/// detached row that keeps holding its branch, and the call is told so.
-/// `record` was read before this pass awaited its machine; a wait settled since
-/// keeps its answer and gets no row.
 async fn release_wait(orch: &Orchestrator, db: &LocalDb, record: &Record, text: &str) {
     let record_for_write = record.clone();
     let converted = db
@@ -1211,7 +1086,6 @@ async fn release_wait(orch: &Orchestrator, db: &LocalDb, record: &Record, text: 
             return;
         }
         Err(error) => {
-            // Released only once the batch has a row to settle into.
             log::warn!(
                 "could not record wait {} as detached before releasing it: {error}",
                 record.id
@@ -1222,18 +1096,12 @@ async fn release_wait(orch: &Orchestrator, db: &LocalDb, record: &Record, text: 
     durable_suspend::drive_resolution(orch, db, record, text, false).await;
 }
 
-/// Whether this process can hear the batch itself, in which case nothing
-/// here judges it.
 fn heard_here(orch: &Orchestrator, request_id: &str) -> bool {
     detached::placed_here(request_id)
         || detached::has_live_resolver(request_id)
         || detached::batch_is_live(orch, request_id)
 }
 
-/// One pass over every run-batch wait an earlier runner process left parked,
-/// judged by what its machine says, and over every adopted result still
-/// unsettled. Also names, for every machine's liveness report, the requests
-/// those rows still claim.
 pub(crate) async fn judge_unheard(orch: &Orchestrator) {
     let undecided = std::mem::take(&mut *orch.adoption.undecided.lock().unwrap());
     for result in undecided {
@@ -1280,10 +1148,6 @@ pub(crate) async fn judge_unheard(orch: &Orchestrator) {
             if live.contains(&record.id) || heard_here(orch, request_id) {
                 continue;
             }
-            // A batch already settled lost (a cancel whose runner stopped
-            // before it resumed the call) is answered from that loss, before
-            // any machine is asked: its branch was released, whatever its
-            // machine still reports.
             match detached::load(&db, request_id).await {
                 Ok(Some(batch))
                     if batch.state == detached::DetachedState::Settled
@@ -1346,8 +1210,6 @@ pub(crate) async fn judge_unheard(orch: &Orchestrator) {
                 .await;
                 continue;
             }
-            // The machine that claimed it, from its record or the journal:
-            // its report alone decides, whoever else is away.
             let placed_on = match detached::holder_of(orch, request_id, recorded.as_ref()).await {
                 Ok(holder) => holder.placed().cloned(),
                 Err(error) => {
@@ -1371,9 +1233,8 @@ pub(crate) async fn judge_unheard(orch: &Orchestrator) {
                     }
                 }
                 RequestReport::Gone { inventoried } => {
-                    // The adoption that commits before its ack and the
-                    // machine's next account can cross this pass; asked again
-                    // here so a result already adopted is never declared lost.
+                    // WHY: An adoption committing before its ack can cross the machine's next account, so
+                    // this asks again; a result already adopted is never declared lost.
                     if !matches!(has_open_adoption(&db, request_id).await, Ok(false)) {
                         continue;
                     }
@@ -1410,7 +1271,6 @@ pub(crate) async fn judge_unheard(orch: &Orchestrator) {
     orch.fleet.set_adopting(claimed);
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod parked_cancel_testing {
 
@@ -1436,7 +1296,6 @@ pub mod parked_cancel_testing {
         (orch, db)
     }
 
-    /// `condition` parked by the one establishing write, as `run-1`'s call.
     pub async fn park_condition(db: &LocalDb, wait_id: &str, condition: Condition) {
         let record = Record {
             id: wait_id.into(),
@@ -1546,7 +1405,6 @@ mod parked_cancel_tests {
         );
     }
 
-    /// A parked call's pending wait on `request_id`, carrying `settlement`.
     async fn park(db: &LocalDb, wait_id: &str, request_id: &str, settlement: PersistedSettlement) {
         park_condition(db, wait_id, run_batch(request_id, settlement)).await;
     }
@@ -1562,7 +1420,6 @@ mod parked_cancel_tests {
             bound: None,
         }
     }
-    /// The machine's answer as a later runner adopts it, claimed for sealing.
     async fn adopted(db: &LocalDb, request_id: &str, outcome: &CellOutcome) -> AdoptedRow {
         let outcome_json = serde_json::to_string(outcome).unwrap();
         db.execute(
@@ -1588,8 +1445,6 @@ mod parked_cancel_tests {
             attempt_id: "attempt-1".into(),
         }
     }
-    /// An adopted batch whose items failed but whose delta landed seals its
-    /// failure-first report with the commit its warning line names.
     #[tokio::test]
     async fn an_adopted_failed_batch_records_the_commit_it_landed() {
         let root = tempfile::tempdir().unwrap();
@@ -1611,9 +1466,6 @@ mod parked_cancel_tests {
             .unwrap();
         assert_eq!(commit.as_deref(), Some("0123abcd4567"));
     }
-    /// A cancel against a parked batch whose task is live in this runner is
-    /// recorded on its wait too, so a restart before the result settles still
-    /// seals it into the adopted report.
     #[tokio::test]
     async fn a_live_parked_publication_cancel_survives_a_restart_into_the_adopted_report() {
         let root = tempfile::tempdir().unwrap();
@@ -1645,9 +1497,6 @@ mod parked_cancel_tests {
         assert_eq!(durable.as_deref(), Some(note.as_str()));
         assert!(detached::load(&db, id).await.unwrap().is_none());
 
-        // A second durable snapshot was taken before cancellation, but its
-        // insert completed after the cancel's own durable patch (and after
-        // the first wait settled: a call has one active wait).
         db.execute(
             "UPDATE agent_waits SET state='resolved' WHERE id='wait-live'",
             (),
@@ -1662,7 +1511,6 @@ mod parked_cancel_tests {
             (),
         ).await.unwrap();
         assert_eq!(copied.as_deref(), Some(note.as_str()));
-        // Converting from the stale snapshot still carries the stored note.
         db.write(|c| {
             let stale = stale.clone();
             Box::pin(async move {
@@ -1686,7 +1534,6 @@ mod parked_cancel_tests {
             Some(note.as_str())
         );
 
-        // Cairn restarts before the result settles: no task holds the batch.
         drop(live);
         assert!(detached::live_control(id).is_none());
         let row = adopted(&db, id, &cancelled_outcome(id)).await;
@@ -1696,9 +1543,6 @@ mod parked_cancel_tests {
             .unwrap();
         assert_eq!(sealed, format!("completed\n\nNote: {note}."));
     }
-    /// A cancel against a detached batch no task here holds is written into
-    /// the row's settlement as well as its reason, first cause kept, and sealed
-    /// with the adopted report; once sealed, a later cancel writes nothing.
     #[tokio::test]
     async fn a_detached_publication_cancel_is_sealed_with_its_adopted_report() {
         let root = tempfile::tempdir().unwrap();
@@ -1798,9 +1642,6 @@ mod parked_cancel_tests {
             .unwrap();
         assert_eq!(unchanged, None);
     }
-    /// A cancel sent to the machine of a batch no task here holds is recorded
-    /// on its durable settlement, first principal kept, and the machine's
-    /// adopted `Cancelled` answer settles naming who, when, and the discard.
     #[tokio::test]
     async fn a_no_live_mid_command_cancel_names_its_principal_in_the_adopted_result() {
         let root = tempfile::tempdir().unwrap();
@@ -1839,8 +1680,6 @@ mod parked_cancel_tests {
             panic!("an adopted cancelled answer settles");
         };
     }
-    /// A live batch cancelled mid-command records the same evidence, so a
-    /// restart before its machine answers still names the cancel.
     #[tokio::test]
     async fn a_live_mid_command_cancel_is_recorded_on_its_durable_settlement() {
         let root = tempfile::tempdir().unwrap();

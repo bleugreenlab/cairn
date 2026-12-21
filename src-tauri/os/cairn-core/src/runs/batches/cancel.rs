@@ -1,91 +1,25 @@
-//! Cancelling one run batch, addressed by its request id.
-//!
-//! For a batch whose task runs in this runner the cancel adds no second way
-//! for it to end. It records who cancelled the batch, interrupts its host
-//! items, and stops it exactly as its ceiling does
-//! ([`super::BatchControl::stop`]): placement halts and the fleet sends the
-//! batch's machine `Cancel` for its request, which ends the process tree. The
-//! batch's own task then settles it through the ordinary cancelled tail, so
-//! whatever is waiting on it hears the result the way it would hear any other:
-//! a parked call resumes its turn once through the durable resolver, and a
-//! detached batch settles its row and queues its job's notice.
-//!
-//! A cancel never revokes the batch's object-plane grant: that lives until
-//! the batch's result is acknowledged or the batch is lost. Whether the
-//! cancel ended the commands is decided on the machine, against its own
-//! commands-ended fence. A machine whose cancel killed the commands publishes
-//! nothing and answers `Cancelled`, which settles naming the cancel; one
-//! already past its commands finishes its upload and answers with its result,
-//! and a completed result's commit stands. Once this runner has seen the
-//! batch's result upload arrive at its object server (or settlement has
-//! begun), a cancel is not sent at all: it is recorded on the batch as
-//! having arrived while publishing, and the batch settles at its result. The
-//! observed upload only names that phase; the commit stands only on the
-//! machine's completed result.
-//!
-//! A batch an earlier runner placed has no task here. If this runner's fleet
-//! still binds its request, the same `Cancel` reaches its machine and that
-//! machine's report settles it. If nothing binds it, its durable record is all
-//! that holds the branch, and the cancel ends that record itself: a detached
-//! row settles `lost` and a parked call resumes once, both saying the outcome
-//! is unknown, because the batch may have run before the restart. A machine
-//! whose report still lists the attempt is also told to cancel it. Its result,
-//! if one arrives after all, is reported to the job and never published
-//! ([`super::detached::report_late`]). A result that has already arrived and
-//! is being published is not cancelled: it stands.
-//!
-//! Exactly one batch: only that control, that fleet request, and that batch's
-//! durable records are touched, never the session, the turn, the job, or a
-//! sibling batch.
-
 use super::{adopted, detached};
 use crate::orchestrator::Orchestrator;
 use crate::responses::Interruption;
 use cairn_core_base::storage::LocalDb;
 
-/// How long a cancel waits for its batch to leave this runner and the fleet
-/// before answering that it is still stopping.
 pub const CANCEL_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// What a cancel did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CancelReport {
-    /// It was told to stop before it was known to be publishing. Whether the
-    /// stop ended its commands is its machine's to decide, so its result says
-    /// what happened. `settled` when its task and its fleet request both ended
-    /// within the wait (with a cancelled result), which is when its durable
-    /// rows release the branch.
     Stopped { settled: bool },
-    /// Its commands finished on their own before the cancel reached it, and
-    /// it settled with its own result.
     FinishedFirst { verdict: String },
-    /// Its result upload had been seen, or settlement had begun, so the cancel
-    /// was recorded and not sent; the batch settles at its result.
     AlreadySettling,
-    /// Its commit was already published and its branch released; its call
-    /// was only waiting for write checks, and the cancel ended that wait. The
-    /// commit stands and the checks keep running.
     CheckWaitEnded,
-    /// No task in this runner holds it, but the fleet did: its machine was
-    /// told to cancel it, and that machine's report settles it.
     Retracted,
-    /// No task in this runner and no fleet binding held it, so its durable
-    /// record was settled as lost, which releases its branch.
     SettledUnheld,
-    /// It settled before any machine grant and never held a branch.
     CancelledBeforeGrant,
-    /// Whether its result had already arrived could not be read, so nothing
-    /// was touched.
     Unread { error: String },
-    /// Nothing in this runner, its fleet, or its durable records holds it.
     NotLive,
 }
 
 impl CancelReport {
-    /// The cancel's answer, for the principal that asked. `request_id` is the
-    /// batch as the reply names it: its number within its job.
     pub fn sentence(&self, request_id: &str) -> String {
-        // The cancel was written to the canceller's own batches collection.
         let lifecycle = detached::batch_handle(None, None, request_id);
         let sentence = match self {
             Self::CancelledBeforeGrant => before_grant_cancel_sentence(request_id),
@@ -120,8 +54,6 @@ impl CancelReport {
         format!("{sentence}\n\nLifecycle: `{lifecycle}`.")
     }
 
-    /// A pending cancellation is still waiting on machine work, so name the
-    /// same observed phase the batch's handle shows rather than implying silence.
     pub fn sentence_with_progress(
         &self,
         request_id: &str,
@@ -148,16 +80,11 @@ impl CancelReport {
         sentence
     }
 
-    /// Whether the cancel reached a batch at all.
     pub fn reached(&self) -> bool {
         !matches!(self, Self::NotLive | Self::Unread { .. })
     }
 }
 
-/// Cancel the one batch placed under `request_id`, on behalf of `by` (a
-/// node or task home URI, or `operator`), waiting up to `settle_wait` for it
-/// to leave this runner and the fleet. `db` is the database holding the
-/// batch's durable records.
 pub async fn cancel_batch(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -166,8 +93,6 @@ pub async fn cancel_batch(
     settle_wait: std::time::Duration,
 ) -> CancelReport {
     let control = detached::live_control(request_id);
-    // A published batch has nothing left to stop but its call's wait for
-    // write checks, which is the one lever its owner needs there.
     if control
         .as_ref()
         .is_some_and(|control| control.end_check_wait(by))
@@ -175,8 +100,6 @@ pub async fn cancel_batch(
         log::info!("run batch {request_id}: {by} ended its call's wait for write checks");
         return CancelReport::CheckWaitEnded;
     }
-    // A result already being published stands: the cancel is recorded on it
-    // and not sent, and even a batch page for a suspended call is too late.
     if control
         .as_ref()
         .is_some_and(|control| control.settling() || control.commands_ended())
@@ -184,8 +107,6 @@ pub async fn cancel_batch(
     {
         return publication_cancel(db, request_id, by).await;
     }
-    // Publication already owns an adopted result, just as a live settling
-    // control does.
     if control.is_none() {
         match adopted::has_open_adoption(db, request_id).await {
             Ok(true) => return publication_cancel(db, request_id, by).await,
@@ -197,9 +118,8 @@ pub async fn cancel_batch(
             }
         }
     }
-    // A suspended call needs a durable batch page too. Create it before
-    // recording attribution or sending Cancel, so the cancel's notes reach
-    // that row as well as the wait; a resolving wait is untouched.
+    // WHY: The batch page exists before attribution or Cancel, so the cancel's notes reach
+    // that row as well as the wait.
     match crate::runs::durable_suspend::pending_run_batch_wait(db, request_id).await {
         Ok(Some(record)) => {
             if let Err(error) = convert_wait(db, &record).await {
@@ -210,27 +130,22 @@ pub async fn cancel_batch(
         Err(error) => return CancelReport::Unread { error },
     }
     let Some(control) = control else {
-        // Recorded before the cancel is sent: with no task here, the durable
-        // settlement is all that names the cancel when its machine's
-        // `Cancelled` answer settles, so a cancel it cannot record is not sent.
+        // WHY: With no task here, the durable settlement alone names the cancel when the machine's
+        // `Cancelled` answer settles, so a cancel that cannot be recorded is not sent.
         let cancel = super::DurableCancel::now(by);
         if let Err(error) = detached::record_cancel(db, request_id, &cancel).await {
             return CancelReport::Unread { error };
         }
-        // Read only once the grant is genuinely retired, by an upload that
-        // arrives after settlement.
         orch.object_plane.note_request_refusal_for_request(
             request_id,
             cancel.detail(true, false).trim_end_matches('.'),
         );
-        // A batch an earlier runner placed is still the fleet's request: the
-        // same `Cancel` ends it, and its machine's report settles its row.
         return match orch.cancel_cell_request(request_id) {
             crate::fleet::CancelOutcome::Unknown => cancel_unheld(orch, db, request_id, by).await,
             _ => CancelReport::Retracted,
         };
     };
-    // Checked again: publication may have begun during the writes above.
+    // WHY: Publication may have begun during the writes above.
     if control.settling()
         || control.commands_ended()
         || orch.fleet.request_is_publishing(request_id)
@@ -242,8 +157,6 @@ pub async fn cancel_batch(
         orch.object_plane
             .note_request_refusal_for_request(request_id, cause.trim_end_matches('.'));
     }
-    // A restart before the machine answers hands that answer to a later
-    // runner, which names the cancel from the batch's durable record.
     if let Some(cancel) = control.cancelled() {
         if let Err(error) = detached::record_cancel(db, request_id, &cancel).await {
             log::warn!("run batch {request_id}: {error}");
@@ -253,9 +166,6 @@ pub async fn cancel_batch(
     control.stop(orch);
     log::info!("run batch {request_id} cancelled by {by}");
     let deadline = tokio::time::Instant::now() + settle_wait;
-    // Settled once its task and fleet request have ended and its resolver has
-    // written what it owes: the wait's resolution or the detached row. Those
-    // durable rows are what hold the branch.
     let settled = loop {
         if !detached::batch_is_live(orch, request_id) && !detached::has_live_resolver(request_id) {
             break true;
@@ -265,8 +175,6 @@ pub async fn cancel_batch(
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
-    // The process may have finished on its own between the gate read above
-    // and the stop reaching it; its verdict then says so.
     match control.settled_verdict() {
         Some(verdict) if settled && !cancelled_verdict(&verdict) => {
             CancelReport::FinishedFirst { verdict }
@@ -285,8 +193,6 @@ async fn publication_cancel(db: &LocalDb, request_id: &str, by: &str) -> CancelR
     }
 }
 
-/// End the durable records of a batch no task in this runner and no fleet
-/// binding holds: its detached row, and a parked call waiting on it.
 async fn cancel_unheld(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -305,8 +211,6 @@ async fn cancel_unheld(
             }
         }
     }
-    // A machine whose report still lists the attempt is told to end it. The
-    // records below end either way; its result, if one comes, is reported.
     if let cairn_fleet::execution_lifetime::RequestReport::Held { executor_id } =
         orch.fleet.request_report(request_id, None)
     {
@@ -321,8 +225,6 @@ async fn cancel_unheld(
         Ok(row) => row,
         Err(error) => return CancelReport::Unread { error },
     };
-    // A loss already written whose call was never resumed (the runner stopped
-    // between the two): finish what that cancel began.
     if let (Some(batch), Some(record)) = (&row, &wait) {
         if batch.state == detached::DetachedState::Lost {
             adopted::resolve_wait(
@@ -336,10 +238,8 @@ async fn cancel_unheld(
             return CancelReport::SettledUnheld;
         }
     }
-    // A parked call with no row gets one first, so the loss below is the one
-    // durable record every arbiter reads: written lost only while no adopted
-    // result is open, and, once written, the reason a later result is no
-    // longer the wait's to adopt but is reported against the row instead.
+    // WHY: The row exists before the loss is written, because that loss is the one record
+    // every arbiter reads, including adoption of a later result.
     if let (None, Some(record)) = (&row, &wait) {
         if let Err(error) = convert_wait(db, record).await {
             return CancelReport::Unread { error };
@@ -362,7 +262,6 @@ async fn cancel_unheld(
         .is_some_and(|batch| batch.state == detached::DetachedState::Parked);
     let lost = match detached::cancel_unheld(orch, db, request_id, by).await {
         Ok(Some(lost)) => lost,
-        // Something settled it first, or its result was adopted.
         Ok(None) => {
             return match detached::load(db, request_id).await {
                 Ok(Some(batch)) if batch.state == detached::DetachedState::Settled => {
@@ -375,11 +274,8 @@ async fn cancel_unheld(
         }
         Err(error) => return CancelReport::Unread { error },
     };
-    // Should the runner stop before this, the loss written above still
-    // resumes the call: `adopted::judge_unheard` answers a parked call whose
-    // batch is lost from that loss before it asks any machine. Either way the
-    // call is told the loss as persisted, so its answer and the durable record
-    // name the same cancellation time.
+    // WHY: Should the runner stop here, `adopted::judge_unheard` resumes the call from the
+    // loss already written; either way the call is told the persisted loss and its time.
     if let Some(record) = wait {
         adopted::resolve_wait(
             orch,
@@ -407,9 +303,6 @@ async fn cancel_unheld(
     }
 }
 
-/// Record a parked call's batch as a detached row, in one write that first
-/// checks the wait is still pending: a wait already resolving holds its real
-/// answer, and that answer stands.
 async fn convert_wait(
     db: &LocalDb,
     record: &crate::runs::durable_suspend::Record,
@@ -451,13 +344,10 @@ fn before_grant_cancel_sentence(batch: &str) -> String {
     )
 }
 
-/// Whether a settled verdict is a cancellation's (or a stop before any
-/// machine claimed the batch).
 fn cancelled_verdict(verdict: &str) -> bool {
     verdict.starts_with("it was cancelled") || verdict.starts_with("it was never placed")
 }
 
-/// Cancel all admitted mutating work of these owners, not just detached calls.
 pub(crate) async fn settle_owned_batches(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -487,7 +377,6 @@ pub(crate) async fn settle_owned_batches(
             diagnostic: Some(error),
         }),
     }
-    // A parked batch from an earlier runner may have no detached row yet.
     for chunk in job_ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
         let binds: Vec<cairn_db::turso::Value> = chunk
             .iter()
@@ -547,8 +436,8 @@ pub(crate) async fn settle_owned_batches(
             crate::transitions::Resolution::Closed => "issue resolution (closed)",
             crate::transitions::Resolution::Done => "issue resolution (done)",
         };
-        // An unbound request is not proof that an earlier executor stopped.
-        // Preserve its running row until that executor's report proves absence.
+        // WHY: An unbound request is not proof that an earlier executor stopped; its running row
+        // stands until that executor's report proves absence.
         let report = if detached::live_control(&id).is_none() {
             match orch.fleet.request_report(&id, None) {
                 cairn_fleet::execution_lifetime::RequestReport::Held { .. } => {

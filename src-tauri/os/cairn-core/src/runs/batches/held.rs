@@ -1,29 +1,3 @@
-//! Held publications: a routed batch's sealed delta that reached this machine's
-//! project store but not its branch.
-//!
-//! A routed batch seals its changes as a delta commit where it ran, and the
-//! runner installs that commit's objects in the project repository before it
-//! tries to advance the branch. If the branch transaction then fails (lock
-//! contention that outlasts patience, a store error), the commit is real and
-//! the store holds everything needed to land it later. Dropping it would lose
-//! the agent's committed work, and telling the agent nothing was committed
-//! would invite it to redo edits a later batch may already have absorbed.
-//!
-//! So the delta is held: a ref under `refs/cairn/stranded/` keeps its objects
-//! alive, and a `held_publications` row schedules it. Every later commit
-//! barrier on the same branch (a `write`, a `run` with a commit_msg, and the PR
-//! artifact's create, publish, refresh, and merge) drains the branch's held
-//! rows first, oldest first, through the same publication funnel a batch's own
-//! delta uses. A held delta that conflicts with what the branch now holds is
-//! stranded, exactly like a batch that straddled a conflicting move. A merge is
-//! refused while anything on the branch is still held.
-//!
-//! A held delta and a later delta that absorbed its content (a resident
-//! execution environment keeps its unpublished HEAD and seals the next batch on
-//! top of it) need no special handling: draining first integrates the held
-//! commit and the later one adds only its own paths, and publishing the later
-//! one first makes the held commit resolve as already landed.
-
 use crate::orchestrator::base_advance::preparation::{PreparationRefusal, PreparedBranch};
 use crate::orchestrator::{BranchReservation, JjStoreGuard, JjStoreOperationTrace, Orchestrator};
 use crate::runs::publication::{
@@ -35,11 +9,8 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_vcs::PublicationIdentity;
 use std::path::{Path, PathBuf};
 
-/// One ref transaction against the project repository: `update-ref <args>`.
-///
-/// It contends for the repository's one `packed-refs.lock` like every other
-/// ref writer, and losing that race is exactly how a delta comes to be held,
-/// so it waits out contention rather than failing on it.
+// WHY: Losing the `packed-refs.lock` race is how a delta comes to be held, so this waits
+// out contention rather than failing on it.
 async fn held_ref_transaction(
     repository: &Path,
     context: &str,
@@ -63,43 +34,33 @@ async fn held_ref_transaction(
     .await
 }
 
-/// What [`hold_delta`] needs: where the delta is, where it was headed, and the
-/// commit it should become.
 pub(crate) struct Hold<'a> {
     pub(crate) project_id: &'a str,
     pub(crate) store_dir: &'a Path,
     pub(crate) repository: &'a Path,
     pub(crate) branch: &'a str,
     pub(crate) job_id: Option<&'a str>,
-    /// The run that sealed the delta; republication asks whether its session
-    /// may still publish.
     pub(crate) run_id: Option<&'a str>,
     pub(crate) attempt_id: &'a str,
     pub(crate) base_commit: &'a str,
     pub(crate) delta_commit: &'a str,
-    /// The batch's commit_msg, `^` preserved: an amend republished onto the
-    /// head it was sealed against still amends it.
+    // WHY: `^` is preserved, so an amend republished onto the head it was sealed against
+    // still amends it.
     pub(crate) message: &'a str,
     pub(crate) author: Option<&'a PublicationIdentity>,
-    /// Why publication failed.
     pub(crate) error: &'a str,
 }
 
-/// A delta that was held rather than published, and how well it is held.
 #[derive(Debug)]
 pub struct HeldDelta {
     pub(crate) delta_commit: String,
     pub(crate) branch: String,
     pub(crate) error: String,
-    /// The ref keeping the commit alive, or why writing it failed.
     pub reference: Result<String, String>,
-    /// Whether the row scheduling republication was written, or why not.
     pub(crate) recorded: Result<(), String>,
 }
 
 impl HeldDelta {
-    /// What the agent is told. The work is committed and will land; the one
-    /// thing the agent must not do is redo it.
     pub(crate) fn message(&self) -> String {
         let delta = &self.delta_commit;
         let mut text = format!(
@@ -142,8 +103,6 @@ impl HeldDelta {
     }
 }
 
-/// What the agent is told when its batch's delta never reached the project
-/// store, so there is nothing here to hold or republish.
 pub(crate) fn not_in_store_message(delta: &str, error: &str) -> String {
     format!(
         "This batch's changes were committed as {delta} where the batch ran, but never reached \
@@ -155,15 +114,7 @@ fn unix_now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Hold a delta whose publication failed after the store took its objects.
-///
-/// The caller still pins the objects, so the ref takes over protecting them
-/// before that pin is released. Never fails: each leg that does not complete is
-/// reported in the returned value, and the message says what that means.
 pub(crate) async fn hold_delta(orch: &Orchestrator, hold: Hold<'_>) -> HeldDelta {
-    // The stranded namespace: the ref-store sweep retires a job-named ref there
-    // 30 days after the job's issue resolves, which is the lifecycle a held
-    // delta needs too.
     let reference = crate::runs::publication::stranded_ref_name(hold.job_id, hold.attempt_id);
     let reference = held_ref_transaction(
         hold.repository,
@@ -243,7 +194,6 @@ async fn record_hold(
     .map_err(|error| format!("record the held delta: {error}"))
 }
 
-/// One held delta, as recorded.
 #[derive(Debug, Clone)]
 pub struct HeldRow {
     pub(crate) attempt_id: String,
@@ -260,12 +210,8 @@ pub struct HeldRow {
     author_email: Option<String>,
     pub(crate) reference: Option<String>,
     pub(crate) last_error: String,
-    /// `held`, or `unpublished` once it landed here but did not reach the
-    /// remote an open pull request reads.
     pub(crate) status: String,
-    /// The commit it landed as, once it has.
     pub(crate) landed_head: Option<String>,
-    /// When `last_error` was written (Unix seconds).
     pub(crate) updated_at: i64,
 }
 
@@ -277,7 +223,6 @@ impl HeldRow {
         }
     }
 
-    /// Which batch this was, in the agent's terms: the commit message it gave.
     pub(crate) fn origin(&self) -> String {
         let first_line = self.commit_message.lines().next().unwrap_or("").trim();
         match first_line {
@@ -288,7 +233,6 @@ impl HeldRow {
     }
 }
 
-/// The branch's held deltas, oldest first.
 pub async fn held_rows(
     db: &LocalDb,
     project_id: &str,
@@ -297,10 +241,6 @@ pub async fn held_rows(
     rows_with_status(db, project_id, branch, false).await
 }
 
-/// Whether `delta` is a held delta a drain already landed on `branch` here:
-/// `unpublished` from the moment it landed until a push carries it, `landed`
-/// after. Either way its content is on the branch, even when a later commit
-/// changed the same lines so the branch no longer reads as carrying it.
 pub(crate) async fn landed_here(
     db: &LocalDb,
     project_id: &str,
@@ -324,8 +264,6 @@ pub(crate) async fn landed_here(
     .map_err(|error| error.to_string())
 }
 
-/// Everything on the branch a merge must wait for: held deltas, and ones that
-/// landed here but never reached the remote.
 pub async fn blocking_rows(
     db: &LocalDb,
     project_id: &str,
@@ -389,26 +327,17 @@ async fn settle_row(db: &LocalDb, attempt_id: &str, status: &str, landed_head: O
         )
         .await
     {
-        // Self-healing: a row left `held` resolves as already landed, or as a
-        // conflict, at the next drain.
         log::warn!("held publication {attempt_id} was not marked {status}: {error}");
     }
 }
 
-/// Settles every row on a branch that landed here but whose push was owed.
-/// Keyed by the `idx_held_publications_branch` prefix, so it never scans.
+// WHY: Keyed by the `idx_held_publications_branch` prefix, so it never scans.
 pub(crate) const SETTLE_UNPUBLISHED_SQL: &str = "UPDATE held_publications
     SET status = 'landed', updated_at = ?3
   WHERE project_id = ?1 AND branch = ?2 AND status = 'unpublished'";
 
-/// Discharge the branch's owed pushes: `branch` was just pushed.
-///
-/// An `unpublished` row's content is on the branch here, and a push publishes
-/// the branch's whole head, so any successful push carries it (a rewrite of
-/// the branch since carries the content, not the commit). Called by
-/// [`crate::orchestrator::base_advance::publish_managed_branch`] while it still
-/// holds the branch's reservation, so no drain can have marked a row
-/// `unpublished` after the pushed head was read.
+// WHY: `publish_managed_branch` calls this while holding the branch's reservation, so no
+// drain can mark a row `unpublished` after the pushed head was read.
 pub(crate) async fn settle_unpublished(db: &LocalDb, project_id: &str, branch: &str) {
     match db
         .execute(SETTLE_UNPUBLISHED_SQL, (project_id, branch, unix_now()))
@@ -419,15 +348,12 @@ pub(crate) async fn settle_unpublished(db: &LocalDb, project_id: &str, branch: &
             "`{branch}` was pushed, settling {settled} held commit(s) that had not reached the \
              remote"
         ),
-        // Self-healing: the rows stay blocking until the next push settles them.
         Err(error) => log::warn!(
             "`{branch}` was pushed, but its unpublished held commits were not settled: {error}"
         ),
     }
 }
 
-/// Mark a landed delta as not having reached the remote, so a merge keeps
-/// waiting for it however many barriers pass before a push succeeds.
 async fn record_unpublished(db: &LocalDb, attempt_id: &str, error: &str) {
     if let Err(write_error) = db
         .execute(
@@ -459,15 +385,9 @@ async fn record_retry(db: &LocalDb, attempt_id: &str, error: &str) {
     }
 }
 
-/// One held delta a drain dealt with.
 #[derive(Debug)]
 pub enum Drained {
-    /// Landed on the branch. Its remaining publication rungs (export check,
-    /// origin push, dev instances, cloud pack) are climbed by
-    /// [`settle_drained`] once the store lock is released.
     Landed(Box<LandedHeld>),
-    /// Settled entirely under the lock: already on the branch, stranded, or
-    /// still held. The text is what the agent is told.
     Note(String),
 }
 
@@ -476,27 +396,16 @@ pub struct LandedHeld {
     row: HeldRow,
     head: String,
     export: Result<(), String>,
-    /// The branch already carried it, so this drain moved nothing. Its
-    /// publication obligation still has to be discharged: local content
-    /// equality says nothing about the remote.
     already: bool,
     published_onto: Option<String>,
 }
 
-/// Whether a drain moved the branch.
 pub fn any_landed(drained: &[Drained]) -> bool {
     drained
         .iter()
         .any(|entry| matches!(entry, Drained::Landed(landed) if !landed.already))
 }
 
-/// Record that a held delta is on the branch here, before the store lock that
-/// landed it is released, while its push is still owed.
-///
-/// This is the fail-closed half of the merge gate. The row stays blocking
-/// (`unpublished`) until [`settle_landed`] sees the remaining rungs succeed, so
-/// a merge that runs in between, a runner that stops before settling, or a
-/// write here that fails all leave the gate shut rather than open.
 async fn record_landed_here(db: &LocalDb, attempt_id: &str, head: &str) {
     if let Err(error) = db
         .execute(
@@ -509,39 +418,18 @@ async fn record_landed_here(db: &LocalDb, attempt_id: &str, head: &str) {
         )
         .await
     {
-        // Still blocking: the row stays `held`, and the next drain finds the
-        // branch already carrying it and records this again.
         log::warn!("held publication {attempt_id} landed, and that was not recorded: {error}");
     }
 }
 
-/// What a drain landed, and the exact head it left the branch at.
 #[derive(Debug)]
 pub struct HeldDrain {
     pub drained: Vec<Drained>,
-    /// `expected_head` when nothing landed; otherwise the head the last landed
-    /// delta became. The caller's own landing under the same guard is
-    /// revalidated against exactly this head.
     pub head: String,
 }
 
-/// Republish the branch's held deltas, oldest first, onto its prepared
-/// coordinate.
-///
-/// The caller prepared the branch, then took `reservation` on it and `guard`,
-/// the store's writer lock, keeps both through the landing of its own that
-/// follows (each landing refuses unless the reservation covers the branch), and has
-/// already established under it that the branch is at `expected_head`: the
-/// prepared head, or an own descendant of it that caller adopted. With nothing
-/// held that head is returned as is. Otherwise the coordinate is revalidated
-/// against it before anything moves, so an `Err` means nothing was drained and
-/// the caller may release the guard and prepare again. Each held delta then
-/// lands against the exact head the one before it left, under the capture's
-/// base and relationship; the capture itself never moves to follow the branch
-/// name.
-///
-/// Stops at the first delta that still cannot be published, so held commits
-/// land in the order they were made. Everything else it could not do is a note.
+// WHY: The caller holds `reservation` and the store `guard` through its own landing and has
+// established the branch is at `expected_head`; an `Err` means nothing was drained.
 pub async fn drain_held_publications(
     orch: &Orchestrator,
     prepared: &PreparedBranch,
@@ -615,7 +503,6 @@ pub async fn drain_held_publications(
                     published_onto: Some(published_onto),
                 })));
             }
-            // Only a keyed re-drive asks for this; a held row carries no key.
             Ok(SlotPublicationOutcome::PublishedEarlier { head, export }) => {
                 record_landed_here(&orch.db.local, &row.attempt_id, &head).await;
                 release_ref(&row).await;
@@ -627,9 +514,6 @@ pub async fn drain_held_publications(
                     published_onto: None,
                 })));
             }
-            // Already on the branch here, perhaps landed by a drain that never
-            // settled. Whether the remote has it is still unknown, so it owes
-            // the same rungs a fresh landing does.
             Ok(SlotPublicationOutcome::AlreadyLanded { head: carried }) => {
                 record_landed_here(&orch.db.local, &row.attempt_id, &carried).await;
                 release_ref(&row).await;
@@ -642,7 +526,6 @@ pub async fn drain_held_publications(
                 })));
             }
             Err(PublishFailure::Conflicted { head: at, paths }) => {
-                // The ref stays: it is the agent's route back to the work.
                 settle_row(&orch.db.local, &row.attempt_id, "stranded", None).await;
                 drained.push(Drained::Note(stranded_held_message(&row, &at, &paths)));
             }
@@ -664,17 +547,8 @@ pub async fn drain_held_publications(
     Ok(HeldDrain { drained, head })
 }
 
-/// Whether `row` was held for exactly the branch this drain prepared, checked
-/// before anything of it is pinned or published.
-///
-/// The held-row query selects by project and branch alone, so the row's own
-/// store and object repository are checked here: its store must be the
-/// prepared store (by canonical path, so an alias of it matches), and its
-/// repository's Git common directory must be the one that store's backend
-/// writes to. The delta must then be present there and descend from its
-/// recorded base, the check a fresh installation passes. Commit ids are
-/// content addresses, so a present delta commit is the exact tree and parents
-/// that were sealed; no separate digest is kept or needed.
+// WHY: The held-row query selects by project and branch alone, so store and repository are
+// checked here; commit ids are content addresses, so no separate digest is kept.
 fn verify_row_for_drain(row: &HeldRow, prepared: &PreparedBranch) -> Result<(), String> {
     if row.project_id != prepared.project_id || row.branch != prepared.branch {
         return Err(format!(
@@ -722,9 +596,6 @@ fn verify_row_for_drain(row: &HeldRow, prepared: &PreparedBranch) -> Result<(), 
     )
 }
 
-/// Retrying a retired branch only replays the refusal, so the row stops
-/// waiting. Its ref stays, exactly as a stranded one does: it is the route
-/// back to the work.
 async fn strand_retired(
     db: &LocalDb,
     row: &HeldRow,
@@ -738,10 +609,6 @@ async fn strand_retired(
     ))
 }
 
-/// A row from before held rows named their run cannot have its session
-/// checked by the publication authority, so it is refused once any resolution
-/// has stopped its job's work. Rows that name their run pass here; their
-/// authority is asked by the publication funnel itself.
 async fn unattributed_row_authority(
     orch: &Orchestrator,
     row: &HeldRow,
@@ -775,12 +642,8 @@ async fn republish(
     trace: &JjStoreOperationTrace,
     admission: crate::orchestrator::BatchAdmission<'_>,
 ) -> Result<SlotPublicationOutcome, PublishFailure> {
-    // Asked first, under the same store-lock hold as the rest of the drain,
-    // before anything is pinned.
     unattributed_row_authority(orch, row).await?;
     verify_row_for_drain(row, prepared).map_err(PublishFailure::Failed)?;
-    // The objects were installed when the delta was held; this re-pins them
-    // for the transaction the way a fresh install is pinned.
     let _pin = cairn_core_base::jj::pin_validated_delta(
         &row.repository_path,
         &row.base_commit,
@@ -827,12 +690,10 @@ async fn release_ref(row: &HeldRow) {
     )
     .await
     {
-        // Harmless: the ref-store sweep retires it with the job's issue.
         log::warn!("held delta ref {reference} was not released after landing: {error}");
     }
 }
 
-/// A held delta that can no longer be merged onto its branch.
 fn stranded_held_message(row: &HeldRow, head: &str, paths: &[String]) -> String {
     let delta = &row.delta_commit;
     let [show, diff] = straddle_inspection_commands(head, delta);
@@ -847,11 +708,8 @@ fn stranded_held_message(row: &HeldRow, head: &str, paths: &[String]) -> String 
     )
 }
 
-/// Climb the remaining publication rungs for each held delta the drain landed,
-/// and render everything the drain did. Must run without the store lock.
-///
-/// `admission` is the one the drain landed under: a run batch's own sealed
-/// result, whose still-open row must not refuse the push of what it drained.
+// WHY: `admission` is the drain's own; a run batch's still-open row must not refuse the
+// push of what it drained.
 pub async fn settle_drained(
     orch: &Orchestrator,
     drained: Vec<Drained>,
@@ -931,8 +789,6 @@ async fn settle_landed(
     .await;
     match report.published {
         Ok(()) => {
-            // Only now is nothing owed. A failure to record it leaves the row
-            // blocking, and the next PR barrier's push retry settles it.
             settle_row(&orch.db.local, &row.attempt_id, "landed", Some(&head)).await;
             if already {
                 format!(
@@ -961,18 +817,13 @@ async fn settle_landed(
     }
 }
 
-/// What a commit barrier outside a batch (a PR artifact action) did about the
-/// branch's held deltas.
 #[derive(Debug)]
 pub struct PrBarrier {
     pub notes: Vec<String>,
-    /// What is still held afterwards. `Err` when that could not be read, which
-    /// a merge treats as held.
     pub still_held: Result<Vec<HeldRow>, String>,
 }
 
 impl PrBarrier {
-    /// Prefix an action's reply with what the barrier published.
     pub fn prefix(&self, reply: String) -> String {
         if self.notes.is_empty() {
             return reply;
@@ -980,8 +831,6 @@ impl PrBarrier {
         format!("{}\n\n{reply}", self.notes.join("\n"))
     }
 
-    /// Append a warning to a reply when the branch still holds an unpublished
-    /// commit, so a saved PR artifact cannot read as presenting all the work.
     pub fn warn_if_held(&self, reply: String) -> String {
         match &self.still_held {
             Ok(rows) if !rows.is_empty() => format!(
@@ -993,8 +842,6 @@ impl PrBarrier {
         }
     }
 
-    /// Refuse a merge while the branch still holds an unpublished commit: the
-    /// pull request would ship without work the agent was told is committed.
     pub fn refuse_merge(&self) -> Result<(), String> {
         let rows = match &self.still_held {
             Ok(rows) if rows.is_empty() => return Ok(()),
@@ -1014,8 +861,6 @@ impl PrBarrier {
     }
 }
 
-/// The warning a rendered PR shows while its source branch holds a commit
-/// that has not reached it.
 pub async fn held_warning(orch: &Orchestrator, project_id: &str, branch: &str) -> Option<String> {
     let rows = blocking_rows(&orch.db.local, project_id, branch)
         .await
@@ -1029,14 +874,11 @@ pub async fn held_warning(orch: &Orchestrator, project_id: &str, branch: &str) -
     })
 }
 
-/// What retires a held or unpublished row, said wherever an agent can meet
-/// one, so nobody has to read the database to learn it.
 pub(crate) const RETIRES_HELD: &str = "Any `write`, or a `run` with a commit_msg, on this \
      branch republishes a held commit and pushes the branch, and any successful push of the \
      branch settles a commit that has not reached the remote; patching the PR artifact with \
      action:\"publish\" does both without a new commit.";
 
-/// Name each held commit with its origin and why it is held.
 pub(crate) fn describe_held(rows: &[HeldRow]) -> String {
     rows.iter()
         .map(|row| describe_row(row, landed_head_on_branch(row)))
@@ -1044,8 +886,6 @@ pub(crate) fn describe_held(rows: &[HeldRow]) -> String {
         .join("; ")
 }
 
-/// One row, given whether its `landed_head` is still an ancestor of the
-/// branch head (`None` when that could not be read).
 fn describe_row(row: &HeldRow, on_branch: Option<bool>) -> String {
     let attempt = last_attempt(row);
     match (row.status.as_str(), row.landed_head.as_deref()) {
@@ -1080,14 +920,6 @@ fn describe_row(row: &HeldRow, on_branch: Option<bool>) -> String {
     }
 }
 
-/// The row's stored error, rendered as what happened at its last attempt.
-///
-/// The error was true when written and may be hours old. A refusal by an
-/// in-flight run batch embeds that batch's live hold clause (how long it has
-/// been waiting, and a copy-paste cancel command), which is the one part that
-/// goes stale and misleads: it is cut down to the fact that a committing batch
-/// held the branch then. A batch still holding it is named, live, by the
-/// refusal of the next push.
 fn last_attempt(row: &HeldRow) -> String {
     use crate::orchestrator::base_advance::{HOLD_CLAUSE_LEAD, HOLD_CLAUSE_RELEASE};
     let error = row.last_error.as_str();
@@ -1107,8 +939,6 @@ fn last_attempt(row: &HeldRow) -> String {
     }
 }
 
-/// Whether `row`'s `landed_head` is still an ancestor of its branch's ref in
-/// the store's object repository. `None` when either cannot be read.
 fn landed_head_on_branch(row: &HeldRow) -> Option<bool> {
     let landed = row.landed_head.as_deref()?;
     let head = crate::runs::publication::git_output(
@@ -1134,9 +964,6 @@ fn landed_head_on_branch(row: &HeldRow) -> Option<bool> {
     }
 }
 
-/// A commit barrier for a PR artifact action on `branch`: drain its held
-/// deltas through the prepared barrier, climb their remaining rungs, and
-/// report what is still held. The branch is prepared for its live owner.
 pub async fn pr_commit_barrier(orch: &Orchestrator, project_id: &str, branch: &str) -> PrBarrier {
     commit_barrier(orch, project_id, branch, None).await
 }
@@ -1163,11 +990,8 @@ async fn commit_barrier(
         };
     };
     let mut notes = Vec::new();
-    // A row that landed here but never reached the remote is carried by any
-    // push of the branch, so one retry covers all of them, and the push itself
-    // settles them. It runs before the drain: a delta the drain lands now is
-    // pushed by its own rungs. Every other landing's push settles them too;
-    // this retry is for a branch nothing has landed on since.
+    // WHY: This runs before the drain because a delta the drain lands is pushed by its own
+    // rungs; the retry covers a branch nothing has landed on since.
     let unpublished: Vec<&HeldRow> = pending
         .iter()
         .filter(|row| row.status == "unpublished")
@@ -1198,7 +1022,6 @@ async fn commit_barrier(
         }
     }
     if pending.iter().any(|row| row.status == "held") {
-        // Prepared before the lock, like every other landing on the branch.
         let barrier = prepared_barrier(
             orch,
             Some(&store),
@@ -1228,7 +1051,6 @@ async fn commit_barrier(
     }
 }
 
-/// [`pr_commit_barrier`] for the branch a job commits to.
 pub async fn job_commit_barrier(orch: &Orchestrator, job_id: &str) -> PrBarrier {
     let located = async {
         let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
@@ -1247,7 +1069,6 @@ pub async fn job_commit_barrier(orch: &Orchestrator, job_id: &str) -> PrBarrier 
         Ok(Some((project_id, Some(branch)))) => {
             commit_barrier(orch, &project_id, &branch, Some(job_id)).await
         }
-        // A job with no branch of its own commits nothing that could be held.
         Ok(_) => PrBarrier {
             notes: Vec::new(),
             still_held: Ok(Vec::new()),
@@ -1294,9 +1115,6 @@ mod tests {
         }
     }
 
-    /// The 8356 row: its push was refused by a run batch that finished hours
-    /// ago. Rendered later, it must not claim that batch is waiting or hand
-    /// out a command to cancel it, and it says what retires it.
     #[test]
     fn an_unpublished_row_renders_a_settled_batch_refusal_as_history() {
         let batch = crate::orchestrator::base_advance::InflightRunBatch {
@@ -1342,9 +1160,6 @@ mod tests {
         assert!(warned.contains(RETIRES_HELD), "{warned}");
     }
 
-    /// A row whose landed commit a recompose rewrote off the branch does not
-    /// claim that commit is on the branch. Driven through a real repository,
-    /// since the probe is what decides.
     #[test]
     fn an_unpublished_row_rewritten_off_the_branch_is_not_on_the_branch_here() {
         let repo = tempfile::tempdir().unwrap();
@@ -1367,7 +1182,6 @@ mod tests {
         assert_eq!(landed_head_on_branch(&row), Some(true));
         assert!(describe_held(std::slice::from_ref(&row)).contains("is on the branch here"));
 
-        // The recompose: the branch is rebuilt beside the landed commit.
         git(&["reset", "-q", "--hard", "HEAD~1"]);
         git(&["commit", "-q", "--allow-empty", "-m", "recomposed"]);
         assert_eq!(landed_head_on_branch(&row), Some(false));
@@ -1376,12 +1190,10 @@ mod tests {
         assert!(text.contains("has since been rewritten"), "{text}");
         assert!(text.contains("the push was rejected"), "{text}");
 
-        // Unreadable: the claim is withheld too.
         let text = describe_row(&row, None);
         assert!(!text.contains("is on the branch here"), "{text}");
     }
 
-    /// A push settles the branch's owed rows through the branch index alone.
     #[tokio::test]
     async fn the_push_settle_is_keyed_by_the_branch_index() {
         let db = cairn_core_base::storage::migrated_test_db("held-settle-plan.db").await;
@@ -1400,16 +1212,6 @@ mod tests {
         );
     }
 
-    /// Held rows from before rows named their run, drained after a merge that
-    /// left the branch in place and a reopen that continued the job in a new
-    /// session. The job and issue read live again. Neither ordering of hold and
-    /// resolution makes the row publishable: one held before the session closed
-    /// (100, closed at 200), and one a stale batch recorded only after it
-    /// closed (300), the delayed completion a hold timestamp cannot tell apart
-    /// from the successor's work. Each is refused by the authority the drain
-    /// asks before pinning anything, and the drain's settlement of that refusal
-    /// stops it waiting and keeps its recovery ref. (The drain itself needs a
-    /// prepared store; these are the two steps it takes for this row.)
     #[tokio::test]
     async fn an_unattributed_held_delta_stays_refused_across_resolution_and_reopen() {
         for (attempt, held_at) in [("attempt-before", 100), ("attempt-after", 300)] {
@@ -1499,8 +1301,6 @@ mod tests {
             .is_empty());
     }
 
-    /// A merge is refused while anything is held, and when what is held
-    /// cannot be read, because the pull request would ship without it.
     #[test]
     fn a_merge_is_refused_while_the_branch_holds_a_commit() {
         let clear = PrBarrier {
